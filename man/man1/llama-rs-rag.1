@@ -1,10 +1,10 @@
-.\" Man page for llama-gguf-rag
+.\" Man page for llama-rs-rag
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-GGUF-RAG 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS-RAG 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf-rag \- retrieval-augmented generation operations
+llama-rs-rag \- retrieval-augmented generation operations
 .SH SYNOPSIS
-.B llama-gguf rag
+.B llama-rs rag
 \fIACTION\fR
 [\fIOPTIONS\fR]
 .SH DESCRIPTION
@@ -181,37 +181,37 @@ Field does not exist.
 Initialize RAG database:
 .PP
 .RS
-.B llama-gguf rag init --database-url postgres://user:pass@localhost/ragdb
+.B llama-rs rag init --database-url postgres://user:pass@localhost/ragdb
 .RE
 .PP
 Index documents:
 .PP
 .RS
-.B llama-gguf rag index ./documents --chunk-size 1000
+.B llama-rs rag index ./documents --chunk-size 1000
 .RE
 .PP
 Search with filter:
 .PP
 .RS
-.B llama-gguf rag search "legal precedent" -f "source=contracts" -l 10
+.B llama-rs rag search "legal precedent" -f "source=contracts" -l 10
 .RE
 .PP
 Create knowledge base:
 .PP
 .RS
-.B llama-gguf rag kb-create legal-docs -d "Legal documents" --chunking semantic
+.B llama-rs rag kb-create legal-docs -d "Legal documents" --chunking semantic
 .RE
 .PP
 Ingest into knowledge base:
 .PP
 .RS
-.B llama-gguf rag kb-ingest ./contracts -n legal-docs --pattern "*.pdf"
+.B llama-rs rag kb-ingest ./contracts -n legal-docs --pattern "*.pdf"
 .RE
 .PP
 Query knowledge base:
 .PP
 .RS
-.B llama-gguf rag kb-retrieve "breach of contract" -n legal-docs
+.B llama-rs rag kb-retrieve "breach of contract" -n legal-docs
 .RE
 .SH ENVIRONMENT
 .TP
@@ -222,8 +222,8 @@ PostgreSQL connection string.
 .I rag.toml
 Default RAG configuration file.
 .SH SEE ALSO
-.BR llama-gguf (1),
-.BR llama-gguf-serve (1),
-.BR llama-gguf-embed (1)
+.BR llama-rs (1),
+.BR llama-rs-serve (1),
+.BR llama-rs-embed (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>

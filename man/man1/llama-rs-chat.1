@@ -1,10 +1,10 @@
-.\" Man page for llama-gguf-chat
+.\" Man page for llama-rs-chat
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-GGUF-CHAT 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS-CHAT 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf-chat \- interactive chat mode with local or remote LLM
+llama-rs-chat \- interactive chat mode with local or remote LLM
 .SH SYNOPSIS
-.B llama-gguf chat
+.B llama-rs chat
 [\fIOPTIONS\fR]
 [\fIMODEL\fR]
 .SH DESCRIPTION
@@ -63,19 +63,19 @@ Exit chat mode.
 Start chat with a local model:
 .PP
 .RS
-.B llama-gguf chat model.gguf
+.B llama-rs chat model.gguf
 .RE
 .PP
 Chat with custom system prompt:
 .PP
 .RS
-.B llama-gguf chat model.gguf --system "You are a pirate. Respond in pirate speak."
+.B llama-rs chat model.gguf --system "You are a pirate. Respond in pirate speak."
 .RE
 .PP
 Connect to a remote server:
 .PP
 .RS
-.B llama-gguf chat --server http://192.168.1.100:8080
+.B llama-rs chat --server http://192.168.1.100:8080
 .RE
 .PP
 Using environment variable for server:
@@ -83,11 +83,11 @@ Using environment variable for server:
 .RS
 .B export LLAMA_SERVER=http://localhost:8080
 .br
-.B llama-gguf chat
+.B llama-rs chat
 .RE
 .SH SEE ALSO
-.BR llama-gguf (1),
-.BR llama-gguf-run (1),
-.BR llama-gguf-serve (1)
+.BR llama-rs (1),
+.BR llama-rs-run (1),
+.BR llama-rs-serve (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>

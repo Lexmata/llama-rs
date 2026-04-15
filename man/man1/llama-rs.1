@@ -1,16 +1,16 @@
-.\" Man page for llama-gguf
+.\" Man page for llama-rs
 .\" Copyright (c) 2026 Lexmata LLC
 .\" Licensed under MIT OR Apache-2.0
-.TH LLAMA-GGUF 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf \- high-performance LLM inference engine with GGUF support
+llama-rs \- high-performance LLM inference engine with GGUF support
 .SH SYNOPSIS
-.B llama-gguf
+.B llama-rs
 [\fB\-c\fR \fICONFIG\fR]
 \fICOMMAND\fR
 [\fIOPTIONS\fR]
 .SH DESCRIPTION
-.B llama-gguf
+.B llama-rs
 is a high-performance Rust implementation of llama.cpp, providing LLM inference
 capabilities with full GGUF file format support. It supports multiple model
 architectures including LLaMA, Mistral, Qwen2, TinyLlama, and DeepSeek.
@@ -21,7 +21,7 @@ an OpenAI-compatible HTTP API, model quantization, benchmarking, and more.
 .TP
 .BR \-c ", " \-\-config " " \fIFILE\fR
 Path to TOML configuration file. If not specified, searches for
-\fIllama-gguf.toml\fR, \fIconfig/llama-gguf.toml\fR, or \fI.llama-gguf.toml\fR
+\fIllama-rs.toml\fR, \fIconfig/llama-rs.toml\fR, or \fI.llama-rs.toml\fR
 in the current directory. Can also be set via the \fBLLAMA_CONFIG\fR
 environment variable.
 .TP
@@ -33,40 +33,40 @@ Print version information.
 .SH COMMANDS
 .TP
 .BR info " " \fIMODEL\fR
-Show information about a GGUF model file. See \fBllama-gguf-info\fR(1).
+Show information about a GGUF model file. See \fBllama-rs-info\fR(1).
 .TP
 .BR run " " \fIMODEL\fR
-Run inference on a model. See \fBllama-gguf-run\fR(1).
+Run inference on a model. See \fBllama-rs-run\fR(1).
 .TP
 .BR chat " " [\fIMODEL\fR]
-Interactive chat mode with local or remote model. See \fBllama-gguf-chat\fR(1).
+Interactive chat mode with local or remote model. See \fBllama-rs-chat\fR(1).
 .TP
 .BR serve " " \fIMODEL\fR
-Start HTTP server with OpenAI-compatible API. See \fBllama-gguf-serve\fR(1).
+Start HTTP server with OpenAI-compatible API. See \fBllama-rs-serve\fR(1).
 Requires the \fBserver\fR feature.
 .TP
 .BR quantize " " \fIINPUT\fR " " \fIOUTPUT\fR
-Quantize a model to a different format. See \fBllama-gguf-quantize\fR(1).
+Quantize a model to a different format. See \fBllama-rs-quantize\fR(1).
 .TP
 .BR sysinfo
-Show system information and capabilities. See \fBllama-gguf-sysinfo\fR(1).
+Show system information and capabilities. See \fBllama-rs-sysinfo\fR(1).
 .TP
 .BR bench " " \fIMODEL\fR
-Benchmark model performance. See \fBllama-gguf-bench\fR(1).
+Benchmark model performance. See \fBllama-rs-bench\fR(1).
 .TP
 .BR embed " " \fIMODEL\fR
-Extract embeddings from text. See \fBllama-gguf-embed\fR(1).
+Extract embeddings from text. See \fBllama-rs-embed\fR(1).
 .TP
 .BR download " " \fIREPO\fR
-Download a model from HuggingFace Hub. See \fBllama-gguf-download\fR(1).
+Download a model from HuggingFace Hub. See \fBllama-rs-download\fR(1).
 Requires the \fBhuggingface\fR feature.
 .TP
 .BR models " " \fIACTION\fR
-Manage local model cache. See \fBllama-gguf-models\fR(1).
+Manage local model cache. See \fBllama-rs-models\fR(1).
 Requires the \fBhuggingface\fR feature.
 .TP
 .BR rag " " \fIACTION\fR
-RAG (Retrieval-Augmented Generation) operations. See \fBllama-gguf-rag\fR(1).
+RAG (Retrieval-Augmented Generation) operations. See \fBllama-rs-rag\fR(1).
 Requires the \fBrag\fR feature.
 .TP
 .BR init-config
@@ -82,7 +82,7 @@ CLI arguments > Environment variables > Config file > Defaults
 Generate an example configuration file with:
 .PP
 .RS
-.B llama-gguf init-config
+.B llama-rs init-config
 .RE
 .SH SUPPORTED MODELS
 .TS
@@ -112,37 +112,37 @@ F16;16;Full precision
 Show model information:
 .PP
 .RS
-.B llama-gguf info model.gguf
+.B llama-rs info model.gguf
 .RE
 .PP
 Run inference with custom parameters:
 .PP
 .RS
-.B llama-gguf run model.gguf -p "Hello, world!" -n 50 --temperature 0.7
+.B llama-rs run model.gguf -p "Hello, world!" -n 50 --temperature 0.7
 .RE
 .PP
 Start interactive chat:
 .PP
 .RS
-.B llama-gguf chat model.gguf --system "You are a helpful assistant."
+.B llama-rs chat model.gguf --system "You are a helpful assistant."
 .RE
 .PP
 Connect to a remote server:
 .PP
 .RS
-.B llama-gguf chat --server http://localhost:8080
+.B llama-rs chat --server http://localhost:8080
 .RE
 .PP
 Start HTTP server:
 .PP
 .RS
-.B llama-gguf serve model.gguf --host 0.0.0.0 --port 8080
+.B llama-rs serve model.gguf --host 0.0.0.0 --port 8080
 .RE
 .PP
 Download a model from HuggingFace:
 .PP
 .RS
-.B llama-gguf download Qwen/Qwen2.5-0.5B-Instruct-GGUF -f qwen2.5-0.5b-instruct-q4_k_m.gguf
+.B llama-rs download Qwen/Qwen2.5-0.5B-Instruct-GGUF -f qwen2.5-0.5b-instruct-q4_k_m.gguf
 .RE
 .SH ENVIRONMENT
 .TP
@@ -156,10 +156,10 @@ URL of remote server for chat mode (overridden by \fB--server\fR).
 PostgreSQL connection string for RAG operations.
 .SH FILES
 .TP
-.I llama-gguf.toml
+.I llama-rs.toml
 Default configuration file in current directory.
 .TP
-.I ~/.cache/llama-gguf/
+.I ~/.cache/llama-rs/
 Default model cache directory.
 .SH EXIT STATUS
 .TP
@@ -169,21 +169,21 @@ Success.
 .B 1
 Error occurred (invalid arguments, model load failure, etc.).
 .SH SEE ALSO
-.BR llama-gguf-info (1),
-.BR llama-gguf-run (1),
-.BR llama-gguf-chat (1),
-.BR llama-gguf-serve (1),
-.BR llama-gguf-quantize (1),
-.BR llama-gguf-bench (1),
-.BR llama-gguf-embed (1),
-.BR llama-gguf-download (1),
-.BR llama-gguf-models (1),
-.BR llama-gguf-rag (1),
-.BR llama-gguf-sysinfo (1)
+.BR llama-rs-info (1),
+.BR llama-rs-run (1),
+.BR llama-rs-chat (1),
+.BR llama-rs-serve (1),
+.BR llama-rs-quantize (1),
+.BR llama-rs-bench (1),
+.BR llama-rs-embed (1),
+.BR llama-rs-download (1),
+.BR llama-rs-models (1),
+.BR llama-rs-rag (1),
+.BR llama-rs-sysinfo (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>
 .SH BUGS
-Report bugs at: https://github.com/Lexmata/llama-gguf/issues
+Report bugs at: https://github.com/Lexmata/llama-rs/issues
 .SH COPYRIGHT
 Copyright \(co 2026 Lexmata LLC.
 Licensed under MIT OR Apache-2.0.

@@ -1,10 +1,10 @@
-.\" Man page for llama-gguf-serve
+.\" Man page for llama-rs-serve
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-GGUF-SERVE 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS-SERVE 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf-serve \- start HTTP server with OpenAI-compatible API
+llama-rs-serve \- start HTTP server with OpenAI-compatible API
 .SH SYNOPSIS
-.B llama-gguf serve
+.B llama-rs serve
 [\fIOPTIONS\fR]
 \fIMODEL\fR
 .SH DESCRIPTION
@@ -66,19 +66,19 @@ Ingest documents into the knowledge base.
 Start server on localhost:
 .PP
 .RS
-.B llama-gguf serve model.gguf
+.B llama-rs serve model.gguf
 .RE
 .PP
 Start server accessible from network:
 .PP
 .RS
-.B llama-gguf serve model.gguf --host 0.0.0.0 --port 8080
+.B llama-rs serve model.gguf --host 0.0.0.0 --port 8080
 .RE
 .PP
 Start server with RAG enabled:
 .PP
 .RS
-.B llama-gguf serve model.gguf --rag-database-url postgres://user:pass@localhost/ragdb
+.B llama-rs serve model.gguf --rag-database-url postgres://user:pass@localhost/ragdb
 .RE
 .PP
 Use with curl:
@@ -91,8 +91,8 @@ curl http://localhost:8080/v1/chat/completions \\
 .fi
 .RE
 .SH SEE ALSO
-.BR llama-gguf (1),
-.BR llama-gguf-chat (1),
-.BR llama-gguf-rag (1)
+.BR llama-rs (1),
+.BR llama-rs-chat (1),
+.BR llama-rs-rag (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>

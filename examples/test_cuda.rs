@@ -2,9 +2,9 @@
 
 #[cfg(feature = "cuda")]
 fn main() {
-    use llama_gguf::backend::Backend;
-    use llama_gguf::backend::cuda::CudaBackend;
-    use llama_gguf::tensor::{DType, Tensor};
+    use llama_rs::backend::Backend;
+    use llama_rs::backend::cuda::CudaBackend;
+    use llama_rs::tensor::{DType, Tensor};
 
     println!("Testing CUDA backend...");
     println!();

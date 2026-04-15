@@ -11,7 +11,7 @@
 
 #![cfg(feature = "rag")]
 
-use llama_gguf::rag::{
+use llama_rs::rag::{
     DistanceMetric, MetadataFilter, NewDocument, RagConfig, RagContextBuilder, RagStore, SearchType,
 };
 use serde_json::json;

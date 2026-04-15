@@ -1,10 +1,10 @@
 //! Check top predictions from our model for various inputs.
 
-use llama_gguf::backend::Backend;
-use llama_gguf::backend::cpu::CpuBackend;
-use llama_gguf::gguf::GgufFile;
-use llama_gguf::model::{InferenceContext, Model, ModelLoader};
-use llama_gguf::tokenizer::Tokenizer;
+use llama_rs::backend::Backend;
+use llama_rs::backend::cpu::CpuBackend;
+use llama_rs::gguf::GgufFile;
+use llama_rs::model::{InferenceContext, Model, ModelLoader};
+use llama_rs::tokenizer::Tokenizer;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ fn get_top_predictions(
     model: &dyn Model,
     tokenizer: &Tokenizer,
     backend: Arc<dyn Backend>,
-    config: &llama_gguf::model::ModelConfig,
+    config: &llama_rs::model::ModelConfig,
     tokens: &[u32],
     desc: &str,
     n: usize,

@@ -1,6 +1,6 @@
 //! Trace hidden states through all layers
 
-use llama_gguf::{
+use llama_rs::{
     backend::{Backend, cpu::CpuBackend},
     gguf::GgufFile,
     model::load_llama_model,

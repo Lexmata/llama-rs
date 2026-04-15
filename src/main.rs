@@ -2,21 +2,21 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use llama_gguf::Model;
-use llama_gguf::config::Config;
-use llama_gguf::engine::{ChatEngine, Engine, EngineConfig};
-use llama_gguf::gguf::{GgufFile, MetadataValue};
+use llama_rs::Model;
+use llama_rs::config::Config;
+use llama_rs::engine::{ChatEngine, Engine, EngineConfig};
+use llama_rs::gguf::{GgufFile, MetadataValue};
 #[cfg(feature = "huggingface")]
-use llama_gguf::huggingface::{HfClient, format_bytes};
-use llama_gguf::model::ModelLoader;
+use llama_rs::huggingface::{HfClient, format_bytes};
+use llama_rs::model::ModelLoader;
 
 #[derive(Parser)]
-#[command(name = "llama-gguf")]
+#[command(name = "llama-rs")]
 #[command(about = "High-performance LLM inference engine with GGUF support", long_about = None)]
 #[command(version)]
 struct Cli {
     /// Path to TOML configuration file.
-    /// Searches llama-gguf.toml, config/llama-gguf.toml, .llama-gguf.toml by default.
+    /// Searches llama-rs.toml, config/llama-rs.toml, .llama-rs.toml by default.
     #[arg(short, long, global = true, env = "LLAMA_CONFIG")]
     config: Option<String>,
 
@@ -273,7 +273,7 @@ enum Commands {
     #[command(name = "init-config")]
     InitConfig {
         /// Output path for the configuration file
-        #[arg(short, long, default_value = "llama-gguf.toml")]
+        #[arg(short, long, default_value = "llama-rs.toml")]
         output: String,
     },
 
@@ -671,7 +671,7 @@ fn main() {
             kv_cache_type,
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
-            config.kv_cache_type = llama_gguf::config::parse_kv_cache_type(&kv_cache_type);
+            config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
             config.max_tokens = cli_or_config(n_predict, 128, config.max_tokens);
             config.temperature = cli_or_config_f32(temperature, 0.8, config.temperature);
             config.top_k = cli_or_config(top_k, 40, config.top_k);
@@ -684,7 +684,7 @@ fn main() {
             #[cfg(feature = "hailo")]
             {
                 if _hailo {
-                    let mut hc = llama_gguf::backend::hailo::HailoConfig::default();
+                    let mut hc = llama_rs::backend::hailo::HailoConfig::default();
                     if let Some(ref dir) = _hef_dir {
                         hc.hef_dir = Some(std::path::PathBuf::from(dir));
                     }
@@ -750,7 +750,7 @@ fn main() {
                             "Error: No model specified. Provide a model path or use --server."
                         );
                         eprintln!(
-                            "Usage: llama-gguf chat <MODEL> or llama-gguf chat --server <URL>"
+                            "Usage: llama-rs chat <MODEL> or llama-rs chat --server <URL>"
                         );
                         std::process::exit(1);
                     })
@@ -764,11 +764,11 @@ fn main() {
                 config.seed = seed.or(config.seed);
                 config.use_gpu = gpu || config.use_gpu;
                 config.tokenizer_path = tokenizer;
-                config.kv_cache_type = llama_gguf::config::parse_kv_cache_type(&kv_cache_type);
+                config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
                 #[cfg(feature = "hailo")]
                 {
                     if _hailo {
-                        let mut hc = llama_gguf::backend::hailo::HailoConfig::default();
+                        let mut hc = llama_rs::backend::hailo::HailoConfig::default();
                         if let Some(ref dir) = _hef_dir {
                             hc.hef_dir = Some(std::path::PathBuf::from(dir));
                         }
@@ -814,7 +814,7 @@ fn main() {
             let rag_url = if let Some(url) = rag_database_url {
                 Some(url)
             } else if let Some(config_path) = rag_config {
-                match llama_gguf::rag::RagConfig::load(Some(&config_path)) {
+                match llama_rs::rag::RagConfig::load(Some(&config_path)) {
                     Ok(config) => Some(config.connection_string().to_string()),
                     Err(e) => {
                         eprintln!("Warning: Failed to load RAG config: {}", e);
@@ -824,7 +824,7 @@ fn main() {
             } else if cfg.server.rag_database_url.is_some() {
                 cfg.server.rag_database_url.clone()
             } else {
-                match llama_gguf::rag::RagConfig::load(None::<&str>) {
+                match llama_rs::rag::RagConfig::load(None::<&str>) {
                     Ok(config) if !config.connection_string().is_empty() => {
                         Some(config.connection_string().to_string())
                     }
@@ -925,7 +925,7 @@ fn main() {
                 eprintln!("Remove it first or choose a different path with --output");
                 std::process::exit(1);
             }
-            if let Err(e) = std::fs::write(&output, llama_gguf::config::example_config()) {
+            if let Err(e) = std::fs::write(&output, llama_rs::config::example_config()) {
                 eprintln!("Error writing config: {}", e);
                 std::process::exit(1);
             }
@@ -953,7 +953,7 @@ fn main() {
         }
         #[cfg(feature = "hailo")]
         Commands::HailoInfo => {
-            match llama_gguf::backend::hailo::HailoContext::new() {
+            match llama_rs::backend::hailo::HailoContext::new() {
                 Ok(ctx) => {
                     let info = ctx.device_info();
                     println!("Hailo Devices: {}", info.num_devices);
@@ -985,7 +985,7 @@ fn generate_manpages(output_dir: &str) -> Result<(), Box<dyn std::error::Error>>
     let man = Man::new(cmd.clone());
     let mut buffer = Vec::new();
     man.render(&mut buffer)?;
-    let main_path = out_dir.join("llama-gguf.1");
+    let main_path = out_dir.join("llama-rs.1");
     fs::write(&main_path, buffer)?;
     eprintln!("Generated: {}", main_path.display());
 
@@ -1001,7 +1001,7 @@ fn generate_manpages(output_dir: &str) -> Result<(), Box<dyn std::error::Error>>
         let mut buffer = Vec::new();
         sub_man.render(&mut buffer)?;
 
-        let filename = format!("llama-gguf-{}.1", name);
+        let filename = format!("llama-rs-{}.1", name);
         let path = out_dir.join(&filename);
         fs::write(&path, buffer)?;
         eprintln!("Generated: {}", path.display());
@@ -1016,7 +1016,7 @@ fn generate_manpages(output_dir: &str) -> Result<(), Box<dyn std::error::Error>>
             let mut buffer = Vec::new();
             nested_man.render(&mut buffer)?;
 
-            let filename = format!("llama-gguf-{}-{}.1", name, nested_name);
+            let filename = format!("llama-rs-{}-{}.1", name, nested_name);
             let path = out_dir.join(&filename);
             fs::write(&path, buffer)?;
             eprintln!("Generated: {}", path.display());
@@ -1083,7 +1083,7 @@ fn run_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
-        llama_gguf::server::run_server(llama_gguf::server::ServerConfig {
+        llama_rs::server::run_server(llama_rs::server::ServerConfig {
             host: host.to_string(),
             port,
             model_path: model_path.to_string(),
@@ -1104,11 +1104,11 @@ fn run_inference(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(gguf) = GgufFile::open(model_path) {
         if let Some(arch_str) = gguf.data.get_string("general.architecture") {
-            let arch = llama_gguf::model::Architecture::from_gguf_str(arch_str);
+            let arch = llama_rs::model::Architecture::from_gguf_str(arch_str);
             if arch.is_encoder_only() {
                 eprintln!("Note: {} is an encoder-only model ({}). Running embeddings instead of text generation.",
                     model_path.rsplit('/').next().unwrap_or(model_path), arch.as_str());
-                eprintln!("Use `llama-gguf embed` for embedding extraction.\n");
+                eprintln!("Use `llama-rs embed` for embedding extraction.\n");
                 let text = prompt.unwrap_or("Hello");
                 return run_embed(model_path, text, "json");
             }
@@ -1246,7 +1246,7 @@ fn run_remote_chat(
     temperature: f32,
     top_p: f32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use llama_gguf::client::RemoteChatClient;
+    use llama_rs::client::RemoteChatClient;
 
     let mut client =
         RemoteChatClient::new(server_url, system_prompt, temperature, max_tokens, top_p)?;
@@ -1481,8 +1481,8 @@ fn show_info(path: &str, verbose: bool) -> Result<(), Box<dyn std::error::Error>
 fn show_onnx_info(path: &str, verbose: bool) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "onnx")]
     {
-        use llama_gguf::onnx::reader::onnx_dtype_name;
-        use llama_gguf::onnx::{OnnxFile, OnnxModelLoader};
+        use llama_rs::onnx::reader::onnx_dtype_name;
+        use llama_rs::onnx::{OnnxFile, OnnxModelLoader};
 
         let onnx = OnnxFile::open(path)?;
         let meta = onnx.metadata();
@@ -1643,7 +1643,7 @@ fn format_metadata_value(value: &MetadataValue) -> String {
 
 /// Show system information and capabilities
 fn show_sysinfo() {
-    use llama_gguf::backend::cpu::CpuBackend;
+    use llama_rs::backend::cpu::CpuBackend;
 
     let backend = CpuBackend::new();
 
@@ -1694,7 +1694,7 @@ fn run_quantize(
     qtype: &str,
     threads: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use llama_gguf::gguf::{quantize_model, GgmlType, QuantizeOptions};
+    use llama_rs::gguf::{quantize_model, GgmlType, QuantizeOptions};
 
     let target_type = match qtype.to_lowercase().as_str() {
         "q4_0" => GgmlType::Q4_0,
@@ -1779,8 +1779,8 @@ fn run_benchmark(
     eprintln!();
 
     // Create inference context
-    let backend: Arc<dyn llama_gguf::Backend> =
-        Arc::new(llama_gguf::backend::cpu::CpuBackend::new());
+    let backend: Arc<dyn llama_rs::Backend> =
+        Arc::new(llama_rs::backend::cpu::CpuBackend::new());
     let mut ctx = model.create_context(backend.clone());
 
     // Generate dummy prompt tokens
@@ -2104,7 +2104,7 @@ fn run_models_command(action: ModelAction) -> Result<(), Box<dyn std::error::Err
 /// Handle RAG subcommands
 #[cfg(feature = "rag")]
 fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> {
-    use llama_gguf::rag::{RagConfig, RagContextBuilder, RagStore, example_config};
+    use llama_rs::rag::{RagConfig, RagContextBuilder, RagStore, example_config};
 
     // Create tokio runtime for async operations
     let rt = tokio::runtime::Runtime::new()?;
@@ -2140,7 +2140,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
                 println!("\nDatabase initialized successfully!");
                 println!("\nTo index documents:");
-                println!("  llama-gguf rag index <path>");
+                println!("  llama-rs rag index <path>");
 
                 Ok::<_, Box<dyn std::error::Error>>(())
             })?;
@@ -2155,7 +2155,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             chunk_overlap,
         } => {
             rt.block_on(async {
-                use llama_gguf::rag::{NewDocument, TextChunker};
+                use llama_rs::rag::{NewDocument, TextChunker};
                 use std::path::Path;
 
                 // Load config
@@ -2239,7 +2239,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             filters,
         } => {
             rt.block_on(async {
-                use llama_gguf::rag::MetadataFilter;
+                use llama_rs::rag::MetadataFilter;
 
                 // Load config
                 let mut cfg = RagConfig::load(config.as_deref())?;
@@ -2365,7 +2365,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             force,
         } => {
             rt.block_on(async {
-                use llama_gguf::rag::MetadataFilter;
+                use llama_rs::rag::MetadataFilter;
 
                 // Load config
                 let mut cfg = RagConfig::load(config.as_deref())?;
@@ -2459,7 +2459,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             std::fs::write(&output, example_config())?;
             println!("Generated example configuration: {}", output);
             println!("\nEdit this file to configure your RAG database connection.");
-            println!("Then use: llama-gguf rag init --config {}", output);
+            println!("Then use: llama-rs rag init --config {}", output);
         }
 
         // =====================================================================
@@ -2474,7 +2474,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             overlap,
         } => {
             rt.block_on(async {
-                use llama_gguf::rag::{ChunkingStrategy, KnowledgeBaseBuilder};
+                use llama_rs::rag::{ChunkingStrategy, KnowledgeBaseBuilder};
 
                 // Load base config
                 let storage = RagConfig::load(config.as_deref())?;
@@ -2518,7 +2518,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 println!("  Chunking: {:?}", kb.config().chunking);
                 println!("  Embedding dim: {}", kb.config().storage.embedding_dim());
                 println!("\nNext steps:");
-                println!("  llama-gguf rag kb-ingest -n {} <path>", name);
+                println!("  llama-rs rag kb-ingest -n {} <path>", name);
 
                 Ok::<_, Box<dyn std::error::Error>>(())
             })?;
@@ -2532,7 +2532,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             recursive,
         } => {
             rt.block_on(async {
-                use llama_gguf::rag::{DataSource, KnowledgeBase, KnowledgeBaseConfig};
+                use llama_rs::rag::{DataSource, KnowledgeBase, KnowledgeBaseConfig};
                 use std::path::Path;
 
                 let storage = RagConfig::load(config.as_deref())?;
@@ -2586,7 +2586,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             min_score,
         } => {
             rt.block_on(async {
-                use llama_gguf::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
 
                 let storage = RagConfig::load(config.as_deref())?;
                 let kb_config = KnowledgeBaseConfig {
@@ -2642,7 +2642,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             citations,
         } => {
             rt.block_on(async {
-                use llama_gguf::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
 
                 let storage = RagConfig::load(config.as_deref())?;
                 let kb_config = KnowledgeBaseConfig {
@@ -2690,7 +2690,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
         RagAction::KbStats { name, config } => {
             rt.block_on(async {
-                use llama_gguf::rag::{KnowledgeBase, KnowledgeBaseConfig};
+                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
 
                 let storage = RagConfig::load(config.as_deref())?;
                 let kb_config = KnowledgeBaseConfig {
@@ -2726,7 +2726,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             force,
         } => {
             rt.block_on(async {
-                use llama_gguf::rag::{KnowledgeBase, KnowledgeBaseConfig};
+                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
 
                 let storage = RagConfig::load(config.as_deref())?;
                 let kb_config = KnowledgeBaseConfig {
@@ -2774,7 +2774,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
 #[cfg(feature = "distributed")]
 fn run_shard_server(host: &str, port: u16, name: &str, gpu: bool) {
-    use llama_gguf::distributed::ShardServer;
+    use llama_rs::distributed::ShardServer;
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
     rt.block_on(async {
@@ -2794,9 +2794,9 @@ fn run_shard_server(host: &str, port: u16, name: &str, gpu: bool) {
 
 #[cfg(feature = "distributed")]
 fn run_cluster_status(config_path: &str) {
-    use llama_gguf::distributed::ClusterConfig;
-    use llama_gguf::distributed::proto::shard_service_client::ShardServiceClient;
-    use llama_gguf::distributed::proto::HealthRequest;
+    use llama_rs::distributed::ClusterConfig;
+    use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
+    use llama_rs::distributed::proto::HealthRequest;
 
     let config = match ClusterConfig::from_file(config_path) {
         Ok(c) => c,

@@ -1,10 +1,10 @@
-.\" Man page for llama-gguf-bench
+.\" Man page for llama-rs-bench
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-GGUF-BENCH 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS-BENCH 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf-bench \- benchmark model performance
+llama-rs-bench \- benchmark model performance
 .SH SYNOPSIS
-.B llama-gguf bench
+.B llama-rs bench
 [\fIOPTIONS\fR]
 \fIMODEL\fR
 .SH DESCRIPTION
@@ -57,29 +57,29 @@ prompt_tokens_per_sec, gen_tokens_per_sec - throughput
 Basic benchmark:
 .PP
 .RS
-.B llama-gguf bench model.gguf
+.B llama-rs bench model.gguf
 .RE
 .PP
 Benchmark with more tokens:
 .PP
 .RS
-.B llama-gguf bench model.gguf -p 1024 -n 256 -r 5
+.B llama-rs bench model.gguf -p 1024 -n 256 -r 5
 .RE
 .PP
 Benchmark with specific thread count:
 .PP
 .RS
-.B llama-gguf bench model.gguf --threads 4
+.B llama-rs bench model.gguf --threads 4
 .RE
 .PP
 Parse JSON output in scripts:
 .PP
 .RS
-.B llama-gguf bench model.gguf 2>/dev/null | jq '.gen_tokens_per_sec'
+.B llama-rs bench model.gguf 2>/dev/null | jq '.gen_tokens_per_sec'
 .RE
 .SH SEE ALSO
-.BR llama-gguf (1),
-.BR llama-gguf-run (1),
-.BR llama-gguf-sysinfo (1)
+.BR llama-rs (1),
+.BR llama-rs-run (1),
+.BR llama-rs-sysinfo (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>

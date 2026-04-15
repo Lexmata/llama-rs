@@ -59,8 +59,8 @@ impl VulkanContext {
         })?;
 
         // Application info
-        let app_name = c"llama-gguf";
-        let engine_name = c"llama-gguf-vulkan";
+        let app_name = c"llama-rs";
+        let engine_name = c"llama-rs-vulkan";
 
         let app_info = vk::ApplicationInfo::default()
             .application_name(app_name)

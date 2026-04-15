@@ -1,6 +1,6 @@
 //! Debug FFN computation to find the issue
 
-use llama_gguf::{
+use llama_rs::{
     backend::{Backend, cpu::CpuBackend},
     model::load_llama_model,
     tensor::{DType, Tensor},

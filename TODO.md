@@ -1,6 +1,6 @@
 # TODO
 
-Planned work and known gaps for llama-gguf.
+Planned work and known gaps for llama-rs.
 
 ## GPU Backend Parity
 

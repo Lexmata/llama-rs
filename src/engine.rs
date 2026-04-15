@@ -1,4 +1,4 @@
-//! High-level inference engine for llama-gguf.
+//! High-level inference engine for llama-rs.
 //!
 //! Provides [`Engine`] and [`ChatEngine`] for easy model loading and text generation
 //! without needing to manually wire together GGUF files, tokenizers, backends, and samplers.
@@ -6,7 +6,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use llama_gguf::engine::{Engine, EngineConfig};
+//! use llama_rs::engine::{Engine, EngineConfig};
 //!
 //! let engine = Engine::load(EngineConfig {
 //!     model_path: "model.gguf".into(),

@@ -16,9 +16,9 @@
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod tests {
-    use llama_gguf::backend::Backend;
-    use llama_gguf::backend::metal::{MetalBackend, MetalConfig};
-    use llama_gguf::tensor::{DType, Tensor};
+    use llama_rs::backend::Backend;
+    use llama_rs::backend::metal::{MetalBackend, MetalConfig};
+    use llama_rs::tensor::{DType, Tensor};
 
     fn assert_approx_eq(a: &[f32], b: &[f32], tol: f32) {
         assert_eq!(
@@ -92,7 +92,7 @@ mod tests {
     #[test]
     fn test_metal_add_correctness() {
         let backend = MetalBackend::new().unwrap();
-        let cpu = llama_gguf::backend::cpu::CpuBackend::new();
+        let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         for n in [1, 4, 17, 256, 1024, 4096] {
             let a_data: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn test_metal_mul_correctness() {
         let backend = MetalBackend::new().unwrap();
-        let cpu = llama_gguf::backend::cpu::CpuBackend::new();
+        let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 2048;
         let a_data: Vec<f32> = (0..n).map(|i| (i as f32 * 0.13).sin()).collect();
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn test_metal_scale_correctness() {
         let backend = MetalBackend::new().unwrap();
-        let cpu = llama_gguf::backend::cpu::CpuBackend::new();
+        let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 2048;
         let a_data: Vec<f32> = (0..n).map(|i| (i as f32 * 0.13).sin()).collect();
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn test_metal_silu_correctness() {
         let backend = MetalBackend::new().unwrap();
-        let cpu = llama_gguf::backend::cpu::CpuBackend::new();
+        let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 2048;
         let x_data: Vec<f32> = (0..n).map(|i| (i as f32 - 1024.0) * 0.01).collect();
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn test_metal_gelu_correctness() {
         let backend = MetalBackend::new().unwrap();
-        let cpu = llama_gguf::backend::cpu::CpuBackend::new();
+        let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 2048;
         let x_data: Vec<f32> = (0..n).map(|i| (i as f32 - 1024.0) * 0.01).collect();
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn test_metal_rms_norm_correctness() {
         let backend = MetalBackend::new().unwrap();
-        let cpu = llama_gguf::backend::cpu::CpuBackend::new();
+        let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 4096;
         let x_data: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn test_metal_vec_mat_correctness() {
         let backend = MetalBackend::new().unwrap();
-        let cpu = llama_gguf::backend::cpu::CpuBackend::new();
+        let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let k = 256;
         let n = 1024;
@@ -233,7 +233,7 @@ mod tests {
     #[test]
     fn test_metal_rope_correctness() {
         let backend = MetalBackend::new().unwrap();
-        let cpu = llama_gguf::backend::cpu::CpuBackend::new();
+        let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let head_dim = 64;
         let num_heads = 8;
@@ -313,7 +313,7 @@ mod tests {
         println!("Loading GGUF model: {}", model_path);
 
         // Test 1: Load the engine with Metal backend
-        let config = llama_gguf::EngineConfig {
+        let config = llama_rs::EngineConfig {
             model_path: model_path.clone(),
             use_gpu: true,
             max_tokens: 32,
@@ -321,7 +321,7 @@ mod tests {
             ..Default::default()
         };
 
-        let engine = llama_gguf::Engine::load(config).expect("Failed to load model with Metal");
+        let engine = llama_rs::Engine::load(config).expect("Failed to load model with Metal");
 
         println!("Model loaded successfully on Metal backend");
         println!("  Architecture: {:?}", engine.model_config().num_layers);

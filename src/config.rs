@@ -1,4 +1,4 @@
-//! TOML configuration file support for llama-gguf.
+//! TOML configuration file support for llama-rs.
 //!
 //! Provides a [`Config`] struct that maps all CLI arguments to a TOML configuration
 //! file, enabling persistent and shareable inference setups.
@@ -13,7 +13,7 @@
 //! # Example TOML
 //!
 //! ```toml
-//! # llama-gguf.toml
+//! # llama-rs.toml
 //!
 //! [model]
 //! path = "/path/to/model.gguf"
@@ -307,9 +307,9 @@ impl Default for EmbedSection {
 
 /// Default config file names to search for (in order).
 pub const DEFAULT_CONFIG_PATHS: &[&str] = &[
-    "llama-gguf.toml",
-    "config/llama-gguf.toml",
-    ".llama-gguf.toml",
+    "llama-rs.toml",
+    "config/llama-rs.toml",
+    ".llama-rs.toml",
 ];
 
 impl Config {
@@ -391,7 +391,7 @@ impl Config {
     /// Load configuration with full precedence chain.
     ///
     /// 1. If `config_path` is provided, load from that file.
-    /// 2. Otherwise, search default locations (`llama-gguf.toml`, etc.).
+    /// 2. Otherwise, search default locations (`llama-rs.toml`, etc.).
     /// 3. Override with environment variables.
     pub fn load(config_path: Option<impl AsRef<Path>>) -> Result<Self, ConfigError> {
         let mut config = Self::default();
@@ -540,7 +540,7 @@ impl Config {
 
 /// Generate an example TOML configuration with all options documented.
 pub fn example_config() -> &'static str {
-    r#"# llama-gguf configuration
+    r#"# llama-rs configuration
 # All values shown are defaults. Uncomment and modify as needed.
 #
 # Precedence: CLI arguments > environment variables > this file > defaults

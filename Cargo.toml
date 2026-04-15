@@ -1,20 +1,20 @@
 [package]
-name = "llama-gguf"
+name = "llama-rs"
 version = "0.14.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Lexmata LLC <jquinn@lexmata.ai>"]
 description = "A high-performance Rust implementation of llama.cpp - LLM inference engine with full GGUF support"
-repository = "https://github.com/Lexmata/llama-gguf"
+repository = "https://github.com/Lexmata/llama-rs"
 keywords = ["llm", "inference", "gguf", "llama", "ai"]
 categories = ["science", "algorithms"]
 
 [lib]
-name = "llama_gguf"
+name = "llama_rs"
 path = "src/lib.rs"
 
 [[bin]]
-name = "llama-gguf"
+name = "llama-rs"
 path = "src/main.rs"
 required-features = ["cli"]
 

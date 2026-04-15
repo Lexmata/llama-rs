@@ -16,12 +16,12 @@
 //!
 //! Start shard servers on worker nodes:
 //! ```bash
-//! llama-gguf shard --port 50051 --gpu
+//! llama-rs shard --port 50051 --gpu
 //! ```
 //!
 //! Run distributed inference from the coordinator:
 //! ```bash
-//! llama-gguf run model.gguf --distributed cluster.toml -p "Hello"
+//! llama-rs run model.gguf --distributed cluster.toml -p "Hello"
 //! ```
 
 pub mod auto_shard;

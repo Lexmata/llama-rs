@@ -2,7 +2,7 @@
 //!
 //! Prints values at each step within layer 0
 
-use llama_gguf::{
+use llama_rs::{
     backend::{Backend, cpu::CpuBackend},
     model::load_llama_model,
     tensor::{DType, Tensor},

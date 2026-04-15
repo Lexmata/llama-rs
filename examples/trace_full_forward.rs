@@ -2,7 +2,7 @@
 //!
 //! This runs token "=" through all layers and shows intermediate stats
 
-use llama_gguf::{
+use llama_rs::{
     backend::{Backend, cpu::CpuBackend},
     model::load_llama_model,
     tensor::{DType, Tensor},
