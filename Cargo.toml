@@ -18,6 +18,10 @@ name = "llama-rs"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "llama-rs-inspect"
+path = "src/bin/gguf_inspect.rs"
+
 [features]
 default = ["cpu", "huggingface", "cli", "client", "onnx", "server"]
 cli = ["dep:clap", "dep:clap_mangen"]

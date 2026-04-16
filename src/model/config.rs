@@ -370,6 +370,50 @@ impl ModelConfig {
             .collect()
     }
 
+    /// Build attention layer configs from a per-layer boolean SWA pattern.
+    ///
+    /// `is_swa[i]` is true if layer `i` uses sliding-window attention, false
+    /// for global attention. This matches the `sliding_window_pattern` array
+    /// stored in Gemma 4 GGUF files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_attention_layer_configs_from_pattern(
+        is_swa: &[bool],
+        sliding_head_dim: usize,
+        sliding_kv_heads: usize,
+        sliding_rope_freq_base: f32,
+        sliding_rope_dims: usize,
+        sliding_window: usize,
+        global_head_dim: usize,
+        global_kv_heads: usize,
+        global_rope_freq_base: f32,
+        global_rope_dims: usize,
+    ) -> Vec<AttentionLayerConfig> {
+        is_swa
+            .iter()
+            .map(|&swa| {
+                if swa {
+                    AttentionLayerConfig {
+                        layer_type: AttentionLayerType::Sliding,
+                        head_dim: sliding_head_dim,
+                        num_kv_heads: sliding_kv_heads,
+                        rope_freq_base: sliding_rope_freq_base,
+                        rope_dims: sliding_rope_dims,
+                        sliding_window,
+                    }
+                } else {
+                    AttentionLayerConfig {
+                        layer_type: AttentionLayerType::Global,
+                        head_dim: global_head_dim,
+                        num_kv_heads: global_kv_heads,
+                        rope_freq_base: global_rope_freq_base,
+                        rope_dims: global_rope_dims,
+                        sliding_window: 0,
+                    }
+                }
+            })
+            .collect()
+    }
+
     /// Build KV source layer mapping for shared KV cache.
     ///
     /// The last `shared_layers` layers all map to the anchor layer
@@ -452,6 +496,22 @@ mod tests {
                 assert_eq!(configs[i].rope_dims, 256);
             }
         }
+    }
+
+    #[test]
+    fn test_attention_layer_configs_from_bool_pattern() {
+        // Gemma 4 E2B actual pattern: true=SWA, false=global, 4:1 repeating over 35 layers
+        let pattern: Vec<bool> = (0..35).map(|i| i % 5 != 4).collect();
+        let configs = ModelConfig::build_attention_layer_configs_from_pattern(
+            &pattern, 256, 1, 10000.0, 256, 512, 512, 1, 1_000_000.0, 512,
+        );
+        assert_eq!(configs.len(), 35);
+        assert_eq!(configs[0].layer_type, AttentionLayerType::Sliding);
+        assert_eq!(configs[0].head_dim, 256);
+        assert_eq!(configs[4].layer_type, AttentionLayerType::Global);
+        assert_eq!(configs[4].head_dim, 512);
+        assert_eq!(configs[4].sliding_window, 0);
+        assert_eq!(configs[34].layer_type, AttentionLayerType::Global);
     }
 
     #[test]

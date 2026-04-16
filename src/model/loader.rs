@@ -300,43 +300,67 @@ impl ModelLoader {
             kv_source_layer: None,
         };
 
-        // Gemma 4: heterogeneous attention layers
+        // Gemma 4: heterogeneous attention layers.
+        //
+        // GGUF convention: unsuffixed keys = global attention, `_swa` = sliding window.
+        // The per-layer pattern is an explicit bool array (sliding_window_pattern),
+        // not a fixed period.
         if architecture.has_heterogeneous_attention() {
+            // Global attention params (the GGUF "default" keys)
+            let global_head_dim = config.head_dim; // key_length = 512
+            let global_kv_heads = config.num_kv_heads; // head_count_kv = 1
+            let global_rope_freq_base = config.rope_config.freq_base; // rope.freq_base = 1e6
+            let global_rope_dims =
+                get_u32(&format!("{}.rope.dimension_count", arch))
+                    .unwrap_or(global_head_dim as u32) as usize;
+
+            // Sliding window attention params (_swa suffix)
+            let swa_head_dim =
+                get_u32(&format!("{}.attention.key_length_swa", arch))
+                    .unwrap_or(global_head_dim as u32) as usize;
+            let swa_kv_heads =
+                get_u32(&format!("{}.attention.head_count_kv_swa", arch))
+                    .unwrap_or(global_kv_heads as u32) as usize;
+            let swa_rope_freq_base =
+                get_f32_or(&format!("{}.rope.freq_base_swa", arch), global_rope_freq_base);
+            let swa_rope_dims =
+                get_u32(&format!("{}.rope.dimension_count_swa", arch))
+                    .unwrap_or(swa_head_dim as u32) as usize;
             let sliding_window = config.sliding_window;
-            let sliding_head_dim = config.head_dim;
-            let sliding_kv_heads = config.num_kv_heads;
-            let sliding_rope_freq_base = config.rope_config.freq_base;
 
-            let global_head_dim = get_u32(&format!("{}.attention.key_length_global", arch))
-                .unwrap_or(sliding_head_dim as u32) as usize;
-            let global_kv_heads =
-                get_u32(&format!("{}.attention.head_count_kv_global", arch))
-                    .unwrap_or(sliding_kv_heads as u32) as usize;
-            let global_rope_freq_base =
-                get_f32_or(&format!("{}.rope.freq_base_global", arch), sliding_rope_freq_base);
-            let partial_rotary_factor =
-                get_f32_or(&format!("{}.rope.partial_rotary_factor", arch), 1.0);
-            let global_rope_dims = (global_head_dim as f32 * partial_rotary_factor) as usize;
+            // Per-layer pattern: bool array where true = SWA, false = global
+            let swa_pattern: Vec<bool> =
+                if let Some(MetadataValue::Array(arr)) =
+                    gguf.data.metadata.get(&format!("{}.attention.sliding_window_pattern", arch))
+                {
+                    arr.values
+                        .iter()
+                        .map(|v| matches!(v, MetadataValue::Bool(true)))
+                        .collect()
+                } else {
+                    // Fallback: 5 SWA + 1 global repeating pattern
+                    (0..config.num_layers)
+                        .map(|i| i % 6 != 5)
+                        .collect()
+                };
 
-            let pattern_period = get_u32(&format!("{}.attention.pattern_period", arch))
-                .unwrap_or(6) as usize;
+            config.attention_layer_configs =
+                Some(ModelConfig::build_attention_layer_configs_from_pattern(
+                    &swa_pattern,
+                    swa_head_dim,
+                    swa_kv_heads,
+                    swa_rope_freq_base,
+                    swa_rope_dims,
+                    sliding_window,
+                    global_head_dim,
+                    global_kv_heads,
+                    global_rope_freq_base,
+                    global_rope_dims,
+                ));
 
-            config.attention_layer_configs = Some(ModelConfig::build_attention_layer_configs(
-                config.num_layers,
-                pattern_period,
-                sliding_head_dim,
-                sliding_kv_heads,
-                sliding_rope_freq_base,
-                sliding_window,
-                global_head_dim,
-                global_kv_heads,
-                global_rope_freq_base,
-                global_rope_dims,
-            ));
-
+            // Shared KV layers
             let shared_layers =
-                get_u32(&format!("{}.attention.key_value_shared_layers", arch)).unwrap_or(0)
-                    as usize;
+                get_u32(&format!("{}.attention.shared_kv_layers", arch)).unwrap_or(0) as usize;
             if shared_layers > 0 {
                 config.kv_source_layer =
                     Some(ModelConfig::build_kv_source_mapping(config.num_layers, shared_layers));
