@@ -251,7 +251,7 @@ impl ModelLoader {
             ActivationType::SiLU
         };
 
-        Ok(ModelConfig {
+        let mut config = ModelConfig {
             vocab_size,
             hidden_size,
             intermediate_size,
@@ -298,7 +298,52 @@ impl ModelLoader {
             has_ffn_gate,
             attention_layer_configs: None,
             kv_source_layer: None,
-        })
+        };
+
+        // Gemma 4: heterogeneous attention layers
+        if architecture.has_heterogeneous_attention() {
+            let sliding_window = config.sliding_window;
+            let sliding_head_dim = config.head_dim;
+            let sliding_kv_heads = config.num_kv_heads;
+            let sliding_rope_freq_base = config.rope_config.freq_base;
+
+            let global_head_dim = get_u32(&format!("{}.attention.key_length_global", arch))
+                .unwrap_or(sliding_head_dim as u32) as usize;
+            let global_kv_heads =
+                get_u32(&format!("{}.attention.head_count_kv_global", arch))
+                    .unwrap_or(sliding_kv_heads as u32) as usize;
+            let global_rope_freq_base =
+                get_f32_or(&format!("{}.rope.freq_base_global", arch), sliding_rope_freq_base);
+            let partial_rotary_factor =
+                get_f32_or(&format!("{}.rope.partial_rotary_factor", arch), 1.0);
+            let global_rope_dims = (global_head_dim as f32 * partial_rotary_factor) as usize;
+
+            let pattern_period = get_u32(&format!("{}.attention.pattern_period", arch))
+                .unwrap_or(6) as usize;
+
+            config.attention_layer_configs = Some(ModelConfig::build_attention_layer_configs(
+                config.num_layers,
+                pattern_period,
+                sliding_head_dim,
+                sliding_kv_heads,
+                sliding_rope_freq_base,
+                sliding_window,
+                global_head_dim,
+                global_kv_heads,
+                global_rope_freq_base,
+                global_rope_dims,
+            ));
+
+            let shared_layers =
+                get_u32(&format!("{}.attention.key_value_shared_layers", arch)).unwrap_or(0)
+                    as usize;
+            if shared_layers > 0 {
+                config.kv_source_layer =
+                    Some(ModelConfig::build_kv_source_mapping(config.num_layers, shared_layers));
+            }
+        }
+
+        Ok(config)
     }
 
     /// Get the model configuration
@@ -695,7 +740,9 @@ impl ModelLoader {
                     self.load_tensor(&format!("{}.ffn_down.weight", prefix))?,
                     None,
                 )?;
-                FfnLayer::Dense(FeedForward::new(w_gate, w_up, w_down))
+                let mut ffn = FeedForward::new(w_gate, w_up, w_down);
+                ffn.use_gelu = self.config.uses_gelu;
+                FfnLayer::Dense(ffn)
             } else {
                 let w_up = Linear::new(
                     up_tensor,
@@ -724,7 +771,9 @@ impl ModelLoader {
                 self.load_tensor(&format!("{}.ffn_down.weight", prefix))?,
                 None,
             )?;
-            FfnLayer::Dense(FeedForward::new(w_gate, w_up, w_down))
+            let mut ffn = FeedForward::new(w_gate, w_up, w_down);
+            ffn.use_gelu = self.config.uses_gelu;
+            FfnLayer::Dense(ffn)
         };
 
         // Post-FFN normalization (Gemma2, Cohere2)
@@ -741,6 +790,13 @@ impl ModelLoader {
                 None
             };
 
+        let rope_freq_base_override = self
+            .config
+            .attention_layer_configs
+            .as_ref()
+            .map(|cfgs| cfgs[layer_idx].rope_freq_base)
+            .unwrap_or(0.0);
+
         Ok(TransformerLayer {
             attn_norm,
             attn_layer,
@@ -750,7 +806,7 @@ impl ModelLoader {
             post_ffn_norm,
             layer_idx,
             use_parallel_residual: self.config.use_parallel_residual,
-            rope_freq_base_override: 0.0,
+            rope_freq_base_override,
         })
     }
 
@@ -796,9 +852,18 @@ impl ModelLoader {
     ) -> ModelResult<Attention> {
         let prefix = format!("blk.{}", layer_idx);
         let use_neox_rope = matches!(self.config.rope_config.rope_type, RopeType::NeoX);
-        let kl = self.config.key_length;
-        let vl = self.config.value_length;
-        let rope_dims = self.config.rope_config.n_dims;
+
+        // Per-layer attention config overrides (Gemma 4 heterogeneous attention)
+        let (num_kv_heads, head_dim, kl, vl, rope_dims) =
+            if let Some(ref layer_configs) = self.config.attention_layer_configs {
+                let lc = &layer_configs[layer_idx];
+                (lc.num_kv_heads, lc.head_dim, lc.head_dim, lc.head_dim, lc.rope_dims)
+            } else {
+                let kl = self.config.key_length;
+                let vl = self.config.value_length;
+                let rope_dims = self.config.rope_config.n_dims;
+                (self.config.num_kv_heads, self.config.head_dim, kl, vl, rope_dims)
+            };
 
         let wq_bias = self.try_load_tensor(&format!("{}.attn_q.bias", prefix));
         let actual_q_out = wq_weight.shape()[1];
@@ -825,8 +890,8 @@ impl ModelLoader {
         let mut attention = Attention::with_kv_dims(
             wq, wk, wv, wo,
             self.config.num_heads,
-            self.config.num_kv_heads,
-            self.config.head_dim,
+            num_kv_heads,
+            head_dim,
             kl, vl, rope_dims,
             use_neox_rope,
             has_attention_gate,
@@ -850,6 +915,14 @@ impl ModelLoader {
         // Qwen3Next uses [nope | rope] layout; all others use [rope | nope]
         if matches!(self.architecture, Architecture::Qwen3Next) {
             attention.set_rope_partial_at_end(true);
+        }
+
+        // Per-layer sliding window (Gemma 4)
+        if let Some(ref layer_configs) = self.config.attention_layer_configs {
+            let lc = &layer_configs[layer_idx];
+            if lc.sliding_window > 0 {
+                attention.set_sliding_window(lc.sliding_window);
+            }
         }
 
         Ok(attention)
@@ -1179,7 +1252,7 @@ impl ModelLoader {
                 gate_proj,
                 up_proj,
                 down_proj,
-                use_gelu: false,
+                use_gelu: self.config.uses_gelu,
             });
         }
 
@@ -1197,7 +1270,7 @@ impl ModelLoader {
                 gate_proj: gate_shexp,
                 up_proj: up_shexp,
                 down_proj: down_shexp,
-                use_gelu: false,
+                use_gelu: self.config.uses_gelu,
             });
         }
 
