@@ -280,6 +280,10 @@ pub struct Attention {
     pub value_length: usize,
     /// Number of RoPE dimensions per head (may be less than key_length)
     pub rope_dims: usize,
+    /// Dimension used in RoPE frequency denominator: freq = 1/base^(2i/rope_freq_dim).
+    /// Usually equals rope_dims. For Gemma 4 global layers, equals full head_dim (512)
+    /// even though only rope_dims (128) dimensions are rotated.
+    pub rope_freq_dim: usize,
     /// Attention scale factor (1 / sqrt(key_length))
     pub scale: f32,
     /// Whether to use NeoX-style RoPE (Qwen2) or normal style (LLaMA)
@@ -297,6 +301,8 @@ pub struct Attention {
     pub rope_partial_at_end: bool,
     /// Sliding window size for local attention (0 = full attention).
     pub sliding_window: usize,
+    /// Apply raw RMS norm to V values (Gemma 4). No learned weights, just normalization.
+    pub normalize_v: bool,
 }
 
 impl Attention {
@@ -336,6 +342,8 @@ impl Attention {
             key_length: head_dim,
             value_length: head_dim,
             rope_dims: head_dim,
+            rope_freq_dim: head_dim,
+            normalize_v: false,
             scale: 1.0 / (head_dim as f32).sqrt(),
             use_neox_rope,
             has_attention_gate: false,
@@ -374,6 +382,8 @@ impl Attention {
             key_length,
             value_length,
             rope_dims,
+            rope_freq_dim: rope_dims,
+            normalize_v: false,
             scale: 1.0 / (key_length as f32).sqrt(),
             use_neox_rope,
             has_attention_gate,
@@ -383,6 +393,12 @@ impl Attention {
             rope_partial_at_end: false,
             sliding_window: 0,
         }
+    }
+
+    /// Set the RoPE frequency computation dimension (denominator in freq formula).
+    /// Used when rope_freq_dim differs from rope_dims (e.g., Gemma 4 global layers).
+    pub fn set_rope_freq_dim(&mut self, dim: usize) {
+        self.rope_freq_dim = dim;
     }
 
     /// Set whether partial RoPE applies to the end of each head (Qwen3Next)
@@ -478,7 +494,7 @@ impl Attention {
         // Reshape for per-head operations
         let mut q_reshaped = q_flat.reshape(vec![self.num_heads, 1, kl])?;
         let mut k_reshaped = k.reshape(vec![self.num_kv_heads, 1, kl])?;
-        let v_reshaped = v.reshape(vec![self.num_kv_heads, 1, vl])?;
+        let mut v_reshaped = v.reshape(vec![self.num_kv_heads, 1, vl])?;
 
         // Per-head QK normalization before RoPE
         if let Some(ref q_norm) = self.q_norm {
@@ -514,61 +530,87 @@ impl Attention {
             }
         }
 
+        // V normalization: raw RMS norm without learned weights (Gemma 4)
+        if self.normalize_v {
+            let v_data = v_reshaped.as_f32_mut()?;
+            let eps = self.q_norm.as_ref().map(|n| n.eps).unwrap_or(1e-6);
+            for h in 0..self.num_kv_heads {
+                let offset = h * vl;
+                let head_slice = &v_data[offset..offset + vl];
+                let ss: f32 = head_slice.iter().map(|x| x * x).sum::<f32>() / vl as f32;
+                let rms_inv = 1.0 / (ss + eps).sqrt();
+                let v_out = &mut v_data[offset..offset + vl];
+                for v in v_out.iter_mut() {
+                    *v *= rms_inv;
+                }
+            }
+        }
+
         // Partial RoPE: rotate only `rope_dims` dimensions per head.
         // Two layouts:
         //   rope_partial_at_end=true  (Qwen3Next): [nope | rope] - rotate LAST dims
         //   rope_partial_at_end=false (Phi-2, etc): [rope | nope] - rotate FIRST dims
+        //
+        // Frequency computation uses `rope_freq_dim` (not `rope_dims`) as the
+        // denominator: freq[i] = 1 / freq_base^(2i / rope_freq_dim).
+        // For most models rope_freq_dim == rope_dims. For Gemma 4 global
+        // layers, rope_freq_dim = 512 (full head_dim) but rope_dims = 128
+        // (only 64 pairs are rotated).
         if self.rope_dims > 0 && self.rope_dims < kl {
             let rope_offset = if self.rope_partial_at_end { kl - self.rope_dims } else { 0 };
-            let q_data = q_reshaped.as_f32()?.to_vec();
-            let k_data = k_reshaped.as_f32()?.to_vec();
+            let freq_dim = self.rope_freq_dim;
+            let half_rope = self.rope_dims / 2;
+            let position = pos as f32 / freq_scale;
 
-            let mut q_rope = vec![0.0f32; self.num_heads * self.rope_dims];
-            let mut k_rope = vec![0.0f32; self.num_kv_heads * self.rope_dims];
-
-            for h in 0..self.num_heads {
-                let src = h * kl + rope_offset;
-                let dst = h * self.rope_dims;
-                q_rope[dst..dst + self.rope_dims]
-                    .copy_from_slice(&q_data[src..src + self.rope_dims]);
-            }
-            for h in 0..self.num_kv_heads {
-                let src = h * kl + rope_offset;
-                let dst = h * self.rope_dims;
-                k_rope[dst..dst + self.rope_dims]
-                    .copy_from_slice(&k_data[src..src + self.rope_dims]);
-            }
-
-            let mut q_rope_t =
-                Tensor::from_f32(&q_rope, vec![self.num_heads, 1, self.rope_dims])?;
-            let mut k_rope_t =
-                Tensor::from_f32(&k_rope, vec![self.num_kv_heads, 1, self.rope_dims])?;
-
-            backend.rope(
-                &mut q_rope_t,
-                &mut k_rope_t,
-                pos,
-                freq_base,
-                freq_scale,
-                self.use_neox_rope,
-            )?;
-
-            let q_rope_out = q_rope_t.as_f32()?;
-            let k_rope_out = k_rope_t.as_f32()?;
             let q_out = q_reshaped.as_f32_mut()?;
             let k_out = k_reshaped.as_f32_mut()?;
 
-            for h in 0..self.num_heads {
-                let dst = h * kl + rope_offset;
-                let src = h * self.rope_dims;
-                q_out[dst..dst + self.rope_dims]
-                    .copy_from_slice(&q_rope_out[src..src + self.rope_dims]);
-            }
-            for h in 0..self.num_kv_heads {
-                let dst = h * kl + rope_offset;
-                let src = h * self.rope_dims;
-                k_out[dst..dst + self.rope_dims]
-                    .copy_from_slice(&k_rope_out[src..src + self.rope_dims]);
+            // Apply RoPE inline with correct freq_dim denominator
+            for i in 0..half_rope {
+                let freq = 1.0 / freq_base.powf((2 * i) as f32 / freq_dim as f32);
+                let theta = position * freq;
+                let cos_t = theta.cos();
+                let sin_t = theta.sin();
+
+                // Q heads
+                for h in 0..self.num_heads {
+                    let base = h * kl + rope_offset;
+                    if self.use_neox_rope {
+                        let idx0 = base + i;
+                        let idx1 = base + i + half_rope;
+                        let x0 = q_out[idx0];
+                        let x1 = q_out[idx1];
+                        q_out[idx0] = x0 * cos_t - x1 * sin_t;
+                        q_out[idx1] = x0 * sin_t + x1 * cos_t;
+                    } else {
+                        let idx0 = base + 2 * i;
+                        let idx1 = base + 2 * i + 1;
+                        let x0 = q_out[idx0];
+                        let x1 = q_out[idx1];
+                        q_out[idx0] = x0 * cos_t - x1 * sin_t;
+                        q_out[idx1] = x0 * sin_t + x1 * cos_t;
+                    }
+                }
+
+                // K heads
+                for h in 0..self.num_kv_heads {
+                    let base = h * kl + rope_offset;
+                    if self.use_neox_rope {
+                        let idx0 = base + i;
+                        let idx1 = base + i + half_rope;
+                        let x0 = k_out[idx0];
+                        let x1 = k_out[idx1];
+                        k_out[idx0] = x0 * cos_t - x1 * sin_t;
+                        k_out[idx1] = x0 * sin_t + x1 * cos_t;
+                    } else {
+                        let idx0 = base + 2 * i;
+                        let idx1 = base + 2 * i + 1;
+                        let x0 = k_out[idx0];
+                        let x1 = k_out[idx1];
+                        k_out[idx0] = x0 * cos_t - x1 * sin_t;
+                        k_out[idx1] = x0 * sin_t + x1 * cos_t;
+                    }
+                }
             }
         } else {
             // Standard: RoPE on all dimensions

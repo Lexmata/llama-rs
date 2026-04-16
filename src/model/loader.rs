@@ -1036,12 +1036,19 @@ impl ModelLoader {
             attention.set_rope_partial_at_end(true);
         }
 
-        // Per-layer sliding window (Gemma 4)
+        // Per-layer sliding window, RoPE freq dim, V norm, attn scale (Gemma 4)
         if let Some(ref layer_configs) = self.config.attention_layer_configs {
             let lc = &layer_configs[layer_idx];
             if lc.sliding_window > 0 {
                 attention.set_sliding_window(lc.sliding_window);
             }
+            if lc.rope_dims < lc.head_dim {
+                attention.set_rope_freq_dim(lc.head_dim);
+            }
+            // Gemma 4: raw RMS norm on V values (no learned weights)
+            attention.normalize_v = true;
+            // Gemma 4: attention scale = 1.0 (QK norm handles scaling)
+            attention.scale = 1.0;
         }
 
         Ok(attention)
