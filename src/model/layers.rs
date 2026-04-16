@@ -611,9 +611,10 @@ impl Attention {
         let kv_len = pos + 1;
         let mut attn_out = Tensor::zeros(vec![self.num_heads, 1, vl], DType::F32);
 
-        if self.attn_logit_softcap > 0.0 {
-            // Custom attention with logit softcapping (Gemma2)
-            // score = cap * tanh(score / cap) before softmax
+        if self.attn_logit_softcap > 0.0 || self.sliding_window > 0 {
+            // Manual attention loop: required for logit softcapping (Gemma2)
+            // and/or sliding window masking (Gemma4). The fast
+            // backend.attention_cached path doesn't support either.
             let cap = self.attn_logit_softcap;
             let num_queries_per_kv = self.num_heads / self.num_kv_heads;
             let max_seq_len = k_cache.shape()[1];
@@ -636,7 +637,6 @@ impl Attention {
                 let v_base = kv_head * v_head_stride;
 
                 for (kv_pos, score) in scores.iter_mut().enumerate() {
-                    // Causal mask: only attend to positions <= current
                     if kv_pos > pos
                         || (self.sliding_window > 0 && pos - kv_pos > self.sliding_window)
                     {
@@ -682,10 +682,6 @@ impl Attention {
                 }
             }
         } else {
-            assert!(
-                self.sliding_window == 0,
-                "Sliding window requires softcap attention path"
-            );
             backend.attention_cached(
                 &q_reshaped,
                 k_cache,
@@ -1058,6 +1054,14 @@ pub struct TransformerLayer {
     pub use_parallel_residual: bool,
     /// Per-layer RoPE freq_base override (0.0 = use model-global config).
     pub rope_freq_base_override: f32,
+    /// Per-layer input gate projection (Gemma 4 PLIE): hidden_size -> n_epl
+    pub plie_inp_gate: Option<Linear>,
+    /// Per-layer output projection (Gemma 4 PLIE): n_epl -> hidden_size
+    pub plie_proj: Option<Linear>,
+    /// Per-layer post-PLIE normalization (RMS norm over hidden_size)
+    pub plie_post_norm: Option<RMSNorm>,
+    /// Per-layer output scale (scalar, Gemma 4 PLIE)
+    pub layer_output_scale: Option<f32>,
 }
 
 impl TransformerLayer {
@@ -1103,6 +1107,7 @@ impl TransformerLayer {
 
     /// Forward pass with residual connections.
     /// `recurrent_state` is used only for DeltaNet layers.
+    /// `per_layer_input` is the PLIE signal for this layer (Gemma 4 only).
     ///
     /// Uses in-place residual accumulation to avoid allocating separate
     /// tensors for `h` and the final output — saves 3 tensor allocations
@@ -1118,6 +1123,7 @@ impl TransformerLayer {
         freq_scale: f32,
         backend: &dyn Backend,
         recurrent_state: Option<&mut super::deltanet::RecurrentLayerState>,
+        per_layer_input: Option<&[f32]>,
     ) -> ModelResult<Tensor> {
         let hidden_size = x.shape().last().copied().unwrap_or(0);
 
@@ -1275,8 +1281,82 @@ impl TransformerLayer {
                 }
             }
 
+            // Gemma 4 PLIE: gated per-layer input embedding applied after FFN residual
+            if let (
+                Some(inp_gate),
+                Some(proj),
+                Some(post_norm),
+                Some(scale),
+                Some(pl_input),
+            ) = (
+                &self.plie_inp_gate,
+                &self.plie_proj,
+                &self.plie_post_norm,
+                self.layer_output_scale,
+                per_layer_input,
+            ) {
+                Self::apply_plie(&mut ffn_out, inp_gate, proj, post_norm, scale, pl_input, hidden_size, backend)?;
+            }
+
             Ok(ffn_out)
         }
+    }
+
+    /// Apply the PLIE (Per-Layer Input Embedding) block.
+    ///
+    /// This is the Gemma 4 per-layer gating mechanism:
+    ///   1. Gate: project hidden down to n_epl dims + GELU activation
+    ///   2. Element-wise multiply with per-layer embedding signal
+    ///   3. Project back up to hidden_size
+    ///   4. RMS normalize the projection
+    ///   5. Residual add + scalar scale
+    #[allow(clippy::too_many_arguments)]
+    fn apply_plie(
+        cur: &mut Tensor,
+        inp_gate: &Linear,
+        proj: &Linear,
+        post_norm: &RMSNorm,
+        scale: f32,
+        pl_input: &[f32],
+        hidden_size: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<()> {
+        let n_epl = inp_gate.out_features;
+
+        // 1. Gate: project down + GELU-tanh activation
+        let mut gated = Tensor::zeros(vec![n_epl], DType::F32);
+        inp_gate.forward(cur, &mut gated, backend)?;
+        {
+            let gated_data = gated.as_f32_mut()?;
+            for v in gated_data.iter_mut() {
+                let x = *v;
+                *v = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
+            }
+
+            // 2. Element-wise multiply with per-layer embedding
+            for (g, &p) in gated_data.iter_mut().zip(pl_input.iter()) {
+                *g *= p;
+            }
+        }
+
+        // 3. Project back up to hidden_size
+        let mut plie_out = Tensor::zeros(vec![hidden_size], DType::F32);
+        proj.forward(&gated, &mut plie_out, backend)?;
+
+        // 4. RMS normalize
+        let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
+        post_norm.forward(&plie_out, &mut normed, backend)?;
+
+        // 5. Residual + scale: cur = (cur + normed) * scale
+        {
+            let cur_data = cur.as_f32_mut()?;
+            let normed_data = normed.as_f32()?;
+            for (c, &n) in cur_data.iter_mut().zip(normed_data.iter()) {
+                *c = (*c + n) * scale;
+            }
+        }
+
+        Ok(())
     }
 
     /// Forward pass with TurboQuant KV cache instead of f32 tensors.
@@ -1295,6 +1375,7 @@ impl TransformerLayer {
         freq_scale: f32,
         backend: &dyn Backend,
         recurrent_state: Option<&mut super::deltanet::RecurrentLayerState>,
+        per_layer_input: Option<&[f32]>,
     ) -> ModelResult<Tensor> {
         let hidden_size = x.shape().last().copied().unwrap_or(0);
 
@@ -1421,6 +1502,24 @@ impl TransformerLayer {
                     *f += hv;
                 }
             }
+
+            // Gemma 4 PLIE: gated per-layer input embedding applied after FFN residual
+            if let (
+                Some(inp_gate),
+                Some(proj),
+                Some(post_norm),
+                Some(scale),
+                Some(pl_input),
+            ) = (
+                &self.plie_inp_gate,
+                &self.plie_proj,
+                &self.plie_post_norm,
+                self.layer_output_scale,
+                per_layer_input,
+            ) {
+                Self::apply_plie(&mut ffn_out, inp_gate, proj, post_norm, scale, pl_input, hidden_size, backend)?;
+            }
+
             Ok(ffn_out)
         }
     }

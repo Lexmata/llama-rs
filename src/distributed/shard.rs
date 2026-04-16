@@ -219,6 +219,11 @@ fn build_layer_from_tensors(
         post_ffn_norm: None,
         layer_idx,
         use_parallel_residual: false,
+        rope_freq_base_override: 0.0,
+        plie_inp_gate: None,
+        plie_proj: None,
+        plie_post_norm: None,
+        layer_output_scale: None,
     })
 }
 
@@ -422,6 +427,7 @@ impl ShardService for ShardServer {
                     freq_scale,
                     backend.as_ref(),
                     None,
+                    None, // PLIE not supported in distributed shard path
                 )
                 .map_err(|e| {
                     Status::internal(format!(

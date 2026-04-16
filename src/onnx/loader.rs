@@ -163,6 +163,10 @@ impl OnnxModelLoader {
             norm,
             output,
             self.architecture,
+            None, // PLIE not supported via ONNX
+            None,
+            None,
+            0,
         )?;
 
         Ok(model)
@@ -248,6 +252,10 @@ impl OnnxModelLoader {
             layer_idx,
             use_parallel_residual: false,
             rope_freq_base_override: 0.0,
+            plie_inp_gate: None,
+            plie_proj: None,
+            plie_post_norm: None,
+            layer_output_scale: None,
         })
     }
 

@@ -425,6 +425,32 @@ impl ModelLoader {
                 Linear::new(output_weight, output_bias)?
             };
 
+        // Gemma 4 PLIE: load shared per-layer embedding tensors
+        let per_layer_token_embd = self.try_load_tensor("per_layer_token_embd.weight");
+        let per_layer_model_proj = self
+            .try_load_tensor("per_layer_model_proj.weight")
+            .map(|w| Linear::new(w, None))
+            .transpose()?;
+        let per_layer_proj_norm = self
+            .try_load_tensor("per_layer_proj_norm.weight")
+            .map(|w| RMSNorm::new(w, self.config.norm_eps))
+            .transpose()?;
+
+        // Determine n_epl from per_layer_proj_norm dimension (256 for Gemma 4)
+        let n_epl = per_layer_proj_norm
+            .as_ref()
+            .map(|n| n.hidden_size)
+            .unwrap_or(0);
+
+        if n_epl > 0 {
+            tracing::info!(
+                "Gemma 4 PLIE active: n_epl={}, n_layers={}, total_pl_dim={}",
+                n_epl,
+                self.config.num_layers,
+                n_epl * self.config.num_layers
+            );
+        }
+
         LlamaModel::new(
             self.config,
             token_embedding,
@@ -432,6 +458,10 @@ impl ModelLoader {
             norm,
             output,
             self.architecture,
+            per_layer_token_embd,
+            per_layer_model_proj,
+            per_layer_proj_norm,
+            n_epl,
         )
     }
 
@@ -821,6 +851,36 @@ impl ModelLoader {
             .map(|cfgs| cfgs[layer_idx].rope_freq_base)
             .unwrap_or(0.0);
 
+        // Gemma 4 PLIE per-layer tensors
+        let plie_inp_gate = self
+            .try_load_tensor(&format!("{}.inp_gate.weight", prefix))
+            .map(|w| Linear::new(w, None))
+            .transpose()?;
+        let plie_proj = self
+            .try_load_tensor(&format!("{}.proj.weight", prefix))
+            .map(|w| Linear::new(w, None))
+            .transpose()?;
+        let plie_post_norm = self
+            .try_load_tensor(&format!("{}.post_norm.weight", prefix))
+            .map(|w| RMSNorm::new(w, self.config.norm_eps))
+            .transpose()?;
+        let layer_output_scale = self
+            .try_load_tensor(&format!("{}.layer_output_scale.weight", prefix))
+            .and_then(|t| {
+                if t.dtype() == crate::tensor::DType::F32 {
+                    t.as_f32().ok().map(|d| d[0])
+                } else {
+                    // BF16 scalar — convert manually
+                    let raw = t.data();
+                    if raw.len() >= 2 {
+                        let bits = u16::from_le_bytes([raw[0], raw[1]]);
+                        Some(f32::from_bits((bits as u32) << 16))
+                    } else {
+                        None
+                    }
+                }
+            });
+
         Ok(TransformerLayer {
             attn_norm,
             attn_layer,
@@ -831,6 +891,10 @@ impl ModelLoader {
             layer_idx,
             use_parallel_residual: self.config.use_parallel_residual,
             rope_freq_base_override,
+            plie_inp_gate,
+            plie_proj,
+            plie_post_norm,
+            layer_output_scale,
         })
     }
 
