@@ -310,9 +310,22 @@ impl ModelLoader {
             let global_head_dim = config.head_dim; // key_length = 512
             let global_kv_heads = config.num_kv_heads; // head_count_kv = 1
             let global_rope_freq_base = config.rope_config.freq_base; // rope.freq_base = 1e6
-            let global_rope_dims =
+            // Global RoPE dims: the GGUF dimension_count may report the full head_dim
+            // (e.g., 512), but Gemma 4 uses rope_freqs.weight to mask out dimensions.
+            // Entries with value ~1.0 are active; entries with 1e30 are frozen.
+            // Count active pairs to get the actual rotated dimension count.
+            // Global RoPE dims: the GGUF dimension_count may report the full head_dim
+            // (e.g., 512), but Gemma 4 uses rope_freqs.weight to mask out dimensions.
+            // Entries with value ~1.0 are active; entries with 1e30 are frozen.
+            // Count active pairs to get the actual rotated dimension count.
+            let global_rope_dims = if let Some(data) = gguf.tensor_data("rope_freqs.weight") {
+                let floats: &[f32] = bytemuck::cast_slice(data);
+                let active_pairs = floats.iter().filter(|&&v| v < 1e10).count();
+                active_pairs * 2
+            } else {
                 get_u32(&format!("{}.rope.dimension_count", arch))
-                    .unwrap_or(global_head_dim as u32) as usize;
+                    .unwrap_or(global_head_dim as u32) as usize
+            };
 
             // Sliding window attention params (_swa suffix)
             let swa_head_dim =
@@ -359,12 +372,12 @@ impl ModelLoader {
                 ));
 
             // Shared KV layers
-            let shared_layers =
+            // TODO: KV sharing requires all sharing layers to have the same
+            // head_dim as the anchor. Gemma 4 mixes SWA (256) and global (512)
+            // in the shared tail, so naive slot sharing corrupts cache data.
+            // Disabled until the correct sharing semantics are implemented.
+            let _shared_layers =
                 get_u32(&format!("{}.attention.shared_kv_layers", arch)).unwrap_or(0) as usize;
-            if shared_layers > 0 {
-                config.kv_source_layer =
-                    Some(ModelConfig::build_kv_source_mapping(config.num_layers, shared_layers));
-            }
         }
 
         Ok(config)
@@ -429,7 +442,25 @@ impl ModelLoader {
         let per_layer_token_embd = self.try_load_tensor("per_layer_token_embd.weight");
         let per_layer_model_proj = self
             .try_load_tensor("per_layer_model_proj.weight")
-            .map(|w| Linear::new(w, None))
+            .map(|w| {
+                // This tensor is often BF16; dequantize to F32 at load time
+                if w.dtype() != DType::F32 {
+                    let backend = crate::backend::default_backend();
+                    let mut deq = Tensor::zeros(vec![w.numel()], DType::F32);
+                    backend
+                        .dequantize(&w, &mut deq)
+                        .map_err(|e| {
+                            ModelError::ConfigError(format!(
+                                "Failed to dequantize per_layer_model_proj: {e}"
+                            ))
+                        })?;
+                    let shape = w.shape().to_vec();
+                    let deq = deq.reshape(shape)?;
+                    Linear::new(deq, None)
+                } else {
+                    Linear::new(w, None)
+                }
+            })
             .transpose()?;
         let per_layer_proj_norm = self
             .try_load_tensor("per_layer_proj_norm.weight")

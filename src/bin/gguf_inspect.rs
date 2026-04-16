@@ -22,6 +22,10 @@ struct Cli {
     /// Maximum number of array elements to expand inline (0 = always collapse)
     #[arg(long, default_value_t = 64)]
     array_limit: usize,
+
+    /// Dump raw F32 values of a specific tensor (by name)
+    #[arg(long)]
+    dump_tensor: Option<String>,
 }
 
 fn format_value(val: &MetadataValue, array_limit: usize) -> String {
@@ -86,6 +90,35 @@ fn main() {
         }
         let val = &gguf.data.metadata[key.as_str()];
         println!("  {key} = {}", format_value(val, cli.array_limit));
+    }
+
+    if let Some(ref name) = cli.dump_tensor {
+        if let Some(info) = gguf.data.get_tensor(name) {
+            let dims: Vec<String> = info.dims.iter().map(|d| d.to_string()).collect();
+            println!();
+            println!(
+                "--- Tensor: {} {:?} [{}] ---",
+                info.name,
+                info.dtype,
+                dims.join(", ")
+            );
+            if let Some(data) = gguf.tensor_data(name) {
+                if info.dtype == llama_rs::gguf::GgmlType::F32 {
+                    let floats: &[f32] = bytemuck::cast_slice(data);
+                    let n = floats.len().min(512);
+                    for (i, &v) in floats[..n].iter().enumerate() {
+                        println!("  [{i:>4}] {v:.8}");
+                    }
+                    if floats.len() > n {
+                        println!("  ... ({} more values)", floats.len() - n);
+                    }
+                } else {
+                    println!("  (dtype {:?}, {} bytes — F32 dump not available)", info.dtype, data.len());
+                }
+            }
+        } else {
+            eprintln!("Tensor '{}' not found", name);
+        }
     }
 
     if cli.tensors {
