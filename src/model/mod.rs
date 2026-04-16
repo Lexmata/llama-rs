@@ -76,6 +76,8 @@ pub struct KVCache {
     pub head_dim: usize,
     /// Number of layers
     pub num_layers: usize,
+    /// Maps layer index to physical KV cache slot (identity by default).
+    pub kv_source_layer: Vec<usize>,
 }
 
 impl KVCache {
@@ -104,6 +106,62 @@ impl KVCache {
             num_kv_heads,
             head_dim,
             num_layers,
+            kv_source_layer: (0..num_layers).collect(),
+        }
+    }
+
+    /// Create a KV cache with per-layer dimensions and optional KV sharing.
+    pub fn new_heterogeneous(
+        layer_configs: &[AttentionLayerConfig],
+        max_seq_len: usize,
+        kv_source_layer: Vec<usize>,
+    ) -> Self {
+        use crate::tensor::DType;
+
+        let num_layers = layer_configs.len();
+
+        // Only allocate cache for layers that own their slot (kv_source_layer[i] == i).
+        // Shared layers will index into another layer's cache.
+        let k_cache: Vec<Tensor> = (0..num_layers)
+            .map(|i| {
+                if kv_source_layer[i] == i {
+                    let cfg = &layer_configs[i];
+                    Tensor::zeros(
+                        vec![cfg.num_kv_heads, max_seq_len, cfg.head_dim],
+                        DType::F32,
+                    )
+                } else {
+                    // Placeholder — this layer uses another layer's cache
+                    Tensor::zeros(vec![0], DType::F32)
+                }
+            })
+            .collect();
+
+        let v_cache: Vec<Tensor> = (0..num_layers)
+            .map(|i| {
+                if kv_source_layer[i] == i {
+                    let cfg = &layer_configs[i];
+                    Tensor::zeros(
+                        vec![cfg.num_kv_heads, max_seq_len, cfg.head_dim],
+                        DType::F32,
+                    )
+                } else {
+                    Tensor::zeros(vec![0], DType::F32)
+                }
+            })
+            .collect();
+
+        // Use first layer's config as the default for methods that need uniform params
+        let first = &layer_configs[0];
+        Self {
+            k_cache,
+            v_cache,
+            seq_len: 0,
+            max_seq_len,
+            num_kv_heads: first.num_kv_heads,
+            head_dim: first.head_dim,
+            num_layers,
+            kv_source_layer,
         }
     }
 
@@ -232,16 +290,28 @@ pub struct InferenceContext {
     pub tq_cache: Option<TurboQuantKVCache>,
 }
 
+fn build_kv_cache(config: &ModelConfig) -> KVCache {
+    if let Some(ref layer_configs) = config.attention_layer_configs {
+        let kv_mapping = config
+            .kv_source_layer
+            .clone()
+            .unwrap_or_else(|| (0..config.num_layers).collect());
+        KVCache::new_heterogeneous(layer_configs, config.max_seq_len, kv_mapping)
+    } else {
+        KVCache::new(
+            config.num_layers,
+            config.num_kv_heads,
+            config.max_seq_len,
+            config.key_length,
+        )
+    }
+}
+
 impl InferenceContext {
     /// Create a new inference context
     pub fn new(config: &ModelConfig, backend: Arc<dyn Backend>) -> Self {
         Self {
-            kv_cache: KVCache::new(
-                config.num_layers,
-                config.num_kv_heads,
-                config.max_seq_len,
-                config.key_length,
-            ),
+            kv_cache: build_kv_cache(config),
             backend,
             position: 0,
             recurrent_state: None,
@@ -268,12 +338,7 @@ impl InferenceContext {
             });
 
         Self {
-            kv_cache: KVCache::new(
-                config.num_layers,
-                config.num_kv_heads,
-                config.max_seq_len,
-                config.key_length,
-            ),
+            kv_cache: build_kv_cache(config),
             backend,
             position: 0,
             recurrent_state: None,
@@ -290,12 +355,7 @@ impl InferenceContext {
         rc: &RecurrentConfig,
     ) -> Self {
         Self {
-            kv_cache: KVCache::new(
-                config.num_layers,
-                config.num_kv_heads,
-                config.max_seq_len,
-                config.key_length,
-            ),
+            kv_cache: build_kv_cache(config),
             backend,
             position: 0,
             recurrent_state: Some(RecurrentState::new(
@@ -406,5 +466,58 @@ mod tests {
             let parsed: KVCacheType = serde_json::from_str(&json).unwrap();
             assert_eq!(*ty, parsed);
         }
+    }
+
+    #[test]
+    fn test_kv_cache_heterogeneous() {
+        use crate::model::config::{AttentionLayerConfig, AttentionLayerType};
+
+        let configs = vec![
+            AttentionLayerConfig {
+                layer_type: AttentionLayerType::Sliding,
+                head_dim: 256,
+                num_kv_heads: 4,
+                rope_freq_base: 10000.0,
+                rope_dims: 256,
+                sliding_window: 1024,
+            },
+            AttentionLayerConfig {
+                layer_type: AttentionLayerType::Global,
+                head_dim: 512,
+                num_kv_heads: 2,
+                rope_freq_base: 1_000_000.0,
+                rope_dims: 128,
+                sliding_window: 0,
+            },
+        ];
+        let mapping = vec![0, 1];
+        let cache = super::KVCache::new_heterogeneous(&configs, 128, mapping);
+
+        assert_eq!(cache.k_cache[0].shape(), &[4, 128, 256]);
+        assert_eq!(cache.v_cache[0].shape(), &[4, 128, 256]);
+        assert_eq!(cache.k_cache[1].shape(), &[2, 128, 512]);
+        assert_eq!(cache.v_cache[1].shape(), &[2, 128, 512]);
+    }
+
+    #[test]
+    fn test_kv_cache_shared_layers() {
+        use crate::model::config::{AttentionLayerConfig, AttentionLayerType};
+
+        let cfg = AttentionLayerConfig {
+            layer_type: AttentionLayerType::Sliding,
+            head_dim: 128,
+            num_kv_heads: 4,
+            rope_freq_base: 10000.0,
+            rope_dims: 128,
+            sliding_window: 1024,
+        };
+        let configs = vec![cfg.clone(), cfg.clone(), cfg.clone()];
+        let mapping = vec![0, 1, 0];
+        let cache = super::KVCache::new_heterogeneous(&configs, 64, mapping);
+
+        assert_eq!(cache.k_cache[0].shape(), &[4, 64, 128]);
+        assert_eq!(cache.k_cache[1].shape(), &[4, 64, 128]);
+        assert_eq!(cache.k_cache[2].shape(), &[0]);
+        assert_eq!(cache.kv_source_layer[2], 0);
     }
 }
