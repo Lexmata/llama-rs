@@ -750,6 +750,7 @@ impl ModelLoader {
             post_ffn_norm,
             layer_idx,
             use_parallel_residual: self.config.use_parallel_residual,
+            rope_freq_base_override: 0.0,
         })
     }
 

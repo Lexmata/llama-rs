@@ -295,6 +295,8 @@ pub struct Attention {
     /// If true, partial RoPE applies to the LAST rope_dims per head [nope|rope].
     /// If false (default), partial RoPE applies to the FIRST rope_dims [rope|nope].
     pub rope_partial_at_end: bool,
+    /// Sliding window size for local attention (0 = full attention).
+    pub sliding_window: usize,
 }
 
 impl Attention {
@@ -341,6 +343,7 @@ impl Attention {
             k_norm: None,
             attn_logit_softcap: 0.0,
             rope_partial_at_end: false,
+            sliding_window: 0,
         }
     }
 
@@ -378,6 +381,7 @@ impl Attention {
             k_norm: None,
             attn_logit_softcap: 0.0,
             rope_partial_at_end: false,
+            sliding_window: 0,
         }
     }
 
@@ -395,6 +399,10 @@ impl Attention {
     /// Set attention logit softcap (Gemma2: 50.0, 0.0 = disabled)
     pub fn set_attn_logit_softcap(&mut self, cap: f32) {
         self.attn_logit_softcap = cap;
+    }
+
+    pub fn set_sliding_window(&mut self, window: usize) {
+        self.sliding_window = window;
     }
 
     /// Forward pass with KV cache
@@ -629,7 +637,9 @@ impl Attention {
 
                 for (kv_pos, score) in scores.iter_mut().enumerate() {
                     // Causal mask: only attend to positions <= current
-                    if kv_pos > pos {
+                    if kv_pos > pos
+                        || (self.sliding_window > 0 && pos - kv_pos > self.sliding_window)
+                    {
                         *score = f32::NEG_INFINITY;
                         continue;
                     }
@@ -672,6 +682,10 @@ impl Attention {
                 }
             }
         } else {
+            debug_assert!(
+                self.sliding_window == 0,
+                "Sliding window requires softcap attention path"
+            );
             backend.attention_cached(
                 &q_reshaped,
                 k_cache,
@@ -1042,6 +1056,8 @@ pub struct TransformerLayer {
     /// Whether to use parallel residual (GPT-NeoX, GPT-J, StableLM):
     /// h = x + attn(norm(x)) + ffn(norm(x))
     pub use_parallel_residual: bool,
+    /// Per-layer RoPE freq_base override (0.0 = use model-global config).
+    pub rope_freq_base_override: f32,
 }
 
 impl TransformerLayer {
@@ -1104,6 +1120,12 @@ impl TransformerLayer {
         recurrent_state: Option<&mut super::deltanet::RecurrentLayerState>,
     ) -> ModelResult<Tensor> {
         let hidden_size = x.shape().last().copied().unwrap_or(0);
+
+        let freq_base = if self.rope_freq_base_override > 0.0 {
+            self.rope_freq_base_override
+        } else {
+            freq_base
+        };
 
         let mut norm_out = Tensor::zeros(x.shape().to_vec(), DType::F32);
         self.attn_norm.forward(x, &mut norm_out, backend)?;

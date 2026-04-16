@@ -332,10 +332,11 @@ impl Model for LlamaModel {
                     .as_mut()
                     .and_then(|rs| rs.states[layer_idx].as_mut());
 
+                let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
                 *hidden = layer.forward(
                     hidden,
-                    &mut ctx.kv_cache.k_cache[layer_idx],
-                    &mut ctx.kv_cache.v_cache[layer_idx],
+                    &mut ctx.kv_cache.k_cache[kv_slot],
+                    &mut ctx.kv_cache.v_cache[kv_slot],
                     current_pos,
                     self.config.rope_config.freq_base,
                     self.config.rope_config.freq_scale,

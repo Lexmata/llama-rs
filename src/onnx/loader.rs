@@ -247,6 +247,7 @@ impl OnnxModelLoader {
             post_ffn_norm: None,
             layer_idx,
             use_parallel_residual: false,
+            rope_freq_base_override: 0.0,
         })
     }
 
