@@ -884,6 +884,8 @@ pub struct FeedForward {
     pub hidden_size: usize,
     /// Intermediate dimension
     pub intermediate_size: usize,
+    /// Use GELU-tanh activation instead of SiLU
+    pub use_gelu: bool,
 }
 
 impl FeedForward {
@@ -898,6 +900,7 @@ impl FeedForward {
             w_down,
             hidden_size,
             intermediate_size,
+            use_gelu: false,
         }
     }
 
@@ -920,7 +923,17 @@ impl FeedForward {
         {
             let gate_data = gate.as_f32_mut()?;
             let up_data = up.as_f32()?;
-            crate::backend::cpu::simd::silu_mul_inplace(gate_data, up_data);
+            if self.use_gelu {
+                // GELU-tanh: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+                for (g, u) in gate_data.iter_mut().zip(up_data.iter()) {
+                    let x = *g;
+                    *g = 0.5 * x
+                        * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())
+                        * u;
+                }
+            } else {
+                crate::backend::cpu::simd::silu_mul_inplace(gate_data, up_data);
+            }
         }
 
         self.w_down.forward(&gate, out, backend)?;

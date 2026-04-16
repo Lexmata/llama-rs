@@ -1178,6 +1178,7 @@ impl ModelLoader {
                 gate_proj,
                 up_proj,
                 down_proj,
+                use_gelu: false,
             });
         }
 
@@ -1195,6 +1196,7 @@ impl ModelLoader {
                 gate_proj: gate_shexp,
                 up_proj: up_shexp,
                 down_proj: down_shexp,
+                use_gelu: false,
             });
         }
 
