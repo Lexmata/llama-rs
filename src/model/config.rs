@@ -56,6 +56,33 @@ pub enum RopeScalingType {
     DynamicNtk,
 }
 
+/// Attention layer type for architectures with heterogeneous attention
+/// (e.g., Gemma 4's 5:1 sliding/global pattern).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttentionLayerType {
+    /// Sliding-window attention with local context.
+    Sliding,
+    /// Full global attention over the entire sequence.
+    Global,
+}
+
+/// Per-layer attention configuration for heterogeneous architectures.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionLayerConfig {
+    /// Whether this layer uses sliding or global attention.
+    pub layer_type: AttentionLayerType,
+    /// Per-head dimension for this layer's K/Q projections.
+    pub head_dim: usize,
+    /// Number of KV heads for this layer.
+    pub num_kv_heads: usize,
+    /// RoPE frequency base for this layer.
+    pub rope_freq_base: f32,
+    /// Number of head dimensions to apply RoPE to.
+    pub rope_dims: usize,
+    /// Sliding window size (0 = full attention).
+    pub sliding_window: usize,
+}
+
 /// Full model configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -123,6 +150,12 @@ pub struct ModelConfig {
     pub uses_gelu: bool,
     /// Whether this architecture has a gate projection in FFN
     pub has_ffn_gate: bool,
+    /// Per-layer attention configs for architectures with heterogeneous
+    /// attention (e.g., Gemma 4). None means all layers use uniform config.
+    pub attention_layer_configs: Option<Vec<AttentionLayerConfig>>,
+    /// Maps layer index to physical KV cache slot. Identity by default.
+    /// For KV shared layers, multiple indices map to the same slot.
+    pub kv_source_layer: Option<Vec<usize>>,
 }
 
 impl Default for ModelConfig {
@@ -160,6 +193,8 @@ impl Default for ModelConfig {
             uses_layer_norm: false,
             uses_gelu: false,
             has_ffn_gate: true,
+            attention_layer_configs: None,
+            kv_source_layer: None,
         }
     }
 }
@@ -217,6 +252,8 @@ impl ModelConfig {
             uses_layer_norm: false,
             uses_gelu: false,
             has_ffn_gate: true,
+            attention_layer_configs: None,
+            kv_source_layer: None,
         }
     }
 
@@ -277,6 +314,8 @@ impl ModelConfig {
             uses_layer_norm: false,
             uses_gelu: false,
             has_ffn_gate: true,
+            attention_layer_configs: None,
+            kv_source_layer: None,
         }
     }
 
@@ -288,6 +327,65 @@ impl ModelConfig {
     /// Get the number of query heads per KV head
     pub fn num_queries_per_kv(&self) -> usize {
         self.num_heads / self.num_kv_heads
+    }
+
+    /// Build attention layer configs for a sliding/global pattern.
+    ///
+    /// `pattern_period` layers form one cycle, where the last layer is Global
+    /// and the rest are Sliding. E.g., period=6 gives 5 sliding + 1 global.
+    pub fn build_attention_layer_configs(
+        num_layers: usize,
+        pattern_period: usize,
+        sliding_head_dim: usize,
+        sliding_kv_heads: usize,
+        sliding_rope_freq_base: f32,
+        sliding_window: usize,
+        global_head_dim: usize,
+        global_kv_heads: usize,
+        global_rope_freq_base: f32,
+        global_rope_dims: usize,
+    ) -> Vec<AttentionLayerConfig> {
+        (0..num_layers)
+            .map(|i| {
+                if i % pattern_period == pattern_period - 1 {
+                    AttentionLayerConfig {
+                        layer_type: AttentionLayerType::Global,
+                        head_dim: global_head_dim,
+                        num_kv_heads: global_kv_heads,
+                        rope_freq_base: global_rope_freq_base,
+                        rope_dims: global_rope_dims,
+                        sliding_window: 0,
+                    }
+                } else {
+                    AttentionLayerConfig {
+                        layer_type: AttentionLayerType::Sliding,
+                        head_dim: sliding_head_dim,
+                        num_kv_heads: sliding_kv_heads,
+                        rope_freq_base: sliding_rope_freq_base,
+                        rope_dims: sliding_head_dim,
+                        sliding_window,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Build KV source layer mapping for shared KV cache.
+    ///
+    /// The last `shared_layers` layers all map to the anchor layer
+    /// (the layer just before the shared block). Layers before the
+    /// shared block map to themselves.
+    pub fn build_kv_source_mapping(
+        num_layers: usize,
+        shared_layers: usize,
+    ) -> Vec<usize> {
+        if shared_layers == 0 || shared_layers >= num_layers {
+            return (0..num_layers).collect();
+        }
+        let anchor = num_layers - shared_layers - 1;
+        (0..num_layers)
+            .map(|i| if i > anchor { anchor } else { i })
+            .collect()
     }
 }
 
@@ -331,5 +429,46 @@ mod tests {
         let config = ModelConfig::llama_7b();
         assert!(!config.uses_gqa());
         assert_eq!(config.num_queries_per_kv(), 1);
+    }
+
+    #[test]
+    fn test_attention_layer_configs_pattern() {
+        let configs = ModelConfig::build_attention_layer_configs(
+            12, 6, 256, 4, 10000.0, 1024, 512, 2, 1_000_000.0, 128,
+        );
+        assert_eq!(configs.len(), 12);
+        for i in 0..12 {
+            if i % 6 == 5 {
+                assert_eq!(configs[i].layer_type, AttentionLayerType::Global);
+                assert_eq!(configs[i].head_dim, 512);
+                assert_eq!(configs[i].num_kv_heads, 2);
+                assert_eq!(configs[i].sliding_window, 0);
+                assert_eq!(configs[i].rope_dims, 128);
+            } else {
+                assert_eq!(configs[i].layer_type, AttentionLayerType::Sliding);
+                assert_eq!(configs[i].head_dim, 256);
+                assert_eq!(configs[i].num_kv_heads, 4);
+                assert_eq!(configs[i].sliding_window, 1024);
+                assert_eq!(configs[i].rope_dims, 256);
+            }
+        }
+    }
+
+    #[test]
+    fn test_kv_source_mapping_no_sharing() {
+        let mapping = ModelConfig::build_kv_source_mapping(32, 0);
+        assert_eq!(mapping, (0..32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_kv_source_mapping_with_sharing() {
+        let mapping = ModelConfig::build_kv_source_mapping(34, 18);
+        assert_eq!(mapping.len(), 34);
+        for i in 0..=15 {
+            assert_eq!(mapping[i], i);
+        }
+        for i in 16..34 {
+            assert_eq!(mapping[i], 15);
+        }
     }
 }

@@ -193,6 +193,8 @@ impl HfConfig {
             uses_layer_norm: false,
             uses_gelu: false,
             has_ffn_gate: true,
+            attention_layer_configs: None,
+            kv_source_layer: None,
         })
     }
 }

@@ -296,6 +296,8 @@ impl ModelLoader {
             uses_layer_norm,
             uses_gelu,
             has_ffn_gate,
+            attention_layer_configs: None,
+            kv_source_layer: None,
         })
     }
 
@@ -412,7 +414,6 @@ impl ModelLoader {
                     let q_size = num_heads * head_dim;
                     let k_size = num_heads * head_dim;
                     let v_size = num_heads * head_dim;
-                    let total = q_size + k_size + v_size;
 
                     let qkv_f32 = if qkv.dtype() == DType::F32 {
                         qkv.as_f32()?.to_vec()
@@ -874,7 +875,6 @@ impl ModelLoader {
         let q_size = num_heads * head_dim;
         let k_size = num_kv_heads * head_dim;
         let v_size = num_kv_heads * head_dim;
-        let total_out = q_size + k_size + v_size;
 
         // QKV bias
         let qkv_bias = self.try_load_tensor(&format!("{}.attn_qkv.bias", prefix));
