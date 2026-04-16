@@ -204,22 +204,35 @@ impl KVCache {
         }
 
         let new_len = self.seq_len - amount;
-        let row_stride = self.max_seq_len * self.head_dim;
-        let copy_elems = new_len * self.head_dim;
 
         for layer_idx in 0..self.num_layers {
+            // Skip shared layers — their anchor is shifted in its own iteration
+            if self.kv_source_layer[layer_idx] != layer_idx {
+                continue;
+            }
+
+            let shape = self.k_cache[layer_idx].shape();
+            if shape.len() < 3 {
+                continue; // placeholder tensor
+            }
+            let num_heads = shape[0];
+            let max_seq = shape[1];
+            let dim = shape[2];
+            let row_stride = max_seq * dim;
+            let copy_elems = new_len * dim;
+
             if let Ok(k_data) = self.k_cache[layer_idx].as_f32_mut() {
-                for head in 0..self.num_kv_heads {
+                for head in 0..num_heads {
                     let base = head * row_stride;
-                    let src_start = base + amount * self.head_dim;
+                    let src_start = base + amount * dim;
                     k_data.copy_within(src_start..src_start + copy_elems, base);
                 }
             }
 
             if let Ok(v_data) = self.v_cache[layer_idx].as_f32_mut() {
-                for head in 0..self.num_kv_heads {
+                for head in 0..num_heads {
                     let base = head * row_stride;
-                    let src_start = base + amount * self.head_dim;
+                    let src_start = base + amount * dim;
                     v_data.copy_within(src_start..src_start + copy_elems, base);
                 }
             }
@@ -230,8 +243,11 @@ impl KVCache {
 
     /// Get memory usage in bytes
     pub fn memory_usage(&self) -> usize {
-        let tensor_size = self.num_kv_heads * self.max_seq_len * self.head_dim * 4; // f32 = 4 bytes
-        tensor_size * 2 * self.num_layers // K and V for each layer
+        self.k_cache
+            .iter()
+            .chain(self.v_cache.iter())
+            .map(|t| t.numel() * 4) // f32 = 4 bytes
+            .sum()
     }
 }
 

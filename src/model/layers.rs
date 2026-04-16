@@ -682,7 +682,7 @@ impl Attention {
                 }
             }
         } else {
-            debug_assert!(
+            assert!(
                 self.sliding_window == 0,
                 "Sliding window requires softcap attention path"
             );
