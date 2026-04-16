@@ -1081,6 +1081,8 @@ fn run_server(
     max_context_len: usize,
     rag_database_url: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "rag"))]
+    let _ = rag_database_url;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         llama_rs::server::run_server(llama_rs::server::ServerConfig {

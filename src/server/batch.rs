@@ -58,11 +58,11 @@ pub enum FinishReason {
 #[derive(Debug)]
 struct Sequence {
     /// Request ID
-    request_id: RequestId,
+    _request_id: RequestId,
     /// Current tokens (prompt + generated)
     tokens: Vec<u32>,
     /// Number of prompt tokens
-    prompt_len: usize,
+    _prompt_len: usize,
     /// Number of tokens generated so far
     generated: usize,
     /// Maximum tokens to generate
@@ -76,7 +76,7 @@ struct Sequence {
     /// Channel to send events
     token_sender: mpsc::Sender<GenerationEvent>,
     /// Current position in KV cache
-    cache_position: usize,
+    _cache_position: usize,
 }
 
 /// Batch scheduler configuration
@@ -145,16 +145,16 @@ impl BatchScheduler {
     /// Add a request to the active batch
     fn add_to_batch(&mut self, request: GenerationRequest) {
         let seq = Sequence {
-            request_id: request.id,
+            _request_id: request.id,
             tokens: request.input_tokens.clone(),
-            prompt_len: request.input_tokens.len(),
+            _prompt_len: request.input_tokens.len(),
             generated: 0,
             max_tokens: request.max_tokens,
             temperature: request.temperature,
             top_p: request.top_p,
             stop_sequences: request.stop_sequences,
             token_sender: request.token_sender,
-            cache_position: 0,
+            _cache_position: 0,
         };
 
         self.sequences.insert(request.id, seq);

@@ -1426,8 +1426,8 @@ impl Tokenizer {
         };
 
         let mut token_to_id = HashMap::new();
-        let mut id_to_token = Vec::new();
-        let mut scores = Vec::new();
+        let mut id_to_token: Vec<String>;
+        let mut scores: Vec<f32>;
         let mut merges = HashMap::new();
         let mut wordpiece_prefix = "##".to_string();
         let mut model_unk_token: Option<String> = None;
