@@ -40,6 +40,7 @@ pub mod onnx;
 #[cfg(feature = "distributed")]
 pub mod distributed;
 pub mod rag;
+pub mod safetensors;
 pub mod sampling;
 #[cfg(feature = "server")]
 pub mod server;
