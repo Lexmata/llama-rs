@@ -141,7 +141,8 @@ impl ModelLoader {
         let freq_scale = get_f32_or(&format!("{}.rope.scale_linear", arch), 1.0);
 
         // Determine RoPE type based on architecture
-        // Qwen2/3 use NeoX style (type 2), most others use Normal style (type 0)
+        // NeoX-style RoPE pairs (x[i], x[i+d/2]) — most modern architectures.
+        // Normal/LLaMA-style pairs consecutive elements (x[2i], x[2i+1]).
         let rope_type = match architecture {
             Architecture::Qwen2
             | Architecture::Qwen2Moe
@@ -157,7 +158,13 @@ impl ModelLoader {
             | Architecture::Phi3
             | Architecture::PhiMoe
             | Architecture::GPTJ
-            | Architecture::StableLM => RopeType::NeoX,
+            | Architecture::StableLM
+            | Architecture::Gemma
+            | Architecture::Gemma2
+            | Architecture::Gemma3
+            | Architecture::Gemma3N
+            | Architecture::Gemma4
+            | Architecture::GemmaEmbedding => RopeType::NeoX,
             _ => RopeType::Normal,
         };
 
@@ -371,13 +378,18 @@ impl ModelLoader {
                     global_rope_dims,
                 ));
 
-            // Shared KV layers
-            // TODO: KV sharing requires all sharing layers to have the same
-            // head_dim as the anchor. Gemma 4 mixes SWA (256) and global (512)
-            // in the shared tail, so naive slot sharing corrupts cache data.
-            // Disabled until the correct sharing semantics are implemented.
-            let _shared_layers =
+            // Shared KV layers: type-specific mapping.
+            // Shared SWA layers reuse the last KV-owning SWA layer's cache.
+            // Shared global layers reuse the last KV-owning global layer's cache.
+            let shared_layers =
                 get_u32(&format!("{}.attention.shared_kv_layers", arch)).unwrap_or(0) as usize;
+            if shared_layers > 0 {
+                config.kv_source_layer = Some(ModelConfig::build_kv_source_mapping(
+                    config.num_layers,
+                    shared_layers,
+                    config.attention_layer_configs.as_ref().unwrap(),
+                ));
+            }
         }
 
         Ok(config)

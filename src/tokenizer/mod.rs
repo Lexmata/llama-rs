@@ -380,6 +380,8 @@ pub struct Tokenizer {
     control_token_strings: Vec<(String, u32)>,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
+    /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
+    pub add_space_prefix: bool,
 }
 
 impl Tokenizer {
@@ -437,6 +439,10 @@ impl Tokenizer {
         };
 
         let has_explicit_bos = gguf.data.get_u32("tokenizer.ggml.bos_token_id").is_some();
+        let add_space_prefix = gguf
+            .data
+            .get_bool("tokenizer.ggml.add_space_prefix")
+            .unwrap_or(true);
 
         let mut control_token_strings: Vec<(String, u32)> = token_types
             .iter()
@@ -470,6 +476,7 @@ impl Tokenizer {
             wordpiece_prefix: "##".to_string(),
             control_token_strings,
             has_explicit_bos,
+            add_space_prefix,
         })
     }
 
@@ -720,8 +727,12 @@ impl Tokenizer {
     fn encode_sentencepiece(&self, text: &str) -> TokenizerResult<Vec<u32>> {
         let mut result = Vec::new();
 
-        // Add space prefix for LLaMA-style tokenizers
-        let text_with_prefix = format!(" {}", text);
+        // Add space prefix for LLaMA-style tokenizers (when configured)
+        let text_with_prefix = if self.add_space_prefix {
+            format!(" {}", text)
+        } else {
+            text.to_string()
+        };
         let chars: Vec<char> = text_with_prefix.chars().collect();
         let mut pos = 0;
 
@@ -798,7 +809,7 @@ impl Tokenizer {
 
         let mut result = Vec::new();
 
-        let text_with_prefix = if !text.starts_with(' ') && !text.is_empty() {
+        let text_with_prefix = if self.add_space_prefix && !text.starts_with(' ') && !text.is_empty() {
             format!(" {}", text)
         } else {
             text.to_string()
@@ -949,16 +960,33 @@ impl Tokenizer {
     }
 
     /// Split text into segments for non-GPT-2 BPE processing
+    /// Split text into segments for SentencePiece-style BPE.
+    ///
+    /// Spaces are prepended to the FOLLOWING word (not appended to the
+    /// preceding one), matching the SentencePiece convention where "▁"
+    /// marks the start of a new word.
     fn split_into_segments(&self, text: &str) -> Vec<String> {
         let mut segments = Vec::new();
         let mut current = String::new();
 
         for ch in text.chars() {
-            current.push(ch);
-
-            if (ch.is_whitespace() || ch.is_ascii_punctuation()) && !current.is_empty() {
-                segments.push(current.clone());
-                current.clear();
+            // When we hit a space/whitespace: if there's accumulated text,
+            // push it as a segment. Then start a new segment with the space.
+            if ch.is_whitespace() {
+                if !current.is_empty() {
+                    segments.push(current.clone());
+                    current.clear();
+                }
+                current.push(ch);
+            } else if ch.is_ascii_punctuation() {
+                // Punctuation: flush current, push punctuation as its own segment
+                if !current.is_empty() {
+                    segments.push(current.clone());
+                    current.clear();
+                }
+                segments.push(ch.to_string());
+            } else {
+                current.push(ch);
             }
         }
 
@@ -1735,6 +1763,7 @@ impl Tokenizer {
             wordpiece_prefix,
             control_token_strings,
             has_explicit_bos: bos_token_id.is_some(),
+            add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
         })
     }
 

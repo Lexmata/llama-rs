@@ -416,19 +416,44 @@ impl ModelConfig {
 
     /// Build KV source layer mapping for shared KV cache.
     ///
-    /// The last `shared_layers` layers all map to the anchor layer
-    /// (the layer just before the shared block). Layers before the
-    /// shared block map to themselves.
+    /// The last `shared_layers` layers reuse cached K/V from earlier layers
+    /// instead of projecting their own. The mapping is TYPE-SPECIFIC: shared
+    /// SWA layers map to the last KV-owning SWA layer, shared global layers
+    /// map to the last KV-owning global layer.
+    ///
+    /// Requires `layer_configs` to determine each layer's type.
     pub fn build_kv_source_mapping(
         num_layers: usize,
         shared_layers: usize,
+        layer_configs: &[AttentionLayerConfig],
     ) -> Vec<usize> {
         if shared_layers == 0 || shared_layers >= num_layers {
             return (0..num_layers).collect();
         }
-        let anchor = num_layers - shared_layers - 1;
+        let kv_boundary = num_layers - shared_layers;
+
+        // Find the last KV-owning layer for each type
+        let mut last_swa_kv = 0;
+        let mut last_global_kv = 0;
+        for i in 0..kv_boundary {
+            match layer_configs[i].layer_type {
+                AttentionLayerType::Sliding => last_swa_kv = i,
+                AttentionLayerType::Global => last_global_kv = i,
+            }
+        }
+
         (0..num_layers)
-            .map(|i| if i > anchor { anchor } else { i })
+            .map(|i| {
+                if i < kv_boundary {
+                    i // owns its own KV cache
+                } else {
+                    // Shared: map to last KV-owning layer of same type
+                    match layer_configs[i].layer_type {
+                        AttentionLayerType::Sliding => last_swa_kv,
+                        AttentionLayerType::Global => last_global_kv,
+                    }
+                }
+            })
             .collect()
     }
 }
@@ -516,19 +541,35 @@ mod tests {
 
     #[test]
     fn test_kv_source_mapping_no_sharing() {
-        let mapping = ModelConfig::build_kv_source_mapping(32, 0);
-        assert_eq!(mapping, (0..32).collect::<Vec<_>>());
+        let configs = ModelConfig::build_attention_layer_configs(
+            6, 6, 256, 4, 10000.0, 1024, 512, 2, 1_000_000.0, 128,
+        );
+        let mapping = ModelConfig::build_kv_source_mapping(6, 0, &configs);
+        assert_eq!(mapping, (0..6).collect::<Vec<_>>());
     }
 
     #[test]
-    fn test_kv_source_mapping_with_sharing() {
-        let mapping = ModelConfig::build_kv_source_mapping(34, 18);
-        assert_eq!(mapping.len(), 34);
-        for i in 0..=15 {
-            assert_eq!(mapping[i], i);
+    fn test_kv_source_mapping_type_specific() {
+        // 12 layers, pattern period 5 (4 SWA + 1 global), 7 shared layers
+        // KV-owning: layers 0-4, Shared: layers 5-11
+        // Layer types: 0=SWA,1=SWA,2=SWA,3=SWA,4=Global, 5=SWA,...,9=Global, 10=SWA,11=SWA
+        let configs = ModelConfig::build_attention_layer_configs(
+            12, 5, 256, 4, 10000.0, 1024, 512, 2, 1_000_000.0, 128,
+        );
+        let mapping = ModelConfig::build_kv_source_mapping(12, 7, &configs);
+        assert_eq!(mapping.len(), 12);
+        // Layers 0-4 own their cache
+        for i in 0..5 {
+            assert_eq!(mapping[i], i, "layer {i}");
         }
-        for i in 16..34 {
-            assert_eq!(mapping[i], 15);
-        }
+        // Last KV-owning SWA layer = 3, last KV-owning global layer = 4
+        // Shared layers map by type:
+        assert_eq!(mapping[5], 3);  // SWA -> last SWA (3)
+        assert_eq!(mapping[6], 3);  // SWA -> 3
+        assert_eq!(mapping[7], 3);  // SWA -> 3
+        assert_eq!(mapping[8], 3);  // SWA -> 3
+        assert_eq!(mapping[9], 4);  // Global -> last global (4)
+        assert_eq!(mapping[10], 3); // SWA -> 3
+        assert_eq!(mapping[11], 3); // SWA -> 3
     }
 }

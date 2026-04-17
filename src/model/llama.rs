@@ -499,6 +499,7 @@ impl Model for LlamaModel {
                 });
 
                 let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
+                let skip_kv = kv_slot != layer_idx;
                 *hidden = layer.forward(
                     hidden,
                     &mut ctx.kv_cache.k_cache[kv_slot],
@@ -509,16 +510,19 @@ impl Model for LlamaModel {
                     backend,
                     recurrent_state,
                     pl_slice,
+                    skip_kv,
                 )?;
             }
 
-            if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 && (layer_idx < 4 || layer_idx == 31) {
-                let h = hiddens.last().unwrap().as_f32().unwrap();
-                let n = h.len().min(8);
-                let is_rec = layer.is_recurrent();
-                let rms: f32 = h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32;
-                eprintln!("[DBG] layer {} ({}): rms={:.6} first8={:?}", layer_idx,
-                    if is_rec { "deltanet" } else { "attn" }, rms.sqrt(), &h[..n]);
+            if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
+                let show = std::env::var("LLAMA_DEBUG_FULL").is_ok()
+                    || layer_idx < 4 || layer_idx == self.layers.len() - 1;
+                if show {
+                    let h = hiddens.last().unwrap().as_f32().unwrap();
+                    let rms: f32 = (h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32).sqrt();
+                    eprintln!("[DBG] layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
+                        layer_idx, rms, h[0], h[1], h[2], h[3]);
+                }
             }
         }
 
