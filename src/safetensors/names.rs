@@ -52,30 +52,35 @@ impl TensorNameMapper {
     }
 
     fn map_hf_to_internal(hf_name: &str, is_gemma: bool) -> Option<String> {
+        // Strip common prefixes to normalize across model types.
+        // Gemma 4 multimodal uses "model.language_model." prefix;
+        // standard models use "model." prefix.
+        let normalized = hf_name
+            .strip_prefix("model.language_model.")
+            .or_else(|| hf_name.strip_prefix("model."))
+            .unwrap_or(hf_name);
+
         // Non-layer tensors
-        if hf_name == "model.embed_tokens.weight" {
-            return Some("token_embd.weight".into());
+        match normalized {
+            "embed_tokens.weight" => return Some("token_embd.weight".into()),
+            "norm.weight" => return Some("output_norm.weight".into()),
+            // Gemma 4 PLIE shared tensors
+            "per_layer_model_projection.weight" | "per_layer_model_proj.weight" =>
+                return Some("per_layer_model_proj.weight".into()),
+            "embed_tokens_per_layer.weight" | "per_layer_token_embd.weight" =>
+                return Some("per_layer_token_embd.weight".into()),
+            "per_layer_projection_norm.weight" | "per_layer_proj_norm.weight" =>
+                return Some("per_layer_proj_norm.weight".into()),
+            _ => {}
         }
-        if hf_name == "model.norm.weight" {
-            return Some("output_norm.weight".into());
-        }
+
+        // Top-level lm_head (no prefix stripping needed)
         if hf_name == "lm_head.weight" {
             return Some("output.weight".into());
         }
 
-        // Per-layer global tensors (Gemma 4 PLIE)
-        if hf_name == "model.per_layer_model_proj.weight" {
-            return Some("per_layer_model_proj.weight".into());
-        }
-        if hf_name == "model.per_layer_token_embd.weight" {
-            return Some("per_layer_token_embd.weight".into());
-        }
-        if hf_name == "model.per_layer_proj_norm.weight" {
-            return Some("per_layer_proj_norm.weight".into());
-        }
-
-        // Layer tensors: model.layers.{i}.suffix
-        if let Some(rest) = hf_name.strip_prefix("model.layers.") {
+        // Layer tensors: layers.{i}.suffix
+        if let Some(rest) = normalized.strip_prefix("layers.") {
             let dot_pos = rest.find('.')?;
             let layer_num: usize = rest[..dot_pos].parse().ok()?;
             let suffix = &rest[dot_pos + 1..];
@@ -103,7 +108,7 @@ impl TensorNameMapper {
                 "mlp.up_proj.bias" => "ffn_up.bias",
                 "mlp.down_proj.bias" => "ffn_down.bias",
 
-                // Norm layers — Gemma uses different names
+                // Norm layers — Gemma uses different naming than LLaMA
                 "input_layernorm.weight" => "attn_norm.weight",
                 "post_attention_layernorm.weight" => {
                     if is_gemma { "post_attention_norm.weight" } else { "ffn_norm.weight" }
@@ -111,11 +116,12 @@ impl TensorNameMapper {
                 "pre_feedforward_layernorm.weight" => "ffn_norm.weight",
                 "post_feedforward_layernorm.weight" => "post_ffw_norm.weight",
 
-                // Gemma 4 PLIE per-layer
+                // Gemma 4 PLIE per-layer tensors
                 "per_layer_input_gate.weight" => "inp_gate.weight",
-                "per_layer_proj.weight" => "proj.weight",
-                "per_layer_post_norm.weight" => "post_norm.weight",
-                "layer_output_scale" => "layer_output_scale.weight",
+                "per_layer_projection.weight" | "per_layer_proj.weight" => "proj.weight",
+                "post_per_layer_input_norm.weight" | "per_layer_post_norm.weight" =>
+                    "post_norm.weight",
+                "layer_scalar" | "layer_output_scale" => "layer_output_scale.weight",
 
                 _ => return None,
             };
@@ -167,28 +173,64 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma4_plie_mapping() {
+    fn test_gemma4_actual_safetensors_names() {
+        // Actual tensor names from google/gemma-4-E2B-it SafeTensors file
         let names = vec![
-            "model.layers.0.per_layer_input_gate.weight",
-            "model.layers.0.per_layer_proj.weight",
-            "model.layers.0.per_layer_post_norm.weight",
-            "model.layers.0.layer_output_scale",
-            "model.layers.0.post_attention_layernorm.weight",
-            "model.layers.0.pre_feedforward_layernorm.weight",
-            "model.per_layer_model_proj.weight",
-            "model.per_layer_token_embd.weight",
-            "model.per_layer_proj_norm.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.k_proj.weight",
+            "model.language_model.layers.0.self_attn.v_proj.weight",
+            "model.language_model.layers.0.self_attn.o_proj.weight",
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "model.language_model.layers.0.self_attn.k_norm.weight",
+            "model.language_model.layers.0.mlp.gate_proj.weight",
+            "model.language_model.layers.0.mlp.up_proj.weight",
+            "model.language_model.layers.0.mlp.down_proj.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+            "model.language_model.layers.0.post_feedforward_layernorm.weight",
+            "model.language_model.layers.0.per_layer_input_gate.weight",
+            "model.language_model.layers.0.per_layer_projection.weight",
+            "model.language_model.layers.0.post_per_layer_input_norm.weight",
+            "model.language_model.layers.0.layer_scalar",
+            "model.language_model.embed_tokens_per_layer.weight",
+            "model.language_model.per_layer_model_projection.weight",
+            "model.language_model.per_layer_projection_norm.weight",
         ];
         let m = make_mapper(&names, Architecture::Gemma4);
 
-        assert_eq!(m.to_internal("model.layers.0.per_layer_input_gate.weight"), Some("blk.0.inp_gate.weight"));
-        assert_eq!(m.to_internal("model.layers.0.per_layer_proj.weight"), Some("blk.0.proj.weight"));
-        assert_eq!(m.to_internal("model.layers.0.layer_output_scale"), Some("blk.0.layer_output_scale.weight"));
-        assert_eq!(m.to_internal("model.layers.0.post_attention_layernorm.weight"), Some("blk.0.post_attention_norm.weight"));
-        assert_eq!(m.to_internal("model.layers.0.pre_feedforward_layernorm.weight"), Some("blk.0.ffn_norm.weight"));
-        assert_eq!(m.to_internal("model.per_layer_model_proj.weight"), Some("per_layer_model_proj.weight"));
-        assert_eq!(m.to_internal("model.per_layer_token_embd.weight"), Some("per_layer_token_embd.weight"));
-        assert_eq!(m.to_internal("model.per_layer_proj_norm.weight"), Some("per_layer_proj_norm.weight"));
+        // Embedding and output
+        assert_eq!(m.to_internal("model.language_model.embed_tokens.weight"), Some("token_embd.weight"));
+        assert_eq!(m.to_internal("model.language_model.norm.weight"), Some("output_norm.weight"));
+
+        // Standard attention
+        assert_eq!(m.to_internal("model.language_model.layers.0.self_attn.q_proj.weight"), Some("blk.0.attn_q.weight"));
+        assert_eq!(m.to_internal("model.language_model.layers.0.self_attn.o_proj.weight"), Some("blk.0.attn_output.weight"));
+
+        // QK norm
+        assert_eq!(m.to_internal("model.language_model.layers.0.self_attn.q_norm.weight"), Some("blk.0.attn_q_norm.weight"));
+
+        // FFN
+        assert_eq!(m.to_internal("model.language_model.layers.0.mlp.gate_proj.weight"), Some("blk.0.ffn_gate.weight"));
+
+        // Gemma norms
+        assert_eq!(m.to_internal("model.language_model.layers.0.input_layernorm.weight"), Some("blk.0.attn_norm.weight"));
+        assert_eq!(m.to_internal("model.language_model.layers.0.post_attention_layernorm.weight"), Some("blk.0.post_attention_norm.weight"));
+        assert_eq!(m.to_internal("model.language_model.layers.0.pre_feedforward_layernorm.weight"), Some("blk.0.ffn_norm.weight"));
+        assert_eq!(m.to_internal("model.language_model.layers.0.post_feedforward_layernorm.weight"), Some("blk.0.post_ffw_norm.weight"));
+
+        // PLIE per-layer
+        assert_eq!(m.to_internal("model.language_model.layers.0.per_layer_input_gate.weight"), Some("blk.0.inp_gate.weight"));
+        assert_eq!(m.to_internal("model.language_model.layers.0.per_layer_projection.weight"), Some("blk.0.proj.weight"));
+        assert_eq!(m.to_internal("model.language_model.layers.0.post_per_layer_input_norm.weight"), Some("blk.0.post_norm.weight"));
+        assert_eq!(m.to_internal("model.language_model.layers.0.layer_scalar"), Some("blk.0.layer_output_scale.weight"));
+
+        // PLIE shared
+        assert_eq!(m.to_internal("model.language_model.embed_tokens_per_layer.weight"), Some("per_layer_token_embd.weight"));
+        assert_eq!(m.to_internal("model.language_model.per_layer_model_projection.weight"), Some("per_layer_model_proj.weight"));
+        assert_eq!(m.to_internal("model.language_model.per_layer_projection_norm.weight"), Some("per_layer_proj_norm.weight"));
     }
 
     #[test]
@@ -214,12 +256,11 @@ mod tests {
 
     #[test]
     fn test_gemma_vs_llama_post_attention_norm() {
-        // For LLaMA: post_attention_layernorm → ffn_norm
         let names = vec!["model.layers.0.post_attention_layernorm.weight"];
+
         let llama = make_mapper(&names, Architecture::Llama3);
         assert_eq!(llama.to_internal("model.layers.0.post_attention_layernorm.weight"), Some("blk.0.ffn_norm.weight"));
 
-        // For Gemma: post_attention_layernorm → post_attention_norm
         let gemma = make_mapper(&names, Architecture::Gemma4);
         assert_eq!(gemma.to_internal("model.layers.0.post_attention_layernorm.weight"), Some("blk.0.post_attention_norm.weight"));
     }
@@ -234,25 +275,5 @@ mod tests {
 
         assert_eq!(m.to_internal("model.layers.0.self_attn.q_proj.bias"), Some("blk.0.attn_q.bias"));
         assert_eq!(m.to_internal("model.layers.0.mlp.gate_proj.bias"), Some("blk.0.ffn_gate.bias"));
-    }
-
-    #[test]
-    fn test_qk_norm() {
-        let names = vec![
-            "model.layers.0.self_attn.q_norm.weight",
-            "model.layers.0.self_attn.k_norm.weight",
-        ];
-        let m = make_mapper(&names, Architecture::Gemma4);
-
-        assert_eq!(m.to_internal("model.layers.0.self_attn.q_norm.weight"), Some("blk.0.attn_q_norm.weight"));
-        assert_eq!(m.to_internal("model.layers.0.self_attn.k_norm.weight"), Some("blk.0.attn_k_norm.weight"));
-    }
-
-    #[test]
-    fn test_post_feedforward_norm() {
-        let names = vec!["model.layers.0.post_feedforward_layernorm.weight"];
-        let m = make_mapper(&names, Architecture::Gemma4);
-
-        assert_eq!(m.to_internal("model.layers.0.post_feedforward_layernorm.weight"), Some("blk.0.post_ffw_norm.weight"));
     }
 }

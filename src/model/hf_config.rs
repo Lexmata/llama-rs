@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::model::{
-    ActivationType, Architecture, AttentionLayerConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType,
+    ActivationType, Architecture, ModelConfig, RopeConfig, RopeScalingType, RopeType,
 };
 
 use super::error::{ModelError, ModelResult};
@@ -94,6 +94,19 @@ pub struct HfConfig {
     /// Sliding window size
     #[serde(default)]
     pub sliding_window: Option<usize>,
+
+    /// Final logit softcapping value (Gemma 4: 30.0)
+    #[serde(default)]
+    pub final_logit_softcapping: Option<f32>,
+
+    /// Partial rotary factor for global attention (Gemma 4: 0.25)
+    /// Parsed from rope_parameters.full_attention.partial_rotary_factor
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f32>,
+
+    /// Hidden activation function name (alternative to hidden_act, used by Gemma 4)
+    #[serde(default)]
+    pub hidden_activation: Option<String>,
 }
 
 /// RoPE scaling configuration from config.json
@@ -116,10 +129,95 @@ impl HfConfig {
         Self::from_json(&data)
     }
 
-    /// Parse config from a JSON string
+    /// Parse config from a JSON string.
+    ///
+    /// Handles multimodal models (Gemma 4) where the text model config is
+    /// nested under `text_config`. Maps Gemma 4-specific field names to
+    /// the HfConfig field names.
     pub fn from_json(json: &str) -> ModelResult<Self> {
-        serde_json::from_str(json)
-            .map_err(|e| ModelError::ConfigError(format!("Failed to parse config.json: {}", e)))
+        let raw: serde_json::Value = serde_json::from_str(json)
+            .map_err(|e| ModelError::ConfigError(format!("Failed to parse config.json: {e}")))?;
+
+        // For multimodal models, flatten text_config into the top level
+        let config_value = if let Some(text_config) = raw.get("text_config") {
+            let mut merged = text_config.clone();
+            // Keep top-level model_type if present (e.g., "gemma4")
+            if let Some(mt) = raw.get("model_type") {
+                merged.as_object_mut().unwrap().insert("model_type".into(), mt.clone());
+            }
+            if let Some(tie) = raw.get("tie_word_embeddings") {
+                merged.as_object_mut().unwrap().insert("tie_word_embeddings".into(), tie.clone());
+            }
+            merged
+        } else {
+            raw.clone()
+        };
+
+        let mut config: HfConfig = serde_json::from_value(config_value.clone())
+            .map_err(|e| ModelError::ConfigError(format!("Failed to parse config.json: {e}")))?;
+
+        // Map Gemma 4-specific field names to our generic fields
+        if let Some(obj) = config_value.as_object() {
+            // layer_types: ["sliding_attention", "full_attention", ...] → sliding_window_pattern
+            if config.sliding_window_pattern.is_none() {
+                if let Some(layer_types) = obj.get("layer_types").and_then(|v| v.as_array()) {
+                    config.sliding_window_pattern = Some(
+                        layer_types.iter()
+                            .map(|v| v.as_str() == Some("sliding_attention"))
+                            .collect()
+                    );
+                }
+            }
+
+            // num_kv_shared_layers (Gemma 4 naming) → num_key_value_shared_layers
+            if config.num_key_value_shared_layers.is_none() {
+                if let Some(v) = obj.get("num_kv_shared_layers").and_then(|v| v.as_u64()) {
+                    config.num_key_value_shared_layers = Some(v as usize);
+                }
+            }
+
+            // hidden_size_per_layer_input → n_embd_per_layer
+            if config.n_embd_per_layer.is_none() {
+                if let Some(v) = obj.get("hidden_size_per_layer_input").and_then(|v| v.as_u64()) {
+                    config.n_embd_per_layer = Some(v as usize);
+                }
+            }
+
+            // global_head_dim (Gemma 4: 512 for global attention)
+            // head_dim is already parsed as the SWA head dim (256)
+            // We need head_dim_swa = head_dim and then set head_dim = global_head_dim
+            if config.head_dim_swa.is_none() {
+                if let Some(global_hd) = obj.get("global_head_dim").and_then(|v| v.as_u64()) {
+                    // SWA head dim is the regular head_dim
+                    config.head_dim_swa = config.head_dim;
+                    // Override head_dim to global for the base config
+                    config.head_dim = Some(global_hd as usize);
+                }
+            }
+
+            // rope_parameters: { "sliding_attention": { "rope_theta": 10000 }, "full_attention": { "rope_theta": 1000000, "partial_rotary_factor": 0.25 } }
+            if config.rope_theta_swa.is_none() {
+                if let Some(rp) = obj.get("rope_parameters").and_then(|v| v.as_object()) {
+                    if let Some(swa) = rp.get("sliding_attention").and_then(|v| v.as_object()) {
+                        if let Some(theta) = swa.get("rope_theta").and_then(|v| v.as_f64()) {
+                            config.rope_theta_swa = Some(theta as f32);
+                        }
+                    }
+                    if let Some(full) = rp.get("full_attention").and_then(|v| v.as_object()) {
+                        if let Some(theta) = full.get("rope_theta").and_then(|v| v.as_f64()) {
+                            config.rope_theta = Some(theta as f32);
+                        }
+                        if config.partial_rotary_factor.is_none() {
+                            if let Some(prf) = full.get("partial_rotary_factor").and_then(|v| v.as_f64()) {
+                                config.partial_rotary_factor = Some(prf as f32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(config)
     }
 
     /// Detect the model architecture from model_type
@@ -132,6 +230,9 @@ impl HfConfig {
             Some("yi") => Architecture::Yi,
             Some("deepseek") | Some("deepseek_v2") => Architecture::DeepSeek,
             Some("mixtral") => Architecture::Mixtral,
+            Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
+            Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
+            Some("gemma") => Architecture::Gemma,
             _ => Architecture::Unknown,
         }
     }
@@ -180,10 +281,13 @@ impl HfConfig {
             rope_type,
         };
 
-        let hidden_act = match self.hidden_act.as_deref() {
-            Some("gelu") | Some("gelu_new") => ActivationType::GELU,
+        let act_str = self.hidden_activation.as_deref()
+            .or(self.hidden_act.as_deref());
+        let hidden_act = match act_str {
+            Some("gelu") | Some("gelu_new") | Some("gelu_pytorch_tanh") => ActivationType::GELU,
             _ => ActivationType::SiLU,
         };
+        let uses_gelu = matches!(hidden_act, ActivationType::GELU);
 
         let sliding_window = self.sliding_window.unwrap_or(0);
 
@@ -214,11 +318,11 @@ impl HfConfig {
             ssm_dt_rank: 0,
             ssm_conv_kernel: 0,
             attn_logit_softcap: 0.0,
-            final_logit_softcap: 0.0,
+            final_logit_softcap: self.final_logit_softcapping.unwrap_or(0.0),
             sliding_window,
             has_combined_qkv: false,
             uses_layer_norm: false,
-            uses_gelu: false,
+            uses_gelu,
             has_ffn_gate: true,
             attention_layer_configs: None,
             kv_source_layer: None,
@@ -228,18 +332,19 @@ impl HfConfig {
         if let Some(ref pattern) = self.sliding_window_pattern {
             // Only proceed if we have the sliding window pattern
             if architecture.has_heterogeneous_attention() {
-                // SWA-specific fields (with fallbacks to global values)
+                // SWA-specific fields
                 let swa_head_dim = self.head_dim_swa.unwrap_or(config.head_dim);
-                let swa_kv_heads = config.num_kv_heads; // same for both types in Gemma 4
+                let swa_kv_heads = config.num_kv_heads;
                 let swa_rope_freq_base = self.rope_theta_swa.unwrap_or(config.rope_config.freq_base);
-                // For HF models, we don't have separate rope_dims for SWA, use the same
-                let swa_rope_dims = config.rope_config.n_dims;
+                let swa_rope_dims = swa_head_dim; // SWA: full rotation
 
-                // Global attention params (from the base config)
+                // Global attention params
                 let global_head_dim = config.head_dim;
                 let global_kv_heads = config.num_kv_heads;
                 let global_rope_freq_base = config.rope_config.freq_base;
-                let global_rope_dims = config.rope_config.n_dims;
+                // Global rope_dims: head_dim * partial_rotary_factor (0.25 for Gemma 4)
+                let prf = self.partial_rotary_factor.unwrap_or(1.0);
+                let global_rope_dims = (global_head_dim as f32 * prf) as usize;
 
                 // Build per-layer attention configs
                 config.attention_layer_configs =

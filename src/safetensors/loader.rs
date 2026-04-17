@@ -66,16 +66,17 @@ impl SafeTensorsLoader {
             .map_err(|e| ModelError::ConfigError(
                 format!("Failed to read {}: {e}", config_path.display())
             ))?;
-        let hf_config: HfConfig = serde_json::from_str(&config_str)
-            .map_err(|e| ModelError::ConfigError(
-                format!("Failed to parse config.json: {e}")
-            ))?;
+        let hf_config = HfConfig::from_json(&config_str)?;
 
         // 4. Detect architecture from model_type
-        //    We use from_gguf_str because HfConfig::architecture() has limited
-        //    coverage (doesn't handle Gemma, Qwen3, etc.).
-        let model_type = hf_config.model_type.as_deref().unwrap_or("llama");
-        let architecture = Architecture::from_gguf_str(model_type);
+        let architecture = hf_config.architecture();
+        let architecture = if matches!(architecture, Architecture::Unknown) {
+            // Fallback: try from_gguf_str for broader coverage
+            let model_type = hf_config.model_type.as_deref().unwrap_or("llama");
+            Architecture::from_gguf_str(model_type)
+        } else {
+            architecture
+        };
 
         // 5. Build ModelConfig from HF config
         let config = hf_config.to_model_config()?;
@@ -100,7 +101,10 @@ impl SafeTensorsLoader {
     /// the forward pass. GGUF bakes the +1 into the stored weights, so GGUF
     /// loading is a no-op. For SafeTensors we must add +1 ourselves.
     fn needs_gemma_norm_offset(&self) -> bool {
-        self.architecture.is_gemma()
+        // Disabled: empirically, both GGUF (unsloth) and SafeTensors (Google)
+        // store identical raw norm weights. The GGUF converter does NOT add +1
+        // for Gemma 4, and the downstream RMSNorm uses w * rms_norm(x) directly.
+        false
     }
 
     /// Check whether an internal tensor name refers to a norm weight that
@@ -166,9 +170,11 @@ impl ModelSource for SafeTensorsLoader {
             Self::apply_norm_offset(&mut f32_data);
         }
 
-        // Transpose 2D weight shapes: SafeTensors [out, in] -> GGML [in, out].
-        // The underlying data layout is row-major in both cases; only the
-        // logical shape metadata changes.
+        // Swap 2D shape from PyTorch [out, in] to GGML [in, out].
+        // GGML uses column-major storage: W[i,j] at index i + j*k.
+        // PyTorch uses row-major [out, in]: W[o,i] at index o*k + i.
+        // These produce identical memory layouts, so only the shape metadata
+        // needs to change — no data reordering required.
         let shape = if info.shape.len() == 2 {
             vec![info.shape[1], info.shape[0]]
         } else {
@@ -310,11 +316,12 @@ mod tests {
     }
 
     #[test]
-    fn test_gemma_norm_offset_applied() {
+    fn test_gemma_norm_no_offset() {
+        // Gemma 4 norm weights are stored identically in GGUF and SafeTensors
+        // (both use raw values). No +1 offset is needed.
         let dir = TempDir::new().unwrap();
         let dir_path = dir.path();
 
-        // Use gemma4 model type
         let config = serde_json::json!({
             "model_type": "gemma4",
             "hidden_size": 4,
@@ -331,8 +338,7 @@ mod tests {
             serde_json::to_string_pretty(&config).unwrap()
         ).unwrap();
 
-        // Norm weight with all zeros -- after offset should be all 1.0
-        let norm_data = vec![0.0f32; 4];
+        let norm_data = vec![9.375f32; 4];
         write_safetensors_file(
             &dir_path.join("model.safetensors"),
             &[
@@ -342,20 +348,11 @@ mod tests {
         );
 
         let loader = SafeTensorsLoader::load(dir_path).unwrap();
-        assert!(loader.architecture().is_gemma());
-
         let norm = loader.load_tensor("output_norm.weight").unwrap();
         let norm_vals = norm.as_f32().unwrap();
-        // Each value should be 0.0 + 1.0 = 1.0
+        // Values should be unchanged (no +1 offset)
         for &v in norm_vals.iter() {
-            assert!((v - 1.0).abs() < 1e-6, "Expected 1.0, got {v}");
-        }
-
-        // Non-norm tensors should NOT have offset applied
-        let embd = loader.load_tensor("token_embd.weight").unwrap();
-        let embd_vals = embd.as_f32().unwrap();
-        for &v in embd_vals.iter() {
-            assert!((v - 0.5).abs() < 1e-6, "Expected 0.5, got {v}");
+            assert!((v - 9.375).abs() < 1e-6, "Expected 9.375, got {v}");
         }
     }
 

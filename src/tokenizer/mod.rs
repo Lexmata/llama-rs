@@ -1561,16 +1561,36 @@ impl Tokenizer {
 
                 if let Some(merges_arr) = model.get("merges").and_then(|v| v.as_array()) {
                     for (priority, merge_val) in merges_arr.iter().enumerate() {
-                        if let Some(merge_str) = merge_val.as_str() {
+                        // Support two merge formats:
+                        // 1. String: "▁ t" (space-separated pair)
+                        // 2. Array: ["▁", "t"] (pair of strings, used by Gemma 4)
+                        let (part0, part1) = if let Some(merge_str) = merge_val.as_str() {
                             let parts: Vec<&str> = merge_str.split(' ').collect();
-                            if parts.len() == 2
-                                && let (Some(&id1), Some(&id2)) =
-                                    (token_to_id.get(parts[0]), token_to_id.get(parts[1]))
-                            {
-                                let merged = format!("{}{}", parts[0], parts[1]);
-                                if let Some(&merged_id) = token_to_id.get(&merged) {
-                                    merges.insert((id1, id2), (merged_id, priority));
+                            if parts.len() == 2 {
+                                (parts[0].to_string(), parts[1].to_string())
+                            } else {
+                                continue;
+                            }
+                        } else if let Some(arr) = merge_val.as_array() {
+                            if arr.len() == 2 {
+                                if let (Some(a), Some(b)) = (arr[0].as_str(), arr[1].as_str()) {
+                                    (a.to_string(), b.to_string())
+                                } else {
+                                    continue;
                                 }
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        };
+
+                        if let (Some(&id1), Some(&id2)) =
+                            (token_to_id.get(&part0), token_to_id.get(&part1))
+                        {
+                            let merged = format!("{}{}", part0, part1);
+                            if let Some(&merged_id) = token_to_id.get(&merged) {
+                                merges.insert((id1, id2), (merged_id, priority));
                             }
                         }
                     }
