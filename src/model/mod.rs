@@ -17,6 +17,7 @@ pub mod deltanet;
 pub mod mamba;
 pub mod embeddings;
 mod error;
+pub mod hf_config;
 pub mod layers;
 mod llama;
 pub mod bert;
@@ -40,6 +41,7 @@ pub use embeddings::{
     cosine_similarity, dot_product, euclidean_distance, find_nearest,
 };
 pub use error::{ModelError, ModelResult};
+pub use hf_config::{HfConfig, RopeScalingConfig};
 pub use deltanet::{
     DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
     RecurrentState,
