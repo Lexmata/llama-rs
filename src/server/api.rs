@@ -257,7 +257,9 @@ pub(crate) fn select_model_and_backend(
         );
     }
 
+    #[allow(unused_variables)]
     let architecture = model.architecture();
+    #[allow(unused_variables)]
     let max_seq_len = config.max_seq_len;
 
     #[cfg(feature = "cuda")]

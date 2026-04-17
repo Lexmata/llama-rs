@@ -76,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             freq_scale,
             &backend,
             None,
+            None,
         )?;
 
         let h_data = hidden.as_f32()?.to_vec();

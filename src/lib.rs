@@ -40,6 +40,7 @@ pub mod onnx;
 #[cfg(feature = "distributed")]
 pub mod distributed;
 pub mod rag;
+pub mod safetensors;
 pub mod sampling;
 #[cfg(feature = "server")]
 pub mod server;
@@ -59,7 +60,7 @@ pub use gguf::{
 };
 pub use model::{
     Architecture, InferenceContext, KVCache, LlamaModel, Model, ModelConfig, ModelError,
-    ModelLoader, load_llama_model,
+    ModelLoader, ModelSource, build_llama_model, load_llama_model,
     // DeltaNet / SSM
     AttentionLayer, DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentState,
     // LoRA
@@ -85,7 +86,7 @@ pub use sampling::{
 pub use tensor::{DType, Tensor, TensorError, TensorStorage};
 pub use tokenizer::{Tokenizer, TokenizerError};
 #[cfg(feature = "huggingface")]
-pub use huggingface::{HfClient, HfError, HfFileInfo, format_bytes};
+pub use huggingface::{HfClient, HfError, HfFileInfo, RepoType, format_bytes};
 #[cfg(feature = "onnx")]
 pub use onnx::{HfConfig, OnnxError, OnnxFile, OnnxMetadata, OnnxModelLoader, OnnxTensorInfo};
 #[cfg(feature = "rag")]

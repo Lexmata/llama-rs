@@ -380,6 +380,8 @@ pub struct Tokenizer {
     control_token_strings: Vec<(String, u32)>,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
+    /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
+    pub add_space_prefix: bool,
 }
 
 impl Tokenizer {
@@ -437,6 +439,10 @@ impl Tokenizer {
         };
 
         let has_explicit_bos = gguf.data.get_u32("tokenizer.ggml.bos_token_id").is_some();
+        let add_space_prefix = gguf
+            .data
+            .get_bool("tokenizer.ggml.add_space_prefix")
+            .unwrap_or(true);
 
         let mut control_token_strings: Vec<(String, u32)> = token_types
             .iter()
@@ -470,6 +476,7 @@ impl Tokenizer {
             wordpiece_prefix: "##".to_string(),
             control_token_strings,
             has_explicit_bos,
+            add_space_prefix,
         })
     }
 
@@ -720,8 +727,12 @@ impl Tokenizer {
     fn encode_sentencepiece(&self, text: &str) -> TokenizerResult<Vec<u32>> {
         let mut result = Vec::new();
 
-        // Add space prefix for LLaMA-style tokenizers
-        let text_with_prefix = format!(" {}", text);
+        // Add space prefix for LLaMA-style tokenizers (when configured)
+        let text_with_prefix = if self.add_space_prefix {
+            format!(" {}", text)
+        } else {
+            text.to_string()
+        };
         let chars: Vec<char> = text_with_prefix.chars().collect();
         let mut pos = 0;
 
@@ -798,7 +809,7 @@ impl Tokenizer {
 
         let mut result = Vec::new();
 
-        let text_with_prefix = if !text.starts_with(' ') && !text.is_empty() {
+        let text_with_prefix = if self.add_space_prefix && !text.starts_with(' ') && !text.is_empty() {
             format!(" {}", text)
         } else {
             text.to_string()
@@ -949,16 +960,33 @@ impl Tokenizer {
     }
 
     /// Split text into segments for non-GPT-2 BPE processing
+    /// Split text into segments for SentencePiece-style BPE.
+    ///
+    /// Spaces are prepended to the FOLLOWING word (not appended to the
+    /// preceding one), matching the SentencePiece convention where "▁"
+    /// marks the start of a new word.
     fn split_into_segments(&self, text: &str) -> Vec<String> {
         let mut segments = Vec::new();
         let mut current = String::new();
 
         for ch in text.chars() {
-            current.push(ch);
-
-            if (ch.is_whitespace() || ch.is_ascii_punctuation()) && !current.is_empty() {
-                segments.push(current.clone());
-                current.clear();
+            // When we hit a space/whitespace: if there's accumulated text,
+            // push it as a segment. Then start a new segment with the space.
+            if ch.is_whitespace() {
+                if !current.is_empty() {
+                    segments.push(current.clone());
+                    current.clear();
+                }
+                current.push(ch);
+            } else if ch.is_ascii_punctuation() {
+                // Punctuation: flush current, push punctuation as its own segment
+                if !current.is_empty() {
+                    segments.push(current.clone());
+                    current.clear();
+                }
+                segments.push(ch.to_string());
+            } else {
+                current.push(ch);
             }
         }
 
@@ -1426,8 +1454,8 @@ impl Tokenizer {
         };
 
         let mut token_to_id = HashMap::new();
-        let mut id_to_token = Vec::new();
-        let mut scores = Vec::new();
+        let mut id_to_token: Vec<String>;
+        let mut scores: Vec<f32>;
         let mut merges = HashMap::new();
         let mut wordpiece_prefix = "##".to_string();
         let mut model_unk_token: Option<String> = None;
@@ -1533,16 +1561,36 @@ impl Tokenizer {
 
                 if let Some(merges_arr) = model.get("merges").and_then(|v| v.as_array()) {
                     for (priority, merge_val) in merges_arr.iter().enumerate() {
-                        if let Some(merge_str) = merge_val.as_str() {
+                        // Support two merge formats:
+                        // 1. String: "▁ t" (space-separated pair)
+                        // 2. Array: ["▁", "t"] (pair of strings, used by Gemma 4)
+                        let (part0, part1) = if let Some(merge_str) = merge_val.as_str() {
                             let parts: Vec<&str> = merge_str.split(' ').collect();
-                            if parts.len() == 2
-                                && let (Some(&id1), Some(&id2)) =
-                                    (token_to_id.get(parts[0]), token_to_id.get(parts[1]))
-                            {
-                                let merged = format!("{}{}", parts[0], parts[1]);
-                                if let Some(&merged_id) = token_to_id.get(&merged) {
-                                    merges.insert((id1, id2), (merged_id, priority));
+                            if parts.len() == 2 {
+                                (parts[0].to_string(), parts[1].to_string())
+                            } else {
+                                continue;
+                            }
+                        } else if let Some(arr) = merge_val.as_array() {
+                            if arr.len() == 2 {
+                                if let (Some(a), Some(b)) = (arr[0].as_str(), arr[1].as_str()) {
+                                    (a.to_string(), b.to_string())
+                                } else {
+                                    continue;
                                 }
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        };
+
+                        if let (Some(&id1), Some(&id2)) =
+                            (token_to_id.get(&part0), token_to_id.get(&part1))
+                        {
+                            let merged = format!("{}{}", part0, part1);
+                            if let Some(&merged_id) = token_to_id.get(&merged) {
+                                merges.insert((id1, id2), (merged_id, priority));
                             }
                         }
                     }
@@ -1735,6 +1783,7 @@ impl Tokenizer {
             wordpiece_prefix,
             control_token_strings,
             has_explicit_bos: bos_token_id.is_some(),
+            add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
         })
     }
 

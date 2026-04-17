@@ -280,6 +280,10 @@ pub struct Attention {
     pub value_length: usize,
     /// Number of RoPE dimensions per head (may be less than key_length)
     pub rope_dims: usize,
+    /// Dimension used in RoPE frequency denominator: freq = 1/base^(2i/rope_freq_dim).
+    /// Usually equals rope_dims. For Gemma 4 global layers, equals full head_dim (512)
+    /// even though only rope_dims (128) dimensions are rotated.
+    pub rope_freq_dim: usize,
     /// Attention scale factor (1 / sqrt(key_length))
     pub scale: f32,
     /// Whether to use NeoX-style RoPE (Qwen2) or normal style (LLaMA)
@@ -295,6 +299,10 @@ pub struct Attention {
     /// If true, partial RoPE applies to the LAST rope_dims per head [nope|rope].
     /// If false (default), partial RoPE applies to the FIRST rope_dims [rope|nope].
     pub rope_partial_at_end: bool,
+    /// Sliding window size for local attention (0 = full attention).
+    pub sliding_window: usize,
+    /// Apply raw RMS norm to V values (Gemma 4). No learned weights, just normalization.
+    pub normalize_v: bool,
 }
 
 impl Attention {
@@ -334,6 +342,8 @@ impl Attention {
             key_length: head_dim,
             value_length: head_dim,
             rope_dims: head_dim,
+            rope_freq_dim: head_dim,
+            normalize_v: false,
             scale: 1.0 / (head_dim as f32).sqrt(),
             use_neox_rope,
             has_attention_gate: false,
@@ -341,6 +351,7 @@ impl Attention {
             k_norm: None,
             attn_logit_softcap: 0.0,
             rope_partial_at_end: false,
+            sliding_window: 0,
         }
     }
 
@@ -371,6 +382,8 @@ impl Attention {
             key_length,
             value_length,
             rope_dims,
+            rope_freq_dim: rope_dims,
+            normalize_v: false,
             scale: 1.0 / (key_length as f32).sqrt(),
             use_neox_rope,
             has_attention_gate,
@@ -378,7 +391,14 @@ impl Attention {
             k_norm: None,
             attn_logit_softcap: 0.0,
             rope_partial_at_end: false,
+            sliding_window: 0,
         }
+    }
+
+    /// Set the RoPE frequency computation dimension (denominator in freq formula).
+    /// Used when rope_freq_dim differs from rope_dims (e.g., Gemma 4 global layers).
+    pub fn set_rope_freq_dim(&mut self, dim: usize) {
+        self.rope_freq_dim = dim;
     }
 
     /// Set whether partial RoPE applies to the end of each head (Qwen3Next)
@@ -395,6 +415,10 @@ impl Attention {
     /// Set attention logit softcap (Gemma2: 50.0, 0.0 = disabled)
     pub fn set_attn_logit_softcap(&mut self, cap: f32) {
         self.attn_logit_softcap = cap;
+    }
+
+    pub fn set_sliding_window(&mut self, window: usize) {
+        self.sliding_window = window;
     }
 
     /// Forward pass with KV cache
@@ -415,6 +439,7 @@ impl Attention {
         freq_base: f32,
         freq_scale: f32,
         backend: &dyn Backend,
+        skip_kv: bool,
     ) -> ModelResult<Tensor> {
         let hidden_size = x.shape().last().copied().unwrap_or(0);
         let seq_len = if x.ndim() == 1 { 1 } else { x.shape()[0] };
@@ -432,12 +457,15 @@ impl Attention {
         // Determine Q output size: with gate, Q outputs Q proper + gate
         let q_out_size = self.wq.out_features;
         let mut q_raw = Tensor::zeros(vec![q_out_size], DType::F32);
+        self.wq.forward(&x_vec, &mut q_raw, backend)?;
+
+        // K/V projection: skip for shared KV layers (they reuse anchor's cache)
         let mut k = Tensor::zeros(vec![self.num_kv_heads * kl], DType::F32);
         let mut v = Tensor::zeros(vec![self.num_kv_heads * vl], DType::F32);
-
-        self.wq.forward(&x_vec, &mut q_raw, backend)?;
-        self.wk.forward(&x_vec, &mut k, backend)?;
-        self.wv.forward(&x_vec, &mut v, backend)?;
+        if !skip_kv {
+            self.wk.forward(&x_vec, &mut k, backend)?;
+            self.wv.forward(&x_vec, &mut v, backend)?;
+        }
 
         // Split Q into q_proper and gate if attention gating is active
         // Per head in Q output: [q_proper(kl) | gate(vl)]
@@ -470,7 +498,7 @@ impl Attention {
         // Reshape for per-head operations
         let mut q_reshaped = q_flat.reshape(vec![self.num_heads, 1, kl])?;
         let mut k_reshaped = k.reshape(vec![self.num_kv_heads, 1, kl])?;
-        let v_reshaped = v.reshape(vec![self.num_kv_heads, 1, vl])?;
+        let mut v_reshaped = v.reshape(vec![self.num_kv_heads, 1, vl])?;
 
         // Per-head QK normalization before RoPE
         if let Some(ref q_norm) = self.q_norm {
@@ -489,19 +517,37 @@ impl Attention {
                 }
             }
         }
-        if let Some(ref k_norm) = self.k_norm {
-            let k_data = k_reshaped.as_f32()?.to_vec();
-            let k_out = k_reshaped.as_f32_mut()?;
-            let norm_w = k_norm.weight.as_f32()?;
-            let norm_dim = norm_w.len();
+        if !skip_kv {
+            if let Some(ref k_norm) = self.k_norm {
+                let k_data = k_reshaped.as_f32()?.to_vec();
+                let k_out = k_reshaped.as_f32_mut()?;
+                let norm_w = k_norm.weight.as_f32()?;
+                let norm_dim = norm_w.len();
+                for h in 0..self.num_kv_heads {
+                    let offset = h * kl;
+                    let head_slice = &k_data[offset..offset + kl];
+                    let ss: f32 = head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>()
+                        / norm_dim as f32;
+                    let rms = (ss + k_norm.eps).sqrt();
+                    for d in 0..norm_dim.min(kl) {
+                        k_out[offset + d] = head_slice[d] / rms * norm_w[d];
+                    }
+                }
+            }
+        }
+
+        // V normalization: raw RMS norm without learned weights (Gemma 4)
+        if !skip_kv && self.normalize_v {
+            let v_data = v_reshaped.as_f32_mut()?;
+            let eps = self.q_norm.as_ref().map(|n| n.eps).unwrap_or(1e-6);
             for h in 0..self.num_kv_heads {
-                let offset = h * kl;
-                let head_slice = &k_data[offset..offset + kl];
-                let ss: f32 = head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>()
-                    / norm_dim as f32;
-                let rms = (ss + k_norm.eps).sqrt();
-                for d in 0..norm_dim.min(kl) {
-                    k_out[offset + d] = head_slice[d] / rms * norm_w[d];
+                let offset = h * vl;
+                let head_slice = &v_data[offset..offset + vl];
+                let ss: f32 = head_slice.iter().map(|x| x * x).sum::<f32>() / vl as f32;
+                let rms_inv = 1.0 / (ss + eps).sqrt();
+                let v_out = &mut v_data[offset..offset + vl];
+                for v in v_out.iter_mut() {
+                    *v *= rms_inv;
                 }
             }
         }
@@ -510,57 +556,75 @@ impl Attention {
         // Two layouts:
         //   rope_partial_at_end=true  (Qwen3Next): [nope | rope] - rotate LAST dims
         //   rope_partial_at_end=false (Phi-2, etc): [rope | nope] - rotate FIRST dims
+        //
+        // Frequency computation uses `rope_freq_dim` (not `rope_dims`) as the
+        // denominator: freq[i] = 1 / freq_base^(2i / rope_freq_dim).
+        // For most models rope_freq_dim == rope_dims. For Gemma 4 global
+        // layers, rope_freq_dim = 512 (full head_dim) but rope_dims = 128
+        // (only 64 pairs are rotated).
+        //
+        // NeoX pairing for partial RoPE: in NeoX layout, pair `i` connects
+        // elements `(i, i + kl/2)` within each head — the half-point is always
+        // half the full key length, NOT half of rope_dims. This matches
+        // llama.cpp's `ggml_rope_ext` which applies NeoX over the full
+        // n_rot dimension with freq_factors masking frozen pairs.
         if self.rope_dims > 0 && self.rope_dims < kl {
             let rope_offset = if self.rope_partial_at_end { kl - self.rope_dims } else { 0 };
-            let q_data = q_reshaped.as_f32()?.to_vec();
-            let k_data = k_reshaped.as_f32()?.to_vec();
+            let freq_dim = self.rope_freq_dim;
+            let half_rope = self.rope_dims / 2;
+            let position = pos as f32 / freq_scale;
+            // NeoX half-point: half the full key length for correct element pairing
+            let neox_half = kl / 2;
 
-            let mut q_rope = vec![0.0f32; self.num_heads * self.rope_dims];
-            let mut k_rope = vec![0.0f32; self.num_kv_heads * self.rope_dims];
-
-            for h in 0..self.num_heads {
-                let src = h * kl + rope_offset;
-                let dst = h * self.rope_dims;
-                q_rope[dst..dst + self.rope_dims]
-                    .copy_from_slice(&q_data[src..src + self.rope_dims]);
-            }
-            for h in 0..self.num_kv_heads {
-                let src = h * kl + rope_offset;
-                let dst = h * self.rope_dims;
-                k_rope[dst..dst + self.rope_dims]
-                    .copy_from_slice(&k_data[src..src + self.rope_dims]);
-            }
-
-            let mut q_rope_t =
-                Tensor::from_f32(&q_rope, vec![self.num_heads, 1, self.rope_dims])?;
-            let mut k_rope_t =
-                Tensor::from_f32(&k_rope, vec![self.num_kv_heads, 1, self.rope_dims])?;
-
-            backend.rope(
-                &mut q_rope_t,
-                &mut k_rope_t,
-                pos,
-                freq_base,
-                freq_scale,
-                self.use_neox_rope,
-            )?;
-
-            let q_rope_out = q_rope_t.as_f32()?;
-            let k_rope_out = k_rope_t.as_f32()?;
             let q_out = q_reshaped.as_f32_mut()?;
             let k_out = k_reshaped.as_f32_mut()?;
 
-            for h in 0..self.num_heads {
-                let dst = h * kl + rope_offset;
-                let src = h * self.rope_dims;
-                q_out[dst..dst + self.rope_dims]
-                    .copy_from_slice(&q_rope_out[src..src + self.rope_dims]);
-            }
-            for h in 0..self.num_kv_heads {
-                let dst = h * kl + rope_offset;
-                let src = h * self.rope_dims;
-                k_out[dst..dst + self.rope_dims]
-                    .copy_from_slice(&k_rope_out[src..src + self.rope_dims]);
+            // Apply RoPE inline with correct freq_dim denominator
+            for i in 0..half_rope {
+                let freq = 1.0 / freq_base.powf((2 * i) as f32 / freq_dim as f32);
+                let theta = position * freq;
+                let cos_t = theta.cos();
+                let sin_t = theta.sin();
+
+                // Q heads
+                for h in 0..self.num_heads {
+                    let base = h * kl + rope_offset;
+                    if self.use_neox_rope {
+                        let idx0 = base + i;
+                        let idx1 = base + i + neox_half;
+                        let x0 = q_out[idx0];
+                        let x1 = q_out[idx1];
+                        q_out[idx0] = x0 * cos_t - x1 * sin_t;
+                        q_out[idx1] = x0 * sin_t + x1 * cos_t;
+                    } else {
+                        let idx0 = base + 2 * i;
+                        let idx1 = base + 2 * i + 1;
+                        let x0 = q_out[idx0];
+                        let x1 = q_out[idx1];
+                        q_out[idx0] = x0 * cos_t - x1 * sin_t;
+                        q_out[idx1] = x0 * sin_t + x1 * cos_t;
+                    }
+                }
+
+                // K heads
+                for h in 0..self.num_kv_heads {
+                    let base = h * kl + rope_offset;
+                    if self.use_neox_rope {
+                        let idx0 = base + i;
+                        let idx1 = base + i + neox_half;
+                        let x0 = k_out[idx0];
+                        let x1 = k_out[idx1];
+                        k_out[idx0] = x0 * cos_t - x1 * sin_t;
+                        k_out[idx1] = x0 * sin_t + x1 * cos_t;
+                    } else {
+                        let idx0 = base + 2 * i;
+                        let idx1 = base + 2 * i + 1;
+                        let x0 = k_out[idx0];
+                        let x1 = k_out[idx1];
+                        k_out[idx0] = x0 * cos_t - x1 * sin_t;
+                        k_out[idx1] = x0 * sin_t + x1 * cos_t;
+                    }
+                }
             }
         } else {
             // Standard: RoPE on all dimensions
@@ -577,25 +641,27 @@ impl Attention {
         let max_seq_len = k_cache.shape()[1];
         let num_kv_heads = self.num_kv_heads;
 
-        // Write K, V to cache
-        {
-            let k_cache_data = k_cache.as_f32_mut()?;
-            let k_new_data = k_reshaped.as_f32()?;
-            for h in 0..num_kv_heads {
-                let cache_offset = h * max_seq_len * kl + pos * kl;
-                let new_offset = h * kl;
-                k_cache_data[cache_offset..cache_offset + kl]
-                    .copy_from_slice(&k_new_data[new_offset..new_offset + kl]);
+        // Write K, V to cache (skip for shared KV layers)
+        if !skip_kv {
+            {
+                let k_cache_data = k_cache.as_f32_mut()?;
+                let k_new_data = k_reshaped.as_f32()?;
+                for h in 0..num_kv_heads {
+                    let cache_offset = h * max_seq_len * kl + pos * kl;
+                    let new_offset = h * kl;
+                    k_cache_data[cache_offset..cache_offset + kl]
+                        .copy_from_slice(&k_new_data[new_offset..new_offset + kl]);
+                }
             }
-        }
-        {
-            let v_cache_data = v_cache.as_f32_mut()?;
-            let v_new_data = v_reshaped.as_f32()?;
-            for h in 0..num_kv_heads {
-                let cache_offset = h * max_seq_len * vl + pos * vl;
-                let new_offset = h * vl;
-                v_cache_data[cache_offset..cache_offset + vl]
-                    .copy_from_slice(&v_new_data[new_offset..new_offset + vl]);
+            {
+                let v_cache_data = v_cache.as_f32_mut()?;
+                let v_new_data = v_reshaped.as_f32()?;
+                for h in 0..num_kv_heads {
+                    let cache_offset = h * max_seq_len * vl + pos * vl;
+                    let new_offset = h * vl;
+                    v_cache_data[cache_offset..cache_offset + vl]
+                        .copy_from_slice(&v_new_data[new_offset..new_offset + vl]);
+                }
             }
         }
 
@@ -603,9 +669,10 @@ impl Attention {
         let kv_len = pos + 1;
         let mut attn_out = Tensor::zeros(vec![self.num_heads, 1, vl], DType::F32);
 
-        if self.attn_logit_softcap > 0.0 {
-            // Custom attention with logit softcapping (Gemma2)
-            // score = cap * tanh(score / cap) before softmax
+        if self.attn_logit_softcap > 0.0 || self.sliding_window > 0 {
+            // Manual attention loop: required for logit softcapping (Gemma2)
+            // and/or sliding window masking (Gemma4). The fast
+            // backend.attention_cached path doesn't support either.
             let cap = self.attn_logit_softcap;
             let num_queries_per_kv = self.num_heads / self.num_kv_heads;
             let max_seq_len = k_cache.shape()[1];
@@ -628,8 +695,9 @@ impl Attention {
                 let v_base = kv_head * v_head_stride;
 
                 for (kv_pos, score) in scores.iter_mut().enumerate() {
-                    // Causal mask: only attend to positions <= current
-                    if kv_pos > pos {
+                    if kv_pos > pos
+                        || (self.sliding_window > 0 && pos - kv_pos > self.sliding_window)
+                    {
                         *score = f32::NEG_INFINITY;
                         continue;
                     }
@@ -884,6 +952,8 @@ pub struct FeedForward {
     pub hidden_size: usize,
     /// Intermediate dimension
     pub intermediate_size: usize,
+    /// Use GELU-tanh activation instead of SiLU
+    pub use_gelu: bool,
 }
 
 impl FeedForward {
@@ -898,6 +968,7 @@ impl FeedForward {
             w_down,
             hidden_size,
             intermediate_size,
+            use_gelu: false,
         }
     }
 
@@ -920,7 +991,17 @@ impl FeedForward {
         {
             let gate_data = gate.as_f32_mut()?;
             let up_data = up.as_f32()?;
-            crate::backend::cpu::simd::silu_mul_inplace(gate_data, up_data);
+            if self.use_gelu {
+                // GELU-tanh: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+                for (g, u) in gate_data.iter_mut().zip(up_data.iter()) {
+                    let x = *g;
+                    *g = 0.5 * x
+                        * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())
+                        * u;
+                }
+            } else {
+                crate::backend::cpu::simd::silu_mul_inplace(gate_data, up_data);
+            }
         }
 
         self.w_down.forward(&gate, out, backend)?;
@@ -1029,6 +1110,16 @@ pub struct TransformerLayer {
     /// Whether to use parallel residual (GPT-NeoX, GPT-J, StableLM):
     /// h = x + attn(norm(x)) + ffn(norm(x))
     pub use_parallel_residual: bool,
+    /// Per-layer RoPE freq_base override (0.0 = use model-global config).
+    pub rope_freq_base_override: f32,
+    /// Per-layer input gate projection (Gemma 4 PLIE): hidden_size -> n_epl
+    pub plie_inp_gate: Option<Linear>,
+    /// Per-layer output projection (Gemma 4 PLIE): n_epl -> hidden_size
+    pub plie_proj: Option<Linear>,
+    /// Per-layer post-PLIE normalization (RMS norm over hidden_size)
+    pub plie_post_norm: Option<RMSNorm>,
+    /// Per-layer output scale (scalar, Gemma 4 PLIE)
+    pub layer_output_scale: Option<f32>,
 }
 
 impl TransformerLayer {
@@ -1074,6 +1165,7 @@ impl TransformerLayer {
 
     /// Forward pass with residual connections.
     /// `recurrent_state` is used only for DeltaNet layers.
+    /// `per_layer_input` is the PLIE signal for this layer (Gemma 4 only).
     ///
     /// Uses in-place residual accumulation to avoid allocating separate
     /// tensors for `h` and the final output — saves 3 tensor allocations
@@ -1089,15 +1181,23 @@ impl TransformerLayer {
         freq_scale: f32,
         backend: &dyn Backend,
         recurrent_state: Option<&mut super::deltanet::RecurrentLayerState>,
+        per_layer_input: Option<&[f32]>,
+        skip_kv: bool,
     ) -> ModelResult<Tensor> {
         let hidden_size = x.shape().last().copied().unwrap_or(0);
+
+        let freq_base = if self.rope_freq_base_override > 0.0 {
+            self.rope_freq_base_override
+        } else {
+            freq_base
+        };
 
         let mut norm_out = Tensor::zeros(x.shape().to_vec(), DType::F32);
         self.attn_norm.forward(x, &mut norm_out, backend)?;
 
         let attn_out = match &self.attn_layer {
             AttentionLayer::FullAttention(attn) => {
-                attn.forward(&norm_out, k_cache, v_cache, pos, freq_base, freq_scale, backend)?
+                attn.forward(&norm_out, k_cache, v_cache, pos, freq_base, freq_scale, backend, skip_kv)?
             }
             AttentionLayer::DeltaNet(dn) => {
                 let state = recurrent_state.ok_or_else(|| {
@@ -1240,8 +1340,89 @@ impl TransformerLayer {
                 }
             }
 
+            // Gemma 4 PLIE: gated per-layer input embedding applied after FFN residual
+            if let (
+                Some(inp_gate),
+                Some(proj),
+                Some(post_norm),
+                Some(pl_input),
+            ) = (
+                &self.plie_inp_gate,
+                &self.plie_proj,
+                &self.plie_post_norm,
+                per_layer_input,
+            ) {
+                Self::apply_plie(&mut ffn_out, inp_gate, proj, post_norm, pl_input, hidden_size, backend)?;
+            }
+
+            // Gemma 4: per-layer output scaling (applied independently of PLIE)
+            if let Some(scale) = self.layer_output_scale {
+                let data = ffn_out.as_f32_mut()?;
+                for v in data.iter_mut() {
+                    *v *= scale;
+                }
+            }
+
             Ok(ffn_out)
         }
+    }
+
+    /// Apply the PLIE (Per-Layer Input Embedding) block.
+    ///
+    /// This is the Gemma 4 per-layer gating mechanism:
+    ///   1. Gate: project hidden down to n_epl dims + GELU activation
+    ///   2. Element-wise multiply with per-layer embedding signal
+    ///   3. Project back up to hidden_size
+    ///   4. RMS normalize the projection
+    ///   5. Residual add (cur += normed)
+    ///
+    /// The per-layer output scaling is applied separately by the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_plie(
+        cur: &mut Tensor,
+        inp_gate: &Linear,
+        proj: &Linear,
+        post_norm: &RMSNorm,
+        pl_input: &[f32],
+        hidden_size: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<()> {
+        let n_epl = inp_gate.out_features;
+
+        // 1. Gate: project down + GELU-tanh activation
+        let mut gated = Tensor::zeros(vec![n_epl], DType::F32);
+        inp_gate.forward(cur, &mut gated, backend)?;
+        {
+            let gated_data = gated.as_f32_mut()?;
+            for v in gated_data.iter_mut() {
+                let x = *v;
+                *v = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
+            }
+
+            // 2. Element-wise multiply with per-layer embedding
+            for (g, &p) in gated_data.iter_mut().zip(pl_input.iter()) {
+                *g *= p;
+            }
+        }
+
+        // 3. Project back up to hidden_size
+        let mut plie_out = Tensor::zeros(vec![hidden_size], DType::F32);
+        proj.forward(&gated, &mut plie_out, backend)?;
+
+        // 4. RMS normalize
+        let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
+        post_norm.forward(&plie_out, &mut normed, backend)?;
+
+        // 5. Residual: cur += normed
+        {
+            let cur_data = cur.as_f32_mut()?;
+            let normed_data = normed.as_f32()?;
+            for (c, &n) in cur_data.iter_mut().zip(normed_data.iter()) {
+                *c += n;
+            }
+        }
+
+        Ok(())
     }
 
     /// Forward pass with TurboQuant KV cache instead of f32 tensors.
@@ -1260,6 +1441,7 @@ impl TransformerLayer {
         freq_scale: f32,
         backend: &dyn Backend,
         recurrent_state: Option<&mut super::deltanet::RecurrentLayerState>,
+        per_layer_input: Option<&[f32]>,
     ) -> ModelResult<Tensor> {
         let hidden_size = x.shape().last().copied().unwrap_or(0);
 
@@ -1386,6 +1568,30 @@ impl TransformerLayer {
                     *f += hv;
                 }
             }
+
+            // Gemma 4 PLIE: gated per-layer input embedding applied after FFN residual
+            if let (
+                Some(inp_gate),
+                Some(proj),
+                Some(post_norm),
+                Some(pl_input),
+            ) = (
+                &self.plie_inp_gate,
+                &self.plie_proj,
+                &self.plie_post_norm,
+                per_layer_input,
+            ) {
+                Self::apply_plie(&mut ffn_out, inp_gate, proj, post_norm, pl_input, hidden_size, backend)?;
+            }
+
+            // Gemma 4: per-layer output scaling (applied independently of PLIE)
+            if let Some(scale) = self.layer_output_scale {
+                let data = ffn_out.as_f32_mut()?;
+                for v in data.iter_mut() {
+                    *v *= scale;
+                }
+            }
+
             Ok(ffn_out)
         }
     }

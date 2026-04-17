@@ -39,6 +39,17 @@ pub enum HfError {
 
 pub type HfResult<T> = Result<T, HfError>;
 
+/// Detected repository content type (GGUF vs SafeTensors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoType {
+    /// Repository contains `.gguf` files
+    Gguf,
+    /// Repository contains `.safetensors` files (native HuggingFace format)
+    SafeTensors,
+    /// Could not determine repository type
+    Unknown,
+}
+
 /// File information from HuggingFace API
 #[derive(Debug, Clone, Deserialize)]
 pub struct HfFileInfo {
@@ -209,6 +220,68 @@ impl HfClient {
         }
 
         Ok(gguf_files)
+    }
+
+    /// Detect whether a repository contains GGUF or SafeTensors files.
+    ///
+    /// Checks file extensions in the repository's top-level listing.
+    /// GGUF takes priority if both formats are present.
+    pub fn detect_repo_type(&self, repo_id: &str) -> HfResult<RepoType> {
+        let files = self.list_files(repo_id)?;
+        let has_gguf = files.iter().any(|f| f.is_file() && f.path.ends_with(".gguf"));
+        let has_st = files.iter().any(|f| f.is_file() && f.path.ends_with(".safetensors"));
+
+        if has_gguf {
+            Ok(RepoType::Gguf)
+        } else if has_st {
+            Ok(RepoType::SafeTensors)
+        } else {
+            Ok(RepoType::Unknown)
+        }
+    }
+
+    /// Download a SafeTensors model bundle (weights + config + tokenizer).
+    ///
+    /// Downloads all `.safetensors` files, `config.json`, `tokenizer.json`,
+    /// `tokenizer_config.json`, and the sharding index if present.
+    /// Returns the local directory path containing the downloaded files.
+    pub fn download_safetensors_bundle(
+        &self,
+        repo_id: &str,
+        show_progress: bool,
+    ) -> HfResult<PathBuf> {
+        let files = self.list_files(repo_id)?;
+
+        let bundle_files: Vec<&str> = files
+            .iter()
+            .filter(|f| f.is_file())
+            .filter(|f| {
+                f.path.ends_with(".safetensors")
+                    || f.path == "config.json"
+                    || f.path == "tokenizer.json"
+                    || f.path == "tokenizer_config.json"
+                    || f.path == "model.safetensors.index.json"
+            })
+            .map(|f| f.path.as_str())
+            .collect();
+
+        if bundle_files.is_empty() {
+            return Err(HfError::FileNotFound(
+                "No SafeTensors files found in repository".into(),
+            ));
+        }
+
+        // Download each file
+        for filename in &bundle_files {
+            if show_progress {
+                println!("Downloading: {}", filename);
+            }
+            self.download_file(repo_id, filename, show_progress)?;
+        }
+
+        // Return the cache directory for this repo
+        let safe_repo = repo_id.replace('/', "--");
+        Ok(self.cache_dir.join(safe_repo))
     }
 
     /// Get the local path where a file would be cached

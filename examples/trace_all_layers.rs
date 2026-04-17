@@ -90,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             freq_scale,
             &backend,
             None,
+            None,
         )?;
 
         let (min, max, mean) = stats(hidden.as_f32()?);

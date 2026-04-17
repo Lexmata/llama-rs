@@ -7,7 +7,7 @@ use llama_rs::config::Config;
 use llama_rs::engine::{ChatEngine, Engine, EngineConfig};
 use llama_rs::gguf::{GgufFile, MetadataValue};
 #[cfg(feature = "huggingface")]
-use llama_rs::huggingface::{HfClient, format_bytes};
+use llama_rs::huggingface::{HfClient, RepoType, format_bytes};
 use llama_rs::model::ModelLoader;
 
 #[derive(Parser)]
@@ -1081,6 +1081,8 @@ fn run_server(
     max_context_len: usize,
     rag_database_url: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "rag"))]
+    let _ = rag_database_url;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         llama_rs::server::run_server(llama_rs::server::ServerConfig {
@@ -1932,26 +1934,39 @@ fn run_download(
 
     println!("Cache directory: {}", client.cache_dir().display());
 
-    // If no file specified, list available GGUF files
+    // If no file specified, auto-detect repo type
     if file.is_none() {
-        println!("\nFetching available GGUF files...");
-        let files = client.list_gguf_files(&repo_id)?;
+        let repo_type = client.detect_repo_type(&repo_id);
+        match repo_type {
+            Ok(RepoType::SafeTensors) => {
+                println!("\nSafeTensors model detected. Downloading bundle...");
+                let dir = client.download_safetensors_bundle(&repo_id, true)?;
+                println!("\nModel downloaded to: {}", dir.display());
+                println!("Run: llama-rs run {}", dir.display());
+                return Ok(());
+            }
+            Ok(RepoType::Gguf) | _ => {
+                // Existing GGUF listing behaviour
+                println!("\nFetching available GGUF files...");
+                let files = client.list_gguf_files(&repo_id)?;
 
-        println!("\nAvailable GGUF files:");
-        println!("{:<60} {:>12}", "Filename", "Size");
-        println!("{}", "-".repeat(74));
+                println!("\nAvailable GGUF files:");
+                println!("{:<60} {:>12}", "Filename", "Size");
+                println!("{}", "-".repeat(74));
 
-        for f in &files {
-            let size_str = f
-                .file_size()
-                .map(format_bytes)
-                .unwrap_or_else(|| "?".to_string());
-            println!("{:<60} {:>12}", f.path, size_str);
+                for f in &files {
+                    let size_str = f
+                        .file_size()
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "?".to_string());
+                    println!("{:<60} {:>12}", f.path, size_str);
+                }
+
+                println!("\nTo download, run:");
+                println!("  llama-rs download {} --file <filename>", repo);
+                return Ok(());
+            }
         }
-
-        println!("\nTo download, run:");
-        println!("  llama-rs download {} --file <filename>", repo);
-        return Ok(());
     }
 
     let filename = file.unwrap();

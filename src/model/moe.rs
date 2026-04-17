@@ -207,6 +207,8 @@ pub struct MoeExpert {
     pub up_proj: Tensor,
     /// Down projection [intermediate_dim, hidden_dim]
     pub down_proj: Tensor,
+    /// Use GELU-tanh activation instead of SiLU
+    pub use_gelu: bool,
 }
 
 impl MoeExpert {
@@ -216,6 +218,7 @@ impl MoeExpert {
             gate_proj: Tensor::zeros(vec![hidden_dim, intermediate_dim], DType::F32),
             up_proj: Tensor::zeros(vec![hidden_dim, intermediate_dim], DType::F32),
             down_proj: Tensor::zeros(vec![intermediate_dim, hidden_dim], DType::F32),
+            use_gelu: false,
         }
     }
 
@@ -240,9 +243,17 @@ impl MoeExpert {
             backend.vec_mat(x, &self.gate_proj, &mut gate_out)?;
         }
 
-        // Apply SiLU to gate
-        let mut gate_silu = Tensor::zeros(vec![intermediate_dim], DType::F32);
-        backend.silu(&gate_out, &mut gate_silu)?;
+        // Apply activation to gate
+        let mut gate_act = Tensor::zeros(vec![intermediate_dim], DType::F32);
+        if self.use_gelu {
+            let src = gate_out.as_f32()?;
+            let dst = gate_act.as_f32_mut()?;
+            for (d, &x) in dst.iter_mut().zip(src.iter()) {
+                *d = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
+            }
+        } else {
+            backend.silu(&gate_out, &mut gate_act)?;
+        }
 
         // Up projection: x @ up_proj
         let mut up_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
@@ -254,7 +265,7 @@ impl MoeExpert {
 
         // Element-wise multiply
         let mut intermediate = Tensor::zeros(vec![intermediate_dim], DType::F32);
-        backend.mul(&gate_silu, &up_out, &mut intermediate)?;
+        backend.mul(&gate_act, &up_out, &mut intermediate)?;
 
         // Down projection: intermediate @ down_proj
         let mut output = Tensor::zeros(vec![hidden_dim], DType::F32);
