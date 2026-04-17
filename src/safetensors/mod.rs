@@ -4,8 +4,10 @@
 //! Supports both single-file and sharded (multi-file) models.
 
 mod reader;
+mod names;
 
 pub use reader::{SafeTensorsFile, SafeTensorInfo, SafeTensorsDtype, ShardedSafeTensors};
+pub use names::TensorNameMapper;
 
 use thiserror::Error;
 
