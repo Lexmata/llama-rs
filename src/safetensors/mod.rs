@@ -5,9 +5,11 @@
 
 mod reader;
 mod names;
+mod loader;
 
 pub use reader::{SafeTensorsFile, SafeTensorInfo, SafeTensorsDtype, ShardedSafeTensors};
 pub use names::TensorNameMapper;
+pub use loader::SafeTensorsLoader;
 
 use thiserror::Error;
 
