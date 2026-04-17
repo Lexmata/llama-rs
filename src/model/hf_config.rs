@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::model::{
-    ActivationType, Architecture, ModelConfig, RopeConfig, RopeScalingType, RopeType,
+    ActivationType, Architecture, AttentionLayerConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType,
 };
 
 use super::error::{ModelError, ModelResult};
@@ -69,6 +69,31 @@ pub struct HfConfig {
 
     /// EOS token ID
     pub eos_token_id: Option<serde_json::Value>,
+
+    // Gemma 4 architecture fields
+    /// Per-layer sliding window attention pattern (Gemma 4)
+    #[serde(default)]
+    pub sliding_window_pattern: Option<Vec<bool>>,
+
+    /// Number of KV shared layers (Gemma 4)
+    #[serde(default)]
+    pub num_key_value_shared_layers: Option<usize>,
+
+    /// Per-layer input embedding dimension (Gemma 4 PLIE)
+    #[serde(default)]
+    pub n_embd_per_layer: Option<usize>,
+
+    /// SWA head dimension (Gemma 4)
+    #[serde(default)]
+    pub head_dim_swa: Option<usize>,
+
+    /// SWA RoPE frequency base (Gemma 4)
+    #[serde(default)]
+    pub rope_theta_swa: Option<f32>,
+
+    /// Sliding window size
+    #[serde(default)]
+    pub sliding_window: Option<usize>,
 }
 
 /// RoPE scaling configuration from config.json
@@ -160,7 +185,9 @@ impl HfConfig {
             _ => ActivationType::SiLU,
         };
 
-        Ok(ModelConfig {
+        let sliding_window = self.sliding_window.unwrap_or(0);
+
+        let mut config = ModelConfig {
             vocab_size,
             hidden_size,
             intermediate_size,
@@ -188,13 +215,60 @@ impl HfConfig {
             ssm_conv_kernel: 0,
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
-            sliding_window: 0,
+            sliding_window,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
             has_ffn_gate: true,
             attention_layer_configs: None,
             kv_source_layer: None,
-        })
+        };
+
+        // After building the base ModelConfig, add Gemma 4 heterogeneous attention
+        if let Some(ref pattern) = self.sliding_window_pattern {
+            // Only proceed if we have the sliding window pattern
+            if architecture.has_heterogeneous_attention() {
+                // SWA-specific fields (with fallbacks to global values)
+                let swa_head_dim = self.head_dim_swa.unwrap_or(config.head_dim);
+                let swa_kv_heads = config.num_kv_heads; // same for both types in Gemma 4
+                let swa_rope_freq_base = self.rope_theta_swa.unwrap_or(config.rope_config.freq_base);
+                // For HF models, we don't have separate rope_dims for SWA, use the same
+                let swa_rope_dims = config.rope_config.n_dims;
+
+                // Global attention params (from the base config)
+                let global_head_dim = config.head_dim;
+                let global_kv_heads = config.num_kv_heads;
+                let global_rope_freq_base = config.rope_config.freq_base;
+                let global_rope_dims = config.rope_config.n_dims;
+
+                // Build per-layer attention configs
+                config.attention_layer_configs =
+                    Some(ModelConfig::build_attention_layer_configs_from_pattern(
+                        pattern,
+                        swa_head_dim,
+                        swa_kv_heads,
+                        swa_rope_freq_base,
+                        swa_rope_dims,
+                        sliding_window,
+                        global_head_dim,
+                        global_kv_heads,
+                        global_rope_freq_base,
+                        global_rope_dims,
+                    ));
+
+                // Handle shared KV layers if specified
+                if let Some(shared_layers) = self.num_key_value_shared_layers {
+                    if shared_layers > 0 {
+                        config.kv_source_layer = Some(ModelConfig::build_kv_source_mapping(
+                            config.num_layers,
+                            shared_layers,
+                            config.attention_layer_configs.as_ref().unwrap(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(config)
     }
 }
