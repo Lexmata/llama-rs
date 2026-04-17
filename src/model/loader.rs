@@ -206,6 +206,19 @@ impl ModelLoader {
         let rope_n_dims = get_u32(&format!("{}.rope.dimension_count", arch))
             .unwrap_or(head_dim as u32) as usize;
 
+        // MRoPE dimension sections (Qwen 3.6: [11, 11, 10, 0])
+        let mrope_sections = if let Some(MetadataValue::Array(arr)) =
+            gguf.data.metadata.get(&format!("{}.rope.dimension_sections", arch))
+        {
+            let sections: Vec<usize> = arr.values.iter().filter_map(|v| match v {
+                MetadataValue::Int32(n) if *n > 0 => Some(*n as usize),
+                _ => None,
+            }).collect();
+            if sections.is_empty() { None } else { Some(sections) }
+        } else {
+            None
+        };
+
         let rope_config = RopeConfig {
             freq_base,
             freq_scale,
@@ -213,6 +226,7 @@ impl ModelLoader {
             scaling_type: RopeScalingType::None,
             original_max_position_embeddings: max_seq_len,
             rope_type,
+            mrope_sections,
         };
 
         // Architecture-specific configuration
@@ -1133,9 +1147,14 @@ fn load_full_attention(
         attention.set_attn_logit_softcap(config.attn_logit_softcap);
     }
 
-    // Qwen3Next uses [nope | rope] layout; all others use [rope | nope]
-    if matches!(arch, Architecture::Qwen3Next) {
+    // Qwen3Next/Qwen35Moe use [nope | rope] layout; all others use [rope | nope]
+    if matches!(arch, Architecture::Qwen3Next | Architecture::Qwen35Moe) {
         attention.set_rope_partial_at_end(true);
+    }
+
+    // MRoPE sections (Qwen 3.6)
+    if let Some(ref sections) = config.rope_config.mrope_sections {
+        attention.mrope_sections = Some(sections.clone());
     }
 
     // Per-layer sliding window, RoPE freq dim, V norm, attn scale (Gemma 4)

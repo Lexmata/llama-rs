@@ -303,6 +303,9 @@ pub struct Attention {
     pub sliding_window: usize,
     /// Apply raw RMS norm to V values (Gemma 4). No learned weights, just normalization.
     pub normalize_v: bool,
+    /// MRoPE dimension sections (pairs per axis). When present, frequency index
+    /// resets per section rather than using a global index.
+    pub mrope_sections: Option<Vec<usize>>,
 }
 
 impl Attention {
@@ -344,6 +347,7 @@ impl Attention {
             rope_dims: head_dim,
             rope_freq_dim: head_dim,
             normalize_v: false,
+            mrope_sections: None,
             scale: 1.0 / (head_dim as f32).sqrt(),
             use_neox_rope,
             has_attention_gate: false,
@@ -384,6 +388,7 @@ impl Attention {
             rope_dims,
             rope_freq_dim: rope_dims,
             normalize_v: false,
+            mrope_sections: None,
             scale: 1.0 / (key_length as f32).sqrt(),
             use_neox_rope,
             has_attention_gate,
@@ -573,15 +578,26 @@ impl Attention {
             let freq_dim = self.rope_freq_dim;
             let half_rope = self.rope_dims / 2;
             let position = pos as f32 / freq_scale;
-            // NeoX half-point: half the full key length for correct element pairing
-            let neox_half = kl / 2;
+            // NeoX half-point: half the ROPE dims (not full key length)
+            let neox_half = half_rope;
 
             let q_out = q_reshaped.as_f32_mut()?;
             let k_out = k_reshaped.as_f32_mut()?;
 
-            // Apply RoPE inline with correct freq_dim denominator
+            // Apply RoPE inline with correct freq_dim denominator.
+            // MRoPE (interleaved): pairs cycle through axes. Pair i belongs to
+            // axis (i % n_axes), with local index (i / n_axes). Each axis has
+            // its own frequency denominator (2 * section_pairs).
             for i in 0..half_rope {
-                let freq = 1.0 / freq_base.powf((2 * i) as f32 / freq_dim as f32);
+                let freq = if let Some(ref sections) = self.mrope_sections {
+                    let n_axes = sections.len();
+                    let axis = i % n_axes;
+                    let local_i = i / n_axes;
+                    let section_size = sections[axis] * 2;
+                    1.0 / freq_base.powf((2 * local_i) as f32 / section_size as f32)
+                } else {
+                    1.0 / freq_base.powf((2 * i) as f32 / freq_dim as f32)
+                };
                 let theta = position * freq;
                 let cos_t = theta.cos();
                 let sin_t = theta.sin();
