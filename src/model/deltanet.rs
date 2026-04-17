@@ -235,7 +235,7 @@ impl DeltaNetLayer {
             l2_normalize_inplace(&mut k_raw[offset..offset + cfg.head_k_dim], l2_eps);
         }
 
-        // Scale Q by 1/sqrt(head_k_dim) as in llama.cpp's build_delta_net_autoregressive
+        // Scale Q by 1/sqrt(head_k_dim) for the delta rule retrieval.
         let q_scale = 1.0 / (cfg.head_k_dim as f32).sqrt();
         for q in q_raw.iter_mut() {
             *q *= q_scale;
@@ -246,8 +246,8 @@ impl DeltaNetLayer {
         let k_expanded: Vec<f32>;
         let kv_ratio = cfg.num_v_heads / cfg.num_k_heads.max(1);
         if cfg.num_k_heads != cfg.num_v_heads {
-            q_expanded = repeat_tile(q_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
-            k_expanded = repeat_tile(k_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
+            q_expanded = repeat_interleave(q_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
+            k_expanded = repeat_interleave(k_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
         } else {
             q_expanded = q_raw.to_vec();
             k_expanded = k_raw.to_vec();
@@ -311,7 +311,11 @@ impl DeltaNetLayer {
             }
         }
 
-        // 9. Gated normalization: result = rms_norm(output) * silu(z)
+        // 9. Gated normalization: per-head rms_norm(output) * silu(z)
+        //
+        // The norm weight has shape [head_v_dim] and is applied identically
+        // within each value head. The z gate (from attn_gate projection) has
+        // shape [d_inner] and modulates each output element.
         let norm_w = self.ssm_norm.weight.as_f32()?;
         let norm_eps = self.ssm_norm.eps;
         let z_data = z_raw.as_f32()?;
@@ -323,9 +327,9 @@ impl DeltaNetLayer {
                 .map(|x| x * x)
                 .sum::<f32>()
                 / cfg.head_v_dim as f32;
-            let rms = (ss + norm_eps).sqrt();
+            let rms_inv = 1.0 / (ss + norm_eps).sqrt();
             for d in 0..cfg.head_v_dim {
-                let normed = output[offset + d] / rms * norm_w[d % norm_w.len()];
+                let normed = output[offset + d] * rms_inv * norm_w[d];
                 output[offset + d] = normed * silu(z_data[offset + d]);
             }
         }
@@ -383,16 +387,18 @@ impl DeltaNetLayer {
     }
 }
 
-/// Tile Q/K heads: expand [num_k_heads, head_dim] to [num_v_heads, head_dim]
-/// by tiling the heads (matching ggml_repeat_4d behavior).
+/// Expand Q/K heads for GQA: [num_k_heads, head_dim] → [num_v_heads, head_dim]
+/// by repeating each head `repeat` times consecutively.
 ///
-/// For num_k_heads=16 repeated 2x → [h0..h15, h0..h15] (NOT interleaved).
-fn repeat_tile(data: &[f32], num_heads: usize, head_dim: usize, repeat: usize) -> Vec<f32> {
+/// For num_k_heads=16, repeat=2 → [h0,h0,h1,h1,...,h15,h15]
+fn repeat_interleave(data: &[f32], num_heads: usize, head_dim: usize, repeat: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; num_heads * repeat * head_dim];
-    for r in 0..repeat {
-        let dst_base = r * num_heads * head_dim;
-        out[dst_base..dst_base + num_heads * head_dim]
-            .copy_from_slice(&data[..num_heads * head_dim]);
+    for h in 0..num_heads {
+        let src = h * head_dim;
+        for r in 0..repeat {
+            let dst = (h * repeat + r) * head_dim;
+            out[dst..dst + head_dim].copy_from_slice(&data[src..src + head_dim]);
+        }
     }
     out
 }
@@ -455,10 +461,10 @@ mod tests {
     }
 
     #[test]
-    fn test_repeat_tile() {
+    fn test_repeat_interleave() {
         let data = vec![1.0, 2.0, 3.0, 4.0]; // 2 heads, dim=2
-        let out = repeat_tile(&data, 2, 2, 3); // tile 3x → 6 heads
-        // Tiled: [h0, h1, h0, h1, h0, h1]
-        assert_eq!(out, vec![1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]);
+        let out = repeat_interleave(&data, 2, 2, 3); // interleave 3x → 6 heads
+        // Interleaved: [h0, h0, h0, h1, h1, h1]
+        assert_eq!(out, vec![1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0]);
     }
 }
