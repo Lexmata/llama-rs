@@ -2,7 +2,7 @@
 
 ## Overview
 
-Add a Hailo AI accelerator backend to llama-gguf, using the `hailort-sys` crate for
+Add a Hailo AI accelerator backend to llama-rs, using the `hailort-sys` crate for
 FFI bindings to libhailort. This backend targets all Hailo device families (Hailo-8,
 Hailo-8L, Hailo-10H) via the device-agnostic HailoRT runtime.
 
@@ -123,7 +123,7 @@ pub struct HailoConfig {
     pub hef_dir: Option<PathBuf>,
     pub auto_compile: bool,
     pub dfc_python: Option<PathBuf>,
-    pub cache_dir: PathBuf,             // Default: ~/.cache/llama-gguf/hailo/
+    pub cache_dir: PathBuf,             // Default: ~/.cache/llama-rs/hailo/
     pub target_arch: Option<String>,    // Auto-detected if None
     pub quantization: HailoQuantization, // INT8 (default) or INT4
 }
@@ -191,4 +191,4 @@ Integrates via `From<HailoError> for BackendError`.
 
 - Unit tests: config parsing, HEF manifest, ONNX subgraph export
 - Integration tests: require Hailo device, gated behind `#[cfg(feature = "hailo")]`
-- CLI subcommand: `llama-gguf hailo info` for device connectivity check
+- CLI subcommand: `llama-rs hailo info` for device connectivity check

@@ -1,10 +1,10 @@
-.\" Man page for llama-gguf-run
+.\" Man page for llama-rs-run
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-GGUF-RUN 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS-RUN 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf-run \- run inference on a GGUF model
+llama-rs-run \- run inference on a GGUF model
 .SH SYNOPSIS
-.B llama-gguf run
+.B llama-rs run
 [\fIOPTIONS\fR]
 \fIMODEL\fR
 .SH DESCRIPTION
@@ -58,29 +58,29 @@ Llama-2 instruction format used by Mistral.
 Basic text generation:
 .PP
 .RS
-.B llama-gguf run model.gguf -p "Once upon a time" -n 100
+.B llama-rs run model.gguf -p "Once upon a time" -n 100
 .RE
 .PP
 Deterministic output (greedy sampling):
 .PP
 .RS
-.B llama-gguf run model.gguf -p "1+1=" -n 5 --temperature 0
+.B llama-rs run model.gguf -p "1+1=" -n 5 --temperature 0
 .RE
 .PP
 Creative generation with higher temperature:
 .PP
 .RS
-.B llama-gguf run model.gguf -p "Write a poem about" --temperature 1.2 --top-p 0.9
+.B llama-rs run model.gguf -p "Write a poem about" --temperature 1.2 --top-p 0.9
 .RE
 .PP
 Reproducible output with seed:
 .PP
 .RS
-.B llama-gguf run model.gguf -p "Hello" --seed 42
+.B llama-rs run model.gguf -p "Hello" --seed 42
 .RE
 .SH SEE ALSO
-.BR llama-gguf (1),
-.BR llama-gguf-chat (1),
-.BR llama-gguf-info (1)
+.BR llama-rs (1),
+.BR llama-rs-chat (1),
+.BR llama-rs-info (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>

@@ -37,10 +37,19 @@ pub struct LlamaModel {
     recurrent_mask: Vec<bool>,
     /// Recurrent config (None if no recurrent layers)
     recurrent_config: Option<RecurrentConfig>,
+    /// Per-layer token embedding [n_epl * n_layers, vocab_size] (Gemma 4 PLIE)
+    per_layer_token_embd: Option<Tensor>,
+    /// Shared projection: hidden_size -> n_epl * n_layers (Gemma 4 PLIE)
+    per_layer_model_proj: Option<Linear>,
+    /// RMS norm for per-layer projection (applied per n_epl chunk)
+    per_layer_proj_norm: Option<super::layers::RMSNorm>,
+    /// Per-layer embedding dimension (256 for Gemma 4, 0 if PLIE inactive)
+    n_epl: usize,
 }
 
 impl LlamaModel {
     /// Create a new LLaMA model from loaded weights
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: ModelConfig,
         token_embedding: Tensor,
@@ -48,6 +57,10 @@ impl LlamaModel {
         norm: NormLayer,
         output: Linear,
         architecture: Architecture,
+        per_layer_token_embd: Option<Tensor>,
+        per_layer_model_proj: Option<Linear>,
+        per_layer_proj_norm: Option<super::layers::RMSNorm>,
+        n_epl: usize,
     ) -> ModelResult<Self> {
         if layers.len() != config.num_layers {
             return Err(ModelError::ConfigError(format!(
@@ -105,6 +118,10 @@ impl LlamaModel {
             architecture,
             recurrent_mask,
             recurrent_config,
+            per_layer_token_embd,
+            per_layer_model_proj,
+            per_layer_proj_norm,
+            n_epl,
         })
     }
 
@@ -146,6 +163,10 @@ impl LlamaModel {
         Architecture,
         Vec<bool>,
         Option<RecurrentConfig>,
+        Option<Tensor>,
+        Option<Linear>,
+        Option<super::layers::RMSNorm>,
+        usize,
     ) {
         (
             self.config,
@@ -156,6 +177,10 @@ impl LlamaModel {
             self.architecture,
             self.recurrent_mask,
             self.recurrent_config,
+            self.per_layer_token_embd,
+            self.per_layer_model_proj,
+            self.per_layer_proj_norm,
+            self.n_epl,
         )
     }
 
@@ -190,6 +215,132 @@ impl LlamaModel {
             backend.dequantize(&self.token_embedding, &mut dequant)?;
             Ok(std::borrow::Cow::Owned(dequant.as_f32()?.to_vec()))
         }
+    }
+
+    /// Dequantize the per-layer token embedding table once and return as `Cow`.
+    fn dequantize_per_layer_embeddings<'a>(
+        &'a self,
+        backend: &dyn Backend,
+    ) -> ModelResult<Option<std::borrow::Cow<'a, [f32]>>> {
+        match self.per_layer_token_embd {
+            None => Ok(None),
+            Some(ref embd) => {
+                if embd.dtype() == DType::F32 {
+                    Ok(Some(std::borrow::Cow::Borrowed(embd.as_f32()?)))
+                } else {
+                    let numel = embd.numel();
+                    let mut dequant = Tensor::zeros(vec![numel], DType::F32);
+                    backend.dequantize(embd, &mut dequant)?;
+                    Ok(Some(std::borrow::Cow::Owned(dequant.as_f32()?.to_vec())))
+                }
+            }
+        }
+    }
+
+    /// Compute PLIE (per-layer input embedding) signals for all layers and tokens.
+    ///
+    /// Returns a flat Vec<f32> of shape [num_tokens, n_epl * n_layers] that the
+    /// caller slices per-token and per-layer during the layer loop.
+    /// Returns None if PLIE is not active.
+    fn compute_plie_inputs(
+        &self,
+        tokens: &[u32],
+        hiddens: &[Tensor],
+        backend: &dyn Backend,
+    ) -> ModelResult<Option<Vec<f32>>> {
+        let n_epl = self.n_epl;
+        if n_epl == 0 {
+            return Ok(None);
+        }
+        let (per_layer_embd_data, per_layer_model_proj, per_layer_proj_norm) =
+            match (
+                &self.per_layer_token_embd,
+                &self.per_layer_model_proj,
+                &self.per_layer_proj_norm,
+            ) {
+                (Some(_), Some(proj), Some(norm)) => {
+                    let embd_data = self.dequantize_per_layer_embeddings(backend)?
+                        .expect("PLIE embedding must exist");
+                    (embd_data, proj, norm)
+                }
+                _ => return Ok(None),
+            };
+
+        let n_layers = self.config.num_layers;
+        let hidden_size = self.config.hidden_size;
+        let total_pl_dim = n_epl * n_layers;
+        let num_tokens = tokens.len();
+
+        let sqrt_n_epl = (n_epl as f32).sqrt();
+        let inv_sqrt_hidden = 1.0 / (hidden_size as f32).sqrt();
+        let inv_sqrt_2: f32 = 1.0 / 2.0f32.sqrt();
+        let norm_eps = per_layer_proj_norm.eps;
+        let norm_weight = per_layer_proj_norm.weight.as_f32()?;
+
+        // Result: [num_tokens * total_pl_dim]
+        let mut result = vec![0.0f32; num_tokens * total_pl_dim];
+
+        for (tok_idx, &token) in tokens.iter().enumerate() {
+            let token_id = token as usize;
+
+            // 1. Look up per-layer embedding for this token
+            // per_layer_token_embd is [total_pl_dim, vocab_size] in GGUF convention,
+            // but data layout is [vocab_size][total_pl_dim] (row-major by token)
+            let embd_start = token_id * total_pl_dim;
+            let embd_end = embd_start + total_pl_dim;
+            if embd_end > per_layer_embd_data.len() {
+                return Err(super::error::ModelError::InvalidMetadata {
+                    key: "per_layer_token_embd".into(),
+                    message: format!(
+                        "PLIE embedding out of bounds: token={}, need {}, have {}",
+                        token, embd_end, per_layer_embd_data.len()
+                    ),
+                });
+            }
+            let mut pl_embed = per_layer_embd_data[embd_start..embd_end].to_vec();
+
+            // Scale by sqrt(n_epl)
+            for v in pl_embed.iter_mut() {
+                *v *= sqrt_n_epl;
+            }
+
+            // 2. Project main embedding through per_layer_model_proj
+            let hidden_tensor = &hiddens[tok_idx];
+            let mut pl_proj_tensor = Tensor::zeros(vec![total_pl_dim], DType::F32);
+            per_layer_model_proj.forward(hidden_tensor, &mut pl_proj_tensor, backend)?;
+
+            let pl_proj = pl_proj_tensor.as_f32_mut()?;
+
+            // Scale by 1/sqrt(hidden_size)
+            for v in pl_proj.iter_mut() {
+                *v *= inv_sqrt_hidden;
+            }
+
+            // 3. RMS norm each n_epl chunk independently
+            for layer in 0..n_layers {
+                let start = layer * n_epl;
+                let end = start + n_epl;
+                let chunk = &mut pl_proj[start..end];
+
+                // Compute RMS
+                let ss: f32 = chunk.iter().map(|x| x * x).sum::<f32>() / n_epl as f32;
+                let rms_inv = 1.0 / (ss + norm_eps).sqrt();
+
+                // Apply: chunk[i] = chunk[i] / rms * norm_weight[i]
+                for (i, v) in chunk.iter_mut().enumerate() {
+                    *v = *v * rms_inv * norm_weight[i];
+                }
+            }
+
+            // 4. Combine: (pl_proj + pl_embed) * inv_sqrt_2
+            let out_start = tok_idx * total_pl_dim;
+            let out_slice = &mut result[out_start..out_start + total_pl_dim];
+            for i in 0..total_pl_dim {
+                out_slice[i] = (pl_proj[i] + pl_embed[i]) * inv_sqrt_2;
+            }
+        }
+
+        Ok(Some(result))
     }
 
     /// Get token embedding for given token IDs (public for testing)
@@ -324,6 +475,14 @@ impl Model for LlamaModel {
             }
         }
 
+        // Gemma 4 PLIE: pre-compute per-layer input embeddings for all tokens.
+        // This must happen AFTER Gemma embedding scaling but BEFORE the layer loop,
+        // because the projection uses the scaled main embedding as input.
+        let plie_inputs = self.compute_plie_inputs(tokens, &hiddens, backend)?;
+        let n_epl = self.n_epl;
+        let n_layers = self.config.num_layers;
+        let total_pl_dim = n_epl * n_layers;
+
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             for (token_offset, hidden) in hiddens.iter_mut().enumerate() {
                 let current_pos = ctx.position + token_offset;
@@ -332,25 +491,38 @@ impl Model for LlamaModel {
                     .as_mut()
                     .and_then(|rs| rs.states[layer_idx].as_mut());
 
+                // Extract per-layer input slice for this token + layer
+                let pl_slice = plie_inputs.as_ref().map(|all| {
+                    let token_base = token_offset * total_pl_dim;
+                    let layer_base = token_base + layer_idx * n_epl;
+                    &all[layer_base..layer_base + n_epl]
+                });
+
+                let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
+                let skip_kv = kv_slot != layer_idx;
                 *hidden = layer.forward(
                     hidden,
-                    &mut ctx.kv_cache.k_cache[layer_idx],
-                    &mut ctx.kv_cache.v_cache[layer_idx],
+                    &mut ctx.kv_cache.k_cache[kv_slot],
+                    &mut ctx.kv_cache.v_cache[kv_slot],
                     current_pos,
                     self.config.rope_config.freq_base,
                     self.config.rope_config.freq_scale,
                     backend,
                     recurrent_state,
+                    pl_slice,
+                    skip_kv,
                 )?;
             }
 
-            if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 && (layer_idx < 4 || layer_idx == 31) {
-                let h = hiddens.last().unwrap().as_f32().unwrap();
-                let n = h.len().min(8);
-                let is_rec = layer.is_recurrent();
-                let rms: f32 = h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32;
-                eprintln!("[DBG] layer {} ({}): rms={:.6} first8={:?}", layer_idx,
-                    if is_rec { "deltanet" } else { "attn" }, rms.sqrt(), &h[..n]);
+            if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
+                let show = std::env::var("LLAMA_DEBUG_FULL").is_ok()
+                    || layer_idx < 4 || layer_idx == self.layers.len() - 1;
+                if show {
+                    let h = hiddens.last().unwrap().as_f32().unwrap();
+                    let rms: f32 = (h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32).sqrt();
+                    eprintln!("[DBG] layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
+                        layer_idx, rms, h[0], h[1], h[2], h[3]);
+                }
             }
         }
 

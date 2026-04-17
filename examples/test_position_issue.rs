@@ -1,14 +1,14 @@
 //! Test if the issue is specifically with position 1.
 
-use llama_gguf::backend::Backend;
-use llama_gguf::backend::cpu::CpuBackend;
-use llama_gguf::model::{InferenceContext, Model, ModelLoader};
+use llama_rs::backend::Backend;
+use llama_rs::backend::cpu::CpuBackend;
+use llama_rs::model::{InferenceContext, Model, ModelLoader};
 use std::sync::Arc;
 
 fn test_position(
     model: &dyn Model,
     backend: Arc<dyn Backend>,
-    config: &llama_gguf::model::ModelConfig,
+    config: &llama_rs::model::ModelConfig,
     tokens: &[u32],
     desc: &str,
 ) {

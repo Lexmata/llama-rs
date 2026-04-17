@@ -11,13 +11,13 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use llama_gguf::distributed::proto::shard_service_client::ShardServiceClient;
-use llama_gguf::distributed::proto::{
+use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
+use llama_rs::distributed::proto::{
     ConfigureRequest, ForwardRequest, HealthRequest, LayerData, NamedTensor, ResetRequest,
 };
-use llama_gguf::distributed::tensor_transfer::{tensor_from_proto, tensor_to_proto};
-use llama_gguf::distributed::ShardServer;
-use llama_gguf::tensor::{DType, Tensor};
+use llama_rs::distributed::tensor_transfer::{tensor_from_proto, tensor_to_proto};
+use llama_rs::distributed::ShardServer;
+use llama_rs::tensor::{DType, Tensor};
 
 const HIDDEN_SIZE: usize = 32;
 const INTERMEDIATE_SIZE: usize = 64;

@@ -1,10 +1,10 @@
-.\" Man page for llama-gguf-models
+.\" Man page for llama-rs-models
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-GGUF-MODELS 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS-MODELS 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf-models \- manage local model cache
+llama-rs-models \- manage local model cache
 .SH SYNOPSIS
-.B llama-gguf models
+.B llama-rs models
 \fIACTION\fR
 [\fIOPTIONS\fR]
 .SH DESCRIPTION
@@ -44,44 +44,44 @@ List GGUF files available in a HuggingFace repository.
 List cached models:
 .PP
 .RS
-.B llama-gguf models list
+.B llama-rs models list
 .RE
 .PP
 Search HuggingFace for GGUF models:
 .PP
 .RS
-.B llama-gguf models search "llama 7b gguf"
+.B llama-rs models search "llama 7b gguf"
 .RE
 .PP
 Show cache information:
 .PP
 .RS
-.B llama-gguf models cache-info
+.B llama-rs models cache-info
 .RE
 .PP
 Clear cache with confirmation:
 .PP
 .RS
-.B llama-gguf models clear-cache
+.B llama-rs models clear-cache
 .RE
 .PP
 Clear cache without confirmation:
 .PP
 .RS
-.B llama-gguf models clear-cache -y
+.B llama-rs models clear-cache -y
 .RE
 .PP
 List files in a repository:
 .PP
 .RS
-.B llama-gguf models list-files Qwen/Qwen2.5-0.5B-Instruct-GGUF
+.B llama-rs models list-files Qwen/Qwen2.5-0.5B-Instruct-GGUF
 .RE
 .SH FILES
 .TP
-.I ~/.cache/llama-gguf/
+.I ~/.cache/llama-rs/
 Default model cache directory.
 .SH SEE ALSO
-.BR llama-gguf (1),
-.BR llama-gguf-download (1)
+.BR llama-rs (1),
+.BR llama-rs-download (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>

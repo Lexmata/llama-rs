@@ -1,4 +1,4 @@
-use llama_gguf::gguf::GgufFile;
+use llama_rs::gguf::GgufFile;
 use std::path::Path;
 
 fn main() {

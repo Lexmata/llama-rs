@@ -12,7 +12,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use llama_gguf::onnx::OnnxModelLoader;
+//! use llama_rs::onnx::OnnxModelLoader;
 //!
 //! let loader = OnnxModelLoader::load("model_dir/model.onnx").unwrap();
 //! let model = loader.build_model().unwrap();

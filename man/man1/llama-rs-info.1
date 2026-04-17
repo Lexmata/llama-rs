@@ -1,10 +1,10 @@
-.\" Man page for llama-gguf-info
+.\" Man page for llama-rs-info
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-GGUF-INFO 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS-INFO 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf-info \- display information about a GGUF model file
+llama-rs-info \- display information about a GGUF model file
 .SH SYNOPSIS
-.B llama-gguf info
+.B llama-rs info
 [\fB\-v\fR]
 \fIMODEL\fR
 .SH DESCRIPTION
@@ -38,16 +38,16 @@ List of model tensors with their names, dimensions, and data types.
 Show basic model information:
 .PP
 .RS
-.B llama-gguf info model.gguf
+.B llama-rs info model.gguf
 .RE
 .PP
 Show all metadata and tensors:
 .PP
 .RS
-.B llama-gguf info -v model.gguf
+.B llama-rs info -v model.gguf
 .RE
 .SH SEE ALSO
-.BR llama-gguf (1),
-.BR llama-gguf-run (1)
+.BR llama-rs (1),
+.BR llama-rs-run (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>

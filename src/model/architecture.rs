@@ -40,6 +40,7 @@ pub enum Architecture {
     Gemma2,
     Gemma3,
     Gemma3N,
+    Gemma4,
     GemmaEmbedding,
 
     // Others
@@ -184,6 +185,7 @@ impl Architecture {
             "gemma2" => Self::Gemma2,
             "gemma3" => Self::Gemma3,
             "gemma3n" => Self::Gemma3N,
+            "gemma4" => Self::Gemma4,
             "gemma-embedding" => Self::GemmaEmbedding,
             "falcon" => Self::Falcon,
             "falcon-h1" => Self::FalconH1,
@@ -322,6 +324,7 @@ impl Architecture {
             Self::Gemma2 => "gemma2",
             Self::Gemma3 => "gemma3",
             Self::Gemma3N => "gemma3n",
+            Self::Gemma4 => "gemma4",
             Self::GemmaEmbedding => "gemma-embedding",
             Self::Falcon => "falcon",
             Self::FalconH1 => "falcon-h1",
@@ -520,6 +523,7 @@ impl Architecture {
                 | Self::Gemma2
                 | Self::Gemma3
                 | Self::Gemma3N
+                | Self::Gemma4
                 | Self::Cohere2
                 | Self::Olmo2
         )
@@ -548,13 +552,13 @@ impl Architecture {
     pub fn has_post_ffn_norm(&self) -> bool {
         matches!(
             self,
-            Self::Gemma2 | Self::Gemma3 | Self::Gemma3N | Self::Cohere2 | Self::Olmo2
+            Self::Gemma2 | Self::Gemma3 | Self::Gemma3N | Self::Gemma4 | Self::Cohere2 | Self::Olmo2
         )
     }
 
     /// Check if this architecture uses logit softcapping
     pub fn has_logit_softcap(&self) -> bool {
-        matches!(self, Self::Gemma2)
+        matches!(self, Self::Gemma2 | Self::Gemma4)
     }
 
     /// Check if this architecture is in the Gemma family (uses weight+1 in RMS norm)
@@ -565,6 +569,7 @@ impl Architecture {
                 | Self::Gemma2
                 | Self::Gemma3
                 | Self::Gemma3N
+                | Self::Gemma4
                 | Self::GemmaEmbedding
         )
     }
@@ -613,6 +618,7 @@ impl Architecture {
                 | Self::StarCoder2
                 | Self::CodeShell
                 | Self::Refact
+                | Self::Gemma4
         )
     }
 
@@ -670,6 +676,12 @@ impl Architecture {
                 | Self::T5Encoder
         )
     }
+
+    /// Check if this architecture has heterogeneous attention layers
+    /// (different head dims, KV heads, RoPE per layer type)
+    pub fn has_heterogeneous_attention(&self) -> bool {
+        matches!(self, Self::Gemma4)
+    }
 }
 
 impl std::fmt::Display for Architecture {
@@ -720,5 +732,22 @@ mod tests {
         assert!(Architecture::Gemma2.is_llama_like());
         assert!(!Architecture::Bert.is_llama_like());
         assert!(!Architecture::Mamba.is_llama_like());
+    }
+
+    #[test]
+    fn test_gemma4_architecture() {
+        let arch = Architecture::from_gguf_str("gemma4");
+        assert_eq!(arch, Architecture::Gemma4);
+        assert_eq!(arch.as_str(), "gemma4");
+        assert!(arch.is_gemma());
+        assert!(arch.uses_qk_norm());
+        assert!(arch.has_post_ffn_norm());
+        assert!(arch.has_logit_softcap());
+        assert!(arch.uses_gelu());
+        assert!(arch.has_heterogeneous_attention());
+        assert!(arch.is_llama_like());
+        assert!(!arch.is_moe());
+        assert!(!arch.has_combined_qkv());
+        assert!(!arch.has_no_gate_ffn());
     }
 }

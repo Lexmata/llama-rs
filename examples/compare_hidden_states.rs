@@ -5,7 +5,7 @@
 //!
 //! Usage: cargo run --example compare_hidden_states -- <token_id>
 
-use llama_gguf::{
+use llama_rs::{
     backend::{Backend, cpu::CpuBackend},
     model::load_llama_model,
     tensor::{DType, Tensor},
@@ -75,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             freq_base,
             freq_scale,
             &backend,
+            None,
             None,
         )?;
 

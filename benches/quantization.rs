@@ -4,10 +4,10 @@
 
 use bytemuck::Zeroable;
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
-use llama_gguf::Backend;
-use llama_gguf::backend::cpu::CpuBackend;
-use llama_gguf::tensor::{DType, Tensor};
-use llama_gguf::tensor::quant::{
+use llama_rs::Backend;
+use llama_rs::backend::cpu::CpuBackend;
+use llama_rs::tensor::{DType, Tensor};
+use llama_rs::tensor::quant::{
     // Legacy blocks and dequant
     BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ8_0, BlockQ8_1,
     dequantize_q4_0, dequantize_q4_1, dequantize_q5_0, dequantize_q5_1,

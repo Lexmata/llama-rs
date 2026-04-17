@@ -38,9 +38,9 @@ impl Default for HailoConfig {
 
 fn dirs_or_fallback() -> PathBuf {
     if let Some(base) = directories::BaseDirs::new() {
-        base.cache_dir().join("llama-gguf").join("hailo")
+        base.cache_dir().join("llama-rs").join("hailo")
     } else {
-        PathBuf::from(".cache/llama-gguf/hailo")
+        PathBuf::from(".cache/llama-rs/hailo")
     }
 }
 

@@ -4,11 +4,11 @@
 
 #[cfg(feature = "cuda")]
 fn main() {
-    use llama_gguf::backend::cuda::gpu_only::GpuOnlyInference;
-    use llama_gguf::gguf::GgufFile;
-    use llama_gguf::model::ModelLoader;
-    use llama_gguf::sampling::{Sampler, SamplerConfig};
-    use llama_gguf::tokenizer::Tokenizer;
+    use llama_rs::backend::cuda::gpu_only::GpuOnlyInference;
+    use llama_rs::gguf::GgufFile;
+    use llama_rs::model::ModelLoader;
+    use llama_rs::sampling::{Sampler, SamplerConfig};
+    use llama_rs::tokenizer::Tokenizer;
     use std::io::{self, Write};
     use std::time::Instant;
 
@@ -76,7 +76,7 @@ fn main() {
         let logits = gpu.forward(current_token).expect("Forward failed");
 
         let logits_tensor =
-            llama_gguf::tensor::Tensor::from_f32(&logits, vec![logits.len()]).unwrap();
+            llama_rs::tensor::Tensor::from_f32(&logits, vec![logits.len()]).unwrap();
         let next_token = sampler.sample(&logits_tensor, &[]);
 
         if let Ok(text) = tokenizer.decode(&[next_token]) {

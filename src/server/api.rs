@@ -147,7 +147,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         .route("/v1/queue/status", get(handlers::queue_status))
         // Health and status
         .route("/health", get(handlers::health))
-        .route("/", get(|| async { "llama-gguf server" }))
+        .route("/", get(|| async { "llama-rs server" }))
         .with_state(app_state.clone());
 
     // Add RAG endpoints if configured
@@ -196,7 +196,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 
     eprintln!();
     eprintln!("╭────────────────────────────────────────────────────────────────────╮");
-    eprintln!("│                        llama-gguf Server                           │");
+    eprintln!("│                        llama-rs Server                           │");
     eprintln!("├────────────────────────────────────────────────────────────────────┤");
     eprintln!("│ Listening on: http://{:<48}│", addr);
     eprintln!("│ Concurrency:  {} concurrent, {} max queued{:<27}│", max_concurrent, max_queue_depth, "");
@@ -257,7 +257,9 @@ pub(crate) fn select_model_and_backend(
         );
     }
 
+    #[allow(unused_variables)]
     let architecture = model.architecture();
+    #[allow(unused_variables)]
     let max_seq_len = config.max_seq_len;
 
     #[cfg(feature = "cuda")]

@@ -2,11 +2,11 @@
 
 #[cfg(feature = "cuda")]
 fn main() {
-    use llama_gguf::backend::cuda::CudaBackend;
-    use llama_gguf::gguf::GgufFile;
-    use llama_gguf::model::{InferenceContext, Model, ModelLoader};
-    use llama_gguf::sampling::{Sampler, SamplerConfig};
-    use llama_gguf::tokenizer::Tokenizer;
+    use llama_rs::backend::cuda::CudaBackend;
+    use llama_rs::gguf::GgufFile;
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+    use llama_rs::sampling::{Sampler, SamplerConfig};
+    use llama_rs::tokenizer::Tokenizer;
     use std::io::{self, Write};
     use std::sync::Arc;
     use std::time::Instant;

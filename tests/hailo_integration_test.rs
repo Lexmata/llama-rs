@@ -1,17 +1,17 @@
 #![cfg(feature = "hailo")]
 
-use llama_gguf::backend::hailo::{
+use llama_rs::backend::hailo::{
     check_cache, model_config_hash, resolve_hef_path, HailoBackend, HailoConfig, HailoQuantization,
     HefManifest,
 };
-use llama_gguf::backend::{Backend, BackendError};
-use llama_gguf::model::ModelConfig;
-use llama_gguf::tensor::DType;
+use llama_rs::backend::{Backend, BackendError};
+use llama_rs::model::ModelConfig;
+use llama_rs::tensor::DType;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
 fn has_hailo_device() -> bool {
-    llama_gguf::backend::hailo::check_device_available().is_ok()
+    llama_rs::backend::hailo::check_device_available().is_ok()
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn test_hailo_backend_ops_unsupported() {
     let result = backend.alloc(&[4, 8], DType::F32);
     assert!(matches!(result, Err(BackendError::Unsupported(_))));
 
-    let tensor = llama_gguf::tensor::Tensor::zeros(vec![4, 8], DType::F32);
+    let tensor = llama_rs::tensor::Tensor::zeros(vec![4, 8], DType::F32);
     let result = backend.copy_to(&tensor);
     assert!(matches!(result, Err(BackendError::Unsupported(_))));
 }
@@ -168,7 +168,7 @@ fn test_hailo_context_creation() {
         eprintln!("Skipping: no Hailo device");
         return;
     }
-    let ctx = llama_gguf::backend::hailo::HailoContext::new().unwrap();
+    let ctx = llama_rs::backend::hailo::HailoContext::new().unwrap();
     let info = ctx.device_info();
     assert!(info.num_devices > 0);
     assert!(!info.library_version.is_empty());

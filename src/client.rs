@@ -1,13 +1,13 @@
 //! HTTP client for connecting to an OpenAI-compatible inference server.
 //!
 //! This module provides a `RemoteChatClient` that connects to a remote
-//! llama-gguf server (or any OpenAI-compatible API) and provides the same
+//! llama-rs server (or any OpenAI-compatible API) and provides the same
 //! interactive chat experience as the local `ChatEngine`.
 //!
 //! # Example
 //!
 //! ```no_run
-//! use llama_gguf::client::RemoteChatClient;
+//! use llama_rs::client::RemoteChatClient;
 //!
 //! let mut client = RemoteChatClient::new(
 //!     "http://192.168.1.4:8080",

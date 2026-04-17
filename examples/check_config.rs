@@ -1,5 +1,5 @@
-use llama_gguf::Model;
-use llama_gguf::model::load_llama_model;
+use llama_rs::Model;
+use llama_rs::model::load_llama_model;
 use std::path::Path;
 
 fn main() {

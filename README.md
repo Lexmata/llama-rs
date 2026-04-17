@@ -1,9 +1,9 @@
-# llama-gguf
+# llama-rs
 
 A high-performance Rust implementation of [llama.cpp](https://github.com/ggerganov/llama.cpp) - an LLM inference engine with full GGUF and ONNX support.
 
-[![Crates.io](https://img.shields.io/crates/v/llama-gguf.svg)](https://crates.io/crates/llama-gguf)
-[![License](https://img.shields.io/crates/l/llama-gguf.svg)](LICENSE-MIT)
+[![Crates.io](https://img.shields.io/crates/v/llama-rs.svg)](https://crates.io/crates/llama-rs)
+[![License](https://img.shields.io/crates/l/llama-rs.svg)](LICENSE-MIT)
 
 ## Features
 
@@ -27,40 +27,40 @@ A high-performance Rust implementation of [llama.cpp](https://github.com/ggergan
 ### From crates.io
 
 ```bash
-cargo install llama-gguf
+cargo install llama-rs
 ```
 
 ### From Source
 
 ```bash
-git clone https://github.com/Lexmata/llama-gguf.git
-cd llama-gguf
+git clone https://github.com/Lexmata/llama-rs.git
+cd llama-rs
 cargo build --release
 ```
 
-The binary will be at `target/release/llama-gguf`.
+The binary will be at `target/release/llama-rs`.
 
 ### System Installation with Man Pages
 
 **Option 1: Using cargo install (generates man pages from CLI)**
 
 ```bash
-cargo install llama-gguf
+cargo install llama-rs
 
 # Generate and install man pages
-llama-gguf manpages ~/.local/share/man/man1
+llama-rs manpages ~/.local/share/man/man1
 mandb -u
 
 # Or system-wide (requires sudo)
-sudo llama-gguf manpages /usr/local/share/man/man1
+sudo llama-rs manpages /usr/local/share/man/man1
 sudo mandb
 ```
 
 **Option 2: Using make (includes detailed hand-written man pages)**
 
 ```bash
-git clone https://github.com/Lexmata/llama-gguf.git
-cd llama-gguf
+git clone https://github.com/Lexmata/llama-rs.git
+cd llama-rs
 
 # Build and install to /usr/local (requires sudo)
 sudo make install
@@ -75,18 +75,18 @@ sudo make install-man
 After installation, access documentation with:
 
 ```bash
-man llama-gguf           # Main command overview
-man llama-gguf-run       # Run inference
-man llama-gguf-chat      # Interactive chat
-man llama-gguf-serve     # HTTP server
-man llama-gguf-rag       # RAG operations
+man llama-rs           # Main command overview
+man llama-rs-run       # Run inference
+man llama-rs-chat      # Interactive chat
+man llama-rs-serve     # HTTP server
+man llama-rs-rag       # RAG operations
 ```
 
 ### As a Library
 
 ```toml
 [dependencies]
-llama-gguf = "0.10"
+llama-rs = "0.10"
 ```
 
 ## Quick Start
@@ -95,33 +95,33 @@ llama-gguf = "0.10"
 
 ```bash
 # List available files in a repository
-llama-gguf download Qwen/Qwen2.5-0.5B-Instruct-GGUF
+llama-rs download Qwen/Qwen2.5-0.5B-Instruct-GGUF
 
 # Download a specific quantized model
-llama-gguf download Qwen/Qwen2.5-0.5B-Instruct-GGUF -f qwen2.5-0.5b-instruct-q4_k_m.gguf
+llama-rs download Qwen/Qwen2.5-0.5B-Instruct-GGUF -f qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
 
 ### Run Inference
 
 ```bash
 # Basic text generation (GGUF)
-llama-gguf run model.gguf -p "Hello, world!" -n 50
+llama-rs run model.gguf -p "Hello, world!" -n 50
 
 # ONNX model (requires config.json and tokenizer.json in same directory)
-llama-gguf run model.onnx -p "Hello, world!" -n 50
+llama-rs run model.onnx -p "Hello, world!" -n 50
 
 # With sampling parameters
-llama-gguf run model.gguf -p "Once upon a time" -n 100 --temperature 0.8 --top-k 40
+llama-rs run model.gguf -p "Once upon a time" -n 100 --temperature 0.8 --top-k 40
 
 # Deterministic output (greedy sampling)
-llama-gguf run model.gguf -p "1+1=" -n 5 --temperature 0
+llama-rs run model.gguf -p "1+1=" -n 5 --temperature 0
 ```
 
 ### Model Information
 
 ```bash
-llama-gguf info model.gguf
-llama-gguf info model.onnx
+llama-rs info model.gguf
+llama-rs info model.onnx
 ```
 
 ## Supported Models
@@ -177,7 +177,7 @@ See [MODEL_COMPATIBILITY.md](docs/MODEL_COMPATIBILITY.md) for detailed compatibi
 
 ```bash
 CUDA_PATH=/opt/cuda cargo build --release --features cuda
-llama-gguf run model.gguf -p "Hello" --gpu
+llama-rs run model.gguf -p "Hello" --gpu
 ```
 
 Requires NVIDIA GPU with compute capability 6.0+ and CUDA Toolkit 12.0+.
@@ -188,7 +188,7 @@ The CUDA backend provides full GPU-resident inference via `GpuOnlyInference`, ke
 
 ```bash
 cargo build --release --features metal
-llama-gguf run model.gguf -p "Hello" --gpu
+llama-rs run model.gguf -p "Hello" --gpu
 ```
 
 Requires macOS with Metal-capable GPU.
@@ -197,7 +197,7 @@ Requires macOS with Metal-capable GPU.
 
 ```bash
 cargo build --release --features dx12
-llama-gguf run model.gguf -p "Hello" --gpu
+llama-rs run model.gguf -p "Hello" --gpu
 ```
 
 Requires Windows 10+ with a DirectX 12 compatible GPU.
@@ -206,7 +206,7 @@ Requires Windows 10+ with a DirectX 12 compatible GPU.
 
 ```bash
 cargo build --release --features vulkan
-llama-gguf run model.gguf -p "Hello" --gpu
+llama-rs run model.gguf -p "Hello" --gpu
 ```
 
 Requires Vulkan SDK and a Vulkan-capable GPU.
@@ -244,7 +244,7 @@ docker run -d --name pgvector -p 5432:5432 \
 ### Library Usage
 
 ```rust
-use llama_gguf::{RagConfig, RagStore, NewDocument};
+use llama_rs::{RagConfig, RagStore, NewDocument};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -288,15 +288,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```bash
 # Ingest documents
-llama-gguf rag ingest --config rag.toml --source ./docs/
+llama-rs rag ingest --config rag.toml --source ./docs/
 
 # Search
-llama-gguf rag search --config rag.toml --query "How does authentication work?"
+llama-rs rag search --config rag.toml --query "How does authentication work?"
 ```
 
 ## ONNX Support
 
-llama-gguf can load models exported to ONNX format via [HuggingFace Optimum](https://huggingface.co/docs/optimum/). ONNX support is enabled by default.
+llama-rs can load models exported to ONNX format via [HuggingFace Optimum](https://huggingface.co/docs/optimum/). ONNX support is enabled by default.
 
 **Supported formats:**
 - F32, F16, and BF16 weight tensors (F16/BF16 auto-converted to F32)
@@ -318,13 +318,13 @@ optimum-cli export onnx --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 ./tinyllama-o
 ```
 
 ```bash
-llama-gguf run ./tinyllama-onnx/model.onnx -p "Hello!" -n 50
+llama-rs run ./tinyllama-onnx/model.onnx -p "Hello!" -n 50
 ```
 
 ## Library Usage
 
 ```rust
-use llama_gguf::{
+use llama_rs::{
     backend::cpu::CpuBackend,
     gguf::GgufFile,
     model::{load_llama_model, InferenceContext},
@@ -366,7 +366,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## CLI Reference
 
 ```
-llama-gguf <COMMAND>
+llama-rs <COMMAND>
 
 Commands:
   info         Display model information

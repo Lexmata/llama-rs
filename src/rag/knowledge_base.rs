@@ -13,7 +13,7 @@
 //! # Example
 //!
 //! ```rust,ignore
-//! use llama_gguf::rag::{KnowledgeBase, KnowledgeBaseConfig, DataSource, ChunkingStrategy};
+//! use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, DataSource, ChunkingStrategy};
 //!
 //! // Create a knowledge base
 //! let kb = KnowledgeBase::create(KnowledgeBaseConfig {

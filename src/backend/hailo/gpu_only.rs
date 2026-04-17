@@ -66,6 +66,10 @@ impl HailoGpuInference {
             architecture,
             recurrent_mask,
             recurrent_config,
+            _per_layer_token_embd,
+            _per_layer_model_proj,
+            _per_layer_proj_norm,
+            _n_epl,
         ) = model.into_parts();
 
         if recurrent_config.is_some() || recurrent_mask.iter().any(|&r| r) {

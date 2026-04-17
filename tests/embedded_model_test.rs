@@ -3,9 +3,9 @@
 //! and verifies metadata and tensor round-tripping.
 
 use bytemuck;
-use llama_gguf::gguf::{GgmlType, GgufWriter, TensorToWrite};
-use llama_gguf::gguf::{MetadataArray, MetadataValue};
-use llama_gguf::GgufFile;
+use llama_rs::gguf::{GgmlType, GgufWriter, TensorToWrite};
+use llama_rs::gguf::{MetadataArray, MetadataValue};
+use llama_rs::GgufFile;
 use tempfile::NamedTempFile;
 
 fn create_temp_gguf_path() -> NamedTempFile {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Metal Backend Test Script for llama-gguf
+# Metal Backend Test Script for llama-rs
 # =============================================================================
 #
 # This script tests the Metal backend on macOS hardware. It is designed to be
@@ -81,7 +81,7 @@ done
 # Preflight checks
 # =============================================================================
 
-echo -e "${BLUE}=== llama-gguf Metal Backend Test Suite ===${NC}"
+echo -e "${BLUE}=== llama-rs Metal Backend Test Suite ===${NC}"
 echo ""
 
 # Check we're on macOS
@@ -138,7 +138,7 @@ echo -e "${BLUE}--- Phase 1: Building with Metal backend ---${NC}"
 cd "$PROJECT_DIR"
 
 # Build the library with Metal support
-echo "Building llama-gguf with --features metal..."
+echo "Building llama-rs with --features metal..."
 BUILD_START=$(date +%s)
 
 if cargo build --features metal 2>&1; then

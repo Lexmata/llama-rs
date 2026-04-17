@@ -1,6 +1,6 @@
 # Profiling Guide
 
-Performance profiling for llama-gguf using flamegraphs and system profilers.
+Performance profiling for llama-rs using flamegraphs and system profilers.
 
 ## Prerequisites
 
@@ -32,7 +32,7 @@ Run a short inference session and capture a flamegraph:
 
 ```bash
 # Profile a model run (adjust model path and token count)
-cargo flamegraph --release --bin llama-gguf -- \
+cargo flamegraph --release --bin llama-rs -- \
   run model.gguf -p "Hello" -n 50
 
 # Output: flamegraph.svg (open in browser)
@@ -54,11 +54,11 @@ cargo flamegraph --release --bench quantization -- --bench "dequant_kquant"
 
 ```bash
 # Higher sampling frequency for short operations
-cargo flamegraph --release --freq 5000 --bin llama-gguf -- \
+cargo flamegraph --release --freq 5000 --bin llama-rs -- \
   run model.gguf -p "Test" -n 20
 
 # Include kernel frames (Linux only, requires root)
-sudo cargo flamegraph --release --root --bin llama-gguf -- \
+sudo cargo flamegraph --release --root --bin llama-rs -- \
   run model.gguf -p "Test" -n 20
 ```
 
@@ -166,7 +166,7 @@ For profiling with better debug symbols (slightly slower builds):
 
 ```bash
 # Build with debug info for release (better stack traces in flamegraphs)
-CARGO_PROFILE_RELEASE_DEBUG=2 cargo flamegraph --release --bin llama-gguf -- \
+CARGO_PROFILE_RELEASE_DEBUG=2 cargo flamegraph --release --bin llama-rs -- \
   run model.gguf -p "Hello" -n 50
 ```
 

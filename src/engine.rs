@@ -1,4 +1,4 @@
-//! High-level inference engine for llama-gguf.
+//! High-level inference engine for llama-rs.
 //!
 //! Provides [`Engine`] and [`ChatEngine`] for easy model loading and text generation
 //! without needing to manually wire together GGUF files, tokenizers, backends, and samplers.
@@ -6,7 +6,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use llama_gguf::engine::{Engine, EngineConfig};
+//! use llama_rs::engine::{Engine, EngineConfig};
 //!
 //! let engine = Engine::load(EngineConfig {
 //!     model_path: "model.gguf".into(),
@@ -23,7 +23,9 @@ use crate::backend::Backend;
 use crate::gguf::GgufFile;
 use crate::model::{
     EmbeddingConfig, EmbeddingExtractor, InferenceContext, Model, ModelConfig, ModelLoader,
+    ModelSource, build_llama_model,
 };
+use crate::safetensors::SafeTensorsLoader;
 use crate::sampling::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 
@@ -174,6 +176,26 @@ pub enum ChatTemplate {
 }
 
 impl ChatTemplate {
+    /// Detect chat template from a HuggingFace `tokenizer_config.json` file.
+    ///
+    /// Reads the `chat_template` field (a Jinja2 string) and pattern-matches
+    /// against known token markers.  Returns `None` on any IO or parse error.
+    pub fn from_tokenizer_config(path: &std::path::Path) -> Option<Self> {
+        let data = std::fs::read_to_string(path).ok()?;
+        let json: serde_json::Value = serde_json::from_str(&data).ok()?;
+        let template = json.get("chat_template")?.as_str()?;
+
+        if template.contains("<|user|>") {
+            Some(ChatTemplate::UserAssistant)
+        } else if template.contains("<|im_start|>") {
+            Some(ChatTemplate::ChatML)
+        } else if template.contains("[INST]") {
+            Some(ChatTemplate::Llama2)
+        } else {
+            Some(ChatTemplate::None)
+        }
+    }
+
     /// Detect chat template from model type string (for ONNX models without GGUF metadata).
     pub fn detect_from_model_type(model_type: Option<&str>) -> Self {
         match model_type {
@@ -334,7 +356,7 @@ impl Engine {
 
         let path = std::path::Path::new(&config.model_path);
 
-        // Detect format by extension
+        // Detect format by extension or directory contents
         match path.extension().and_then(|e| e.to_str()) {
             #[cfg(feature = "onnx")]
             Some("onnx") => Self::load_onnx(config),
@@ -343,6 +365,10 @@ impl Engine {
                 "ONNX support requires the `onnx` feature. Build with: cargo build --features onnx"
                     .into(),
             )),
+            Some("safetensors") => Self::load_safetensors(config),
+            _ if path.is_dir() && path.join("config.json").exists() => {
+                Self::load_safetensors(config)
+            }
             _ => Self::load_gguf(config),
         }
     }
@@ -434,6 +460,132 @@ impl Engine {
 
         Ok(Self {
             gguf: Some(gguf),
+            model,
+            tokenizer,
+            config: model_config,
+            backend,
+            sampler_config,
+            chat_template,
+            add_bos,
+            engine_config: config,
+        })
+    }
+
+    /// Load from a HuggingFace SafeTensors model directory.
+    ///
+    /// Expects a directory containing `config.json`, `tokenizer.json`, and one
+    /// or more `.safetensors` weight files.  Also accepts a path pointing to a
+    /// specific `.safetensors` file, in which case the parent directory is used.
+    fn load_safetensors(config: EngineConfig) -> Result<Self, EngineError> {
+        tracing::info!("Loading SafeTensors model from: {}", config.model_path);
+
+        let path = std::path::Path::new(&config.model_path);
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(std::path::Path::new("."))
+        };
+
+        // Load tokenizer
+        tracing::info!("Loading tokenizer...");
+        let tokenizer = if let Some(ref tok_path) = config.tokenizer_path {
+            // User-specified tokenizer
+            if tok_path.ends_with(".json") {
+                Tokenizer::from_hf_json(tok_path)?
+            } else {
+                let tok_gguf = GgufFile::open(tok_path)?;
+                Tokenizer::from_gguf(&tok_gguf)?
+            }
+        } else {
+            // Look for tokenizer.json in the model directory
+            let tok_path = dir.join("tokenizer.json");
+            if tok_path.exists() {
+                tracing::info!("Using tokenizer.json from: {}", tok_path.display());
+                Tokenizer::from_hf_json(&tok_path)?
+            } else {
+                return Err(EngineError::Other(format!(
+                    "No tokenizer.json found in {}. Use --tokenizer to specify one.",
+                    dir.display()
+                )));
+            }
+        };
+        tracing::info!("Vocabulary size: {}", tokenizer.vocab_size);
+
+        // Load model weights from SafeTensors
+        tracing::info!("Loading model weights...");
+        let mut loader = SafeTensorsLoader::load(path)?;
+
+        // Clamp context length if configured
+        if let Some(cap) = config.max_context_len {
+            if cap > 0 && cap < loader.config().max_seq_len {
+                tracing::info!(
+                    "Capping context length from {} to {}",
+                    loader.config().max_seq_len,
+                    cap
+                );
+                loader.config_mut().max_seq_len = cap;
+            }
+        }
+
+        let model_config = loader.config().clone();
+        let architecture = loader.architecture();
+
+        tracing::info!(
+            "Model: {} layers, {} heads, {} hidden dim, {} ctx, arch={:?}",
+            model_config.num_layers,
+            model_config.num_heads,
+            model_config.hidden_size,
+            model_config.max_seq_len,
+            architecture,
+        );
+
+        // Build model using the shared format-independent builder
+        let concrete_model = build_llama_model(&loader)?;
+
+        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if config.use_gpu {
+            Self::select_gpu_model(concrete_model, &model_config, &config)
+        } else {
+            (
+                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                Box::new(concrete_model),
+            )
+        };
+
+        // Detect chat template from tokenizer_config.json, then fall back
+        // to model-type heuristic.
+        let chat_template = {
+            let tc_path = dir.join("tokenizer_config.json");
+            ChatTemplate::from_tokenizer_config(&tc_path)
+        }
+        .unwrap_or_else(|| {
+            // Read model_type from config.json for fallback detection
+            let config_path = dir.join("config.json");
+            let model_type = std::fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|s| {
+                    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+                    v.get("model_type")?.as_str().map(|s| s.to_string())
+                });
+            ChatTemplate::detect_from_model_type(model_type.as_deref())
+        });
+        tracing::info!("Chat template: {:?}", chat_template);
+
+        // For HF models, default to adding BOS
+        let add_bos = true;
+
+        let sampler_config = SamplerConfig {
+            temperature: config.temperature,
+            top_k: config.top_k,
+            top_p: config.top_p,
+            repeat_penalty: config.repeat_penalty,
+            seed: config.seed,
+            ..Default::default()
+        };
+
+        tracing::info!("Engine ready (SafeTensors)");
+
+        Ok(Self {
+            gguf: None,
             model,
             tokenizer,
             config: model_config,

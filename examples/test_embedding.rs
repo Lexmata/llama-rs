@@ -1,8 +1,8 @@
 // Test embedding lookup and compare
-use llama_gguf::Backend;
-use llama_gguf::backend::cpu::CpuBackend;
-use llama_gguf::gguf::GgufFile;
-use llama_gguf::tensor::{DType, Tensor};
+use llama_rs::Backend;
+use llama_rs::backend::cpu::CpuBackend;
+use llama_rs::gguf::GgufFile;
+use llama_rs::tensor::{DType, Tensor};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CpuBackend::new();
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let emb_tensor = Tensor::new(
         emb_data.to_vec(),
         vec![hidden_size, vocab_size],
-        llama_gguf::tensor::DType::from(emb_info.dtype),
+        llama_rs::tensor::DType::from(emb_info.dtype),
     )?;
 
     // Dequantize

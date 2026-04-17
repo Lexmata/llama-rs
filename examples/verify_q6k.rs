@@ -1,6 +1,6 @@
 //! Verify Q6_K dequantization against known values
 
-use llama_gguf::{
+use llama_rs::{
     backend::{Backend, cpu::CpuBackend},
     model::load_llama_model,
     tensor::{DType, Tensor},

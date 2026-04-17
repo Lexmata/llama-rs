@@ -7,7 +7,7 @@
 //! # Knowledge Base API (Recommended)
 //!
 //! ```rust,ignore
-//! use llama_gguf::rag::{KnowledgeBase, KnowledgeBaseBuilder, DataSource, ChunkingStrategy};
+//! use llama_rs::rag::{KnowledgeBase, KnowledgeBaseBuilder, DataSource, ChunkingStrategy};
 //!
 //! // Create a knowledge base with the builder
 //! let kb = KnowledgeBaseBuilder::new("my-kb")
@@ -39,7 +39,7 @@
 //! For direct vector store access:
 //!
 //! ```rust,ignore
-//! use llama_gguf::rag::{RagConfig, RagStore, MetadataFilter};
+//! use llama_rs::rag::{RagConfig, RagStore, MetadataFilter};
 //!
 //! let config = RagConfig::load(Some("rag.toml"))?;
 //! let store = RagStore::connect(config).await?;

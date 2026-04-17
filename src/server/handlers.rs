@@ -178,7 +178,7 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelsRespo
             id: model_name.clone(),
             object: "model".to_string(),
             created: now_secs(),
-            owned_by: "llama-gguf".to_string(),
+            owned_by: "llama-rs".to_string(),
         }],
     })
 }

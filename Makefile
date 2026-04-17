@@ -1,4 +1,4 @@
-# Makefile for llama-gguf
+# Makefile for llama-rs
 # Copyright (c) 2026 Lexmata LLC
 
 PREFIX ?= /usr/local
@@ -23,9 +23,9 @@ install: install-bin install-man
 
 # Install binary only
 install-bin: release
-	@echo "Installing llama-gguf to $(BINDIR)..."
+	@echo "Installing llama-rs to $(BINDIR)..."
 	install -d $(BINDIR)
-	install -m 755 target/release/llama-gguf $(BINDIR)/llama-gguf
+	install -m 755 target/release/llama-rs $(BINDIR)/llama-rs
 
 # Install man pages only
 install-man:
@@ -39,8 +39,8 @@ install-man:
 
 # Uninstall binary and man pages
 uninstall:
-	@echo "Removing llama-gguf from $(BINDIR)..."
-	rm -f $(BINDIR)/llama-gguf
+	@echo "Removing llama-rs from $(BINDIR)..."
+	rm -f $(BINDIR)/llama-rs
 	@echo "Removing man pages from $(MANDIR)/man1..."
 	@for page in $(MAN1_PAGES); do \
 		rm -f $(MANDIR)/man1/$$(basename $$page); \
@@ -52,7 +52,7 @@ clean:
 
 # Show help
 help:
-	@echo "llama-gguf Makefile"
+	@echo "llama-rs Makefile"
 	@echo ""
 	@echo "Targets:"
 	@echo "  all          Build debug version (default)"

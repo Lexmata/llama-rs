@@ -15,7 +15,7 @@ use super::{RagConfig, RagError, RagResult};
 /// # Example
 /// 
 /// ```rust,ignore
-/// use llama_gguf::rag::MetadataFilter;
+/// use llama_rs::rag::MetadataFilter;
 /// 
 /// // Simple equality filter
 /// let filter = MetadataFilter::eq("source", "docs/readme.md");
@@ -766,7 +766,7 @@ impl RagStore {
     /// # Example
     ///
     /// ```rust,ignore
-    /// use llama_gguf::rag::{RagStore, MetadataFilter};
+    /// use llama_rs::rag::{RagStore, MetadataFilter};
     ///
     /// // Search with a simple filter
     /// let filter = MetadataFilter::eq("type", "documentation");

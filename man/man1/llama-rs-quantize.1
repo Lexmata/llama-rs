@@ -1,10 +1,10 @@
-.\" Man page for llama-gguf-quantize
+.\" Man page for llama-rs-quantize
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-GGUF-QUANTIZE 1 "February 2026" "llama-gguf 0.5.2" "User Commands"
+.TH LLAMA-RS-QUANTIZE 1 "February 2026" "llama-rs 0.5.2" "User Commands"
 .SH NAME
-llama-gguf-quantize \- quantize a model to a different format
+llama-rs-quantize \- quantize a model to a different format
 .SH SYNOPSIS
-.B llama-gguf quantize
+.B llama-rs quantize
 [\fIOPTIONS\fR]
 \fIINPUT\fR
 \fIOUTPUT\fR
@@ -48,16 +48,16 @@ q8_0;8;Excellent;~7.0 GB
 Quantize to Q4_0:
 .PP
 .RS
-.B llama-gguf quantize model-f16.gguf model-q4_0.gguf -t q4_0
+.B llama-rs quantize model-f16.gguf model-q4_0.gguf -t q4_0
 .RE
 .PP
 Quantize to Q5_K with custom thread count:
 .PP
 .RS
-.B llama-gguf quantize model-f16.gguf model-q5k.gguf -t q5_k --threads 8
+.B llama-rs quantize model-f16.gguf model-q5k.gguf -t q5_k --threads 8
 .RE
 .SH SEE ALSO
-.BR llama-gguf (1),
-.BR llama-gguf-info (1)
+.BR llama-rs (1),
+.BR llama-rs-info (1)
 .SH AUTHORS
 Lexmata LLC <jquinn@lexmata.ai>
