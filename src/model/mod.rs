@@ -50,7 +50,7 @@ pub use mamba::{MambaConfig, MambaState, MambaLayer};
 pub use bert::{BertLayer, BertModel};
 pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 pub use llama::LlamaModel;
-pub use loader::{ModelLoader, load_llama_model};
+pub use loader::{ModelLoader, ModelSource, build_llama_model, load_llama_model};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
 pub use paged::{BlockId, BlockTable, PageAllocator, PagedKVPool, PagedSequence, DEFAULT_BLOCK_SIZE};

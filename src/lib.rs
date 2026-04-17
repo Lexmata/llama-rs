@@ -60,7 +60,7 @@ pub use gguf::{
 };
 pub use model::{
     Architecture, InferenceContext, KVCache, LlamaModel, Model, ModelConfig, ModelError,
-    ModelLoader, load_llama_model,
+    ModelLoader, ModelSource, build_llama_model, load_llama_model,
     // DeltaNet / SSM
     AttentionLayer, DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentState,
     // LoRA
