@@ -567,79 +567,125 @@ impl Attention {
         // For most models rope_freq_dim == rope_dims. For Gemma 4 global
         // layers, rope_freq_dim = 512 (full head_dim) but rope_dims = 128
         // (only 64 pairs are rotated).
-        //
-        // NeoX pairing for partial RoPE: in NeoX layout, pair `i` connects
-        // elements `(i, i + kl/2)` within each head — the half-point is always
-        // half the full key length, NOT half of rope_dims. This matches
-        // llama.cpp's `ggml_rope_ext` which applies NeoX over the full
-        // n_rot dimension with freq_factors masking frozen pairs.
         if self.rope_dims > 0 && self.rope_dims < kl {
             let rope_offset = if self.rope_partial_at_end { kl - self.rope_dims } else { 0 };
-            let freq_dim = self.rope_freq_dim;
-            let half_rope = self.rope_dims / 2;
-            let position = pos as f32 / freq_scale;
-            // NeoX half-point: half the ROPE dims (not full key length)
-            let neox_half = half_rope;
+            let needs_inline = self.rope_freq_dim != self.rope_dims || self.mrope_sections.is_some();
 
-            let q_out = q_reshaped.as_f32_mut()?;
-            let k_out = k_reshaped.as_f32_mut()?;
+            if needs_inline {
+                // Inline RoPE: needed when freq_dim != rope_dims (Gemma 4 global)
+                // or when MRoPE sections are present (Qwen 3.6).
+                let freq_dim = self.rope_freq_dim;
+                let half_rope = self.rope_dims / 2;
+                let position = pos as f32 / freq_scale;
+                let neox_half = half_rope;
 
-            // Apply RoPE inline with correct freq_dim denominator.
-            // MRoPE (interleaved): pairs cycle through axes. Pair i belongs to
-            // axis (i % n_axes), with local index (i / n_axes). Each axis has
-            // its own frequency denominator (2 * section_pairs).
-            for i in 0..half_rope {
-                let freq = if let Some(ref sections) = self.mrope_sections {
-                    let n_axes = sections.len();
-                    let axis = i % n_axes;
-                    let local_i = i / n_axes;
-                    let section_size = sections[axis] * 2;
-                    1.0 / freq_base.powf((2 * local_i) as f32 / section_size as f32)
-                } else {
-                    1.0 / freq_base.powf((2 * i) as f32 / freq_dim as f32)
-                };
-                let theta = position * freq;
-                let cos_t = theta.cos();
-                let sin_t = theta.sin();
+                let q_out = q_reshaped.as_f32_mut()?;
+                let k_out = k_reshaped.as_f32_mut()?;
 
-                // Q heads
-                for h in 0..self.num_heads {
-                    let base = h * kl + rope_offset;
-                    if self.use_neox_rope {
-                        let idx0 = base + i;
-                        let idx1 = base + i + neox_half;
-                        let x0 = q_out[idx0];
-                        let x1 = q_out[idx1];
-                        q_out[idx0] = x0 * cos_t - x1 * sin_t;
-                        q_out[idx1] = x0 * sin_t + x1 * cos_t;
+                for i in 0..half_rope {
+                    let freq = if let Some(ref sections) = self.mrope_sections {
+                        let n_axes = sections.len();
+                        let axis = i % n_axes;
+                        let local_i = i / n_axes;
+                        let section_size = sections[axis] * 2;
+                        1.0 / freq_base.powf((2 * local_i) as f32 / section_size as f32)
                     } else {
-                        let idx0 = base + 2 * i;
-                        let idx1 = base + 2 * i + 1;
-                        let x0 = q_out[idx0];
-                        let x1 = q_out[idx1];
-                        q_out[idx0] = x0 * cos_t - x1 * sin_t;
-                        q_out[idx1] = x0 * sin_t + x1 * cos_t;
+                        1.0 / freq_base.powf((2 * i) as f32 / freq_dim as f32)
+                    };
+                    let theta = position * freq;
+                    let cos_t = theta.cos();
+                    let sin_t = theta.sin();
+
+                    for h in 0..self.num_heads {
+                        let base = h * kl + rope_offset;
+                        if self.use_neox_rope {
+                            let idx0 = base + i;
+                            let idx1 = base + i + neox_half;
+                            let x0 = q_out[idx0];
+                            let x1 = q_out[idx1];
+                            q_out[idx0] = x0 * cos_t - x1 * sin_t;
+                            q_out[idx1] = x0 * sin_t + x1 * cos_t;
+                        } else {
+                            let idx0 = base + 2 * i;
+                            let idx1 = base + 2 * i + 1;
+                            let x0 = q_out[idx0];
+                            let x1 = q_out[idx1];
+                            q_out[idx0] = x0 * cos_t - x1 * sin_t;
+                            q_out[idx1] = x0 * sin_t + x1 * cos_t;
+                        }
+                    }
+
+                    for h in 0..self.num_kv_heads {
+                        let base = h * kl + rope_offset;
+                        if self.use_neox_rope {
+                            let idx0 = base + i;
+                            let idx1 = base + i + neox_half;
+                            let x0 = k_out[idx0];
+                            let x1 = k_out[idx1];
+                            k_out[idx0] = x0 * cos_t - x1 * sin_t;
+                            k_out[idx1] = x0 * sin_t + x1 * cos_t;
+                        } else {
+                            let idx0 = base + 2 * i;
+                            let idx1 = base + 2 * i + 1;
+                            let x0 = k_out[idx0];
+                            let x1 = k_out[idx1];
+                            k_out[idx0] = x0 * cos_t - x1 * sin_t;
+                            k_out[idx1] = x0 * sin_t + x1 * cos_t;
+                        }
                     }
                 }
+            } else {
+                // Standard partial RoPE via backend: extract rope dims into
+                // a compact tensor, apply backend.rope(), copy back.
+                let q_data = q_reshaped.as_f32()?.to_vec();
+                let k_data = k_reshaped.as_f32()?.to_vec();
 
-                // K heads
+                let mut q_rope = vec![0.0f32; self.num_heads * self.rope_dims];
+                let mut k_rope = vec![0.0f32; self.num_kv_heads * self.rope_dims];
+
+                for h in 0..self.num_heads {
+                    let src = h * kl + rope_offset;
+                    let dst = h * self.rope_dims;
+                    q_rope[dst..dst + self.rope_dims]
+                        .copy_from_slice(&q_data[src..src + self.rope_dims]);
+                }
                 for h in 0..self.num_kv_heads {
-                    let base = h * kl + rope_offset;
-                    if self.use_neox_rope {
-                        let idx0 = base + i;
-                        let idx1 = base + i + neox_half;
-                        let x0 = k_out[idx0];
-                        let x1 = k_out[idx1];
-                        k_out[idx0] = x0 * cos_t - x1 * sin_t;
-                        k_out[idx1] = x0 * sin_t + x1 * cos_t;
-                    } else {
-                        let idx0 = base + 2 * i;
-                        let idx1 = base + 2 * i + 1;
-                        let x0 = k_out[idx0];
-                        let x1 = k_out[idx1];
-                        k_out[idx0] = x0 * cos_t - x1 * sin_t;
-                        k_out[idx1] = x0 * sin_t + x1 * cos_t;
-                    }
+                    let src = h * kl + rope_offset;
+                    let dst = h * self.rope_dims;
+                    k_rope[dst..dst + self.rope_dims]
+                        .copy_from_slice(&k_data[src..src + self.rope_dims]);
+                }
+
+                let mut q_rope_t =
+                    Tensor::from_f32(&q_rope, vec![self.num_heads, 1, self.rope_dims])?;
+                let mut k_rope_t =
+                    Tensor::from_f32(&k_rope, vec![self.num_kv_heads, 1, self.rope_dims])?;
+
+                backend.rope(
+                    &mut q_rope_t,
+                    &mut k_rope_t,
+                    pos,
+                    freq_base,
+                    freq_scale,
+                    self.use_neox_rope,
+                )?;
+
+                let q_rope_out = q_rope_t.as_f32()?;
+                let k_rope_out = k_rope_t.as_f32()?;
+                let q_out = q_reshaped.as_f32_mut()?;
+                let k_out = k_reshaped.as_f32_mut()?;
+
+                for h in 0..self.num_heads {
+                    let dst = h * kl + rope_offset;
+                    let src = h * self.rope_dims;
+                    q_out[dst..dst + self.rope_dims]
+                        .copy_from_slice(&q_rope_out[src..src + self.rope_dims]);
+                }
+                for h in 0..self.num_kv_heads {
+                    let dst = h * kl + rope_offset;
+                    let src = h * self.rope_dims;
+                    k_out[dst..dst + self.rope_dims]
+                        .copy_from_slice(&k_rope_out[src..src + self.rope_dims]);
                 }
             }
         } else {
