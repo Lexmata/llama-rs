@@ -279,6 +279,7 @@ impl HfConfig {
             scaling_type: RopeScalingType::None,
             original_max_position_embeddings: max_seq_len,
             rope_type,
+            mrope_sections: None,
         };
 
         let act_str = self.hidden_activation.as_deref()

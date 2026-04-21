@@ -27,6 +27,10 @@ pub struct RopeConfig {
     pub original_max_position_embeddings: usize,
     /// RoPE implementation type (Normal vs NeoX)
     pub rope_type: RopeType,
+    /// MRoPE dimension sections (number of pairs per axis).
+    /// E.g., [11, 11, 10] means 3 axes with 22, 22, 20 dims each.
+    /// When present, frequency index resets per section.
+    pub mrope_sections: Option<Vec<usize>>,
 }
 
 impl Default for RopeConfig {
@@ -38,6 +42,7 @@ impl Default for RopeConfig {
             scaling_type: RopeScalingType::None,
             original_max_position_embeddings: 2048,
             rope_type: RopeType::Normal,
+            mrope_sections: None,
         }
     }
 }
@@ -229,6 +234,7 @@ impl ModelConfig {
                 scaling_type: RopeScalingType::None,
                 original_max_position_embeddings: 2048,
                 rope_type: RopeType::Normal,
+                mrope_sections: None,
             },
             use_parallel_residual: false,
             hidden_act: ActivationType::SiLU,
@@ -291,6 +297,7 @@ impl ModelConfig {
                 scaling_type: RopeScalingType::None,
                 original_max_position_embeddings: 8192,
                 rope_type: RopeType::Normal,
+                mrope_sections: None,
             },
             use_parallel_residual: false,
             hidden_act: ActivationType::SiLU,

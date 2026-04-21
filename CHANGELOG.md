@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2026-04-21
+
+### Fixed
+
+- Gated DeltaNet GQA head expansion now tiles Q/K (`[h0..h15, h0..h15]`) instead of interleaving (`[h0,h0,h1,h1,…]`); v-head `v` pairs with k-head `v % num_k_heads`. Fresh-zero state masked the mismatch at position 0, but every subsequent position compounded the error and hidden states collapsed to noise within a few generated tokens. Qwen 3.6 35B-A3B and Qwen3Next now produce coherent output.
+- `post_attention_norm` is treated as the FFN norm when no dedicated `ffn_norm` tensor is present (Qwen3.5/3.6 MoE convention), applied post-residual. Previously it was always wired into the Gemma-style pre-residual slot, which starved the FFN of normalized input.
+- Combined `ssm_ba` projection now parses `[all_beta, all_alpha]` in flat v-head order, matching the tiled head expansion.
+
 ## [0.12.0] - 2026-03-05
 
 ### Added
