@@ -856,42 +856,62 @@ fn load_transformer_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
     // Load attention based on available tensors
     let attn_layer = load_attention_layer(source, layer_idx)?;
 
-    // Post-attention normalization (Gemma2, Cohere2, Qwen3Next)
-    let post_attn_norm =
-        if let Some(w) = source.try_load_tensor(&format!("{}.post_attention_norm.weight", prefix))
-        {
-            let w = apply_gemma_norm_weight_offset(w)?;
-            let b = source.try_load_tensor(&format!("{}.post_attention_norm.bias", prefix));
-            Some(if let Some(bias) = b {
-                NormLayer::Layer(LayerNorm::new(w, bias, config.norm_eps)?)
-            } else {
-                NormLayer::RMS(RMSNorm::new(w, config.norm_eps)?)
-            })
-        } else {
-            None
-        };
-
-    // FFN normalization
+    // Normalization between attention and FFN. Two conventions coexist:
+    //
+    //  * Gemma2/Cohere2: the `post_attention_norm` is applied to the attention
+    //    output BEFORE the residual add (`h = x + post_attn_norm(attn_out)`),
+    //    and a separate `ffn_norm` normalizes the residual before the FFN.
+    //  * Qwen3.5/3.6 MoE: no `ffn_norm` tensor exists. The sole post-attention
+    //    tensor (`post_attention_norm`) *is* the FFN normalization and is
+    //    applied AFTER the residual (`ffn(post_attention_norm(h))`).
+    //
+    // We disambiguate by checking whether a dedicated `ffn_norm` tensor is
+    // present: if both exist we follow the Gemma convention; if only
+    // `post_attention_norm` exists we remap it to `ffn_norm`.
     let ffn_norm_weight = source.try_load_tensor(&format!("{}.ffn_norm.weight", prefix));
     let ffn_norm_bias = source.try_load_tensor(&format!("{}.ffn_norm.bias", prefix));
+    let post_attn_w =
+        source.try_load_tensor(&format!("{}.post_attention_norm.weight", prefix));
+    let post_attn_b = source.try_load_tensor(&format!("{}.post_attention_norm.bias", prefix));
 
-    let ffn_norm = if let Some(w) = ffn_norm_weight {
+    let (ffn_norm, post_attn_norm) = if let Some(w) = ffn_norm_weight {
         let w = apply_gemma_norm_weight_offset(w)?;
-        if let Some(bias) = ffn_norm_bias {
+        let ffn = if let Some(bias) = ffn_norm_bias {
             NormLayer::Layer(LayerNorm::new(w, bias, config.norm_eps)?)
         } else {
             NormLayer::RMS(RMSNorm::new(w, config.norm_eps)?)
-        }
-    } else if post_attn_norm.is_some() || is_mamba || config.use_parallel_residual {
+        };
+        let pan = post_attn_w
+            .map(|w| -> ModelResult<NormLayer> {
+                let w = apply_gemma_norm_weight_offset(w)?;
+                Ok(if let Some(bias) = post_attn_b {
+                    NormLayer::Layer(LayerNorm::new(w, bias, config.norm_eps)?)
+                } else {
+                    NormLayer::RMS(RMSNorm::new(w, config.norm_eps)?)
+                })
+            })
+            .transpose()?;
+        (ffn, pan)
+    } else if let Some(w) = post_attn_w {
+        // Qwen3.5/3.6 MoE: `post_attention_norm` is the FFN norm. Don't wire
+        // it into `post_attn_norm` — that path normalizes pre-residual.
+        let w = apply_gemma_norm_weight_offset(w)?;
+        let ffn = if let Some(bias) = post_attn_b {
+            NormLayer::Layer(LayerNorm::new(w, bias, config.norm_eps)?)
+        } else {
+            NormLayer::RMS(RMSNorm::new(w, config.norm_eps)?)
+        };
+        (ffn, None)
+    } else if is_mamba || config.use_parallel_residual {
         // Parallel residual models (Phi-2, GPT-NeoX, GPT-J) share the
         // attention norm for both branches, so ffn_norm doesn't exist.
-        // Mamba and post_attn_norm models also may lack a separate ffn_norm.
-        // Create a unit-weight identity norm as placeholder.
+        // Mamba may lack a separate ffn_norm entirely. Use an identity norm.
         let hidden = config.hidden_size;
-        NormLayer::RMS(RMSNorm::new(
+        let ffn = NormLayer::RMS(RMSNorm::new(
             Tensor::from_f32(&vec![1.0f32; hidden], vec![hidden])?,
             config.norm_eps,
-        )?)
+        )?);
+        (ffn, None)
     } else {
         return Err(ModelError::MissingTensor(format!(
             "{}.ffn_norm.weight",
