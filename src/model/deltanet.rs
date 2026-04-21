@@ -172,20 +172,17 @@ impl DeltaNetLayer {
 
         match &self.ssm_ba {
             BetaAlphaProjection::Combined(ba_proj) => {
+                // Combined ssm_ba projection (Qwen3Next): output is
+                // [beta_0..beta_{V-1}, alpha_0..alpha_{V-1}] in flat v-head
+                // order — matching the tiled Q/K expansion where v-head v
+                // pairs with k-head (v % num_k_heads).
                 let mut ba_raw = Tensor::zeros(vec![cfg.num_v_heads * 2], DType::F32);
                 ba_proj.forward(x, &mut ba_raw, backend)?;
                 let ba_data = ba_raw.as_f32()?;
 
-                let kv_ratio = cfg.num_v_heads / cfg.num_k_heads.max(1);
-                let ba_per_group = 2 * kv_ratio;
-
-                for kh in 0..cfg.num_k_heads {
-                    let group_offset = kh * ba_per_group;
-                    for r in 0..kv_ratio {
-                        let vh = kh * kv_ratio + r;
-                        beta[vh] = sigmoid(ba_data[group_offset + r]);
-                        alpha[vh] = ba_data[group_offset + kv_ratio + r];
-                    }
+                for vh in 0..cfg.num_v_heads {
+                    beta[vh] = sigmoid(ba_data[vh]);
+                    alpha[vh] = ba_data[cfg.num_v_heads + vh];
                 }
             }
             BetaAlphaProjection::Separate {
@@ -235,13 +232,16 @@ impl DeltaNetLayer {
             l2_normalize_inplace(&mut k_raw[offset..offset + cfg.head_k_dim], l2_eps);
         }
 
-        // Scale Q by 1/sqrt(head_k_dim) as in llama.cpp's build_delta_net_autoregressive
+        // Scale Q by 1/sqrt(head_k_dim) for the delta rule retrieval.
         let q_scale = 1.0 / (cfg.head_k_dim as f32).sqrt();
         for q in q_raw.iter_mut() {
             *q *= q_scale;
         }
 
-        // 7. Repeat-interleave Q and K if num_k_heads != num_v_heads
+        // 7. Repeat Q and K if num_k_heads != num_v_heads. The v-head index is
+        // the OUTER dimension: v_head v maps to (k_head = v % num_k_heads, replica =
+        // v / num_k_heads). That matches a tiled layout [h0..h15, h0..h15, ...]
+        // rather than an interleaved [h0,h0,h1,h1,...] layout.
         let q_expanded: Vec<f32>;
         let k_expanded: Vec<f32>;
         let kv_ratio = cfg.num_v_heads / cfg.num_k_heads.max(1);
@@ -311,7 +311,11 @@ impl DeltaNetLayer {
             }
         }
 
-        // 9. Gated normalization: result = rms_norm(output) * silu(z)
+        // 9. Gated normalization: per-head rms_norm(output) * silu(z)
+        //
+        // The norm weight has shape [head_v_dim] and is applied identically
+        // within each value head. The z gate (from attn_gate projection) has
+        // shape [d_inner] and modulates each output element.
         let norm_w = self.ssm_norm.weight.as_f32()?;
         let norm_eps = self.ssm_norm.eps;
         let z_data = z_raw.as_f32()?;
@@ -323,9 +327,9 @@ impl DeltaNetLayer {
                 .map(|x| x * x)
                 .sum::<f32>()
                 / cfg.head_v_dim as f32;
-            let rms = (ss + norm_eps).sqrt();
+            let rms_inv = 1.0 / (ss + norm_eps).sqrt();
             for d in 0..cfg.head_v_dim {
-                let normed = output[offset + d] / rms * norm_w[d % norm_w.len()];
+                let normed = output[offset + d] * rms_inv * norm_w[d];
                 output[offset + d] = normed * silu(z_data[offset + d]);
             }
         }
@@ -383,16 +387,14 @@ impl DeltaNetLayer {
     }
 }
 
-/// Tile Q/K heads: expand [num_k_heads, head_dim] to [num_v_heads, head_dim]
-/// by tiling the heads (matching ggml_repeat_4d behavior).
-///
-/// For num_k_heads=16 repeated 2x → [h0..h15, h0..h15] (NOT interleaved).
+/// Tile Q/K heads for GQA: [num_k_heads, head_dim] → [num_v_heads, head_dim]
+/// by repeating the entire tensor `repeat` times: [h0..h15, h0..h15, ...].
+/// v-head v maps to k-head (v % num_k_heads).
 fn repeat_tile(data: &[f32], num_heads: usize, head_dim: usize, repeat: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; num_heads * repeat * head_dim];
+    let block = num_heads * head_dim;
     for r in 0..repeat {
-        let dst_base = r * num_heads * head_dim;
-        out[dst_base..dst_base + num_heads * head_dim]
-            .copy_from_slice(&data[..num_heads * head_dim]);
+        out[r * block..(r + 1) * block].copy_from_slice(data);
     }
     out
 }
