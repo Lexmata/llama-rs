@@ -28,6 +28,7 @@ pub mod backend;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod config;
+pub mod diagnostics;
 pub mod engine;
 #[cfg(feature = "server")]
 pub mod engine_batched;
