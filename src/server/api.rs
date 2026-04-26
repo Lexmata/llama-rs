@@ -150,6 +150,15 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         .route("/", get(|| async { "llama-rs server" }))
         .with_state(app_state.clone());
 
+    // Council of Experts endpoints — stateless (no AppState required)
+    #[cfg(feature = "council")]
+    {
+        use super::council_handlers::{council_completions, council_transcript};
+        app = app
+            .route("/v1/council/completions", post(council_completions))
+            .route("/v1/council/transcript", post(council_transcript));
+    }
+
     // Add RAG endpoints if configured
     #[cfg(feature = "rag")]
     let rag_enabled = config.rag_database_url.is_some();

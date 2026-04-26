@@ -1,0 +1,99 @@
+.\" Man page for llama-rs-council
+.\" Copyright (c) 2026 Lexmata LLC
+.TH LLAMA-RS-COUNCIL 1 "April 2026" "llama-rs 0.15.1" "User Commands"
+.SH NAME
+llama-rs-council \- run a council of experts (multi-round debate)
+.SH SYNOPSIS
+.B llama-rs council
+\-\-config \fICONFIG\fR
+[\-\-prompt \fIPROMPT\fR]
+[\-\-transcript]
+.SH DESCRIPTION
+Run a structured multi-round debate across N network-connected agents and
+synthesize a single final answer. Each round, every expert answers in
+parallel; refinement rounds feed peer answers (anonymized) back to each
+expert for reconsideration. The debate stops when expert answers converge
+(cosine similarity \(>=\  threshold) or the configured round cap is hit, then
+a dedicated synthesizer agent produces the final response.
+.PP
+Agents can be llama-rs servers reached over gRPC (\fBgrpc://\fR) or any
+OpenAI-compatible HTTP endpoint (\fBhttp://\fR or \fBhttps://\fR) \(em OpenAI
+itself, vLLM, Ollama, and the existing llama-rs \fBserve\fR command all work.
+.PP
+Requires the \fBcouncil\fR feature to be compiled in.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " " \fIFILE\fR
+Path to the council TOML config (required).
+.TP
+.BR \-p ", " \-\-prompt " " \fISTRING\fR
+Prompt to deliberate on. When omitted, the prompt is read from standard
+input (read to EOF, then trimmed).
+.TP
+.BR \-\-transcript
+Emit the full structured transcript as NDJSON (one event per line) on
+standard output. Without this flag, only the final synthesized answer's
+tokens are streamed.
+.SH CONFIG FILE
+The council config is a TOML document. Top-level keys:
+.TP
+.B min_rounds
+Minimum number of rounds including round 0 (the blind round). Default: 2.
+.TP
+.B max_rounds
+Hard cap on rounds. Default: 4.
+.TP
+.B convergence_threshold
+Minimum pairwise cosine similarity across L2-normalized answer embeddings
+required to stop early. Default: 0.92.
+.TP
+.B system_prompt
+Optional shared system prompt sent to every expert and the synthesizer.
+.PP
+Tables:
+.TP
+.B [embedder]
+\fBkind = "local_gguf"\fR, \fBpath = "/path/to/embedder.gguf"\fR.
+.TP
+.B [[agent]]
+One per expert or synthesizer. Fields: \fBrole\fR ("expert" | "synthesizer"),
+\fBendpoint\fR (\fBgrpc://\fR / \fBhttp://\fR / \fBhttps://\fR), \fBmodel\fR,
+\fBtimeout_ms\fR, optional \fBapi_key_env\fR (name of the env var to pull a
+bearer token from, HTTP only).
+.TP
+.B [failure]
+\fBmin_quorum\fR \(em absolute count of experts required per round.
+Default: floor(N/2)+1.
+.TP
+.B [sampling]
+\fBtemperature\fR, \fBtop_p\fR, \fBmax_tokens\fR, \fBseed\fR \(em applied to
+every agent call.
+.SH EXAMPLES
+.TP
+Run a council with three experts and one synthesizer:
+.nf
+llama-rs council \-\-config council.toml \-p "Summarize the plaintiff's claim."
+.fi
+.TP
+Stream the live transcript to stdout:
+.nf
+llama-rs council \-\-config council.toml \-p "..." \-\-transcript | jq .
+.fi
+.SH TRANSCRIPT EVENTS
+Each NDJSON line is a \fB{"type": ...}\fR-tagged object. Types: \fBcouncil_started\fR,
+\fBround_started\fR, \fBexpert_started\fR, \fBexpert_token\fR, \fBexpert_completed\fR,
+\fBexpert_failed\fR, \fBround_completed\fR, \fBconvergence_check\fR,
+\fBsynthesis_started\fR, \fBfinal_token\fR, \fBcouncil_completed\fR,
+\fBcouncil_failed\fR.
+.SH EXIT STATUS
+.TP
+.B 0
+Council completed and the synthesizer returned an answer.
+.TP
+.B 1
+Configuration error, quorum loss, synthesizer failure, or embedder failure.
+See the transcript for the specific \fBcouncil_failed\fR frame.
+.SH SEE ALSO
+.BR llama-rs (1),
+.BR llama-rs-serve (1),
+.BR llama-rs-embed (1)

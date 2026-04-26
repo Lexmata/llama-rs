@@ -25,6 +25,8 @@
 
 mod api;
 pub mod batch;
+#[cfg(feature = "council")]
+pub mod council_handlers;
 mod handlers;
 mod types;
 

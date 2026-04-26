@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package council;
+
+// Council — native gRPC protocol for llama-rs council agents.
+//
+// One agent runs this service per process. The orchestrator calls
+// `Hello` once at council init for capability discovery, then `Chat`
+// once per round per expert.
+
+service Council {
+  // Capability handshake. Called once per agent at council init.
+  rpc Hello(HelloRequest) returns (HelloResponse);
+
+  // Streaming chat completion. One call = one round for one expert.
+  rpc Chat(ChatRequest) returns (stream ChatToken);
+}
+
+message HelloRequest {
+  string client_version = 1;
+}
+
+message HelloResponse {
+  string server_version    = 1;
+  string model_name        = 2;
+  uint32 context_window    = 3;
+  bool   supports_streaming = 4;
+}
+
+message ChatMessage {
+  string role    = 1;  // "system" | "user" | "assistant"
+  string content = 2;
+}
+
+message SamplingParams {
+  optional float  temperature = 1;
+  optional float  top_p       = 2;
+  optional uint32 max_tokens  = 3;
+  optional uint64 seed        = 4;
+}
+
+message ChatRequest {
+  string                 model      = 1;
+  repeated ChatMessage   messages   = 2;
+  SamplingParams         sampling   = 3;
+  optional string        request_id = 4;
+}
+
+message ChatToken {
+  string text = 1;                    // delta — one or more tokens
+  bool   finished = 2;
+  optional string finish_reason = 3;  // "stop" | "length" | "error"
+}

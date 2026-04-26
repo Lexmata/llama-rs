@@ -39,6 +39,8 @@ huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories"]
 onnx = ["dep:prost"]
 hailo = ["dep:hailort-sys", "dep:directories"]
 distributed = ["dep:tonic", "dep:tokio", "dep:prost", "dep:futures"]
+council = ["distributed", "server", "client", "huggingface", "dep:bytes"]
+council-e2e = ["council"]
 
 [dependencies]
 memmap2 = "0.9"
@@ -57,7 +59,7 @@ rand_distr = "0.4"
 sha2 = "0.10"
 sha1 = "0.10"
 bincode = "1.3"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"], optional = true }
 indicatif = { version = "0.17", optional = true }
 directories = { version = "5.0", optional = true }
 
@@ -97,6 +99,9 @@ prost = { version = "0.13", optional = true }
 # Distributed inference (gRPC)
 tonic = { version = "0.12", optional = true }
 
+# Council: SSE byte stream parsing
+bytes = { version = "1.5", optional = true }
+
 [build-dependencies]
 prost-build = "0.13"
 tonic-build = "0.12"
@@ -104,6 +109,7 @@ tonic-build = "0.12"
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3.10"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 lto = true

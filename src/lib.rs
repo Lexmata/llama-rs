@@ -39,6 +39,8 @@ pub mod model;
 pub mod onnx;
 #[cfg(feature = "distributed")]
 pub mod distributed;
+#[cfg(feature = "council")]
+pub mod council;
 pub mod rag;
 pub mod safetensors;
 pub mod sampling;

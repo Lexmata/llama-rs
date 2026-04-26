@@ -294,6 +294,67 @@ llama-rs rag ingest --config rag.toml --source ./docs/
 llama-rs rag search --config rag.toml --query "How does authentication work?"
 ```
 
+## Council of Experts
+
+Run a multi-round debate across network-connected agents and synthesize a single final answer. Each round, every expert answers in parallel; refinement rounds feed peer answers (anonymized) back to each expert. The council stops early on convergence (cosine similarity over answer embeddings) or when the round cap is hit. A dedicated synthesizer produces the final response.
+
+Agents may be llama-rs servers over gRPC *or* any OpenAI-compatible HTTP endpoint — the existing `llama-rs serve` command works out of the box as a council agent.
+
+**Enable the feature:**
+
+```toml
+llama-rs = { version = "0.15", features = ["council"] }
+```
+
+**Example config (`council.toml`):**
+
+```toml
+min_rounds = 2
+max_rounds = 4
+convergence_threshold = 0.92
+
+[embedder]
+kind = "local_gguf"
+path = "/path/to/all-MiniLM-L6-v2.gguf"
+
+[[agent]]
+role = "expert"
+endpoint = "http://localhost:8080"
+model = "qwen2.5-0.5b"
+timeout_ms = 30000
+
+[[agent]]
+role = "expert"
+endpoint = "http://localhost:8081"
+model = "llama-3.2-1b"
+timeout_ms = 30000
+
+[[agent]]
+role = "synthesizer"
+endpoint = "http://localhost:8082"
+model = "deepseek-v3"
+timeout_ms = 60000
+```
+
+**CLI:**
+
+```bash
+# Final answer only
+llama-rs council --config council.toml -p "Summarize this contract."
+
+# Full structured transcript as NDJSON
+llama-rs council --config council.toml -p "..." --transcript | jq .
+```
+
+**HTTP (orchestrator mode):** With the council feature enabled, `llama-rs serve` exposes two extra endpoints:
+
+- `POST /v1/council/completions` — returns `{ "answer": "..." }` as JSON
+- `POST /v1/council/transcript` — SSE stream of structured events (`expert_token`, `round_completed`, `convergence_check`, `final_token`, ...)
+
+Both accept a body of the form `{ "prompt": "...", "config_toml": "..." }`.
+
+**Known limitation (v1):** llama-rs agents are reached via the OpenAI HTTP fallback, not native gRPC. A dedicated gRPC `Council` server lands in a follow-up — the orchestrator side is already in place.
+
 ## ONNX Support
 
 llama-rs can load models exported to ONNX format via [HuggingFace Optimum](https://huggingface.co/docs/optimum/). ONNX support is enabled by default.
