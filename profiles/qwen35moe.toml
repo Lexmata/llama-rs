@@ -1,0 +1,79 @@
+name = "qwen35moe"
+architecture = "qwen35moe"
+extends = "qwen3"
+
+# Qwen 3.5 / 3.6 MoE ships a hybrid transformer/DeltaNet architecture.
+# Diverges from `qwen3` in four notable ways:
+#   1. Metadata prefix is `qwen35moe.*` (not `qwen3.*`).
+#   2. `ffn_norm` is absent; the semantic FFN norm is stored as
+#      `post_attention_norm`.
+#   3. Many layers use DeltaNet recurrence in place of attention,
+#      producing `ssm_alpha`, `ssm_beta`, `ssm_ba`, and related tensors.
+#   4. DeltaNet layers have `num_v_heads` > `num_k_heads` with tiled
+#      Q/K head expansion (documented separately as a loader invariant).
+
+[[symbols]]
+name = "hidden"
+source = "metadata:qwen35moe.embedding_length"
+
+[[symbols]]
+name = "n_heads"
+source = "metadata:qwen35moe.attention.head_count"
+
+[[symbols]]
+name = "n_kv_heads"
+source = "metadata:qwen35moe.attention.head_count_kv"
+
+[[symbols]]
+name = "head_dim"
+source = "derived:hidden / n_heads"
+
+[[symbols]]
+name = "n_layers"
+source = "metadata:qwen35moe.block_count"
+
+[[symbols]]
+name = "n_v_heads"
+source = "metadata:qwen35moe.deltanet.num_v_heads"
+
+[[symbols]]
+name = "n_k_heads"
+source = "metadata:qwen35moe.deltanet.num_k_heads"
+
+[[required_metadata]]
+key = "qwen35moe.embedding_length"
+
+[[required_metadata]]
+key = "qwen35moe.attention.head_count"
+
+[[required_metadata]]
+key = "qwen35moe.block_count"
+
+# FFN norm is renamed — remove the base profile's expectation and
+# expect the Qwen-3.6 name instead.
+[[expected_tensors]]
+name = "blk.{layer}.post_attention_norm.weight"
+per_layer = "n_layers"
+shape = ["hidden"]
+
+# DeltaNet-specific tensors. These are expected on layers that use
+# DeltaNet; on pure-attention layers they're absent. v1 declares them
+# as optional so mixed layouts don't count as required-missing.
+[[optional_tensors]]
+name = "blk.{layer}.ssm_alpha.weight"
+per_layer = "n_layers"
+
+[[optional_tensors]]
+name = "blk.{layer}.ssm_beta.weight"
+per_layer = "n_layers"
+
+[[optional_tensors]]
+name = "blk.{layer}.ssm_ba.weight"
+per_layer = "n_layers"
+
+# ---- Hints ----
+
+[[hints]]
+name = "deltanet_variant"
+when_unexpected = ["blk.*.ssm_alpha.weight"]
+message = "DeltaNet hybrid architecture. Ensure Q/K head expansion is *tiled* (v-head v pairs with k-head v % n_k_heads). Interleaved expansion (repeat_interleave) corrupts state past position 0."
