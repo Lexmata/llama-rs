@@ -13,6 +13,11 @@ fn main() {
         compile_distributed_proto();
     }
 
+    // Compile council gRPC proto when the council feature is enabled
+    if env::var("CARGO_FEATURE_COUNCIL").is_ok() {
+        compile_council_proto();
+    }
+
     // Compile Metal shaders when the metal feature is enabled (macOS only)
     #[cfg(target_os = "macos")]
     if env::var("CARGO_FEATURE_METAL").is_ok() {
@@ -436,4 +441,24 @@ fn compile_distributed_proto() {
         .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))
         .compile_protos(&[proto_path], &[Path::new("proto")])
         .expect("Failed to compile distributed protobuf");
+}
+
+// =============================================================================
+// Council gRPC protobuf compilation
+// =============================================================================
+
+fn compile_council_proto() {
+    let proto_path = Path::new("proto/council.proto");
+    if !proto_path.exists() {
+        panic!("Council proto file not found at proto/council.proto");
+    }
+
+    println!("cargo:rerun-if-changed=proto/council.proto");
+
+    tonic_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))
+        .compile_protos(&[proto_path], &[Path::new("proto")])
+        .expect("Failed to compile council protobuf");
 }

@@ -247,6 +247,7 @@ impl ShardService for ShardServer {
             } else {
                 RopeType::Normal
             },
+            mrope_sections: None,
         };
 
         let model_config = ModelConfig {
@@ -427,7 +428,8 @@ impl ShardService for ShardServer {
                     freq_scale,
                     backend.as_ref(),
                     None,
-                    None, // PLIE not supported in distributed shard path
+                    None,  // PLIE not supported in distributed shard path
+                    false, // skip_kv: distributed shards always update their local KV cache
                 )
                 .map_err(|e| {
                     Status::internal(format!(

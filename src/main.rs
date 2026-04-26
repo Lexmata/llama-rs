@@ -317,6 +317,24 @@ enum Commands {
     /// Show Hailo device information
     #[cfg(feature = "hailo")]
     HailoInfo,
+
+    /// Run a council of experts — a multi-round debate across network
+    /// agents, synthesized into a single answer.
+    #[cfg(feature = "council")]
+    Council {
+        /// Path to the council TOML config file.
+        #[arg(short, long)]
+        config: String,
+
+        /// Prompt to deliberate on. If omitted, reads from stdin.
+        #[arg(short, long)]
+        prompt: Option<String>,
+
+        /// Emit the full structured transcript as NDJSON to stdout
+        /// instead of just the final synthesized answer.
+        #[arg(long)]
+        transcript: bool,
+    },
 }
 
 /// RAG subcommands
@@ -963,6 +981,13 @@ fn main() {
                     eprintln!("Hailo not available: {}", e);
                     std::process::exit(1);
                 }
+            }
+        }
+        #[cfg(feature = "council")]
+        Commands::Council { config, prompt, transcript } => {
+            if let Err(e) = run_council(&config, prompt.as_deref(), transcript) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
             }
         }
     }
@@ -2873,4 +2898,88 @@ fn run_cluster_status(config_path: &str) {
             }
         }
     });
+}
+
+// ============================================================================
+// Council
+// ============================================================================
+
+#[cfg(feature = "council")]
+fn run_council(
+    config_path: &str,
+    prompt: Option<&str>,
+    transcript: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use futures::StreamExt;
+    use llama_rs::council::builder::build_agents;
+    use llama_rs::council::config::{CouncilConfig, EmbedderConfig};
+    use llama_rs::council::embedder::Embedder;
+    use llama_rs::council::event::CouncilEvent;
+    use llama_rs::council::local_embedder::LocalGgufEmbedder;
+    use llama_rs::council::{Council, CouncilParams};
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+
+    let raw = std::fs::read_to_string(config_path)?;
+    let cfg = CouncilConfig::from_toml_str(&raw)?;
+
+    let prompt_owned: String;
+    let prompt_str: &str = match prompt {
+        Some(p) => p,
+        None => {
+            let mut s = String::new();
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                s.push_str(&line?);
+                s.push('\n');
+            }
+            prompt_owned = s.trim().to_string();
+            &prompt_owned
+        }
+    };
+    if prompt_str.is_empty() {
+        return Err("empty prompt".into());
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let (experts, synthesizer) = build_agents(&cfg).await?;
+        let embedder: Arc<dyn Embedder> = match &cfg.embedder {
+            EmbedderConfig::LocalGguf { path } => Arc::new(LocalGgufEmbedder::load(path)?),
+        };
+
+        let council = Council::new(
+            experts,
+            synthesizer,
+            embedder,
+            CouncilParams::from_config(&cfg),
+        );
+
+        let mut stream = Box::pin(council.deliberate_stream(prompt_str));
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let mut failed = false;
+        while let Some(ev) = stream.next().await {
+            if transcript {
+                let json = serde_json::to_string(&ev)
+                    .map_err(|e| format!("serialize event: {e}"))?;
+                writeln!(out, "{json}").ok();
+            } else if let CouncilEvent::FinalToken { delta } = &ev {
+                write!(out, "{delta}").ok();
+                out.flush().ok();
+            }
+            if let CouncilEvent::CouncilFailed { .. } = &ev {
+                failed = true;
+            }
+        }
+        if !transcript {
+            writeln!(out).ok();
+        }
+        if failed {
+            return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
+                "council failed (see transcript)".into(),
+            );
+        }
+        Ok(())
+    })
 }
