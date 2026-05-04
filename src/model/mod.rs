@@ -35,7 +35,10 @@ pub use turboquant::TurboQuantConfig;
 pub use cache::{
     CachedPrefix, PrefixId, PrefixSharing, PromptCache, PromptCacheConfig, PromptCacheStats,
 };
-pub use config::{ActivationType, AttentionLayerConfig, AttentionLayerType, ModelConfig, RopeConfig, RopeScalingType, RopeType};
+pub use config::{
+    ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, MlaConfig,
+    ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod,
+};
 pub use embeddings::{
     EmbeddingConfig, EmbeddingError, EmbeddingExtractor, PoolingStrategy, TruncationStrategy,
     cosine_similarity, dot_product, euclidean_distance, find_nearest,

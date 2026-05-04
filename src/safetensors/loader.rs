@@ -135,11 +135,21 @@ impl ModelSource for SafeTensorsLoader {
     }
 
     fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+        // Check if this is a batched MoE expert tensor (DeepSeek V2/V3)
+        if self.is_batched_expert_tensor(name) {
+            eprintln!("[LOADER] Batched expert tensor detected: {}", name);
+            return self.load_batched_expert_tensor(name);
+        }
+
         // Map internal name (e.g. "blk.0.attn_q.weight") to HF name
         let hf_name = self.name_mapper.to_hf(name)
-            .ok_or_else(|| ModelError::MissingTensor(format!(
-                "{name} (no HuggingFace mapping found)"
-            )))?;
+            .ok_or_else(|| {
+                eprintln!("[LOADER] Failed to map internal->HF: {}", name);
+                eprintln!("[LOADER] is_batched_expert_tensor={}", self.is_batched_expert_tensor(name));
+                ModelError::MissingTensor(format!(
+                    "{name} (no HuggingFace mapping found)"
+                ))
+            })?;
 
         let info = self.files.tensor_info(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
@@ -188,6 +198,130 @@ impl ModelSource for SafeTensorsLoader {
 
     fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
         self.load_tensor(name).ok()
+    }
+}
+
+impl SafeTensorsLoader {
+    /// Check if this internal tensor name represents a batched MoE expert tensor.
+    ///
+    /// DeepSeek V2/V3 HF models store 64 separate expert tensors:
+    ///   model.layers.{L}.mlp.experts.{E}.gate_proj.weight (for E=0..63)
+    /// but the internal format batches them into a single 3D tensor:
+    ///   blk.{L}.ffn_gate_exps.weight [n_experts, intermediate_size, hidden_size]
+    fn is_batched_expert_tensor(&self, name: &str) -> bool {
+        name.contains(".ffn_gate_exps.weight") ||
+        name.contains(".ffn_up_exps.weight") ||
+        name.contains(".ffn_down_exps.weight")
+    }
+
+    /// Load and batch all expert tensors for a given layer/projection.
+    ///
+    /// For `blk.L.ffn_gate_exps.weight`, collects:
+    ///   model.layers.L.mlp.experts.0.gate_proj.weight
+    ///   model.layers.L.mlp.experts.1.gate_proj.weight
+    ///   ...
+    ///   model.layers.L.mlp.experts.63.gate_proj.weight
+    /// and stacks them into a 3D tensor [n_experts, intermediate, hidden].
+    fn load_batched_expert_tensor(&self, internal_name: &str) -> ModelResult<Tensor> {
+        // Parse layer number and projection type from blk.{L}.ffn_{proj}_exps.weight
+        let parts: Vec<&str> = internal_name.split('.').collect();
+        if parts.len() != 3 || parts[0] != "blk" || !parts[2].ends_with("_exps.weight") {
+            return Err(ModelError::MissingTensor(format!(
+                "Invalid batched expert tensor name: {internal_name}"
+            )));
+        }
+
+        let layer_num: usize = parts[1].parse().map_err(|_| {
+            ModelError::MissingTensor(format!("Invalid layer number in {internal_name}"))
+        })?;
+
+        let proj_type = parts[2]
+            .strip_suffix("_exps.weight")
+            .ok_or_else(|| ModelError::MissingTensor(format!("Invalid projection suffix in {internal_name}")))?;
+
+        let hf_proj_name = match proj_type {
+            "ffn_gate" => "gate_proj.weight",
+            "ffn_up" => "up_proj.weight",
+            "ffn_down" => "down_proj.weight",
+            _ => return Err(ModelError::MissingTensor(format!(
+                "Unknown projection type in {internal_name}"
+            ))),
+        };
+        // Determine number of experts from config
+        let n_experts = self.config.num_experts;
+        if n_experts == 0 {
+            return Err(ModelError::ConfigError(
+                "Model has batched expert tensors but num_experts=0 in config".to_string()
+            ));
+        }
+
+        // Load first expert to get dimensions
+        let first_hf_name = format!(
+            "model.layers.{}.mlp.experts.0.{}",
+            layer_num, hf_proj_name
+        );
+        let first_info = self.files.tensor_info(&first_hf_name)
+            .ok_or_else(|| ModelError::MissingTensor(first_hf_name.clone()))?;
+
+        if first_info.shape.len() != 2 {
+            return Err(ModelError::ConfigError(format!(
+                "Expert tensor {} has shape {:?}, expected 2D",
+                first_hf_name, first_info.shape
+            )));
+        }
+
+        let out_dim = first_info.shape[0];
+        let in_dim = first_info.shape[1];
+        let expert_size = out_dim * in_dim;
+
+        // Allocate batched tensor: [n_experts, out_dim, in_dim]
+        let total_size = n_experts * expert_size;
+        let mut batched_data = Vec::with_capacity(total_size);
+
+        // Load and concatenate all experts
+        for expert_idx in 0..n_experts {
+            let hf_name = format!(
+                "model.layers.{}.mlp.experts.{}.{}",
+                layer_num, expert_idx, hf_proj_name
+            );
+
+            let info = self.files.tensor_info(&hf_name)
+                .ok_or_else(|| ModelError::MissingTensor(hf_name.clone()))?;
+            let data = self.files.tensor_data(&hf_name)
+                .ok_or_else(|| ModelError::MissingTensor(hf_name.clone()))?;
+
+            // Validate shape consistency
+            if info.shape[0] != out_dim || info.shape[1] != in_dim {
+                return Err(ModelError::ConfigError(format!(
+                    "Expert {} has shape {:?}, expected [{}, {}]",
+                    hf_name, info.shape, out_dim, in_dim
+                )));
+            }
+
+            // Convert to F32 and append
+            let expert_f32 = match info.dtype {
+                SafeTensorsDtype::F32 => {
+                    data.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect()
+                }
+                SafeTensorsDtype::BF16 => bf16_to_f32(data),
+                SafeTensorsDtype::F16 => f16_to_f32(data),
+                other => return Err(ModelError::ConfigError(format!(
+                    "Unsupported dtype for {}: {:?}",
+                    hf_name, other
+                ))),
+            };
+
+            batched_data.extend(expert_f32);
+        }
+
+        // Transpose to GGML convention: [n_experts, in_dim, out_dim]
+        // HF: [n_experts, out_dim, in_dim] → GGML: [n_experts, in_dim, out_dim]
+        let shape = vec![n_experts, in_dim, out_dim];
+        let mut tensor = Tensor::from_f32(&batched_data, shape)?;
+        tensor.set_name(internal_name);
+        Ok(tensor)
     }
 }
 

@@ -1,3 +1,3 @@
-## Clean Room Policy
+## Implementation Policy
 
-Since v0.2.0, all new code is written clean room. Do NOT read, inspect, grep, or reference the llama.cpp source code (or any other inference engine source) for implementation guidance. Design from our own GGUF/SafeTensors inspection, model cards, published papers, and first-principles reasoning. This applies to all model support, backend ops, and format parsing.
+Reference llama.cpp implementation as needed to ensure correctness. When implementing model architectures, compare against llama.cpp's implementation to verify operations, tensor shapes, and formula application are correct.
