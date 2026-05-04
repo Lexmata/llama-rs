@@ -13,6 +13,7 @@ pub mod cache;
 mod config;
 mod kv_quantized;
 pub mod kv_turboquant;
+pub mod deepseek;
 pub mod deepseek_moe;
 pub mod deltanet;
 pub mod mamba;
