@@ -15,6 +15,7 @@ mod kv_quantized;
 pub mod kv_turboquant;
 pub mod deltanet;
 pub mod mamba;
+pub mod rope_yarn;
 pub mod embeddings;
 mod error;
 pub mod hf_config;
