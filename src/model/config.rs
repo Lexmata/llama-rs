@@ -525,7 +525,7 @@ pub enum TopkMethod {
 
 /// Multi-head Latent Attention (MLA) parameters used by DeepSeek V2/V3 and
 /// Kimi K2 family. All fields are 0/None when MLA is not in use.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct MlaConfig {
     /// Q-LoRA rank: hidden_size → q_lora_rank → num_heads * (qk_nope+qk_rope).
     /// `None` means the architecture uses a direct q_proj (no Q-LoRA);
