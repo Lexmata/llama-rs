@@ -15,6 +15,7 @@
 //!     0.7,
 //!     512,
 //!     0.9,
+//!     None,
 //! ).unwrap();
 //!
 //! let response = client.chat_streaming("Hello!").unwrap();
@@ -123,26 +124,37 @@ pub struct RemoteChatClient {
     max_tokens: usize,
     top_p: f32,
     model_name: String,
+    api_key: Option<String>,
 }
 
 impl RemoteChatClient {
     /// Create a new client and verify the server is reachable.
+    ///
+    /// `api_key`, when set, is sent as `Authorization: Bearer <key>` on every
+    /// request — for OpenAI-compatible servers fronted by an auth proxy.
     pub fn new(
         server_url: &str,
         system_prompt: Option<&str>,
         temperature: f32,
         max_tokens: usize,
         top_p: f32,
+        api_key: Option<&str>,
     ) -> Result<Self, ClientError> {
         let base_url = server_url.trim_end_matches('/').to_string();
+        let api_key = api_key.map(|k| k.to_string());
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(300))
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()?;
 
+        let auth = |req: reqwest::blocking::RequestBuilder| match &api_key {
+            Some(k) => req.bearer_auth(k),
+            None => req,
+        };
+
         // Verify server is reachable via health endpoint
         let health_url = format!("{}/health", base_url);
-        let model_name = match client.get(&health_url).send() {
+        let model_name = match auth(client.get(&health_url)).send() {
             Ok(resp) if resp.status().is_success() => {
                 let health: HealthResponse = resp.json().unwrap_or(HealthResponse {
                     status: "ok".to_string(),
@@ -181,7 +193,15 @@ impl RemoteChatClient {
             max_tokens,
             top_p,
             model_name,
+            api_key,
         })
+    }
+
+    fn auth(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+        match &self.api_key {
+            Some(k) => req.bearer_auth(k),
+            None => req,
+        }
     }
 
     /// Get the system prompt.
@@ -225,7 +245,7 @@ impl RemoteChatClient {
         };
 
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let response = self.client.post(&url).json(&request).send()?;
+        let response = self.auth(self.client.post(&url)).json(&request).send()?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -296,7 +316,7 @@ impl RemoteChatClient {
         };
 
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let response = self.client.post(&url).json(&request).send()?;
+        let response = self.auth(self.client.post(&url)).json(&request).send()?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();

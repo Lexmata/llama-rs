@@ -24,6 +24,12 @@ Connect to a remote OpenAI-compatible server instead of loading a local
 model. Example: \fB--server http://localhost:8080\fR.
 Can also be set via the \fBLLAMA_SERVER\fR environment variable.
 .TP
+.BR \-\-api-key " " \fIKEY\fR
+Bearer token sent as \fBAuthorization: Bearer <KEY>\fR on every request
+to the remote server. Required when the server is fronted by an auth
+proxy (e.g. nginx). Can also be set via the \fBLLAMA_API_KEY\fR
+environment variable.
+.TP
 .BR \-\-system " " \fITEXT\fR
 System prompt that defines the assistant's behavior. Default:
 "You are a helpful AI assistant."
@@ -82,6 +88,16 @@ Using environment variable for server:
 .PP
 .RS
 .B export LLAMA_SERVER=http://localhost:8080
+.br
+.B llama-rs chat
+.RE
+.PP
+Connect to a server fronted by an auth proxy:
+.PP
+.RS
+.B export LLAMA_SERVER=http://192.168.1.8:8080
+.br
+.B export LLAMA_API_KEY=sk-...
 .br
 .B llama-rs chat
 .RE

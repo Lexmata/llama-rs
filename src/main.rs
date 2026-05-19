@@ -105,6 +105,11 @@ enum Commands {
         #[arg(long, env = "LLAMA_SERVER")]
         server: Option<String>,
 
+        /// Bearer token sent as `Authorization: Bearer <key>` to the remote server.
+        /// Required when the server is fronted by an auth proxy (e.g. nginx).
+        #[arg(long, env = "LLAMA_API_KEY")]
+        api_key: Option<String>,
+
         /// System prompt (instructions for the model)
         #[arg(long)]
         system: Option<String>,
@@ -722,6 +727,7 @@ fn main() {
         Commands::Chat {
             model,
             server,
+            api_key,
             system,
             n_predict,
             temperature,
@@ -749,6 +755,7 @@ fn main() {
                         cli_or_config(n_predict, 512, cfg.chat.max_tokens.unwrap_or(512)),
                         cli_or_config_f32(temperature, 0.7, cfg.chat.temperature.unwrap_or(0.7)),
                         cli_or_config_f32(top_p, 0.9, cfg.chat.top_p.unwrap_or(0.9)),
+                        api_key.as_deref(),
                     ) {
                         eprintln!("Error: {}", e);
                         std::process::exit(1);
@@ -1272,11 +1279,18 @@ fn run_remote_chat(
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
+    api_key: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use llama_rs::client::RemoteChatClient;
 
-    let mut client =
-        RemoteChatClient::new(server_url, system_prompt, temperature, max_tokens, top_p)?;
+    let mut client = RemoteChatClient::new(
+        server_url,
+        system_prompt,
+        temperature,
+        max_tokens,
+        top_p,
+        api_key,
+    )?;
 
     let system_text = client.system_prompt().to_string();
     let model_name = client.model_name().to_string();
