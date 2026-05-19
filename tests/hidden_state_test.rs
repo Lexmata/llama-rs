@@ -103,6 +103,7 @@ fn test_layer0_forward() {
             &backend,
             None,
             None,
+            false,
         )
         .expect("Failed to forward through layer 0");
 
@@ -166,6 +167,7 @@ fn test_full_forward_produces_valid_logits() {
                 &backend,
                 None,
                 None,
+                false,
             )
             .expect(&format!("Failed to forward through layer {}", layer_idx));
     }

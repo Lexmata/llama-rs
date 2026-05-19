@@ -6,7 +6,7 @@
 //! coordinates of a unit-norm vector follow approximately N(0, 1/d).
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 /// Randomized Hadamard rotation: diagonal sign-flip D followed by
 /// the normalized Walsh-Hadamard transform H.
@@ -44,7 +44,7 @@ impl HadamardRotation {
 
         let mut rng = StdRng::seed_from_u64(seed);
         let signs: Vec<f32> = (0..padded_dim)
-            .map(|_| if rng.r#gen::<bool>() { 1.0 } else { -1.0 })
+            .map(|_| if rng.random::<bool>() { 1.0 } else { -1.0 })
             .collect();
 
         Self { signs, dim, padded_dim }

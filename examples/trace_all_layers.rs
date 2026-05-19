@@ -91,6 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &backend,
             None,
             None,
+            false,
         )?;
 
         let (min, max, mean) = stats(hidden.as_f32()?);
