@@ -77,6 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &backend,
             None,
             None,
+            false,
         )?;
 
         let h_data = hidden.as_f32()?.to_vec();

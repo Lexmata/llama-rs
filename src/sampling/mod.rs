@@ -150,7 +150,7 @@ impl Sampler {
     pub fn new(config: SamplerConfig, vocab_size: usize) -> Self {
         let rng = match config.seed {
             Some(seed) => StdRng::seed_from_u64(seed),
-            None => StdRng::from_entropy(),
+            None => StdRng::from_rng(&mut rand::rng()),
         };
 
         // Initialize mirostat mu based on tau
@@ -284,7 +284,7 @@ impl Sampler {
         }
 
         // Sample from filtered distribution
-        let r: f32 = self.rng.r#gen();
+        let r: f32 = self.rng.random::<f32>();
         let mut cumsum = 0.0f32;
         for &i in &indices {
             cumsum += probs[i];
@@ -333,7 +333,7 @@ impl Sampler {
 
             // Renormalize and sample
             let filtered_sum: f32 = candidates.iter().map(|&i| logits[i]).sum();
-            let r: f32 = self.rng.r#gen::<f32>() * filtered_sum;
+            let r: f32 = self.rng.random::<f32>() * filtered_sum;
             let mut cumsum = 0.0f32;
             let mut selected = candidates[0];
             for &i in candidates {
@@ -361,7 +361,7 @@ impl Sampler {
             // Sample from truncated distribution
             let candidates = &sorted_indices[..truncation_idx];
             let filtered_sum: f32 = candidates.iter().map(|&i| logits[i]).sum();
-            let r: f32 = self.rng.r#gen::<f32>() * filtered_sum;
+            let r: f32 = self.rng.random::<f32>() * filtered_sum;
             let mut cumsum = 0.0f32;
             let mut selected = candidates[0];
             for &i in candidates {

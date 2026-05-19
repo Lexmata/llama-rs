@@ -12,7 +12,7 @@ use std::path::Path;
 
 use bytemuck;
 use rand::rngs::StdRng;
-use rand::Rng;
+use rand::RngExt;
 use rand::SeedableRng;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -381,12 +381,12 @@ impl HnswIndex {
             self.remove(id);
         }
 
-        let mut rng = StdRng::from_entropy();
+        let mut rng = StdRng::from_rng(&mut rand::rng());
         let level = if self.entry_point.is_none() {
             0
         } else {
             (0..=16)
-                .take_while(|_| rng.gen_range(0.0..1.0) < 0.5)
+                .take_while(|_| rng.random_range(0.0..1.0) < 0.5)
                 .count()
         };
 

@@ -435,7 +435,7 @@ fn compile_distributed_proto() {
 
     println!("cargo:rerun-if-changed=proto/distributed.proto");
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
         .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))
@@ -455,7 +455,7 @@ fn compile_council_proto() {
 
     println!("cargo:rerun-if-changed=proto/council.proto");
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
         .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))

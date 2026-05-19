@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.1] - 2026-05-19
+
+### Changed
+
+- Dependency sweep to latest stable. Major-version bumps: `thiserror` 1→2, `rand` 0.8→0.10, `rand_distr` 0.4→0.6, `reqwest` 0.12→0.13 (rustls feature renamed; now uses `rustls` + `webpki-roots`), `axum` 0.7→0.8, `tower-http` 0.5→0.6, `indicatif` 0.17→0.18, `directories` 5→6, `clap_mangen` 0.2→0.3, `sha2` 0.10→0.11, `sha1` 0.10→0.11, `toml` 0.8→1.1, `prost` 0.13→0.14, `tonic` 0.12→0.14 (codegen moved to new `tonic-prost-build` build dep + `tonic-prost` runtime dep), `rusqlite` 0.31→0.39, `cudarc` 0.12→0.19, `metal` 0.28→0.33, `windows` 0.58→0.62. Cargo.lock refreshed to pull latest patch versions for everything else.
+
+### Fixed
+
+- `rand` 0.10 migration: `StdRng::from_entropy()` → `StdRng::from_rng(&mut rand::rng())`, `rng.gen()` / `gen_range()` → `rng.random()` / `random_range()` via the new `RngExt` trait (`src/sampling/mod.rs`, `src/rag/sqlite_store.rs`, `src/model/turboquant/rotation.rs`).
+- `tonic-build` 0.14 split: `configure()` moved from `tonic-build` to the new `tonic-prost-build` crate; `build.rs` updated.
+- Examples and integration tests now pass the `skip_kv: bool` argument added to `TransformerLayer::forward` (`examples/trace_full_forward.rs`, `examples/trace_all_layers.rs`, `examples/compare_hidden_states.rs`, `tests/hidden_state_test.rs`).
+
+### Removed
+
+- Unused `bincode` dependency dropped. (`bincode` 3.0 ships a deliberate `compile_error!` placeholder; the crate was never referenced from `src/`.)
+
 ## [0.16.0] - 2026-05-19
 
 ### Added
