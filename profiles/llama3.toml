@@ -1,0 +1,107 @@
+name = "llama3"
+architecture = "llama"
+
+# Llama-family GGUF metadata uses the `llama.*` prefix for
+# architecture parameters regardless of whether the model is Llama 2,
+# Llama 3, or a close derivative. Tokenizer metadata lives under
+# `tokenizer.ggml.*`.
+
+[[symbols]]
+name = "hidden"
+source = "metadata:llama.embedding_length"
+
+[[symbols]]
+name = "n_heads"
+source = "metadata:llama.attention.head_count"
+
+[[symbols]]
+name = "n_kv_heads"
+source = "metadata:llama.attention.head_count_kv"
+
+[[symbols]]
+name = "head_dim"
+source = "derived:hidden / n_heads"
+
+[[symbols]]
+name = "n_layers"
+source = "metadata:llama.block_count"
+
+[[symbols]]
+name = "ffn_dim"
+source = "metadata:llama.feed_forward_length"
+
+[[required_metadata]]
+key = "llama.embedding_length"
+
+[[required_metadata]]
+key = "llama.attention.head_count"
+
+[[required_metadata]]
+key = "llama.block_count"
+
+[[required_metadata]]
+key = "llama.feed_forward_length"
+
+# ---- Embedding + output ----
+
+[[expected_tensors]]
+name = "token_embd.weight"
+
+[[expected_tensors]]
+name = "output_norm.weight"
+shape = ["hidden"]
+
+# Many Llama GGUFs tie output.weight to token_embd; mark as optional so
+# untied checkpoints still match cleanly.
+[[optional_tensors]]
+name = "output.weight"
+
+# ---- Attention (per-layer) ----
+
+[[expected_tensors]]
+name = "blk.{layer}.attn_norm.weight"
+per_layer = "n_layers"
+shape = ["hidden"]
+
+[[expected_tensors]]
+name = "blk.{layer}.attn_q.weight"
+per_layer = "n_layers"
+
+[[expected_tensors]]
+name = "blk.{layer}.attn_k.weight"
+per_layer = "n_layers"
+
+[[expected_tensors]]
+name = "blk.{layer}.attn_v.weight"
+per_layer = "n_layers"
+
+[[expected_tensors]]
+name = "blk.{layer}.attn_output.weight"
+per_layer = "n_layers"
+
+# ---- FFN (per-layer) ----
+
+[[expected_tensors]]
+name = "blk.{layer}.ffn_norm.weight"
+per_layer = "n_layers"
+shape = ["hidden"]
+
+[[expected_tensors]]
+name = "blk.{layer}.ffn_gate.weight"
+per_layer = "n_layers"
+
+[[expected_tensors]]
+name = "blk.{layer}.ffn_up.weight"
+per_layer = "n_layers"
+
+[[expected_tensors]]
+name = "blk.{layer}.ffn_down.weight"
+per_layer = "n_layers"
+
+# ---- Hints ----
+
+[[hints]]
+name = "post_attn_norm_rename"
+when_missing = ["blk.*.ffn_norm.weight"]
+when_unexpected = ["blk.*.post_attention_norm.weight"]
+message = "`post_attention_norm.weight` is almost certainly the renamed `ffn_norm.weight` (common on Qwen 3.5/3.6 checkpoints). Remap in the loader."

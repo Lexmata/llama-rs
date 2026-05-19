@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-05-19
+
+### Added
+
+- `council` feature: orchestrated multi-round debate across N network-connected agents (`council/agent.rs`, `council/grpc_agent.rs`, `council/http_agent.rs`), with a synthesizer that produces a single final answer. Pulls in `distributed`, `server`, `client`, and `huggingface` as transitive dependencies; new `council-e2e` feature for end-to-end tests.
+- `llama-rs-inspect` diagnostics subcommands — `list-profiles`, `diff-profile`, `generate-profile` — and a new `src/diagnostics/` module for identifying where unfamiliar GGUF/SafeTensors models diverge from supported architectures. 64 unit tests + 7 CLI smoke tests.
+- `llama-rs chat --api-key <KEY>` (env `LLAMA_API_KEY`): bearer-token auth on the remote chat client. Required when the server is fronted by an auth proxy (e.g. nginx). The `/health` probe and both streaming and non-streaming POSTs to `/v1/chat/completions` carry `Authorization: Bearer <KEY>`. Default behavior unchanged when unset.
+
 ## [0.15.1] - 2026-04-21
 
 ### Fixed

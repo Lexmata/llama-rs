@@ -28,6 +28,7 @@ pub mod backend;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod config;
+pub mod diagnostics;
 pub mod engine;
 #[cfg(feature = "server")]
 pub mod engine_batched;
@@ -39,6 +40,8 @@ pub mod model;
 pub mod onnx;
 #[cfg(feature = "distributed")]
 pub mod distributed;
+#[cfg(feature = "council")]
+pub mod council;
 pub mod rag;
 pub mod safetensors;
 pub mod sampling;

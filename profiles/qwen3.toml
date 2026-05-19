@@ -1,0 +1,52 @@
+name = "qwen3"
+architecture = "qwen3"
+extends = "llama3"
+
+# Qwen3 swaps the `llama.*` metadata prefix for `qwen3.*` but keeps
+# the Llama-family tensor layout. Most of the work happens in the
+# llama3 base; qwen3 overrides the symbol metadata sources.
+
+[[symbols]]
+name = "hidden"
+source = "metadata:qwen3.embedding_length"
+
+[[symbols]]
+name = "n_heads"
+source = "metadata:qwen3.attention.head_count"
+
+[[symbols]]
+name = "n_kv_heads"
+source = "metadata:qwen3.attention.head_count_kv"
+
+[[symbols]]
+name = "head_dim"
+source = "derived:hidden / n_heads"
+
+[[symbols]]
+name = "n_layers"
+source = "metadata:qwen3.block_count"
+
+[[symbols]]
+name = "ffn_dim"
+source = "metadata:qwen3.feed_forward_length"
+
+[[required_metadata]]
+key = "qwen3.embedding_length"
+
+[[required_metadata]]
+key = "qwen3.attention.head_count"
+
+[[required_metadata]]
+key = "qwen3.block_count"
+
+[[required_metadata]]
+key = "qwen3.feed_forward_length"
+
+# Qwen3 adds per-head query/key norm tensors (GQA safety).
+[[expected_tensors]]
+name = "blk.{layer}.attn_q_norm.weight"
+per_layer = "n_layers"
+
+[[expected_tensors]]
+name = "blk.{layer}.attn_k_norm.weight"
+per_layer = "n_layers"
