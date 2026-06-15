@@ -482,6 +482,14 @@ pub fn upload_model_weights(
                 store.upload(&format!("blk.{}.ffn_norm.bias", i), bias)?;
             }
         }
+
+        // Gemma post-FFN ("post_feedforward") norm.
+        if let Some(ref pfn) = layer.post_ffn_norm {
+            store.upload(&format!("blk.{}.post_ffw_norm.weight", i), pfn.weight())?;
+            if let Some(bias) = pfn.bias() {
+                store.upload(&format!("blk.{}.post_ffw_norm.bias", i), bias)?;
+            }
+        }
     }
 
     store.upload("output_norm.weight", norm.weight())?;

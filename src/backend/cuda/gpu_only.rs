@@ -56,6 +56,8 @@ pub struct GpuOnlyInference {
     attn_out: CudaSlice<f32>,
     // Ones buffer reused as the (weightless) norm weight for Gemma 4 V-normalization.
     v_norm_ones: CudaSlice<f32>,
+    // hidden_size scratch for the Gemma post-norm sandwich + output scale.
+    gemma_scratch: CudaSlice<f32>,
     // Recurrent config (DeltaNet or Mamba)
     deltanet_config: Option<crate::model::deltanet::RecurrentConfig>,
     // DeltaNet GPU state buffers (conv_state + ssm_state per DeltaNet layer)
@@ -612,6 +614,7 @@ impl GpuOnlyInference {
                 .htod_sync_copy(&ones)
                 .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?
         };
+        let gemma_scratch = alloc(model_config.hidden_size)?;
 
         // DeltaNet GPU state buffers
         let mut dn_conv_states = Vec::with_capacity(model_config.num_layers);
@@ -718,6 +721,7 @@ impl GpuOnlyInference {
             attn_gate,
             attn_out,
             v_norm_ones,
+            gemma_scratch,
             deltanet_config,
             dn_conv_states,
             dn_ssm_states,
@@ -980,31 +984,51 @@ impl GpuOnlyInference {
             return Ok(());
         }
 
-        // ---- Serial residual (LLaMA, Mistral, Qwen, etc.) ----
+        // ---- Serial residual ----
+        // Gemma uses a 4-norm sandwich: post_attention_norm on the attention
+        // output BEFORE the residual, a separate pre-FFN norm, a post_ffw_norm on
+        // the FFN output before its residual, and a per-layer output scale. Other
+        // architectures add the raw attention/FFN outputs directly. `ffn_gate` is
+        // reused as scratch (it is >= hidden_size and free at these points).
+        let gemma = self.layers[layer_idx].post_ffn_norm.is_some();
+        let lscale = self.layers[layer_idx].layer_output_scale;
 
-        // Add attention residual: hidden = residual + attn_output
-        add_gpu(
-            &self.kernels,
-            hidden_size,
-            &self.residual,
-            &self.hidden_norm,
-            &mut self.hidden,
-        )?;
+        // Add attention residual: hidden = residual + post_attn_norm?(attn_output)
+        if gemma {
+            norm_gpu(
+                &self.kernels,
+                &self.weights,
+                &self.device,
+                hidden_size,
+                self.config.norm_eps,
+                &format!("{}.post_attention_norm.weight", prefix),
+                &format!("{}.post_attention_norm.bias", prefix),
+                &self.hidden_norm,
+                &mut self.gemma_scratch,
+            )?;
+            add_gpu(&self.kernels, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
+        } else {
+            add_gpu(&self.kernels, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
+        }
         self.device
             .dtod_copy(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         // ---- FFN normalization ----
-        let ffn_norm_weight = if self.layers[layer_idx].post_attn_norm.is_some() {
-            format!("{}.post_attention_norm.weight", prefix)
-        } else {
-            format!("{}.ffn_norm.weight", prefix)
-        };
-        let ffn_norm_bias = if self.layers[layer_idx].post_attn_norm.is_some() {
-            format!("{}.post_attention_norm.bias", prefix)
-        } else {
-            format!("{}.ffn_norm.bias", prefix)
-        };
+        // Gemma: real pre-FFN norm (ffn_norm). Qwen3.5/3.6 MoE: post_attention_norm
+        // IS the FFN norm. Others: ffn_norm.
+        let (ffn_norm_weight, ffn_norm_bias) =
+            if !gemma && self.layers[layer_idx].post_attn_norm.is_some() {
+                (
+                    format!("{}.post_attention_norm.weight", prefix),
+                    format!("{}.post_attention_norm.bias", prefix),
+                )
+            } else {
+                (
+                    format!("{}.ffn_norm.weight", prefix),
+                    format!("{}.ffn_norm.bias", prefix),
+                )
+            };
         norm_gpu(
             &self.kernels,
             &self.weights,
@@ -1025,14 +1049,44 @@ impl GpuOnlyInference {
             FfnLayer::Identity => unreachable!(),
         }
 
-        // Add FFN residual
-        add_gpu(
-            &self.kernels,
-            hidden_size,
-            &self.residual,
-            &self.hidden_norm,
-            &mut self.hidden,
-        )?;
+        // Add FFN residual: hidden = residual + post_ffw_norm?(ffn_output)
+        if gemma {
+            norm_gpu(
+                &self.kernels,
+                &self.weights,
+                &self.device,
+                hidden_size,
+                self.config.norm_eps,
+                &format!("{}.post_ffw_norm.weight", prefix),
+                &format!("{}.post_ffw_norm.bias", prefix),
+                &self.hidden_norm,
+                &mut self.gemma_scratch,
+            )?;
+            add_gpu(&self.kernels, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
+        } else {
+            add_gpu(&self.kernels, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
+        }
+
+        // Gemma per-layer output scale: hidden *= layer_output_scale.
+        if let Some(scale) = lscale {
+            let n = hidden_size;
+            let cfg = LaunchConfig {
+                grid_dim: (((n + 255) / 256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.kernels.scale_f32.clone().launch(
+                    cfg,
+                    (&self.hidden, scale, &mut self.gemma_scratch, n as i32),
+                )
+            }
+            .map_err(|e| BackendError::OperationFailed(format!("scale_f32 failed: {}", e)))?;
+            self.device
+                .dtod_copy(&self.gemma_scratch, &mut self.hidden)
+                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+        }
+
         self.device
             .dtod_copy(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
