@@ -721,6 +721,13 @@ impl Attention {
             )?;
         }
 
+        if _attndbg {
+            let q = q_reshaped.as_f32()?;
+            let k = k_reshaped.as_f32()?;
+            eprintln!("[ATTN] pos={} Qroped first3=[{:.4},{:.4},{:.4}]  Kroped first3=[{:.4},{:.4},{:.4}]",
+                pos, q[0], q[1], q[2], k[0], k[1], k[2]);
+        }
+
         let max_seq_len = k_cache.shape()[1];
         let num_kv_heads = self.num_kv_heads;
 
@@ -1402,10 +1409,18 @@ impl TransformerLayer {
 
             // Post-attention normalization (Gemma2, Cohere2): normalize
             // attention output BEFORE adding residual
+            if _subdbg {
+                let a = h.as_f32()?;
+                eprintln!("[SUB] wo_out     first3=[{:.4},{:.4},{:.4}]", a[0], a[1], a[2]);
+            }
             if let Some(ref pan) = self.post_attn_norm {
                 let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
                 pan.forward(&h, &mut normed, backend)?;
                 h = normed;
+            }
+            if _subdbg {
+                let a = h.as_f32()?;
+                eprintln!("[SUB] post_attn  first3=[{:.4},{:.4},{:.4}]", a[0], a[1], a[2]);
             }
 
             // Residual: h = x + (post_attn_normed) attn_out
@@ -1415,6 +1430,10 @@ impl TransformerLayer {
                 for (a, &xv) in h_data.iter_mut().zip(x_slice.iter()) {
                     *a += xv;
                 }
+            }
+            if _subdbg {
+                let a = h.as_f32()?;
+                eprintln!("[SUB] h_resid    first3=[{:.4},{:.4},{:.4}]", a[0], a[1], a[2]);
             }
 
             let mut ffn_norm_out = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -1465,12 +1484,23 @@ impl TransformerLayer {
                 Self::apply_plie(&mut ffn_out, inp_gate, proj, post_norm, pl_input, hidden_size, backend)?;
             }
 
+            if _subdbg {
+                let a = ffn_out.as_f32()?;
+                eprintln!("[SUB] node_41    first3=[{:.4},{:.4},{:.4}]  lscale={:?}",
+                    a[0], a[1], a[2], self.layer_output_scale);
+            }
+
             // Gemma 4: per-layer output scaling (applied independently of PLIE)
             if let Some(scale) = self.layer_output_scale {
                 let data = ffn_out.as_f32_mut()?;
                 for v in data.iter_mut() {
                     *v *= scale;
                 }
+            }
+
+            if _subdbg {
+                let a = ffn_out.as_f32()?;
+                eprintln!("[SUB] l_out      first3=[{:.4},{:.4},{:.4}]", a[0], a[1], a[2]);
             }
 
             Ok(ffn_out)
