@@ -401,6 +401,27 @@ fn silu_gpu(
         .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
+/// In-place GELU (tanh approximation, i.e. gelu_pytorch_tanh) — Gemma's FFN gate
+/// activation. Matches the CPU `gelu` path.
+fn gelu_gpu(
+    kernels: &CudaKernels,
+    n: usize,
+    x: &mut CudaSlice<f32>,
+) -> BackendResult<()> {
+    let config = LaunchConfig {
+        grid_dim: (((n + 255) / 256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        kernels
+            .gelu_inplace
+            .clone()
+            .launch(config, (&mut *x, n as i32))
+    }
+    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
+}
+
 fn scaled_add_gpu(
     kernels: &CudaKernels,
     n: usize,
@@ -523,6 +544,18 @@ impl GpuOnlyInference {
                 .as_f32()
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?
                 .to_vec()
+        };
+
+        // Gemma scales input embeddings by sqrt(hidden_size). The CPU path applies
+        // this in LlamaModel::forward, but the GPU embed path copies cpu_embeddings
+        // straight into the residual stream, so bake the scale in here. (RMSNorm is
+        // scale-invariant, which is why only the residual — not the normed/attention
+        // path — was affected when this was missing.)
+        let cpu_embeddings = if _architecture.is_gemma() {
+            let scale = (model_config.hidden_size as f32).sqrt();
+            cpu_embeddings.iter().map(|v| v * scale).collect::<Vec<f32>>()
+        } else {
+            cpu_embeddings
         };
 
         // Allocate GPU scratch buffers
@@ -758,8 +791,20 @@ impl GpuOnlyInference {
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         let num_layers = self.config.num_layers;
+        let gpudbg = std::env::var("LLAMA_GPUDBG").is_ok();
         for layer_idx in 0..num_layers {
             self.process_layer(layer_idx)?;
+            if gpudbg {
+                let h = self
+                    .device
+                    .dtoh_sync_copy(&self.hidden)
+                    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+                let rms = (h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32).sqrt();
+                eprintln!(
+                    "[GDBG] layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
+                    layer_idx, rms, h[0], h[1], h[2], h[3]
+                );
+            }
         }
 
         // Final norm (RMSNorm or LayerNorm depending on architecture)
@@ -913,6 +958,12 @@ impl GpuOnlyInference {
             )));
         }
 
+        if layer_idx == 0 && std::env::var("LLAMA_GPUDBG2").is_ok() {
+            let h = self.device.dtoh_sync_copy(&self.hidden_norm)
+                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+            eprintln!("[GA] L0 attn_out first3=[{:.4},{:.4},{:.4}]", h[0], h[1], h[2]);
+        }
+
         // For Mamba (FfnLayer::Identity): output = x + ssm(norm(x)), no FFN
         if matches!(self.layers[layer_idx].ffn_layer, FfnLayer::Identity) {
             add_gpu(
@@ -953,7 +1004,10 @@ impl GpuOnlyInference {
 
             // FFN on normalized input
             match &self.layers[layer_idx].ffn_layer {
-                FfnLayer::Dense(_) => self.dense_ffn_gpu_forward(&prefix)?,
+                FfnLayer::Dense(ffn) => {
+                let g = ffn.use_gelu;
+                self.dense_ffn_gpu_forward(&prefix, g)?
+            }
                 FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
                 FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
                 FfnLayer::Identity => unreachable!(),
@@ -1014,6 +1068,12 @@ impl GpuOnlyInference {
         } else {
             add_gpu(&self.kernels, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
         }
+        if layer_idx == 0 && std::env::var("LLAMA_GPUDBG2").is_ok() {
+            let p = self.device.dtoh_sync_copy(&self.gemma_scratch).unwrap_or_default();
+            let h = self.device.dtoh_sync_copy(&self.hidden).unwrap_or_default();
+            eprintln!("[GA] L0 post_attn=[{:.4},{:.4},{:.4}] h_resid=[{:.4},{:.4},{:.4}]",
+                p[0], p[1], p[2], h[0], h[1], h[2]);
+        }
         self.device
             .dtod_copy(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
@@ -1047,7 +1107,10 @@ impl GpuOnlyInference {
 
         // ---- FFN (Dense GPU / NoGate GPU / MoE GPU) ----
         match &self.layers[layer_idx].ffn_layer {
-            FfnLayer::Dense(_) => self.dense_ffn_gpu_forward(&prefix)?,
+            FfnLayer::Dense(ffn) => {
+                let g = ffn.use_gelu;
+                self.dense_ffn_gpu_forward(&prefix, g)?
+            }
             FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
             FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
             FfnLayer::Identity => unreachable!(),
@@ -1708,7 +1771,7 @@ impl GpuOnlyInference {
     // Dense FFN (existing GPU path)
     // -----------------------------------------------------------------------
 
-    fn dense_ffn_gpu_forward(&mut self, prefix: &str) -> BackendResult<()> {
+    fn dense_ffn_gpu_forward(&mut self, prefix: &str, use_gelu: bool) -> BackendResult<()> {
         linear_gpu(
             &self.kernels,
             &self.weights,
@@ -1728,12 +1791,16 @@ impl GpuOnlyInference {
             &mut self.ffn_up,
         )?;
 
-        silu_gpu(
-            &self.kernels,
-            &self.device,
-            self.config.intermediate_size,
-            &mut self.ffn_gate,
-        )?;
+        if use_gelu {
+            gelu_gpu(&self.kernels, self.config.intermediate_size, &mut self.ffn_gate)?;
+        } else {
+            silu_gpu(
+                &self.kernels,
+                &self.device,
+                self.config.intermediate_size,
+                &mut self.ffn_gate,
+            )?;
+        }
 
         mul_gpu(
             &self.kernels,
