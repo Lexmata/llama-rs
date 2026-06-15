@@ -791,20 +791,8 @@ impl GpuOnlyInference {
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         let num_layers = self.config.num_layers;
-        let gpudbg = std::env::var("LLAMA_GPUDBG").is_ok();
         for layer_idx in 0..num_layers {
             self.process_layer(layer_idx)?;
-            if gpudbg {
-                let h = self
-                    .device
-                    .dtoh_sync_copy(&self.hidden)
-                    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-                let rms = (h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32).sqrt();
-                eprintln!(
-                    "[GDBG] layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
-                    layer_idx, rms, h[0], h[1], h[2], h[3]
-                );
-            }
         }
 
         // Final norm (RMSNorm or LayerNorm depending on architecture)
@@ -958,12 +946,6 @@ impl GpuOnlyInference {
             )));
         }
 
-        if layer_idx == 0 && std::env::var("LLAMA_GPUDBG2").is_ok() {
-            let h = self.device.dtoh_sync_copy(&self.hidden_norm)
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-            eprintln!("[GA] L0 attn_out first3=[{:.4},{:.4},{:.4}]", h[0], h[1], h[2]);
-        }
-
         // For Mamba (FfnLayer::Identity): output = x + ssm(norm(x)), no FFN
         if matches!(self.layers[layer_idx].ffn_layer, FfnLayer::Identity) {
             add_gpu(
@@ -1067,12 +1049,6 @@ impl GpuOnlyInference {
             add_gpu(&self.kernels, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
         } else {
             add_gpu(&self.kernels, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
-        }
-        if layer_idx == 0 && std::env::var("LLAMA_GPUDBG2").is_ok() {
-            let p = self.device.dtoh_sync_copy(&self.gemma_scratch).unwrap_or_default();
-            let h = self.device.dtoh_sync_copy(&self.hidden).unwrap_or_default();
-            eprintln!("[GA] L0 post_attn=[{:.4},{:.4},{:.4}] h_resid=[{:.4},{:.4},{:.4}]",
-                p[0], p[1], p[2], h[0], h[1], h[2]);
         }
         self.device
             .dtod_copy(&self.hidden, &mut self.residual)

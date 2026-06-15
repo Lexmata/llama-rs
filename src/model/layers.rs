@@ -451,12 +451,6 @@ impl Attention {
         let kl = self.key_length;
         let vl = self.value_length;
 
-        // Debug: dump attention internals for one specific call (layer 0, last
-        // token of a 4-token prompt = the 4th call). Gated by LLAMA_ATTNDBG.
-        static ATTN_DBG_CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let _attndbg = std::env::var("LLAMA_ATTNDBG").is_ok()
-            && ATTN_DBG_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4;
-
         let x_vec = if x.ndim() == 2 {
             let x_data = x.as_f32()?;
             let start = (seq_len - 1) * hidden_size;
@@ -476,17 +470,6 @@ impl Attention {
         if !skip_kv {
             self.wk.forward(&x_vec, &mut k, backend)?;
             self.wv.forward(&x_vec, &mut v, backend)?;
-        }
-
-        if _attndbg {
-            let xv = x_vec.as_f32()?;
-            let qr = q_raw.as_f32()?;
-            let n = xv.len();
-            let qn = qr.len();
-            eprintln!("[ATTN] x_vec  first3=[{:.4},{:.4},{:.4}] mid[1920..]=[{:.4},{:.4},{:.4}] last3=[{:.4},{:.4},{:.4}]",
-                xv[0], xv[1], xv[2], xv[1920], xv[1921], xv[1922], xv[n-3], xv[n-2], xv[n-1]);
-            eprintln!("[ATTN] q_raw  first3=[{:.4},{:.4},{:.4}] last3=[{:.4},{:.4},{:.4}]",
-                qr[0], qr[1], qr[2], qr[qn-3], qr[qn-2], qr[qn-1]);
         }
 
         // Split Q into q_proper and gate if attention gating is active
@@ -574,12 +557,6 @@ impl Attention {
             }
         }
 
-        if _attndbg {
-            let q = q_reshaped.as_f32()?;
-            let v = v_reshaped.as_f32()?;
-            eprintln!("[ATTN] Q_normed first3=[{:.4},{:.4},{:.4}]  V_normed first3=[{:.4},{:.4},{:.4}]",
-                q[0], q[1], q[2], v[0], v[1], v[2]);
-        }
 
         // Partial RoPE: rotate only `rope_dims` dimensions per head.
         // Two layouts:
@@ -724,13 +701,6 @@ impl Attention {
             )?;
         }
 
-        if _attndbg {
-            let q = q_reshaped.as_f32()?;
-            let k = k_reshaped.as_f32()?;
-            eprintln!("[ATTN] pos={} Qroped first3=[{:.4},{:.4},{:.4}]  Kroped first3=[{:.4},{:.4},{:.4}]",
-                pos, q[0], q[1], q[2], k[0], k[1], k[2]);
-        }
-
         let max_seq_len = k_cache.shape()[1];
         let num_kv_heads = self.num_kv_heads;
 
@@ -841,13 +811,6 @@ impl Attention {
                 self.scale,
                 kv_len,
             )?;
-        }
-
-        if _attndbg {
-            let a = attn_out.as_f32()?;
-            eprintln!("[ATTN] kqv head0=[{:.4},{:.4},{:.4}] head1=[{:.4},{:.4},{:.4}] head2=[{:.4},{:.4},{:.4}] nqpkv={}",
-                a[0], a[1], a[2], a[vl], a[vl+1], a[vl+2], a[2*vl], a[2*vl+1], a[2*vl+2],
-                self.num_heads / self.num_kv_heads);
         }
 
         // Apply attention gate: output = sigmoid(gate) * attn_output
@@ -1295,26 +1258,6 @@ impl TransformerLayer {
         let mut norm_out = Tensor::zeros(x.shape().to_vec(), DType::F32);
         self.attn_norm.forward(x, &mut norm_out, backend)?;
 
-        let _subdbg = self.layer_idx == 0 && std::env::var("LLAMA_SUBDBG").is_ok();
-        if _subdbg {
-            let xd = x.as_f32()?;
-            let xs = xd.len() - hidden_size;
-            eprintln!("[SUB] layer_in  first3=[{:.4},{:.4},{:.4}] mid[1920..]=[{:.4},{:.4},{:.4}] last3=[{:.4},{:.4},{:.4}]",
-                xd[xs], xd[xs + 1], xd[xs + 2],
-                xd[xs + 1920], xd[xs + 1921], xd[xs + 1922],
-                xd[xs + hidden_size - 3], xd[xs + hidden_size - 2], xd[xs + hidden_size - 1]);
-            let n = norm_out.as_f32()?;
-            let s = n.len() - hidden_size;
-            eprintln!("[SUB] attn_norm first3=[{:.4},{:.4},{:.4}]", n[s], n[s + 1], n[s + 2]);
-            // Raw attn_norm weight values.
-            if let crate::model::layers::NormLayer::RMS(ref r) = self.attn_norm {
-                let w = r.weight.as_f32()?;
-                let m = w.len();
-                eprintln!("[SUB] norm_wt   first3=[{:.4},{:.4},{:.4}] mid[1920..]=[{:.4},{:.4},{:.4}] last3=[{:.4},{:.4},{:.4}] len={}",
-                    w[0], w[1], w[2], w[1920], w[1921], w[1922], w[m-3], w[m-2], w[m-1], m);
-            }
-        }
-
         let attn_out = match &self.attn_layer {
             AttentionLayer::FullAttention(attn) => {
                 attn.forward(&norm_out, k_cache, v_cache, pos, freq_base, freq_scale, backend, skip_kv)?
@@ -1355,11 +1298,6 @@ impl TransformerLayer {
             }
         };
 
-        if _subdbg {
-            let a = attn_out.as_f32()?;
-            let s = a.len() - hidden_size;
-            eprintln!("[SUB] attn_out  first3=[{:.4},{:.4},{:.4}]", a[s], a[s + 1], a[s + 2]);
-        }
 
         let x_data = x.as_f32()?;
         let x_start = if x.ndim() == 2 {
@@ -1418,18 +1356,10 @@ impl TransformerLayer {
 
             // Post-attention normalization (Gemma2, Cohere2): normalize
             // attention output BEFORE adding residual
-            if _subdbg {
-                let a = h.as_f32()?;
-                eprintln!("[SUB] wo_out     first3=[{:.4},{:.4},{:.4}]", a[0], a[1], a[2]);
-            }
             if let Some(ref pan) = self.post_attn_norm {
                 let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
                 pan.forward(&h, &mut normed, backend)?;
                 h = normed;
-            }
-            if _subdbg {
-                let a = h.as_f32()?;
-                eprintln!("[SUB] post_attn  first3=[{:.4},{:.4},{:.4}]", a[0], a[1], a[2]);
             }
 
             // Residual: h = x + (post_attn_normed) attn_out
@@ -1439,10 +1369,6 @@ impl TransformerLayer {
                 for (a, &xv) in h_data.iter_mut().zip(x_slice.iter()) {
                     *a += xv;
                 }
-            }
-            if _subdbg {
-                let a = h.as_f32()?;
-                eprintln!("[SUB] h_resid    first3=[{:.4},{:.4},{:.4}]", a[0], a[1], a[2]);
             }
 
             let mut ffn_norm_out = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -1493,23 +1419,12 @@ impl TransformerLayer {
                 Self::apply_plie(&mut ffn_out, inp_gate, proj, post_norm, pl_input, hidden_size, backend)?;
             }
 
-            if _subdbg {
-                let a = ffn_out.as_f32()?;
-                eprintln!("[SUB] node_41    first3=[{:.4},{:.4},{:.4}]  lscale={:?}",
-                    a[0], a[1], a[2], self.layer_output_scale);
-            }
-
             // Gemma 4: per-layer output scaling (applied independently of PLIE)
             if let Some(scale) = self.layer_output_scale {
                 let data = ffn_out.as_f32_mut()?;
                 for v in data.iter_mut() {
                     *v *= scale;
                 }
-            }
-
-            if _subdbg {
-                let a = ffn_out.as_f32()?;
-                eprintln!("[SUB] l_out      first3=[{:.4},{:.4},{:.4}]", a[0], a[1], a[2]);
             }
 
             Ok(ffn_out)
