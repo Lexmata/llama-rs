@@ -565,23 +565,27 @@ impl GpuOnlyInference {
                 if let Some(attn) = layers[i].attention() {
                     let kl = attn.key_length;
                     let vl = attn.value_length;
-                    let kv_size = model_config.num_kv_heads * max_seq_len * kl;
-                    let kv_v_size = model_config.num_kv_heads * max_seq_len * vl;
+                    // Per-layer KV head count (Gemma 4: 8 for sliding layers, 1 for
+                    // global). Using the scalar model_config.num_kv_heads here would
+                    // under/over-size the cache for heterogeneous-attention models.
+                    let nkv = attn.num_kv_heads;
+                    let kv_size = nkv * max_seq_len * kl;
+                    let kv_v_size = nkv * max_seq_len * vl;
 
                     cpu_k_caches.push(Some(Tensor::zeros(
-                        vec![model_config.num_kv_heads, max_seq_len, kl],
+                        vec![nkv, max_seq_len, kl],
                         DType::F32,
                     )));
                     cpu_v_caches.push(Some(Tensor::zeros(
-                        vec![model_config.num_kv_heads, max_seq_len, vl],
+                        vec![nkv, max_seq_len, vl],
                         DType::F32,
                     )));
                     gpu_k_caches.push(Some(alloc(kv_size)?));
                     gpu_v_caches.push(Some(alloc(kv_v_size)?));
 
                     max_q_out = max_q_out.max(attn.wq.out_features);
-                    max_kv_flat = max_kv_flat.max(model_config.num_kv_heads * kl);
-                    max_kv_flat = max_kv_flat.max(model_config.num_kv_heads * vl);
+                    max_kv_flat = max_kv_flat.max(nkv * kl);
+                    max_kv_flat = max_kv_flat.max(nkv * vl);
                     max_attn_flat =
                         max_attn_flat.max(model_config.num_heads * vl.max(kl));
                 } else {
