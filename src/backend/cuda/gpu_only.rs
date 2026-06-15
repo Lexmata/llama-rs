@@ -54,6 +54,10 @@ pub struct GpuOnlyInference {
     attn_q_proper: CudaSlice<f32>,
     attn_gate: CudaSlice<f32>,
     attn_out: CudaSlice<f32>,
+    // Ones buffer reused as the (weightless) norm weight for Gemma 4 V-normalization.
+    v_norm_ones: CudaSlice<f32>,
+    // hidden_size scratch for the Gemma post-norm sandwich + output scale.
+    gemma_scratch: CudaSlice<f32>,
     // Recurrent config (DeltaNet or Mamba)
     deltanet_config: Option<crate::model::deltanet::RecurrentConfig>,
     // DeltaNet GPU state buffers (conv_state + ssm_state per DeltaNet layer)
@@ -397,6 +401,27 @@ fn silu_gpu(
         .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
+/// In-place GELU (tanh approximation, i.e. gelu_pytorch_tanh) — Gemma's FFN gate
+/// activation. Matches the CPU `gelu` path.
+fn gelu_gpu(
+    kernels: &CudaKernels,
+    n: usize,
+    x: &mut CudaSlice<f32>,
+) -> BackendResult<()> {
+    let config = LaunchConfig {
+        grid_dim: (((n + 255) / 256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        kernels
+            .gelu_inplace
+            .clone()
+            .launch(config, (&mut *x, n as i32))
+    }
+    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
+}
+
 fn scaled_add_gpu(
     kernels: &CudaKernels,
     n: usize,
@@ -521,6 +546,18 @@ impl GpuOnlyInference {
                 .to_vec()
         };
 
+        // Gemma scales input embeddings by sqrt(hidden_size). The CPU path applies
+        // this in LlamaModel::forward, but the GPU embed path copies cpu_embeddings
+        // straight into the residual stream, so bake the scale in here. (RMSNorm is
+        // scale-invariant, which is why only the residual — not the normed/attention
+        // path — was affected when this was missing.)
+        let cpu_embeddings = if _architecture.is_gemma() {
+            let scale = (model_config.hidden_size as f32).sqrt();
+            cpu_embeddings.iter().map(|v| v * scale).collect::<Vec<f32>>()
+        } else {
+            cpu_embeddings
+        };
+
         // Allocate GPU scratch buffers
         let alloc = |size: usize| -> BackendResult<CudaSlice<f32>> {
             device
@@ -561,23 +598,27 @@ impl GpuOnlyInference {
                 if let Some(attn) = layers[i].attention() {
                     let kl = attn.key_length;
                     let vl = attn.value_length;
-                    let kv_size = model_config.num_kv_heads * max_seq_len * kl;
-                    let kv_v_size = model_config.num_kv_heads * max_seq_len * vl;
+                    // Per-layer KV head count (Gemma 4: 8 for sliding layers, 1 for
+                    // global). Using the scalar model_config.num_kv_heads here would
+                    // under/over-size the cache for heterogeneous-attention models.
+                    let nkv = attn.num_kv_heads;
+                    let kv_size = nkv * max_seq_len * kl;
+                    let kv_v_size = nkv * max_seq_len * vl;
 
                     cpu_k_caches.push(Some(Tensor::zeros(
-                        vec![model_config.num_kv_heads, max_seq_len, kl],
+                        vec![nkv, max_seq_len, kl],
                         DType::F32,
                     )));
                     cpu_v_caches.push(Some(Tensor::zeros(
-                        vec![model_config.num_kv_heads, max_seq_len, vl],
+                        vec![nkv, max_seq_len, vl],
                         DType::F32,
                     )));
                     gpu_k_caches.push(Some(alloc(kv_size)?));
                     gpu_v_caches.push(Some(alloc(kv_v_size)?));
 
                     max_q_out = max_q_out.max(attn.wq.out_features);
-                    max_kv_flat = max_kv_flat.max(model_config.num_kv_heads * kl);
-                    max_kv_flat = max_kv_flat.max(model_config.num_kv_heads * vl);
+                    max_kv_flat = max_kv_flat.max(nkv * kl);
+                    max_kv_flat = max_kv_flat.max(nkv * vl);
                     max_attn_flat =
                         max_attn_flat.max(model_config.num_heads * vl.max(kl));
                 } else {
@@ -600,6 +641,17 @@ impl GpuOnlyInference {
         let attn_q_proper = alloc(max_attn_flat.max(1))?;
         let attn_gate = alloc(max_attn_flat.max(1))?;
         let attn_out = alloc(max_attn_flat.max(1))?;
+
+        // Constant ones vector used as the norm weight for Gemma 4's weightless V
+        // RMS-norm (`normalize_v`). Sized to the largest per-layer KV head stride so
+        // the first `value_length` entries are always valid.
+        let v_norm_ones = {
+            let ones = vec![1.0f32; max_kv_flat.max(1)];
+            device
+                .htod_sync_copy(&ones)
+                .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?
+        };
+        let gemma_scratch = alloc(model_config.hidden_size)?;
 
         // DeltaNet GPU state buffers
         let mut dn_conv_states = Vec::with_capacity(model_config.num_layers);
@@ -705,6 +757,8 @@ impl GpuOnlyInference {
             attn_q_proper,
             attn_gate,
             attn_out,
+            v_norm_ones,
+            gemma_scratch,
             deltanet_config,
             dn_conv_states,
             dn_ssm_states,
@@ -932,7 +986,10 @@ impl GpuOnlyInference {
 
             // FFN on normalized input
             match &self.layers[layer_idx].ffn_layer {
-                FfnLayer::Dense(_) => self.dense_ffn_gpu_forward(&prefix)?,
+                FfnLayer::Dense(ffn) => {
+                let g = ffn.use_gelu;
+                self.dense_ffn_gpu_forward(&prefix, g)?
+            }
                 FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
                 FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
                 FfnLayer::Identity => unreachable!(),
@@ -967,31 +1024,51 @@ impl GpuOnlyInference {
             return Ok(());
         }
 
-        // ---- Serial residual (LLaMA, Mistral, Qwen, etc.) ----
+        // ---- Serial residual ----
+        // Gemma uses a 4-norm sandwich: post_attention_norm on the attention
+        // output BEFORE the residual, a separate pre-FFN norm, a post_ffw_norm on
+        // the FFN output before its residual, and a per-layer output scale. Other
+        // architectures add the raw attention/FFN outputs directly. `ffn_gate` is
+        // reused as scratch (it is >= hidden_size and free at these points).
+        let gemma = self.layers[layer_idx].post_ffn_norm.is_some();
+        let lscale = self.layers[layer_idx].layer_output_scale;
 
-        // Add attention residual: hidden = residual + attn_output
-        add_gpu(
-            &self.kernels,
-            hidden_size,
-            &self.residual,
-            &self.hidden_norm,
-            &mut self.hidden,
-        )?;
+        // Add attention residual: hidden = residual + post_attn_norm?(attn_output)
+        if gemma {
+            norm_gpu(
+                &self.kernels,
+                &self.weights,
+                &self.device,
+                hidden_size,
+                self.config.norm_eps,
+                &format!("{}.post_attention_norm.weight", prefix),
+                &format!("{}.post_attention_norm.bias", prefix),
+                &self.hidden_norm,
+                &mut self.gemma_scratch,
+            )?;
+            add_gpu(&self.kernels, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
+        } else {
+            add_gpu(&self.kernels, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
+        }
         self.device
             .dtod_copy(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         // ---- FFN normalization ----
-        let ffn_norm_weight = if self.layers[layer_idx].post_attn_norm.is_some() {
-            format!("{}.post_attention_norm.weight", prefix)
-        } else {
-            format!("{}.ffn_norm.weight", prefix)
-        };
-        let ffn_norm_bias = if self.layers[layer_idx].post_attn_norm.is_some() {
-            format!("{}.post_attention_norm.bias", prefix)
-        } else {
-            format!("{}.ffn_norm.bias", prefix)
-        };
+        // Gemma: real pre-FFN norm (ffn_norm). Qwen3.5/3.6 MoE: post_attention_norm
+        // IS the FFN norm. Others: ffn_norm.
+        let (ffn_norm_weight, ffn_norm_bias) =
+            if !gemma && self.layers[layer_idx].post_attn_norm.is_some() {
+                (
+                    format!("{}.post_attention_norm.weight", prefix),
+                    format!("{}.post_attention_norm.bias", prefix),
+                )
+            } else {
+                (
+                    format!("{}.ffn_norm.weight", prefix),
+                    format!("{}.ffn_norm.bias", prefix),
+                )
+            };
         norm_gpu(
             &self.kernels,
             &self.weights,
@@ -1006,20 +1083,53 @@ impl GpuOnlyInference {
 
         // ---- FFN (Dense GPU / NoGate GPU / MoE GPU) ----
         match &self.layers[layer_idx].ffn_layer {
-            FfnLayer::Dense(_) => self.dense_ffn_gpu_forward(&prefix)?,
+            FfnLayer::Dense(ffn) => {
+                let g = ffn.use_gelu;
+                self.dense_ffn_gpu_forward(&prefix, g)?
+            }
             FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
             FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
             FfnLayer::Identity => unreachable!(),
         }
 
-        // Add FFN residual
-        add_gpu(
-            &self.kernels,
-            hidden_size,
-            &self.residual,
-            &self.hidden_norm,
-            &mut self.hidden,
-        )?;
+        // Add FFN residual: hidden = residual + post_ffw_norm?(ffn_output)
+        if gemma {
+            norm_gpu(
+                &self.kernels,
+                &self.weights,
+                &self.device,
+                hidden_size,
+                self.config.norm_eps,
+                &format!("{}.post_ffw_norm.weight", prefix),
+                &format!("{}.post_ffw_norm.bias", prefix),
+                &self.hidden_norm,
+                &mut self.gemma_scratch,
+            )?;
+            add_gpu(&self.kernels, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
+        } else {
+            add_gpu(&self.kernels, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
+        }
+
+        // Gemma per-layer output scale: hidden *= layer_output_scale.
+        if let Some(scale) = lscale {
+            let n = hidden_size;
+            let cfg = LaunchConfig {
+                grid_dim: (((n + 255) / 256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.kernels.scale_f32.clone().launch(
+                    cfg,
+                    (&self.hidden, scale, &mut self.gemma_scratch, n as i32),
+                )
+            }
+            .map_err(|e| BackendError::OperationFailed(format!("scale_f32 failed: {}", e)))?;
+            self.device
+                .dtod_copy(&self.gemma_scratch, &mut self.hidden)
+                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+        }
+
         self.device
             .dtod_copy(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
@@ -1048,6 +1158,7 @@ impl GpuOnlyInference {
         let has_gate = attn.has_attention_gate;
         let has_q_norm = attn.q_norm.is_some();
         let has_k_norm = attn.k_norm.is_some();
+        let normalize_v = attn.normalize_v;
         let norm_eps = self.config.norm_eps;
         let freq_base = self.config.freq_base;
         let freq_scale = self.config.freq_scale;
@@ -1245,6 +1356,36 @@ impl GpuOnlyInference {
             }
             .map_err(|e| {
                 BackendError::OperationFailed(format!("rope_single_pos failed: {}", e))
+            })?;
+        }
+
+        // 4b. Gemma 4 V normalization: weightless per-head RMS norm over the value
+        // vector (no RoPE, no k-norm). Reuses qk_norm_per_head with a ones weight so
+        // the result is `v[d] * rsqrt(mean(v^2) + eps)`, matching the CPU path. For
+        // global layers V is the (un-normed, un-roped) key projection output, so this
+        // reproduces the reference `value = v_norm(k_proj(x))`.
+        if normalize_v {
+            let block_size = 256.min(vl.next_power_of_two());
+            let config = LaunchConfig {
+                grid_dim: (num_kv_heads as u32, 1, 1),
+                block_dim: (block_size as u32, 1, 1),
+                shared_mem_bytes: (block_size * 4) as u32,
+            };
+            unsafe {
+                self.kernels.qk_norm_per_head.clone().launch(
+                    config,
+                    (
+                        &mut self.attn_v,
+                        &self.v_norm_ones,
+                        norm_eps,
+                        num_kv_heads as i32,
+                        vl as i32,
+                        vl as i32,
+                    ),
+                )
+            }
+            .map_err(|e| {
+                BackendError::OperationFailed(format!("v_norm failed: {}", e))
             })?;
         }
 
@@ -1606,7 +1747,7 @@ impl GpuOnlyInference {
     // Dense FFN (existing GPU path)
     // -----------------------------------------------------------------------
 
-    fn dense_ffn_gpu_forward(&mut self, prefix: &str) -> BackendResult<()> {
+    fn dense_ffn_gpu_forward(&mut self, prefix: &str, use_gelu: bool) -> BackendResult<()> {
         linear_gpu(
             &self.kernels,
             &self.weights,
@@ -1626,12 +1767,16 @@ impl GpuOnlyInference {
             &mut self.ffn_up,
         )?;
 
-        silu_gpu(
-            &self.kernels,
-            &self.device,
-            self.config.intermediate_size,
-            &mut self.ffn_gate,
-        )?;
+        if use_gelu {
+            gelu_gpu(&self.kernels, self.config.intermediate_size, &mut self.ffn_gate)?;
+        } else {
+            silu_gpu(
+                &self.kernels,
+                &self.device,
+                self.config.intermediate_size,
+                &mut self.ffn_gate,
+            )?;
+        }
 
         mul_gpu(
             &self.kernels,

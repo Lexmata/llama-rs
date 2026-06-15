@@ -557,6 +557,7 @@ impl Attention {
             }
         }
 
+
         // Partial RoPE: rotate only `rope_dims` dimensions per head.
         // Two layouts:
         //   rope_partial_at_end=true  (Qwen3Next): [nope | rope] - rotate LAST dims
@@ -1296,6 +1297,7 @@ impl TransformerLayer {
                 }
             }
         };
+
 
         let x_data = x.as_f32()?;
         let x_start = if x.ndim() == 2 {
