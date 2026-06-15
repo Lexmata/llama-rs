@@ -481,9 +481,12 @@ impl Attention {
         if _attndbg {
             let xv = x_vec.as_f32()?;
             let qr = q_raw.as_f32()?;
-            let vr = v.as_f32()?;
-            eprintln!("[ATTN] x_vec first3=[{:.4},{:.4},{:.4}]  q_raw first3=[{:.4},{:.4},{:.4}]  v_raw first3=[{:.4},{:.4},{:.4}]",
-                xv[0], xv[1], xv[2], qr[0], qr[1], qr[2], vr[0], vr[1], vr[2]);
+            let n = xv.len();
+            let qn = qr.len();
+            eprintln!("[ATTN] x_vec  first3=[{:.4},{:.4},{:.4}] mid[1920..]=[{:.4},{:.4},{:.4}] last3=[{:.4},{:.4},{:.4}]",
+                xv[0], xv[1], xv[2], xv[1920], xv[1921], xv[1922], xv[n-3], xv[n-2], xv[n-1]);
+            eprintln!("[ATTN] q_raw  first3=[{:.4},{:.4},{:.4}] last3=[{:.4},{:.4},{:.4}]",
+                qr[0], qr[1], qr[2], qr[qn-3], qr[qn-2], qr[qn-1]);
         }
 
         // Split Q into q_proper and gate if attention gating is active
@@ -842,8 +845,9 @@ impl Attention {
 
         if _attndbg {
             let a = attn_out.as_f32()?;
-            eprintln!("[ATTN] kqv_out (pre-wo) first3=[{:.4},{:.4},{:.4}]  scale={:.5} nkvh={} nh={} sw={}",
-                a[0], a[1], a[2], self.scale, self.num_kv_heads, self.num_heads, self.sliding_window);
+            eprintln!("[ATTN] kqv head0=[{:.4},{:.4},{:.4}] head1=[{:.4},{:.4},{:.4}] head2=[{:.4},{:.4},{:.4}] nqpkv={}",
+                a[0], a[1], a[2], a[vl], a[vl+1], a[vl+2], a[2*vl], a[2*vl+1], a[2*vl+2],
+                self.num_heads / self.num_kv_heads);
         }
 
         // Apply attention gate: output = sigmoid(gate) * attn_output
@@ -1295,14 +1299,19 @@ impl TransformerLayer {
         if _subdbg {
             let xd = x.as_f32()?;
             let xs = xd.len() - hidden_size;
-            eprintln!("[SUB] layer_in  first3=[{:.4},{:.4},{:.4}]", xd[xs], xd[xs + 1], xd[xs + 2]);
+            eprintln!("[SUB] layer_in  first3=[{:.4},{:.4},{:.4}] mid[1920..]=[{:.4},{:.4},{:.4}] last3=[{:.4},{:.4},{:.4}]",
+                xd[xs], xd[xs + 1], xd[xs + 2],
+                xd[xs + 1920], xd[xs + 1921], xd[xs + 1922],
+                xd[xs + hidden_size - 3], xd[xs + hidden_size - 2], xd[xs + hidden_size - 1]);
             let n = norm_out.as_f32()?;
             let s = n.len() - hidden_size;
             eprintln!("[SUB] attn_norm first3=[{:.4},{:.4},{:.4}]", n[s], n[s + 1], n[s + 2]);
-            // Raw attn_norm weight values (to compare effective (1+w)).
+            // Raw attn_norm weight values.
             if let crate::model::layers::NormLayer::RMS(ref r) = self.attn_norm {
                 let w = r.weight.as_f32()?;
-                eprintln!("[SUB] norm_wt   first3=[{:.4},{:.4},{:.4}]", w[0], w[1], w[2]);
+                let m = w.len();
+                eprintln!("[SUB] norm_wt   first3=[{:.4},{:.4},{:.4}] mid[1920..]=[{:.4},{:.4},{:.4}] last3=[{:.4},{:.4},{:.4}] len={}",
+                    w[0], w[1], w[2], w[1920], w[1921], w[1922], w[m-3], w[m-2], w[m-1], m);
             }
         }
 

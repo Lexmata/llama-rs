@@ -1223,10 +1223,14 @@ fn load_full_attention(
         }
         // Gemma 4: raw RMS norm on V values (no learned weights)
         attention.normalize_v = true;
-        // Attention scale stays at the standard 1/sqrt(head_dim) set by
-        // with_kv_dims. QK-norm normalizes the per-element magnitude of Q/K but
-        // does NOT remove the sqrt(head_dim) growth of the dot product, so the
-        // 1/sqrt(head_dim) softmax scale is still required.
+        // Gemma 4 softmax scale is 1.0, NOT 1/sqrt(head_dim). The per-head QK
+        // RMSNorm (with its learned weights) sets the dot-product magnitude, so
+        // no additional 1/sqrt(head_dim) factor is applied. Verified against a
+        // first-principles reconstruction from the GGUF weights: with scale=1.0
+        // the layer-0 attention output matches; any 1/sqrt(d)-style scale does
+        // not. (Position 0 hides this because a 1-element softmax is
+        // scale-invariant.)
+        attention.scale = 1.0;
     }
 
     Ok(attention)
