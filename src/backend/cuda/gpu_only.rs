@@ -54,6 +54,8 @@ pub struct GpuOnlyInference {
     attn_q_proper: CudaSlice<f32>,
     attn_gate: CudaSlice<f32>,
     attn_out: CudaSlice<f32>,
+    // Ones buffer reused as the (weightless) norm weight for Gemma 4 V-normalization.
+    v_norm_ones: CudaSlice<f32>,
     // Recurrent config (DeltaNet or Mamba)
     deltanet_config: Option<crate::model::deltanet::RecurrentConfig>,
     // DeltaNet GPU state buffers (conv_state + ssm_state per DeltaNet layer)
@@ -601,6 +603,16 @@ impl GpuOnlyInference {
         let attn_gate = alloc(max_attn_flat.max(1))?;
         let attn_out = alloc(max_attn_flat.max(1))?;
 
+        // Constant ones vector used as the norm weight for Gemma 4's weightless V
+        // RMS-norm (`normalize_v`). Sized to the largest per-layer KV head stride so
+        // the first `value_length` entries are always valid.
+        let v_norm_ones = {
+            let ones = vec![1.0f32; max_kv_flat.max(1)];
+            device
+                .htod_sync_copy(&ones)
+                .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?
+        };
+
         // DeltaNet GPU state buffers
         let mut dn_conv_states = Vec::with_capacity(model_config.num_layers);
         let mut dn_ssm_states = Vec::with_capacity(model_config.num_layers);
@@ -705,6 +717,7 @@ impl GpuOnlyInference {
             attn_q_proper,
             attn_gate,
             attn_out,
+            v_norm_ones,
             deltanet_config,
             dn_conv_states,
             dn_ssm_states,
@@ -1048,6 +1061,7 @@ impl GpuOnlyInference {
         let has_gate = attn.has_attention_gate;
         let has_q_norm = attn.q_norm.is_some();
         let has_k_norm = attn.k_norm.is_some();
+        let normalize_v = attn.normalize_v;
         let norm_eps = self.config.norm_eps;
         let freq_base = self.config.freq_base;
         let freq_scale = self.config.freq_scale;
@@ -1245,6 +1259,36 @@ impl GpuOnlyInference {
             }
             .map_err(|e| {
                 BackendError::OperationFailed(format!("rope_single_pos failed: {}", e))
+            })?;
+        }
+
+        // 4b. Gemma 4 V normalization: weightless per-head RMS norm over the value
+        // vector (no RoPE, no k-norm). Reuses qk_norm_per_head with a ones weight so
+        // the result is `v[d] * rsqrt(mean(v^2) + eps)`, matching the CPU path. For
+        // global layers V is the (un-normed, un-roped) key projection output, so this
+        // reproduces the reference `value = v_norm(k_proj(x))`.
+        if normalize_v {
+            let block_size = 256.min(vl.next_power_of_two());
+            let config = LaunchConfig {
+                grid_dim: (num_kv_heads as u32, 1, 1),
+                block_dim: (block_size as u32, 1, 1),
+                shared_mem_bytes: (block_size * 4) as u32,
+            };
+            unsafe {
+                self.kernels.qk_norm_per_head.clone().launch(
+                    config,
+                    (
+                        &mut self.attn_v,
+                        &self.v_norm_ones,
+                        norm_eps,
+                        num_kv_heads as i32,
+                        vl as i32,
+                        vl as i32,
+                    ),
+                )
+            }
+            .map_err(|e| {
+                BackendError::OperationFailed(format!("v_norm failed: {}", e))
             })?;
         }
 

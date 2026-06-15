@@ -451,6 +451,12 @@ impl Attention {
         let kl = self.key_length;
         let vl = self.value_length;
 
+        // Debug: dump attention internals for one specific call (layer 0, last
+        // token of a 4-token prompt = the 4th call). Gated by LLAMA_ATTNDBG.
+        static ATTN_DBG_CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let _attndbg = std::env::var("LLAMA_ATTNDBG").is_ok()
+            && ATTN_DBG_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4;
+
         let x_vec = if x.ndim() == 2 {
             let x_data = x.as_f32()?;
             let start = (seq_len - 1) * hidden_size;
@@ -470,6 +476,14 @@ impl Attention {
         if !skip_kv {
             self.wk.forward(&x_vec, &mut k, backend)?;
             self.wv.forward(&x_vec, &mut v, backend)?;
+        }
+
+        if _attndbg {
+            let xv = x_vec.as_f32()?;
+            let qr = q_raw.as_f32()?;
+            let vr = v.as_f32()?;
+            eprintln!("[ATTN] x_vec first3=[{:.4},{:.4},{:.4}]  q_raw first3=[{:.4},{:.4},{:.4}]  v_raw first3=[{:.4},{:.4},{:.4}]",
+                xv[0], xv[1], xv[2], qr[0], qr[1], qr[2], vr[0], vr[1], vr[2]);
         }
 
         // Split Q into q_proper and gate if attention gating is active
@@ -555,6 +569,13 @@ impl Attention {
                     *v *= rms_inv;
                 }
             }
+        }
+
+        if _attndbg {
+            let q = q_reshaped.as_f32()?;
+            let v = v_reshaped.as_f32()?;
+            eprintln!("[ATTN] Q_normed first3=[{:.4},{:.4},{:.4}]  V_normed first3=[{:.4},{:.4},{:.4}]",
+                q[0], q[1], q[2], v[0], v[1], v[2]);
         }
 
         // Partial RoPE: rotate only `rope_dims` dimensions per head.
@@ -810,6 +831,12 @@ impl Attention {
                 self.scale,
                 kv_len,
             )?;
+        }
+
+        if _attndbg {
+            let a = attn_out.as_f32()?;
+            eprintln!("[ATTN] kqv_out (pre-wo) first3=[{:.4},{:.4},{:.4}]  scale={:.5} nkvh={} nh={} sw={}",
+                a[0], a[1], a[2], self.scale, self.num_kv_heads, self.num_heads, self.sliding_window);
         }
 
         // Apply attention gate: output = sigmoid(gate) * attn_output
@@ -1257,6 +1284,21 @@ impl TransformerLayer {
         let mut norm_out = Tensor::zeros(x.shape().to_vec(), DType::F32);
         self.attn_norm.forward(x, &mut norm_out, backend)?;
 
+        let _subdbg = self.layer_idx == 0 && std::env::var("LLAMA_SUBDBG").is_ok();
+        if _subdbg {
+            let xd = x.as_f32()?;
+            let xs = xd.len() - hidden_size;
+            eprintln!("[SUB] layer_in  first3=[{:.4},{:.4},{:.4}]", xd[xs], xd[xs + 1], xd[xs + 2]);
+            let n = norm_out.as_f32()?;
+            let s = n.len() - hidden_size;
+            eprintln!("[SUB] attn_norm first3=[{:.4},{:.4},{:.4}]", n[s], n[s + 1], n[s + 2]);
+            // Raw attn_norm weight values (to compare effective (1+w)).
+            if let crate::model::layers::NormLayer::RMS(ref r) = self.attn_norm {
+                let w = r.weight.as_f32()?;
+                eprintln!("[SUB] norm_wt   first3=[{:.4},{:.4},{:.4}]", w[0], w[1], w[2]);
+            }
+        }
+
         let attn_out = match &self.attn_layer {
             AttentionLayer::FullAttention(attn) => {
                 attn.forward(&norm_out, k_cache, v_cache, pos, freq_base, freq_scale, backend, skip_kv)?
@@ -1296,6 +1338,12 @@ impl TransformerLayer {
                 }
             }
         };
+
+        if _subdbg {
+            let a = attn_out.as_f32()?;
+            let s = a.len() - hidden_size;
+            eprintln!("[SUB] attn_out  first3=[{:.4},{:.4},{:.4}]", a[s], a[s + 1], a[s + 2]);
+        }
 
         let x_data = x.as_f32()?;
         let x_start = if x.ndim() == 2 {

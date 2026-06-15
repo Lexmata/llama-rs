@@ -106,4 +106,78 @@ impl GgufData {
     pub fn get_tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }
+
+    /// Read a metadata value as a list of `u32`.
+    ///
+    /// Handles both a UINT32 array (per-layer values such as Gemma 4's
+    /// `head_count_kv`, which is `[8, 8, 8, 8, 8, 1, ...]`) and a scalar UINT32
+    /// (returned as a single-element vector). Returns `None` if the key is
+    /// absent or holds a non-integer value.
+    pub fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
+        match self.metadata.get(key)? {
+            MetadataValue::Uint32(v) => Some(vec![*v]),
+            MetadataValue::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.values.len());
+                for v in &arr.values {
+                    match v {
+                        MetadataValue::Uint32(x) => out.push(*x),
+                        MetadataValue::Uint64(x) => out.push(*x as u32),
+                        MetadataValue::Int32(x) => out.push(*x as u32),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data_with(key: &str, value: MetadataValue) -> GgufData {
+        let mut metadata = HashMap::new();
+        metadata.insert(key.to_string(), value);
+        GgufData {
+            header: GgufHeader {
+                version: 3,
+                tensor_count: 0,
+                metadata_kv_count: 1,
+            },
+            metadata,
+            tensors: vec![],
+            data_offset: 0,
+        }
+    }
+
+    #[test]
+    fn test_get_u32_array_reads_per_layer_array() {
+        // Gemma 4 stores `head_count_kv` as a per-layer UINT32 array (e.g. 8 for
+        // sliding layers, 1 for global). The scalar getter returns None for it,
+        // so a dedicated array getter is required.
+        let arr = MetadataValue::Array(MetadataArray {
+            values: vec![
+                MetadataValue::Uint32(8),
+                MetadataValue::Uint32(8),
+                MetadataValue::Uint32(1),
+            ],
+        });
+        let d = data_with("gemma4.attention.head_count_kv", arr);
+
+        assert_eq!(
+            d.get_u32_array("gemma4.attention.head_count_kv"),
+            Some(vec![8, 8, 1])
+        );
+        // The scalar getter must not silently misread an array.
+        assert_eq!(d.get_u32("gemma4.attention.head_count_kv"), None);
+        assert_eq!(d.get_u32_array("missing"), None);
+    }
+
+    #[test]
+    fn test_get_u32_array_wraps_scalar() {
+        let d = data_with("k", MetadataValue::Uint32(7));
+        assert_eq!(d.get_u32_array("k"), Some(vec![7]));
+    }
 }

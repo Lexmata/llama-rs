@@ -144,7 +144,6 @@ impl PreTokenizer {
                 };
                 text.split(' ')
                     .enumerate()
-                    .filter(|(_, s)| !s.is_empty() || true)
                     .map(|(i, s)| {
                         if i == 0 && s.is_empty() {
                             replacement.to_string()

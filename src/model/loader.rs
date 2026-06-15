@@ -400,6 +400,34 @@ impl ModelLoader {
                         .collect()
                 };
 
+            // `head_count_kv` may be a per-layer array (Gemma 4: 8 KV heads for
+            // sliding layers, 1 for global). The scalar `get_u32` returns None for
+            // an array, so `num_kv_heads` above fell back to `num_heads` and the
+            // `_swa` scalar keys are absent. Recover the per-type counts from the
+            // array, indexed by the sliding-window pattern.
+            let (swa_kv_heads, global_kv_heads) = match gguf
+                .data
+                .get_u32_array(&format!("{}.attention.head_count_kv", arch))
+                .filter(|v| v.len() == config.num_layers)
+            {
+                Some(per_layer) => {
+                    let swa = swa_pattern
+                        .iter()
+                        .position(|&s| s)
+                        .map(|i| per_layer[i] as usize)
+                        .unwrap_or(swa_kv_heads);
+                    let global = swa_pattern
+                        .iter()
+                        .position(|&s| !s)
+                        .map(|i| per_layer[i] as usize)
+                        .unwrap_or(global_kv_heads);
+                    (swa, global)
+                }
+                None => (swa_kv_heads, global_kv_heads),
+            };
+            // Keep the scalar config consistent with the global ("default") layer.
+            config.num_kv_heads = global_kv_heads;
+
             config.attention_layer_configs =
                 Some(ModelConfig::build_attention_layer_configs_from_pattern(
                     &swa_pattern,
@@ -756,7 +784,8 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
     }
 
     // Load final normalization (LayerNorm if bias exists, else RMSNorm)
-    let norm_weight = apply_gemma_norm_weight_offset(source.load_tensor("output_norm.weight")?)?;
+    let norm_weight =
+        apply_gemma_norm_weight_offset(source.load_tensor("output_norm.weight")?)?;
     let norm = if let Some(bias) = source.try_load_tensor("output_norm.bias") {
         NormLayer::Layer(LayerNorm::new(norm_weight, bias, config.norm_eps)?)
     } else {
@@ -1131,11 +1160,17 @@ fn load_full_attention(
         source.load_tensor(&format!("{}.attn_k.weight", prefix))?,
         wk_bias,
     )?;
+    // Gemma 4 global layers set `attention_k_eq_v`: the value projection is tied
+    // to the key projection and the GGUF omits `attn_v.weight`. When V is absent,
+    // alias it to the key projection. The forward pass applies k-norm and RoPE only
+    // to the K buffer and `normalize_v` only to the V buffer, so reusing `attn_k`
+    // here reproduces `value = v_norm(k_proj(x))` with no k-norm or RoPE on V.
     let wv_bias = source.try_load_tensor(&format!("{}.attn_v.bias", prefix));
-    let wv = Linear::new(
-        source.load_tensor(&format!("{}.attn_v.weight", prefix))?,
-        wv_bias,
-    )?;
+    let wv_weight = match source.try_load_tensor(&format!("{}.attn_v.weight", prefix)) {
+        Some(w) => w,
+        None => source.load_tensor(&format!("{}.attn_k.weight", prefix))?,
+    };
+    let wv = Linear::new(wv_weight, wv_bias)?;
     let wo_bias = source.try_load_tensor(&format!("{}.attn_output.bias", prefix));
     let wo = Linear::new(
         source.load_tensor(&format!("{}.attn_output.weight", prefix))?,
@@ -1188,8 +1223,10 @@ fn load_full_attention(
         }
         // Gemma 4: raw RMS norm on V values (no learned weights)
         attention.normalize_v = true;
-        // Gemma 4: attention scale = 1.0 (QK norm handles scaling)
-        attention.scale = 1.0;
+        // Attention scale stays at the standard 1/sqrt(head_dim) set by
+        // with_kv_dims. QK-norm normalizes the per-element magnitude of Q/K but
+        // does NOT remove the sqrt(head_dim) growth of the dot product, so the
+        // 1/sqrt(head_dim) softmax scale is still required.
     }
 
     Ok(attention)
@@ -1716,6 +1753,102 @@ pub fn load_llama_model<P: AsRef<Path>>(path: P) -> ModelResult<LlamaModel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::config::{AttentionLayerConfig, AttentionLayerType};
+    use std::collections::HashMap;
+
+    /// Minimal in-memory ModelSource for exercising the assembly free functions
+    /// without a real GGUF file.
+    struct MockSource {
+        tensors: HashMap<String, Tensor>,
+        config: ModelConfig,
+        arch: Architecture,
+    }
+
+    impl ModelSource for MockSource {
+        fn config(&self) -> &ModelConfig {
+            &self.config
+        }
+        fn config_mut(&mut self) -> &mut ModelConfig {
+            &mut self.config
+        }
+        fn architecture(&self) -> Architecture {
+            self.arch
+        }
+        fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+            self.tensors
+                .get(name)
+                .cloned()
+                .ok_or_else(|| ModelError::MissingTensor(name.to_string()))
+        }
+        fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
+            self.tensors.get(name).cloned()
+        }
+    }
+
+    /// Gemma 4 global (full-attention) layers set `attention_k_eq_v`: the value
+    /// projection is tied to the key projection, so the GGUF omits `attn_v.weight`
+    /// entirely. The loader must alias V to K for those layers instead of failing
+    /// with `MissingTensor`.
+    #[test]
+    fn test_load_full_attention_aliases_v_to_k_when_v_absent() {
+        let hidden = 3840usize;
+        let num_heads = 16usize;
+        let kv_heads = 1usize; // global layer uses a single KV head
+        let head_dim = 512usize; // global head_dim
+        let kl = head_dim;
+        let q_out = num_heads * kl; // no attention gate
+
+        let mut tensors = HashMap::new();
+        // GGUF convention: weight shape is [in_features, out_features].
+        tensors.insert(
+            "blk.1.attn_k.weight".to_string(),
+            Tensor::zeros(vec![hidden, kv_heads * kl], DType::F32),
+        );
+        tensors.insert(
+            "blk.1.attn_output.weight".to_string(),
+            Tensor::zeros(vec![num_heads * head_dim, hidden], DType::F32),
+        );
+        // Deliberately NO "blk.1.attn_v.weight" — this is the global layer.
+
+        let mut config = ModelConfig::default();
+        config.num_heads = num_heads;
+        config.hidden_size = hidden;
+        config.attn_logit_softcap = 0.0;
+        config.attention_layer_configs = Some(vec![
+            AttentionLayerConfig {
+                layer_type: AttentionLayerType::Sliding,
+                head_dim: 256,
+                num_kv_heads: 8,
+                rope_freq_base: 10_000.0,
+                rope_dims: 256,
+                sliding_window: 1024,
+            },
+            AttentionLayerConfig {
+                layer_type: AttentionLayerType::Global,
+                head_dim: 512,
+                num_kv_heads: 1,
+                rope_freq_base: 1_000_000.0,
+                rope_dims: 128,
+                sliding_window: 0,
+            },
+        ]);
+
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Gemma4,
+        };
+        let wq = Tensor::zeros(vec![hidden, q_out], DType::F32);
+
+        let attn = load_full_attention(&src, 1, wq)
+            .expect("global layer with tied K/V should load without attn_v");
+
+        assert_eq!(
+            attn.wv.out_features, attn.wk.out_features,
+            "V projection must alias K projection when attn_v is absent"
+        );
+        assert_eq!(attn.wv.out_features, kv_heads * kl);
+    }
 
     #[test]
     fn test_architecture_detection() {
