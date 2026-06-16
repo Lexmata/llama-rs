@@ -7,7 +7,7 @@
 //!   SwiGLU computed on GPU, weighted accumulation on GPU
 //! - Dense FFN: fully on GPU
 
-use cudarc::driver::{CudaDevice, CudaSlice, DeviceSlice, LaunchAsync, LaunchConfig};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, LaunchConfig};
 use std::sync::Arc;
 
 use crate::backend::cpu::simd;
@@ -22,7 +22,9 @@ use super::dequant_weights::GpuWeightStore;
 use super::kernels::CudaKernels;
 
 pub struct GpuOnlyInference {
-    device: Arc<CudaDevice>,
+    #[allow(dead_code)]
+    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
     kernels: CudaKernels,
     weights: GpuWeightStore,
     config: InferenceConfig,
@@ -109,7 +111,7 @@ struct InferenceConfig {
 fn rms_norm_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
-    _device: &Arc<CudaDevice>,
+    stream: &Arc<CudaStream>,
     hidden_size: usize,
     norm_eps: f32,
     weight_name: &str,
@@ -126,22 +128,23 @@ fn rms_norm_gpu(
         shared_mem_bytes: 256 * 4,
     };
 
-    unsafe {
-        kernels
-            .rms_norm_fused
-            .clone()
-            .launch(
-                config,
-                (x, &weight.data, out, norm_eps, hidden_size as i32),
-            )
-    }
+    crate::launch_kernel!(
+        stream,
+        kernels.rms_norm_fused,
+        config,
+        x,
+        &weight.data,
+        out,
+        &norm_eps,
+        &(hidden_size as i32)
+    )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
 fn layer_norm_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
-    _device: &Arc<CudaDevice>,
+    stream: &Arc<CudaStream>,
     hidden_size: usize,
     norm_eps: f32,
     weight_name: &str,
@@ -162,22 +165,17 @@ fn layer_norm_gpu(
         shared_mem_bytes: 256 * 4,
     };
 
-    unsafe {
-        kernels
-            .layer_norm_fused
-            .clone()
-            .launch(
-                config,
-                (
-                    x,
-                    &weight.data,
-                    &bias.data,
-                    out,
-                    norm_eps,
-                    hidden_size as i32,
-                ),
-            )
-    }
+    crate::launch_kernel!(
+        stream,
+        kernels.layer_norm_fused,
+        config,
+        x,
+        &weight.data,
+        &bias.data,
+        out,
+        &norm_eps,
+        &(hidden_size as i32)
+    )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
@@ -185,7 +183,7 @@ fn layer_norm_gpu(
 fn norm_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
-    device: &Arc<CudaDevice>,
+    stream: &Arc<CudaStream>,
     hidden_size: usize,
     norm_eps: f32,
     weight_name: &str,
@@ -197,7 +195,7 @@ fn norm_gpu(
         layer_norm_gpu(
             kernels,
             weights,
-            device,
+            stream,
             hidden_size,
             norm_eps,
             weight_name,
@@ -206,14 +204,14 @@ fn norm_gpu(
             out,
         )
     } else {
-        rms_norm_gpu(kernels, weights, device, hidden_size, norm_eps, weight_name, x, out)
+        rms_norm_gpu(kernels, weights, stream, hidden_size, norm_eps, weight_name, x, out)
     }
 }
 
 fn linear_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
-    device: &Arc<CudaDevice>,
+    stream: &Arc<CudaStream>,
     weight_name: &str,
     bias_name: Option<&str>,
     x: &CudaSlice<f32>,
@@ -230,36 +228,26 @@ fn linear_gpu(
         };
 
         match qw.dtype {
-            DType::Q4K => unsafe {
-                kernels
-                    .vec_mat_q4k
-                    .clone()
-                    .launch(config, (&qw.data, x, &mut *out, k as i32, n as i32))
-            },
-            DType::Q6K => unsafe {
-                kernels
-                    .vec_mat_q6k
-                    .clone()
-                    .launch(config, (&qw.data, x, &mut *out, k as i32, n as i32))
-            },
-            DType::Q5K => unsafe {
-                kernels
-                    .vec_mat_q5k
-                    .clone()
-                    .launch(config, (&qw.data, x, &mut *out, k as i32, n as i32))
-            },
-            DType::Q4_0 => unsafe {
-                kernels
-                    .vec_mat_q4_0
-                    .clone()
-                    .launch(config, (&qw.data, x, &mut *out, k as i32, n as i32))
-            },
-            DType::Q8_0 => unsafe {
-                kernels
-                    .vec_mat_q8_0
-                    .clone()
-                    .launch(config, (&qw.data, x, &mut *out, k as i32, n as i32))
-            },
+            DType::Q4K => crate::launch_kernel!(
+                stream, kernels.vec_mat_q4k, config,
+                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+            ),
+            DType::Q6K => crate::launch_kernel!(
+                stream, kernels.vec_mat_q6k, config,
+                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+            ),
+            DType::Q5K => crate::launch_kernel!(
+                stream, kernels.vec_mat_q5k, config,
+                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+            ),
+            DType::Q4_0 => crate::launch_kernel!(
+                stream, kernels.vec_mat_q4_0, config,
+                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+            ),
+            DType::Q8_0 => crate::launch_kernel!(
+                stream, kernels.vec_mat_q8_0, config,
+                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+            ),
             _ => {
                 return Err(BackendError::OperationFailed(format!(
                     "No GPU kernel for {:?} ({})",
@@ -271,18 +259,16 @@ fn linear_gpu(
 
         if let Some(bias_name) = bias_name {
             if let Some(bias) = weights.get(bias_name) {
-                let mut temp = device
+                let mut temp = stream
                     .alloc_zeros::<f32>(n)
                     .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
-                unsafe {
-                    kernels.add_f32.clone().launch(
-                        config,
-                        (&*out as &CudaSlice<f32>, &bias.data, &mut temp, n as i32),
-                    )
-                }
+                crate::launch_kernel!(
+                    stream, kernels.add_f32, config,
+                    &*out as &CudaSlice<f32>, &bias.data, &mut temp, &(n as i32)
+                )
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-                device
-                    .dtod_copy(&temp, out)
+                stream
+                    .memcpy_dtod(&temp, out)
                     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
             }
         }
@@ -303,28 +289,24 @@ fn linear_gpu(
         shared_mem_bytes: 0,
     };
 
-    unsafe {
-        kernels
-            .vec_mat_f32
-            .clone()
-            .launch(config, (x, &weight.data, &mut *out, k as i32, n as i32))
-    }
+    crate::launch_kernel!(
+        stream, kernels.vec_mat_f32, config,
+        x, &weight.data, &mut *out, &(k as i32), &(n as i32)
+    )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
     if let Some(bias_name) = bias_name {
         if let Some(bias) = weights.get(bias_name) {
-            let mut temp = device
+            let mut temp = stream
                 .alloc_zeros::<f32>(n)
                 .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
-            unsafe {
-                kernels.add_f32.clone().launch(
-                    config,
-                    (&*out as &CudaSlice<f32>, &bias.data, &mut temp, n as i32),
-                )
-            }
+            crate::launch_kernel!(
+                stream, kernels.add_f32, config,
+                &*out as &CudaSlice<f32>, &bias.data, &mut temp, &(n as i32)
+            )
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-            device
-                .dtod_copy(&temp, out)
+            stream
+                .memcpy_dtod(&temp, out)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
         }
     }
@@ -334,6 +316,7 @@ fn linear_gpu(
 
 fn add_gpu(
     kernels: &CudaKernels,
+    stream: &Arc<CudaStream>,
     hidden_size: usize,
     a: &CudaSlice<f32>,
     b: &CudaSlice<f32>,
@@ -345,17 +328,13 @@ fn add_gpu(
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
-    unsafe {
-        kernels
-            .add_f32
-            .clone()
-            .launch(config, (a, b, out, n as i32))
-    }
-    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
+    crate::launch_kernel!(stream, kernels.add_f32, config, a, b, out, &(n as i32))
+        .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
 fn mul_gpu(
     kernels: &CudaKernels,
+    stream: &Arc<CudaStream>,
     n: usize,
     a: &CudaSlice<f32>,
     b: &CudaSlice<f32>,
@@ -366,18 +345,13 @@ fn mul_gpu(
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
-    unsafe {
-        kernels
-            .mul_f32
-            .clone()
-            .launch(config, (a, b, out, n as i32))
-    }
-    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
+    crate::launch_kernel!(stream, kernels.mul_f32, config, a, b, out, &(n as i32))
+        .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
 fn silu_gpu(
     kernels: &CudaKernels,
-    device: &Arc<CudaDevice>,
+    stream: &Arc<CudaStream>,
     n: usize,
     x: &mut CudaSlice<f32>,
 ) -> BackendResult<()> {
@@ -386,18 +360,16 @@ fn silu_gpu(
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
-    let mut temp = device
+    let mut temp = stream
         .alloc_zeros::<f32>(n)
         .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
-    unsafe {
-        kernels
-            .silu_f32
-            .clone()
-            .launch(config, (&*x as &CudaSlice<f32>, &mut temp, n as i32))
-    }
+    crate::launch_kernel!(
+        stream, kernels.silu_f32, config,
+        &*x as &CudaSlice<f32>, &mut temp, &(n as i32)
+    )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-    device
-        .dtod_copy(&temp, x)
+    stream
+        .memcpy_dtod(&temp, x)
         .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
@@ -405,6 +377,7 @@ fn silu_gpu(
 /// activation. Matches the CPU `gelu` path.
 fn gelu_gpu(
     kernels: &CudaKernels,
+    stream: &Arc<CudaStream>,
     n: usize,
     x: &mut CudaSlice<f32>,
 ) -> BackendResult<()> {
@@ -413,17 +386,13 @@ fn gelu_gpu(
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
-    unsafe {
-        kernels
-            .gelu_inplace
-            .clone()
-            .launch(config, (&mut *x, n as i32))
-    }
-    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
+    crate::launch_kernel!(stream, kernels.gelu_inplace, config, &mut *x, &(n as i32))
+        .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
 fn scaled_add_gpu(
     kernels: &CudaKernels,
+    stream: &Arc<CudaStream>,
     n: usize,
     out: &mut CudaSlice<f32>,
     x: &CudaSlice<f32>,
@@ -434,12 +403,10 @@ fn scaled_add_gpu(
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
-    unsafe {
-        kernels
-            .scaled_add_f32
-            .clone()
-            .launch(config, (&mut *out, x, scale, n as i32))
-    }
+    crate::launch_kernel!(
+        stream, kernels.scaled_add_f32, config,
+        &mut *out, x, &scale, &(n as i32)
+    )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
@@ -464,16 +431,16 @@ impl GpuOnlyInference {
             _n_epl,
         ) = model.into_parts();
 
-        let device = Arc::new(
-            CudaDevice::new(0).map_err(|e| BackendError::InitializationFailed(format!("{}", e)))?,
-        );
+        let ctx =
+            CudaContext::new(0).map_err(|e| BackendError::InitializationFailed(format!("{}", e)))?;
+        let stream = ctx.default_stream();
 
         eprintln!("Initializing full GPU inference...");
 
-        let kernels = CudaKernels::new(Arc::clone(&device))?;
+        let kernels = CudaKernels::new(Arc::clone(&ctx))?;
 
         let weights = super::dequant_weights::upload_model_weights(
-            Arc::clone(&device),
+            Arc::clone(&stream),
             &layers,
             &token_embedding,
             &output,
@@ -560,7 +527,7 @@ impl GpuOnlyInference {
 
         // Allocate GPU scratch buffers
         let alloc = |size: usize| -> BackendResult<CudaSlice<f32>> {
-            device
+            stream
                 .alloc_zeros(size)
                 .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))
         };
@@ -647,8 +614,8 @@ impl GpuOnlyInference {
         // the first `value_length` entries are always valid.
         let v_norm_ones = {
             let ones = vec![1.0f32; max_kv_flat.max(1)];
-            device
-                .htod_sync_copy(&ones)
+            stream
+                .clone_htod(&ones)
                 .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?
         };
         let gemma_scratch = alloc(model_config.hidden_size)?;
@@ -710,8 +677,8 @@ impl GpuOnlyInference {
                 dn_cfg.qkv_dim as i32,
             ];
             dn_config_gpu_buf = Some(
-                device
-                    .htod_sync_copy(&cfg_data)
+                stream
+                    .clone_htod(&cfg_data)
                     .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?,
             );
         } else {
@@ -732,7 +699,8 @@ impl GpuOnlyInference {
         );
 
         Ok(Self {
-            device: Arc::clone(&device),
+            ctx,
+            stream,
             kernels,
             weights,
             config,
@@ -786,8 +754,8 @@ impl GpuOnlyInference {
     pub fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         self.embed_token(token_id)?;
 
-        self.device
-            .dtod_copy(&self.hidden, &mut self.residual)
+        self.stream
+            .memcpy_dtod(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         let num_layers = self.config.num_layers;
@@ -799,7 +767,7 @@ impl GpuOnlyInference {
         norm_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             self.config.hidden_size,
             self.config.norm_eps,
             "output_norm.weight",
@@ -812,7 +780,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             "output.weight",
             None,
             &self.hidden_norm,
@@ -820,8 +788,8 @@ impl GpuOnlyInference {
         )?;
 
         let logits = self
-            .device
-            .dtoh_sync_copy(&self.logits)
+            .stream
+            .clone_dtoh(&self.logits)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         self.pos += 1;
@@ -850,8 +818,8 @@ impl GpuOnlyInference {
     pub fn prefill_token(&mut self, token_id: u32) -> BackendResult<()> {
         self.embed_token(token_id)?;
 
-        self.device
-            .dtod_copy(&self.hidden, &mut self.residual)
+        self.stream
+            .memcpy_dtod(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         let num_layers = self.config.num_layers;
@@ -868,11 +836,11 @@ impl GpuOnlyInference {
         // Zero DeltaNet states
         for cs in self.dn_conv_states.iter_mut().flatten() {
             let len = cs.len();
-            let _ = self.device.htod_sync_copy_into(&vec![0.0f32; len], cs);
+            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], cs);
         }
         for ss in self.dn_ssm_states.iter_mut().flatten() {
             let len = ss.len();
-            let _ = self.device.htod_sync_copy_into(&vec![0.0f32; len], ss);
+            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], ss);
         }
         // Zero CPU KV caches
         for kc in self.cpu_k_caches.iter_mut().flatten() {
@@ -888,11 +856,11 @@ impl GpuOnlyInference {
         // Zero GPU KV caches
         for kc in self.gpu_k_caches.iter_mut().flatten() {
             let len = kc.len();
-            let _ = self.device.htod_sync_copy_into(&vec![0.0f32; len], kc);
+            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], kc);
         }
         for vc in self.gpu_v_caches.iter_mut().flatten() {
             let len = vc.len();
-            let _ = self.device.htod_sync_copy_into(&vec![0.0f32; len], vc);
+            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], vc);
         }
         // Reset Mamba states
         for ms in self.mamba_states.iter_mut().flatten() {
@@ -907,8 +875,8 @@ impl GpuOnlyInference {
     fn embed_token(&mut self, token_id: u32) -> BackendResult<()> {
         let hidden_size = self.config.hidden_size;
         let offset = token_id as usize * hidden_size;
-        self.device
-            .htod_sync_copy_into(
+        self.stream
+            .memcpy_htod(
                 &self.cpu_embeddings[offset..offset + hidden_size],
                 &mut self.hidden,
             )
@@ -923,7 +891,7 @@ impl GpuOnlyInference {
         norm_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             hidden_size,
             self.config.norm_eps,
             &format!("{}.attn_norm.weight", prefix),
@@ -948,15 +916,14 @@ impl GpuOnlyInference {
 
         // For Mamba (FfnLayer::Identity): output = x + ssm(norm(x)), no FFN
         if matches!(self.layers[layer_idx].ffn_layer, FfnLayer::Identity) {
-            add_gpu(
-                &self.kernels,
+            add_gpu(&self.kernels, &self.stream,
                 hidden_size,
                 &self.residual,
                 &self.hidden_norm,
                 &mut self.hidden,
             )?;
-            self.device
-                .dtod_copy(&self.hidden, &mut self.residual)
+            self.stream
+                .memcpy_dtod(&self.hidden, &mut self.residual)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
             return Ok(());
         }
@@ -967,15 +934,15 @@ impl GpuOnlyInference {
             // attn output is already in hidden_norm
             // Save attn_output in residual temporarily
             let mut attn_output_buf = vec![0.0f32; hidden_size];
-            self.device
-                .dtoh_sync_copy_into(&self.hidden_norm, &mut attn_output_buf)
+            self.stream
+                .memcpy_dtoh(&self.hidden_norm, &mut attn_output_buf)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
             // Re-normalize x for the FFN branch (same input as attention)
             norm_gpu(
                 &self.kernels,
                 &self.weights,
-                &self.device,
+                &self.stream,
                 hidden_size,
                 self.config.norm_eps,
                 &format!("{}.attn_norm.weight", prefix),
@@ -998,27 +965,25 @@ impl GpuOnlyInference {
             // output = x + attn_out + ffn_out
             // hidden_norm now holds ffn_out, upload attn_output back
             let attn_gpu = self
-                .device
-                .htod_sync_copy(&attn_output_buf)
+                .stream
+                .clone_htod(&attn_output_buf)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
             // hidden = residual + hidden_norm (ffn_out) + attn_gpu
             // Use ffn_down as scratch to avoid aliased borrow
-            add_gpu(
-                &self.kernels,
+            add_gpu(&self.kernels, &self.stream,
                 hidden_size,
                 &self.residual,
                 &self.hidden_norm,
                 &mut self.ffn_down,
             )?;
-            add_gpu(
-                &self.kernels,
+            add_gpu(&self.kernels, &self.stream,
                 hidden_size,
                 &self.ffn_down,
                 &attn_gpu,
                 &mut self.hidden,
             )?;
-            self.device
-                .dtod_copy(&self.hidden, &mut self.residual)
+            self.stream
+                .memcpy_dtod(&self.hidden, &mut self.residual)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
             return Ok(());
@@ -1038,7 +1003,7 @@ impl GpuOnlyInference {
             norm_gpu(
                 &self.kernels,
                 &self.weights,
-                &self.device,
+                &self.stream,
                 hidden_size,
                 self.config.norm_eps,
                 &format!("{}.post_attention_norm.weight", prefix),
@@ -1046,12 +1011,12 @@ impl GpuOnlyInference {
                 &self.hidden_norm,
                 &mut self.gemma_scratch,
             )?;
-            add_gpu(&self.kernels, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
+            add_gpu(&self.kernels, &self.stream, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
         } else {
-            add_gpu(&self.kernels, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
+            add_gpu(&self.kernels, &self.stream, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
         }
-        self.device
-            .dtod_copy(&self.hidden, &mut self.residual)
+        self.stream
+            .memcpy_dtod(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         // ---- FFN normalization ----
@@ -1072,7 +1037,7 @@ impl GpuOnlyInference {
         norm_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             hidden_size,
             self.config.norm_eps,
             &ffn_norm_weight,
@@ -1097,7 +1062,7 @@ impl GpuOnlyInference {
             norm_gpu(
                 &self.kernels,
                 &self.weights,
-                &self.device,
+                &self.stream,
                 hidden_size,
                 self.config.norm_eps,
                 &format!("{}.post_ffw_norm.weight", prefix),
@@ -1105,9 +1070,9 @@ impl GpuOnlyInference {
                 &self.hidden_norm,
                 &mut self.gemma_scratch,
             )?;
-            add_gpu(&self.kernels, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
+            add_gpu(&self.kernels, &self.stream, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
         } else {
-            add_gpu(&self.kernels, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
+            add_gpu(&self.kernels, &self.stream, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
         }
 
         // Gemma per-layer output scale: hidden *= layer_output_scale.
@@ -1118,20 +1083,23 @@ impl GpuOnlyInference {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            unsafe {
-                self.kernels.scale_f32.clone().launch(
-                    cfg,
-                    (&self.hidden, scale, &mut self.gemma_scratch, n as i32),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.scale_f32,
+                cfg,
+                &self.hidden,
+                &scale,
+                &mut self.gemma_scratch,
+                &(n as i32)
+            )
             .map_err(|e| BackendError::OperationFailed(format!("scale_f32 failed: {}", e)))?;
-            self.device
-                .dtod_copy(&self.gemma_scratch, &mut self.hidden)
+            self.stream
+                .memcpy_dtod(&self.gemma_scratch, &mut self.hidden)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
         }
 
-        self.device
-            .dtod_copy(&self.hidden, &mut self.residual)
+        self.stream
+            .memcpy_dtod(&self.hidden, &mut self.residual)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         Ok(())
@@ -1171,7 +1139,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.attn_q.weight", prefix),
             if self.weights.contains(&q_bias_name) { Some(q_bias_name.as_str()) } else { None },
             &self.hidden_norm,
@@ -1180,7 +1148,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.attn_k.weight", prefix),
             if self.weights.contains(&k_bias_name) { Some(k_bias_name.as_str()) } else { None },
             &self.hidden_norm,
@@ -1189,7 +1157,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.attn_v.weight", prefix),
             if self.weights.contains(&v_bias_name) { Some(v_bias_name.as_str()) } else { None },
             &self.hidden_norm,
@@ -1203,25 +1171,23 @@ impl GpuOnlyInference {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            unsafe {
-                self.kernels.split_q_gate.clone().launch(
-                    config,
-                    (
-                        &self.attn_q_raw,
-                        &mut self.attn_q_proper,
-                        &mut self.attn_gate,
-                        num_heads as i32,
-                        kl as i32,
-                        vl as i32,
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.split_q_gate,
+                config,
+                &self.attn_q_raw,
+                &mut self.attn_q_proper,
+                &mut self.attn_gate,
+                &(num_heads as i32),
+                &(kl as i32),
+                &(vl as i32)
+            )
             .map_err(|e| {
                 BackendError::OperationFailed(format!("split_q_gate failed: {}", e))
             })?;
         } else {
-            self.device
-                .dtod_copy(&self.attn_q_raw, &mut self.attn_q_proper)
+            self.stream
+                .memcpy_dtod(&self.attn_q_raw, &mut self.attn_q_proper)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
         }
 
@@ -1236,8 +1202,8 @@ impl GpuOnlyInference {
             })?;
             let norm_dim = norm_w.len();
             let norm_gpu = self
-                .device
-                .htod_sync_copy(norm_w)
+                .stream
+                .clone_htod(norm_w)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
             let block_size = 256.min(norm_dim.next_power_of_two());
@@ -1246,19 +1212,17 @@ impl GpuOnlyInference {
                 block_dim: (block_size as u32, 1, 1),
                 shared_mem_bytes: (block_size * 4) as u32,
             };
-            unsafe {
-                self.kernels.qk_norm_per_head.clone().launch(
-                    config,
-                    (
-                        &mut self.attn_q_proper,
-                        &norm_gpu,
-                        norm_eps,
-                        num_heads as i32,
-                        kl as i32,
-                        norm_dim as i32,
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.qk_norm_per_head,
+                config,
+                &mut self.attn_q_proper,
+                &norm_gpu,
+                &norm_eps,
+                &(num_heads as i32),
+                &(kl as i32),
+                &(norm_dim as i32)
+            )
             .map_err(|e| {
                 BackendError::OperationFailed(format!("qk_norm Q failed: {}", e))
             })?;
@@ -1273,8 +1237,8 @@ impl GpuOnlyInference {
             })?;
             let norm_dim = norm_w.len();
             let norm_gpu = self
-                .device
-                .htod_sync_copy(norm_w)
+                .stream
+                .clone_htod(norm_w)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
             let block_size = 256.min(norm_dim.next_power_of_two());
@@ -1283,19 +1247,17 @@ impl GpuOnlyInference {
                 block_dim: (block_size as u32, 1, 1),
                 shared_mem_bytes: (block_size * 4) as u32,
             };
-            unsafe {
-                self.kernels.qk_norm_per_head.clone().launch(
-                    config,
-                    (
-                        &mut self.attn_k,
-                        &norm_gpu,
-                        norm_eps,
-                        num_kv_heads as i32,
-                        kl as i32,
-                        norm_dim as i32,
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.qk_norm_per_head,
+                config,
+                &mut self.attn_k,
+                &norm_gpu,
+                &norm_eps,
+                &(num_kv_heads as i32),
+                &(kl as i32),
+                &(norm_dim as i32)
+            )
             .map_err(|e| {
                 BackendError::OperationFailed(format!("qk_norm K failed: {}", e))
             })?;
@@ -1310,23 +1272,21 @@ impl GpuOnlyInference {
                 block_dim: (half_rope.min(256), 1, 1),
                 shared_mem_bytes: 0,
             };
-            unsafe {
-                self.kernels.partial_rope.clone().launch(
-                    config,
-                    (
-                        &mut self.attn_q_proper,
-                        &mut self.attn_k,
-                        num_heads as i32,
-                        num_kv_heads as i32,
-                        kl as i32,
-                        rope_dims as i32,
-                        pos as i32,
-                        freq_base,
-                        freq_scale,
-                        if use_neox { 1i32 } else { 0i32 },
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.partial_rope,
+                config,
+                &mut self.attn_q_proper,
+                &mut self.attn_k,
+                &(num_heads as i32),
+                &(num_kv_heads as i32),
+                &(kl as i32),
+                &(rope_dims as i32),
+                &(pos as i32),
+                &freq_base,
+                &freq_scale,
+                &(if use_neox { 1i32 } else { 0i32 })
+            )
             .map_err(|e| {
                 BackendError::OperationFailed(format!("partial_rope failed: {}", e))
             })?;
@@ -1338,22 +1298,20 @@ impl GpuOnlyInference {
                 block_dim: (half_dim.min(256), 1, 1),
                 shared_mem_bytes: 0,
             };
-            unsafe {
-                self.kernels.rope_single_pos.clone().launch(
-                    config,
-                    (
-                        &mut self.attn_q_proper,
-                        &mut self.attn_k,
-                        num_heads as i32,
-                        num_kv_heads as i32,
-                        kl as i32,
-                        pos as i32,
-                        freq_base,
-                        freq_scale,
-                        if use_neox { 1i32 } else { 0i32 },
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.rope_single_pos,
+                config,
+                &mut self.attn_q_proper,
+                &mut self.attn_k,
+                &(num_heads as i32),
+                &(num_kv_heads as i32),
+                &(kl as i32),
+                &(pos as i32),
+                &freq_base,
+                &freq_scale,
+                &(if use_neox { 1i32 } else { 0i32 })
+            )
             .map_err(|e| {
                 BackendError::OperationFailed(format!("rope_single_pos failed: {}", e))
             })?;
@@ -1371,19 +1329,17 @@ impl GpuOnlyInference {
                 block_dim: (block_size as u32, 1, 1),
                 shared_mem_bytes: (block_size * 4) as u32,
             };
-            unsafe {
-                self.kernels.qk_norm_per_head.clone().launch(
-                    config,
-                    (
-                        &mut self.attn_v,
-                        &self.v_norm_ones,
-                        norm_eps,
-                        num_kv_heads as i32,
-                        vl as i32,
-                        vl as i32,
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.qk_norm_per_head,
+                config,
+                &mut self.attn_v,
+                &self.v_norm_ones,
+                &norm_eps,
+                &(num_kv_heads as i32),
+                &(vl as i32),
+                &(vl as i32)
+            )
             .map_err(|e| {
                 BackendError::OperationFailed(format!("v_norm failed: {}", e))
             })?;
@@ -1406,21 +1362,19 @@ impl GpuOnlyInference {
             block_dim: (block_size as u32, 1, 1),
             shared_mem_bytes: 0,
         };
-        unsafe {
-            self.kernels.update_kv_cache.clone().launch(
-                config,
-                (
-                    &self.attn_k,
-                    &self.attn_v,
-                    gpu_k_cache as &mut CudaSlice<f32>,
-                    gpu_v_cache as &mut CudaSlice<f32>,
-                    num_kv_heads as i32,
-                    kl as i32,
-                    max_seq_len as i32,
-                    pos as i32,
-                ),
-            )
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.update_kv_cache,
+            config,
+            &self.attn_k,
+            &self.attn_v,
+            &mut *gpu_k_cache,
+            &mut *gpu_v_cache,
+            &(num_kv_heads as i32),
+            &(kl as i32),
+            &(max_seq_len as i32),
+            &(pos as i32)
+        )
         .map_err(|e| {
             BackendError::OperationFailed(format!("update_kv_cache failed: {}", e))
         })?;
@@ -1442,21 +1396,19 @@ impl GpuOnlyInference {
                 .unwrap_or(0);
             let gpu_k_ref = self.gpu_k_caches[layer_idx].as_mut().unwrap();
             let gpu_v_ref = self.gpu_v_caches[layer_idx].as_mut().unwrap();
-            unsafe {
-                self.kernels.update_kv_cache.clone().launch(
-                    config2,
-                    (
-                        &self.attn_v,
-                        &self.attn_v,
-                        gpu_k_ref as &mut CudaSlice<f32>,
-                        gpu_v_ref as &mut CudaSlice<f32>,
-                        num_kv_heads as i32,
-                        vl as i32,
-                        max_v_seq as i32,
-                        pos as i32,
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.update_kv_cache,
+                config2,
+                &self.attn_v,
+                &self.attn_v,
+                &mut *gpu_k_ref,
+                &mut *gpu_v_ref,
+                &(num_kv_heads as i32),
+                &(vl as i32),
+                &(max_v_seq as i32),
+                &(pos as i32)
+            )
             .map_err(|e| {
                 BackendError::OperationFailed(format!("update_kv_cache V failed: {}", e))
             })?;
@@ -1471,23 +1423,21 @@ impl GpuOnlyInference {
             block_dim: (block_attn, 1, 1),
             shared_mem_bytes: shared_bytes as u32,
         };
-        unsafe {
-            self.kernels.flash_attention_cached.clone().launch(
-                config_attn,
-                (
-                    &self.attn_q_proper,
-                    &*self.gpu_k_caches[layer_idx].as_ref().unwrap(),
-                    &*self.gpu_v_caches[layer_idx].as_ref().unwrap(),
-                    &mut self.attn_out,
-                    num_heads as i32,
-                    num_kv_heads as i32,
-                    kl as i32,
-                    max_seq_len as i32,
-                    kv_len as i32,
-                    scale,
-                ),
-            )
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.flash_attention_cached,
+            config_attn,
+            &self.attn_q_proper,
+            &*self.gpu_k_caches[layer_idx].as_ref().unwrap(),
+            &*self.gpu_v_caches[layer_idx].as_ref().unwrap(),
+            &mut self.attn_out,
+            &(num_heads as i32),
+            &(num_kv_heads as i32),
+            &(kl as i32),
+            &(max_seq_len as i32),
+            &(kv_len as i32),
+            &scale
+        )
         .map_err(|e| {
             BackendError::OperationFailed(format!("flash_attention_cached failed: {}", e))
         })?;
@@ -1502,17 +1452,15 @@ impl GpuOnlyInference {
                 block_dim: (bs as u32, 1, 1),
                 shared_mem_bytes: 0,
             };
-            unsafe {
-                self.kernels.attention_gate_sigmoid.clone().launch(
-                    config_gate,
-                    (
-                        &self.attn_gate,
-                        &self.attn_out,
-                        &mut self.attn_q_raw,
-                        total as i32,
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.attention_gate_sigmoid,
+                config_gate,
+                &self.attn_gate,
+                &self.attn_out,
+                &mut self.attn_q_raw,
+                &(total as i32)
+            )
             .map_err(|e| {
                 BackendError::OperationFailed(format!("attention_gate failed: {}", e))
             })?;
@@ -1522,8 +1470,8 @@ impl GpuOnlyInference {
             let mut dst = self.attn_out.try_slice_mut(..total).ok_or_else(|| {
                 BackendError::OperationFailed("gate slice_mut out of bounds".into())
             })?;
-            self.device
-                .dtod_copy(&src, &mut dst)
+            self.stream
+                .memcpy_dtod(&src, &mut dst)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
         }
 
@@ -1531,7 +1479,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.attn_output.weight", prefix),
             None,
             &self.attn_out,
@@ -1559,7 +1507,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.attn_qkv.weight", prefix),
             None,
             &self.hidden_norm,
@@ -1574,7 +1522,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.attn_gate.weight", prefix),
             None,
             &self.hidden_norm,
@@ -1595,19 +1543,19 @@ impl GpuOnlyInference {
                 BackendError::OperationFailed("No DeltaNet alpha buffer".into())
             })?;
             linear_gpu(
-                &self.kernels, &self.weights, &self.device,
+                &self.kernels, &self.weights, &self.stream,
                 &format!("{}.ssm_beta.weight", prefix), None,
                 &self.hidden_norm, dn_beta,
             )?;
             linear_gpu(
-                &self.kernels, &self.weights, &self.device,
+                &self.kernels, &self.weights, &self.stream,
                 &format!("{}.ssm_alpha.weight", prefix), None,
                 &self.hidden_norm, dn_alpha,
             )?;
 
-            let beta_cpu = self.device.dtoh_sync_copy(dn_beta)
+            let beta_cpu = self.stream.clone_dtoh(dn_beta)
                 .map_err(|e| BackendError::OperationFailed(format!("beta download: {}", e)))?;
-            let alpha_cpu = self.device.dtoh_sync_copy(dn_alpha)
+            let alpha_cpu = self.stream.clone_dtoh(dn_alpha)
                 .map_err(|e| BackendError::OperationFailed(format!("alpha download: {}", e)))?;
 
             let kv_ratio = dn_cfg.num_v_heads / dn_cfg.num_k_heads.max(1);
@@ -1621,11 +1569,11 @@ impl GpuOnlyInference {
                 }
             }
 
-            self.device.htod_sync_copy_into(&ba_combined, dn_ba)
+            self.stream.memcpy_htod(&ba_combined, dn_ba)
                 .map_err(|e| BackendError::OperationFailed(format!("ba upload: {}", e)))?;
         } else {
             linear_gpu(
-                &self.kernels, &self.weights, &self.device,
+                &self.kernels, &self.weights, &self.stream,
                 &format!("{}.ssm_ba.weight", prefix), None,
                 &self.hidden_norm, dn_ba,
             )?;
@@ -1655,19 +1603,17 @@ impl GpuOnlyInference {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            unsafe {
-                self.kernels.deltanet_conv1d_silu.clone().launch(
-                    config,
-                    (
-                        &mut *conv_state,
-                        dn_qkv as &CudaSlice<f32>,
-                        &conv_w.data,
-                        &mut *dn_conv_out,
-                        channels as i32,
-                        dn_cfg.conv_kernel as i32,
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.deltanet_conv1d_silu,
+                config,
+                &mut *conv_state,
+                &*dn_qkv,
+                &conv_w.data,
+                &mut *dn_conv_out,
+                &(channels as i32),
+                &(dn_cfg.conv_kernel as i32)
+            )
             .map_err(|e| BackendError::OperationFailed(format!("conv1d_silu: {}", e)))?;
         }
 
@@ -1709,23 +1655,21 @@ impl GpuOnlyInference {
                 block_dim: (1, 1, 1),
                 shared_mem_bytes: 0,
             };
-            unsafe {
-                self.kernels.deltanet_recurrent.clone().launch(
-                    config,
-                    (
-                        &mut *ssm_state,
-                        dn_conv_out as &CudaSlice<f32>,
-                        dn_gate_z as &CudaSlice<f32>,
-                        dn_ba as &CudaSlice<f32>,
-                        &ssm_a.data,
-                        &dt_bias.data,
-                        &norm_w.data,
-                        &mut *dn_recurrent_out,
-                        dn_config_gpu,
-                        self.config.norm_eps,
-                    ),
-                )
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.deltanet_recurrent,
+                config,
+                &mut *ssm_state,
+                &*dn_conv_out,
+                &*dn_gate_z,
+                &*dn_ba,
+                &ssm_a.data,
+                &dt_bias.data,
+                &norm_w.data,
+                &mut *dn_recurrent_out,
+                dn_config_gpu,
+                &self.config.norm_eps
+            )
             .map_err(|e| BackendError::OperationFailed(format!("deltanet_recurrent: {}", e)))?;
         }
 
@@ -1733,7 +1677,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.ssm_out.weight", prefix),
             None,
             dn_recurrent_out as &CudaSlice<f32>,
@@ -1751,7 +1695,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.ffn_gate.weight", prefix),
             None,
             &self.hidden_norm,
@@ -1760,7 +1704,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.ffn_up.weight", prefix),
             None,
             &self.hidden_norm,
@@ -1768,18 +1712,17 @@ impl GpuOnlyInference {
         )?;
 
         if use_gelu {
-            gelu_gpu(&self.kernels, self.config.intermediate_size, &mut self.ffn_gate)?;
+            gelu_gpu(&self.kernels, &self.stream, self.config.intermediate_size, &mut self.ffn_gate)?;
         } else {
             silu_gpu(
                 &self.kernels,
-                &self.device,
+                &self.stream,
                 self.config.intermediate_size,
                 &mut self.ffn_gate,
             )?;
         }
 
-        mul_gpu(
-            &self.kernels,
+        mul_gpu(&self.kernels, &self.stream,
             self.config.intermediate_size,
             &self.ffn_gate,
             &self.ffn_up,
@@ -1789,7 +1732,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.ffn_down.weight", prefix),
             None,
             &self.ffn_down,
@@ -1810,7 +1753,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.ffn_up.weight", prefix),
             if self.weights.contains(&up_bias) { Some(up_bias.as_str()) } else { None },
             &self.hidden_norm,
@@ -1826,17 +1769,18 @@ impl GpuOnlyInference {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            unsafe {
-                self.kernels
-                    .gelu_inplace
-                    .clone()
-                    .launch(config, (&mut self.ffn_up, n as i32))
-            }
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.gelu_inplace,
+                config,
+                &mut self.ffn_up,
+                &(n as i32)
+            )
             .map_err(|e| BackendError::OperationFailed(format!("gelu_inplace: {}", e)))?;
         } else {
             silu_gpu(
                 &self.kernels,
-                &self.device,
+                &self.stream,
                 self.config.intermediate_size,
                 &mut self.ffn_up,
             )?;
@@ -1845,7 +1789,7 @@ impl GpuOnlyInference {
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.ffn_down.weight", prefix),
             if self.weights.contains(&down_bias) { Some(down_bias.as_str()) } else { None },
             &self.ffn_up,
@@ -1864,8 +1808,8 @@ impl GpuOnlyInference {
 
         // Download normalized hidden state from GPU to CPU
         let norm_data = self
-            .device
-            .dtoh_sync_copy(&self.hidden_norm)
+            .stream
+            .clone_dtoh(&self.hidden_norm)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
         let norm_tensor = Tensor::from_f32(&norm_data, vec![hidden_size])
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
@@ -1900,8 +1844,8 @@ impl GpuOnlyInference {
         let out_data = output
             .as_f32()
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-        self.device
-            .htod_sync_copy_into(out_data, &mut self.hidden_norm)
+        self.stream
+            .memcpy_htod(out_data, &mut self.hidden_norm)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         Ok(())
@@ -1926,14 +1870,14 @@ impl GpuOnlyInference {
 
         // Router: compute logits on GPU, then download for top-k selection
         let mut router_logits_gpu = self
-            .device
+            .stream
             .alloc_zeros::<f32>(num_experts)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
 
         linear_gpu(
             &self.kernels,
             &self.weights,
-            &self.device,
+            &self.stream,
             &format!("{}.ffn_gate_inp.weight", prefix),
             None,
             &self.hidden_norm,
@@ -1942,8 +1886,8 @@ impl GpuOnlyInference {
 
         // Download router logits to CPU for top-k selection (~2 KB)
         let mut logits_cpu = self
-            .device
-            .dtoh_sync_copy(&router_logits_gpu)
+            .stream
+            .clone_dtoh(&router_logits_gpu)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         // Normalize logits (subtract max for numerical stability)
@@ -1975,8 +1919,8 @@ impl GpuOnlyInference {
 
         // 2. Zero accumulator
         let zeros = vec![0.0f32; hidden_size];
-        self.device
-            .htod_sync_copy_into(&zeros, &mut self.moe_hidden)
+        self.stream
+            .memcpy_htod(&zeros, &mut self.moe_hidden)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         // 3. For each selected expert: upload weights, compute on GPU, accumulate
@@ -2009,7 +1953,7 @@ impl GpuOnlyInference {
             linear_gpu(
                 &self.kernels,
                 &self.weights,
-                &self.device,
+                &self.stream,
                 &gate_name,
                 None,
                 &self.hidden_norm,
@@ -2019,7 +1963,7 @@ impl GpuOnlyInference {
             // SiLU(gate)
             silu_gpu(
                 &self.kernels,
-                &self.device,
+                &self.stream,
                 expert_intermediate,
                 &mut self.moe_expert_gate,
             )?;
@@ -2028,7 +1972,7 @@ impl GpuOnlyInference {
             linear_gpu(
                 &self.kernels,
                 &self.weights,
-                &self.device,
+                &self.stream,
                 &up_name,
                 None,
                 &self.hidden_norm,
@@ -2036,8 +1980,7 @@ impl GpuOnlyInference {
             )?;
 
             // gate * up → moe_expert_down (reuse as intermediate)
-            mul_gpu(
-                &self.kernels,
+            mul_gpu(&self.kernels, &self.stream,
                 expert_intermediate,
                 &self.moe_expert_gate,
                 &self.moe_expert_up,
@@ -2048,7 +1991,7 @@ impl GpuOnlyInference {
             linear_gpu(
                 &self.kernels,
                 &self.weights,
-                &self.device,
+                &self.stream,
                 &down_name,
                 None,
                 &self.moe_expert_down,
@@ -2056,8 +1999,7 @@ impl GpuOnlyInference {
             )?;
 
             // Weighted accumulation: moe_hidden += weight * expert_out
-            scaled_add_gpu(
-                &self.kernels,
+            scaled_add_gpu(&self.kernels, &self.stream,
                 hidden_size,
                 &mut self.moe_hidden,
                 &self.moe_expert_out,
@@ -2075,8 +2017,8 @@ impl GpuOnlyInference {
             {
                 // Download hidden_norm to CPU to compute dot product for sigmoid gate
                 let h = self
-                    .device
-                    .dtoh_sync_copy(&self.hidden_norm)
+                    .stream
+                    .clone_dtoh(&self.hidden_norm)
                     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
                 let gw = moe
                     .shared_expert_gate
@@ -2099,7 +2041,7 @@ impl GpuOnlyInference {
                 linear_gpu(
                     &self.kernels,
                     &self.weights,
-                    &self.device,
+                    &self.stream,
                     &gate_name,
                     None,
                     &self.hidden_norm,
@@ -2108,7 +2050,7 @@ impl GpuOnlyInference {
 
                 silu_gpu(
                     &self.kernels,
-                    &self.device,
+                    &self.stream,
                     expert_intermediate,
                     &mut self.moe_expert_gate,
                 )?;
@@ -2116,15 +2058,14 @@ impl GpuOnlyInference {
                 linear_gpu(
                     &self.kernels,
                     &self.weights,
-                    &self.device,
+                    &self.stream,
                     &up_name,
                     None,
                     &self.hidden_norm,
                     &mut self.moe_expert_up,
                 )?;
 
-                mul_gpu(
-                    &self.kernels,
+                mul_gpu(&self.kernels, &self.stream,
                     expert_intermediate,
                     &self.moe_expert_gate,
                     &self.moe_expert_up,
@@ -2134,15 +2075,14 @@ impl GpuOnlyInference {
                 linear_gpu(
                     &self.kernels,
                     &self.weights,
-                    &self.device,
+                    &self.stream,
                     &down_name,
                     None,
                     &self.moe_expert_down,
                     &mut self.moe_expert_out,
                 )?;
 
-                scaled_add_gpu(
-                    &self.kernels,
+                scaled_add_gpu(&self.kernels, &self.stream,
                     hidden_size,
                     &mut self.moe_hidden,
                     &self.moe_expert_out,
@@ -2152,8 +2092,8 @@ impl GpuOnlyInference {
         }
 
         // 5. Copy MoE result to hidden_norm (used by residual add)
-        self.device
-            .dtod_copy(&self.moe_hidden, &mut self.hidden_norm)
+        self.stream
+            .memcpy_dtod(&self.moe_hidden, &mut self.hidden_norm)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         Ok(())

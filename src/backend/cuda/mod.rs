@@ -13,6 +13,37 @@
 //! - CUDA Toolkit 11.0+
 //! - Build with `--features cuda`
 
+/// Launch a CUDA kernel on a stream using cudarc 0.19's `launch_builder` API.
+///
+/// Every argument is passed by reference: device buffers as `&buf` / `&mut buf`
+/// and scalars as `&(expr)`. Each argument is bound to a `let` first so that any
+/// temporaries (e.g. `&(n as i32)`) live for the whole launch — cudarc's
+/// `LaunchArgs::arg` borrows each argument until `launch` runs. Expands to an
+/// `unsafe { ... }` launch and yields `Result<(), DriverError>` so callers can
+/// `.map_err(...)` as before.
+#[cfg(feature = "cuda")]
+#[macro_export]
+macro_rules! launch_kernel {
+    // Entry point: start building, then recurse to bind + push each argument.
+    ($stream:expr, $func:expr, $cfg:expr, $($arg:expr),* $(,)?) => {{
+        use cudarc::driver::PushKernelArg;
+        let stream = &$stream;
+        let mut b = stream.launch_builder(&$func);
+        $crate::launch_kernel!(@push b, $cfg, $($arg,)*)
+    }};
+    // Recurse: bind one argument to a `let` (extending temporary lifetimes),
+    // push it, then process the rest within the same scope.
+    (@push $b:ident, $cfg:expr, $arg:expr, $($rest:expr,)*) => {{
+        let arg = $arg;
+        $b.arg(arg);
+        $crate::launch_kernel!(@push $b, $cfg, $($rest,)*)
+    }};
+    // Base case: no more arguments — launch.
+    (@push $b:ident, $cfg:expr,) => {
+        unsafe { $b.launch($cfg) }.map(|_| ())
+    };
+}
+
 #[cfg(feature = "cuda")]
 pub mod dequant_weights;
 #[cfg(feature = "cuda")]
@@ -26,7 +57,7 @@ use crate::backend::{Backend, BackendError, BackendResult};
 use crate::tensor::{DType, Tensor};
 
 #[cfg(feature = "cuda")]
-use cudarc::driver::{CudaDevice, CudaSlice, LaunchAsync, LaunchConfig};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, LaunchConfig};
 #[cfg(feature = "cuda")]
 use std::sync::Arc;
 
@@ -54,7 +85,9 @@ impl Default for CudaConfig {
 /// CUDA GPU backend
 #[cfg(feature = "cuda")]
 pub struct CudaBackend {
-    device: Arc<CudaDevice>,
+    #[allow(dead_code)]
+    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
     kernels: CudaKernels,
     config: CudaConfig,
     // CPU backend for fallback operations that aren't yet GPU-accelerated
@@ -82,13 +115,15 @@ impl CudaBackend {
     /// Create a CUDA backend with custom configuration
     #[cfg(feature = "cuda")]
     pub fn with_config(config: CudaConfig) -> Result<Self, BackendError> {
-        let device = CudaDevice::new(config.device_index)
+        let ctx = CudaContext::new(config.device_index)
             .map_err(|e| BackendError::InitializationFailed(format!("CUDA init failed: {}", e)))?;
+        let stream = ctx.default_stream();
 
-        let kernels = CudaKernels::new(device.clone())?;
+        let kernels = CudaKernels::new(Arc::clone(&ctx))?;
 
         Ok(Self {
-            device,
+            ctx,
+            stream,
             kernels,
             config,
             cpu_backend: crate::backend::cpu::CpuBackend::new(),
@@ -123,7 +158,7 @@ impl CudaBackend {
         model: &crate::model::LlamaModel,
     ) -> Result<(), BackendError> {
         let store = dequant_weights::upload_model_weights(
-            Arc::clone(&self.device),
+            Arc::clone(&self.stream),
             model.layers(),
             model.token_embedding(),
             model.output(),
@@ -161,23 +196,23 @@ impl CudaBackend {
     /// Allocate GPU memory and copy data
     #[cfg(feature = "cuda")]
     fn to_device(&self, data: &[f32]) -> Result<CudaSlice<f32>, BackendError> {
-        self.device
-            .htod_sync_copy(data)
+        self.stream
+            .clone_htod(data)
             .map_err(|e| BackendError::AllocationFailed(format!("GPU copy failed: {}", e)))
     }
 
     /// Copy data back from GPU
     #[cfg(feature = "cuda")]
     fn from_device(&self, slice: &CudaSlice<f32>) -> Result<Vec<f32>, BackendError> {
-        self.device
-            .dtoh_sync_copy(slice)
+        self.stream
+            .clone_dtoh(slice)
             .map_err(|e| BackendError::OperationFailed(format!("GPU read failed: {}", e)))
     }
 
     /// Allocate GPU buffer
     #[cfg(feature = "cuda")]
     fn alloc_gpu(&self, size: usize) -> Result<CudaSlice<f32>, BackendError> {
-        self.device
+        self.stream
             .alloc_zeros::<f32>(size)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))
     }
@@ -239,12 +274,15 @@ impl Backend for CudaBackend {
 
         // Launch kernel
         let config = launch_config_1d(n, 256);
-        unsafe {
-            self.kernels
-                .add_f32
-                .clone()
-                .launch(config, (&a_gpu, &b_gpu, &mut out_gpu, n as i32))
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.add_f32,
+            config,
+            &a_gpu,
+            &b_gpu,
+            &mut out_gpu,
+            &(n as i32)
+        )
         .map_err(|e| BackendError::OperationFailed(format!("add kernel failed: {}", e)))?;
 
         // Copy back
@@ -265,12 +303,15 @@ impl Backend for CudaBackend {
         let mut out_gpu = self.alloc_gpu(n)?;
 
         let config = launch_config_1d(n, 256);
-        unsafe {
-            self.kernels
-                .mul_f32
-                .clone()
-                .launch(config, (&a_gpu, &b_gpu, &mut out_gpu, n as i32))
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.mul_f32,
+            config,
+            &a_gpu,
+            &b_gpu,
+            &mut out_gpu,
+            &(n as i32)
+        )
         .map_err(|e| BackendError::OperationFailed(format!("mul kernel failed: {}", e)))?;
 
         let result = self.from_device(&out_gpu)?;
@@ -288,12 +329,15 @@ impl Backend for CudaBackend {
         let mut out_gpu = self.alloc_gpu(n)?;
 
         let config = launch_config_1d(n, 256);
-        unsafe {
-            self.kernels
-                .scale_f32
-                .clone()
-                .launch(config, (&a_gpu, scalar, &mut out_gpu, n as i32))
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.scale_f32,
+            config,
+            &a_gpu,
+            &scalar,
+            &mut out_gpu,
+            &(n as i32)
+        )
         .map_err(|e| BackendError::OperationFailed(format!("scale kernel failed: {}", e)))?;
 
         let result = self.from_device(&out_gpu)?;
@@ -311,12 +355,14 @@ impl Backend for CudaBackend {
         let mut out_gpu = self.alloc_gpu(n)?;
 
         let config = launch_config_1d(n, 256);
-        unsafe {
-            self.kernels
-                .silu_f32
-                .clone()
-                .launch(config, (&x_gpu, &mut out_gpu, n as i32))
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.silu_f32,
+            config,
+            &x_gpu,
+            &mut out_gpu,
+            &(n as i32)
+        )
         .map_err(|e| BackendError::OperationFailed(format!("silu kernel failed: {}", e)))?;
 
         let result = self.from_device(&out_gpu)?;
@@ -334,12 +380,14 @@ impl Backend for CudaBackend {
         let mut out_gpu = self.alloc_gpu(n)?;
 
         let config = launch_config_1d(n, 256);
-        unsafe {
-            self.kernels
-                .gelu_f32
-                .clone()
-                .launch(config, (&x_gpu, &mut out_gpu, n as i32))
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.gelu_f32,
+            config,
+            &x_gpu,
+            &mut out_gpu,
+            &(n as i32)
+        )
         .map_err(|e| BackendError::OperationFailed(format!("gelu kernel failed: {}", e)))?;
 
         let result = self.from_device(&out_gpu)?;
@@ -366,12 +414,14 @@ impl Backend for CudaBackend {
             shared_mem_bytes: (block_size * 4 * 2) as u32,
         };
 
-        unsafe {
-            self.kernels
-                .softmax_fused
-                .clone()
-                .launch(config, (&x_gpu, &mut out_gpu, n as i32))
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.softmax_fused,
+            config,
+            &x_gpu,
+            &mut out_gpu,
+            &(n as i32)
+        )
         .map_err(|e| {
             BackendError::OperationFailed(format!("softmax_fused kernel failed: {}", e))
         })?;
@@ -407,12 +457,16 @@ impl Backend for CudaBackend {
             shared_mem_bytes: (block_size * 4) as u32,
         };
 
-        unsafe {
-            self.kernels.rms_norm_fused.clone().launch(
-                config,
-                (&x_gpu, &w_gpu, &mut out_gpu, eps, n as i32),
-            )
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.rms_norm_fused,
+            config,
+            &x_gpu,
+            &w_gpu,
+            &mut out_gpu,
+            &eps,
+            &(n as i32)
+        )
         .map_err(|e| {
             BackendError::OperationFailed(format!("rms_norm_fused kernel failed: {}", e))
         })?;
@@ -448,18 +502,16 @@ impl Backend for CudaBackend {
                     let mut out_gpu = self.alloc_gpu(n_out)?;
 
                     let config = launch_config_1d(n_out, 256);
-                    unsafe {
-                        self.kernels.vec_mat_f32.clone().launch(
-                            config,
-                            (
-                                &a_gpu,
-                                &gpu_weight.data,
-                                &mut out_gpu,
-                                k as i32,
-                                n_out as i32,
-                            ),
-                        )
-                    }
+                    crate::launch_kernel!(
+                        self.stream,
+                        self.kernels.vec_mat_f32,
+                        config,
+                        &a_gpu,
+                        &gpu_weight.data,
+                        &mut out_gpu,
+                        &(k as i32),
+                        &(n_out as i32)
+                    )
                     .map_err(|e| {
                         BackendError::OperationFailed(format!("vec_mat kernel failed: {}", e))
                     })?;
@@ -486,12 +538,16 @@ impl Backend for CudaBackend {
 
         // Use our custom kernel for vec_mat
         let config = launch_config_1d(n_out, 256);
-        unsafe {
-            self.kernels.vec_mat_f32.clone().launch(
-                config,
-                (&a_gpu, &b_gpu, &mut out_gpu, k as i32, n_out as i32),
-            )
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.vec_mat_f32,
+            config,
+            &a_gpu,
+            &b_gpu,
+            &mut out_gpu,
+            &(k as i32),
+            &(n_out as i32)
+        )
         .map_err(|e| BackendError::OperationFailed(format!("vec_mat kernel failed: {}", e)))?;
 
         let result = self.from_device(&out_gpu)?;
@@ -535,36 +591,26 @@ impl Backend for CudaBackend {
 
                     let config = launch_config_1d(n_out, 256);
                     match qw.dtype {
-                        DType::Q4K => unsafe {
-                            self.kernels.vec_mat_q4k.clone().launch(
-                                config,
-                                (&qw.data, &a_gpu, &mut out_gpu, k as i32, n_out as i32),
-                            )
-                        },
-                        DType::Q6K => unsafe {
-                            self.kernels.vec_mat_q6k.clone().launch(
-                                config,
-                                (&qw.data, &a_gpu, &mut out_gpu, k as i32, n_out as i32),
-                            )
-                        },
-                        DType::Q5K => unsafe {
-                            self.kernels.vec_mat_q5k.clone().launch(
-                                config,
-                                (&qw.data, &a_gpu, &mut out_gpu, k as i32, n_out as i32),
-                            )
-                        },
-                        DType::Q4_0 => unsafe {
-                            self.kernels.vec_mat_q4_0.clone().launch(
-                                config,
-                                (&qw.data, &a_gpu, &mut out_gpu, k as i32, n_out as i32),
-                            )
-                        },
-                        DType::Q8_0 => unsafe {
-                            self.kernels.vec_mat_q8_0.clone().launch(
-                                config,
-                                (&qw.data, &a_gpu, &mut out_gpu, k as i32, n_out as i32),
-                            )
-                        },
+                        DType::Q4K => crate::launch_kernel!(
+                            self.stream, self.kernels.vec_mat_q4k, config,
+                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                        ),
+                        DType::Q6K => crate::launch_kernel!(
+                            self.stream, self.kernels.vec_mat_q6k, config,
+                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                        ),
+                        DType::Q5K => crate::launch_kernel!(
+                            self.stream, self.kernels.vec_mat_q5k, config,
+                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                        ),
+                        DType::Q4_0 => crate::launch_kernel!(
+                            self.stream, self.kernels.vec_mat_q4_0, config,
+                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                        ),
+                        DType::Q8_0 => crate::launch_kernel!(
+                            self.stream, self.kernels.vec_mat_q8_0, config,
+                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                        ),
                         _ => {
                             self.cpu_fallbacks
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -603,18 +649,16 @@ impl Backend for CudaBackend {
                     let mut out_gpu = self.alloc_gpu(n_out)?;
 
                     let config = launch_config_1d(n_out, 256);
-                    unsafe {
-                        self.kernels.vec_mat_f32.clone().launch(
-                            config,
-                            (
-                                &a_gpu,
-                                &gpu_weight.data,
-                                &mut out_gpu,
-                                k as i32,
-                                n_out as i32,
-                            ),
-                        )
-                    }
+                    crate::launch_kernel!(
+                        self.stream,
+                        self.kernels.vec_mat_f32,
+                        config,
+                        &a_gpu,
+                        &gpu_weight.data,
+                        &mut out_gpu,
+                        &(k as i32),
+                        &(n_out as i32)
+                    )
                     .map_err(|e| {
                         BackendError::OperationFailed(format!("vec_mat kernel: {}", e))
                     })?;
@@ -681,22 +725,20 @@ impl Backend for CudaBackend {
             shared_mem_bytes: 0,
         };
 
-        unsafe {
-            self.kernels.rope_single_pos.clone().launch(
-                config,
-                (
-                    &mut q_gpu,
-                    &mut k_gpu,
-                    num_heads as i32,
-                    num_kv_heads as i32,
-                    head_dim as i32,
-                    pos as i32,
-                    freq_base,
-                    freq_scale,
-                    if use_neox { 1i32 } else { 0i32 },
-                ),
-            )
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.rope_single_pos,
+            config,
+            &mut q_gpu,
+            &mut k_gpu,
+            &(num_heads as i32),
+            &(num_kv_heads as i32),
+            &(head_dim as i32),
+            &(pos as i32),
+            &freq_base,
+            &freq_scale,
+            &(if use_neox { 1i32 } else { 0i32 })
+        )
         .map_err(|e| BackendError::OperationFailed(format!("rope kernel failed: {}", e)))?;
 
         // Copy back
@@ -743,23 +785,21 @@ impl Backend for CudaBackend {
             shared_mem_bytes: shared_bytes as u32,
         };
 
-        unsafe {
-            self.kernels.attention_full.clone().launch(
-                config,
-                (
-                    &q_gpu,
-                    &k_gpu,
-                    &v_gpu,
-                    &mut out_gpu,
-                    num_heads as i32,
-                    num_kv_heads as i32,
-                    seq_len as i32,
-                    kv_len as i32,
-                    head_dim as i32,
-                    scale,
-                ),
-            )
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.attention_full,
+            config,
+            &q_gpu,
+            &k_gpu,
+            &v_gpu,
+            &mut out_gpu,
+            &(num_heads as i32),
+            &(num_kv_heads as i32),
+            &(seq_len as i32),
+            &(kv_len as i32),
+            &(head_dim as i32),
+            &scale
+        )
         .map_err(|e| {
             BackendError::OperationFailed(format!("attention_full kernel failed: {}", e))
         })?;
@@ -806,23 +846,21 @@ impl Backend for CudaBackend {
             shared_mem_bytes: shared_bytes as u32,
         };
 
-        unsafe {
-            self.kernels.flash_attention_cached.clone().launch(
-                config,
-                (
-                    &q_gpu,
-                    &k_gpu,
-                    &v_gpu,
-                    &mut out_gpu,
-                    num_heads as i32,
-                    num_kv_heads as i32,
-                    head_dim as i32,
-                    max_seq_len as i32,
-                    kv_len as i32,
-                    scale,
-                ),
-            )
-        }
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.flash_attention_cached,
+            config,
+            &q_gpu,
+            &k_gpu,
+            &v_gpu,
+            &mut out_gpu,
+            &(num_heads as i32),
+            &(num_kv_heads as i32),
+            &(head_dim as i32),
+            &(max_seq_len as i32),
+            &(kv_len as i32),
+            &scale
+        )
         .map_err(|e| {
             BackendError::OperationFailed(format!("flash_attention_cached failed: {}", e))
         })?;
