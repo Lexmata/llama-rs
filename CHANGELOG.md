@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-06-16
+
+### Added
+
+- Correct Gemma 4 GGUF inference on both CPU and CUDA backends. Verified end-to-end against the `yuxinlu1/gemma-4-12B-coder-fable5-composer2.5-v1-GGUF` (Q8_0) model: greedy generation produces coherent output matching the CPU reference. Multiple architecture details had to be wired up: per-layer `head_count_kv` (8-head SWA layers / 1-head global), V tied to K for global layers (`attention_k_eq_v` — no `attn_v` shipped in the GGUF), attention softmax scale fixed at 1.0 (per-head QK-RMSNorm sets the dot-product magnitude — the conventional `1/sqrt(head_dim)` is wrong here), the 4-norm sandwich (`pre_attention_norm`, `post_attention_norm`, `pre_ffw_norm`, `post_ffw_norm`) with `layer_output_scale`, `sqrt(hidden)` embedding scale, GeGLU (`gelu_pytorch_tanh`) FFN, and dual RoPE (NeoX, base 10000 for SWA / 1e6 for global).
+
+### Changed
+
+- Forward-port the CUDA backend to `cudarc` 0.19 (the bump that v0.16.1 claimed but had been reverted to 0.12 during the Gemma 4 work because the 0.19 API change left the backend uncompilable). The 0.19 API split required:
+  - `CudaDevice` → `CudaContext` + `CudaStream` (memory ops and kernel launches now hang off the stream).
+  - `load_ptx` + `get_func` → `load_module` + `load_function` (returns `Result`, not `Option`).
+  - `LaunchAsync::launch` → `stream.launch_builder().arg()…launch()` gated behind the `PushKernelArg` trait.
+  - A `launch_kernel!` macro in `src/backend/cuda/mod.rs` wraps all 47 launch sites — binds each argument to a `let` (fixes E0716: the builder borrows `.arg()` operands until `.launch()`, so scalar temporaries like `&(n as i32)` were dropped mid-borrow), pulls `PushKernelArg` into scope, and discards the `Result<Option<…>>` the builder returns.
+  - Stream memory ops use the non-deprecated methods (`clone_htod` / `clone_dtoh` / `memcpy_*`); `CudaSlice::len()` is now inherent so the `DeviceSlice` import is gone.
+  - CUDA build clean on DGX Spark (Grace-Blackwell, aarch64, CUDA 13).
+
+### Fixed
+
+- GPU path: 4-norm sandwich + `layer_output_scale` were not applied in the CUDA serial-residual path (only CPU had them), producing garbled output on Gemma 4. Added an intermediate hidden-size scratch buffer and the `post_ffw_norm` upload.
+- GPU path: KV cache was sized by a scalar `num_kv_heads`, so all 40 SWA layers received 1-head caches and attention silently read garbage. KV cache is now sized per-layer from the parsed `head_count_kv` array.
+- GPU path: embedding scale (`sqrt(hidden)`) was missing — Gemma 4's residual entered the stack ~62× too small. RMSNorm scale-invariance hid the bug until later layers diverged.
+- GPU path: FFN was hardcoded to SiLU; Gemma 4 uses GeGLU with `gelu_pytorch_tanh`. Both halves of the gated MLP now use the tanh-approximated GELU.
+
 ## [0.16.1] - 2026-05-19
 
 ### Changed
