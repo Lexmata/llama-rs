@@ -8,7 +8,7 @@
 //! The quantized path uses ~5-8× less VRAM than f32, enabling larger models
 //! on memory-constrained GPUs.
 
-use cudarc::driver::{CudaDevice, CudaSlice};
+use cudarc::driver::{CudaSlice, CudaStream};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use crate::tensor::{DType, Tensor};
 
 /// Storage for weights on GPU (both f32 and quantized)
 pub struct GpuWeightStore {
-    device: Arc<CudaDevice>,
+    stream: Arc<CudaStream>,
     /// F32 weights stored by GGUF tensor name (norms, biases, small tensors)
     weights: HashMap<String, GpuWeight>,
     /// Quantized weights stored by GGUF tensor name (large weight matrices)
@@ -51,9 +51,9 @@ pub struct QuantizedGpuWeight {
 
 impl GpuWeightStore {
     /// Create a new empty weight store
-    pub fn new(device: Arc<CudaDevice>) -> Self {
+    pub fn new(stream: Arc<CudaStream>) -> Self {
         Self {
-            device,
+            stream,
             weights: HashMap::new(),
             quantized_weights: HashMap::new(),
             total_bytes: 0,
@@ -77,8 +77,8 @@ impl GpuWeightStore {
         };
 
         let gpu_data = self
-            .device
-            .htod_sync_copy(&f32_data)
+            .stream
+            .clone_htod(&f32_data)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
 
         self.total_bytes += numel * 4;
@@ -153,8 +153,8 @@ impl GpuWeightStore {
         }
 
         let gpu_data = self
-            .device
-            .htod_sync_copy(&transposed)
+            .stream
+            .clone_htod(&transposed)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
 
         self.total_bytes += total_raw_bytes;
@@ -191,9 +191,9 @@ impl GpuWeightStore {
         self.total_bytes
     }
 
-    /// Get device
-    pub fn device(&self) -> &Arc<CudaDevice> {
-        &self.device
+    /// Get the stream this store uploads through
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
     }
 
     /// Get number of weights stored (both f32 and quantized)
@@ -242,7 +242,7 @@ fn upload_weight(store: &mut GpuWeightStore, name: &str, tensor: &Tensor) -> Bac
 /// on-the-fly (only the 10 active experts per token per layer) via
 /// `upload_expert_weight`.
 pub fn upload_model_weights(
-    device: Arc<CudaDevice>,
+    stream: Arc<CudaStream>,
     layers: &[crate::model::TransformerLayer],
     embedding: &Tensor,
     output: &crate::model::layers::Linear,
@@ -250,7 +250,7 @@ pub fn upload_model_weights(
 ) -> BackendResult<GpuWeightStore> {
     use crate::model::layers::AttentionLayer;
 
-    let mut store = GpuWeightStore::new(device);
+    let mut store = GpuWeightStore::new(stream);
 
     store.upload("token_embd.weight", embedding)?;
 

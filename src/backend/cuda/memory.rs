@@ -2,7 +2,7 @@
 //!
 //! This module provides GPU-resident tensors and memory management utilities.
 
-use cudarc::driver::{CudaDevice, CudaSlice};
+use cudarc::driver::{CudaSlice, CudaStream};
 use std::sync::Arc;
 
 use crate::backend::{BackendError, BackendResult};
@@ -30,18 +30,18 @@ pub enum GpuBuffer {
 #[allow(dead_code)]
 impl GpuTensor {
     /// Create a new GPU tensor with uninitialized memory
-    pub fn alloc(device: &Arc<CudaDevice>, shape: Vec<usize>, dtype: DType) -> BackendResult<Self> {
+    pub fn alloc(stream: &Arc<CudaStream>, shape: Vec<usize>, dtype: DType) -> BackendResult<Self> {
         let numel: usize = shape.iter().product();
 
         let data = match dtype {
             DType::F32 => {
-                let slice = device
+                let slice = stream
                     .alloc_zeros::<f32>(numel)
                     .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
                 GpuBuffer::F32(slice)
             }
             DType::F16 => {
-                let slice = device
+                let slice = stream
                     .alloc_zeros::<u16>(numel)
                     .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
                 GpuBuffer::F16(slice)
@@ -60,7 +60,7 @@ impl GpuTensor {
             | DType::Q8K => {
                 // Quantized types: allocate as raw bytes
                 let bytes = quantized_bytes(numel, dtype);
-                let slice = device
+                let slice = stream
                     .alloc_zeros::<u8>(bytes)
                     .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
                 GpuBuffer::U8(slice)
@@ -73,12 +73,12 @@ impl GpuTensor {
 
     /// Create GPU tensor from CPU data (f32)
     pub fn from_f32(
-        device: &Arc<CudaDevice>,
+        stream: &Arc<CudaStream>,
         data: &[f32],
         shape: Vec<usize>,
     ) -> BackendResult<Self> {
-        let slice = device
-            .htod_sync_copy(data)
+        let slice = stream
+            .clone_htod(data)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
 
         Ok(Self {
@@ -90,13 +90,13 @@ impl GpuTensor {
 
     /// Create GPU tensor from raw bytes (for quantized data)
     pub fn from_bytes(
-        device: &Arc<CudaDevice>,
+        stream: &Arc<CudaStream>,
         data: &[u8],
         shape: Vec<usize>,
         dtype: DType,
     ) -> BackendResult<Self> {
-        let slice = device
-            .htod_sync_copy(data)
+        let slice = stream
+            .clone_htod(data)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
 
         Ok(Self {
@@ -107,10 +107,10 @@ impl GpuTensor {
     }
 
     /// Copy tensor data back to CPU
-    pub fn to_f32(&self, device: &Arc<CudaDevice>) -> BackendResult<Vec<f32>> {
+    pub fn to_f32(&self, stream: &Arc<CudaStream>) -> BackendResult<Vec<f32>> {
         match &self.data {
-            GpuBuffer::F32(slice) => device
-                .dtoh_sync_copy(slice)
+            GpuBuffer::F32(slice) => stream
+                .clone_dtoh(slice)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e))),
             _ => Err(BackendError::DTypeMismatch {
                 expected: DType::F32,
@@ -191,7 +191,7 @@ fn quantized_bytes(numel: usize, dtype: DType) -> usize {
 /// Weight cache for GPU - stores model weights on GPU
 #[allow(dead_code)]
 pub struct GpuWeightCache {
-    device: Arc<CudaDevice>,
+    stream: Arc<CudaStream>,
     /// Cached weights by layer name/index
     weights: std::collections::HashMap<String, GpuTensor>,
     /// Total bytes allocated
@@ -201,9 +201,9 @@ pub struct GpuWeightCache {
 #[allow(dead_code)]
 impl GpuWeightCache {
     /// Create a new weight cache
-    pub fn new(device: Arc<CudaDevice>) -> Self {
+    pub fn new(stream: Arc<CudaStream>) -> Self {
         Self {
-            device,
+            stream,
             weights: std::collections::HashMap::new(),
             total_bytes: 0,
         }
@@ -216,7 +216,7 @@ impl GpuWeightCache {
         data: &[f32],
         shape: Vec<usize>,
     ) -> BackendResult<()> {
-        let gpu_tensor = GpuTensor::from_f32(&self.device, data, shape)?;
+        let gpu_tensor = GpuTensor::from_f32(&self.stream, data, shape)?;
         self.total_bytes += data.len() * 4;
         self.weights.insert(name, gpu_tensor);
         Ok(())
@@ -230,7 +230,7 @@ impl GpuWeightCache {
         shape: Vec<usize>,
         dtype: DType,
     ) -> BackendResult<()> {
-        let gpu_tensor = GpuTensor::from_bytes(&self.device, data, shape, dtype)?;
+        let gpu_tensor = GpuTensor::from_bytes(&self.stream, data, shape, dtype)?;
         self.total_bytes += data.len();
         self.weights.insert(name, gpu_tensor);
         Ok(())

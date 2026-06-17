@@ -273,7 +273,7 @@ pub(crate) fn select_model_and_backend(
 
     #[cfg(feature = "cuda")]
     {
-        if cudarc::driver::CudaDevice::new(0).is_ok() {
+        if cudarc::driver::CudaContext::new(0).is_ok() {
             match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
                 model,
                 max_seq_len,

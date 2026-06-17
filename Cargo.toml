@@ -62,7 +62,7 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 indicatif = { version = "0.18", optional = true }
 directories = { version = "6.0", optional = true }
 
-cudarc = { version = "0.12", optional = true, features = ["cuda-12050", "f16"] }
+cudarc = { version = "0.19", optional = true, features = ["cuda-12050", "f16"] }
 ash = { version = "0.38", optional = true, features = ["loaded", "debug"] }
 gpu-allocator = { version = "0.28", optional = true, default-features = false, features = ["vulkan", "std"] }
 hailort-sys = { version = "0.1", optional = true }
