@@ -720,7 +720,7 @@ impl Engine {
 
         #[cfg(feature = "cuda")]
         {
-            if cudarc::driver::CudaDevice::new(0).is_ok() {
+            if cudarc::driver::CudaContext::new(0).is_ok() {
                 let architecture = model.architecture();
                 match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
                     model,
