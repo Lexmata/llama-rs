@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.1] - 2026-07-01
+
+### Changed
+
+- README: note that model support is scoped by consumer-hardware development — we don't have enterprise-grade GPUs to validate against, so models too large for something like a DGX Spark are currently out of reach for us to support.
+
 ## [0.17.0] - 2026-06-16
 
 ### Added
