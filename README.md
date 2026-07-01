@@ -142,6 +142,8 @@ llama-rs info model.onnx
 
 See [MODEL_COMPATIBILITY.md](docs/MODEL_COMPATIBILITY.md) for detailed compatibility information.
 
+We're always looking to refine output quality and extend support to as many open models as possible. That said, testing and validation happen on consumer hardware — we don't have enterprise-grade GPU infrastructure to develop against, so models too large to run on something like a DGX Spark are currently out of reach for us to properly support.
+
 ## Quantization Formats
 
 | Format | Bits | Quality | Size (7B) |
