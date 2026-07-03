@@ -1107,6 +1107,115 @@ __global__ void deltanet_recurrent(
     }
 }
 
+// ============================================================================
+// Mamba2: Depthwise 1D Convolution + bias + SiLU
+// ============================================================================
+//
+// Same as deltanet_conv1d_silu but with an optional per-channel bias added
+// before the SiLU (mamba2 checkpoints carry ssm_conv1d.bias; DeltaNet ones
+// do not). conv_state ring buffer is updated in place.
+__global__ void mamba2_conv1d_silu(
+    float* conv_state,
+    const float* xbc_in,
+    const float* conv_w,
+    const float* conv_b,
+    float* conv_out,
+    int channels,
+    int kernel_size,
+    int has_bias
+) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+
+    int buf_len = kernel_size - 1;
+
+    float sum = 0.0f;
+    for (int ki = 0; ki < buf_len; ki++) {
+        sum += conv_state[ki * channels + ch] * conv_w[ch * kernel_size + ki];
+    }
+    sum += xbc_in[ch] * conv_w[ch * kernel_size + (kernel_size - 1)];
+    if (has_bias != 0) {
+        sum += conv_b[ch];
+    }
+
+    float sig = 1.0f / (1.0f + expf(-sum));
+    conv_out[ch] = sum * sig;
+
+    for (int ki = 0; ki < buf_len - 1; ki++) {
+        conv_state[ki * channels + ch] = conv_state[(ki + 1) * channels + ch];
+    }
+    conv_state[(buf_len - 1) * channels + ch] = xbc_in[ch];
+}
+
+// ============================================================================
+// Mamba2: Per-head recurrent scan + silu(z) gate
+// ============================================================================
+//
+// One block per head, single thread per block (mirrors deltanet_recurrent;
+// head count is 80 for mamba2-2.7b so parallelism is across heads).
+//
+// The x||B||C conv+SiLU reuses deltanet_conv1d_silu (it is generic over
+// channels). The gated RMSNorm over d_inner runs as a separate rms_norm
+// launch afterwards because it needs a cross-head reduction.
+//
+// ssm_state: [n_heads * head_dim * d_state], s[(h*head_dim+p)*d_state + n]
+// conv_out:  [conv_ch] = silu(conv(x||B||C)), conv_ch = d_inner + 2*g*d_state
+// in_proj:   [d_inner (z) | conv_ch (raw x||B||C, unused here) | n_heads (dt)]
+// ssm_a:     [n_heads] stored negative, decay = exp(dt * A)
+// ssm_d:     [n_heads] skip connection (read only when has_d != 0)
+// dt_bias:   [n_heads]
+// output:    [d_inner] = (C·state + D*x) * silu(z), pre-norm
+// config_buf: [n_heads, head_dim, d_state, n_groups, d_inner, has_d]
+__global__ void mamba2_recurrent(
+    float* ssm_state,
+    const float* conv_out,
+    const float* in_proj,
+    const float* ssm_a,
+    const float* ssm_d,
+    const float* dt_bias,
+    float* output,
+    const int* config_buf
+) {
+    int n_heads  = config_buf[0];
+    int head_dim = config_buf[1];
+    int d_state  = config_buf[2];
+    int n_groups = config_buf[3];
+    int d_inner  = config_buf[4];
+    int has_d    = config_buf[5];
+
+    int h = blockIdx.x;
+    if (h >= n_heads) return;
+    if (threadIdx.x != 0) return;
+
+    int conv_ch = d_inner + 2 * n_groups * d_state;
+    int group_size = n_heads / n_groups;
+    int g = h / group_size;
+
+    // dt = softplus(dt_raw + dt_bias)
+    float dt_val = in_proj[d_inner + conv_ch + h] + dt_bias[h];
+    float dt = dt_val > 20.0f ? dt_val : logf(1.0f + expf(dt_val));
+    float decay = expf(dt * ssm_a[h]);
+
+    const float* b = conv_out + d_inner + g * d_state;
+    const float* c = conv_out + d_inner + n_groups * d_state + g * d_state;
+
+    for (int p = 0; p < head_dim; p++) {
+        int idx = h * head_dim + p;
+        float x = conv_out[idx];
+        float* s = ssm_state + idx * d_state;
+        float acc = 0.0f;
+        for (int n = 0; n < d_state; n++) {
+            s[n] = decay * s[n] + dt * b[n] * x;
+            acc += c[n] * s[n];
+        }
+        if (has_d != 0) acc += ssm_d[h] * x;
+
+        float z = in_proj[idx];
+        float silu_z = z / (1.0f + expf(-z));
+        output[idx] = acc * silu_z;
+    }
+}
+
 // Per-head RMS normalization for QK norm (Qwen3)
 // data: [num_heads * kl] in-place
 // norm_weight: [norm_dim]
@@ -1768,6 +1877,9 @@ pub struct CudaKernels {
     // DeltaNet
     pub deltanet_conv1d_silu: CudaFunction,
     pub deltanet_recurrent: CudaFunction,
+    // Mamba2
+    pub mamba2_conv1d_silu: CudaFunction,
+    pub mamba2_recurrent: CudaFunction,
 
     // MoE accumulation
     pub scaled_add_f32: CudaFunction,
@@ -1855,6 +1967,8 @@ impl CudaKernels {
             scaled_add_f32: load("scaled_add_f32")?,
             deltanet_conv1d_silu: load("deltanet_conv1d_silu")?,
             deltanet_recurrent: load("deltanet_recurrent")?,
+            mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
+            mamba2_recurrent: load("mamba2_recurrent")?,
         })
     }
 }

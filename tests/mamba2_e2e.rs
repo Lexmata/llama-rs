@@ -83,6 +83,32 @@ fn test_mamba2_50m_greedy_decode() {
     assert_coherent(&out);
 }
 
+/// CPU and CUDA must produce identical greedy decodes. Verified token-exact
+/// on RTX 4090 for both the bf16 50M and the Q5_K 2.7b at implementation time.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_mamba2_cpu_cuda_parity() {
+    let Some(path) = model_path("mamba2-2.7b-q5_k_m.gguf") else {
+        return;
+    };
+    let prompt = "The capital of France is";
+    let run_decode = |use_gpu: bool| {
+        llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.clone(),
+            temperature: 0.0,
+            max_tokens: 16,
+            use_gpu,
+            ..Default::default()
+        })
+        .unwrap()
+        .generate(prompt, 16)
+        .unwrap()
+    };
+    let cpu = run_decode(false);
+    let gpu = run_decode(true);
+    assert_eq!(cpu, gpu, "CPU and CUDA greedy decodes diverged");
+}
+
 #[test]
 fn test_mamba2_2_7b_greedy_decode() {
     let Some(path) = model_path("mamba2-2.7b-q5_k_m.gguf") else {
