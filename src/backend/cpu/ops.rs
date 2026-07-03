@@ -1578,6 +1578,51 @@ mod tests {
         assert_eq!(result, &[11.0, 22.0, 33.0, 44.0]);
     }
 
+    /// vec_mat_q must accept half-precision (F16/BF16) weight matrices so
+    /// unquantized bf16 GGUFs (e.g. mamba2 checkpoints) run without a
+    /// per-tensor conversion hack. Layout matches vec_mat: W[i,j] = data[i + j*k].
+    #[test]
+    fn test_vec_mat_q_half_precision() {
+        let x = Tensor::from_f32(&[1.0, 2.0], vec![2]).unwrap();
+        // W (k=2, n=3): columns contiguous. Expected out[j] = x . W[:,j]
+        let w_f32: [f32; 6] = [0.5, -1.0, 2.0, 0.25, -0.75, 1.5];
+        let expected = [0.5 - 2.0, 2.0 + 0.5, -0.75 + 3.0];
+
+        let bf16_bytes: Vec<u8> = w_f32
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let w_bf16 = Tensor::new(bf16_bytes, vec![2, 3], DType::BF16).unwrap();
+        let mut out = Tensor::zeros(vec![3], DType::F32);
+        vec_mat_q(&x, &w_bf16, &mut out).unwrap();
+        for (j, (&g, &e)) in out
+            .as_f32()
+            .unwrap()
+            .iter()
+            .zip(expected.iter())
+            .enumerate()
+        {
+            assert!((g - e).abs() < 0.05, "bf16 out[{j}]: got {g}, expected {e}");
+        }
+
+        let f16_bytes: Vec<u8> = w_f32
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        let w_f16 = Tensor::new(f16_bytes, vec![2, 3], DType::F16).unwrap();
+        let mut out = Tensor::zeros(vec![3], DType::F32);
+        vec_mat_q(&x, &w_f16, &mut out).unwrap();
+        for (j, (&g, &e)) in out
+            .as_f32()
+            .unwrap()
+            .iter()
+            .zip(expected.iter())
+            .enumerate()
+        {
+            assert!((g - e).abs() < 0.05, "f16 out[{j}]: got {g}, expected {e}");
+        }
+    }
+
     #[test]
     fn test_mul() {
         let a = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![4]).unwrap();

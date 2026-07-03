@@ -74,8 +74,17 @@ impl LlamaModel {
         let has_recurrent = recurrent_mask.iter().any(|&r| r);
 
         let recurrent_config = if has_recurrent && config.has_ssm() {
-            let is_mamba = matches!(architecture, Architecture::Mamba | Architecture::Mamba2);
-            Some(if is_mamba {
+            Some(if architecture == Architecture::Mamba2 {
+                let n_heads = config.ssm_dt_rank.max(1);
+                RecurrentConfig::Mamba2(super::mamba2::Mamba2Config {
+                    d_inner: config.ssm_d_inner,
+                    d_state: config.ssm_d_state,
+                    n_heads,
+                    head_dim: config.ssm_d_inner / n_heads,
+                    n_groups: config.ssm_n_group.max(1),
+                    conv_kernel: config.ssm_conv_kernel.max(1),
+                })
+            } else if architecture == Architecture::Mamba {
                 RecurrentConfig::Mamba(super::mamba::MambaConfig {
                     d_inner: config.ssm_d_inner,
                     d_state: config.ssm_d_state,

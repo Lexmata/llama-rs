@@ -85,6 +85,7 @@ pub struct DeltaNetState {
 pub enum RecurrentLayerState {
     DeltaNet(DeltaNetState),
     Mamba(MambaState),
+    Mamba2(super::mamba2::Mamba2State),
 }
 
 impl RecurrentLayerState {
@@ -95,6 +96,7 @@ impl RecurrentLayerState {
                 ds.ssm_state.fill(0.0);
             }
             Self::Mamba(ms) => ms.reset(),
+            Self::Mamba2(ms) => ms.reset(),
         }
     }
 }
@@ -104,6 +106,7 @@ impl RecurrentLayerState {
 pub enum RecurrentConfig {
     DeltaNet(DeltaNetConfig),
     Mamba(MambaConfig),
+    Mamba2(super::mamba2::Mamba2Config),
 }
 
 /// Recurrent state for all layers (Qwen3Next DeltaNet or Mamba).
@@ -127,6 +130,9 @@ impl RecurrentState {
                             })
                         }
                         RecurrentConfig::Mamba(c) => RecurrentLayerState::Mamba(MambaState::new(c)),
+                        RecurrentConfig::Mamba2(c) => {
+                            RecurrentLayerState::Mamba2(super::mamba2::Mamba2State::new(c))
+                        }
                     })
                 } else {
                     None

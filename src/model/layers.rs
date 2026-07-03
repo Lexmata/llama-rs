@@ -59,10 +59,11 @@ impl Linear {
         out: &mut Tensor,
         backend: &dyn Backend,
     ) -> BackendResult<()> {
-        if self.weight.dtype().is_quantized() {
-            backend.vec_mat_q(x, &self.weight, out)?;
-        } else {
+        // vec_mat only handles F32; vec_mat_q handles quantized AND half (F16/BF16)
+        if self.weight.dtype() == crate::tensor::DType::F32 {
             backend.vec_mat(x, &self.weight, out)?;
+        } else {
+            backend.vec_mat_q(x, &self.weight, out)?;
         }
 
         if let Some(ref bias) = self.bias {
@@ -84,10 +85,10 @@ impl Linear {
         out: &mut Tensor,
         backend: &dyn Backend,
     ) -> BackendResult<()> {
-        if self.weight.dtype().is_quantized() {
-            backend.vec_mat_q(x, &self.weight, out)?;
-        } else {
+        if self.weight.dtype() == crate::tensor::DType::F32 {
             backend.vec_mat(x, &self.weight, out)?;
+        } else {
+            backend.vec_mat_q(x, &self.weight, out)?;
         }
         Ok(())
     }
@@ -1194,6 +1195,8 @@ pub enum AttentionLayer {
     DeltaNet(Box<super::deltanet::DeltaNetLayer>),
     /// Mamba v1 selective state space model
     Mamba(Box<super::mamba::MambaLayer>),
+    /// Mamba2 state space duality (per-head scalar decay, grouped B/C)
+    Mamba2(Box<super::mamba2::Mamba2Layer>),
 }
 
 /// Single transformer layer (decoder block)
@@ -1233,7 +1236,9 @@ impl TransformerLayer {
     pub fn attention(&self) -> Option<&Attention> {
         match &self.attn_layer {
             AttentionLayer::FullAttention(attn) => Some(attn),
-            AttentionLayer::DeltaNet(_) | AttentionLayer::Mamba(_) => None,
+            AttentionLayer::DeltaNet(_) | AttentionLayer::Mamba(_) | AttentionLayer::Mamba2(_) => {
+                None
+            }
         }
     }
 
@@ -1265,7 +1270,7 @@ impl TransformerLayer {
     pub fn is_recurrent(&self) -> bool {
         matches!(
             &self.attn_layer,
-            AttentionLayer::DeltaNet(_) | AttentionLayer::Mamba(_)
+            AttentionLayer::DeltaNet(_) | AttentionLayer::Mamba(_) | AttentionLayer::Mamba2(_)
         )
     }
 
@@ -1331,6 +1336,21 @@ impl TransformerLayer {
                     _ => {
                         return Err(ModelError::ConfigError(
                             "Expected Mamba state for Mamba layer".into(),
+                        ));
+                    }
+                }
+            }
+            AttentionLayer::Mamba2(mb) => {
+                let state = recurrent_state.ok_or_else(|| {
+                    ModelError::ConfigError("Mamba2 layer requires recurrent state".into())
+                })?;
+                match state {
+                    super::deltanet::RecurrentLayerState::Mamba2(ms) => {
+                        mb.forward(&norm_out, ms, backend)?
+                    }
+                    _ => {
+                        return Err(ModelError::ConfigError(
+                            "Expected Mamba2 state for Mamba2 layer".into(),
                         ));
                     }
                 }
@@ -1589,6 +1609,21 @@ impl TransformerLayer {
                     _ => {
                         return Err(ModelError::ConfigError(
                             "Expected Mamba state for Mamba layer".into(),
+                        ));
+                    }
+                }
+            }
+            AttentionLayer::Mamba2(mb) => {
+                let state = recurrent_state.ok_or_else(|| {
+                    ModelError::ConfigError("Mamba2 layer requires recurrent state".into())
+                })?;
+                match state {
+                    super::deltanet::RecurrentLayerState::Mamba2(ms) => {
+                        mb.forward(&norm_out, ms, backend)?
+                    }
+                    _ => {
+                        return Err(ModelError::ConfigError(
+                            "Expected Mamba2 state for Mamba2 layer".into(),
                         ));
                     }
                 }

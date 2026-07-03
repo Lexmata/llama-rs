@@ -19,6 +19,7 @@ use super::layers::{
 };
 use super::llama::LlamaModel;
 use super::mamba::{MambaConfig, MambaLayer};
+use super::mamba2::{Mamba2Config, Mamba2Layer};
 use super::moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter};
 
 /// Trait for model weight sources (GGUF, ONNX, SafeTensors).
@@ -677,10 +678,11 @@ impl ModelLoader {
         if !self.config.has_ssm() {
             return None;
         }
-        if matches!(
-            self.architecture,
-            Architecture::Mamba | Architecture::Mamba2
-        ) {
+        if self.architecture == Architecture::Mamba2 {
+            mamba2_config_from(&self.config)
+                .ok()
+                .map(super::deltanet::RecurrentConfig::Mamba2)
+        } else if self.architecture == Architecture::Mamba {
             Some(super::deltanet::RecurrentConfig::Mamba(MambaConfig {
                 d_inner: self.config.ssm_d_inner,
                 d_state: self.config.ssm_d_state,
@@ -1123,8 +1125,13 @@ fn load_attention_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResu
             .is_some()
     {
         // Pure Mamba/Mamba2 SSM layer (no attention tensors at all)
-        let mamba = load_mamba_layer(source, layer_idx)?;
-        Ok(AttentionLayer::Mamba(Box::new(mamba)))
+        if source.architecture() == Architecture::Mamba2 {
+            let mamba2 = load_mamba2_layer(source, layer_idx)?;
+            Ok(AttentionLayer::Mamba2(Box::new(mamba2)))
+        } else {
+            let mamba = load_mamba_layer(source, layer_idx)?;
+            Ok(AttentionLayer::Mamba(Box::new(mamba)))
+        }
     } else {
         Err(ModelError::MissingTensor(format!(
             "{}.attn_q.weight or {}.attn_qkv.weight or {}.ssm_in.weight",
@@ -1560,6 +1567,130 @@ fn load_mamba_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<M
         ssm_norm,
         ssm_out,
         config: mamba_config,
+    })
+}
+
+/// Build a Mamba2Config from GGUF metadata, validating divisibility.
+///
+/// GGUF convention (pinned by inspection of mamba2-2.7b and whiff-mamba2-50M):
+/// `ssm.time_step_rank` holds the head count for mamba2; head_dim = d_inner / n_heads.
+fn mamba2_config_from(cfg: &super::config::ModelConfig) -> ModelResult<Mamba2Config> {
+    let d_inner = cfg.ssm_d_inner;
+    let d_state = cfg.ssm_d_state;
+    let n_heads = cfg.ssm_dt_rank;
+    let n_groups = cfg.ssm_n_group.max(1);
+    let conv_kernel = cfg.ssm_conv_kernel.max(1);
+
+    if d_inner == 0 || d_state == 0 || n_heads == 0 {
+        return Err(ModelError::ConfigError(format!(
+            "Mamba2 requires nonzero ssm.inner_size, ssm.state_size, ssm.time_step_rank \
+             (got {}, {}, {})",
+            d_inner, d_state, n_heads
+        )));
+    }
+    if !d_inner.is_multiple_of(n_heads) {
+        return Err(ModelError::ConfigError(format!(
+            "Mamba2 inner_size {} not divisible by head count {}",
+            d_inner, n_heads
+        )));
+    }
+    if !n_heads.is_multiple_of(n_groups) {
+        return Err(ModelError::ConfigError(format!(
+            "Mamba2 head count {} not divisible by group count {}",
+            n_heads, n_groups
+        )));
+    }
+
+    Ok(Mamba2Config {
+        d_inner,
+        d_state,
+        n_heads,
+        head_dim: d_inner / n_heads,
+        n_groups,
+        conv_kernel,
+    })
+}
+
+/// Load a pure Mamba2 SSM layer.
+///
+/// Mamba2 uses: ssm_in, ssm_conv1d, ssm_dt.bias, ssm_a, ssm_d, ssm_norm, ssm_out.
+/// Unlike Mamba1 there is no ssm_x/ssm_dt.weight (dt comes straight from ssm_in),
+/// and ssm_a/ssm_d are per-head scalars.
+fn load_mamba2_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Mamba2Layer> {
+    let prefix = format!("blk.{}", layer_idx);
+    let cfg = source.config();
+    let mamba2_config = mamba2_config_from(cfg)?;
+    let n_heads = mamba2_config.n_heads;
+    let d_inner = mamba2_config.d_inner;
+    let conv_ch = mamba2_config.conv_channels();
+
+    let check_numel = |name: &str, t: &Tensor, expected: usize| -> ModelResult<()> {
+        if t.numel() != expected {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("{}.{}", prefix, name),
+                expected: vec![expected],
+                got: t.shape().to_vec(),
+            });
+        }
+        Ok(())
+    };
+
+    let ssm_in = Linear::new(
+        source.load_tensor(&format!("{}.ssm_in.weight", prefix))?,
+        None,
+    )?;
+
+    let ssm_conv1d_weight = source.load_tensor(&format!("{}.ssm_conv1d.weight", prefix))?;
+    check_numel(
+        "ssm_conv1d.weight",
+        &ssm_conv1d_weight,
+        mamba2_config.conv_kernel * conv_ch,
+    )?;
+    let ssm_conv1d_bias = source.try_load_tensor(&format!("{}.ssm_conv1d.bias", prefix));
+
+    let ssm_dt_bias = source.load_tensor(&format!("{}.ssm_dt.bias", prefix))?;
+    check_numel("ssm_dt.bias", &ssm_dt_bias, n_heads)?;
+
+    let ssm_a = source.load_tensor(&format!("{}.ssm_a", prefix))?;
+    check_numel("ssm_a", &ssm_a, n_heads)?;
+
+    let ssm_d = source.try_load_tensor(&format!("{}.ssm_d", prefix));
+    if let Some(ref d) = ssm_d {
+        check_numel("ssm_d", d, n_heads)?;
+    }
+
+    // ssm_norm may be stored as [d_inner] or [d_inner, 1]; RMSNorm requires 1-D.
+    let norm_w = source.load_tensor(&format!("{}.ssm_norm.weight", prefix))?;
+    check_numel("ssm_norm.weight", &norm_w, d_inner)?;
+    let norm_w = norm_w.reshape(vec![d_inner])?;
+    let ssm_norm = RMSNorm::new(norm_w, cfg.norm_eps)?;
+
+    let ssm_out = Linear::new(
+        source.load_tensor(&format!("{}.ssm_out.weight", prefix))?,
+        None,
+    )?;
+
+    tracing::info!(
+        "Layer {}: loaded Mamba2 SSD (d_inner={}, d_state={}, n_heads={}, head_dim={}, groups={}, conv={})",
+        layer_idx,
+        d_inner,
+        mamba2_config.d_state,
+        n_heads,
+        mamba2_config.head_dim,
+        mamba2_config.n_groups,
+        mamba2_config.conv_kernel
+    );
+
+    Ok(Mamba2Layer {
+        ssm_in,
+        ssm_conv1d_weight,
+        ssm_conv1d_bias,
+        ssm_dt_bias,
+        ssm_a,
+        ssm_d,
+        ssm_norm,
+        ssm_out,
+        config: mamba2_config,
     })
 }
 
