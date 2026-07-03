@@ -366,7 +366,7 @@ mod tests {
     use crate::diagnostics::report::{
         ArchitectureInfo, DiagnosticReport, FormatInfo, Hypothesis, HypothesisTriggers,
         MetadataDelta, MetadataDeltas, MissingTensor, ProfileRef, ResolvedSymbol, SCHEMA_VERSION,
-        ShapeMismatch, Summary, TensorPattern, UnexpectedTensor, Verdict,
+        Summary, TensorPattern, UnexpectedTensor, Verdict,
     };
     use crate::diagnostics::shape::ShapeExpr;
     use crate::diagnostics::types::{MetadataValue, TensorDtype};
