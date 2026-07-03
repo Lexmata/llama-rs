@@ -368,7 +368,6 @@ pub fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
             unsafe {
                 axpy_f32_avx2(alpha, x, y);
             }
-            return;
         }
     }
 
@@ -604,7 +603,6 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
             unsafe {
                 silu_mul_inplace_avx2(gate, up);
             }
-            return;
         }
     }
 

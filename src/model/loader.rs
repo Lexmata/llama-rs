@@ -674,11 +674,7 @@ impl ModelLoader {
                 dt_rank: self.config.ssm_dt_rank,
                 conv_kernel: self.config.ssm_conv_kernel.max(1),
             }))
-        } else if let Some(dn) = self.deltanet_config() {
-            Some(super::deltanet::RecurrentConfig::DeltaNet(dn))
-        } else {
-            None
-        }
+        } else { self.deltanet_config().map(super::deltanet::RecurrentConfig::DeltaNet) }
     }
 
     /// Try to load a tensor from the GGUF file, returning None if not found.

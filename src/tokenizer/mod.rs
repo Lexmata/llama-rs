@@ -456,7 +456,7 @@ impl Tokenizer {
                 }
             })
             .collect();
-        control_token_strings.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        control_token_strings.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
 
         Ok(Self {
             token_to_id,
@@ -617,15 +617,14 @@ impl Tokenizer {
             let mut matched_id = 0u32;
 
             for (tok_str, tok_id) in &self.control_token_strings {
-                if let Some(pos) = remaining.find(tok_str.as_str()) {
-                    if pos < earliest_pos
-                        || (pos == earliest_pos && tok_str.len() > matched_len)
+                if let Some(pos) = remaining.find(tok_str.as_str())
+                    && (pos < earliest_pos
+                        || (pos == earliest_pos && tok_str.len() > matched_len))
                     {
                         earliest_pos = pos;
                         matched_len = tok_str.len();
                         matched_id = *tok_id;
                     }
-                }
             }
 
             if matched_len == 0 {
@@ -702,8 +701,8 @@ impl Tokenizer {
             }
         }
 
-        if !add_bos {
-            if let Some(PostProcessor::TemplateProcessing { ref single, .. }) = self.post_processor {
+        if !add_bos
+            && let Some(PostProcessor::TemplateProcessing { ref single, .. }) = self.post_processor {
                 let mut processed = Vec::new();
                 for elem in single {
                     match elem {
@@ -717,7 +716,6 @@ impl Tokenizer {
                 }
                 return Ok(processed);
             }
-        }
 
         Ok(tokens)
     }
@@ -1657,15 +1655,14 @@ impl Tokenizer {
         }
 
         // Resolve unk from model section if not found in added_tokens
-        if unk_token_id.is_none() {
-            if let Some(ref unk_str) = model_unk_token {
+        if unk_token_id.is_none()
+            && let Some(ref unk_str) = model_unk_token {
                 unk_token_id = token_to_id.get(unk_str).copied();
             }
-        }
 
         // Check post_processor for special token IDs
-        if let Some(post_proc) = root.get("post_processor") {
-            if let Some(special_tokens_map) = post_proc.get("special_tokens") {
+        if let Some(post_proc) = root.get("post_processor")
+            && let Some(special_tokens_map) = post_proc.get("special_tokens") {
                 if let Some(bos_obj) = special_tokens_map
                     .get("<s>")
                     .or_else(|| special_tokens_map.get("<|begin_of_text|>"))
@@ -1683,7 +1680,6 @@ impl Tokenizer {
                     eos_token_id = eos_token_id.or(Some(id as u32));
                 }
             }
-        }
 
         let special_tokens = SpecialTokens {
             bos_token_id: bos_token_id.unwrap_or(1),
@@ -1763,7 +1759,7 @@ impl Tokenizer {
                 }
             })
             .collect();
-        control_token_strings.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        control_token_strings.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
 
         Ok(Self {
             token_to_id,
@@ -1819,7 +1815,7 @@ impl Tokenizer {
                 let normalizers = value.get("normalizers")?.as_array()?;
                 let parsed: Vec<Normalizer> = normalizers
                     .iter()
-                    .filter_map(|v| Self::parse_normalizer(v))
+                    .filter_map(Self::parse_normalizer)
                     .collect();
                 if parsed.is_empty() {
                     None
@@ -1892,7 +1888,7 @@ impl Tokenizer {
                 let pretokenizers = value.get("pretokenizers")?.as_array()?;
                 let parsed: Vec<PreTokenizer> = pretokenizers
                     .iter()
-                    .filter_map(|v| Self::parse_pre_tokenizer(v))
+                    .filter_map(Self::parse_pre_tokenizer)
                     .collect();
                 if parsed.is_empty() {
                     None
@@ -1959,8 +1955,8 @@ impl Tokenizer {
                 let mut single = Vec::new();
                 let mut pair = Vec::new();
 
-                if let Some(cls) = value.get("cls").and_then(|v| v.as_array()) {
-                    if let (Some(token), Some(id)) = (
+                if let Some(cls) = value.get("cls").and_then(|v| v.as_array())
+                    && let (Some(token), Some(id)) = (
                         cls.first().and_then(|v| v.as_str()),
                         cls.get(1).and_then(|v| v.as_u64()),
                     ) {
@@ -1971,13 +1967,12 @@ impl Tokenizer {
                         single.push(elem.clone());
                         pair.push(elem);
                     }
-                }
 
                 single.push(TemplateElement::Sequence { type_id: 0 });
                 pair.push(TemplateElement::Sequence { type_id: 0 });
 
-                if let Some(sep) = value.get("sep").and_then(|v| v.as_array()) {
-                    if let (Some(token), Some(id)) = (
+                if let Some(sep) = value.get("sep").and_then(|v| v.as_array())
+                    && let (Some(token), Some(id)) = (
                         sep.first().and_then(|v| v.as_str()),
                         sep.get(1).and_then(|v| v.as_u64()),
                     ) {
@@ -1990,7 +1985,6 @@ impl Tokenizer {
                         pair.push(TemplateElement::Sequence { type_id: 1 });
                         pair.push(elem);
                     }
-                }
 
                 Some(PostProcessor::TemplateProcessing { single, pair })
             }

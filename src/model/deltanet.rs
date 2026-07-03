@@ -30,6 +30,9 @@ pub struct DeltaNetConfig {
 }
 
 /// Beta/alpha projection: combined or separate (Qwen3.5 uses separate tensors).
+// One instance per DeltaNet layer; the ~240-byte variant size gap is irrelevant
+// at that count and boxing would complicate every access site.
+#[allow(clippy::large_enum_variant)]
 pub enum BetaAlphaProjection {
     /// Combined beta+alpha projection (Qwen3Next DeltaNet): [hidden_size, 2 * num_v_heads]
     Combined(Linear),

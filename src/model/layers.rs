@@ -522,8 +522,8 @@ impl Attention {
                 }
             }
         }
-        if !skip_kv {
-            if let Some(ref k_norm) = self.k_norm {
+        if !skip_kv
+            && let Some(ref k_norm) = self.k_norm {
                 let k_data = k_reshaped.as_f32()?.to_vec();
                 let k_out = k_reshaped.as_f32_mut()?;
                 let norm_w = k_norm.weight.as_f32()?;
@@ -539,7 +539,6 @@ impl Attention {
                     }
                 }
             }
-        }
 
         // V normalization: raw RMS norm without learned weights (Gemma 4)
         if !skip_kv && self.normalize_v {

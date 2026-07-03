@@ -159,62 +159,55 @@ impl HfConfig {
         // Map Gemma 4-specific field names to our generic fields
         if let Some(obj) = config_value.as_object() {
             // layer_types: ["sliding_attention", "full_attention", ...] → sliding_window_pattern
-            if config.sliding_window_pattern.is_none() {
-                if let Some(layer_types) = obj.get("layer_types").and_then(|v| v.as_array()) {
+            if config.sliding_window_pattern.is_none()
+                && let Some(layer_types) = obj.get("layer_types").and_then(|v| v.as_array()) {
                     config.sliding_window_pattern = Some(
                         layer_types.iter()
                             .map(|v| v.as_str() == Some("sliding_attention"))
                             .collect()
                     );
                 }
-            }
 
             // num_kv_shared_layers (Gemma 4 naming) → num_key_value_shared_layers
-            if config.num_key_value_shared_layers.is_none() {
-                if let Some(v) = obj.get("num_kv_shared_layers").and_then(|v| v.as_u64()) {
+            if config.num_key_value_shared_layers.is_none()
+                && let Some(v) = obj.get("num_kv_shared_layers").and_then(|v| v.as_u64()) {
                     config.num_key_value_shared_layers = Some(v as usize);
                 }
-            }
 
             // hidden_size_per_layer_input → n_embd_per_layer
-            if config.n_embd_per_layer.is_none() {
-                if let Some(v) = obj.get("hidden_size_per_layer_input").and_then(|v| v.as_u64()) {
+            if config.n_embd_per_layer.is_none()
+                && let Some(v) = obj.get("hidden_size_per_layer_input").and_then(|v| v.as_u64()) {
                     config.n_embd_per_layer = Some(v as usize);
                 }
-            }
 
             // global_head_dim (Gemma 4: 512 for global attention)
             // head_dim is already parsed as the SWA head dim (256)
             // We need head_dim_swa = head_dim and then set head_dim = global_head_dim
-            if config.head_dim_swa.is_none() {
-                if let Some(global_hd) = obj.get("global_head_dim").and_then(|v| v.as_u64()) {
+            if config.head_dim_swa.is_none()
+                && let Some(global_hd) = obj.get("global_head_dim").and_then(|v| v.as_u64()) {
                     // SWA head dim is the regular head_dim
                     config.head_dim_swa = config.head_dim;
                     // Override head_dim to global for the base config
                     config.head_dim = Some(global_hd as usize);
                 }
-            }
 
             // rope_parameters: { "sliding_attention": { "rope_theta": 10000 }, "full_attention": { "rope_theta": 1000000, "partial_rotary_factor": 0.25 } }
-            if config.rope_theta_swa.is_none() {
-                if let Some(rp) = obj.get("rope_parameters").and_then(|v| v.as_object()) {
-                    if let Some(swa) = rp.get("sliding_attention").and_then(|v| v.as_object()) {
-                        if let Some(theta) = swa.get("rope_theta").and_then(|v| v.as_f64()) {
+            if config.rope_theta_swa.is_none()
+                && let Some(rp) = obj.get("rope_parameters").and_then(|v| v.as_object()) {
+                    if let Some(swa) = rp.get("sliding_attention").and_then(|v| v.as_object())
+                        && let Some(theta) = swa.get("rope_theta").and_then(|v| v.as_f64()) {
                             config.rope_theta_swa = Some(theta as f32);
                         }
-                    }
                     if let Some(full) = rp.get("full_attention").and_then(|v| v.as_object()) {
                         if let Some(theta) = full.get("rope_theta").and_then(|v| v.as_f64()) {
                             config.rope_theta = Some(theta as f32);
                         }
-                        if config.partial_rotary_factor.is_none() {
-                            if let Some(prf) = full.get("partial_rotary_factor").and_then(|v| v.as_f64()) {
+                        if config.partial_rotary_factor.is_none()
+                            && let Some(prf) = full.get("partial_rotary_factor").and_then(|v| v.as_f64()) {
                                 config.partial_rotary_factor = Some(prf as f32);
                             }
-                        }
                     }
                 }
-            }
         }
 
         Ok(config)
@@ -363,15 +356,14 @@ impl HfConfig {
                     ));
 
                 // Handle shared KV layers if specified
-                if let Some(shared_layers) = self.num_key_value_shared_layers {
-                    if shared_layers > 0 {
+                if let Some(shared_layers) = self.num_key_value_shared_layers
+                    && shared_layers > 0 {
                         config.kv_source_layer = Some(ModelConfig::build_kv_source_mapping(
                             config.num_layers,
                             shared_layers,
                             config.attention_layer_configs.as_ref().unwrap(),
                         ));
                     }
-                }
             }
         }
 

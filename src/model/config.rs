@@ -340,6 +340,7 @@ impl ModelConfig {
     ///
     /// `pattern_period` layers form one cycle, where the last layer is Global
     /// and the rest are Sliding. E.g., period=6 gives 5 sliding + 1 global.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_attention_layer_configs(
         num_layers: usize,
         pattern_period: usize,
@@ -442,8 +443,8 @@ impl ModelConfig {
         // Find the last KV-owning layer for each type
         let mut last_swa_kv = 0;
         let mut last_global_kv = 0;
-        for i in 0..kv_boundary {
-            match layer_configs[i].layer_type {
+        for (i, lc) in layer_configs.iter().enumerate().take(kv_boundary) {
+            match lc.layer_type {
                 AttentionLayerType::Sliding => last_swa_kv = i,
                 AttentionLayerType::Global => last_global_kv = i,
             }

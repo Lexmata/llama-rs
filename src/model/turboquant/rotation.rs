@@ -59,12 +59,10 @@ impl HadamardRotation {
         assert_eq!(x.len(), self.dim);
         assert_eq!(out.len(), self.padded_dim);
 
-        for i in 0..self.dim {
-            out[i] = x[i] * self.signs[i];
+        for ((o, &xv), &s) in out.iter_mut().zip(x.iter()).zip(self.signs.iter()) {
+            *o = xv * s;
         }
-        for i in self.dim..self.padded_dim {
-            out[i] = 0.0;
-        }
+        out[self.dim..self.padded_dim].fill(0.0);
 
         fast_walsh_hadamard(out);
 

@@ -197,6 +197,7 @@ impl BatchedEngine {
 }
 
 /// Background loop: receive requests, process active sequences, send results.
+#[allow(clippy::too_many_arguments)]
 async fn run_background_loop(
     model: Arc<dyn Model>,
     tokenizer: Arc<Tokenizer>,
@@ -377,11 +378,10 @@ fn step_sequence(
     eos_token_id: u32,
 ) -> Result<Option<(u32, String)>, crate::model::ModelError> {
     // Check EOS from last token
-    if let Some(&last) = seq.tokens.last() {
-        if last == eos_token_id {
+    if let Some(&last) = seq.tokens.last()
+        && last == eos_token_id {
             return Ok(None);
         }
-    }
 
     if seq.generated >= seq.max_tokens {
         return Ok(None);

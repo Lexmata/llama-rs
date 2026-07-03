@@ -516,8 +516,8 @@ impl Engine {
         let mut loader = SafeTensorsLoader::load(path)?;
 
         // Clamp context length if configured
-        if let Some(cap) = config.max_context_len {
-            if cap > 0 && cap < loader.config().max_seq_len {
+        if let Some(cap) = config.max_context_len
+            && cap > 0 && cap < loader.config().max_seq_len {
                 tracing::info!(
                     "Capping context length from {} to {}",
                     loader.config().max_seq_len,
@@ -525,7 +525,6 @@ impl Engine {
                 );
                 loader.config_mut().max_seq_len = cap;
             }
-        }
 
         let model_config = loader.config().clone();
         let architecture = loader.architecture();
@@ -1232,12 +1231,11 @@ impl<'a> Iterator for GenerationStream<'a> {
                 for pattern in self.engine.chat_template.stop_patterns() {
                     if combined.contains(pattern) {
                         self.done = true;
-                        if let Some(idx) = combined.find(pattern) {
-                            if idx > self.accumulated.len() {
+                        if let Some(idx) = combined.find(pattern)
+                            && idx > self.accumulated.len() {
                                 let before = &combined[self.accumulated.len()..idx];
                                 return Some(Ok(before.to_string()));
                             }
-                        }
                         return None;
                     }
                 }

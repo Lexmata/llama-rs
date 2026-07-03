@@ -24,6 +24,9 @@ pub enum SafeTensorsDtype {
 
 impl SafeTensorsDtype {
     /// Parse dtype from string (e.g., "F32", "BF16")
+    // Keeping the inherent method: implementing FromStr would break existing callers
+    // that rely on the fallible SafeTensorsResult signature without a use-import.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> SafeTensorsResult<Self> {
         match s {
             "F32" => Ok(Self::F32),
