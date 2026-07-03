@@ -160,10 +160,17 @@ impl LayerNorm {
     /// Create a new layer normalization layer
     pub fn new(weight: Tensor, bias: Tensor, eps: f32) -> ModelResult<Self> {
         if weight.ndim() != 1 {
-            return Err(ModelError::ConfigError("LayerNorm weight must be 1D".into()));
+            return Err(ModelError::ConfigError(
+                "LayerNorm weight must be 1D".into(),
+            ));
         }
         let hidden_size = weight.shape()[0];
-        Ok(Self { weight, bias, eps, hidden_size })
+        Ok(Self {
+            weight,
+            bias,
+            eps,
+            hidden_size,
+        })
     }
 
     /// Forward pass: out = (x - mean(x)) / sqrt(var(x) + eps) * weight + bias
@@ -180,7 +187,11 @@ impl LayerNorm {
         let n = self.hidden_size;
 
         let mean: f32 = x_data[..n].iter().sum::<f32>() / n as f32;
-        let var: f32 = x_data[..n].iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n as f32;
+        let var: f32 = x_data[..n]
+            .iter()
+            .map(|&v| (v - mean) * (v - mean))
+            .sum::<f32>()
+            / n as f32;
         let std_inv = 1.0 / (var + self.eps).sqrt();
 
         for i in 0..n {
@@ -514,31 +525,30 @@ impl Attention {
             for h in 0..self.num_heads {
                 let offset = h * kl;
                 let head_slice = &q_data[offset..offset + kl];
-                let ss: f32 = head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>()
-                    / norm_dim as f32;
+                let ss: f32 =
+                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
                 let rms = (ss + q_norm.eps).sqrt();
                 for d in 0..norm_dim.min(kl) {
                     q_out[offset + d] = head_slice[d] / rms * norm_w[d];
                 }
             }
         }
-        if !skip_kv
-            && let Some(ref k_norm) = self.k_norm {
-                let k_data = k_reshaped.as_f32()?.to_vec();
-                let k_out = k_reshaped.as_f32_mut()?;
-                let norm_w = k_norm.weight.as_f32()?;
-                let norm_dim = norm_w.len();
-                for h in 0..self.num_kv_heads {
-                    let offset = h * kl;
-                    let head_slice = &k_data[offset..offset + kl];
-                    let ss: f32 = head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>()
-                        / norm_dim as f32;
-                    let rms = (ss + k_norm.eps).sqrt();
-                    for d in 0..norm_dim.min(kl) {
-                        k_out[offset + d] = head_slice[d] / rms * norm_w[d];
-                    }
+        if !skip_kv && let Some(ref k_norm) = self.k_norm {
+            let k_data = k_reshaped.as_f32()?.to_vec();
+            let k_out = k_reshaped.as_f32_mut()?;
+            let norm_w = k_norm.weight.as_f32()?;
+            let norm_dim = norm_w.len();
+            for h in 0..self.num_kv_heads {
+                let offset = h * kl;
+                let head_slice = &k_data[offset..offset + kl];
+                let ss: f32 =
+                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
+                let rms = (ss + k_norm.eps).sqrt();
+                for d in 0..norm_dim.min(kl) {
+                    k_out[offset + d] = head_slice[d] / rms * norm_w[d];
                 }
             }
+        }
 
         // V normalization: raw RMS norm without learned weights (Gemma 4)
         if !skip_kv && self.normalize_v {
@@ -556,7 +566,6 @@ impl Attention {
             }
         }
 
-
         // Partial RoPE: rotate only `rope_dims` dimensions per head.
         // Two layouts:
         //   rope_partial_at_end=true  (Qwen3Next): [nope | rope] - rotate LAST dims
@@ -568,8 +577,13 @@ impl Attention {
         // layers, rope_freq_dim = 512 (full head_dim) but rope_dims = 128
         // (only 64 pairs are rotated).
         if self.rope_dims > 0 && self.rope_dims < kl {
-            let rope_offset = if self.rope_partial_at_end { kl - self.rope_dims } else { 0 };
-            let needs_inline = self.rope_freq_dim != self.rope_dims || self.mrope_sections.is_some();
+            let rope_offset = if self.rope_partial_at_end {
+                kl - self.rope_dims
+            } else {
+                0
+            };
+            let needs_inline =
+                self.rope_freq_dim != self.rope_dims || self.mrope_sections.is_some();
 
             if needs_inline {
                 // Inline RoPE: needed when freq_dim != rope_dims (Gemma 4 global)
@@ -907,8 +921,8 @@ impl Attention {
             for h in 0..self.num_heads {
                 let offset = h * kl;
                 let head_slice = &q_data[offset..offset + kl];
-                let ss: f32 = head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>()
-                    / norm_dim as f32;
+                let ss: f32 =
+                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
                 let rms = (ss + q_norm.eps).sqrt();
                 for d in 0..norm_dim.min(kl) {
                     q_out[offset + d] = head_slice[d] / rms * norm_w[d];
@@ -923,8 +937,8 @@ impl Attention {
             for h in 0..self.num_kv_heads {
                 let offset = h * kl;
                 let head_slice = &k_data[offset..offset + kl];
-                let ss: f32 = head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>()
-                    / norm_dim as f32;
+                let ss: f32 =
+                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
                 let rms = (ss + k_norm.eps).sqrt();
                 for d in 0..norm_dim.min(kl) {
                     k_out[offset + d] = head_slice[d] / rms * norm_w[d];
@@ -934,7 +948,11 @@ impl Attention {
 
         // RoPE
         if self.rope_dims > 0 && self.rope_dims < kl {
-            let rope_offset = if self.rope_partial_at_end { kl - self.rope_dims } else { 0 };
+            let rope_offset = if self.rope_partial_at_end {
+                kl - self.rope_dims
+            } else {
+                0
+            };
             let q_data = q_reshaped.as_f32()?.to_vec();
             let k_data = k_reshaped.as_f32()?.to_vec();
             let mut q_rope = vec![0.0f32; self.num_heads * self.rope_dims];
@@ -942,16 +960,26 @@ impl Attention {
             for h in 0..self.num_heads {
                 let src = h * kl + rope_offset;
                 let dst = h * self.rope_dims;
-                q_rope[dst..dst + self.rope_dims].copy_from_slice(&q_data[src..src + self.rope_dims]);
+                q_rope[dst..dst + self.rope_dims]
+                    .copy_from_slice(&q_data[src..src + self.rope_dims]);
             }
             for h in 0..self.num_kv_heads {
                 let src = h * kl + rope_offset;
                 let dst = h * self.rope_dims;
-                k_rope[dst..dst + self.rope_dims].copy_from_slice(&k_data[src..src + self.rope_dims]);
+                k_rope[dst..dst + self.rope_dims]
+                    .copy_from_slice(&k_data[src..src + self.rope_dims]);
             }
             let mut q_rope_t = Tensor::from_f32(&q_rope, vec![self.num_heads, 1, self.rope_dims])?;
-            let mut k_rope_t = Tensor::from_f32(&k_rope, vec![self.num_kv_heads, 1, self.rope_dims])?;
-            backend.rope(&mut q_rope_t, &mut k_rope_t, pos, freq_base, freq_scale, self.use_neox_rope)?;
+            let mut k_rope_t =
+                Tensor::from_f32(&k_rope, vec![self.num_kv_heads, 1, self.rope_dims])?;
+            backend.rope(
+                &mut q_rope_t,
+                &mut k_rope_t,
+                pos,
+                freq_base,
+                freq_scale,
+                self.use_neox_rope,
+            )?;
             let q_rope_out = q_rope_t.as_f32()?;
             let k_rope_out = k_rope_t.as_f32()?;
             let q_out = q_reshaped.as_f32_mut()?;
@@ -959,15 +987,24 @@ impl Attention {
             for h in 0..self.num_heads {
                 let dst = h * kl + rope_offset;
                 let src = h * self.rope_dims;
-                q_out[dst..dst + self.rope_dims].copy_from_slice(&q_rope_out[src..src + self.rope_dims]);
+                q_out[dst..dst + self.rope_dims]
+                    .copy_from_slice(&q_rope_out[src..src + self.rope_dims]);
             }
             for h in 0..self.num_kv_heads {
                 let dst = h * kl + rope_offset;
                 let src = h * self.rope_dims;
-                k_out[dst..dst + self.rope_dims].copy_from_slice(&k_rope_out[src..src + self.rope_dims]);
+                k_out[dst..dst + self.rope_dims]
+                    .copy_from_slice(&k_rope_out[src..src + self.rope_dims]);
             }
         } else {
-            backend.rope(&mut q_reshaped, &mut k_reshaped, pos, freq_base, freq_scale, self.use_neox_rope)?;
+            backend.rope(
+                &mut q_reshaped,
+                &mut k_reshaped,
+                pos,
+                freq_base,
+                freq_scale,
+                self.use_neox_rope,
+            )?;
         }
 
         // Write K/V to TurboQuant cache (compressed)
@@ -978,7 +1015,11 @@ impl Attention {
         // Compute attention via backend (allows GPU override)
         let q_data = q_reshaped.as_f32()?;
         let attn_flat = backend.attention_turboquant(
-            q_data, tq_cache, layer_idx, self.num_heads, self.scale,
+            q_data,
+            tq_cache,
+            layer_idx,
+            self.num_heads,
+            self.scale,
         )?;
 
         // Apply attention gate if present
@@ -1057,9 +1098,7 @@ impl FeedForward {
                 // GELU-tanh: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
                 for (g, u) in gate_data.iter_mut().zip(up_data.iter()) {
                     let x = *g;
-                    *g = 0.5 * x
-                        * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())
-                        * u;
+                    *g = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh()) * u;
                 }
             } else {
                 crate::backend::cpu::simd::silu_mul_inplace(gate_data, up_data);
@@ -1092,7 +1131,13 @@ impl NoGateFeedForward {
     pub fn new(w_up: Linear, w_down: Linear, use_gelu: bool) -> Self {
         let hidden_size = w_down.out_features;
         let intermediate_size = w_up.out_features;
-        Self { w_up, w_down, hidden_size, intermediate_size, use_gelu }
+        Self {
+            w_up,
+            w_down,
+            hidden_size,
+            intermediate_size,
+            use_gelu,
+        }
     }
 
     pub fn forward(
@@ -1110,8 +1155,7 @@ impl NoGateFeedForward {
                 for v in data.iter_mut() {
                     // GELU approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
                     let x = *v;
-                    *v = 0.5 * x
-                        * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
+                    *v = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
                 }
             } else {
                 // SiLU: x * sigmoid(x)
@@ -1258,14 +1302,12 @@ impl TransformerLayer {
         self.attn_norm.forward(x, &mut norm_out, backend)?;
 
         let attn_out = match &self.attn_layer {
-            AttentionLayer::FullAttention(attn) => {
-                attn.forward(&norm_out, k_cache, v_cache, pos, freq_base, freq_scale, backend, skip_kv)?
-            }
+            AttentionLayer::FullAttention(attn) => attn.forward(
+                &norm_out, k_cache, v_cache, pos, freq_base, freq_scale, backend, skip_kv,
+            )?,
             AttentionLayer::DeltaNet(dn) => {
                 let state = recurrent_state.ok_or_else(|| {
-                    ModelError::ConfigError(
-                        "DeltaNet layer requires recurrent state".into(),
-                    )
+                    ModelError::ConfigError("DeltaNet layer requires recurrent state".into())
                 })?;
                 match state {
                     super::deltanet::RecurrentLayerState::DeltaNet(ds) => {
@@ -1274,15 +1316,13 @@ impl TransformerLayer {
                     _ => {
                         return Err(ModelError::ConfigError(
                             "Expected DeltaNet state for DeltaNet layer".into(),
-                        ))
+                        ));
                     }
                 }
             }
             AttentionLayer::Mamba(mb) => {
                 let state = recurrent_state.ok_or_else(|| {
-                    ModelError::ConfigError(
-                        "Mamba layer requires recurrent state".into(),
-                    )
+                    ModelError::ConfigError("Mamba layer requires recurrent state".into())
                 })?;
                 match state {
                     super::deltanet::RecurrentLayerState::Mamba(ms) => {
@@ -1291,12 +1331,11 @@ impl TransformerLayer {
                     _ => {
                         return Err(ModelError::ConfigError(
                             "Expected Mamba state for Mamba layer".into(),
-                        ))
+                        ));
                     }
                 }
             }
         };
-
 
         let x_data = x.as_f32()?;
         let x_start = if x.ndim() == 2 {
@@ -1404,18 +1443,21 @@ impl TransformerLayer {
             }
 
             // Gemma 4 PLIE: gated per-layer input embedding applied after FFN residual
-            if let (
-                Some(inp_gate),
-                Some(proj),
-                Some(post_norm),
-                Some(pl_input),
-            ) = (
+            if let (Some(inp_gate), Some(proj), Some(post_norm), Some(pl_input)) = (
                 &self.plie_inp_gate,
                 &self.plie_proj,
                 &self.plie_post_norm,
                 per_layer_input,
             ) {
-                Self::apply_plie(&mut ffn_out, inp_gate, proj, post_norm, pl_input, hidden_size, backend)?;
+                Self::apply_plie(
+                    &mut ffn_out,
+                    inp_gate,
+                    proj,
+                    post_norm,
+                    pl_input,
+                    hidden_size,
+                    backend,
+                )?;
             }
 
             // Gemma 4: per-layer output scaling (applied independently of PLIE)
@@ -1512,12 +1554,15 @@ impl TransformerLayer {
         self.attn_norm.forward(x, &mut norm_out, backend)?;
 
         let attn_out = match &self.attn_layer {
-            AttentionLayer::FullAttention(attn) => {
-                attn.forward_turboquant(
-                    &norm_out, tq_cache, self.layer_idx,
-                    pos, freq_base, freq_scale, backend,
-                )?
-            }
+            AttentionLayer::FullAttention(attn) => attn.forward_turboquant(
+                &norm_out,
+                tq_cache,
+                self.layer_idx,
+                pos,
+                freq_base,
+                freq_scale,
+                backend,
+            )?,
             AttentionLayer::DeltaNet(dn) => {
                 let state = recurrent_state.ok_or_else(|| {
                     ModelError::ConfigError("DeltaNet layer requires recurrent state".into())
@@ -1526,9 +1571,11 @@ impl TransformerLayer {
                     super::deltanet::RecurrentLayerState::DeltaNet(ds) => {
                         dn.forward(&norm_out, ds, backend)?
                     }
-                    _ => return Err(ModelError::ConfigError(
-                        "Expected DeltaNet state for DeltaNet layer".into(),
-                    )),
+                    _ => {
+                        return Err(ModelError::ConfigError(
+                            "Expected DeltaNet state for DeltaNet layer".into(),
+                        ));
+                    }
                 }
             }
             AttentionLayer::Mamba(mb) => {
@@ -1539,9 +1586,11 @@ impl TransformerLayer {
                     super::deltanet::RecurrentLayerState::Mamba(ms) => {
                         mb.forward(&norm_out, ms, backend)?
                     }
-                    _ => return Err(ModelError::ConfigError(
-                        "Expected Mamba state for Mamba layer".into(),
-                    )),
+                    _ => {
+                        return Err(ModelError::ConfigError(
+                            "Expected Mamba state for Mamba layer".into(),
+                        ));
+                    }
                 }
             }
         };
@@ -1633,18 +1682,21 @@ impl TransformerLayer {
             }
 
             // Gemma 4 PLIE: gated per-layer input embedding applied after FFN residual
-            if let (
-                Some(inp_gate),
-                Some(proj),
-                Some(post_norm),
-                Some(pl_input),
-            ) = (
+            if let (Some(inp_gate), Some(proj), Some(post_norm), Some(pl_input)) = (
                 &self.plie_inp_gate,
                 &self.plie_proj,
                 &self.plie_post_norm,
                 per_layer_input,
             ) {
-                Self::apply_plie(&mut ffn_out, inp_gate, proj, post_norm, pl_input, hidden_size, backend)?;
+                Self::apply_plie(
+                    &mut ffn_out,
+                    inp_gate,
+                    proj,
+                    post_norm,
+                    pl_input,
+                    hidden_size,
+                    backend,
+                )?;
             }
 
             // Gemma 4: per-layer output scaling (applied independently of PLIE)

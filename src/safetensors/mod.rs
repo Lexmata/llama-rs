@@ -3,13 +3,13 @@
 //! Parses HuggingFace SafeTensors files for model weight loading.
 //! Supports both single-file and sharded (multi-file) models.
 
-mod reader;
-mod names;
 mod loader;
+mod names;
+mod reader;
 
-pub use reader::{SafeTensorsFile, SafeTensorInfo, SafeTensorsDtype, ShardedSafeTensors};
-pub use names::TensorNameMapper;
 pub use loader::SafeTensorsLoader;
+pub use names::TensorNameMapper;
+pub use reader::{SafeTensorInfo, SafeTensorsDtype, SafeTensorsFile, ShardedSafeTensors};
 
 use thiserror::Error;
 

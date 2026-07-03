@@ -120,31 +120,26 @@ pub async fn council_transcript(
     let inner: std::pin::Pin<Box<dyn Stream<Item = CouncilEvent> + Send>> =
         Box::pin(council.deliberate_stream(&prompt));
 
-    let stream = futures::stream::unfold(
-        (council, inner),
-        |(council, mut inner)| async move {
-            inner.next().await.map(|ev| {
-                let json = serde_json::to_string(&ev).unwrap_or_else(|e| {
-                    format!(
-                        r#"{{"type":"council_failed","error":{{"code":"internal","message":"{e}"}}}}"#
-                    )
-                });
-                (
-                    Ok::<_, Infallible>(Event::default().data(json)),
-                    (council, inner),
+    let stream = futures::stream::unfold((council, inner), |(council, mut inner)| async move {
+        inner.next().await.map(|ev| {
+            let json = serde_json::to_string(&ev).unwrap_or_else(|e| {
+                format!(
+                    r#"{{"type":"council_failed","error":{{"code":"internal","message":"{e}"}}}}"#
                 )
-            })
-        },
-    );
+            });
+            (
+                Ok::<_, Infallible>(Event::default().data(json)),
+                (council, inner),
+            )
+        })
+    });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 /// Build a `Council` (and a sentinel `Arc` that owns the embedder so it
 /// survives as long as the returned stream / future).
-async fn build_council(
-    req: &CouncilRequest,
-) -> Result<(Council, Arc<dyn Embedder>), Response> {
+async fn build_council(req: &CouncilRequest) -> Result<(Council, Arc<dyn Embedder>), Response> {
     let cfg = CouncilConfig::from_toml_str(&req.config_toml)
         .map_err(|e| bad_request(format!("bad council config: {e}")))?;
 
@@ -185,8 +180,10 @@ mod tests {
 
     #[tokio::test]
     async fn completions_rejects_bad_config() {
-        let app = axum::Router::new()
-            .route("/v1/council/completions", axum::routing::post(council_completions));
+        let app = axum::Router::new().route(
+            "/v1/council/completions",
+            axum::routing::post(council_completions),
+        );
         let body = serde_json::to_string(&serde_json::json!({
             "prompt": "hi",
             "config_toml": "not-valid-toml {}{}",
@@ -208,8 +205,10 @@ mod tests {
 
     #[tokio::test]
     async fn completions_rejects_missing_synthesizer() {
-        let app = axum::Router::new()
-            .route("/v1/council/completions", axum::routing::post(council_completions));
+        let app = axum::Router::new().route(
+            "/v1/council/completions",
+            axum::routing::post(council_completions),
+        );
         let cfg = r#"
             [embedder]
             kind = "local_gguf"

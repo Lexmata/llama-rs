@@ -49,8 +49,16 @@ pub fn generate_profile(source: &dyn ModelSource, profile_name: &str) -> String 
         &mut s,
         "# guesses based on `{arch}.*` prefixes where possible.",
     );
-    add_symbol(&mut s, "hidden", &format!("metadata:{arch}.embedding_length"));
-    add_symbol(&mut s, "n_heads", &format!("metadata:{arch}.attention.head_count"));
+    add_symbol(
+        &mut s,
+        "hidden",
+        &format!("metadata:{arch}.embedding_length"),
+    );
+    add_symbol(
+        &mut s,
+        "n_heads",
+        &format!("metadata:{arch}.attention.head_count"),
+    );
     add_symbol(&mut s, "n_layers", &format!("metadata:{arch}.block_count"));
     let _ = writeln!(&mut s);
 
@@ -183,11 +191,15 @@ mod tests {
         assert_eq!(p.name, "scaffold");
         assert_eq!(p.architecture, "llama");
         assert!(
-            p.expected_tensors.iter().any(|t| t.name == "token_embd.weight"),
+            p.expected_tensors
+                .iter()
+                .any(|t| t.name == "token_embd.weight"),
             "expected token_embd.weight as a one-off"
         );
         assert!(
-            p.expected_tensors.iter().any(|t| t.name == "blk.{layer}.attn_q.weight"),
+            p.expected_tensors
+                .iter()
+                .any(|t| t.name == "blk.{layer}.attn_q.weight"),
             "expected blk.*.attn_q.weight to collapse"
         );
     }
@@ -227,7 +239,7 @@ mod tests {
     fn generated_profile_round_trips_through_compare_matches() {
         // A profile generated from an inventory, then compared against
         // the same inventory, should produce Verdict::Matches.
-        use crate::diagnostics::compare::{compare, ReportContext};
+        use crate::diagnostics::compare::{ReportContext, compare};
         use crate::diagnostics::report::Verdict;
 
         let mut md = MetadataBundle::new();
@@ -245,7 +257,10 @@ mod tests {
             ],
         };
         let toml = generate_profile(&src, "arch");
-        let profile = Profile::parse_toml(&toml).unwrap().resolve(&|_| None).unwrap();
+        let profile = Profile::parse_toml(&toml)
+            .unwrap()
+            .resolve(&|_| None)
+            .unwrap();
         let ctx = ReportContext {
             file_path: "/x",
             arch_source: "general.architecture",

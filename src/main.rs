@@ -715,11 +715,9 @@ fn main() {
                     config.use_gpu = true;
                 }
             }
-            if let Err(e) = run_inference(
-                &resolve_model_path(&model, &cfg),
-                prompt.as_deref(),
-                config,
-            ) {
+            if let Err(e) =
+                run_inference(&resolve_model_path(&model, &cfg), prompt.as_deref(), config)
+            {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
@@ -774,9 +772,7 @@ fn main() {
                         eprintln!(
                             "Error: No model specified. Provide a model path or use --server."
                         );
-                        eprintln!(
-                            "Usage: llama-rs chat <MODEL> or llama-rs chat --server <URL>"
-                        );
+                        eprintln!("Usage: llama-rs chat <MODEL> or llama-rs chat --server <URL>");
                         std::process::exit(1);
                     })
                 });
@@ -785,7 +781,8 @@ fn main() {
                 config.temperature = cli_or_config_f32(temperature, 0.7, config.temperature);
                 config.top_k = cli_or_config(top_k, 40, config.top_k);
                 config.top_p = cli_or_config_f32(top_p, 0.9, config.top_p);
-                config.repeat_penalty = cli_or_config_f32(repeat_penalty, 1.1, config.repeat_penalty);
+                config.repeat_penalty =
+                    cli_or_config_f32(repeat_penalty, 1.1, config.repeat_penalty);
                 config.seed = seed.or(config.seed);
                 config.use_gpu = gpu || config.use_gpu;
                 config.tokenizer_path = tokenizer;
@@ -860,7 +857,13 @@ fn main() {
             #[cfg(not(feature = "rag"))]
             let rag_url: Option<String> = None;
 
-            if let Err(e) = run_server(&model_path, &host, port, cfg.generation.max_context_len, rag_url) {
+            if let Err(e) = run_server(
+                &model_path,
+                &host,
+                port,
+                cfg.generation.max_context_len,
+                rag_url,
+            ) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
@@ -977,21 +980,23 @@ fn main() {
             run_cluster_status(&config);
         }
         #[cfg(feature = "hailo")]
-        Commands::HailoInfo => {
-            match llama_rs::backend::hailo::HailoContext::new() {
-                Ok(ctx) => {
-                    let info = ctx.device_info();
-                    println!("Hailo Devices: {}", info.num_devices);
-                    println!("Library Version: {}", info.library_version);
-                }
-                Err(e) => {
-                    eprintln!("Hailo not available: {}", e);
-                    std::process::exit(1);
-                }
+        Commands::HailoInfo => match llama_rs::backend::hailo::HailoContext::new() {
+            Ok(ctx) => {
+                let info = ctx.device_info();
+                println!("Hailo Devices: {}", info.num_devices);
+                println!("Library Version: {}", info.library_version);
             }
-        }
+            Err(e) => {
+                eprintln!("Hailo not available: {}", e);
+                std::process::exit(1);
+            }
+        },
         #[cfg(feature = "council")]
-        Commands::Council { config, prompt, transcript } => {
+        Commands::Council {
+            config,
+            prompt,
+            transcript,
+        } => {
             if let Err(e) = run_council(&config, prompt.as_deref(), transcript) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
@@ -1140,8 +1145,11 @@ fn run_inference(
         if let Some(arch_str) = gguf.data.get_string("general.architecture") {
             let arch = llama_rs::model::Architecture::from_gguf_str(arch_str);
             if arch.is_encoder_only() {
-                eprintln!("Note: {} is an encoder-only model ({}). Running embeddings instead of text generation.",
-                    model_path.rsplit('/').next().unwrap_or(model_path), arch.as_str());
+                eprintln!(
+                    "Note: {} is an encoder-only model ({}). Running embeddings instead of text generation.",
+                    model_path.rsplit('/').next().unwrap_or(model_path),
+                    arch.as_str()
+                );
                 eprintln!("Use `llama-rs embed` for embedding extraction.\n");
                 let text = prompt.unwrap_or("Hello");
                 return run_embed(model_path, text, "json");
@@ -1735,7 +1743,7 @@ fn run_quantize(
     qtype: &str,
     threads: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use llama_rs::gguf::{quantize_model, GgmlType, QuantizeOptions};
+    use llama_rs::gguf::{GgmlType, QuantizeOptions, quantize_model};
 
     let target_type = match qtype.to_lowercase().as_str() {
         "q4_0" => GgmlType::Q4_0,
@@ -1820,8 +1828,7 @@ fn run_benchmark(
     eprintln!();
 
     // Create inference context
-    let backend: Arc<dyn llama_rs::Backend> =
-        Arc::new(llama_rs::backend::cpu::CpuBackend::new());
+    let backend: Arc<dyn llama_rs::Backend> = Arc::new(llama_rs::backend::cpu::CpuBackend::new());
     let mut ctx = model.create_context(backend.clone());
 
     // Generate dummy prompt tokens
@@ -2849,8 +2856,8 @@ fn run_shard_server(host: &str, port: u16, name: &str, gpu: bool) {
 #[cfg(feature = "distributed")]
 fn run_cluster_status(config_path: &str) {
     use llama_rs::distributed::ClusterConfig;
-    use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
     use llama_rs::distributed::proto::HealthRequest;
+    use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
 
     let config = match ClusterConfig::from_file(config_path) {
         Ok(c) => c,
@@ -2975,8 +2982,8 @@ fn run_council(
         let mut failed = false;
         while let Some(ev) = stream.next().await {
             if transcript {
-                let json = serde_json::to_string(&ev)
-                    .map_err(|e| format!("serialize event: {e}"))?;
+                let json =
+                    serde_json::to_string(&ev).map_err(|e| format!("serialize event: {e}"))?;
                 writeln!(out, "{json}").ok();
             } else if let CouncilEvent::FinalToken { delta } = &ev {
                 write!(out, "{delta}").ok();

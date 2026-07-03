@@ -13,8 +13,7 @@ use crate::sampling::Sampler;
 use crate::tensor::Tensor;
 
 /// Speculative decoding mode
-#[derive(Debug, Clone)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub enum SpeculativeMode {
     /// Use a separate, smaller draft model
     #[default]
@@ -26,7 +25,6 @@ pub enum SpeculativeMode {
         draft_layers: usize,
     },
 }
-
 
 /// Speculative decoding configuration
 #[derive(Debug, Clone)]

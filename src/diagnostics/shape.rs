@@ -107,7 +107,11 @@ enum Node {
 
 fn parse(src: &str) -> Result<Node, DiagnosticError> {
     let tokens = tokenize(src)?;
-    let mut p = Parser { tokens, pos: 0, src };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        src,
+    };
     let node = p.parse_expr()?;
     if p.pos != p.tokens.len() {
         return Err(DiagnosticError::ShapeExprParse {
@@ -159,14 +163,8 @@ impl<'a> Parser<'a> {
             self.bump();
             let divisor = match self.bump() {
                 Some(Token::Integer(n)) if n > 0 => n,
-                Some(Token::Integer(_)) => {
-                    return Err(self.err("division by zero literal"))
-                }
-                _ => {
-                    return Err(self.err(
-                        "`/` must be followed by a positive integer literal",
-                    ))
-                }
+                Some(Token::Integer(_)) => return Err(self.err("division by zero literal")),
+                _ => return Err(self.err("`/` must be followed by a positive integer literal")),
             };
             left = Node::Div(Box::new(left), divisor);
         }
@@ -211,17 +209,16 @@ fn tokenize(src: &str) -> Result<Vec<Token>, DiagnosticError> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            let n: u64 =
-                src[start..i].parse().map_err(|e| DiagnosticError::ShapeExprParse {
+            let n: u64 = src[start..i]
+                .parse()
+                .map_err(|e| DiagnosticError::ShapeExprParse {
                     expr: src.to_string(),
                     message: format!("integer parse: {e}"),
                 })?;
             out.push(Token::Integer(n));
         } else if c == b'_' || c.is_ascii_alphabetic() {
             let start = i;
-            while i < bytes.len()
-                && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric())
-            {
+            while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
                 i += 1;
             }
             out.push(Token::Symbol(src[start..i].to_string()));
@@ -235,28 +232,25 @@ fn tokenize(src: &str) -> Result<Vec<Token>, DiagnosticError> {
     Ok(out)
 }
 
-fn evaluate_ast(
-    node: &Node,
-    src: &str,
-    syms: &SymbolTable,
-) -> Result<u64, DiagnosticError> {
+fn evaluate_ast(node: &Node, src: &str, syms: &SymbolTable) -> Result<u64, DiagnosticError> {
     match node {
         Node::Lit(n) => Ok(*n),
-        Node::Sym(s) => syms.get(s).copied().ok_or_else(|| {
-            DiagnosticError::UnresolvedShapeSymbol {
-                expr: src.to_string(),
-                symbol: s.clone(),
-            }
-        }),
+        Node::Sym(s) => {
+            syms.get(s)
+                .copied()
+                .ok_or_else(|| DiagnosticError::UnresolvedShapeSymbol {
+                    expr: src.to_string(),
+                    symbol: s.clone(),
+                })
+        }
         Node::Mul(a, b) => {
             let av = evaluate_ast(a, src, syms)?;
             let bv = evaluate_ast(b, src, syms)?;
-            av.checked_mul(bv).ok_or_else(|| {
-                DiagnosticError::ShapeExprParse {
+            av.checked_mul(bv)
+                .ok_or_else(|| DiagnosticError::ShapeExprParse {
                     expr: src.to_string(),
                     message: format!("overflow evaluating {av} * {bv}"),
-                }
-            })
+                })
         }
         Node::Div(a, d) => {
             let av = evaluate_ast(a, src, syms)?;
@@ -288,17 +282,15 @@ mod tests {
     #[test]
     fn evaluates_symbol() {
         let e = ShapeExpr::from_str("hidden");
-        assert_eq!(
-            e.evaluate(&syms([("hidden", 4096)])).unwrap(),
-            4096
-        );
+        assert_eq!(e.evaluate(&syms([("hidden", 4096)])).unwrap(), 4096);
     }
 
     #[test]
     fn evaluates_multiplication() {
         let e = ShapeExpr::from_str("n_heads * head_dim");
         assert_eq!(
-            e.evaluate(&syms([("n_heads", 32), ("head_dim", 128)])).unwrap(),
+            e.evaluate(&syms([("n_heads", 32), ("head_dim", 128)]))
+                .unwrap(),
             32 * 128
         );
     }
@@ -306,17 +298,15 @@ mod tests {
     #[test]
     fn evaluates_division_by_literal() {
         let e = ShapeExpr::from_str("vocab / 4");
-        assert_eq!(
-            e.evaluate(&syms([("vocab", 128)])).unwrap(),
-            32
-        );
+        assert_eq!(e.evaluate(&syms([("vocab", 128)])).unwrap(), 32);
     }
 
     #[test]
     fn multiplication_is_left_associative_and_combines_with_division() {
         let e = ShapeExpr::from_str("n_heads * head_dim / 2");
         assert_eq!(
-            e.evaluate(&syms([("n_heads", 32), ("head_dim", 128)])).unwrap(),
+            e.evaluate(&syms([("n_heads", 32), ("head_dim", 128)]))
+                .unwrap(),
             (32 * 128) / 2
         );
     }
@@ -337,7 +327,9 @@ mod tests {
     #[test]
     fn rejects_division_by_non_literal() {
         let e = ShapeExpr::from_str("hidden / n_heads");
-        let err = e.evaluate(&syms([("hidden", 4096), ("n_heads", 32)])).unwrap_err();
+        let err = e
+            .evaluate(&syms([("hidden", 4096), ("n_heads", 32)]))
+            .unwrap_err();
         assert!(matches!(err, DiagnosticError::ShapeExprParse { .. }));
     }
 
@@ -391,7 +383,8 @@ mod tests {
     fn handles_whitespace_gracefully() {
         let e = ShapeExpr::from_str("  n_heads  *  head_dim  ");
         assert_eq!(
-            e.evaluate(&syms([("n_heads", 2), ("head_dim", 4)])).unwrap(),
+            e.evaluate(&syms([("n_heads", 2), ("head_dim", 4)]))
+                .unwrap(),
             8
         );
     }

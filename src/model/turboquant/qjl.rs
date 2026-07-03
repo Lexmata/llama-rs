@@ -6,8 +6,8 @@
 //!
 //! Reference: "Quantized Johnson-Lindenstrauss" (AAAI 2025, arxiv 2406.03482)
 
-use rand::rngs::StdRng;
 use rand::SeedableRng;
+use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 
 /// QJL projector: generates a d×d Gaussian projection matrix on the fly
@@ -122,7 +122,8 @@ impl QjlProjector {
         assert_eq!(projected_query.len(), self.dim);
 
         let coeff = std::f32::consts::FRAC_PI_2.sqrt() / (self.dim as f32);
-        let sum = crate::backend::cpu::simd::dot_with_sign_bits_fast(projected_query, key_bits, self.dim);
+        let sum =
+            crate::backend::cpu::simd::dot_with_sign_bits_fast(projected_query, key_bits, self.dim);
         coeff * key_norm * sum
     }
 
@@ -157,7 +158,11 @@ pub fn dot_with_sign_bits(values: &[f32], bits: &[u64], count: usize) -> f32 {
     for (word_idx, &word) in bits.iter().enumerate().take(full_words) {
         let base = word_idx * 64;
         for bit in 0..64 {
-            let sign = if (word >> bit) & 1 == 1 { 1.0f32 } else { -1.0f32 };
+            let sign = if (word >> bit) & 1 == 1 {
+                1.0f32
+            } else {
+                -1.0f32
+            };
             sum += values[base + bit] * sign;
         }
     }
@@ -166,7 +171,11 @@ pub fn dot_with_sign_bits(values: &[f32], bits: &[u64], count: usize) -> f32 {
         let word = bits[full_words];
         let base = full_words * 64;
         for bit in 0..remainder {
-            let sign = if (word >> bit) & 1 == 1 { 1.0f32 } else { -1.0f32 };
+            let sign = if (word >> bit) & 1 == 1 {
+                1.0f32
+            } else {
+                -1.0f32
+            };
             sum += values[base + bit] * sign;
         }
     }

@@ -59,8 +59,8 @@ impl SafeTensorsDtype {
 pub struct SafeTensorInfo {
     pub dtype: SafeTensorsDtype,
     pub shape: Vec<usize>,
-    pub data_start: usize,  // byte offset relative to data section start
-    pub data_end: usize,    // byte offset relative to data section start
+    pub data_start: usize, // byte offset relative to data section start
+    pub data_end: usize,   // byte offset relative to data section start
 }
 
 impl SafeTensorInfo {
@@ -77,7 +77,7 @@ impl SafeTensorInfo {
 pub struct SafeTensorsFile {
     mmap: Mmap,
     tensors: HashMap<String, SafeTensorInfo>,
-    data_offset: usize,  // = 8 + header_size
+    data_offset: usize, // = 8 + header_size
 }
 
 impl SafeTensorsFile {
@@ -123,21 +123,15 @@ impl SafeTensorsFile {
             })?;
 
             // Parse dtype
-            let dtype_str = obj
-                .get("dtype")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    SafeTensorsError::InvalidFormat(format!("Missing dtype for tensor {}", name))
-                })?;
+            let dtype_str = obj.get("dtype").and_then(|v| v.as_str()).ok_or_else(|| {
+                SafeTensorsError::InvalidFormat(format!("Missing dtype for tensor {}", name))
+            })?;
             let dtype = SafeTensorsDtype::from_str(dtype_str)?;
 
             // Parse shape
-            let shape_array = obj
-                .get("shape")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    SafeTensorsError::InvalidFormat(format!("Missing shape for tensor {}", name))
-                })?;
+            let shape_array = obj.get("shape").and_then(|v| v.as_array()).ok_or_else(|| {
+                SafeTensorsError::InvalidFormat(format!("Missing shape for tensor {}", name))
+            })?;
             let shape: Vec<usize> = shape_array
                 .iter()
                 .map(|v| {
@@ -172,10 +166,7 @@ impl SafeTensorsFile {
             }
 
             let data_start = data_offsets[0].as_u64().ok_or_else(|| {
-                SafeTensorsError::InvalidFormat(format!(
-                    "Invalid data_start for tensor {}",
-                    name
-                ))
+                SafeTensorsError::InvalidFormat(format!("Invalid data_start for tensor {}", name))
             })? as usize;
 
             let data_end = data_offsets[1].as_u64().ok_or_else(|| {
@@ -232,7 +223,7 @@ impl SafeTensorsFile {
 /// Manages a sharded SafeTensors model
 pub struct ShardedSafeTensors {
     shards: Vec<SafeTensorsFile>,
-    tensor_to_shard: HashMap<String, usize>,  // tensor name -> shard index
+    tensor_to_shard: HashMap<String, usize>, // tensor name -> shard index
 }
 
 impl ShardedSafeTensors {
@@ -358,8 +349,7 @@ pub fn bf16_to_f32(data: &[u8]) -> Vec<f32> {
 /// Convert F16 bytes to F32 vec
 pub fn f16_to_f32(data: &[u8]) -> Vec<f32> {
     let f16s: &[u16] = bytemuck::cast_slice(data);
-    f16s
-        .iter()
+    f16s.iter()
         .map(|&bits| half::f16::from_bits(bits).to_f32())
         .collect()
 }
@@ -372,16 +362,46 @@ mod tests {
 
     #[test]
     fn test_dtype_from_str() {
-        assert_eq!(SafeTensorsDtype::from_str("F32").unwrap(), SafeTensorsDtype::F32);
-        assert_eq!(SafeTensorsDtype::from_str("F16").unwrap(), SafeTensorsDtype::F16);
-        assert_eq!(SafeTensorsDtype::from_str("BF16").unwrap(), SafeTensorsDtype::BF16);
-        assert_eq!(SafeTensorsDtype::from_str("F64").unwrap(), SafeTensorsDtype::F64);
-        assert_eq!(SafeTensorsDtype::from_str("I8").unwrap(), SafeTensorsDtype::I8);
-        assert_eq!(SafeTensorsDtype::from_str("I16").unwrap(), SafeTensorsDtype::I16);
-        assert_eq!(SafeTensorsDtype::from_str("I32").unwrap(), SafeTensorsDtype::I32);
-        assert_eq!(SafeTensorsDtype::from_str("I64").unwrap(), SafeTensorsDtype::I64);
-        assert_eq!(SafeTensorsDtype::from_str("U8").unwrap(), SafeTensorsDtype::U8);
-        assert_eq!(SafeTensorsDtype::from_str("BOOL").unwrap(), SafeTensorsDtype::Bool);
+        assert_eq!(
+            SafeTensorsDtype::from_str("F32").unwrap(),
+            SafeTensorsDtype::F32
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("F16").unwrap(),
+            SafeTensorsDtype::F16
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("BF16").unwrap(),
+            SafeTensorsDtype::BF16
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("F64").unwrap(),
+            SafeTensorsDtype::F64
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("I8").unwrap(),
+            SafeTensorsDtype::I8
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("I16").unwrap(),
+            SafeTensorsDtype::I16
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("I32").unwrap(),
+            SafeTensorsDtype::I32
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("I64").unwrap(),
+            SafeTensorsDtype::I64
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("U8").unwrap(),
+            SafeTensorsDtype::U8
+        );
+        assert_eq!(
+            SafeTensorsDtype::from_str("BOOL").unwrap(),
+            SafeTensorsDtype::Bool
+        );
         assert!(SafeTensorsDtype::from_str("INVALID").is_err());
     }
 
@@ -396,14 +416,8 @@ mod tests {
         let tensor1_data: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let tensor2_data: Vec<f32> = vec![10.0, 20.0, 30.0, 40.0];
 
-        let tensor1_bytes: Vec<u8> = tensor1_data
-            .iter()
-            .flat_map(|f| f.to_le_bytes())
-            .collect();
-        let tensor2_bytes: Vec<u8> = tensor2_data
-            .iter()
-            .flat_map(|f| f.to_le_bytes())
-            .collect();
+        let tensor1_bytes: Vec<u8> = tensor1_data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let tensor2_bytes: Vec<u8> = tensor2_data.iter().flat_map(|f| f.to_le_bytes()).collect();
 
         // Build JSON header
         let header_json = serde_json::json!({
@@ -424,7 +438,9 @@ mod tests {
         let header_bytes = header_str.as_bytes();
 
         // Write file: 8-byte header size, JSON header, tensor data
-        tmpfile.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        tmpfile
+            .write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
         tmpfile.write_all(header_bytes).unwrap();
         tmpfile.write_all(&tensor1_bytes).unwrap();
         tmpfile.write_all(&tensor2_bytes).unwrap();
@@ -514,7 +530,9 @@ mod tests {
         let header_str = serde_json::to_string(&header_json).unwrap();
         let header_bytes = header_str.as_bytes();
 
-        tmpfile.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        tmpfile
+            .write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
         tmpfile.write_all(header_bytes).unwrap();
         tmpfile.write_all(&[0u8; 8]).unwrap(); // dummy data
         tmpfile.flush().unwrap();

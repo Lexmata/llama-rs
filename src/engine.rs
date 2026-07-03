@@ -517,14 +517,16 @@ impl Engine {
 
         // Clamp context length if configured
         if let Some(cap) = config.max_context_len
-            && cap > 0 && cap < loader.config().max_seq_len {
-                tracing::info!(
-                    "Capping context length from {} to {}",
-                    loader.config().max_seq_len,
-                    cap
-                );
-                loader.config_mut().max_seq_len = cap;
-            }
+            && cap > 0
+            && cap < loader.config().max_seq_len
+        {
+            tracing::info!(
+                "Capping context length from {} to {}",
+                loader.config().max_seq_len,
+                cap
+            );
+            loader.config_mut().max_seq_len = cap;
+        }
 
         let model_config = loader.config().clone();
         let architecture = loader.architecture();
@@ -559,12 +561,10 @@ impl Engine {
         .unwrap_or_else(|| {
             // Read model_type from config.json for fallback detection
             let config_path = dir.join("config.json");
-            let model_type = std::fs::read_to_string(&config_path)
-                .ok()
-                .and_then(|s| {
-                    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
-                    v.get("model_type")?.as_str().map(|s| s.to_string())
-                });
+            let model_type = std::fs::read_to_string(&config_path).ok().and_then(|s| {
+                let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+                v.get("model_type")?.as_str().map(|s| s.to_string())
+            });
             ChatTemplate::detect_from_model_type(model_type.as_deref())
         });
         tracing::info!("Chat template: {:?}", chat_template);
@@ -729,11 +729,8 @@ impl Engine {
                         tracing::info!(
                             "Using full GPU inference (attention + DeltaNet + MoE all on CUDA)"
                         );
-                        let wrapper = crate::backend::GpuModelWrapper::new(
-                            gpu,
-                            config.clone(),
-                            architecture,
-                        );
+                        let wrapper =
+                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
                         return (
                             Arc::new(crate::backend::cpu::CpuBackend::new()),
                             Box::new(wrapper),
@@ -741,7 +738,9 @@ impl Engine {
                     }
                     Err(e) => {
                         eprintln!("Error: CUDA GPU inference init failed: {}", e);
-                        eprintln!("The model was consumed during init. Please restart without --gpu.");
+                        eprintln!(
+                            "The model was consumed during init. Please restart without --gpu."
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -760,11 +759,8 @@ impl Engine {
                 ) {
                     Ok(gpu) => {
                         tracing::info!("Using full GPU inference on Vulkan");
-                        let wrapper = crate::backend::GpuModelWrapper::new(
-                            gpu,
-                            config.clone(),
-                            architecture,
-                        );
+                        let wrapper =
+                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
                         return (
                             Arc::new(crate::backend::cpu::CpuBackend::new()),
                             Box::new(wrapper),
@@ -772,7 +768,9 @@ impl Engine {
                     }
                     Err(e) => {
                         eprintln!("Error: Vulkan GPU inference init failed: {}", e);
-                        eprintln!("The model was consumed during init. Please restart without --gpu.");
+                        eprintln!(
+                            "The model was consumed during init. Please restart without --gpu."
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -791,11 +789,8 @@ impl Engine {
                 ) {
                     Ok(gpu) => {
                         tracing::info!("Using full GPU inference on Metal");
-                        let wrapper = crate::backend::GpuModelWrapper::new(
-                            gpu,
-                            config.clone(),
-                            architecture,
-                        );
+                        let wrapper =
+                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
                         return (
                             Arc::new(crate::backend::cpu::CpuBackend::new()),
                             Box::new(wrapper),
@@ -803,7 +798,9 @@ impl Engine {
                     }
                     Err(e) => {
                         eprintln!("Error: Metal GPU inference init failed: {}", e);
-                        eprintln!("The model was consumed during init. Please restart without --gpu.");
+                        eprintln!(
+                            "The model was consumed during init. Please restart without --gpu."
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -822,11 +819,8 @@ impl Engine {
                 ) {
                     Ok(gpu) => {
                         tracing::info!("Using full GPU inference on DX12");
-                        let wrapper = crate::backend::GpuModelWrapper::new(
-                            gpu,
-                            config.clone(),
-                            architecture,
-                        );
+                        let wrapper =
+                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
                         return (
                             Arc::new(crate::backend::cpu::CpuBackend::new()),
                             Box::new(wrapper),
@@ -834,7 +828,9 @@ impl Engine {
                     }
                     Err(e) => {
                         eprintln!("Error: DX12 GPU inference init failed: {}", e);
-                        eprintln!("The model was consumed during init. Please restart without --gpu.");
+                        eprintln!(
+                            "The model was consumed during init. Please restart without --gpu."
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -867,7 +863,9 @@ impl Engine {
                         }
                         Err(e) => {
                             eprintln!("Error: Hailo inference init failed: {}", e);
-                            eprintln!("The model was consumed during init. Please restart without --hailo.");
+                            eprintln!(
+                                "The model was consumed during init. Please restart without --hailo."
+                            );
                             std::process::exit(1);
                         }
                     }
@@ -1137,7 +1135,11 @@ impl<'a> GenerationStream<'a> {
             .encode(&formatted, engine.add_bos)
             .unwrap_or_default();
         if std::env::var("LLAMA_DEBUG").is_ok() {
-            eprintln!("[DEBUG] encoded {} tokens: {:?}", tokens.len(), &tokens[..tokens.len().min(50)]);
+            eprintln!(
+                "[DEBUG] encoded {} tokens: {:?}",
+                tokens.len(),
+                &tokens[..tokens.len().min(50)]
+            );
             for (i, &tid) in tokens.iter().enumerate() {
                 if let Some(s) = engine.tokenizer.get_token(tid) {
                     eprintln!("[DEBUG]   token[{}] = {} -> {:?}", i, tid, s);
@@ -1198,10 +1200,18 @@ impl<'a> Iterator for GenerationStream<'a> {
             let step = self.tokens.len();
             eprint!("[LOGIT] step={} top5:", step);
             for (id, score) in indexed.iter().take(5) {
-                let tok_str = self.engine.tokenizer.get_token(*id as u32).unwrap_or_default();
+                let tok_str = self
+                    .engine
+                    .tokenizer
+                    .get_token(*id as u32)
+                    .unwrap_or_default();
                 eprint!(" {}({:.2})={:?}", id, score, tok_str);
             }
-            let chosen_str = self.engine.tokenizer.get_token(next_token).unwrap_or_default();
+            let chosen_str = self
+                .engine
+                .tokenizer
+                .get_token(next_token)
+                .unwrap_or_default();
             eprintln!(" → chosen={}({:?})", next_token, chosen_str);
         }
 
@@ -1232,10 +1242,11 @@ impl<'a> Iterator for GenerationStream<'a> {
                     if combined.contains(pattern) {
                         self.done = true;
                         if let Some(idx) = combined.find(pattern)
-                            && idx > self.accumulated.len() {
-                                let before = &combined[self.accumulated.len()..idx];
-                                return Some(Ok(before.to_string()));
-                            }
+                            && idx > self.accumulated.len()
+                        {
+                            let before = &combined[self.accumulated.len()..idx];
+                            return Some(Ok(before.to_string()));
+                        }
                         return None;
                     }
                 }
@@ -1338,7 +1349,9 @@ impl ChatEngine {
         }
 
         let prefill_logits = self.engine.model.forward(&new_tokens, &mut self.ctx)?;
-        let first_token = self.sampler.sample(&prefill_logits, &self.conversation_tokens);
+        let first_token = self
+            .sampler
+            .sample(&prefill_logits, &self.conversation_tokens);
 
         if first_token == eos_id {
             self.is_first_turn = false;
@@ -1399,11 +1412,7 @@ impl ChatEngine {
     ///
     /// This is useful for forcing the model to start with a particular token
     /// sequence (e.g. `{` for JSON output).
-    pub fn chat_with_prefix(
-        &mut self,
-        message: &str,
-        prefix: &str,
-    ) -> Result<String, EngineError> {
+    pub fn chat_with_prefix(&mut self, message: &str, prefix: &str) -> Result<String, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
 
         let formatted = if self.is_first_turn {
@@ -1417,10 +1426,10 @@ impl ChatEngine {
         // Append prefix to the formatted prompt so it becomes part of the prefill
         let formatted_with_prefix = format!("{}{}", formatted, prefix);
 
-        let new_tokens = self
-            .engine
-            .tokenizer
-            .encode(&formatted_with_prefix, self.is_first_turn && self.engine.add_bos)?;
+        let new_tokens = self.engine.tokenizer.encode(
+            &formatted_with_prefix,
+            self.is_first_turn && self.engine.add_bos,
+        )?;
 
         self.ensure_context_space(new_tokens.len(), max_tokens);
         self.conversation_tokens.extend(&new_tokens);
@@ -1434,7 +1443,9 @@ impl ChatEngine {
         }
 
         let prefill_logits = self.engine.model.forward(&new_tokens, &mut self.ctx)?;
-        let first_token = self.sampler.sample(&prefill_logits, &self.conversation_tokens);
+        let first_token = self
+            .sampler
+            .sample(&prefill_logits, &self.conversation_tokens);
 
         if first_token == eos_id {
             self.is_first_turn = false;

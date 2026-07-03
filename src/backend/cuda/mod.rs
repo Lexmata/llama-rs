@@ -242,7 +242,6 @@ fn launch_config_1d(n: usize, block_size: usize) -> LaunchConfig {
     }
 }
 
-
 #[cfg(feature = "cuda")]
 impl Backend for CudaBackend {
     fn name(&self) -> &str {
@@ -592,24 +591,54 @@ impl Backend for CudaBackend {
                     let config = launch_config_1d(n_out, 256);
                     match qw.dtype {
                         DType::Q4K => crate::launch_kernel!(
-                            self.stream, self.kernels.vec_mat_q4k, config,
-                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                            self.stream,
+                            self.kernels.vec_mat_q4k,
+                            config,
+                            &qw.data,
+                            &a_gpu,
+                            &mut out_gpu,
+                            &(k as i32),
+                            &(n_out as i32)
                         ),
                         DType::Q6K => crate::launch_kernel!(
-                            self.stream, self.kernels.vec_mat_q6k, config,
-                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                            self.stream,
+                            self.kernels.vec_mat_q6k,
+                            config,
+                            &qw.data,
+                            &a_gpu,
+                            &mut out_gpu,
+                            &(k as i32),
+                            &(n_out as i32)
                         ),
                         DType::Q5K => crate::launch_kernel!(
-                            self.stream, self.kernels.vec_mat_q5k, config,
-                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                            self.stream,
+                            self.kernels.vec_mat_q5k,
+                            config,
+                            &qw.data,
+                            &a_gpu,
+                            &mut out_gpu,
+                            &(k as i32),
+                            &(n_out as i32)
                         ),
                         DType::Q4_0 => crate::launch_kernel!(
-                            self.stream, self.kernels.vec_mat_q4_0, config,
-                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                            self.stream,
+                            self.kernels.vec_mat_q4_0,
+                            config,
+                            &qw.data,
+                            &a_gpu,
+                            &mut out_gpu,
+                            &(k as i32),
+                            &(n_out as i32)
                         ),
                         DType::Q8_0 => crate::launch_kernel!(
-                            self.stream, self.kernels.vec_mat_q8_0, config,
-                            &qw.data, &a_gpu, &mut out_gpu, &(k as i32), &(n_out as i32)
+                            self.stream,
+                            self.kernels.vec_mat_q8_0,
+                            config,
+                            &qw.data,
+                            &a_gpu,
+                            &mut out_gpu,
+                            &(k as i32),
+                            &(n_out as i32)
                         ),
                         _ => {
                             self.cpu_fallbacks
@@ -659,9 +688,7 @@ impl Backend for CudaBackend {
                         &(k as i32),
                         &(n_out as i32)
                     )
-                    .map_err(|e| {
-                        BackendError::OperationFailed(format!("vec_mat kernel: {}", e))
-                    })?;
+                    .map_err(|e| BackendError::OperationFailed(format!("vec_mat kernel: {}", e)))?;
 
                     let result = self.from_device(&out_gpu)?;
                     out_data.copy_from_slice(&result);
