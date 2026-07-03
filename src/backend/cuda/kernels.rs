@@ -1216,6 +1216,36 @@ __global__ void mamba2_recurrent(
     }
 }
 
+// ============================================================================
+// Mamba2: Per-group RMS normalization
+// ============================================================================
+//
+// Normalizes each contiguous group of d_inner/n_groups channels with its own
+// RMS statistic (mamba2 stores ssm_norm as [d_inner/g, g]). One block per
+// group, single thread (group sizes are ~1-8k, launched once per token).
+__global__ void mamba2_group_norm(
+    const float* y,
+    const float* norm_w,
+    float* out,
+    int group_size,
+    float eps
+) {
+    int g = blockIdx.x;
+    if (threadIdx.x != 0) return;
+
+    const float* yg = y + g * group_size;
+    float* og = out + g * group_size;
+
+    float ss = 0.0f;
+    for (int i = 0; i < group_size; i++) {
+        ss += yg[i] * yg[i];
+    }
+    float inv_rms = rsqrtf(ss / (float)group_size + eps);
+    for (int i = 0; i < group_size; i++) {
+        og[i] = yg[i] * inv_rms * norm_w[g * group_size + i];
+    }
+}
+
 // Per-head RMS normalization for QK norm (Qwen3)
 // data: [num_heads * kl] in-place
 // norm_weight: [norm_dim]
@@ -1880,6 +1910,7 @@ pub struct CudaKernels {
     // Mamba2
     pub mamba2_conv1d_silu: CudaFunction,
     pub mamba2_recurrent: CudaFunction,
+    pub mamba2_group_norm: CudaFunction,
 
     // MoE accumulation
     pub scaled_add_f32: CudaFunction,
@@ -1969,6 +2000,7 @@ impl CudaKernels {
             deltanet_recurrent: load("deltanet_recurrent")?,
             mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
             mamba2_recurrent: load("mamba2_recurrent")?,
+            mamba2_group_norm: load("mamba2_group_norm")?,
         })
     }
 }

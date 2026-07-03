@@ -2010,22 +2010,33 @@ impl GpuOnlyInference {
             .map_err(|e| BackendError::OperationFailed(format!("mamba2_recurrent: {}", e)))?;
         }
 
-        // 5. Gated RMSNorm over d_inner (cross-head reduction, existing kernel)
+        // 5. Gated RMSNorm with per-group statistics (ssm_norm is [d_inner/g, g])
         let m2_y_normed = self
             .m2_y_normed
             .as_mut()
             .ok_or_else(|| BackendError::OperationFailed("No Mamba2 y_normed buffer".into()))?;
-        norm_gpu(
-            &self.kernels,
-            &self.weights,
-            &self.stream,
-            d_inner,
-            self.config.norm_eps,
-            &format!("{}.ssm_norm.weight", prefix),
-            &format!("{}.ssm_norm.bias", prefix),
-            m2_y as &CudaSlice<f32>,
-            m2_y_normed,
-        )?;
+        let norm_w = self
+            .weights
+            .get(&format!("{}.ssm_norm.weight", prefix))
+            .ok_or_else(|| BackendError::OperationFailed("Missing ssm_norm.weight".into()))?;
+        {
+            let config = LaunchConfig {
+                grid_dim: (m2_cfg.n_groups as u32, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.mamba2_group_norm,
+                config,
+                &*m2_y,
+                &norm_w.data,
+                &mut *m2_y_normed,
+                &((d_inner / m2_cfg.n_groups) as i32),
+                &self.config.norm_eps
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("mamba2_group_norm: {}", e)))?;
+        }
 
         // 6. out_proj on GPU → hidden_norm (scratch, matching other paths)
         linear_gpu(

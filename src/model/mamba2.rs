@@ -182,13 +182,26 @@ impl Mamba2Layer {
             }
         }
 
-        // 5. Gated norm: rmsnorm(y * silu(z))
+        // 5. Gated norm: rmsnorm(y * silu(z)) with PER-GROUP statistics.
+        // The GGUF stores ssm_norm as [d_inner/g, g]; each group of
+        // d_inner/n_groups channels is normalized independently (matches the
+        // grouped weight layout; groups are contiguous channel ranges since
+        // heads within a group are contiguous).
         for (yi, &zi) in y.iter_mut().zip(z.iter()) {
             *yi *= silu(zi);
         }
-        let y_gated = Tensor::from_f32(&y, vec![d_inner])?;
-        let mut y_normed = Tensor::zeros(vec![d_inner], DType::F32);
-        self.ssm_norm.forward(&y_gated, &mut y_normed, backend)?;
+        let norm_w = self.ssm_norm.weight.as_f32()?;
+        let eps = self.ssm_norm.eps;
+        let norm_group = d_inner / cfg.n_groups;
+        for gi in 0..cfg.n_groups {
+            let seg = &mut y[gi * norm_group..(gi + 1) * norm_group];
+            let ss: f32 = seg.iter().map(|&v| v * v).sum();
+            let inv_rms = 1.0 / (ss / norm_group as f32 + eps).sqrt();
+            for (k, v) in seg.iter_mut().enumerate() {
+                *v *= inv_rms * norm_w[gi * norm_group + k];
+            }
+        }
+        let y_normed = Tensor::from_f32(&y, vec![d_inner])?;
 
         // 6. Output projection
         let mut result = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -343,6 +356,109 @@ mod tests {
             assert!(
                 (g - e).abs() < 1e-4,
                 "token2 out[{i}]: got {g}, expected {e}"
+            );
+        }
+    }
+
+    /// Multi-group (n_groups=2) forward: exercises grouped B/C selection in
+    /// the scan AND per-group RMS statistics in the gated norm (real g>1
+    /// checkpoints like Codestral Mamba store ssm_norm as [d_inner/g, g]).
+    /// Reference values from the independent scratch implementation.
+    #[test]
+    fn test_mamba2_forward_two_groups_hand_computed() {
+        let cfg = Mamba2Config {
+            d_inner: 4,
+            d_state: 2,
+            n_heads: 2,
+            head_dim: 2,
+            n_groups: 2,
+            conv_kernel: 2,
+        };
+        let conv_ch = cfg.conv_channels(); // 12
+        let proj_len = 2 * cfg.d_inner + 2 * cfg.n_groups * cfg.d_state + cfg.n_heads; // 18
+
+        // [z(4), x(4), B(2 groups * 2), C(2*2), dt(2)]
+        let t1: [f32; 18] = [
+            1.0, -0.5, 2.0, 0.3, // z
+            0.4, -0.2, 0.8, 1.2, // x
+            0.5, -0.3, 0.2, 0.9, // B (g0, g1)
+            0.7, 0.2, -0.4, 0.6, // C (g0, g1)
+            0.1, -0.4, // dt
+        ];
+        let t2: [f32; 18] = [
+            -0.2, 0.6, 0.1, -1.0, // z
+            1.0, 0.3, -0.5, 0.7, // x
+            -0.1, 0.8, 0.4, -0.7, // B
+            0.4, -0.6, 0.8, 0.1, // C
+            0.5, 0.0, // dt
+        ];
+        let mut in_w = vec![0.0f32; 4 * proj_len];
+        for j in 0..proj_len {
+            in_w[j * 4] = t1[j];
+            in_w[1 + j * 4] = t2[j];
+        }
+
+        let mut conv_w = vec![0.0f32; 2 * conv_ch];
+        for ch in 0..conv_ch {
+            conv_w[ch * 2] = 0.2 + 0.05 * ch as f32;
+            conv_w[ch * 2 + 1] = 1.0 - 0.03 * ch as f32;
+        }
+        let conv_bias: Vec<f32> = (0..conv_ch).map(|ch| 0.01 * ch as f32).collect();
+
+        let mut out_w = vec![0.0f32; 16];
+        for i in 0..4 {
+            for j in 0..4 {
+                out_w[i + j * 4] = 0.1 + if i == j { 0.5 } else { 0.0 };
+            }
+        }
+
+        let layer = Mamba2Layer {
+            ssm_in: Linear::new(Tensor::from_f32(&in_w, vec![4, proj_len]).unwrap(), None).unwrap(),
+            ssm_conv1d_weight: Tensor::from_f32(&conv_w, vec![2, conv_ch]).unwrap(),
+            ssm_conv1d_bias: Some(Tensor::from_f32(&conv_bias, vec![conv_ch]).unwrap()),
+            ssm_dt_bias: Tensor::from_f32(&[0.15, -0.1], vec![2]).unwrap(),
+            ssm_a: Tensor::from_f32(&[-1.0, -0.5], vec![2]).unwrap(),
+            ssm_d: Some(Tensor::from_f32(&[0.3, 0.7], vec![2]).unwrap()),
+            ssm_norm: RMSNorm::new(
+                Tensor::from_f32(&[1.1, 0.9, 1.0, 1.2], vec![4]).unwrap(),
+                1e-5,
+            )
+            .unwrap(),
+            ssm_out: Linear::new(Tensor::from_f32(&out_w, vec![4, 4]).unwrap(), None).unwrap(),
+            config: cfg.clone(),
+        };
+        let backend = CpuBackend::new();
+        let mut state = Mamba2State::new(&cfg);
+
+        let x1 = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap();
+        let got1 = layer.forward(&x1, &mut state, &backend).unwrap();
+        let expected1 = [1.105014f32, 0.388986, 1.030558, 0.463455];
+        for (i, (&g, &e)) in got1
+            .as_f32()
+            .unwrap()
+            .iter()
+            .zip(expected1.iter())
+            .enumerate()
+        {
+            assert!(
+                (g - e).abs() < 1e-4,
+                "g2 token1 out[{i}]: got {g}, expected {e}"
+            );
+        }
+
+        let x2 = Tensor::from_f32(&[0.0, 1.0, 0.0, 0.0], vec![4]).unwrap();
+        let got2 = layer.forward(&x2, &mut state, &backend).unwrap();
+        let expected2 = [-0.874329f32, 0.112278, -0.235927, -1.079029];
+        for (i, (&g, &e)) in got2
+            .as_f32()
+            .unwrap()
+            .iter()
+            .zip(expected2.iter())
+            .enumerate()
+        {
+            assert!(
+                (g - e).abs() < 1e-4,
+                "g2 token2 out[{i}]: got {g}, expected {e}"
             );
         }
     }
