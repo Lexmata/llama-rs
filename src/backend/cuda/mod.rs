@@ -38,10 +38,12 @@ macro_rules! launch_kernel {
         $b.arg(arg);
         $crate::launch_kernel!(@push $b, $cfg, $($rest,)*)
     }};
-    // Base case: no more arguments — launch.
-    (@push $b:ident, $cfg:expr,) => {
-        unsafe { $b.launch($cfg) }.map(|_| ())
-    };
+    // Base case: no more arguments — launch. The config is bound outside the
+    // unsafe block so caller expressions never expand inside it.
+    (@push $b:ident, $cfg:expr,) => {{
+        let cfg = $cfg;
+        unsafe { $b.launch(cfg) }.map(|_| ())
+    }};
 }
 
 #[cfg(feature = "cuda")]
@@ -203,7 +205,7 @@ impl CudaBackend {
 
     /// Copy data back from GPU
     #[cfg(feature = "cuda")]
-    fn from_device(&self, slice: &CudaSlice<f32>) -> Result<Vec<f32>, BackendError> {
+    fn device_to_host(&self, slice: &CudaSlice<f32>) -> Result<Vec<f32>, BackendError> {
         self.stream
             .clone_dtoh(slice)
             .map_err(|e| BackendError::OperationFailed(format!("GPU read failed: {}", e)))
@@ -234,7 +236,7 @@ impl Default for CudaBackend {
 /// Helper function to create a 1D launch configuration
 #[cfg(feature = "cuda")]
 fn launch_config_1d(n: usize, block_size: usize) -> LaunchConfig {
-    let grid_size = (n + block_size - 1) / block_size;
+    let grid_size = n.div_ceil(block_size);
     LaunchConfig {
         grid_dim: (grid_size as u32, 1, 1),
         block_dim: (block_size as u32, 1, 1),
@@ -285,7 +287,7 @@ impl Backend for CudaBackend {
         .map_err(|e| BackendError::OperationFailed(format!("add kernel failed: {}", e)))?;
 
         // Copy back
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -313,7 +315,7 @@ impl Backend for CudaBackend {
         )
         .map_err(|e| BackendError::OperationFailed(format!("mul kernel failed: {}", e)))?;
 
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -339,7 +341,7 @@ impl Backend for CudaBackend {
         )
         .map_err(|e| BackendError::OperationFailed(format!("scale kernel failed: {}", e)))?;
 
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -364,7 +366,7 @@ impl Backend for CudaBackend {
         )
         .map_err(|e| BackendError::OperationFailed(format!("silu kernel failed: {}", e)))?;
 
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -389,7 +391,7 @@ impl Backend for CudaBackend {
         )
         .map_err(|e| BackendError::OperationFailed(format!("gelu kernel failed: {}", e)))?;
 
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -425,7 +427,7 @@ impl Backend for CudaBackend {
             BackendError::OperationFailed(format!("softmax_fused kernel failed: {}", e))
         })?;
 
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -470,7 +472,7 @@ impl Backend for CudaBackend {
             BackendError::OperationFailed(format!("rms_norm_fused kernel failed: {}", e))
         })?;
 
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -487,40 +489,37 @@ impl Backend for CudaBackend {
 
     fn vec_mat(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
         // Check if we have pre-uploaded GPU weights for this tensor
-        if let Some(ref gpu_weights) = self.gpu_weights {
-            if let Some(weight_name) = b.name() {
-                if let Some(gpu_weight) = gpu_weights.get(weight_name) {
-                    // GPU-accelerated path: weight is already on GPU
-                    let a_data = a.as_f32()?;
-                    let out_data = out.as_f32_mut()?;
+        if let Some(ref gpu_weights) = self.gpu_weights
+            && let Some(weight_name) = b.name()
+            && let Some(gpu_weight) = gpu_weights.get(weight_name)
+        {
+            // GPU-accelerated path: weight is already on GPU
+            let a_data = a.as_f32()?;
+            let out_data = out.as_f32_mut()?;
 
-                    let k = gpu_weight.shape[0];
-                    let n_out = gpu_weight.shape[1];
+            let k = gpu_weight.shape[0];
+            let n_out = gpu_weight.shape[1];
 
-                    let a_gpu = self.to_device(a_data)?;
-                    let mut out_gpu = self.alloc_gpu(n_out)?;
+            let a_gpu = self.to_device(a_data)?;
+            let mut out_gpu = self.alloc_gpu(n_out)?;
 
-                    let config = launch_config_1d(n_out, 256);
-                    crate::launch_kernel!(
-                        self.stream,
-                        self.kernels.vec_mat_f32,
-                        config,
-                        &a_gpu,
-                        &gpu_weight.data,
-                        &mut out_gpu,
-                        &(k as i32),
-                        &(n_out as i32)
-                    )
-                    .map_err(|e| {
-                        BackendError::OperationFailed(format!("vec_mat kernel failed: {}", e))
-                    })?;
+            let config = launch_config_1d(n_out, 256);
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.vec_mat_f32,
+                config,
+                &a_gpu,
+                &gpu_weight.data,
+                &mut out_gpu,
+                &(k as i32),
+                &(n_out as i32)
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("vec_mat kernel failed: {}", e)))?;
 
-                    let result = self.from_device(&out_gpu)?;
-                    out_data.copy_from_slice(&result);
+            let result = self.device_to_host(&out_gpu)?;
+            out_data.copy_from_slice(&result);
 
-                    return Ok(());
-                }
-            }
+            return Ok(());
         }
 
         // Standard path: upload weight from CPU each time
@@ -549,7 +548,7 @@ impl Backend for CudaBackend {
         )
         .map_err(|e| BackendError::OperationFailed(format!("vec_mat kernel failed: {}", e)))?;
 
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -564,136 +563,134 @@ impl Backend for CudaBackend {
     }
 
     fn vec_mat_q(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
-        if let Some(ref gpu_weights) = self.gpu_weights {
-            if let Some(weight_name) = b.name() {
-                // Try quantized GPU weight first (most MoE expert weights)
-                if let Some(qw) = gpu_weights.get_quantized(weight_name) {
-                    self.gpu_hits
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ref gpu_weights) = self.gpu_weights
+            && let Some(weight_name) = b.name()
+        {
+            // Try quantized GPU weight first (most MoE expert weights)
+            if let Some(qw) = gpu_weights.get_quantized(weight_name) {
+                self.gpu_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                    let a_data = a.as_f32()?;
-                    let out_data = out.as_f32_mut()?;
+                let a_data = a.as_f32()?;
+                let out_data = out.as_f32_mut()?;
 
-                    let k = qw.shape[0];
-                    let n_out = if qw.shape.len() >= 2 { qw.shape[1] } else { 1 };
+                let k = qw.shape[0];
+                let n_out = if qw.shape.len() >= 2 { qw.shape[1] } else { 1 };
 
-                    if a_data.len() != k {
-                        return Err(BackendError::OperationFailed(format!(
-                            "vec_mat_q (GPU quant) dim mismatch: expected {}, got {}",
-                            k,
-                            a_data.len()
-                        )));
-                    }
-
-                    let a_gpu = self.to_device(a_data)?;
-                    let mut out_gpu = self.alloc_gpu(n_out)?;
-
-                    let config = launch_config_1d(n_out, 256);
-                    match qw.dtype {
-                        DType::Q4K => crate::launch_kernel!(
-                            self.stream,
-                            self.kernels.vec_mat_q4k,
-                            config,
-                            &qw.data,
-                            &a_gpu,
-                            &mut out_gpu,
-                            &(k as i32),
-                            &(n_out as i32)
-                        ),
-                        DType::Q6K => crate::launch_kernel!(
-                            self.stream,
-                            self.kernels.vec_mat_q6k,
-                            config,
-                            &qw.data,
-                            &a_gpu,
-                            &mut out_gpu,
-                            &(k as i32),
-                            &(n_out as i32)
-                        ),
-                        DType::Q5K => crate::launch_kernel!(
-                            self.stream,
-                            self.kernels.vec_mat_q5k,
-                            config,
-                            &qw.data,
-                            &a_gpu,
-                            &mut out_gpu,
-                            &(k as i32),
-                            &(n_out as i32)
-                        ),
-                        DType::Q4_0 => crate::launch_kernel!(
-                            self.stream,
-                            self.kernels.vec_mat_q4_0,
-                            config,
-                            &qw.data,
-                            &a_gpu,
-                            &mut out_gpu,
-                            &(k as i32),
-                            &(n_out as i32)
-                        ),
-                        DType::Q8_0 => crate::launch_kernel!(
-                            self.stream,
-                            self.kernels.vec_mat_q8_0,
-                            config,
-                            &qw.data,
-                            &a_gpu,
-                            &mut out_gpu,
-                            &(k as i32),
-                            &(n_out as i32)
-                        ),
-                        _ => {
-                            self.cpu_fallbacks
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return self.cpu_backend.vec_mat_q(a, b, out);
-                        }
-                    }
-                    .map_err(|e| {
-                        BackendError::OperationFailed(format!("vec_mat_q kernel: {}", e))
-                    })?;
-
-                    let result = self.from_device(&out_gpu)?;
-                    out_data.copy_from_slice(&result);
-                    return Ok(());
+                if a_data.len() != k {
+                    return Err(BackendError::OperationFailed(format!(
+                        "vec_mat_q (GPU quant) dim mismatch: expected {}, got {}",
+                        k,
+                        a_data.len()
+                    )));
                 }
 
-                // Try f32 (dequantized) GPU weight
-                if let Some(gpu_weight) = gpu_weights.get(weight_name) {
-                    self.gpu_hits
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let a_gpu = self.to_device(a_data)?;
+                let mut out_gpu = self.alloc_gpu(n_out)?;
 
-                    let a_data = a.as_f32()?;
-                    let out_data = out.as_f32_mut()?;
-
-                    let k = gpu_weight.shape[0];
-                    let n_out = gpu_weight.shape[1];
-
-                    if a_data.len() != k {
-                        return Err(BackendError::OperationFailed(format!(
-                            "vec_mat_q (GPU f32) dim mismatch: expected {}, got {}",
-                            k,
-                            a_data.len()
-                        )));
-                    }
-
-                    let a_gpu = self.to_device(a_data)?;
-                    let mut out_gpu = self.alloc_gpu(n_out)?;
-
-                    let config = launch_config_1d(n_out, 256);
-                    crate::launch_kernel!(
+                let config = launch_config_1d(n_out, 256);
+                match qw.dtype {
+                    DType::Q4K => crate::launch_kernel!(
                         self.stream,
-                        self.kernels.vec_mat_f32,
+                        self.kernels.vec_mat_q4k,
                         config,
+                        &qw.data,
                         &a_gpu,
-                        &gpu_weight.data,
                         &mut out_gpu,
                         &(k as i32),
                         &(n_out as i32)
-                    )
-                    .map_err(|e| BackendError::OperationFailed(format!("vec_mat kernel: {}", e)))?;
-
-                    let result = self.from_device(&out_gpu)?;
-                    out_data.copy_from_slice(&result);
-                    return Ok(());
+                    ),
+                    DType::Q6K => crate::launch_kernel!(
+                        self.stream,
+                        self.kernels.vec_mat_q6k,
+                        config,
+                        &qw.data,
+                        &a_gpu,
+                        &mut out_gpu,
+                        &(k as i32),
+                        &(n_out as i32)
+                    ),
+                    DType::Q5K => crate::launch_kernel!(
+                        self.stream,
+                        self.kernels.vec_mat_q5k,
+                        config,
+                        &qw.data,
+                        &a_gpu,
+                        &mut out_gpu,
+                        &(k as i32),
+                        &(n_out as i32)
+                    ),
+                    DType::Q4_0 => crate::launch_kernel!(
+                        self.stream,
+                        self.kernels.vec_mat_q4_0,
+                        config,
+                        &qw.data,
+                        &a_gpu,
+                        &mut out_gpu,
+                        &(k as i32),
+                        &(n_out as i32)
+                    ),
+                    DType::Q8_0 => crate::launch_kernel!(
+                        self.stream,
+                        self.kernels.vec_mat_q8_0,
+                        config,
+                        &qw.data,
+                        &a_gpu,
+                        &mut out_gpu,
+                        &(k as i32),
+                        &(n_out as i32)
+                    ),
+                    _ => {
+                        self.cpu_fallbacks
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return self.cpu_backend.vec_mat_q(a, b, out);
+                    }
                 }
+                .map_err(|e| BackendError::OperationFailed(format!("vec_mat_q kernel: {}", e)))?;
+
+                let result = self.device_to_host(&out_gpu)?;
+                out_data.copy_from_slice(&result);
+                return Ok(());
+            }
+
+            // Try f32 (dequantized) GPU weight
+            if let Some(gpu_weight) = gpu_weights.get(weight_name) {
+                self.gpu_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                let a_data = a.as_f32()?;
+                let out_data = out.as_f32_mut()?;
+
+                let k = gpu_weight.shape[0];
+                let n_out = gpu_weight.shape[1];
+
+                if a_data.len() != k {
+                    return Err(BackendError::OperationFailed(format!(
+                        "vec_mat_q (GPU f32) dim mismatch: expected {}, got {}",
+                        k,
+                        a_data.len()
+                    )));
+                }
+
+                let a_gpu = self.to_device(a_data)?;
+                let mut out_gpu = self.alloc_gpu(n_out)?;
+
+                let config = launch_config_1d(n_out, 256);
+                crate::launch_kernel!(
+                    self.stream,
+                    self.kernels.vec_mat_f32,
+                    config,
+                    &a_gpu,
+                    &gpu_weight.data,
+                    &mut out_gpu,
+                    &(k as i32),
+                    &(n_out as i32)
+                )
+                .map_err(|e| BackendError::OperationFailed(format!("vec_mat kernel: {}", e)))?;
+
+                let result = self.device_to_host(&out_gpu)?;
+                out_data.copy_from_slice(&result);
+                return Ok(());
             }
         }
 
@@ -730,9 +727,7 @@ impl Backend for CudaBackend {
         };
 
         // Derive num_kv_heads from K shape (may differ from num_heads for GQA)
-        let num_kv_heads = if k_shape.len() == 2 {
-            k_shape[0]
-        } else if k_shape.len() == 3 && k_shape[1] == 1 {
+        let num_kv_heads = if k_shape.len() == 2 || (k_shape.len() == 3 && k_shape[1] == 1) {
             k_shape[0]
         } else {
             num_heads // fallback
@@ -769,8 +764,8 @@ impl Backend for CudaBackend {
         .map_err(|e| BackendError::OperationFailed(format!("rope kernel failed: {}", e)))?;
 
         // Copy back
-        let q_result = self.from_device(&q_gpu)?;
-        let k_result = self.from_device(&k_gpu)?;
+        let q_result = self.device_to_host(&q_gpu)?;
+        let k_result = self.device_to_host(&k_gpu)?;
         q_data.copy_from_slice(&q_result);
         k_data.copy_from_slice(&k_result);
 
@@ -831,7 +826,7 @@ impl Backend for CudaBackend {
             BackendError::OperationFailed(format!("attention_full kernel failed: {}", e))
         })?;
 
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
@@ -893,7 +888,7 @@ impl Backend for CudaBackend {
         })?;
 
         // Download result
-        let result = self.from_device(&out_gpu)?;
+        let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
 
         Ok(())
