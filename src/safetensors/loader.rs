@@ -141,7 +141,6 @@ impl ModelSource for SafeTensorsLoader {
     fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
         // Check if this is a batched MoE expert tensor (DeepSeek V2/V3)
         if self.is_batched_expert_tensor(name) {
-            eprintln!("[LOADER] Batched expert tensor detected: {}", name);
             return self.load_batched_expert_tensor(name);
         }
 

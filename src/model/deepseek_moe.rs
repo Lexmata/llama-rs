@@ -29,7 +29,7 @@ use crate::backend::cpu::simd;
 use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::moe::MoeExpert;
-use crate::tensor::{DType, Tensor};
+use crate::tensor::Tensor;
 
 /// One DeepSeek-style MoE FFN layer.
 ///
@@ -89,13 +89,13 @@ impl DeepSeekMoeLayer {
                 "top_k must be in [1, {num_routed_experts}], got {top_k}"
             )));
         }
-        if let Some(ref bias) = expert_routing_bias {
-            if bias.shape() != [num_routed_experts] {
-                return Err(ModelError::ConfigError(format!(
-                    "expert_routing_bias shape {:?} != [{num_routed_experts}]",
-                    bias.shape()
-                )));
-            }
+        if let Some(ref bias) = expert_routing_bias
+            && bias.shape() != [num_routed_experts]
+        {
+            return Err(ModelError::ConfigError(format!(
+                "expert_routing_bias shape {:?} != [{num_routed_experts}]",
+                bias.shape()
+            )));
         }
         if config.topk_method == TopkMethod::NoauxTc && expert_routing_bias.is_none() {
             return Err(ModelError::ConfigError(
@@ -105,21 +105,20 @@ impl DeepSeekMoeLayer {
         if config.n_group == 0 {
             return Err(ModelError::ConfigError("n_group must be >= 1".into()));
         }
-        if num_routed_experts % config.n_group != 0 {
+        if !num_routed_experts.is_multiple_of(config.n_group) {
             return Err(ModelError::ConfigError(format!(
                 "num_routed_experts ({num_routed_experts}) must be divisible by n_group ({})",
                 config.n_group
             )));
         }
-        if config.topk_method == TopkMethod::GroupLimitedGreedy
-            || config.topk_method == TopkMethod::NoauxTc
+        if (config.topk_method == TopkMethod::GroupLimitedGreedy
+            || config.topk_method == TopkMethod::NoauxTc)
+            && (config.topk_group == 0 || config.topk_group > config.n_group)
         {
-            if config.topk_group == 0 || config.topk_group > config.n_group {
-                return Err(ModelError::ConfigError(format!(
-                    "topk_group must be in [1, n_group={}], got {}",
-                    config.n_group, config.topk_group
-                )));
-            }
+            return Err(ModelError::ConfigError(format!(
+                "topk_group must be in [1, n_group={}], got {}",
+                config.n_group, config.topk_group
+            )));
         }
 
         Ok(Self {
@@ -319,9 +318,7 @@ fn group_limited_topk(scores: &[f32], n_group: usize, topk_group: usize, k: usiz
     let mut allowed = vec![false; scores.len()];
     for g in chosen_groups {
         let lo = g * experts_per_group;
-        for i in lo..lo + experts_per_group {
-            allowed[i] = true;
-        }
+        allowed[lo..lo + experts_per_group].fill(true);
     }
     let masked: Vec<f32> = scores
         .iter()
@@ -352,9 +349,7 @@ fn noaux_tc_topk(scores: &[f32], n_group: usize, topk_group: usize, k: usize) ->
     let mut allowed = vec![false; scores.len()];
     for g in chosen_groups {
         let lo = g * experts_per_group;
-        for i in lo..lo + experts_per_group {
-            allowed[i] = true;
-        }
+        allowed[lo..lo + experts_per_group].fill(true);
     }
     let masked: Vec<f32> = scores
         .iter()
@@ -368,6 +363,7 @@ fn noaux_tc_topk(scores: &[f32], n_group: usize, topk_group: usize, k: usize) ->
 mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
+    use crate::tensor::DType;
 
     /// Hand-built MoE: 4 experts, hidden=2, top-2, no shared. Forces
     /// deterministic routing so we can pin which experts get picked.

@@ -115,7 +115,10 @@ fn yarn_linear_ramp(min: f32, max: f32, i: usize) -> f32 {
 /// MLA; full head_dim for vanilla LLaMA). Caller passes the same `dim` it
 /// will rotate over.
 pub fn build_yarn_inv_freq(dim: usize, params: &YarnParams) -> Vec<f32> {
-    assert!(dim % 2 == 0, "YaRN inv_freq requires even dim, got {dim}");
+    assert!(
+        dim.is_multiple_of(2),
+        "YaRN inv_freq requires even dim, got {dim}"
+    );
     let half = dim / 2;
     let dim_f = dim as f32;
 
@@ -188,8 +191,8 @@ pub fn apply_yarn_rope(
         for s in 0..seq_len {
             let position = (pos + s) as f32;
             let head_seq_off = head * seq_len * dim + s * dim;
-            for i in 0..half {
-                let theta = position * inv_freq[i];
+            for (i, &freq) in inv_freq.iter().enumerate().take(half) {
+                let theta = position * freq;
                 let cos_t = theta.cos() * cos_sin_mscale;
                 let sin_t = theta.sin() * cos_sin_mscale;
 

@@ -150,6 +150,7 @@ impl MlaLayer {
     /// `v_cache[:, position, :]` and attends over `0..=position`).
     ///
     /// `hidden_in` is `[hidden_size]` and `out` is `[hidden_size]`.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         hidden_in: &Tensor,
@@ -495,6 +496,7 @@ impl MlaLayer {
         Ok(q)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         q: &Tensor,       // [num_heads, qk_head_dim]
@@ -521,13 +523,13 @@ impl MlaLayer {
             let q_off = h * qk_head_dim;
             let k_head_base = h * max_seq_k * qk_head_dim;
             // Compute logits.
-            for s in 0..kv_len {
+            for (s, score) in scores.iter_mut().enumerate().take(kv_len) {
                 let k_off = k_head_base + s * qk_head_dim;
                 let mut dot = 0.0_f32;
                 for d in 0..qk_head_dim {
                     dot += q_data[q_off + d] * k_data[k_off + d];
                 }
-                scores[s] = dot * self.softmax_scale;
+                *score = dot * self.softmax_scale;
             }
             // Causal mask is implicit: we only iterate 0..=position.
             // Stable softmax.
@@ -552,9 +554,8 @@ impl MlaLayer {
             for d in 0..v_head_dim {
                 out_data[out_off + d] = 0.0;
             }
-            for s in 0..kv_len {
+            for (s, &w) in scores.iter().enumerate().take(kv_len) {
                 let v_off = v_head_base + s * v_head_dim;
-                let w = scores[s];
                 for d in 0..v_head_dim {
                     out_data[out_off + d] += w * v_data[v_off + d];
                 }

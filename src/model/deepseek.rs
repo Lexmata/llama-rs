@@ -26,6 +26,9 @@ use crate::tensor::{DType, Tensor};
 
 /// FFN variant per layer. Dense for the leading `first_k_dense_replace`
 /// layers (DeepSeek V2-Lite/V3/Kimi K2 all use 1), MoE for the rest.
+// One instance per layer; boxing the large MoE variant would complicate
+// every access site for no measurable win at that count.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum DeepSeekFfn {
     Dense(FeedForward),

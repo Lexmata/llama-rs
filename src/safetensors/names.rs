@@ -35,19 +35,17 @@ impl TensorNameMapper {
 
         for hf_name in hf_names {
             // Try DeepSeek-specific patterns first (V2/V3 only)
-            if is_deepseek {
-                if let Some(internal) = Self::map_deepseek_expert(hf_name) {
-                    hf_to_internal.insert(hf_name.clone(), internal.clone());
-                    // Per-expert tensors all collapse to the same batched internal
-                    // name (blk.L.ffn_*_exps.weight), so the reverse direction is
-                    // ambiguous and the loader builds those tensors directly. All
-                    // other DeepSeek mappings (MLA projections, router, shared
-                    // experts) are 1:1 and need a reverse entry.
-                    if !is_batched_expert_internal(&internal) {
-                        internal_to_hf.insert(internal, hf_name.clone());
-                    }
-                    continue;
+            if is_deepseek && let Some(internal) = Self::map_deepseek_expert(hf_name) {
+                hf_to_internal.insert(hf_name.clone(), internal.clone());
+                // Per-expert tensors all collapse to the same batched internal
+                // name (blk.L.ffn_*_exps.weight), so the reverse direction is
+                // ambiguous and the loader builds those tensors directly. All
+                // other DeepSeek mappings (MLA projections, router, shared
+                // experts) are 1:1 and need a reverse entry.
+                if !is_batched_expert_internal(&internal) {
+                    internal_to_hf.insert(internal, hf_name.clone());
                 }
+                continue;
             }
 
             // Standard mapping for non-expert tensors
