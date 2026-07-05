@@ -3,6 +3,8 @@
 //! This module provides tokenizer implementations loaded from GGUF metadata.
 //! Supports BPE (Byte Pair Encoding) and SentencePiece tokenizers.
 
+pub mod tiktoken;
+
 use std::collections::HashMap;
 
 use unicode_normalization::UnicodeNormalization;
@@ -14,6 +16,8 @@ use crate::gguf::{GgufFile, MetadataValue};
 pub enum TokenizerType {
     /// Byte Pair Encoding
     BPE,
+    /// TikToken rank-BPE over raw bytes (Moonshot Kimi / Moonlight)
+    TikToken,
     /// SentencePiece (Unigram)
     SentencePiece,
     /// WordPiece
@@ -384,6 +388,9 @@ pub struct Tokenizer {
     post_processor: Option<PostProcessor>,
     /// WordPiece continuation prefix (default "##")
     wordpiece_prefix: String,
+    /// TikToken vocabulary (only for tiktoken.model tokenizers); when set,
+    /// encode/decode route through it entirely.
+    tiktoken: Option<tiktoken::TikTokenVocab>,
     /// Control token strings sorted by length (longest first) for greedy matching
     control_token_strings: Vec<(String, u32)>,
     /// Whether the GGUF explicitly defined a BOS token ID
@@ -478,6 +485,7 @@ impl Tokenizer {
             normalizer: None,
             pre_tokenizer: None,
             post_processor: None,
+            tiktoken: None,
             wordpiece_prefix: "##".to_string(),
             control_token_strings,
             has_explicit_bos,
@@ -692,6 +700,11 @@ impl Tokenizer {
 
         if add_bos {
             tokens.push(self.special_tokens.bos_token_id);
+        }
+
+        if let Some(ref tt) = self.tiktoken {
+            tokens.extend(tt.encode_with_specials(text)?);
+            return Ok(tokens);
         }
 
         let segments = self.split_with_special_tokens(text);
@@ -1260,6 +1273,9 @@ impl Tokenizer {
 
     /// Decode token IDs to text
     pub fn decode(&self, tokens: &[u32]) -> TokenizerResult<String> {
+        if let Some(ref tt) = self.tiktoken {
+            return tt.decode(tokens);
+        }
         if let Some(ref u2b) = self.gpt2_unicode_to_byte {
             return self.decode_gpt2(tokens, u2b);
         }
@@ -1379,6 +1395,16 @@ impl Tokenizer {
         token_id: u32,
         pending: &mut Vec<u8>,
     ) -> TokenizerResult<String> {
+        if let Some(ref tt) = self.tiktoken {
+            if tt.id_to_special.contains_key(&token_id) {
+                return Ok(flush_valid_utf8(pending));
+            }
+            let bytes = tt.id_to_bytes.get(token_id as usize).ok_or_else(|| {
+                TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {token_id}"))
+            })?;
+            pending.extend_from_slice(bytes);
+            return Ok(flush_valid_utf8(pending));
+        }
         if self.is_special_token(token_id) || self.get_token_type(token_id) == TokenType::Control {
             // Flush any pending bytes before emitting nothing
             let flushed = flush_valid_utf8(pending);
@@ -1443,6 +1469,10 @@ impl Tokenizer {
             || id == self.special_tokens.eos_token_id
             || self.special_tokens.pad_token_id == Some(id)
             || self.special_tokens.unk_token_id == Some(id)
+            || self
+                .tiktoken
+                .as_ref()
+                .is_some_and(|tt| tt.id_to_special.contains_key(&id))
     }
 
     /// Load tokenizer from a HuggingFace `tokenizer.json` file
@@ -1487,6 +1517,80 @@ impl Tokenizer {
         }
 
         Ok(tok)
+    }
+
+    /// Load a TikToken tokenizer (`tiktoken.model` + sibling
+    /// `tokenizer_config.json` for special tokens). Used by Moonshot
+    /// releases (Moonlight, Kimi K2) that don't ship a tokenizer.json.
+    pub fn from_tiktoken(model_path: impl AsRef<std::path::Path>) -> TokenizerResult<Self> {
+        let model_path = model_path.as_ref();
+        let content = std::fs::read_to_string(model_path)
+            .map_err(|e| TokenizerError::MissingData(format!("{}: {}", model_path.display(), e)))?;
+        let mut vocab = tiktoken::TikTokenVocab::parse(&content)?;
+
+        let mut bos_token_id = None;
+        let mut eos_token_id = None;
+        let mut max_id = vocab.id_to_bytes.len() as u32;
+        if let Some(dir) = model_path.parent() {
+            let config_path = dir.join("tokenizer_config.json");
+            if let Ok(config_str) = std::fs::read_to_string(&config_path)
+                && let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_str)
+            {
+                if let Some(added) = config
+                    .get("added_tokens_decoder")
+                    .and_then(|v| v.as_object())
+                {
+                    for (id_str, tok) in added {
+                        if let (Ok(id), Some(content)) = (
+                            id_str.parse::<u32>(),
+                            tok.get("content").and_then(|v| v.as_str()),
+                        ) {
+                            vocab.add_special(content, id);
+                            max_id = max_id.max(id + 1);
+                        }
+                    }
+                }
+                let token_content = |v: &serde_json::Value| -> Option<String> {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.get("content")?.as_str().map(str::to_string))
+                };
+                if let Some(bos) = config.get("bos_token").and_then(token_content) {
+                    bos_token_id = vocab.specials.get(&bos).copied();
+                }
+                if let Some(eos) = config.get("eos_token").and_then(token_content) {
+                    eos_token_id = vocab.specials.get(&eos).copied();
+                }
+            }
+        }
+
+        let special_tokens = SpecialTokens {
+            bos_token_id: bos_token_id.unwrap_or(0),
+            eos_token_id: eos_token_id.unwrap_or(0),
+            pad_token_id: None,
+            unk_token_id: None,
+        };
+
+        Ok(Self {
+            token_to_id: HashMap::new(),
+            id_to_token: Vec::new(),
+            scores: Vec::new(),
+            merges: HashMap::new(),
+            special_tokens,
+            add_space_prefix: false,
+            has_explicit_bos: true,
+            tokenizer_type: TokenizerType::TikToken,
+            vocab_size: max_id as usize,
+            token_types: Vec::new(),
+            gpt2_unicode_to_byte: None,
+            gpt2_byte_to_unicode: None,
+            normalizer: None,
+            pre_tokenizer: None,
+            post_processor: None,
+            tiktoken: Some(vocab),
+            wordpiece_prefix: "##".to_string(),
+            control_token_strings: Vec::new(),
+        })
     }
 
     /// Parse tokenizer from a HuggingFace tokenizer.json string
@@ -1834,6 +1938,7 @@ impl Tokenizer {
             normalizer,
             pre_tokenizer,
             post_processor,
+            tiktoken: None,
             wordpiece_prefix,
             control_token_strings,
             has_explicit_bos: bos_token_id.is_some(),
@@ -2175,6 +2280,41 @@ mod tests {
         };
         let result = pt_no_space.apply("Hello world");
         assert_eq!(result, vec!["Hello", " world"]);
+    }
+
+    /// TikToken loading: tiktoken.model + tokenizer_config.json specials.
+    #[test]
+    fn test_from_tiktoken_model() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // "hi"=2 built from h=0,i=1; base64: aA== / aQ== / aGk=
+        std::fs::write(
+            dir.path().join("tiktoken.model"),
+            "aA== 0\naQ== 1\naGk= 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{
+                "added_tokens_decoder": {
+                    "100": {"content": "[BOS]", "special": true},
+                    "101": {"content": "[EOS]", "special": true}
+                },
+                "bos_token": "[BOS]",
+                "eos_token": "[EOS]"
+            }"#,
+        )
+        .unwrap();
+
+        let tok = Tokenizer::from_tiktoken(dir.path().join("tiktoken.model")).unwrap();
+        assert_eq!(tok.tokenizer_type, TokenizerType::TikToken);
+        assert_eq!(tok.special_tokens.bos_token_id, 100);
+        assert_eq!(tok.special_tokens.eos_token_id, 101);
+        assert_eq!(tok.vocab_size, 102);
+
+        let ids = tok.encode("hi", true).unwrap();
+        assert_eq!(ids, vec![100, 2]);
+        assert_eq!(tok.decode(&[2, 101]).unwrap(), "hi");
+        assert!(tok.is_special_token(101));
     }
 
     /// BOS/EOS must resolve from tokenizer_config.json when the added_tokens
