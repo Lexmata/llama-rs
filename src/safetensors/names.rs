@@ -234,6 +234,10 @@ impl TensorNameMapper {
 
                 // DeepSeek MoE router and shared experts
                 "mlp.gate.weight" => return Some(format!("blk.{}.ffn_gate.weight", layer_num)),
+                // V3 / Kimi K2 noaux_tc routing bias
+                "mlp.gate.e_score_correction_bias" => {
+                    return Some(format!("blk.{}.ffn_expert_bias", layer_num));
+                }
                 "mlp.shared_experts.gate_proj.weight" => {
                     return Some(format!("blk.{}.ffn_shared_gate.weight", layer_num));
                 }
@@ -259,6 +263,16 @@ mod tests {
     fn make_mapper(names: &[&str], arch: Architecture) -> TensorNameMapper {
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         TensorNameMapper::from_tensor_names(&names, arch)
+    }
+
+    #[test]
+    fn test_deepseek_v3_expert_bias_mapping() {
+        let names = vec!["model.layers.1.mlp.gate.e_score_correction_bias"];
+        let m = make_mapper(&names, Architecture::DeepSeekV3);
+        assert_eq!(
+            m.to_hf("blk.1.ffn_expert_bias"),
+            Some("model.layers.1.mlp.gate.e_score_correction_bias")
+        );
     }
 
     #[test]

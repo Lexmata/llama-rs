@@ -5,15 +5,19 @@
 
 use llama_rs::model::ModelSource;
 
-fn model_path() -> Option<String> {
+fn model_dir(name: &str) -> Option<String> {
     let home = std::env::var("HOME").ok()?;
-    let path = format!("{home}/models/deepseek-v2-lite-hf");
+    let path = format!("{home}/models/{name}");
     if std::path::Path::new(&path).join("config.json").exists() {
         Some(path)
     } else {
         eprintln!("Skipping: {path} not found");
         None
     }
+}
+
+fn model_path() -> Option<String> {
+    model_dir("deepseek-v2-lite-hf")
 }
 
 #[test]
@@ -59,5 +63,60 @@ fn test_deepseek_v2_lite_greedy_decode() {
     assert!(
         out.to_lowercase().contains("paris"),
         "V2-Lite should complete with Paris: {out:?}"
+    );
+}
+
+/// V3-architecture config parsing: Moonlight-16B-A3B is DeepseekV3ForCausalLM
+/// with the full V3 routing (sigmoid + noaux_tc + correction bias +
+/// norm_topk_prob + routed_scaling_factor).
+#[test]
+fn test_moonlight_v3_config_parsing() {
+    let Some(path) = model_dir("moonlight-16b-a3b-instruct") else {
+        return;
+    };
+    let loader =
+        llama_rs::safetensors::SafeTensorsLoader::load(std::path::Path::new(&path)).unwrap();
+    let config = loader.config();
+
+    assert_eq!(config.num_layers, 27);
+    assert_eq!(config.num_experts, 64);
+    assert_eq!(config.num_experts_per_token, 6);
+    assert_eq!(
+        config.deepseek_moe.scoring_func,
+        llama_rs::model::ScoringFunc::Sigmoid
+    );
+    assert_eq!(
+        config.deepseek_moe.topk_method,
+        llama_rs::model::TopkMethod::NoauxTc
+    );
+    assert!(config.deepseek_moe.norm_topk_prob);
+    assert!((config.deepseek_moe.routed_scaling_factor - 2.446).abs() < 1e-3);
+    // The noaux_tc bias tensor must be reachable through the name mapper.
+    assert!(loader.try_load_tensor("blk.1.ffn_expert_bias").is_some());
+}
+
+/// V3 routing verification gate: coherent chat-templated greedy answer with
+/// a clean stop on <|im_end|> (via generation_config eos override). Also
+/// exercises the tiktoken tokenizer end-to-end.
+#[test]
+fn test_moonlight_v3_greedy_decode() {
+    let Some(path) = model_dir("moonlight-16b-a3b-instruct") else {
+        return;
+    };
+    let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: 32,
+        max_context_len: Some(256),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = engine
+        .generate("What is the capital of France? Answer in one sentence.", 32)
+        .unwrap();
+    eprintln!("generated: {out:?}");
+    assert!(
+        out.to_lowercase().contains("paris"),
+        "Moonlight should answer Paris: {out:?}"
     );
 }
