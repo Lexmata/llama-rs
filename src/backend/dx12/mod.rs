@@ -466,6 +466,7 @@ mod tests {
     }
 
     /// Assert two f32 slices are approximately equal.
+    #[cfg(all(feature = "dx12", target_os = "windows"))]
     fn assert_approx_eq(a: &[f32], b: &[f32], tol: f32) {
         assert_eq!(
             a.len(),

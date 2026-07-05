@@ -29,8 +29,8 @@ impl LocalGgufEmbedder {
             model_path,
             ..EngineConfig::default()
         };
-        let engine = Engine::load(cfg)
-            .map_err(|e| EmbedderError::Failed(format!("engine load: {e}")))?;
+        let engine =
+            Engine::load(cfg).map_err(|e| EmbedderError::Failed(format!("engine load: {e}")))?;
         let dim = engine.model_config().hidden_size;
         Ok(Self { engine, dim })
     }

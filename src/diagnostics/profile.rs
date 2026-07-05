@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::diagnostics::shape::ShapeExpr;
 use crate::diagnostics::DiagnosticError;
+use crate::diagnostics::shape::ShapeExpr;
 
 /// Maximum depth of `extends` chains. A realistic profile hierarchy is
 /// 2 layers (base + specialization); anything beyond 4 indicates a
@@ -194,12 +194,10 @@ impl Profile {
                 )));
             }
 
-            let base_src = lookup(&base_name).ok_or(
-                DiagnosticError::UnknownProfileBase {
-                    name: self.name.clone(),
-                    base: base_name,
-                },
-            )?;
+            let base_src = lookup(&base_name).ok_or(DiagnosticError::UnknownProfileBase {
+                name: self.name.clone(),
+                base: base_name,
+            })?;
             let mut base = Profile::parse_toml(&base_src)?;
 
             // The base's own `extends` becomes the next link in the
@@ -234,11 +232,7 @@ fn merge(mut base: Profile, child: Profile) -> Profile {
 
     // required_metadata: union, de-duplicated by key.
     for c in child.required_metadata {
-        if !base
-            .required_metadata
-            .iter()
-            .any(|b| b.key == c.key)
-        {
+        if !base.required_metadata.iter().any(|b| b.key == c.key) {
             base.required_metadata.push(c);
         }
     }
@@ -306,9 +300,7 @@ fn resolved_builtins() -> &'static [(&'static str, Profile)] {
             .map(|(name, source)| {
                 let profile = Profile::parse_toml(source)
                     .and_then(|p| p.resolve(&builtin_source))
-                    .unwrap_or_else(|e| {
-                        panic!("built-in profile `{name}` failed to load: {e}")
-                    });
+                    .unwrap_or_else(|e| panic!("built-in profile `{name}` failed to load: {e}"));
                 (*name, profile)
             })
             .collect()
@@ -331,9 +323,7 @@ pub fn load_builtin_profile(name: &str) -> Result<Profile, DiagnosticError> {
 ///
 /// When multiple profiles share an architecture, the most-specific one
 /// (largest resolved `expected_tensors` count) wins.
-pub fn find_profile_for_architecture(
-    arch: &str,
-) -> Result<Option<Profile>, DiagnosticError> {
+pub fn find_profile_for_architecture(arch: &str) -> Result<Option<Profile>, DiagnosticError> {
     let best = resolved_builtins()
         .iter()
         .filter(|(_, p)| p.architecture == arch)
@@ -468,8 +458,17 @@ mod tests {
             when_unexpected = ["blk.*.ssm_beta.weight"]
             message = "DeltaNet variant."
         "#;
-        let lookup = move |n: &str| if n == "base" { Some(base.to_string()) } else { None };
-        let resolved = Profile::parse_toml(child).unwrap().resolve(&lookup).unwrap();
+        let lookup = move |n: &str| {
+            if n == "base" {
+                Some(base.to_string())
+            } else {
+                None
+            }
+        };
+        let resolved = Profile::parse_toml(child)
+            .unwrap()
+            .resolve(&lookup)
+            .unwrap();
         assert_eq!(resolved.symbols.len(), 1);
         assert_eq!(resolved.symbols[0].name, "hidden");
         assert!(resolved.extends.is_none());
@@ -483,10 +482,12 @@ mod tests {
         );
         assert!(resolved.optional_tensors.is_empty());
         // Base tensor token_embd still present.
-        assert!(resolved
-            .expected_tensors
-            .iter()
-            .any(|t| t.name == "token_embd.weight"));
+        assert!(
+            resolved
+                .expected_tensors
+                .iter()
+                .any(|t| t.name == "token_embd.weight")
+        );
         // Hint carried.
         assert_eq!(resolved.hints.len(), 1);
     }
@@ -510,8 +511,17 @@ mod tests {
             name = "hidden"
             source = "metadata:new_key"
         "#;
-        let lookup = move |n: &str| if n == "base" { Some(base.to_string()) } else { None };
-        let resolved = Profile::parse_toml(child).unwrap().resolve(&lookup).unwrap();
+        let lookup = move |n: &str| {
+            if n == "base" {
+                Some(base.to_string())
+            } else {
+                None
+            }
+        };
+        let resolved = Profile::parse_toml(child)
+            .unwrap()
+            .resolve(&lookup)
+            .unwrap();
         assert_eq!(resolved.symbols.len(), 1);
         assert_eq!(
             resolved.symbols[0].source,
@@ -536,7 +546,10 @@ mod tests {
             "b" => Some(b.to_string()),
             _ => None,
         };
-        let err = Profile::parse_toml(a).unwrap().resolve(&lookup).unwrap_err();
+        let err = Profile::parse_toml(a)
+            .unwrap()
+            .resolve(&lookup)
+            .unwrap_err();
         match err {
             DiagnosticError::CyclicProfileInheritance { chain } => {
                 assert!(chain.contains("a"));
@@ -569,11 +582,26 @@ mod tests {
         // That's 4 extends hops; the chain length after processing is 5
         // which is exactly MAX + 1 = 5; one more triggers the guard.
         let tomls: Vec<(&str, String)> = vec![
-            ("a", "name = \"a\"\narchitecture = \"x\"\nextends = \"a_base\"".into()),
-            ("a_base", "name = \"a_base\"\narchitecture = \"x\"\nextends = \"l2\"".into()),
-            ("l2", "name = \"l2\"\narchitecture = \"x\"\nextends = \"l3\"".into()),
-            ("l3", "name = \"l3\"\narchitecture = \"x\"\nextends = \"l4\"".into()),
-            ("l4", "name = \"l4\"\narchitecture = \"x\"\nextends = \"l5\"".into()),
+            (
+                "a",
+                "name = \"a\"\narchitecture = \"x\"\nextends = \"a_base\"".into(),
+            ),
+            (
+                "a_base",
+                "name = \"a_base\"\narchitecture = \"x\"\nextends = \"l2\"".into(),
+            ),
+            (
+                "l2",
+                "name = \"l2\"\narchitecture = \"x\"\nextends = \"l3\"".into(),
+            ),
+            (
+                "l3",
+                "name = \"l3\"\narchitecture = \"x\"\nextends = \"l4\"".into(),
+            ),
+            (
+                "l4",
+                "name = \"l4\"\narchitecture = \"x\"\nextends = \"l5\"".into(),
+            ),
             ("l5", "name = \"l5\"\narchitecture = \"x\"".into()),
         ];
         let tomls_clone = tomls.clone();
@@ -583,7 +611,10 @@ mod tests {
                 .find(|(name, _)| *name == n)
                 .map(|(_, s)| s.clone())
         };
-        let err = Profile::parse_toml(&tomls[0].1).unwrap().resolve(&lookup).unwrap_err();
+        let err = Profile::parse_toml(&tomls[0].1)
+            .unwrap()
+            .resolve(&lookup)
+            .unwrap_err();
         assert!(
             matches!(err, DiagnosticError::LoadProfile(ref msg) if msg.contains("max depth")),
             "got {err:?}"
@@ -605,13 +636,17 @@ mod tests {
     #[test]
     fn every_builtin_profile_loads_and_resolves_inheritance() {
         for name in list_builtin_profile_names() {
-            let profile = load_builtin_profile(name).unwrap_or_else(|e| {
-                panic!("failed to load built-in profile `{name}`: {e}")
-            });
+            let profile = load_builtin_profile(name)
+                .unwrap_or_else(|e| panic!("failed to load built-in profile `{name}`: {e}"));
             assert_eq!(profile.name, name);
-            assert!(profile.extends.is_none(), "`{name}`'s extends should be resolved");
-            assert!(!profile.expected_tensors.is_empty(),
-                "`{name}` should declare at least one expected tensor");
+            assert!(
+                profile.extends.is_none(),
+                "`{name}`'s extends should be resolved"
+            );
+            assert!(
+                !profile.expected_tensors.is_empty(),
+                "`{name}` should declare at least one expected tensor"
+            );
         }
     }
 
@@ -619,12 +654,28 @@ mod tests {
     fn qwen35moe_inherits_attention_tensors_from_ancestors() {
         let p = load_builtin_profile("qwen35moe").unwrap();
         // From llama3 base, through qwen3.
-        assert!(p.expected_tensors.iter().any(|t| t.name == "blk.{layer}.attn_q.weight"));
-        assert!(p.expected_tensors.iter().any(|t| t.name == "blk.{layer}.attn_k_norm.weight"));
+        assert!(
+            p.expected_tensors
+                .iter()
+                .any(|t| t.name == "blk.{layer}.attn_q.weight")
+        );
+        assert!(
+            p.expected_tensors
+                .iter()
+                .any(|t| t.name == "blk.{layer}.attn_k_norm.weight")
+        );
         // Override: post_attention_norm (child) replaces ffn_norm expectation path.
-        assert!(p.expected_tensors.iter().any(|t| t.name == "blk.{layer}.post_attention_norm.weight"));
+        assert!(
+            p.expected_tensors
+                .iter()
+                .any(|t| t.name == "blk.{layer}.post_attention_norm.weight")
+        );
         // Token embedding from the base.
-        assert!(p.expected_tensors.iter().any(|t| t.name == "token_embd.weight"));
+        assert!(
+            p.expected_tensors
+                .iter()
+                .any(|t| t.name == "token_embd.weight")
+        );
         // Symbol source was overridden to use qwen35moe.*.
         let hidden = p.symbols.iter().find(|s| s.name == "hidden").unwrap();
         assert_eq!(

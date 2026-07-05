@@ -340,6 +340,7 @@ impl ModelConfig {
     ///
     /// `pattern_period` layers form one cycle, where the last layer is Global
     /// and the rest are Sliding. E.g., period=6 gives 5 sliding + 1 global.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_attention_layer_configs(
         num_layers: usize,
         pattern_period: usize,
@@ -442,8 +443,8 @@ impl ModelConfig {
         // Find the last KV-owning layer for each type
         let mut last_swa_kv = 0;
         let mut last_global_kv = 0;
-        for i in 0..kv_boundary {
-            match layer_configs[i].layer_type {
+        for (i, lc) in layer_configs.iter().enumerate().take(kv_boundary) {
+            match lc.layer_type {
                 AttentionLayerType::Sliding => last_swa_kv = i,
                 AttentionLayerType::Global => last_global_kv = i,
             }
@@ -510,7 +511,16 @@ mod tests {
     #[test]
     fn test_attention_layer_configs_pattern() {
         let configs = ModelConfig::build_attention_layer_configs(
-            12, 6, 256, 4, 10000.0, 1024, 512, 2, 1_000_000.0, 128,
+            12,
+            6,
+            256,
+            4,
+            10000.0,
+            1024,
+            512,
+            2,
+            1_000_000.0,
+            128,
         );
         assert_eq!(configs.len(), 12);
         for i in 0..12 {
@@ -535,7 +545,16 @@ mod tests {
         // Gemma 4 E2B actual pattern: true=SWA, false=global, 4:1 repeating over 35 layers
         let pattern: Vec<bool> = (0..35).map(|i| i % 5 != 4).collect();
         let configs = ModelConfig::build_attention_layer_configs_from_pattern(
-            &pattern, 256, 1, 10000.0, 256, 512, 512, 1, 1_000_000.0, 512,
+            &pattern,
+            256,
+            1,
+            10000.0,
+            256,
+            512,
+            512,
+            1,
+            1_000_000.0,
+            512,
         );
         assert_eq!(configs.len(), 35);
         assert_eq!(configs[0].layer_type, AttentionLayerType::Sliding);
@@ -549,7 +568,16 @@ mod tests {
     #[test]
     fn test_kv_source_mapping_no_sharing() {
         let configs = ModelConfig::build_attention_layer_configs(
-            6, 6, 256, 4, 10000.0, 1024, 512, 2, 1_000_000.0, 128,
+            6,
+            6,
+            256,
+            4,
+            10000.0,
+            1024,
+            512,
+            2,
+            1_000_000.0,
+            128,
         );
         let mapping = ModelConfig::build_kv_source_mapping(6, 0, &configs);
         assert_eq!(mapping, (0..6).collect::<Vec<_>>());
@@ -561,7 +589,16 @@ mod tests {
         // KV-owning: layers 0-4, Shared: layers 5-11
         // Layer types: 0=SWA,1=SWA,2=SWA,3=SWA,4=Global, 5=SWA,...,9=Global, 10=SWA,11=SWA
         let configs = ModelConfig::build_attention_layer_configs(
-            12, 5, 256, 4, 10000.0, 1024, 512, 2, 1_000_000.0, 128,
+            12,
+            5,
+            256,
+            4,
+            10000.0,
+            1024,
+            512,
+            2,
+            1_000_000.0,
+            128,
         );
         let mapping = ModelConfig::build_kv_source_mapping(12, 7, &configs);
         assert_eq!(mapping.len(), 12);
@@ -571,11 +608,11 @@ mod tests {
         }
         // Last KV-owning SWA layer = 3, last KV-owning global layer = 4
         // Shared layers map by type:
-        assert_eq!(mapping[5], 3);  // SWA -> last SWA (3)
-        assert_eq!(mapping[6], 3);  // SWA -> 3
-        assert_eq!(mapping[7], 3);  // SWA -> 3
-        assert_eq!(mapping[8], 3);  // SWA -> 3
-        assert_eq!(mapping[9], 4);  // Global -> last global (4)
+        assert_eq!(mapping[5], 3); // SWA -> last SWA (3)
+        assert_eq!(mapping[6], 3); // SWA -> 3
+        assert_eq!(mapping[7], 3); // SWA -> 3
+        assert_eq!(mapping[8], 3); // SWA -> 3
+        assert_eq!(mapping[9], 4); // Global -> last global (4)
         assert_eq!(mapping[10], 3); // SWA -> 3
         assert_eq!(mapping[11], 3); // SWA -> 3
     }

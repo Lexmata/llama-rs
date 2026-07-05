@@ -335,6 +335,31 @@ pub fn upload_model_weights(
                     store.upload(&format!("blk.{}.ssm_out.bias", i), bias)?;
                 }
             }
+            AttentionLayer::Mamba2(mb) => {
+                upload_weight(
+                    &mut store,
+                    &format!("blk.{}.ssm_in.weight", i),
+                    &mb.ssm_in.weight,
+                )?;
+                store.upload(
+                    &format!("blk.{}.ssm_conv1d.weight", i),
+                    &mb.ssm_conv1d_weight,
+                )?;
+                if let Some(ref bias) = mb.ssm_conv1d_bias {
+                    store.upload(&format!("blk.{}.ssm_conv1d.bias", i), bias)?;
+                }
+                store.upload(&format!("blk.{}.ssm_dt.bias", i), &mb.ssm_dt_bias)?;
+                store.upload(&format!("blk.{}.ssm_a", i), &mb.ssm_a)?;
+                if let Some(ref d) = mb.ssm_d {
+                    store.upload(&format!("blk.{}.ssm_d", i), d)?;
+                }
+                store.upload(&format!("blk.{}.ssm_norm.weight", i), &mb.ssm_norm.weight)?;
+                upload_weight(
+                    &mut store,
+                    &format!("blk.{}.ssm_out.weight", i),
+                    &mb.ssm_out.weight,
+                )?;
+            }
             AttentionLayer::DeltaNet(dn) => {
                 upload_weight(
                     &mut store,
@@ -378,10 +403,7 @@ pub fn upload_model_weights(
                 )?;
                 store.upload(&format!("blk.{}.ssm_a", i), &dn.ssm_a)?;
                 store.upload(&format!("blk.{}.ssm_dt.bias", i), &dn.ssm_dt_bias)?;
-                store.upload(
-                    &format!("blk.{}.ssm_norm.weight", i),
-                    &dn.ssm_norm.weight,
-                )?;
+                store.upload(&format!("blk.{}.ssm_norm.weight", i), &dn.ssm_norm.weight)?;
             }
         }
 
@@ -399,10 +421,7 @@ pub fn upload_model_weights(
                 pan.weight(),
             )?;
             if let Some(bias) = pan.bias() {
-                store.upload(
-                    &format!("blk.{}.post_attention_norm.bias", i),
-                    bias,
-                )?;
+                store.upload(&format!("blk.{}.post_attention_norm.bias", i), bias)?;
             }
         }
 

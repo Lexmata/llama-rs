@@ -482,7 +482,7 @@ impl Architecture {
                     | Self::Qwen2
                     | Self::Qwen2Moe
                     | Self::Qwen3
-                | Self::Qwen35
+                    | Self::Qwen35
                     | Self::Qwen3Moe
                     | Self::Qwen3Next
                     | Self::InternLM
@@ -552,7 +552,12 @@ impl Architecture {
     pub fn has_post_ffn_norm(&self) -> bool {
         matches!(
             self,
-            Self::Gemma2 | Self::Gemma3 | Self::Gemma3N | Self::Gemma4 | Self::Cohere2 | Self::Olmo2
+            Self::Gemma2
+                | Self::Gemma3
+                | Self::Gemma3N
+                | Self::Gemma4
+                | Self::Cohere2
+                | Self::Olmo2
         )
     }
 
@@ -702,18 +707,9 @@ mod tests {
             Architecture::from_gguf_str("mistral"),
             Architecture::Mistral
         );
-        assert_eq!(
-            Architecture::from_gguf_str("llama4"),
-            Architecture::Llama4
-        );
-        assert_eq!(
-            Architecture::from_gguf_str("gptj"),
-            Architecture::GPTJ
-        );
-        assert_eq!(
-            Architecture::from_gguf_str("gpt-j"),
-            Architecture::GPTJ
-        );
+        assert_eq!(Architecture::from_gguf_str("llama4"), Architecture::Llama4);
+        assert_eq!(Architecture::from_gguf_str("gptj"), Architecture::GPTJ);
+        assert_eq!(Architecture::from_gguf_str("gpt-j"), Architecture::GPTJ);
         assert_eq!(
             Architecture::from_gguf_str("unknown_arch"),
             Architecture::Unknown

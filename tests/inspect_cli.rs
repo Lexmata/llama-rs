@@ -21,11 +21,26 @@ fn write_minimal_gguf(path: &PathBuf, arch: &str) {
 
     let mut builder = GgufBuilder::new()
         .architecture(arch)
-        .metadata(format!("{arch}.embedding_length"), MetadataValue::Uint32(hidden as u32))
-        .metadata(format!("{arch}.attention.head_count"), MetadataValue::Uint32(n_heads as u32))
-        .metadata(format!("{arch}.attention.head_count_kv"), MetadataValue::Uint32(n_heads as u32))
-        .metadata(format!("{arch}.block_count"), MetadataValue::Uint32(n_layers as u32))
-        .metadata(format!("{arch}.feed_forward_length"), MetadataValue::Uint32(ff as u32));
+        .metadata(
+            format!("{arch}.embedding_length"),
+            MetadataValue::Uint32(hidden as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.head_count"),
+            MetadataValue::Uint32(n_heads as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.head_count_kv"),
+            MetadataValue::Uint32(n_heads as u32),
+        )
+        .metadata(
+            format!("{arch}.block_count"),
+            MetadataValue::Uint32(n_layers as u32),
+        )
+        .metadata(
+            format!("{arch}.feed_forward_length"),
+            MetadataValue::Uint32(ff as u32),
+        );
 
     let sizes: &[(&str, Vec<u64>)] = &[
         ("token_embd.weight", vec![hidden, vocab]),
@@ -154,7 +169,10 @@ fn diff_profile_detects_ffn_norm_rename_hypothesis() {
     let zero_vec = |n: usize| vec![0u8; n * 4];
     let mut builder = GgufBuilder::new()
         .architecture("llama")
-        .metadata("llama.embedding_length", MetadataValue::Uint32(hidden as u32))
+        .metadata(
+            "llama.embedding_length",
+            MetadataValue::Uint32(hidden as u32),
+        )
         .metadata("llama.attention.head_count", MetadataValue::Uint32(2))
         .metadata("llama.attention.head_count_kv", MetadataValue::Uint32(2))
         .metadata("llama.block_count", MetadataValue::Uint32(n_layers as u32))

@@ -64,7 +64,10 @@ impl Agent for OpenAiHttpAgent {
 
     fn chat(&self, request: ChatRequest) -> ChatTokenStream {
         let body = build_body(&request);
-        let url = format!("{}/v1/chat/completions", self.endpoint.trim_end_matches('/'));
+        let url = format!(
+            "{}/v1/chat/completions",
+            self.endpoint.trim_end_matches('/')
+        );
         let id = self.id.clone();
         let client = self.client.clone();
         let api_key = self.api_key.clone();
@@ -346,7 +349,10 @@ mod tests {
         futures::stream::iter(chunks).boxed()
     }
 
-    fn sse_bytes_split(frames: &[&str], chunk_size: usize) -> BoxStream<'static, reqwest::Result<bytes::Bytes>> {
+    fn sse_bytes_split(
+        frames: &[&str],
+        chunk_size: usize,
+    ) -> BoxStream<'static, reqwest::Result<bytes::Bytes>> {
         let payload: Vec<u8> = frames
             .iter()
             .flat_map(|f| format!("{f}\n\n").into_bytes())
@@ -432,18 +438,18 @@ mod tests {
 
     // ---- End-to-end HTTP test with a mock server ----
 
+    use axum::Router;
     use axum::response::sse::{Event, Sse};
     use axum::routing::post;
-    use axum::Router;
     use std::convert::Infallible;
     use std::time::Duration;
     use tokio::sync::oneshot;
 
-    async fn fixed_stream_handler() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>>
-    {
+    async fn fixed_stream_handler() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
         let events = vec![
             Ok(Event::default().data(r#"{"choices":[{"delta":{"content":"alpha"}}]}"#)),
-            Ok(Event::default().data(r#"{"choices":[{"delta":{"content":"-beta"},"finish_reason":"stop"}]}"#)),
+            Ok(Event::default()
+                .data(r#"{"choices":[{"delta":{"content":"-beta"},"finish_reason":"stop"}]}"#)),
             Ok(Event::default().data("[DONE]")),
         ];
         Sse::new(futures::stream::iter(events))

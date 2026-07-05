@@ -13,10 +13,10 @@ use crate::backend::Backend;
 use crate::tensor::{DType, Tensor};
 
 use super::config::ModelConfig;
+use super::deltanet::DeltaNetConfig;
 use super::deltanet::RecurrentConfig;
 use super::error::{ModelError, ModelResult};
 use super::layers::{Linear, NormLayer, TransformerLayer};
-use super::deltanet::DeltaNetConfig;
 use super::{Architecture, InferenceContext, Model};
 
 /// LLaMA model implementation
@@ -74,9 +74,17 @@ impl LlamaModel {
         let has_recurrent = recurrent_mask.iter().any(|&r| r);
 
         let recurrent_config = if has_recurrent && config.has_ssm() {
-            let is_mamba =
-                matches!(architecture, Architecture::Mamba | Architecture::Mamba2);
-            Some(if is_mamba {
+            Some(if architecture == Architecture::Mamba2 {
+                let n_heads = config.ssm_dt_rank.max(1);
+                RecurrentConfig::Mamba2(super::mamba2::Mamba2Config {
+                    d_inner: config.ssm_d_inner,
+                    d_state: config.ssm_d_state,
+                    n_heads,
+                    head_dim: config.ssm_d_inner / n_heads,
+                    n_groups: config.ssm_n_group.max(1),
+                    conv_kernel: config.ssm_conv_kernel.max(1),
+                })
+            } else if architecture == Architecture::Mamba {
                 RecurrentConfig::Mamba(super::mamba::MambaConfig {
                     d_inner: config.ssm_d_inner,
                     d_state: config.ssm_d_state,
@@ -128,12 +136,7 @@ impl LlamaModel {
     /// Create an InferenceContext appropriate for this model (with recurrent state if needed).
     pub fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
         if let Some(ref rc) = self.recurrent_config {
-            InferenceContext::new_with_recurrent(
-                &self.config,
-                backend,
-                &self.recurrent_mask,
-                rc,
-            )
+            InferenceContext::new_with_recurrent(&self.config, backend, &self.recurrent_mask, rc)
         } else {
             InferenceContext::new(&self.config, backend)
         }
@@ -252,19 +255,19 @@ impl LlamaModel {
         if n_epl == 0 {
             return Ok(None);
         }
-        let (per_layer_embd_data, per_layer_model_proj, per_layer_proj_norm) =
-            match (
-                &self.per_layer_token_embd,
-                &self.per_layer_model_proj,
-                &self.per_layer_proj_norm,
-            ) {
-                (Some(_), Some(proj), Some(norm)) => {
-                    let embd_data = self.dequantize_per_layer_embeddings(backend)?
-                        .expect("PLIE embedding must exist");
-                    (embd_data, proj, norm)
-                }
-                _ => return Ok(None),
-            };
+        let (per_layer_embd_data, per_layer_model_proj, per_layer_proj_norm) = match (
+            &self.per_layer_token_embd,
+            &self.per_layer_model_proj,
+            &self.per_layer_proj_norm,
+        ) {
+            (Some(_), Some(proj), Some(norm)) => {
+                let embd_data = self
+                    .dequantize_per_layer_embeddings(backend)?
+                    .expect("PLIE embedding must exist");
+                (embd_data, proj, norm)
+            }
+            _ => return Ok(None),
+        };
 
         let n_layers = self.config.num_layers;
         let hidden_size = self.config.hidden_size;
@@ -293,7 +296,9 @@ impl LlamaModel {
                     key: "per_layer_token_embd".into(),
                     message: format!(
                         "PLIE embedding out of bounds: token={}, need {}, have {}",
-                        token, embd_end, per_layer_embd_data.len()
+                        token,
+                        embd_end,
+                        per_layer_embd_data.len()
                     ),
                 });
             }
@@ -516,12 +521,15 @@ impl Model for LlamaModel {
 
             if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
                 let show = std::env::var("LLAMA_DEBUG_FULL").is_ok()
-                    || layer_idx < 4 || layer_idx == self.layers.len() - 1;
+                    || layer_idx < 4
+                    || layer_idx == self.layers.len() - 1;
                 if show {
                     let h = hiddens.last().unwrap().as_f32().unwrap();
                     let rms: f32 = (h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32).sqrt();
-                    eprintln!("[DBG] layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
-                        layer_idx, rms, h[0], h[1], h[2], h[3]);
+                    eprintln!(
+                        "[DBG] layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
+                        layer_idx, rms, h[0], h[1], h[2], h[3]
+                    );
                 }
             }
         }

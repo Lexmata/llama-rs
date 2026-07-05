@@ -179,7 +179,9 @@ mod tests {
 
     #[test]
     fn final_token_minimal_shape() {
-        let ev = CouncilEvent::FinalToken { delta: "Therefore".into() };
+        let ev = CouncilEvent::FinalToken {
+            delta: "Therefore".into(),
+        };
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(json, r#"{"type":"final_token","delta":"Therefore"}"#);
     }
@@ -215,15 +217,30 @@ mod tests {
     #[test]
     fn council_failed_round_trips_for_each_failure_kind() {
         let cases = [
-            CouncilFailure::QuorumLost { round: 0, required: 2, actual: 1 },
-            CouncilFailure::SynthesizerFailed { message: "boom".into() },
-            CouncilFailure::EmbedderFailed { round: 1, message: "oom".into() },
+            CouncilFailure::QuorumLost {
+                round: 0,
+                required: 2,
+                actual: 1,
+            },
+            CouncilFailure::SynthesizerFailed {
+                message: "boom".into(),
+            },
+            CouncilFailure::EmbedderFailed {
+                round: 1,
+                message: "oom".into(),
+            },
             CouncilFailure::Cancelled,
-            CouncilFailure::ConfigError { message: "bad threshold".into() },
-            CouncilFailure::Internal { message: "bug".into() },
+            CouncilFailure::ConfigError {
+                message: "bad threshold".into(),
+            },
+            CouncilFailure::Internal {
+                message: "bug".into(),
+            },
         ];
         for failure in cases {
-            let ev = CouncilEvent::CouncilFailed { error: failure.clone() };
+            let ev = CouncilEvent::CouncilFailed {
+                error: failure.clone(),
+            };
             let json = serde_json::to_string(&ev).unwrap();
             let back: CouncilEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(ev, back, "round-trip failed for {:?}", failure);
