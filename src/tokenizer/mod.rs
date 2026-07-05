@@ -1235,6 +1235,20 @@ impl Tokenizer {
 
     /// BPE encoding for a pre-tokenized segment (no further splitting)
     fn encode_bpe_pretokenized(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+        // Byte-level BPE vocabularies store the GPT-2 byte→unicode form
+        // ("Ġcapital", not " capital"). Map the raw piece first or every
+        // space-carrying token misses the vocab and falls apart into
+        // character tokens (observed against deepseek-v2-lite).
+        if let Some(b2u) = self.gpt2_byte_to_unicode.as_ref() {
+            let mapped: String = text.as_bytes().iter().map(|&b| b2u[b as usize]).collect();
+            if let Some(&id) = self.token_to_id.get(&mapped) {
+                return Ok(vec![id]);
+            }
+            let mut tokens = self.text_to_initial_tokens(&mapped)?;
+            self.apply_bpe_merges(&mut tokens);
+            return Ok(tokens);
+        }
+
         if let Some(&id) = self.token_to_id.get(text) {
             return Ok(vec![id]);
         }
@@ -1440,7 +1454,39 @@ impl Tokenizer {
         let data = std::fs::read_to_string(path)
             .map_err(|e| TokenizerError::MissingData(format!("{}: {}", path.display(), e)))?;
 
-        Self::from_hf_json_str(&data)
+        let mut tok = Self::from_hf_json_str(&data)?;
+
+        // tokenizer_config.json is the authoritative source for BOS/EOS —
+        // added_tokens content heuristics can't cover arbitrary marker names
+        // (DeepSeek uses <｜begin▁of▁sentence｜> / <｜end▁of▁sentence｜>,
+        // which left the defaults bos=1/eos=2 in place: generation never
+        // stopped at the real EOS and then failed to decode it).
+        if let Some(dir) = path.parent() {
+            let config_path = dir.join("tokenizer_config.json");
+            if let Ok(config_str) = std::fs::read_to_string(&config_path)
+                && let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_str)
+            {
+                // Fields are either a plain string or an AddedToken object
+                // with a "content" key.
+                let token_content = |v: &serde_json::Value| -> Option<String> {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.get("content")?.as_str().map(str::to_string))
+                };
+                if let Some(bos) = config.get("bos_token").and_then(token_content)
+                    && let Some(&id) = tok.token_to_id.get(&bos)
+                {
+                    tok.special_tokens.bos_token_id = id;
+                }
+                if let Some(eos) = config.get("eos_token").and_then(token_content)
+                    && let Some(&id) = tok.token_to_id.get(&eos)
+                {
+                    tok.special_tokens.eos_token_id = id;
+                }
+            }
+        }
+
+        Ok(tok)
     }
 
     /// Parse tokenizer from a HuggingFace tokenizer.json string
@@ -1715,23 +1761,18 @@ impl Tokenizer {
             }
         }
 
-        // Detect GPT-2 byte-level BPE
-        let uses_byte_level = root
-            .get("pre_tokenizer")
-            .and_then(|v| {
-                v.get("type").or_else(|| {
-                    // Handle Sequence pre-tokenizer containing ByteLevel
-                    v.get("pretokenizers").and_then(|arr| {
-                        arr.as_array().and_then(|a| {
-                            a.iter().find_map(|pt| {
-                                pt.get("type").filter(|t| t.as_str() == Some("ByteLevel"))
-                            })
-                        })
-                    })
-                })
-            })
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| t == "ByteLevel");
+        // Detect GPT-2 byte-level BPE. The marker can live in the
+        // pre_tokenizer (GPT-2, LLaMA-3 style) OR only in the decoder
+        // (DeepSeek V2: pre_tokenizer is a Sequence of Splits, and the
+        // byte-level mapping is declared as {"decoder": {"type": "ByteLevel"}}).
+        let type_is_byte_level =
+            |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()) == Some("ByteLevel");
+        let uses_byte_level = root.get("pre_tokenizer").is_some_and(|v| {
+            type_is_byte_level(v)
+                || v.get("pretokenizers")
+                    .and_then(|arr| arr.as_array())
+                    .is_some_and(|a| a.iter().any(type_is_byte_level))
+        }) || root.get("decoder").is_some_and(type_is_byte_level);
 
         let (gpt2_unicode_to_byte, gpt2_byte_to_unicode) =
             if tokenizer_type == TokenizerType::BPE && uses_byte_level {
@@ -2134,6 +2175,99 @@ mod tests {
         };
         let result = pt_no_space.apply("Hello world");
         assert_eq!(result, vec!["Hello", " world"]);
+    }
+
+    /// BOS/EOS must resolve from tokenizer_config.json when the added_tokens
+    /// content heuristics can't recognize the marker names (DeepSeek's
+    /// <BEGIN>/<END>-style tokens). Without this, generation never stops at
+    /// EOS and decoding the generated EOS id fails.
+    #[test]
+    fn test_special_tokens_from_tokenizer_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{
+                "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "c": 2}, "merges": []},
+                "added_tokens": [
+                    {"id": 100000, "content": "<BSTART>", "special": true},
+                    {"id": 100001, "content": "<BEND>", "special": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{
+                "bos_token": {"__type": "AddedToken", "content": "<BSTART>"},
+                "eos_token": "<BEND>"
+            }"#,
+        )
+        .unwrap();
+
+        let tok = Tokenizer::from_hf_json(dir.path().join("tokenizer.json")).unwrap();
+        assert_eq!(tok.special_tokens.bos_token_id, 100000);
+        assert_eq!(tok.special_tokens.eos_token_id, 100001);
+    }
+
+    /// DeepSeek V2's tokenizer.json declares byte-level behavior only in the
+    /// decoder ({"type": "ByteLevel"}); its pre_tokenizer is a Sequence of
+    /// Split entries with no ByteLevel member. Detection keyed only on the
+    /// pre_tokenizer leaves the GPT-2 byte mappings unbuilt, so decoded text
+    /// keeps literal Ġ markers instead of spaces.
+    #[test]
+    fn test_byte_level_detected_from_decoder() {
+        let json = r#"{
+            "model": {
+                "type": "BPE",
+                "vocab": {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "Ġhello": 5, "Ġworld": 6},
+                "merges": []
+            },
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "[\r\n]"}, "behavior": "Isolated", "invert": false}
+                ]
+            },
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "added_tokens": []
+        }"#;
+
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        let text = tok.decode(&[5, 6]).unwrap();
+        assert_eq!(text, " hello world", "Ġ must decode to space, got {text:?}");
+    }
+
+    /// When a pre_tokenizer is declared (DeepSeek V2: Sequence of Splits),
+    /// encoding goes through the HF pipeline path — which must still apply
+    /// the GPT-2 byte→unicode mapping before vocab lookup. Without it,
+    /// " hello" is looked up raw instead of as "Ġhello" and the prompt
+    /// tokenizes to garbage (observed against deepseek-v2-lite: our ids
+    /// diverged from HF tokenizers on every word after the first).
+    #[test]
+    fn test_byte_level_encode_with_pre_tokenizer() {
+        let json = r#"{
+            "model": {
+                "type": "BPE",
+                "vocab": {"a": 0, "b": 1, "c": 2, "d": 3,
+                          "Ġ": 4, "h": 5, "e": 6, "l": 7, "o": 8,
+                          "Ġh": 9, "Ġhe": 10, "Ġhel": 11, "Ġhell": 12, "Ġhello": 13},
+                "merges": ["Ġ h", "Ġh e", "Ġhe l", "Ġhel l", "Ġhell o"]
+            },
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "[\r\n]"}, "behavior": "Isolated", "invert": false},
+                    {"type": "Digits", "individual_digits": true},
+                    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+                ]
+            },
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "added_tokens": []
+        }"#;
+
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        let ids = tok.encode(" hello", false).unwrap();
+        assert_eq!(ids, vec![13], "space must map to Ġ before BPE, got {ids:?}");
     }
 
     #[test]
