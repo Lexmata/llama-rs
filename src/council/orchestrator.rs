@@ -8,20 +8,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::stream::Stream;
 use futures::StreamExt;
+use futures::stream::Stream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::council::agent::{
-    Agent, AgentError, ChatMessage, ChatRequest, ChatRole,
-};
+use crate::council::agent::{Agent, AgentError, ChatMessage, ChatRequest, ChatRole};
 use crate::council::config::{CouncilConfig, SamplingConfig};
 use crate::council::convergence::{self, ConvergenceOutcome};
 use crate::council::embedder::Embedder;
-use crate::council::event::{
-    CouncilEvent, CouncilFailure, CouncilStartedSummary, ExpertId,
-};
+use crate::council::event::{CouncilEvent, CouncilFailure, CouncilStartedSummary, ExpertId};
 use crate::council::transcript::{Answer, Round};
 
 /// Thin parameter bundle shared across the orchestrator.
@@ -159,9 +155,7 @@ fn failure_to_error(failure: CouncilFailure) -> CouncilError {
         CouncilFailure::SynthesizerFailed { message } => {
             CouncilError::SynthesizerFailed { message }
         }
-        CouncilFailure::EmbedderFailed { message, .. } => {
-            CouncilError::EmbedderFailed { message }
-        }
+        CouncilFailure::EmbedderFailed { message, .. } => CouncilError::EmbedderFailed { message },
         CouncilFailure::Cancelled => CouncilError::Cancelled,
         CouncilFailure::ConfigError { message } | CouncilFailure::Internal { message } => {
             CouncilError::Internal(message)
@@ -623,7 +617,13 @@ mod tests {
         ];
         let synth = arc_agent("S", vec![Script::Tokens(vec!["F"])]);
         let scripts: Vec<Vec<f32>> = (0..6)
-            .map(|i| if i % 2 == 0 { vec![1.0, 0.0] } else { vec![0.0, 1.0] })
+            .map(|i| {
+                if i % 2 == 0 {
+                    vec![1.0, 0.0]
+                } else {
+                    vec![0.0, 1.0]
+                }
+            })
             .collect();
         let embedder: Arc<dyn Embedder> = Arc::new(MockEmbedder::new(2, scripts));
 

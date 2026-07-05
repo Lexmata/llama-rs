@@ -14,9 +14,9 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 use llama_rs::diagnostics::{
-    compare, find_profile_for_architecture, generate_profile, list_builtin_profile_names,
-    load_builtin_profile, load_profile_file, render_json, render_text, GgufSource, ModelSource,
-    ReportContext, SafetensorsSource,
+    GgufSource, ModelSource, ReportContext, SafetensorsSource, compare,
+    find_profile_for_architecture, generate_profile, list_builtin_profile_names,
+    load_builtin_profile, load_profile_file, render_json, render_text,
 };
 use llama_rs::gguf::{GgufFile, MetadataValue};
 
@@ -339,11 +339,7 @@ fn resolve_profile_for_diff(
     }
 }
 
-fn run_generate_profile(
-    path: &str,
-    out: Option<&std::path::Path>,
-    name: Option<&str>,
-) -> i32 {
+fn run_generate_profile(path: &str, out: Option<&std::path::Path>, name: Option<&str>) -> i32 {
     let source = match open_source(path) {
         Ok(s) => s,
         Err(code) => return code,

@@ -1,5 +1,5 @@
-use llama_rs::model::ModelLoader;
 use llama_rs::model::AttentionLayerType;
+use llama_rs::model::ModelLoader;
 
 #[test]
 fn test_gemma4_e2b_config_parsing() {
@@ -20,7 +20,10 @@ fn test_gemma4_e2b_config_parsing() {
     assert_eq!(config.final_logit_softcap, 30.0);
 
     // Heterogeneous layer configs
-    let lcs = config.attention_layer_configs.as_ref().expect("layer configs");
+    let lcs = config
+        .attention_layer_configs
+        .as_ref()
+        .expect("layer configs");
     assert_eq!(lcs.len(), 35);
 
     // Pattern: 4 SWA + 1 global, repeating (layers 4,9,14,19,24,29,34 are global)

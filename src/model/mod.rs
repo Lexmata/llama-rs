@@ -9,52 +9,59 @@
 //! - Speculative decoding
 
 mod architecture;
+pub mod bert;
 pub mod cache;
 mod config;
-mod kv_quantized;
-pub mod kv_turboquant;
 pub mod deltanet;
-pub mod mamba;
 pub mod embeddings;
 mod error;
 pub mod hf_config;
+mod kv_quantized;
+pub mod kv_turboquant;
 pub mod layers;
 mod llama;
-pub mod bert;
 mod loader;
 pub mod lora;
+pub mod mamba;
+pub mod mamba2;
 pub mod moe;
 pub mod paged;
 pub mod speculative;
 pub mod turboquant;
 
 pub use architecture::Architecture;
-pub use kv_quantized::{KVCacheFormat, QuantizedKVCache};
-pub use kv_turboquant::TurboQuantKVCache;
-pub use turboquant::TurboQuantConfig;
+pub use bert::{BertLayer, BertModel};
 pub use cache::{
     CachedPrefix, PrefixId, PrefixSharing, PromptCache, PromptCacheConfig, PromptCacheStats,
 };
-pub use config::{ActivationType, AttentionLayerConfig, AttentionLayerType, ModelConfig, RopeConfig, RopeScalingType, RopeType};
+pub use config::{
+    ActivationType, AttentionLayerConfig, AttentionLayerType, ModelConfig, RopeConfig,
+    RopeScalingType, RopeType,
+};
+pub use deltanet::{
+    DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
+    RecurrentState,
+};
 pub use embeddings::{
     EmbeddingConfig, EmbeddingError, EmbeddingExtractor, PoolingStrategy, TruncationStrategy,
     cosine_similarity, dot_product, euclidean_distance, find_nearest,
 };
 pub use error::{ModelError, ModelResult};
 pub use hf_config::{HfConfig, RopeScalingConfig};
-pub use deltanet::{
-    DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
-    RecurrentState,
-};
-pub use mamba::{MambaConfig, MambaState, MambaLayer};
-pub use bert::{BertLayer, BertModel};
+pub use kv_quantized::{KVCacheFormat, QuantizedKVCache};
+pub use kv_turboquant::TurboQuantKVCache;
 pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 pub use llama::LlamaModel;
 pub use loader::{ModelLoader, ModelSource, build_llama_model, load_llama_model};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
+pub use mamba::{MambaConfig, MambaLayer, MambaState};
+pub use mamba2::{Mamba2Config, Mamba2Layer, Mamba2State};
 pub use moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
-pub use paged::{BlockId, BlockTable, PageAllocator, PagedKVPool, PagedSequence, DEFAULT_BLOCK_SIZE};
+pub use paged::{
+    BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
+};
 pub use speculative::{SpeculativeConfig, SpeculativeDecoder, SpeculativeMode, SpeculativeStats};
+pub use turboquant::TurboQuantConfig;
 
 use std::sync::Arc;
 
@@ -254,20 +261,15 @@ impl KVCache {
 }
 
 /// Which KV cache implementation to use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub enum KVCacheType {
     /// Standard f32 KV cache (default).
+    #[default]
     F32,
     /// TurboQuant MSE: Hadamard rotation + scalar quantization (biased, lower overhead).
     TurboQuantMSE { bits: u8 },
     /// TurboQuant prod: MSE + QJL correction (unbiased, higher accuracy).
     TurboQuantProd { bits: u8 },
-}
-
-impl Default for KVCacheType {
-    fn default() -> Self {
-        Self::F32
-    }
 }
 
 impl KVCacheType {
@@ -343,17 +345,15 @@ impl InferenceContext {
         backend: Arc<dyn Backend>,
         cache_type: KVCacheType,
     ) -> Self {
-        let tq_cache = cache_type
-            .to_tq_config(config.key_length)
-            .map(|tq_config| {
-                TurboQuantKVCache::new(
-                    config.num_layers,
-                    config.num_kv_heads,
-                    config.max_seq_len,
-                    config.key_length,
-                    tq_config,
-                )
-            });
+        let tq_cache = cache_type.to_tq_config(config.key_length).map(|tq_config| {
+            TurboQuantKVCache::new(
+                config.num_layers,
+                config.num_kv_heads,
+                config.max_seq_len,
+                config.key_length,
+                tq_config,
+            )
+        });
 
         Self {
             kv_cache: build_kv_cache(config),
@@ -376,11 +376,7 @@ impl InferenceContext {
             kv_cache: build_kv_cache(config),
             backend,
             position: 0,
-            recurrent_state: Some(RecurrentState::new(
-                config.num_layers,
-                is_recurrent,
-                rc,
-            )),
+            recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),
             tq_cache: None,
         }
     }

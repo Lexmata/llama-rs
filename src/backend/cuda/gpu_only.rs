@@ -10,12 +10,11 @@
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, LaunchConfig};
 use std::sync::Arc;
 
-use crate::backend::cpu::simd;
 use crate::backend::cpu::CpuBackend;
+use crate::backend::cpu::simd;
 use crate::backend::{BackendError, BackendResult};
-use crate::model::deltanet::DeltaNetConfig;
-use crate::model::layers::{AttentionLayer, FfnLayer, TransformerLayer};
 use crate::model::LlamaModel;
+use crate::model::layers::{AttentionLayer, FfnLayer, TransformerLayer};
 use crate::tensor::{DType, Tensor};
 
 use super::dequant_weights::GpuWeightStore;
@@ -91,6 +90,19 @@ pub struct GpuOnlyInference {
     is_mamba: Vec<bool>,
     // Per-layer Mamba recurrent states (CPU-side, since Mamba is inherently sequential)
     mamba_states: Vec<Option<crate::model::deltanet::RecurrentLayerState>>,
+    // Per-layer flag: true if this layer is Mamba2 SSD
+    is_mamba2: Vec<bool>,
+    // Mamba2 GPU state buffers (conv ring buffer + ssm state per Mamba2 layer)
+    m2_conv_states: Vec<Option<CudaSlice<f32>>>,
+    m2_ssm_states: Vec<Option<CudaSlice<f32>>>,
+    // Mamba2 scratch buffers
+    m2_in_proj: Option<CudaSlice<f32>>,
+    m2_xbc: Option<CudaSlice<f32>>,
+    m2_conv_out: Option<CudaSlice<f32>>,
+    m2_y: Option<CudaSlice<f32>>,
+    m2_y_normed: Option<CudaSlice<f32>>,
+    // Mamba2 config buffer on GPU: [n_heads, head_dim, d_state, n_groups, d_inner, has_d]
+    m2_config_gpu: Option<CudaSlice<i32>>,
 }
 
 #[derive(Clone)]
@@ -108,6 +120,7 @@ struct InferenceConfig {
 // Free-standing GPU kernel helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn rms_norm_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
@@ -141,6 +154,7 @@ fn rms_norm_gpu(
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layer_norm_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
@@ -180,6 +194,7 @@ fn layer_norm_gpu(
 }
 
 /// Dispatch to RMSNorm or LayerNorm depending on whether a bias weight exists
+#[allow(clippy::too_many_arguments)]
 fn norm_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
@@ -204,7 +219,16 @@ fn norm_gpu(
             out,
         )
     } else {
-        rms_norm_gpu(kernels, weights, stream, hidden_size, norm_eps, weight_name, x, out)
+        rms_norm_gpu(
+            kernels,
+            weights,
+            stream,
+            hidden_size,
+            norm_eps,
+            weight_name,
+            x,
+            out,
+        )
     }
 }
 
@@ -222,31 +246,61 @@ fn linear_gpu(
         let n = if qw.shape.len() >= 2 { qw.shape[1] } else { 1 };
 
         let config = LaunchConfig {
-            grid_dim: (((n + 255) / 256) as u32, 1, 1),
+            grid_dim: (n.div_ceil(256) as u32, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
 
         match qw.dtype {
             DType::Q4K => crate::launch_kernel!(
-                stream, kernels.vec_mat_q4k, config,
-                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+                stream,
+                kernels.vec_mat_q4k,
+                config,
+                &qw.data,
+                x,
+                &mut *out,
+                &(k as i32),
+                &(n as i32)
             ),
             DType::Q6K => crate::launch_kernel!(
-                stream, kernels.vec_mat_q6k, config,
-                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+                stream,
+                kernels.vec_mat_q6k,
+                config,
+                &qw.data,
+                x,
+                &mut *out,
+                &(k as i32),
+                &(n as i32)
             ),
             DType::Q5K => crate::launch_kernel!(
-                stream, kernels.vec_mat_q5k, config,
-                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+                stream,
+                kernels.vec_mat_q5k,
+                config,
+                &qw.data,
+                x,
+                &mut *out,
+                &(k as i32),
+                &(n as i32)
             ),
             DType::Q4_0 => crate::launch_kernel!(
-                stream, kernels.vec_mat_q4_0, config,
-                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+                stream,
+                kernels.vec_mat_q4_0,
+                config,
+                &qw.data,
+                x,
+                &mut *out,
+                &(k as i32),
+                &(n as i32)
             ),
             DType::Q8_0 => crate::launch_kernel!(
-                stream, kernels.vec_mat_q8_0, config,
-                &qw.data, x, &mut *out, &(k as i32), &(n as i32)
+                stream,
+                kernels.vec_mat_q8_0,
+                config,
+                &qw.data,
+                x,
+                &mut *out,
+                &(k as i32),
+                &(n as i32)
             ),
             _ => {
                 return Err(BackendError::OperationFailed(format!(
@@ -257,20 +311,25 @@ fn linear_gpu(
         }
         .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
-        if let Some(bias_name) = bias_name {
-            if let Some(bias) = weights.get(bias_name) {
-                let mut temp = stream
-                    .alloc_zeros::<f32>(n)
-                    .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
-                crate::launch_kernel!(
-                    stream, kernels.add_f32, config,
-                    &*out as &CudaSlice<f32>, &bias.data, &mut temp, &(n as i32)
-                )
+        if let Some(bias_name) = bias_name
+            && let Some(bias) = weights.get(bias_name)
+        {
+            let mut temp = stream
+                .alloc_zeros::<f32>(n)
+                .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
+            crate::launch_kernel!(
+                stream,
+                kernels.add_f32,
+                config,
+                &*out as &CudaSlice<f32>,
+                &bias.data,
+                &mut temp,
+                &(n as i32)
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+            stream
+                .memcpy_dtod(&temp, out)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-                stream
-                    .memcpy_dtod(&temp, out)
-                    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-            }
         }
 
         return Ok(());
@@ -284,31 +343,42 @@ fn linear_gpu(
     let n = weight.shape[1];
 
     let config = LaunchConfig {
-        grid_dim: (((n + 255) / 256) as u32, 1, 1),
+        grid_dim: (n.div_ceil(256) as u32, 1, 1),
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
 
     crate::launch_kernel!(
-        stream, kernels.vec_mat_f32, config,
-        x, &weight.data, &mut *out, &(k as i32), &(n as i32)
+        stream,
+        kernels.vec_mat_f32,
+        config,
+        x,
+        &weight.data,
+        &mut *out,
+        &(k as i32),
+        &(n as i32)
     )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
-    if let Some(bias_name) = bias_name {
-        if let Some(bias) = weights.get(bias_name) {
-            let mut temp = stream
-                .alloc_zeros::<f32>(n)
-                .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
-            crate::launch_kernel!(
-                stream, kernels.add_f32, config,
-                &*out as &CudaSlice<f32>, &bias.data, &mut temp, &(n as i32)
-            )
+    if let Some(bias_name) = bias_name
+        && let Some(bias) = weights.get(bias_name)
+    {
+        let mut temp = stream
+            .alloc_zeros::<f32>(n)
+            .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
+        crate::launch_kernel!(
+            stream,
+            kernels.add_f32,
+            config,
+            &*out as &CudaSlice<f32>,
+            &bias.data,
+            &mut temp,
+            &(n as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+        stream
+            .memcpy_dtod(&temp, out)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-            stream
-                .memcpy_dtod(&temp, out)
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-        }
     }
 
     Ok(())
@@ -324,7 +394,7 @@ fn add_gpu(
 ) -> BackendResult<()> {
     let n = hidden_size;
     let config = LaunchConfig {
-        grid_dim: (((n + 255) / 256) as u32, 1, 1),
+        grid_dim: (n.div_ceil(256) as u32, 1, 1),
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -341,7 +411,7 @@ fn mul_gpu(
     out: &mut CudaSlice<f32>,
 ) -> BackendResult<()> {
     let config = LaunchConfig {
-        grid_dim: (((n + 255) / 256) as u32, 1, 1),
+        grid_dim: (n.div_ceil(256) as u32, 1, 1),
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -356,7 +426,7 @@ fn silu_gpu(
     x: &mut CudaSlice<f32>,
 ) -> BackendResult<()> {
     let config = LaunchConfig {
-        grid_dim: (((n + 255) / 256) as u32, 1, 1),
+        grid_dim: (n.div_ceil(256) as u32, 1, 1),
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -364,8 +434,12 @@ fn silu_gpu(
         .alloc_zeros::<f32>(n)
         .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
     crate::launch_kernel!(
-        stream, kernels.silu_f32, config,
-        &*x as &CudaSlice<f32>, &mut temp, &(n as i32)
+        stream,
+        kernels.silu_f32,
+        config,
+        &*x as &CudaSlice<f32>,
+        &mut temp,
+        &(n as i32)
     )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
     stream
@@ -382,7 +456,7 @@ fn gelu_gpu(
     x: &mut CudaSlice<f32>,
 ) -> BackendResult<()> {
     let config = LaunchConfig {
-        grid_dim: (((n + 255) / 256) as u32, 1, 1),
+        grid_dim: (n.div_ceil(256) as u32, 1, 1),
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -399,13 +473,18 @@ fn scaled_add_gpu(
     scale: f32,
 ) -> BackendResult<()> {
     let config = LaunchConfig {
-        grid_dim: (((n + 255) / 256) as u32, 1, 1),
+        grid_dim: (n.div_ceil(256) as u32, 1, 1),
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
     crate::launch_kernel!(
-        stream, kernels.scaled_add_f32, config,
-        &mut *out, x, &scale, &(n as i32)
+        stream,
+        kernels.scaled_add_f32,
+        config,
+        &mut *out,
+        x,
+        &scale,
+        &(n as i32)
     )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
@@ -431,8 +510,8 @@ impl GpuOnlyInference {
             _n_epl,
         ) = model.into_parts();
 
-        let ctx =
-            CudaContext::new(0).map_err(|e| BackendError::InitializationFailed(format!("{}", e)))?;
+        let ctx = CudaContext::new(0)
+            .map_err(|e| BackendError::InitializationFailed(format!("{}", e)))?;
         let stream = ctx.default_stream();
 
         eprintln!("Initializing full GPU inference...");
@@ -451,8 +530,7 @@ impl GpuOnlyInference {
             .iter()
             .enumerate()
             .map(|(i, layer)| {
-                layer.attention().is_some()
-                    && weights.contains(&format!("blk.{}.attn_q.weight", i))
+                layer.attention().is_some() && weights.contains(&format!("blk.{}.attn_q.weight", i))
             })
             .collect();
 
@@ -464,6 +542,11 @@ impl GpuOnlyInference {
         let is_mamba: Vec<bool> = layers
             .iter()
             .map(|l| matches!(&l.attn_layer, AttentionLayer::Mamba(_)))
+            .collect();
+
+        let is_mamba2: Vec<bool> = layers
+            .iter()
+            .map(|l| matches!(&l.attn_layer, AttentionLayer::Mamba2(_)))
             .collect();
 
         // Initialize Mamba recurrent states for CPU-side SSM computation
@@ -484,7 +567,12 @@ impl GpuOnlyInference {
         let expert_intermediate = layers
             .iter()
             .find_map(|l| l.moe())
-            .map(|m| m.experts.first().map(|e| e.gate_proj.shape()[1]).unwrap_or(512))
+            .map(|m| {
+                m.experts
+                    .first()
+                    .map(|e| e.gate_proj.shape()[1])
+                    .unwrap_or(512)
+            })
             .unwrap_or(model_config.intermediate_size);
 
         let config = InferenceConfig {
@@ -520,7 +608,10 @@ impl GpuOnlyInference {
         // path — was affected when this was missing.)
         let cpu_embeddings = if _architecture.is_gemma() {
             let scale = (model_config.hidden_size as f32).sqrt();
-            cpu_embeddings.iter().map(|v| v * scale).collect::<Vec<f32>>()
+            cpu_embeddings
+                .iter()
+                .map(|v| v * scale)
+                .collect::<Vec<f32>>()
         } else {
             cpu_embeddings
         };
@@ -572,22 +663,15 @@ impl GpuOnlyInference {
                     let kv_size = nkv * max_seq_len * kl;
                     let kv_v_size = nkv * max_seq_len * vl;
 
-                    cpu_k_caches.push(Some(Tensor::zeros(
-                        vec![nkv, max_seq_len, kl],
-                        DType::F32,
-                    )));
-                    cpu_v_caches.push(Some(Tensor::zeros(
-                        vec![nkv, max_seq_len, vl],
-                        DType::F32,
-                    )));
+                    cpu_k_caches.push(Some(Tensor::zeros(vec![nkv, max_seq_len, kl], DType::F32)));
+                    cpu_v_caches.push(Some(Tensor::zeros(vec![nkv, max_seq_len, vl], DType::F32)));
                     gpu_k_caches.push(Some(alloc(kv_size)?));
                     gpu_v_caches.push(Some(alloc(kv_v_size)?));
 
                     max_q_out = max_q_out.max(attn.wq.out_features);
                     max_kv_flat = max_kv_flat.max(nkv * kl);
                     max_kv_flat = max_kv_flat.max(nkv * vl);
-                    max_attn_flat =
-                        max_attn_flat.max(model_config.num_heads * vl.max(kl));
+                    max_attn_flat = max_attn_flat.max(model_config.num_heads * vl.max(kl));
                 } else {
                     cpu_k_caches.push(None);
                     cpu_v_caches.push(None);
@@ -640,8 +724,8 @@ impl GpuOnlyInference {
             _ => None,
         });
         if let Some(dn_cfg) = dn_cfg_opt {
-            for i in 0..model_config.num_layers {
-                if is_deltanet[i] {
+            for &layer_is_dn in is_deltanet.iter().take(model_config.num_layers) {
+                if layer_is_dn {
                     let conv_len = (dn_cfg.conv_kernel - 1) * dn_cfg.qkv_dim;
                     let ssm_len = dn_cfg.num_v_heads * dn_cfg.head_v_dim * dn_cfg.head_k_dim;
                     dn_conv_states.push(Some(alloc(conv_len)?));
@@ -688,14 +772,70 @@ impl GpuOnlyInference {
             }
         }
 
+        // Mamba2 GPU state + scratch buffers
+        let mut m2_conv_states: Vec<Option<CudaSlice<f32>>> = Vec::new();
+        let mut m2_ssm_states: Vec<Option<CudaSlice<f32>>> = Vec::new();
+        let mut m2_in_proj_buf = None;
+        let mut m2_xbc_buf = None;
+        let mut m2_conv_out_buf = None;
+        let mut m2_y_buf = None;
+        let mut m2_y_normed_buf = None;
+        let mut m2_config_gpu_buf = None;
+
+        let m2_cfg_opt = deltanet_config.as_ref().and_then(|rc| match rc {
+            crate::model::deltanet::RecurrentConfig::Mamba2(c) => Some(c),
+            _ => None,
+        });
+        if let Some(m2_cfg) = m2_cfg_opt {
+            let conv_ch = m2_cfg.conv_channels();
+            for &layer_is_m2 in is_mamba2.iter().take(model_config.num_layers) {
+                if layer_is_m2 {
+                    let conv_len = (m2_cfg.conv_kernel - 1) * conv_ch;
+                    let ssm_len = m2_cfg.n_heads * m2_cfg.head_dim * m2_cfg.d_state;
+                    m2_conv_states.push(Some(alloc(conv_len)?));
+                    m2_ssm_states.push(Some(alloc(ssm_len)?));
+                } else {
+                    m2_conv_states.push(None);
+                    m2_ssm_states.push(None);
+                }
+            }
+            let proj_len = m2_cfg.d_inner + conv_ch + m2_cfg.n_heads;
+            m2_in_proj_buf = Some(alloc(proj_len)?);
+            m2_xbc_buf = Some(alloc(conv_ch)?);
+            m2_conv_out_buf = Some(alloc(conv_ch)?);
+            m2_y_buf = Some(alloc(m2_cfg.d_inner)?);
+            m2_y_normed_buf = Some(alloc(m2_cfg.d_inner)?);
+
+            let has_d = weights.contains("blk.0.ssm_d");
+            let cfg_data = vec![
+                m2_cfg.n_heads as i32,
+                m2_cfg.head_dim as i32,
+                m2_cfg.d_state as i32,
+                m2_cfg.n_groups as i32,
+                m2_cfg.d_inner as i32,
+                has_d as i32,
+            ];
+            m2_config_gpu_buf = Some(
+                stream
+                    .clone_htod(&cfg_data)
+                    .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?,
+            );
+        } else {
+            for _ in 0..model_config.num_layers {
+                m2_conv_states.push(None);
+                m2_ssm_states.push(None);
+            }
+        }
+
         let attn_count = has_gpu_attention.iter().filter(|&&x| x).count();
         let dn_count = is_deltanet.iter().filter(|&&x| x).count();
         let mamba_count = is_mamba.iter().filter(|&&x| x).count();
+        let mamba2_count = is_mamba2.iter().filter(|&&x| x).count();
         let moe_count = layers.iter().filter(|l| l.moe().is_some()).count();
         let vram_mb = weights.vram_usage() as f64 / (1024.0 * 1024.0);
         eprintln!(
-            "Full GPU inference ready: {:.1} MB VRAM, {} attn + {} DeltaNet + {} Mamba + {} MoE layers",
-            vram_mb, attn_count, dn_count, mamba_count, moe_count,
+            "Full GPU inference ready: {:.1} MB VRAM, {} attn + {} DeltaNet + {} Mamba + {} Mamba2 + {} MoE layers",
+            vram_mb, attn_count, dn_count, mamba_count, mamba2_count, moe_count,
         );
 
         Ok(Self {
@@ -748,6 +888,15 @@ impl GpuOnlyInference {
             is_deltanet,
             is_mamba,
             mamba_states,
+            is_mamba2,
+            m2_conv_states,
+            m2_ssm_states,
+            m2_in_proj: m2_in_proj_buf,
+            m2_xbc: m2_xbc_buf,
+            m2_conv_out: m2_conv_out_buf,
+            m2_y: m2_y_buf,
+            m2_y_normed: m2_y_normed_buf,
+            m2_config_gpu: m2_config_gpu_buf,
         })
     }
 
@@ -905,6 +1054,8 @@ impl GpuOnlyInference {
             self.attention_gpu_forward(layer_idx)?;
         } else if self.is_deltanet[layer_idx] {
             self.deltanet_gpu_forward(layer_idx, &prefix)?;
+        } else if self.is_mamba2[layer_idx] {
+            self.mamba2_gpu_forward(layer_idx, &prefix)?;
         } else if self.is_mamba[layer_idx] {
             self.mamba_cpu_forward(layer_idx)?;
         } else {
@@ -916,7 +1067,9 @@ impl GpuOnlyInference {
 
         // For Mamba (FfnLayer::Identity): output = x + ssm(norm(x)), no FFN
         if matches!(self.layers[layer_idx].ffn_layer, FfnLayer::Identity) {
-            add_gpu(&self.kernels, &self.stream,
+            add_gpu(
+                &self.kernels,
+                &self.stream,
                 hidden_size,
                 &self.residual,
                 &self.hidden_norm,
@@ -954,9 +1107,9 @@ impl GpuOnlyInference {
             // FFN on normalized input
             match &self.layers[layer_idx].ffn_layer {
                 FfnLayer::Dense(ffn) => {
-                let g = ffn.use_gelu;
-                self.dense_ffn_gpu_forward(&prefix, g)?
-            }
+                    let g = ffn.use_gelu;
+                    self.dense_ffn_gpu_forward(&prefix, g)?
+                }
                 FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
                 FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
                 FfnLayer::Identity => unreachable!(),
@@ -970,13 +1123,17 @@ impl GpuOnlyInference {
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
             // hidden = residual + hidden_norm (ffn_out) + attn_gpu
             // Use ffn_down as scratch to avoid aliased borrow
-            add_gpu(&self.kernels, &self.stream,
+            add_gpu(
+                &self.kernels,
+                &self.stream,
                 hidden_size,
                 &self.residual,
                 &self.hidden_norm,
                 &mut self.ffn_down,
             )?;
-            add_gpu(&self.kernels, &self.stream,
+            add_gpu(
+                &self.kernels,
+                &self.stream,
                 hidden_size,
                 &self.ffn_down,
                 &attn_gpu,
@@ -1011,9 +1168,23 @@ impl GpuOnlyInference {
                 &self.hidden_norm,
                 &mut self.gemma_scratch,
             )?;
-            add_gpu(&self.kernels, &self.stream, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
+            add_gpu(
+                &self.kernels,
+                &self.stream,
+                hidden_size,
+                &self.residual,
+                &self.gemma_scratch,
+                &mut self.hidden,
+            )?;
         } else {
-            add_gpu(&self.kernels, &self.stream, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
+            add_gpu(
+                &self.kernels,
+                &self.stream,
+                hidden_size,
+                &self.residual,
+                &self.hidden_norm,
+                &mut self.hidden,
+            )?;
         }
         self.stream
             .memcpy_dtod(&self.hidden, &mut self.residual)
@@ -1070,16 +1241,30 @@ impl GpuOnlyInference {
                 &self.hidden_norm,
                 &mut self.gemma_scratch,
             )?;
-            add_gpu(&self.kernels, &self.stream, hidden_size, &self.residual, &self.gemma_scratch, &mut self.hidden)?;
+            add_gpu(
+                &self.kernels,
+                &self.stream,
+                hidden_size,
+                &self.residual,
+                &self.gemma_scratch,
+                &mut self.hidden,
+            )?;
         } else {
-            add_gpu(&self.kernels, &self.stream, hidden_size, &self.residual, &self.hidden_norm, &mut self.hidden)?;
+            add_gpu(
+                &self.kernels,
+                &self.stream,
+                hidden_size,
+                &self.residual,
+                &self.hidden_norm,
+                &mut self.hidden,
+            )?;
         }
 
         // Gemma per-layer output scale: hidden *= layer_output_scale.
         if let Some(scale) = lscale {
             let n = hidden_size;
             let cfg = LaunchConfig {
-                grid_dim: (((n + 255) / 256) as u32, 1, 1),
+                grid_dim: (n.div_ceil(256) as u32, 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -1141,7 +1326,11 @@ impl GpuOnlyInference {
             &self.weights,
             &self.stream,
             &format!("{}.attn_q.weight", prefix),
-            if self.weights.contains(&q_bias_name) { Some(q_bias_name.as_str()) } else { None },
+            if self.weights.contains(&q_bias_name) {
+                Some(q_bias_name.as_str())
+            } else {
+                None
+            },
             &self.hidden_norm,
             &mut self.attn_q_raw,
         )?;
@@ -1150,7 +1339,11 @@ impl GpuOnlyInference {
             &self.weights,
             &self.stream,
             &format!("{}.attn_k.weight", prefix),
-            if self.weights.contains(&k_bias_name) { Some(k_bias_name.as_str()) } else { None },
+            if self.weights.contains(&k_bias_name) {
+                Some(k_bias_name.as_str())
+            } else {
+                None
+            },
             &self.hidden_norm,
             &mut self.attn_k,
         )?;
@@ -1159,7 +1352,11 @@ impl GpuOnlyInference {
             &self.weights,
             &self.stream,
             &format!("{}.attn_v.weight", prefix),
-            if self.weights.contains(&v_bias_name) { Some(v_bias_name.as_str()) } else { None },
+            if self.weights.contains(&v_bias_name) {
+                Some(v_bias_name.as_str())
+            } else {
+                None
+            },
             &self.hidden_norm,
             &mut self.attn_v,
         )?;
@@ -1182,9 +1379,7 @@ impl GpuOnlyInference {
                 &(kl as i32),
                 &(vl as i32)
             )
-            .map_err(|e| {
-                BackendError::OperationFailed(format!("split_q_gate failed: {}", e))
-            })?;
+            .map_err(|e| BackendError::OperationFailed(format!("split_q_gate failed: {}", e)))?;
         } else {
             self.stream
                 .memcpy_dtod(&self.attn_q_raw, &mut self.attn_q_proper)
@@ -1197,9 +1392,10 @@ impl GpuOnlyInference {
                 .attention()
                 .and_then(|a| a.q_norm.as_ref())
                 .ok_or_else(|| BackendError::OperationFailed("Missing q_norm".into()))?;
-            let norm_w = q_norm.weight.as_f32().map_err(|e| {
-                BackendError::OperationFailed(format!("{}", e))
-            })?;
+            let norm_w = q_norm
+                .weight
+                .as_f32()
+                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
             let norm_dim = norm_w.len();
             let norm_gpu = self
                 .stream
@@ -1223,18 +1419,17 @@ impl GpuOnlyInference {
                 &(kl as i32),
                 &(norm_dim as i32)
             )
-            .map_err(|e| {
-                BackendError::OperationFailed(format!("qk_norm Q failed: {}", e))
-            })?;
+            .map_err(|e| BackendError::OperationFailed(format!("qk_norm Q failed: {}", e)))?;
         }
         if has_k_norm {
             let k_norm = self.layers[layer_idx]
                 .attention()
                 .and_then(|a| a.k_norm.as_ref())
                 .ok_or_else(|| BackendError::OperationFailed("Missing k_norm".into()))?;
-            let norm_w = k_norm.weight.as_f32().map_err(|e| {
-                BackendError::OperationFailed(format!("{}", e))
-            })?;
+            let norm_w = k_norm
+                .weight
+                .as_f32()
+                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
             let norm_dim = norm_w.len();
             let norm_gpu = self
                 .stream
@@ -1258,9 +1453,7 @@ impl GpuOnlyInference {
                 &(kl as i32),
                 &(norm_dim as i32)
             )
-            .map_err(|e| {
-                BackendError::OperationFailed(format!("qk_norm K failed: {}", e))
-            })?;
+            .map_err(|e| BackendError::OperationFailed(format!("qk_norm K failed: {}", e)))?;
         }
 
         // 4. RoPE (full or partial)
@@ -1287,9 +1480,7 @@ impl GpuOnlyInference {
                 &freq_scale,
                 &(if use_neox { 1i32 } else { 0i32 })
             )
-            .map_err(|e| {
-                BackendError::OperationFailed(format!("partial_rope failed: {}", e))
-            })?;
+            .map_err(|e| BackendError::OperationFailed(format!("partial_rope failed: {}", e)))?;
         } else {
             let max_heads = num_heads.max(num_kv_heads) as u32;
             let half_dim = (kl / 2) as u32;
@@ -1312,9 +1503,7 @@ impl GpuOnlyInference {
                 &freq_scale,
                 &(if use_neox { 1i32 } else { 0i32 })
             )
-            .map_err(|e| {
-                BackendError::OperationFailed(format!("rope_single_pos failed: {}", e))
-            })?;
+            .map_err(|e| BackendError::OperationFailed(format!("rope_single_pos failed: {}", e)))?;
         }
 
         // 4b. Gemma 4 V normalization: weightless per-head RMS norm over the value
@@ -1340,9 +1529,7 @@ impl GpuOnlyInference {
                 &(vl as i32),
                 &(vl as i32)
             )
-            .map_err(|e| {
-                BackendError::OperationFailed(format!("v_norm failed: {}", e))
-            })?;
+            .map_err(|e| BackendError::OperationFailed(format!("v_norm failed: {}", e)))?;
         }
 
         // 5. Update GPU KV cache
@@ -1356,7 +1543,7 @@ impl GpuOnlyInference {
         let max_seq_len = gpu_k_cache.len() / (num_kv_heads * kl);
         let total_kv = num_kv_heads * kl;
         let block_size = 256.min(total_kv.next_power_of_two());
-        let grid = ((total_kv + block_size - 1) / block_size) as u32;
+        let grid = total_kv.div_ceil(block_size) as u32;
         let config = LaunchConfig {
             grid_dim: (grid, 1, 1),
             block_dim: (block_size as u32, 1, 1),
@@ -1375,16 +1562,14 @@ impl GpuOnlyInference {
             &(max_seq_len as i32),
             &(pos as i32)
         )
-        .map_err(|e| {
-            BackendError::OperationFailed(format!("update_kv_cache failed: {}", e))
-        })?;
+        .map_err(|e| BackendError::OperationFailed(format!("update_kv_cache failed: {}", e)))?;
 
         // When vl != kl, we need a separate V cache update since the K update
         // above used kl as head_dim. Re-update V with the correct vl stride.
         if vl != kl {
             let total_kv_v = num_kv_heads * vl;
             let bs2 = 256.min(total_kv_v.next_power_of_two());
-            let grid2 = ((total_kv_v + bs2 - 1) / bs2) as u32;
+            let grid2 = total_kv_v.div_ceil(bs2) as u32;
             let config2 = LaunchConfig {
                 grid_dim: (grid2, 1, 1),
                 block_dim: (bs2 as u32, 1, 1),
@@ -1428,8 +1613,8 @@ impl GpuOnlyInference {
             self.kernels.flash_attention_cached,
             config_attn,
             &self.attn_q_proper,
-            &*self.gpu_k_caches[layer_idx].as_ref().unwrap(),
-            &*self.gpu_v_caches[layer_idx].as_ref().unwrap(),
+            self.gpu_k_caches[layer_idx].as_ref().unwrap(),
+            self.gpu_v_caches[layer_idx].as_ref().unwrap(),
             &mut self.attn_out,
             &(num_heads as i32),
             &(num_kv_heads as i32),
@@ -1446,7 +1631,7 @@ impl GpuOnlyInference {
         if has_gate {
             let total = num_heads * vl;
             let bs = 256;
-            let grid_gate = ((total + bs - 1) / bs) as u32;
+            let grid_gate = total.div_ceil(bs) as u32;
             let config_gate = LaunchConfig {
                 grid_dim: (grid_gate, 1, 1),
                 block_dim: (bs as u32, 1, 1),
@@ -1461,12 +1646,11 @@ impl GpuOnlyInference {
                 &mut self.attn_q_raw,
                 &(total as i32)
             )
-            .map_err(|e| {
-                BackendError::OperationFailed(format!("attention_gate failed: {}", e))
-            })?;
-            let src = self.attn_q_raw.try_slice(..total).ok_or_else(|| {
-                BackendError::OperationFailed("gate slice out of bounds".into())
-            })?;
+            .map_err(|e| BackendError::OperationFailed(format!("attention_gate failed: {}", e)))?;
+            let src = self
+                .attn_q_raw
+                .try_slice(..total)
+                .ok_or_else(|| BackendError::OperationFailed("gate slice out of bounds".into()))?;
             let mut dst = self.attn_out.try_slice_mut(..total).ok_or_else(|| {
                 BackendError::OperationFailed("gate slice_mut out of bounds".into())
             })?;
@@ -1536,26 +1720,40 @@ impl GpuOnlyInference {
             .ok_or_else(|| BackendError::OperationFailed("No DeltaNet ba buffer".into()))?;
 
         if self.dn_ba_separate {
-            let dn_beta = self.dn_beta_tmp.as_mut().ok_or_else(|| {
-                BackendError::OperationFailed("No DeltaNet beta buffer".into())
-            })?;
-            let dn_alpha = self.dn_alpha_tmp.as_mut().ok_or_else(|| {
-                BackendError::OperationFailed("No DeltaNet alpha buffer".into())
-            })?;
+            let dn_beta = self
+                .dn_beta_tmp
+                .as_mut()
+                .ok_or_else(|| BackendError::OperationFailed("No DeltaNet beta buffer".into()))?;
+            let dn_alpha = self
+                .dn_alpha_tmp
+                .as_mut()
+                .ok_or_else(|| BackendError::OperationFailed("No DeltaNet alpha buffer".into()))?;
             linear_gpu(
-                &self.kernels, &self.weights, &self.stream,
-                &format!("{}.ssm_beta.weight", prefix), None,
-                &self.hidden_norm, dn_beta,
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                &format!("{}.ssm_beta.weight", prefix),
+                None,
+                &self.hidden_norm,
+                dn_beta,
             )?;
             linear_gpu(
-                &self.kernels, &self.weights, &self.stream,
-                &format!("{}.ssm_alpha.weight", prefix), None,
-                &self.hidden_norm, dn_alpha,
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                &format!("{}.ssm_alpha.weight", prefix),
+                None,
+                &self.hidden_norm,
+                dn_alpha,
             )?;
 
-            let beta_cpu = self.stream.clone_dtoh(dn_beta)
+            let beta_cpu = self
+                .stream
+                .clone_dtoh(dn_beta)
                 .map_err(|e| BackendError::OperationFailed(format!("beta download: {}", e)))?;
-            let alpha_cpu = self.stream.clone_dtoh(dn_alpha)
+            let alpha_cpu = self
+                .stream
+                .clone_dtoh(dn_alpha)
                 .map_err(|e| BackendError::OperationFailed(format!("alpha download: {}", e)))?;
 
             let kv_ratio = dn_cfg.num_v_heads / dn_cfg.num_k_heads.max(1);
@@ -1569,13 +1767,18 @@ impl GpuOnlyInference {
                 }
             }
 
-            self.stream.memcpy_htod(&ba_combined, dn_ba)
+            self.stream
+                .memcpy_htod(&ba_combined, dn_ba)
                 .map_err(|e| BackendError::OperationFailed(format!("ba upload: {}", e)))?;
         } else {
             linear_gpu(
-                &self.kernels, &self.weights, &self.stream,
-                &format!("{}.ssm_ba.weight", prefix), None,
-                &self.hidden_norm, dn_ba,
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                &format!("{}.ssm_ba.weight", prefix),
+                None,
+                &self.hidden_norm,
+                dn_ba,
             )?;
         }
 
@@ -1587,9 +1790,7 @@ impl GpuOnlyInference {
         let conv_w = self
             .weights
             .get(&format!("{}.ssm_conv1d.weight", prefix))
-            .ok_or_else(|| {
-                BackendError::OperationFailed("Missing ssm_conv1d.weight".into())
-            })?;
+            .ok_or_else(|| BackendError::OperationFailed("Missing ssm_conv1d.weight".into()))?;
 
         let dn_conv_out = self
             .dn_conv_out
@@ -1599,7 +1800,7 @@ impl GpuOnlyInference {
         {
             let channels = dn_cfg.qkv_dim;
             let config = LaunchConfig {
-                grid_dim: (((channels + 255) / 256) as u32, 1, 1),
+                grid_dim: (channels.div_ceil(256) as u32, 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -1637,12 +1838,9 @@ impl GpuOnlyInference {
             .get(&format!("{}.ssm_norm.weight", prefix))
             .ok_or_else(|| BackendError::OperationFailed("Missing ssm_norm.weight".into()))?;
 
-        let dn_recurrent_out = self
-            .dn_recurrent_out
-            .as_mut()
-            .ok_or_else(|| {
-                BackendError::OperationFailed("No DeltaNet recurrent_out buffer".into())
-            })?;
+        let dn_recurrent_out = self.dn_recurrent_out.as_mut().ok_or_else(|| {
+            BackendError::OperationFailed("No DeltaNet recurrent_out buffer".into())
+        })?;
 
         let dn_config_gpu = self
             .dn_config_gpu
@@ -1688,6 +1886,173 @@ impl GpuOnlyInference {
     }
 
     // -----------------------------------------------------------------------
+    // Mamba2 (full GPU path)
+    // -----------------------------------------------------------------------
+
+    /// Mamba2 SSD layer fully on GPU: in_proj matmul, conv1d+SiLU (reusing the
+    /// generic deltanet_conv1d_silu kernel), per-head recurrent scan + gate,
+    /// gated RMSNorm over d_inner, out_proj matmul. Result lands in
+    /// hidden_norm, matching the other attention paths.
+    fn mamba2_gpu_forward(&mut self, layer_idx: usize, prefix: &str) -> BackendResult<()> {
+        let m2_cfg = match self.deltanet_config.as_ref() {
+            Some(crate::model::deltanet::RecurrentConfig::Mamba2(c)) => c.clone(),
+            _ => return Err(BackendError::OperationFailed("No Mamba2 config".into())),
+        };
+        let d_inner = m2_cfg.d_inner;
+        let conv_ch = m2_cfg.conv_channels();
+
+        // 1. in_proj on GPU: hidden_norm -> [z | x||B||C | dt]
+        let m2_in_proj = self
+            .m2_in_proj
+            .as_mut()
+            .ok_or_else(|| BackendError::OperationFailed("No Mamba2 in_proj buffer".into()))?;
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &format!("{}.ssm_in.weight", prefix),
+            None,
+            &self.hidden_norm,
+            m2_in_proj,
+        )?;
+
+        // 2. Slice out the x||B||C channels for the conv kernel
+        let m2_xbc = self
+            .m2_xbc
+            .as_mut()
+            .ok_or_else(|| BackendError::OperationFailed("No Mamba2 xbc buffer".into()))?;
+        self.stream
+            .memcpy_dtod(&m2_in_proj.slice(d_inner..d_inner + conv_ch), m2_xbc)
+            .map_err(|e| BackendError::OperationFailed(format!("xbc slice: {}", e)))?;
+
+        // 3. Conv1d + bias + SiLU on GPU
+        let conv_state = self.m2_conv_states[layer_idx]
+            .as_mut()
+            .ok_or_else(|| BackendError::OperationFailed("No Mamba2 conv state".into()))?;
+        let conv_w = self
+            .weights
+            .get(&format!("{}.ssm_conv1d.weight", prefix))
+            .ok_or_else(|| BackendError::OperationFailed("Missing ssm_conv1d.weight".into()))?;
+        let conv_b = self.weights.get(&format!("{}.ssm_conv1d.bias", prefix));
+        let has_bias = conv_b.is_some();
+        // The kernel needs a valid pointer even when there is no bias; reuse
+        // the weight buffer as a dummy that is never read (has_bias = 0).
+        let conv_b = conv_b.unwrap_or(conv_w);
+        let m2_conv_out = self
+            .m2_conv_out
+            .as_mut()
+            .ok_or_else(|| BackendError::OperationFailed("No Mamba2 conv_out buffer".into()))?;
+        {
+            let config = LaunchConfig {
+                grid_dim: (conv_ch.div_ceil(256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.mamba2_conv1d_silu,
+                config,
+                &mut *conv_state,
+                &*m2_xbc,
+                &conv_w.data,
+                &conv_b.data,
+                &mut *m2_conv_out,
+                &(conv_ch as i32),
+                &(m2_cfg.conv_kernel as i32),
+                &(has_bias as i32)
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("mamba2 conv1d_silu: {}", e)))?;
+        }
+
+        // 4. Per-head recurrent scan + silu(z) gate
+        let ssm_state = self.m2_ssm_states[layer_idx]
+            .as_mut()
+            .ok_or_else(|| BackendError::OperationFailed("No Mamba2 ssm state".into()))?;
+        let ssm_a = self
+            .weights
+            .get(&format!("{}.ssm_a", prefix))
+            .ok_or_else(|| BackendError::OperationFailed("Missing ssm_a".into()))?;
+        let ssm_d = self
+            .weights
+            .get(&format!("{}.ssm_d", prefix))
+            .unwrap_or(ssm_a);
+        let dt_bias = self
+            .weights
+            .get(&format!("{}.ssm_dt.bias", prefix))
+            .ok_or_else(|| BackendError::OperationFailed("Missing ssm_dt.bias".into()))?;
+        let m2_y = self
+            .m2_y
+            .as_mut()
+            .ok_or_else(|| BackendError::OperationFailed("No Mamba2 y buffer".into()))?;
+        let m2_config_gpu = self
+            .m2_config_gpu
+            .as_ref()
+            .ok_or_else(|| BackendError::OperationFailed("No Mamba2 config buffer".into()))?;
+        {
+            let config = LaunchConfig {
+                grid_dim: (m2_cfg.n_heads as u32, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.mamba2_recurrent,
+                config,
+                &mut *ssm_state,
+                &*m2_conv_out,
+                &*m2_in_proj,
+                &ssm_a.data,
+                &ssm_d.data,
+                &dt_bias.data,
+                &mut *m2_y,
+                m2_config_gpu
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("mamba2_recurrent: {}", e)))?;
+        }
+
+        // 5. Gated RMSNorm with per-group statistics (ssm_norm is [d_inner/g, g])
+        let m2_y_normed = self
+            .m2_y_normed
+            .as_mut()
+            .ok_or_else(|| BackendError::OperationFailed("No Mamba2 y_normed buffer".into()))?;
+        let norm_w = self
+            .weights
+            .get(&format!("{}.ssm_norm.weight", prefix))
+            .ok_or_else(|| BackendError::OperationFailed("Missing ssm_norm.weight".into()))?;
+        {
+            let config = LaunchConfig {
+                grid_dim: (m2_cfg.n_groups as u32, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.mamba2_group_norm,
+                config,
+                &*m2_y,
+                &norm_w.data,
+                &mut *m2_y_normed,
+                &((d_inner / m2_cfg.n_groups) as i32),
+                &self.config.norm_eps
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("mamba2_group_norm: {}", e)))?;
+        }
+
+        // 6. out_proj on GPU → hidden_norm (scratch, matching other paths)
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &format!("{}.ssm_out.weight", prefix),
+            None,
+            m2_y_normed as &CudaSlice<f32>,
+            &mut self.hidden_norm,
+        )?;
+
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // Dense FFN (existing GPU path)
     // -----------------------------------------------------------------------
 
@@ -1712,7 +2077,12 @@ impl GpuOnlyInference {
         )?;
 
         if use_gelu {
-            gelu_gpu(&self.kernels, &self.stream, self.config.intermediate_size, &mut self.ffn_gate)?;
+            gelu_gpu(
+                &self.kernels,
+                &self.stream,
+                self.config.intermediate_size,
+                &mut self.ffn_gate,
+            )?;
         } else {
             silu_gpu(
                 &self.kernels,
@@ -1722,7 +2092,9 @@ impl GpuOnlyInference {
             )?;
         }
 
-        mul_gpu(&self.kernels, &self.stream,
+        mul_gpu(
+            &self.kernels,
+            &self.stream,
             self.config.intermediate_size,
             &self.ffn_gate,
             &self.ffn_up,
@@ -1755,17 +2127,25 @@ impl GpuOnlyInference {
             &self.weights,
             &self.stream,
             &format!("{}.ffn_up.weight", prefix),
-            if self.weights.contains(&up_bias) { Some(up_bias.as_str()) } else { None },
+            if self.weights.contains(&up_bias) {
+                Some(up_bias.as_str())
+            } else {
+                None
+            },
             &self.hidden_norm,
             &mut self.ffn_up,
         )?;
 
         // Determine activation: GELU for Phi-2 etc., SiLU for others
-        let use_gelu = self.layers.iter().find_map(|l| l.no_gate_ffn()).map_or(false, |f| f.use_gelu);
+        let use_gelu = self
+            .layers
+            .iter()
+            .find_map(|l| l.no_gate_ffn())
+            .is_some_and(|f| f.use_gelu);
         if use_gelu {
             let n = self.config.intermediate_size;
             let config = LaunchConfig {
-                grid_dim: (((n + 255) / 256) as u32, 1, 1),
+                grid_dim: (n.div_ceil(256) as u32, 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -1791,7 +2171,11 @@ impl GpuOnlyInference {
             &self.weights,
             &self.stream,
             &format!("{}.ffn_down.weight", prefix),
-            if self.weights.contains(&down_bias) { Some(down_bias.as_str()) } else { None },
+            if self.weights.contains(&down_bias) {
+                Some(down_bias.as_str())
+            } else {
+                None
+            },
             &self.ffn_up,
             &mut self.hidden_norm,
         )?;
@@ -1820,20 +2204,12 @@ impl GpuOnlyInference {
             .ok_or_else(|| BackendError::OperationFailed("Missing Mamba state".into()))?;
         let mb_state = match mamba_state {
             crate::model::deltanet::RecurrentLayerState::Mamba(ms) => ms,
-            _ => {
-                return Err(BackendError::OperationFailed(
-                    "Expected Mamba state".into(),
-                ))
-            }
+            _ => return Err(BackendError::OperationFailed("Expected Mamba state".into())),
         };
 
         let mamba_layer = match &self.layers[layer_idx].attn_layer {
             AttentionLayer::Mamba(mb) => mb,
-            _ => {
-                return Err(BackendError::OperationFailed(
-                    "Expected Mamba layer".into(),
-                ))
-            }
+            _ => return Err(BackendError::OperationFailed("Expected Mamba layer".into())),
         };
 
         let output = mamba_layer
@@ -1891,10 +2267,7 @@ impl GpuOnlyInference {
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         // Normalize logits (subtract max for numerical stability)
-        let max_logit = logits_cpu
-            .iter()
-            .cloned()
-            .fold(f32::NEG_INFINITY, f32::max);
+        let max_logit = logits_cpu.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         for l in &mut logits_cpu {
             *l -= max_logit;
         }
@@ -1907,10 +2280,7 @@ impl GpuOnlyInference {
         let top_logits: Vec<f32> = indexed[..top_k].iter().map(|(_, l)| *l).collect();
 
         // Softmax over top-k to get routing weights
-        let max_val = top_logits
-            .iter()
-            .cloned()
-            .fold(f32::NEG_INFINITY, f32::max);
+        let max_val = top_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let exp_sum: f32 = top_logits.iter().map(|&l| (l - max_val).exp()).sum();
         let routing_weights: Vec<f32> = top_logits
             .iter()
@@ -1980,7 +2350,9 @@ impl GpuOnlyInference {
             )?;
 
             // gate * up → moe_expert_down (reuse as intermediate)
-            mul_gpu(&self.kernels, &self.stream,
+            mul_gpu(
+                &self.kernels,
+                &self.stream,
                 expert_intermediate,
                 &self.moe_expert_gate,
                 &self.moe_expert_up,
@@ -1999,7 +2371,9 @@ impl GpuOnlyInference {
             )?;
 
             // Weighted accumulation: moe_hidden += weight * expert_out
-            scaled_add_gpu(&self.kernels, &self.stream,
+            scaled_add_gpu(
+                &self.kernels,
+                &self.stream,
                 hidden_size,
                 &mut self.moe_hidden,
                 &self.moe_expert_out,
@@ -2065,7 +2439,9 @@ impl GpuOnlyInference {
                     &mut self.moe_expert_up,
                 )?;
 
-                mul_gpu(&self.kernels, &self.stream,
+                mul_gpu(
+                    &self.kernels,
+                    &self.stream,
                     expert_intermediate,
                     &self.moe_expert_gate,
                     &self.moe_expert_up,
@@ -2082,7 +2458,9 @@ impl GpuOnlyInference {
                     &mut self.moe_expert_out,
                 )?;
 
-                scaled_add_gpu(&self.kernels, &self.stream,
+                scaled_add_gpu(
+                    &self.kernels,
+                    &self.stream,
                     hidden_size,
                     &mut self.moe_hidden,
                     &self.moe_expert_out,

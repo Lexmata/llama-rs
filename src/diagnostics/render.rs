@@ -3,8 +3,8 @@
 use std::fmt::Write;
 
 use crate::diagnostics::report::{
-    DiagnosticReport, MissingTensor, ProfileRef, ShapeMismatch, TensorPattern,
-    UnexpectedTensor, Verdict,
+    DiagnosticReport, MissingTensor, ProfileRef, ShapeMismatch, TensorPattern, UnexpectedTensor,
+    Verdict,
 };
 use crate::diagnostics::shape::ShapeExpr;
 
@@ -58,7 +58,9 @@ pub fn render_text(report: &DiagnosticReport) -> String {
             let _ = writeln!(
                 &mut out,
                 "  {:<width$} = {:<8} ({})",
-                s.name, s.value, s.source,
+                s.name,
+                s.value,
+                s.source,
                 width = width
             );
         }
@@ -113,7 +115,11 @@ pub fn render_text(report: &DiagnosticReport) -> String {
             &mut out,
             "Unexpected tensors ({} pattern{}, {} entries):",
             report.unexpected_tensors.len(),
-            if report.unexpected_tensors.len() == 1 { "" } else { "s" },
+            if report.unexpected_tensors.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
             total
         );
         render_unexpected_list(&mut out, &report.unexpected_tensors);
@@ -139,12 +145,7 @@ pub fn render_text(report: &DiagnosticReport) -> String {
             report.shape_comparisons_skipped.len()
         );
         for s in &report.shape_comparisons_skipped {
-            let _ = writeln!(
-                &mut out,
-                "  {} — {}",
-                format_pattern(&s.pattern),
-                s.reason
-            );
+            let _ = writeln!(&mut out, "  {} — {}", format_pattern(&s.pattern), s.reason);
         }
         let _ = writeln!(&mut out);
     }
@@ -212,9 +213,17 @@ pub fn render_text(report: &DiagnosticReport) -> String {
         "Summary: {} required missing, {} unexpected pattern{}, {} shape mismatch{}, {} hypothes{}.",
         summary.required_missing,
         summary.unexpected_patterns,
-        if summary.unexpected_patterns == 1 { "" } else { "s" },
+        if summary.unexpected_patterns == 1 {
+            ""
+        } else {
+            "s"
+        },
         summary.shape_mismatches,
-        if summary.shape_mismatches == 1 { "" } else { "es" },
+        if summary.shape_mismatches == 1 {
+            ""
+        } else {
+            "es"
+        },
         summary.hypotheses,
         if summary.hypotheses == 1 { "is" } else { "es" },
     );
@@ -247,7 +256,9 @@ fn format_pattern(pattern: &TensorPattern) -> String {
     if pattern.layers.is_empty() {
         pattern.name.clone()
     } else if let Some(range) = contiguous_range(&pattern.layers) {
-        pattern.name.replace("{layer}", &format!("{{{}..{}}}", range.0, range.1))
+        pattern
+            .name
+            .replace("{layer}", &format!("{{{}..{}}}", range.0, range.1))
     } else {
         let layers: Vec<String> = pattern.layers.iter().map(|l| l.to_string()).collect();
         pattern
@@ -354,8 +365,8 @@ mod tests {
     use super::*;
     use crate::diagnostics::report::{
         ArchitectureInfo, DiagnosticReport, FormatInfo, Hypothesis, HypothesisTriggers,
-        MetadataDelta, MetadataDeltas, MissingTensor, ProfileRef, ResolvedSymbol,
-        ShapeMismatch, Summary, TensorPattern, UnexpectedTensor, Verdict, SCHEMA_VERSION,
+        MetadataDelta, MetadataDeltas, MissingTensor, ProfileRef, ResolvedSymbol, SCHEMA_VERSION,
+        Summary, TensorPattern, UnexpectedTensor, Verdict,
     };
     use crate::diagnostics::shape::ShapeExpr;
     use crate::diagnostics::types::{MetadataValue, TensorDtype};

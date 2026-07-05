@@ -1,8 +1,8 @@
 #![cfg(feature = "hailo")]
 
 use llama_rs::backend::hailo::{
-    check_cache, model_config_hash, resolve_hef_path, HailoBackend, HailoConfig, HailoQuantization,
-    HefManifest,
+    HailoBackend, HailoConfig, HailoQuantization, HefManifest, check_cache, model_config_hash,
+    resolve_hef_path,
 };
 use llama_rs::backend::{Backend, BackendError};
 use llama_rs::model::ModelConfig;

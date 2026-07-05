@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-07-05
+
+### Added
+
+- Mamba2 (state space duality) architecture support, CPU and CUDA. `Architecture::Mamba2` previously fell through to the Mamba1 loader and failed on every real checkpoint. The new implementation (designed clean-room from the SSD paper plus GGUF inspection) covers the per-head scalar decay `exp(dt*A)`, grouped B/C with `ssm.group_count`, dt taken directly from the input projection with a per-head bias, and a gated RMSNorm with per-group statistics (`ssm_norm` is stored `[d_inner/g, g]`). On CUDA the whole layer runs on GPU via three new kernels (`mamba2_conv1d_silu`, `mamba2_recurrent`, `mamba2_group_norm`). Verified end-to-end on state-spaces mamba2-2.7b (Q5_K), whiff-mamba2-50M (bf16), and Codestral Mamba 7B (Q4_0, group_count=8) with token-exact CPU/CUDA parity on x86_64 (RTX 4090) and aarch64 (DGX Spark GB10). GGUF note: `ssm.time_step_rank` holds the head count for mamba2; `head_dim = inner_size / n_heads`.
+
+### Fixed
+
+- BF16/F16 GGUF weights failed at inference with `DTypeMismatch: expected F32, got BF16` — `Linear::forward` routed all non-quantized dtypes to the F32-only `vec_mat`. Half-precision weights now go through the fused `vec_mat_q` path, which already supported them.
+
 ## [0.17.1] - 2026-07-01
 
 ### Changed

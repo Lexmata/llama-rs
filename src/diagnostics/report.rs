@@ -45,7 +45,10 @@ impl Verdict {
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum ProfileRef {
     /// A built-in profile by name.
-    Builtin { name: String, extends: Option<String> },
+    Builtin {
+        name: String,
+        extends: Option<String>,
+    },
     /// A user-supplied profile file.
     File { path: String, name: String },
     /// Pairwise-diff mode against another model file.

@@ -228,8 +228,12 @@ impl HfClient {
     /// GGUF takes priority if both formats are present.
     pub fn detect_repo_type(&self, repo_id: &str) -> HfResult<RepoType> {
         let files = self.list_files(repo_id)?;
-        let has_gguf = files.iter().any(|f| f.is_file() && f.path.ends_with(".gguf"));
-        let has_st = files.iter().any(|f| f.is_file() && f.path.ends_with(".safetensors"));
+        let has_gguf = files
+            .iter()
+            .any(|f| f.is_file() && f.path.ends_with(".gguf"));
+        let has_st = files
+            .iter()
+            .any(|f| f.is_file() && f.path.ends_with(".safetensors"));
 
         if has_gguf {
             Ok(RepoType::Gguf)

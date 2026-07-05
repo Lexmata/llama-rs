@@ -144,9 +144,7 @@ mod tests {
     use crate::council::agent::{ChatMessage, ChatRequest, ChatRole};
     use crate::council::config::SamplingConfig;
     use crate::council::proto::council_server::{Council as CouncilService, CouncilServer};
-    use crate::council::proto::{
-        ChatToken as ProtoChatToken, HelloRequest, HelloResponse,
-    };
+    use crate::council::proto::{ChatToken as ProtoChatToken, HelloRequest, HelloResponse};
     use futures::stream::Stream;
     use std::pin::Pin;
     use std::time::Duration;
@@ -215,10 +213,7 @@ mod tests {
         let svc = CouncilServer::new(FixedAgent { tokens });
 
         let incoming = futures::stream::unfold(listener, |listener| async move {
-            let res = listener
-                .accept()
-                .await
-                .map(|(stream, _)| stream);
+            let res = listener.accept().await.map(|(stream, _)| stream);
             Some((res, listener))
         });
 
