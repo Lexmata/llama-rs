@@ -53,7 +53,13 @@ pub struct MlaKvCache {
 }
 
 impl MlaKvCache {
-    pub fn new(num_layers: usize, num_heads: usize, max_seq: usize, qk_head_dim: usize, v_head_dim: usize) -> Self {
+    pub fn new(
+        num_layers: usize,
+        num_heads: usize,
+        max_seq: usize,
+        qk_head_dim: usize,
+        v_head_dim: usize,
+    ) -> Self {
         let k_cache: Vec<Tensor> = (0..num_layers)
             .map(|_| Tensor::zeros(vec![num_heads, max_seq, qk_head_dim], DType::F32))
             .collect();
@@ -174,15 +180,16 @@ impl DeepSeekModel {
         let embd_data = self.token_embd.as_f32()?;
         // PyTorch: [vocab, hidden] row-major. Row `token_idx` is the embedding.
         let src = token_idx * hidden;
-        Tensor::from_f32(&embd_data[src..src + hidden], vec![hidden]).map_err(|e| {
-            ModelError::ConfigError(format!("Tensor::from_f32 in embed_token: {e}"))
-        })
+        Tensor::from_f32(&embd_data[src..src + hidden], vec![hidden])
+            .map_err(|e| ModelError::ConfigError(format!("Tensor::from_f32 in embed_token: {e}")))
     }
 
     /// Compute logits from a final hidden state of shape `[hidden_size]`.
     fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
         let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
-        self.lm_head.forward(hidden, &mut logits, backend).map_err(ModelError::Backend)?;
+        self.lm_head
+            .forward(hidden, &mut logits, backend)
+            .map_err(ModelError::Backend)?;
         Ok(logits)
     }
 
@@ -237,7 +244,8 @@ impl DeepSeekModel {
         let ffn_out = match &layer.ffn {
             DeepSeekFfn::Dense(ffn) => {
                 let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
-                ffn.forward(&h_norm2, &mut out, backend).map_err(ModelError::Backend)?;
+                ffn.forward(&h_norm2, &mut out, backend)
+                    .map_err(ModelError::Backend)?;
                 out
             }
             DeepSeekFfn::Moe(moe) => moe.forward(&h_norm2, backend)?,
@@ -327,9 +335,7 @@ impl DeepSeekModel {
 mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
-    use crate::model::config::{
-        DeepSeekMoeConfig, MlaConfig, ScoringFunc, TopkMethod,
-    };
+    use crate::model::config::{DeepSeekMoeConfig, MlaConfig, ScoringFunc, TopkMethod};
     use crate::model::moe::MoeExpert;
     use crate::model::rope_yarn::YarnParams;
 
@@ -400,7 +406,9 @@ mod tests {
         };
 
         let token_embd = Tensor::from_f32(
-            &(0..vocab * hidden).map(|i| (i as f32) * 0.001).collect::<Vec<_>>(),
+            &(0..vocab * hidden)
+                .map(|i| (i as f32) * 0.001)
+                .collect::<Vec<_>>(),
             vec![vocab, hidden],
         )
         .unwrap();
@@ -413,13 +421,25 @@ mod tests {
             let kv_a = const_linear(vec![hidden, mla.kv_lora_rank + mla.qk_rope_head_dim], 0.03);
             let kv_a_norm = const_norm(mla.kv_lora_rank, 1.0);
             let kv_b = const_linear(
-                vec![mla.kv_lora_rank, num_heads * (mla.qk_nope_head_dim + mla.v_head_dim)],
+                vec![
+                    mla.kv_lora_rank,
+                    num_heads * (mla.qk_nope_head_dim + mla.v_head_dim),
+                ],
                 0.04,
             );
             let o_proj = const_linear(vec![num_heads * mla.v_head_dim, hidden], 0.05);
             let mla_layer = MlaLayer::new(
-                mla, num_heads, Some(q_proj), None, None, None,
-                kv_a, kv_a_norm, kv_b, o_proj, yarn,
+                mla,
+                num_heads,
+                Some(q_proj),
+                None,
+                None,
+                None,
+                kv_a,
+                kv_a_norm,
+                kv_b,
+                o_proj,
+                yarn,
             )
             .unwrap();
 
@@ -528,7 +548,9 @@ mod tests {
         let (model, cfg) = tiny_deepseek_model();
         let backend = CpuBackend::default();
         let mut cache = model.create_mla_cache();
-        let logits = model.forward_with_mla_cache(&[3], &mut cache, &backend).unwrap();
+        let logits = model
+            .forward_with_mla_cache(&[3], &mut cache, &backend)
+            .unwrap();
         assert_eq!(logits.shape(), &[cfg.vocab_size]);
         assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
         assert_eq!(cache.seq_len, 1);
@@ -539,8 +561,12 @@ mod tests {
         let (model, _cfg) = tiny_deepseek_model();
         let backend = CpuBackend::default();
         let mut cache = model.create_mla_cache();
-        let _ = model.forward_with_mla_cache(&[1], &mut cache, &backend).unwrap();
-        let _ = model.forward_with_mla_cache(&[2], &mut cache, &backend).unwrap();
+        let _ = model
+            .forward_with_mla_cache(&[1], &mut cache, &backend)
+            .unwrap();
+        let _ = model
+            .forward_with_mla_cache(&[2], &mut cache, &backend)
+            .unwrap();
         assert_eq!(cache.seq_len, 2);
     }
 

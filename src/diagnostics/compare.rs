@@ -13,10 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::diagnostics::model_source::ModelSource;
 use crate::diagnostics::profile::{ExpectedTensor, Hint, Profile, SymbolDef, SymbolSource};
 use crate::diagnostics::report::{
-    ArchitectureInfo, DiagnosticReport, FormatInfo, Hypothesis, HypothesisTriggers,
-    MetadataDelta, MetadataDeltas, MissingTensor, ProfileRef, ResolvedSymbol,
+    ArchitectureInfo, DiagnosticReport, FormatInfo, Hypothesis, HypothesisTriggers, MetadataDelta,
+    MetadataDeltas, MissingTensor, ProfileRef, ResolvedSymbol, SCHEMA_VERSION,
     ShapeComparisonSkipped, ShapeMismatch, Summary, TensorPattern, UnexpectedTensor, Verdict,
-    Warning, SCHEMA_VERSION,
+    Warning,
 };
 use crate::diagnostics::shape::{ShapeExpr, SymbolTable};
 use crate::diagnostics::types::{MetadataBundle, TensorRecord};
@@ -67,8 +67,11 @@ pub fn compare(
 
     let classification = classify(&inventory, &required_patterns, &optional_patterns, &symbols);
     let metadata_deltas = classify_metadata(profile, &metadata);
-    let hypotheses =
-        fire_hypotheses(&profile.hints, &classification.missing, &classification.unexpected);
+    let hypotheses = fire_hypotheses(
+        &profile.hints,
+        &classification.missing,
+        &classification.unexpected,
+    );
     let verdict = classification.verdict_with(&metadata_deltas);
 
     let summary = Summary {
@@ -77,11 +80,7 @@ pub fn compare(
             .iter()
             .filter(|m| !m.optional)
             .count() as u32,
-        optional_missing: classification
-            .missing
-            .iter()
-            .filter(|m| m.optional)
-            .count() as u32,
+        optional_missing: classification.missing.iter().filter(|m| m.optional).count() as u32,
         unexpected_patterns: classification.unexpected.len() as u32,
         shape_mismatches: classification.shape_mismatches.len() as u32,
         hypotheses: hypotheses.len() as u32,
@@ -403,8 +402,7 @@ fn classify(
                     });
                     continue;
                 }
-                let resolved_ok: Vec<u64> =
-                    resolved.into_iter().map(|r| r.unwrap()).collect();
+                let resolved_ok: Vec<u64> = resolved.into_iter().map(|r| r.unwrap()).collect();
                 let actual_u64: Vec<u64> = tensor.shape.iter().map(|&d| d as u64).collect();
                 if resolved_ok != actual_u64 {
                     shape_mismatches.push(ShapeMismatch {
@@ -462,7 +460,11 @@ fn classify(
                 .iter()
                 .chain(optional.iter())
                 .find(|p| p.source_name == name)
-                .and_then(|p| p.per_layer_symbol.as_ref().and_then(|s| symbols.get(s).copied()))
+                .and_then(|p| {
+                    p.per_layer_symbol
+                        .as_ref()
+                        .and_then(|s| symbols.get(s).copied())
+                })
                 .map(|n| n as u32);
 
             let expected_shape = required
@@ -618,10 +620,11 @@ fn fire_hypotheses(
             .when_missing
             .iter()
             .all(|pat| missing.iter().any(|m| pattern_match(pat, &m.pattern.name)));
-        let unexpected_ok = hint
-            .when_unexpected
-            .iter()
-            .all(|pat| unexpected.iter().any(|u| pattern_match(pat, &u.pattern.name)));
+        let unexpected_ok = hint.when_unexpected.iter().all(|pat| {
+            unexpected
+                .iter()
+                .any(|u| pattern_match(pat, &u.pattern.name))
+        });
         if missing_ok && unexpected_ok {
             out.push(Hypothesis {
                 id: (idx as u32) + 1,
@@ -726,13 +729,19 @@ mod tests {
             expected_tensors: vec![
                 ExpectedTensor {
                     name: "token_embd.weight".into(),
-                    shape: Some(vec![ShapeExpr::from_str("vocab"), ShapeExpr::from_str("hidden")]),
+                    shape: Some(vec![
+                        ShapeExpr::from_str("vocab"),
+                        ShapeExpr::from_str("hidden"),
+                    ]),
                     per_layer: None,
                     dtype: None,
                 },
                 ExpectedTensor {
                     name: "blk.{layer}.attn_q.weight".into(),
-                    shape: Some(vec![ShapeExpr::from_str("hidden"), ShapeExpr::from_str("hidden")]),
+                    shape: Some(vec![
+                        ShapeExpr::from_str("hidden"),
+                        ShapeExpr::from_str("hidden"),
+                    ]),
                     per_layer: Some("n_layers".into()),
                     dtype: None,
                 },
@@ -874,11 +883,11 @@ mod tests {
     #[test]
     fn missing_required_metadata_yields_profile_mismatch() {
         let mut profile = profile_with_symbols();
-        profile.required_metadata.push(
-            crate::diagnostics::profile::RequiredMetadata {
+        profile
+            .required_metadata
+            .push(crate::diagnostics::profile::RequiredMetadata {
                 key: "test.something".into(),
-            },
-        );
+            });
         let src = MockSource {
             arch: Some("test".into()),
             metadata: base_metadata(),
@@ -896,7 +905,10 @@ mod tests {
     #[test]
     fn unexpected_metadata_filtered_by_allowed_prefixes() {
         let mut md = base_metadata();
-        md.insert("general.quantization".into(), MetadataValue::String("q4_k".into()));
+        md.insert(
+            "general.quantization".into(),
+            MetadataValue::String("q4_k".into()),
+        );
         md.insert("tokenizer.type".into(), MetadataValue::String("bpe".into()));
         md.insert("rogue.key".into(), MetadataValue::UInt(1));
         let src = MockSource {
@@ -1016,8 +1028,7 @@ mod tests {
             report
                 .warnings
                 .iter()
-                .any(|w| w.code == "could_not_expand_per_layer"
-                    || w.code == "unresolved_symbol"),
+                .any(|w| w.code == "could_not_expand_per_layer" || w.code == "unresolved_symbol"),
             "{report:#?}"
         );
         // Wildcard matching should absorb the present blk.*.attn_q entries

@@ -1,7 +1,7 @@
 //! Bidirectional mapper between HuggingFace and llama.cpp-style tensor names.
 
-use std::collections::HashMap;
 use crate::model::Architecture;
+use std::collections::HashMap;
 
 /// True if `internal_name` is one of the batched MoE expert tensors that
 /// many HF tensors collapse into. Used to skip the reverse-mapping entry.
@@ -57,7 +57,10 @@ impl TensorNameMapper {
             }
         }
 
-        Self { hf_to_internal, internal_to_hf }
+        Self {
+            hf_to_internal,
+            internal_to_hf,
+        }
     }
 
     /// Look up internal name from HuggingFace name.
@@ -93,12 +96,15 @@ impl TensorNameMapper {
             "embed_tokens.weight" => return Some("token_embd.weight".into()),
             "norm.weight" => return Some("output_norm.weight".into()),
             // Gemma 4 PLIE shared tensors
-            "per_layer_model_projection.weight" | "per_layer_model_proj.weight" =>
-                return Some("per_layer_model_proj.weight".into()),
-            "embed_tokens_per_layer.weight" | "per_layer_token_embd.weight" =>
-                return Some("per_layer_token_embd.weight".into()),
-            "per_layer_projection_norm.weight" | "per_layer_proj_norm.weight" =>
-                return Some("per_layer_proj_norm.weight".into()),
+            "per_layer_model_projection.weight" | "per_layer_model_proj.weight" => {
+                return Some("per_layer_model_proj.weight".into());
+            }
+            "embed_tokens_per_layer.weight" | "per_layer_token_embd.weight" => {
+                return Some("per_layer_token_embd.weight".into());
+            }
+            "per_layer_projection_norm.weight" | "per_layer_proj_norm.weight" => {
+                return Some("per_layer_proj_norm.weight".into());
+            }
             _ => {}
         }
 
@@ -139,7 +145,11 @@ impl TensorNameMapper {
                 // Norm layers — Gemma uses different naming than LLaMA
                 "input_layernorm.weight" => "attn_norm.weight",
                 "post_attention_layernorm.weight" => {
-                    if is_gemma { "post_attention_norm.weight" } else { "ffn_norm.weight" }
+                    if is_gemma {
+                        "post_attention_norm.weight"
+                    } else {
+                        "ffn_norm.weight"
+                    }
                 }
                 "pre_feedforward_layernorm.weight" => "ffn_norm.weight",
                 "post_feedforward_layernorm.weight" => "post_ffw_norm.weight",
@@ -147,8 +157,9 @@ impl TensorNameMapper {
                 // Gemma 4 PLIE per-layer tensors
                 "per_layer_input_gate.weight" => "inp_gate.weight",
                 "per_layer_projection.weight" | "per_layer_proj.weight" => "proj.weight",
-                "post_per_layer_input_norm.weight" | "per_layer_post_norm.weight" =>
-                    "post_norm.weight",
+                "post_per_layer_input_norm.weight" | "per_layer_post_norm.weight" => {
+                    "post_norm.weight"
+                }
                 "layer_scalar" | "layer_output_scale" => "layer_output_scale.weight",
 
                 _ => return None,
@@ -201,19 +212,39 @@ impl TensorNameMapper {
 
             // DeepSeek V2/V3 MLA projections
             match suffix {
-                "self_attn.q_a_proj.weight" => return Some(format!("blk.{}.attn_q_a_proj.weight", layer_num)),
-                "self_attn.q_a_layernorm.weight" => return Some(format!("blk.{}.attn_q_a_norm.weight", layer_num)),
-                "self_attn.q_b_proj.weight" => return Some(format!("blk.{}.attn_q_b_proj.weight", layer_num)),
-                "self_attn.kv_a_proj_with_mqa.weight" => return Some(format!("blk.{}.attn_kv_a_proj_with_mqa.weight", layer_num)),
-                "self_attn.kv_a_layernorm.weight" => return Some(format!("blk.{}.attn_kv_a_norm.weight", layer_num)),
-                "self_attn.kv_b_proj.weight" => return Some(format!("blk.{}.attn_kv_b_proj.weight", layer_num)),
-                "self_attn.o_proj.weight" => return Some(format!("blk.{}.attn_output.weight", layer_num)),
+                "self_attn.q_a_proj.weight" => {
+                    return Some(format!("blk.{}.attn_q_a_proj.weight", layer_num));
+                }
+                "self_attn.q_a_layernorm.weight" => {
+                    return Some(format!("blk.{}.attn_q_a_norm.weight", layer_num));
+                }
+                "self_attn.q_b_proj.weight" => {
+                    return Some(format!("blk.{}.attn_q_b_proj.weight", layer_num));
+                }
+                "self_attn.kv_a_proj_with_mqa.weight" => {
+                    return Some(format!("blk.{}.attn_kv_a_proj_with_mqa.weight", layer_num));
+                }
+                "self_attn.kv_a_layernorm.weight" => {
+                    return Some(format!("blk.{}.attn_kv_a_norm.weight", layer_num));
+                }
+                "self_attn.kv_b_proj.weight" => {
+                    return Some(format!("blk.{}.attn_kv_b_proj.weight", layer_num));
+                }
+                "self_attn.o_proj.weight" => {
+                    return Some(format!("blk.{}.attn_output.weight", layer_num));
+                }
 
                 // DeepSeek MoE router and shared experts
                 "mlp.gate.weight" => return Some(format!("blk.{}.ffn_gate.weight", layer_num)),
-                "mlp.shared_experts.gate_proj.weight" => return Some(format!("blk.{}.ffn_shared_gate.weight", layer_num)),
-                "mlp.shared_experts.up_proj.weight" => return Some(format!("blk.{}.ffn_shared_up.weight", layer_num)),
-                "mlp.shared_experts.down_proj.weight" => return Some(format!("blk.{}.ffn_shared_down.weight", layer_num)),
+                "mlp.shared_experts.gate_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_shared_gate.weight", layer_num));
+                }
+                "mlp.shared_experts.up_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_shared_up.weight", layer_num));
+                }
+                "mlp.shared_experts.down_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_shared_down.weight", layer_num));
+                }
 
                 _ => {}
             }
@@ -250,16 +281,37 @@ mod tests {
         ];
         let m = make_mapper(&names, Architecture::Llama3);
 
-        assert_eq!(m.to_internal("model.embed_tokens.weight"), Some("token_embd.weight"));
-        assert_eq!(m.to_internal("model.layers.0.self_attn.q_proj.weight"), Some("blk.0.attn_q.weight"));
-        assert_eq!(m.to_internal("model.layers.0.mlp.gate_proj.weight"), Some("blk.0.ffn_gate.weight"));
-        assert_eq!(m.to_internal("model.layers.0.post_attention_layernorm.weight"), Some("blk.0.ffn_norm.weight"));
-        assert_eq!(m.to_internal("model.norm.weight"), Some("output_norm.weight"));
+        assert_eq!(
+            m.to_internal("model.embed_tokens.weight"),
+            Some("token_embd.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_proj.weight"),
+            Some("blk.0.attn_q.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.gate_proj.weight"),
+            Some("blk.0.ffn_gate.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.post_attention_layernorm.weight"),
+            Some("blk.0.ffn_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.norm.weight"),
+            Some("output_norm.weight")
+        );
         assert_eq!(m.to_internal("lm_head.weight"), Some("output.weight"));
 
         // Reverse lookup
-        assert_eq!(m.to_hf("token_embd.weight"), Some("model.embed_tokens.weight"));
-        assert_eq!(m.to_hf("blk.0.attn_q.weight"), Some("model.layers.0.self_attn.q_proj.weight"));
+        assert_eq!(
+            m.to_hf("token_embd.weight"),
+            Some("model.embed_tokens.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.attn_q.weight"),
+            Some("model.layers.0.self_attn.q_proj.weight")
+        );
     }
 
     #[test]
@@ -292,35 +344,86 @@ mod tests {
         let m = make_mapper(&names, Architecture::Gemma4);
 
         // Embedding and output
-        assert_eq!(m.to_internal("model.language_model.embed_tokens.weight"), Some("token_embd.weight"));
-        assert_eq!(m.to_internal("model.language_model.norm.weight"), Some("output_norm.weight"));
+        assert_eq!(
+            m.to_internal("model.language_model.embed_tokens.weight"),
+            Some("token_embd.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.norm.weight"),
+            Some("output_norm.weight")
+        );
 
         // Standard attention
-        assert_eq!(m.to_internal("model.language_model.layers.0.self_attn.q_proj.weight"), Some("blk.0.attn_q.weight"));
-        assert_eq!(m.to_internal("model.language_model.layers.0.self_attn.o_proj.weight"), Some("blk.0.attn_output.weight"));
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.self_attn.q_proj.weight"),
+            Some("blk.0.attn_q.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.self_attn.o_proj.weight"),
+            Some("blk.0.attn_output.weight")
+        );
 
         // QK norm
-        assert_eq!(m.to_internal("model.language_model.layers.0.self_attn.q_norm.weight"), Some("blk.0.attn_q_norm.weight"));
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.self_attn.q_norm.weight"),
+            Some("blk.0.attn_q_norm.weight")
+        );
 
         // FFN
-        assert_eq!(m.to_internal("model.language_model.layers.0.mlp.gate_proj.weight"), Some("blk.0.ffn_gate.weight"));
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.mlp.gate_proj.weight"),
+            Some("blk.0.ffn_gate.weight")
+        );
 
         // Gemma norms
-        assert_eq!(m.to_internal("model.language_model.layers.0.input_layernorm.weight"), Some("blk.0.attn_norm.weight"));
-        assert_eq!(m.to_internal("model.language_model.layers.0.post_attention_layernorm.weight"), Some("blk.0.post_attention_norm.weight"));
-        assert_eq!(m.to_internal("model.language_model.layers.0.pre_feedforward_layernorm.weight"), Some("blk.0.ffn_norm.weight"));
-        assert_eq!(m.to_internal("model.language_model.layers.0.post_feedforward_layernorm.weight"), Some("blk.0.post_ffw_norm.weight"));
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.input_layernorm.weight"),
+            Some("blk.0.attn_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.post_attention_layernorm.weight"),
+            Some("blk.0.post_attention_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.pre_feedforward_layernorm.weight"),
+            Some("blk.0.ffn_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.post_feedforward_layernorm.weight"),
+            Some("blk.0.post_ffw_norm.weight")
+        );
 
         // PLIE per-layer
-        assert_eq!(m.to_internal("model.language_model.layers.0.per_layer_input_gate.weight"), Some("blk.0.inp_gate.weight"));
-        assert_eq!(m.to_internal("model.language_model.layers.0.per_layer_projection.weight"), Some("blk.0.proj.weight"));
-        assert_eq!(m.to_internal("model.language_model.layers.0.post_per_layer_input_norm.weight"), Some("blk.0.post_norm.weight"));
-        assert_eq!(m.to_internal("model.language_model.layers.0.layer_scalar"), Some("blk.0.layer_output_scale.weight"));
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.per_layer_input_gate.weight"),
+            Some("blk.0.inp_gate.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.per_layer_projection.weight"),
+            Some("blk.0.proj.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.post_per_layer_input_norm.weight"),
+            Some("blk.0.post_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.layers.0.layer_scalar"),
+            Some("blk.0.layer_output_scale.weight")
+        );
 
         // PLIE shared
-        assert_eq!(m.to_internal("model.language_model.embed_tokens_per_layer.weight"), Some("per_layer_token_embd.weight"));
-        assert_eq!(m.to_internal("model.language_model.per_layer_model_projection.weight"), Some("per_layer_model_proj.weight"));
-        assert_eq!(m.to_internal("model.language_model.per_layer_projection_norm.weight"), Some("per_layer_proj_norm.weight"));
+        assert_eq!(
+            m.to_internal("model.language_model.embed_tokens_per_layer.weight"),
+            Some("per_layer_token_embd.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.per_layer_model_projection.weight"),
+            Some("per_layer_model_proj.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.language_model.per_layer_projection_norm.weight"),
+            Some("per_layer_proj_norm.weight")
+        );
     }
 
     #[test]
@@ -332,8 +435,14 @@ mod tests {
         ];
         let m = make_mapper(&names, Architecture::Llama3);
 
-        assert_eq!(m.to_internal("model.layers.15.self_attn.q_proj.weight"), Some("blk.15.attn_q.weight"));
-        assert_eq!(m.to_internal("model.layers.34.self_attn.q_proj.weight"), Some("blk.34.attn_q.weight"));
+        assert_eq!(
+            m.to_internal("model.layers.15.self_attn.q_proj.weight"),
+            Some("blk.15.attn_q.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.34.self_attn.q_proj.weight"),
+            Some("blk.34.attn_q.weight")
+        );
     }
 
     #[test]
@@ -349,10 +458,16 @@ mod tests {
         let names = vec!["model.layers.0.post_attention_layernorm.weight"];
 
         let llama = make_mapper(&names, Architecture::Llama3);
-        assert_eq!(llama.to_internal("model.layers.0.post_attention_layernorm.weight"), Some("blk.0.ffn_norm.weight"));
+        assert_eq!(
+            llama.to_internal("model.layers.0.post_attention_layernorm.weight"),
+            Some("blk.0.ffn_norm.weight")
+        );
 
         let gemma = make_mapper(&names, Architecture::Gemma4);
-        assert_eq!(gemma.to_internal("model.layers.0.post_attention_layernorm.weight"), Some("blk.0.post_attention_norm.weight"));
+        assert_eq!(
+            gemma.to_internal("model.layers.0.post_attention_layernorm.weight"),
+            Some("blk.0.post_attention_norm.weight")
+        );
     }
 
     #[test]
@@ -388,46 +503,78 @@ mod tests {
         let m = make_mapper(&names, Architecture::DeepSeekV2);
 
         // MLA projections
-        assert_eq!(m.to_internal("model.layers.0.self_attn.q_a_proj.weight"),
-                   Some("blk.0.attn_q_a_proj.weight"));
-        assert_eq!(m.to_internal("model.layers.0.self_attn.q_a_layernorm.weight"),
-                   Some("blk.0.attn_q_a_norm.weight"));
-        assert_eq!(m.to_internal("model.layers.0.self_attn.q_b_proj.weight"),
-                   Some("blk.0.attn_q_b_proj.weight"));
-        assert_eq!(m.to_internal("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
-                   Some("blk.0.attn_kv_a_proj_with_mqa.weight"));
-        assert_eq!(m.to_internal("model.layers.0.self_attn.kv_a_layernorm.weight"),
-                   Some("blk.0.attn_kv_a_norm.weight"));
-        assert_eq!(m.to_internal("model.layers.0.self_attn.kv_b_proj.weight"),
-                   Some("blk.0.attn_kv_b_proj.weight"));
-        assert_eq!(m.to_internal("model.layers.0.self_attn.o_proj.weight"),
-                   Some("blk.0.attn_output.weight"));
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_a_proj.weight"),
+            Some("blk.0.attn_q_a_proj.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_a_layernorm.weight"),
+            Some("blk.0.attn_q_a_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_b_proj.weight"),
+            Some("blk.0.attn_q_b_proj.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
+            Some("blk.0.attn_kv_a_proj_with_mqa.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.kv_a_layernorm.weight"),
+            Some("blk.0.attn_kv_a_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.kv_b_proj.weight"),
+            Some("blk.0.attn_kv_b_proj.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.o_proj.weight"),
+            Some("blk.0.attn_output.weight")
+        );
 
         // Dense FFN on layer 0
-        assert_eq!(m.to_internal("model.layers.0.mlp.gate_proj.weight"),
-                   Some("blk.0.ffn_gate.weight"));
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.gate_proj.weight"),
+            Some("blk.0.ffn_gate.weight")
+        );
 
         // MoE on layer 1: experts batch into one internal tensor (no reverse mapping)
-        assert_eq!(m.to_internal("model.layers.1.mlp.experts.0.gate_proj.weight"),
-                   Some("blk.1.ffn_gate_exps.weight"));
-        assert_eq!(m.to_internal("model.layers.1.mlp.experts.63.gate_proj.weight"),
-                   Some("blk.1.ffn_gate_exps.weight"));
-        assert_eq!(m.to_internal("model.layers.1.mlp.experts.0.down_proj.weight"),
-                   Some("blk.1.ffn_down_exps.weight"));
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.experts.0.gate_proj.weight"),
+            Some("blk.1.ffn_gate_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.experts.63.gate_proj.weight"),
+            Some("blk.1.ffn_gate_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.experts.0.down_proj.weight"),
+            Some("blk.1.ffn_down_exps.weight")
+        );
 
         // Router and shared experts
-        assert_eq!(m.to_internal("model.layers.1.mlp.gate.weight"),
-                   Some("blk.1.ffn_gate.weight"));
-        assert_eq!(m.to_internal("model.layers.1.mlp.shared_experts.gate_proj.weight"),
-                   Some("blk.1.ffn_shared_gate.weight"));
-        assert_eq!(m.to_internal("model.layers.1.mlp.shared_experts.down_proj.weight"),
-                   Some("blk.1.ffn_shared_down.weight"));
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.gate.weight"),
+            Some("blk.1.ffn_gate.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.shared_experts.gate_proj.weight"),
+            Some("blk.1.ffn_shared_gate.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.shared_experts.down_proj.weight"),
+            Some("blk.1.ffn_shared_down.weight")
+        );
 
         // Reverse lookups for non-batched MLA tensors should work
-        assert_eq!(m.to_hf("blk.0.attn_q_a_proj.weight"),
-                   Some("model.layers.0.self_attn.q_a_proj.weight"));
-        assert_eq!(m.to_hf("blk.0.attn_kv_b_proj.weight"),
-                   Some("model.layers.0.self_attn.kv_b_proj.weight"));
+        assert_eq!(
+            m.to_hf("blk.0.attn_q_a_proj.weight"),
+            Some("model.layers.0.self_attn.q_a_proj.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.attn_kv_b_proj.weight"),
+            Some("model.layers.0.self_attn.kv_b_proj.weight")
+        );
         // Batched expert tensors are loaded by the SafeTensorsLoader, not via to_hf
         assert_eq!(m.to_hf("blk.1.ffn_gate_exps.weight"), None);
     }
@@ -440,7 +587,13 @@ mod tests {
         ];
         let m = make_mapper(&names, Architecture::Llama3);
 
-        assert_eq!(m.to_internal("model.layers.0.self_attn.q_proj.bias"), Some("blk.0.attn_q.bias"));
-        assert_eq!(m.to_internal("model.layers.0.mlp.gate_proj.bias"), Some("blk.0.ffn_gate.bias"));
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_proj.bias"),
+            Some("blk.0.attn_q.bias")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.gate_proj.bias"),
+            Some("blk.0.ffn_gate.bias")
+        );
     }
 }

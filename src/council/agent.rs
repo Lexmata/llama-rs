@@ -241,7 +241,10 @@ mod tests {
         let mut stream = agent.chat(req());
         let item = stream.next().await.expect("one item");
         match item {
-            Err(AgentError::Stream { ref agent_id, ref message }) => {
+            Err(AgentError::Stream {
+                ref agent_id,
+                ref message,
+            }) => {
                 assert_eq!(agent_id, "B");
                 assert!(message.contains("kaboom"));
             }

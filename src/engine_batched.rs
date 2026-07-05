@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::backend::Backend;
 use crate::model::{InferenceContext, Model, ModelConfig};
@@ -197,6 +197,7 @@ impl BatchedEngine {
 }
 
 /// Background loop: receive requests, process active sequences, send results.
+#[allow(clippy::too_many_arguments)]
 async fn run_background_loop(
     model: Arc<dyn Model>,
     tokenizer: Arc<Tokenizer>,
@@ -217,13 +218,9 @@ async fn run_background_loop(
             match cmd {
                 BatchCommand::Request(req) => {
                     if active.len() < max_batch_size {
-                        if let Some(seq) = create_active_sequence(
-                            req,
-                            &model,
-                            &tokenizer,
-                            &backend,
-                            max_seq_len,
-                        ) {
+                        if let Some(seq) =
+                            create_active_sequence(req, &model, &tokenizer, &backend, max_seq_len)
+                        {
                             active.push(seq);
                         } else {
                             decrement_queue(&queue_count).await;
@@ -246,10 +243,7 @@ async fn run_background_loop(
                 Ok(Some((token_id, text))) => {
                     let _ = seq
                         .sender
-                        .send(BatchToken::Token {
-                            id: token_id,
-                            text,
-                        })
+                        .send(BatchToken::Token { id: token_id, text })
                         .await;
                 }
                 Ok(None) => {
@@ -277,9 +271,7 @@ async fn run_background_loop(
                     let sender = seq.sender.clone();
                     active.remove(i);
                     decrement_queue(&queue_count).await;
-                    let _ = sender
-                        .send(BatchToken::Error(e.to_string()))
-                        .await;
+                    let _ = sender.send(BatchToken::Error(e.to_string())).await;
                     continue;
                 }
             }
@@ -308,11 +300,8 @@ async fn run_background_loop(
 
         // 4. Sleep briefly if no work
         if active.is_empty() {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(10),
-                request_rx.recv(),
-            )
-            .await
+            match tokio::time::timeout(std::time::Duration::from_millis(10), request_rx.recv())
+                .await
             {
                 Ok(Some(BatchCommand::Request(req))) => {
                     if let Some(seq) =
@@ -344,9 +333,9 @@ fn create_active_sequence(
     max_seq_len: usize,
 ) -> Option<ActiveSequence> {
     if req.tokens.is_empty() {
-        let _ = req.token_sender.try_send(BatchToken::Error(
-            "empty prompt".to_string(),
-        ));
+        let _ = req
+            .token_sender
+            .try_send(BatchToken::Error("empty prompt".to_string()));
         return None;
     }
 
@@ -377,10 +366,10 @@ fn step_sequence(
     eos_token_id: u32,
 ) -> Result<Option<(u32, String)>, crate::model::ModelError> {
     // Check EOS from last token
-    if let Some(&last) = seq.tokens.last() {
-        if last == eos_token_id {
-            return Ok(None);
-        }
+    if let Some(&last) = seq.tokens.last()
+        && last == eos_token_id
+    {
+        return Ok(None);
     }
 
     if seq.generated >= seq.max_tokens {

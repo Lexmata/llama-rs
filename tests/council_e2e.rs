@@ -17,11 +17,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::response::sse::{Event, Sse};
 use axum::routing::post;
-use axum::Router;
-use futures::stream::Stream;
 use futures::StreamExt;
+use futures::stream::Stream;
 use llama_rs::council::agent::Agent;
 use llama_rs::council::config::SamplingConfig;
 use llama_rs::council::embedder::{Embedder, EmbedderError};
@@ -32,28 +32,25 @@ use tokio::sync::oneshot;
 
 /// Returns an SSE handler that emits a single content chunk followed
 /// by a finish and `[DONE]` terminator.
-fn make_handler(body: &'static str)
-    -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Sse<BoxedEventStream>> + Send>>
-       + Clone
-       + Send
-       + Sync
-       + 'static
-{
+fn make_handler(
+    body: &'static str,
+) -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Sse<BoxedEventStream>> + Send>>
++ Clone
++ Send
++ Sync
++ 'static {
     move || {
         Box::pin(async move {
             let events: Vec<Result<Event, Infallible>> = vec![
                 Ok(Event::default().data(format!(
                     r#"{{"choices":[{{"delta":{{"content":"{body}"}}}}]}}"#
                 ))),
-                Ok(Event::default().data(
-                    r#"{"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}"#,
-                )),
+                Ok(Event::default()
+                    .data(r#"{"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}"#)),
                 Ok(Event::default().data("[DONE]")),
             ];
-            Sse::new(
-                futures::stream::iter(events).boxed()
-                    as std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>,
-            )
+            Sse::new(futures::stream::iter(events).boxed()
+                as std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>)
         })
     }
 }
@@ -75,10 +72,7 @@ impl Embedder for AlwaysEmbedder {
 
 async fn spawn_mock_openai(response_body: &'static str) -> (SocketAddr, oneshot::Sender<()>) {
     let handler = make_handler(response_body);
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(move || handler()),
-    );
+    let app = Router::new().route("/v1/chat/completions", post(move || handler()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -112,34 +106,13 @@ async fn council_runs_two_round_debate_over_http_agents() {
     let (addr_s, ss) = spawn_mock_openai("synthesized-final-answer").await;
 
     let expert_a: Arc<dyn Agent> = Arc::new(
-        OpenAiHttpAgent::new(
-            "A",
-            "model-a",
-            format!("http://{addr_a}"),
-            5_000,
-            None,
-        )
-        .unwrap(),
+        OpenAiHttpAgent::new("A", "model-a", format!("http://{addr_a}"), 5_000, None).unwrap(),
     );
     let expert_b: Arc<dyn Agent> = Arc::new(
-        OpenAiHttpAgent::new(
-            "B",
-            "model-b",
-            format!("http://{addr_b}"),
-            5_000,
-            None,
-        )
-        .unwrap(),
+        OpenAiHttpAgent::new("B", "model-b", format!("http://{addr_b}"), 5_000, None).unwrap(),
     );
     let synth: Arc<dyn Agent> = Arc::new(
-        OpenAiHttpAgent::new(
-            "S",
-            "model-s",
-            format!("http://{addr_s}"),
-            5_000,
-            None,
-        )
-        .unwrap(),
+        OpenAiHttpAgent::new("S", "model-s", format!("http://{addr_s}"), 5_000, None).unwrap(),
     );
 
     // AlwaysEmbedder forces convergence on the first eligible round.
@@ -165,15 +138,12 @@ async fn council_emits_documented_event_types_in_order() {
     let (addr_b, sb) = spawn_mock_openai("beta").await;
     let (addr_s, ss) = spawn_mock_openai("done").await;
 
-    let expert_a: Arc<dyn Agent> = Arc::new(
-        OpenAiHttpAgent::new("A", "ma", format!("http://{addr_a}"), 5_000, None).unwrap(),
-    );
-    let expert_b: Arc<dyn Agent> = Arc::new(
-        OpenAiHttpAgent::new("B", "mb", format!("http://{addr_b}"), 5_000, None).unwrap(),
-    );
-    let synth: Arc<dyn Agent> = Arc::new(
-        OpenAiHttpAgent::new("S", "ms", format!("http://{addr_s}"), 5_000, None).unwrap(),
-    );
+    let expert_a: Arc<dyn Agent> =
+        Arc::new(OpenAiHttpAgent::new("A", "ma", format!("http://{addr_a}"), 5_000, None).unwrap());
+    let expert_b: Arc<dyn Agent> =
+        Arc::new(OpenAiHttpAgent::new("B", "mb", format!("http://{addr_b}"), 5_000, None).unwrap());
+    let synth: Arc<dyn Agent> =
+        Arc::new(OpenAiHttpAgent::new("S", "ms", format!("http://{addr_s}"), 5_000, None).unwrap());
     let embedder: Arc<dyn Embedder> = Arc::new(AlwaysEmbedder);
 
     let council = Council::new(vec![expert_a, expert_b], synth, embedder, params());
@@ -204,7 +174,10 @@ async fn council_emits_documented_event_types_in_order() {
     // by a round_completed; check that the counts match.
     let starts = kinds.iter().filter(|k| **k == "round_started").count();
     let ends = kinds.iter().filter(|k| **k == "round_completed").count();
-    assert_eq!(starts, ends, "round_started/round_completed mismatch: {kinds:?}");
+    assert_eq!(
+        starts, ends,
+        "round_started/round_completed mismatch: {kinds:?}"
+    );
 
     let _ = sa.send(());
     let _ = sb.send(());

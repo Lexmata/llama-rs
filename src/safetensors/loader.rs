@@ -19,12 +19,12 @@
 
 use std::path::Path;
 
-use crate::model::{Architecture, ModelConfig, ModelError, ModelResult, ModelSource};
 use crate::model::hf_config::HfConfig;
+use crate::model::{Architecture, ModelConfig, ModelError, ModelResult, ModelSource};
 use crate::tensor::Tensor;
 
+use super::reader::{SafeTensorsDtype, bf16_to_f32, f16_to_f32};
 use super::{ShardedSafeTensors, TensorNameMapper};
-use super::reader::{bf16_to_f32, f16_to_f32, SafeTensorsDtype};
 
 /// Loads a HuggingFace SafeTensors model directory and implements [`ModelSource`].
 ///
@@ -62,10 +62,9 @@ impl SafeTensorsLoader {
 
         // 3. Load and parse config.json
         let config_path = dir.join("config.json");
-        let config_str = std::fs::read_to_string(&config_path)
-            .map_err(|e| ModelError::ConfigError(
-                format!("Failed to read {}: {e}", config_path.display())
-            ))?;
+        let config_str = std::fs::read_to_string(&config_path).map_err(|e| {
+            ModelError::ConfigError(format!("Failed to read {}: {e}", config_path.display()))
+        })?;
         let hf_config = HfConfig::from_json(&config_str)?;
 
         // 4. Detect architecture from model_type
@@ -92,7 +91,12 @@ impl SafeTensorsLoader {
             architecture,
         );
 
-        Ok(Self { files, name_mapper, config, architecture })
+        Ok(Self {
+            files,
+            name_mapper,
+            config,
+            architecture,
+        })
     }
 
     /// Whether this architecture requires Gemma-style norm weight offset (+1).
@@ -142,18 +146,17 @@ impl ModelSource for SafeTensorsLoader {
         }
 
         // Map internal name (e.g. "blk.0.attn_q.weight") to HF name
-        let hf_name = self.name_mapper.to_hf(name)
-            .ok_or_else(|| {
-                eprintln!("[LOADER] Failed to map internal->HF: {}", name);
-                eprintln!("[LOADER] is_batched_expert_tensor={}", self.is_batched_expert_tensor(name));
-                ModelError::MissingTensor(format!(
-                    "{name} (no HuggingFace mapping found)"
-                ))
-            })?;
+        let hf_name = self.name_mapper.to_hf(name).ok_or_else(|| {
+            ModelError::MissingTensor(format!("{name} (no HuggingFace mapping found)"))
+        })?;
 
-        let info = self.files.tensor_info(hf_name)
+        let info = self
+            .files
+            .tensor_info(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
-        let data = self.files.tensor_data(hf_name)
+        let data = self
+            .files
+            .tensor_data(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
 
         // Convert to F32
@@ -168,9 +171,12 @@ impl ModelSource for SafeTensorsLoader {
             }
             SafeTensorsDtype::BF16 => bf16_to_f32(data),
             SafeTensorsDtype::F16 => f16_to_f32(data),
-            other => return Err(ModelError::ConfigError(
-                format!("Unsupported SafeTensors dtype {:?} for tensor {name}", other)
-            )),
+            other => {
+                return Err(ModelError::ConfigError(format!(
+                    "Unsupported SafeTensors dtype {:?} for tensor {name}",
+                    other
+                )));
+            }
         };
 
         // Gemma norm weight offset: add +1 to raw HF norm weights so the
@@ -209,9 +215,9 @@ impl SafeTensorsLoader {
     /// but the internal format batches them into a single 3D tensor:
     ///   blk.{L}.ffn_gate_exps.weight [n_experts, intermediate_size, hidden_size]
     fn is_batched_expert_tensor(&self, name: &str) -> bool {
-        name.contains(".ffn_gate_exps.weight") ||
-        name.contains(".ffn_up_exps.weight") ||
-        name.contains(".ffn_down_exps.weight")
+        name.contains(".ffn_gate_exps.weight")
+            || name.contains(".ffn_up_exps.weight")
+            || name.contains(".ffn_down_exps.weight")
     }
 
     /// Load and batch all expert tensors for a given layer/projection.
@@ -235,32 +241,33 @@ impl SafeTensorsLoader {
             ModelError::MissingTensor(format!("Invalid layer number in {internal_name}"))
         })?;
 
-        let proj_type = parts[2]
-            .strip_suffix("_exps.weight")
-            .ok_or_else(|| ModelError::MissingTensor(format!("Invalid projection suffix in {internal_name}")))?;
+        let proj_type = parts[2].strip_suffix("_exps.weight").ok_or_else(|| {
+            ModelError::MissingTensor(format!("Invalid projection suffix in {internal_name}"))
+        })?;
 
         let hf_proj_name = match proj_type {
             "ffn_gate" => "gate_proj.weight",
             "ffn_up" => "up_proj.weight",
             "ffn_down" => "down_proj.weight",
-            _ => return Err(ModelError::MissingTensor(format!(
-                "Unknown projection type in {internal_name}"
-            ))),
+            _ => {
+                return Err(ModelError::MissingTensor(format!(
+                    "Unknown projection type in {internal_name}"
+                )));
+            }
         };
         // Determine number of experts from config
         let n_experts = self.config.num_experts;
         if n_experts == 0 {
             return Err(ModelError::ConfigError(
-                "Model has batched expert tensors but num_experts=0 in config".to_string()
+                "Model has batched expert tensors but num_experts=0 in config".to_string(),
             ));
         }
 
         // Load first expert to get dimensions
-        let first_hf_name = format!(
-            "model.layers.{}.mlp.experts.0.{}",
-            layer_num, hf_proj_name
-        );
-        let first_info = self.files.tensor_info(&first_hf_name)
+        let first_hf_name = format!("model.layers.{}.mlp.experts.0.{}", layer_num, hf_proj_name);
+        let first_info = self
+            .files
+            .tensor_info(&first_hf_name)
             .ok_or_else(|| ModelError::MissingTensor(first_hf_name.clone()))?;
 
         if first_info.shape.len() != 2 {
@@ -285,9 +292,13 @@ impl SafeTensorsLoader {
                 layer_num, expert_idx, hf_proj_name
             );
 
-            let info = self.files.tensor_info(&hf_name)
+            let info = self
+                .files
+                .tensor_info(&hf_name)
                 .ok_or_else(|| ModelError::MissingTensor(hf_name.clone()))?;
-            let data = self.files.tensor_data(&hf_name)
+            let data = self
+                .files
+                .tensor_data(&hf_name)
                 .ok_or_else(|| ModelError::MissingTensor(hf_name.clone()))?;
 
             // Validate shape consistency
@@ -300,17 +311,18 @@ impl SafeTensorsLoader {
 
             // Convert to F32 and append
             let expert_f32 = match info.dtype {
-                SafeTensorsDtype::F32 => {
-                    data.chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect()
-                }
+                SafeTensorsDtype::F32 => data
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
                 SafeTensorsDtype::BF16 => bf16_to_f32(data),
                 SafeTensorsDtype::F16 => f16_to_f32(data),
-                other => return Err(ModelError::ConfigError(format!(
-                    "Unsupported dtype for {}: {:?}",
-                    hf_name, other
-                ))),
+                other => {
+                    return Err(ModelError::ConfigError(format!(
+                        "Unsupported dtype for {}: {:?}",
+                        hf_name, other
+                    )));
+                }
             };
 
             batched_data.extend(expert_f32);
@@ -332,10 +344,7 @@ mod tests {
     use tempfile::TempDir;
 
     /// Create a minimal SafeTensors file with the given tensors.
-    fn write_safetensors_file(
-        path: &std::path::Path,
-        tensors: &[(&str, Vec<usize>, &[f32])],
-    ) {
+    fn write_safetensors_file(path: &std::path::Path, tensors: &[(&str, Vec<usize>, &[f32])]) {
         let mut data_buf = Vec::new();
         let mut header = serde_json::Map::new();
 
@@ -346,7 +355,8 @@ mod tests {
             }
             let end = data_buf.len();
 
-            let shape_json: Vec<serde_json::Value> = shape.iter()
+            let shape_json: Vec<serde_json::Value> = shape
+                .iter()
                 .map(|&d| serde_json::Value::Number(serde_json::Number::from(d)))
                 .collect();
 
@@ -361,7 +371,8 @@ mod tests {
         let header_bytes = header_str.as_bytes();
 
         let mut f = std::fs::File::create(path).unwrap();
-        f.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
         f.write_all(header_bytes).unwrap();
         f.write_all(&data_buf).unwrap();
     }
@@ -468,9 +479,11 @@ mod tests {
             "vocab_size": 4,
             "head_dim": 4,
         });
-        std::fs::write(dir_path.join("config.json"),
-            serde_json::to_string_pretty(&config).unwrap()
-        ).unwrap();
+        std::fs::write(
+            dir_path.join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
 
         let norm_data = vec![9.375f32; 4];
         write_safetensors_file(

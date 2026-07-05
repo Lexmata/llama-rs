@@ -9,16 +9,17 @@ use crate::gguf::{GgufFile, MetadataValue};
 use crate::tensor::{DType, Tensor};
 
 use super::Architecture;
+use super::bert::{BertLayer, BertModel};
 use super::config::{ActivationType, ModelConfig, RopeConfig, RopeScalingType, RopeType};
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
-use super::mamba::{MambaConfig, MambaLayer};
 use super::error::{ModelError, ModelResult};
 use super::layers::{
-    Attention, AttentionLayer, FeedForward, FfnLayer, LayerNorm, Linear, NormLayer,
-    NoGateFeedForward, RMSNorm, TransformerLayer,
+    Attention, AttentionLayer, FeedForward, FfnLayer, LayerNorm, Linear, NoGateFeedForward,
+    NormLayer, RMSNorm, TransformerLayer,
 };
-use super::bert::{BertLayer, BertModel};
 use super::llama::LlamaModel;
+use super::mamba::{MambaConfig, MambaLayer};
+use super::mamba2::{Mamba2Config, Mamba2Layer};
 use super::moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter};
 
 /// Trait for model weight sources (GGUF, ONNX, SafeTensors).
@@ -126,23 +127,24 @@ impl ModelLoader {
         let (num_heads, num_kv_heads, head_dim) =
             if matches!(architecture, Architecture::Mamba | Architecture::Mamba2) {
                 let nh = get_u32(&format!("{}.attention.head_count", arch)).unwrap_or(1) as usize;
-                let nkv = get_u32(&format!("{}.attention.head_count_kv", arch))
-                    .unwrap_or(nh as u32) as usize;
+                let nkv = get_u32(&format!("{}.attention.head_count_kv", arch)).unwrap_or(nh as u32)
+                    as usize;
                 let hd = get_u32(&format!("{}.attention.key_length", arch))
-                    .unwrap_or_else(|_| (hidden_size / nh.max(1)) as u32) as usize;
+                    .unwrap_or_else(|_| (hidden_size / nh.max(1)) as u32)
+                    as usize;
                 (nh, nkv, hd)
             } else {
                 let nh = get_u32(&format!("{}.attention.head_count", arch))? as usize;
-                let nkv = get_u32(&format!("{}.attention.head_count_kv", arch))
-                    .unwrap_or(nh as u32) as usize;
+                let nkv = get_u32(&format!("{}.attention.head_count_kv", arch)).unwrap_or(nh as u32)
+                    as usize;
                 let hd = get_u32(&format!("{}.attention.key_length", arch))
                     .map(|v| v as usize)
                     .unwrap_or(hidden_size / nh);
                 (nh, nkv, hd)
             };
 
-        let intermediate_size = get_u32(&format!("{}.feed_forward_length", arch))
-            .unwrap_or_else(|_| {
+        let intermediate_size =
+            get_u32(&format!("{}.feed_forward_length", arch)).unwrap_or_else(|_| {
                 if matches!(architecture, Architecture::Mamba | Architecture::Mamba2) {
                     hidden_size as u32 // Pure Mamba may have no FFN
                 } else {
@@ -155,7 +157,10 @@ impl ModelLoader {
         let norm_eps = gguf
             .data
             .get_f32(&format!("{}.attention.layer_norm_rms_epsilon", arch))
-            .or_else(|| gguf.data.get_f32(&format!("{}.attention.layer_norm_epsilon", arch)))
+            .or_else(|| {
+                gguf.data
+                    .get_f32(&format!("{}.attention.layer_norm_epsilon", arch))
+            })
             .unwrap_or(1e-5);
 
         // Parse RoPE configuration
@@ -203,18 +208,28 @@ impl ModelLoader {
         let value_length = get_u32(&format!("{}.attention.value_length", arch))
             .unwrap_or(head_dim as u32) as usize;
 
-        let rope_n_dims = get_u32(&format!("{}.rope.dimension_count", arch))
-            .unwrap_or(head_dim as u32) as usize;
+        let rope_n_dims =
+            get_u32(&format!("{}.rope.dimension_count", arch)).unwrap_or(head_dim as u32) as usize;
 
         // MRoPE dimension sections (Qwen 3.6: [11, 11, 10, 0])
-        let mrope_sections = if let Some(MetadataValue::Array(arr)) =
-            gguf.data.metadata.get(&format!("{}.rope.dimension_sections", arch))
+        let mrope_sections = if let Some(MetadataValue::Array(arr)) = gguf
+            .data
+            .metadata
+            .get(&format!("{}.rope.dimension_sections", arch))
         {
-            let sections: Vec<usize> = arr.values.iter().filter_map(|v| match v {
-                MetadataValue::Int32(n) if *n > 0 => Some(*n as usize),
-                _ => None,
-            }).collect();
-            if sections.is_empty() { None } else { Some(sections) }
+            let sections: Vec<usize> = arr
+                .values
+                .iter()
+                .filter_map(|v| match v {
+                    MetadataValue::Int32(n) if *n > 0 => Some(*n as usize),
+                    _ => None,
+                })
+                .collect();
+            if sections.is_empty() {
+                None
+            } else {
+                Some(sections)
+            }
         } else {
             None
         };
@@ -240,10 +255,8 @@ impl ModelLoader {
         let has_ffn_gate = !architecture.has_no_gate_ffn();
 
         // Gemma2 logit softcapping
-        let attn_logit_softcap =
-            get_f32_or(&format!("{}.attn_logit_softcapping", arch), 0.0);
-        let final_logit_softcap =
-            get_f32_or(&format!("{}.final_logit_softcapping", arch), 0.0);
+        let attn_logit_softcap = get_f32_or(&format!("{}.attn_logit_softcapping", arch), 0.0);
+        let final_logit_softcap = get_f32_or(&format!("{}.final_logit_softcapping", arch), 0.0);
         let sliding_window =
             get_u32(&format!("{}.attention.sliding_window", arch)).unwrap_or(0) as usize;
 
@@ -345,7 +358,7 @@ impl ModelLoader {
             has_ffn_gate,
             attention_layer_configs: None,
             kv_source_layer: None,
-            mla: crate::model::MlaConfig::default() ,
+            mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
         };
 
@@ -372,39 +385,65 @@ impl ModelLoader {
                 let active_pairs = floats.iter().filter(|&&v| v < 1e10).count();
                 active_pairs * 2
             } else {
-                get_u32(&format!("{}.rope.dimension_count", arch))
-                    .unwrap_or(global_head_dim as u32) as usize
+                get_u32(&format!("{}.rope.dimension_count", arch)).unwrap_or(global_head_dim as u32)
+                    as usize
             };
 
             // Sliding window attention params (_swa suffix)
-            let swa_head_dim =
-                get_u32(&format!("{}.attention.key_length_swa", arch))
-                    .unwrap_or(global_head_dim as u32) as usize;
-            let swa_kv_heads =
-                get_u32(&format!("{}.attention.head_count_kv_swa", arch))
-                    .unwrap_or(global_kv_heads as u32) as usize;
-            let swa_rope_freq_base =
-                get_f32_or(&format!("{}.rope.freq_base_swa", arch), global_rope_freq_base);
-            let swa_rope_dims =
-                get_u32(&format!("{}.rope.dimension_count_swa", arch))
-                    .unwrap_or(swa_head_dim as u32) as usize;
+            let swa_head_dim = get_u32(&format!("{}.attention.key_length_swa", arch))
+                .unwrap_or(global_head_dim as u32) as usize;
+            let swa_kv_heads = get_u32(&format!("{}.attention.head_count_kv_swa", arch))
+                .unwrap_or(global_kv_heads as u32) as usize;
+            let swa_rope_freq_base = get_f32_or(
+                &format!("{}.rope.freq_base_swa", arch),
+                global_rope_freq_base,
+            );
+            let swa_rope_dims = get_u32(&format!("{}.rope.dimension_count_swa", arch))
+                .unwrap_or(swa_head_dim as u32) as usize;
             let sliding_window = config.sliding_window;
 
             // Per-layer pattern: bool array where true = SWA, false = global
-            let swa_pattern: Vec<bool> =
-                if let Some(MetadataValue::Array(arr)) =
-                    gguf.data.metadata.get(&format!("{}.attention.sliding_window_pattern", arch))
-                {
-                    arr.values
+            let swa_pattern: Vec<bool> = if let Some(MetadataValue::Array(arr)) = gguf
+                .data
+                .metadata
+                .get(&format!("{}.attention.sliding_window_pattern", arch))
+            {
+                arr.values
+                    .iter()
+                    .map(|v| matches!(v, MetadataValue::Bool(true)))
+                    .collect()
+            } else {
+                // Fallback: 5 SWA + 1 global repeating pattern
+                (0..config.num_layers).map(|i| i % 6 != 5).collect()
+            };
+
+            // `head_count_kv` may be a per-layer array (Gemma 4: 8 KV heads for
+            // sliding layers, 1 for global). The scalar `get_u32` returns None for
+            // an array, so `num_kv_heads` above fell back to `num_heads` and the
+            // `_swa` scalar keys are absent. Recover the per-type counts from the
+            // array, indexed by the sliding-window pattern.
+            let (swa_kv_heads, global_kv_heads) = match gguf
+                .data
+                .get_u32_array(&format!("{}.attention.head_count_kv", arch))
+                .filter(|v| v.len() == config.num_layers)
+            {
+                Some(per_layer) => {
+                    let swa = swa_pattern
                         .iter()
-                        .map(|v| matches!(v, MetadataValue::Bool(true)))
-                        .collect()
-                } else {
-                    // Fallback: 5 SWA + 1 global repeating pattern
-                    (0..config.num_layers)
-                        .map(|i| i % 6 != 5)
-                        .collect()
-                };
+                        .position(|&s| s)
+                        .map(|i| per_layer[i] as usize)
+                        .unwrap_or(swa_kv_heads);
+                    let global = swa_pattern
+                        .iter()
+                        .position(|&s| !s)
+                        .map(|i| per_layer[i] as usize)
+                        .unwrap_or(global_kv_heads);
+                    (swa, global)
+                }
+                None => (swa_kv_heads, global_kv_heads),
+            };
+            // Keep the scalar config consistent with the global ("default") layer.
+            config.num_kv_heads = global_kv_heads;
 
             config.attention_layer_configs =
                 Some(ModelConfig::build_attention_layer_configs_from_pattern(
@@ -471,7 +510,11 @@ impl ModelLoader {
         // Embedding normalization
         let embed_norm = if let Some(w) = self.try_load_tensor("token_embd_norm.weight") {
             if let Some(b) = self.try_load_tensor("token_embd_norm.bias") {
-                Some(NormLayer::Layer(LayerNorm::new(w, b, self.config.norm_eps)?))
+                Some(NormLayer::Layer(LayerNorm::new(
+                    w,
+                    b,
+                    self.config.norm_eps,
+                )?))
             } else {
                 Some(NormLayer::RMS(RMSNorm::new(w, self.config.norm_eps)?))
             }
@@ -487,9 +530,7 @@ impl ModelLoader {
             let attn_norm_w = self
                 .try_load_tensor(&format!("{}.attn_output_norm.weight", prefix))
                 .or_else(|| self.try_load_tensor(&format!("{}.attn_norm.weight", prefix)))
-                .ok_or_else(|| {
-                    ModelError::MissingTensor(format!("{}.attn_norm.weight", prefix))
-                })?;
+                .ok_or_else(|| ModelError::MissingTensor(format!("{}.attn_norm.weight", prefix)))?;
             let attn_norm_b = self
                 .try_load_tensor(&format!("{}.attn_output_norm.bias", prefix))
                 .or_else(|| self.try_load_tensor(&format!("{}.attn_norm.bias", prefix)));
@@ -544,15 +585,24 @@ impl ModelLoader {
 
                     (
                         Linear::new(
-                            Tensor::from_f32(&qkv_f32[q_start..q_start + q_size * hidden], vec![hidden, q_size])?,
+                            Tensor::from_f32(
+                                &qkv_f32[q_start..q_start + q_size * hidden],
+                                vec![hidden, q_size],
+                            )?,
                             qb,
                         )?,
                         Linear::new(
-                            Tensor::from_f32(&qkv_f32[k_start_off..k_start_off + k_size * hidden], vec![hidden, k_size])?,
+                            Tensor::from_f32(
+                                &qkv_f32[k_start_off..k_start_off + k_size * hidden],
+                                vec![hidden, k_size],
+                            )?,
                             kb,
                         )?,
                         Linear::new(
-                            Tensor::from_f32(&qkv_f32[v_start_off..v_start_off + v_size * hidden], vec![hidden, v_size])?,
+                            Tensor::from_f32(
+                                &qkv_f32[v_start_off..v_start_off + v_size * hidden],
+                                vec![hidden, v_size],
+                            )?,
                             vb,
                         )?,
                     )
@@ -561,18 +611,9 @@ impl ModelLoader {
                     let kb = self.try_load_tensor(&format!("{}.attn_k.bias", prefix));
                     let vb = self.try_load_tensor(&format!("{}.attn_v.bias", prefix));
                     (
-                        Linear::new(
-                            self.load_tensor(&format!("{}.attn_q.weight", prefix))?,
-                            qb,
-                        )?,
-                        Linear::new(
-                            self.load_tensor(&format!("{}.attn_k.weight", prefix))?,
-                            kb,
-                        )?,
-                        Linear::new(
-                            self.load_tensor(&format!("{}.attn_v.weight", prefix))?,
-                            vb,
-                        )?,
+                        Linear::new(self.load_tensor(&format!("{}.attn_q.weight", prefix))?, qb)?,
+                        Linear::new(self.load_tensor(&format!("{}.attn_k.weight", prefix))?, kb)?,
+                        Linear::new(self.load_tensor(&format!("{}.attn_v.weight", prefix))?, vb)?,
                     )
                 };
 
@@ -586,9 +627,7 @@ impl ModelLoader {
             let ffn_norm_w = self
                 .try_load_tensor(&format!("{}.layer_output_norm.weight", prefix))
                 .or_else(|| self.try_load_tensor(&format!("{}.ffn_norm.weight", prefix)))
-                .ok_or_else(|| {
-                    ModelError::MissingTensor(format!("{}.ffn_norm.weight", prefix))
-                })?;
+                .ok_or_else(|| ModelError::MissingTensor(format!("{}.ffn_norm.weight", prefix)))?;
             let ffn_norm_b = self
                 .try_load_tensor(&format!("{}.layer_output_norm.bias", prefix))
                 .or_else(|| self.try_load_tensor(&format!("{}.ffn_norm.bias", prefix)));
@@ -645,17 +684,20 @@ impl ModelLoader {
         if !self.config.has_ssm() {
             return None;
         }
-        if matches!(self.architecture, Architecture::Mamba | Architecture::Mamba2) {
+        if self.architecture == Architecture::Mamba2 {
+            mamba2_config_from(&self.config)
+                .ok()
+                .map(super::deltanet::RecurrentConfig::Mamba2)
+        } else if self.architecture == Architecture::Mamba {
             Some(super::deltanet::RecurrentConfig::Mamba(MambaConfig {
                 d_inner: self.config.ssm_d_inner,
                 d_state: self.config.ssm_d_state,
                 dt_rank: self.config.ssm_dt_rank,
                 conv_kernel: self.config.ssm_conv_kernel.max(1),
             }))
-        } else if let Some(dn) = self.deltanet_config() {
-            Some(super::deltanet::RecurrentConfig::DeltaNet(dn))
         } else {
-            None
+            self.deltanet_config()
+                .map(super::deltanet::RecurrentConfig::DeltaNet)
         }
     }
 
@@ -771,13 +813,13 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
 
     // Load output projection (may be tied to embeddings)
     let output_bias = source.try_load_tensor("output.bias");
-    let output =
-        if config.tie_word_embeddings || source.try_load_tensor("output.weight").is_none() {
-            Linear::new(token_embedding.clone(), output_bias)?
-        } else {
-            let output_weight = source.load_tensor("output.weight")?;
-            Linear::new(output_weight, output_bias)?
-        };
+    let output = if config.tie_word_embeddings || source.try_load_tensor("output.weight").is_none()
+    {
+        Linear::new(token_embedding.clone(), output_bias)?
+    } else {
+        let output_weight = source.load_tensor("output.weight")?;
+        Linear::new(output_weight, output_bias)?
+    };
 
     // Gemma 4 PLIE: load shared per-layer embedding tensors
     let per_layer_token_embd = source.try_load_tensor("per_layer_token_embd.weight");
@@ -788,13 +830,11 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
             if w.dtype() != DType::F32 {
                 let backend = crate::backend::default_backend();
                 let mut deq = Tensor::zeros(vec![w.numel()], DType::F32);
-                backend
-                    .dequantize(&w, &mut deq)
-                    .map_err(|e| {
-                        ModelError::ConfigError(format!(
-                            "Failed to dequantize per_layer_model_proj: {e}"
-                        ))
-                    })?;
+                backend.dequantize(&w, &mut deq).map_err(|e| {
+                    ModelError::ConfigError(format!(
+                        "Failed to dequantize per_layer_model_proj: {e}"
+                    ))
+                })?;
                 let shape = w.shape().to_vec();
                 let deq = deq.reshape(shape)?;
                 Linear::new(deq, None)
@@ -838,7 +878,10 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
 }
 
 /// Load a single transformer layer from any [`ModelSource`].
-fn load_transformer_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<TransformerLayer> {
+fn load_transformer_layer(
+    source: &dyn ModelSource,
+    layer_idx: usize,
+) -> ModelResult<TransformerLayer> {
     let prefix = format!("blk.{}", layer_idx);
     let config = source.config();
     let arch = source.architecture();
@@ -876,8 +919,7 @@ fn load_transformer_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
     // `post_attention_norm` exists we remap it to `ffn_norm`.
     let ffn_norm_weight = source.try_load_tensor(&format!("{}.ffn_norm.weight", prefix));
     let ffn_norm_bias = source.try_load_tensor(&format!("{}.ffn_norm.bias", prefix));
-    let post_attn_w =
-        source.try_load_tensor(&format!("{}.post_attention_norm.weight", prefix));
+    let post_attn_w = source.try_load_tensor(&format!("{}.post_attention_norm.weight", prefix));
     let post_attn_b = source.try_load_tensor(&format!("{}.post_attention_norm.bias", prefix));
 
     let (ffn_norm, post_attn_norm) = if let Some(w) = ffn_norm_weight {
@@ -929,7 +971,9 @@ fn load_transformer_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
     let ffn_layer = if config.is_moe() {
         load_moe_layer(source, layer_idx)?
     } else if is_mamba
-        && source.try_load_tensor(&format!("{}.ffn_up.weight", prefix)).is_none()
+        && source
+            .try_load_tensor(&format!("{}.ffn_up.weight", prefix))
+            .is_none()
     {
         FfnLayer::Identity
     } else if !config.has_ffn_gate {
@@ -957,10 +1001,7 @@ fn load_transformer_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
                 Tensor::from_f32(gate_data, vec![hidden, intermediate])?,
                 None,
             )?;
-            let w_up = Linear::new(
-                Tensor::from_f32(up_data, vec![hidden, intermediate])?,
-                None,
-            )?;
+            let w_up = Linear::new(Tensor::from_f32(up_data, vec![hidden, intermediate])?, None)?;
             let w_down = Linear::new(
                 source.load_tensor(&format!("{}.ffn_down.weight", prefix))?,
                 None,
@@ -977,11 +1018,7 @@ fn load_transformer_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
                 source.load_tensor(&format!("{}.ffn_down.weight", prefix))?,
                 source.try_load_tensor(&format!("{}.ffn_down.bias", prefix)),
             )?;
-            FfnLayer::NoGate(NoGateFeedForward::new(
-                w_up,
-                w_down,
-                config.uses_gelu,
-            ))
+            FfnLayer::NoGate(NoGateFeedForward::new(w_up, w_down, config.uses_gelu))
         }
     } else {
         let w_gate = Linear::new(
@@ -1077,8 +1114,7 @@ fn load_attention_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResu
         // Separate Q/K/V projections - standard LLaMA-like
         let attn = load_full_attention(source, layer_idx, wq_weight)?;
         Ok(AttentionLayer::FullAttention(attn))
-    } else if let Some(qkv_weight) =
-        source.try_load_tensor(&format!("{}.attn_qkv.weight", prefix))
+    } else if let Some(qkv_weight) = source.try_load_tensor(&format!("{}.attn_qkv.weight", prefix))
     {
         if config.has_ssm() {
             // DeltaNet recurrent layer (Qwen3Next hybrid)
@@ -1090,11 +1126,18 @@ fn load_attention_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResu
             Ok(AttentionLayer::FullAttention(attn))
         }
     } else if config.has_ssm()
-        && source.try_load_tensor(&format!("{}.ssm_in.weight", prefix)).is_some()
+        && source
+            .try_load_tensor(&format!("{}.ssm_in.weight", prefix))
+            .is_some()
     {
         // Pure Mamba/Mamba2 SSM layer (no attention tensors at all)
-        let mamba = load_mamba_layer(source, layer_idx)?;
-        Ok(AttentionLayer::Mamba(Box::new(mamba)))
+        if source.architecture() == Architecture::Mamba2 {
+            let mamba2 = load_mamba2_layer(source, layer_idx)?;
+            Ok(AttentionLayer::Mamba2(Box::new(mamba2)))
+        } else {
+            let mamba = load_mamba_layer(source, layer_idx)?;
+            Ok(AttentionLayer::Mamba(Box::new(mamba)))
+        }
     } else {
         Err(ModelError::MissingTensor(format!(
             "{}.attn_q.weight or {}.attn_qkv.weight or {}.ssm_in.weight",
@@ -1118,7 +1161,13 @@ fn load_full_attention(
     let (num_kv_heads, head_dim, kl, vl, rope_dims) =
         if let Some(ref layer_configs) = config.attention_layer_configs {
             let lc = &layer_configs[layer_idx];
-            (lc.num_kv_heads, lc.head_dim, lc.head_dim, lc.head_dim, lc.rope_dims)
+            (
+                lc.num_kv_heads,
+                lc.head_dim,
+                lc.head_dim,
+                lc.head_dim,
+                lc.rope_dims,
+            )
         } else {
             let kl = config.key_length;
             let vl = config.value_length;
@@ -1137,11 +1186,17 @@ fn load_full_attention(
         source.load_tensor(&format!("{}.attn_k.weight", prefix))?,
         wk_bias,
     )?;
+    // Gemma 4 global layers set `attention_k_eq_v`: the value projection is tied
+    // to the key projection and the GGUF omits `attn_v.weight`. When V is absent,
+    // alias it to the key projection. The forward pass applies k-norm and RoPE only
+    // to the K buffer and `normalize_v` only to the V buffer, so reusing `attn_k`
+    // here reproduces `value = v_norm(k_proj(x))` with no k-norm or RoPE on V.
     let wv_bias = source.try_load_tensor(&format!("{}.attn_v.bias", prefix));
-    let wv = Linear::new(
-        source.load_tensor(&format!("{}.attn_v.weight", prefix))?,
-        wv_bias,
-    )?;
+    let wv_weight = match source.try_load_tensor(&format!("{}.attn_v.weight", prefix)) {
+        Some(w) => w,
+        None => source.load_tensor(&format!("{}.attn_k.weight", prefix))?,
+    };
+    let wv = Linear::new(wv_weight, wv_bias)?;
     let wo_bias = source.try_load_tensor(&format!("{}.attn_output.bias", prefix));
     let wo = Linear::new(
         source.load_tensor(&format!("{}.attn_output.weight", prefix))?,
@@ -1149,11 +1204,16 @@ fn load_full_attention(
     )?;
 
     let mut attention = Attention::with_kv_dims(
-        wq, wk, wv, wo,
+        wq,
+        wk,
+        wv,
+        wo,
         config.num_heads,
         num_kv_heads,
         head_dim,
-        kl, vl, rope_dims,
+        kl,
+        vl,
+        rope_dims,
         use_neox_rope,
         has_attention_gate,
     );
@@ -1194,7 +1254,13 @@ fn load_full_attention(
         }
         // Gemma 4: raw RMS norm on V values (no learned weights)
         attention.normalize_v = true;
-        // Gemma 4: attention scale = 1.0 (QK norm handles scaling)
+        // Gemma 4 softmax scale is 1.0, NOT 1/sqrt(head_dim). The per-head QK
+        // RMSNorm (with its learned weights) sets the dot-product magnitude, so
+        // no additional 1/sqrt(head_dim) factor is applied. Verified against a
+        // first-principles reconstruction from the GGUF weights: with scale=1.0
+        // the layer-0 attention output matches; any 1/sqrt(d)-style scale does
+        // not. (Position 0 hides this because a 1-element softmax is
+        // scale-invariant.)
         attention.scale = 1.0;
     }
 
@@ -1272,10 +1338,18 @@ fn load_combined_qkv_attention(
         )?;
 
         Ok(Attention::with_kv_dims(
-            wq, wk, wv, wo,
-            num_heads, num_kv_heads, head_dim,
-            kl, vl, rope_dims,
-            use_neox_rope, false,
+            wq,
+            wk,
+            wv,
+            wo,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            kl,
+            vl,
+            rope_dims,
+            use_neox_rope,
+            false,
         ))
     } else {
         // For quantized combined QKV, we need to dequantize first, split, then use F32
@@ -1327,10 +1401,18 @@ fn load_combined_qkv_attention(
         )?;
 
         Ok(Attention::with_kv_dims(
-            wq, wk, wv, wo,
-            num_heads, num_kv_heads, head_dim,
-            kl, vl, rope_dims,
-            use_neox_rope, false,
+            wq,
+            wk,
+            wv,
+            wo,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            kl,
+            vl,
+            rope_dims,
+            use_neox_rope,
+            false,
         ))
     }
 }
@@ -1372,18 +1454,17 @@ fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResul
         None,
     )?;
 
-    let ssm_ba = if let Some(ba_weight) =
-        source.try_load_tensor(&format!("{}.ssm_ba.weight", prefix))
-    {
-        BetaAlphaProjection::Combined(Linear::new(ba_weight, None)?)
-    } else {
-        let beta_w = source.load_tensor(&format!("{}.ssm_beta.weight", prefix))?;
-        let alpha_w = source.load_tensor(&format!("{}.ssm_alpha.weight", prefix))?;
-        BetaAlphaProjection::Separate {
-            beta: Linear::new(beta_w, None)?,
-            alpha: Linear::new(alpha_w, None)?,
-        }
-    };
+    let ssm_ba =
+        if let Some(ba_weight) = source.try_load_tensor(&format!("{}.ssm_ba.weight", prefix)) {
+            BetaAlphaProjection::Combined(Linear::new(ba_weight, None)?)
+        } else {
+            let beta_w = source.load_tensor(&format!("{}.ssm_beta.weight", prefix))?;
+            let alpha_w = source.load_tensor(&format!("{}.ssm_alpha.weight", prefix))?;
+            BetaAlphaProjection::Separate {
+                beta: Linear::new(beta_w, None)?,
+                alpha: Linear::new(alpha_w, None)?,
+            }
+        };
 
     let ssm_conv1d_weight = source.load_tensor(&format!("{}.ssm_conv1d.weight", prefix))?;
     let ssm_a = source.load_tensor(&format!("{}.ssm_a", prefix))?;
@@ -1397,8 +1478,15 @@ fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResul
         None,
     )?;
 
-    tracing::info!("Layer {}: loaded DeltaNet (d_inner={}, d_state={}, v_heads={}, k_heads={}, conv={})",
-        layer_idx, d_inner, d_state, num_v_heads, num_k_heads, conv_kernel);
+    tracing::info!(
+        "Layer {}: loaded DeltaNet (d_inner={}, d_state={}, v_heads={}, k_heads={}, conv={})",
+        layer_idx,
+        d_inner,
+        d_state,
+        num_v_heads,
+        num_k_heads,
+        conv_kernel
+    );
 
     Ok(DeltaNetLayer {
         config: dn_config,
@@ -1466,7 +1554,11 @@ fn load_mamba_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<M
 
     tracing::info!(
         "Layer {}: loaded Mamba SSM (d_inner={}, d_state={}, dt_rank={}, conv={})",
-        layer_idx, d_inner, d_state, dt_rank, conv_kernel
+        layer_idx,
+        d_inner,
+        d_state,
+        dt_rank,
+        conv_kernel
     );
 
     Ok(MambaLayer {
@@ -1481,6 +1573,130 @@ fn load_mamba_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<M
         ssm_norm,
         ssm_out,
         config: mamba_config,
+    })
+}
+
+/// Build a Mamba2Config from GGUF metadata, validating divisibility.
+///
+/// GGUF convention (pinned by inspection of mamba2-2.7b and whiff-mamba2-50M):
+/// `ssm.time_step_rank` holds the head count for mamba2; head_dim = d_inner / n_heads.
+fn mamba2_config_from(cfg: &super::config::ModelConfig) -> ModelResult<Mamba2Config> {
+    let d_inner = cfg.ssm_d_inner;
+    let d_state = cfg.ssm_d_state;
+    let n_heads = cfg.ssm_dt_rank;
+    let n_groups = cfg.ssm_n_group.max(1);
+    let conv_kernel = cfg.ssm_conv_kernel.max(1);
+
+    if d_inner == 0 || d_state == 0 || n_heads == 0 {
+        return Err(ModelError::ConfigError(format!(
+            "Mamba2 requires nonzero ssm.inner_size, ssm.state_size, ssm.time_step_rank \
+             (got {}, {}, {})",
+            d_inner, d_state, n_heads
+        )));
+    }
+    if !d_inner.is_multiple_of(n_heads) {
+        return Err(ModelError::ConfigError(format!(
+            "Mamba2 inner_size {} not divisible by head count {}",
+            d_inner, n_heads
+        )));
+    }
+    if !n_heads.is_multiple_of(n_groups) {
+        return Err(ModelError::ConfigError(format!(
+            "Mamba2 head count {} not divisible by group count {}",
+            n_heads, n_groups
+        )));
+    }
+
+    Ok(Mamba2Config {
+        d_inner,
+        d_state,
+        n_heads,
+        head_dim: d_inner / n_heads,
+        n_groups,
+        conv_kernel,
+    })
+}
+
+/// Load a pure Mamba2 SSM layer.
+///
+/// Mamba2 uses: ssm_in, ssm_conv1d, ssm_dt.bias, ssm_a, ssm_d, ssm_norm, ssm_out.
+/// Unlike Mamba1 there is no ssm_x/ssm_dt.weight (dt comes straight from ssm_in),
+/// and ssm_a/ssm_d are per-head scalars.
+fn load_mamba2_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Mamba2Layer> {
+    let prefix = format!("blk.{}", layer_idx);
+    let cfg = source.config();
+    let mamba2_config = mamba2_config_from(cfg)?;
+    let n_heads = mamba2_config.n_heads;
+    let d_inner = mamba2_config.d_inner;
+    let conv_ch = mamba2_config.conv_channels();
+
+    let check_numel = |name: &str, t: &Tensor, expected: usize| -> ModelResult<()> {
+        if t.numel() != expected {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("{}.{}", prefix, name),
+                expected: vec![expected],
+                got: t.shape().to_vec(),
+            });
+        }
+        Ok(())
+    };
+
+    let ssm_in = Linear::new(
+        source.load_tensor(&format!("{}.ssm_in.weight", prefix))?,
+        None,
+    )?;
+
+    let ssm_conv1d_weight = source.load_tensor(&format!("{}.ssm_conv1d.weight", prefix))?;
+    check_numel(
+        "ssm_conv1d.weight",
+        &ssm_conv1d_weight,
+        mamba2_config.conv_kernel * conv_ch,
+    )?;
+    let ssm_conv1d_bias = source.try_load_tensor(&format!("{}.ssm_conv1d.bias", prefix));
+
+    let ssm_dt_bias = source.load_tensor(&format!("{}.ssm_dt.bias", prefix))?;
+    check_numel("ssm_dt.bias", &ssm_dt_bias, n_heads)?;
+
+    let ssm_a = source.load_tensor(&format!("{}.ssm_a", prefix))?;
+    check_numel("ssm_a", &ssm_a, n_heads)?;
+
+    let ssm_d = source.try_load_tensor(&format!("{}.ssm_d", prefix));
+    if let Some(ref d) = ssm_d {
+        check_numel("ssm_d", d, n_heads)?;
+    }
+
+    // ssm_norm may be stored as [d_inner] or [d_inner, 1]; RMSNorm requires 1-D.
+    let norm_w = source.load_tensor(&format!("{}.ssm_norm.weight", prefix))?;
+    check_numel("ssm_norm.weight", &norm_w, d_inner)?;
+    let norm_w = norm_w.reshape(vec![d_inner])?;
+    let ssm_norm = RMSNorm::new(norm_w, cfg.norm_eps)?;
+
+    let ssm_out = Linear::new(
+        source.load_tensor(&format!("{}.ssm_out.weight", prefix))?,
+        None,
+    )?;
+
+    tracing::info!(
+        "Layer {}: loaded Mamba2 SSD (d_inner={}, d_state={}, n_heads={}, head_dim={}, groups={}, conv={})",
+        layer_idx,
+        d_inner,
+        mamba2_config.d_state,
+        n_heads,
+        mamba2_config.head_dim,
+        mamba2_config.n_groups,
+        mamba2_config.conv_kernel
+    );
+
+    Ok(Mamba2Layer {
+        ssm_in,
+        ssm_conv1d_weight,
+        ssm_conv1d_bias,
+        ssm_dt_bias,
+        ssm_a,
+        ssm_d,
+        ssm_norm,
+        ssm_out,
+        config: mamba2_config,
     })
 }
 
@@ -1551,31 +1767,30 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 
     // Load shared expert gate weight if present (Qwen3Next).
     // This tensor may be BF16 — convert to F32 for inference.
-    let shared_expert_gate =
-        source.try_load_tensor(&format!("{}.ffn_gate_inp_shexp.weight", prefix))
-            .map(|t| {
-                if t.dtype() == DType::F32 {
-                    t
-                } else {
-                    let raw = t.data();
-                    let f32_vals: Vec<f32> = match t.dtype() {
-                        DType::BF16 => {
-                            raw.chunks_exact(2)
-                                .map(|c| {
-                                    let bits = u16::from_le_bytes([c[0], c[1]]);
-                                    f32::from_bits((bits as u32) << 16)
-                                })
-                                .collect()
-                        }
-                        _ => {
-                            tracing::warn!("Unsupported dtype for shared expert gate, zeroing");
-                            vec![0.0f32; t.numel()]
-                        }
-                    };
-                    let shape = t.shape().to_vec();
-                    Tensor::from_f32(&f32_vals, shape).unwrap()
-                }
-            });
+    let shared_expert_gate = source
+        .try_load_tensor(&format!("{}.ffn_gate_inp_shexp.weight", prefix))
+        .map(|t| {
+            if t.dtype() == DType::F32 {
+                t
+            } else {
+                let raw = t.data();
+                let f32_vals: Vec<f32> = match t.dtype() {
+                    DType::BF16 => raw
+                        .chunks_exact(2)
+                        .map(|c| {
+                            let bits = u16::from_le_bytes([c[0], c[1]]);
+                            f32::from_bits((bits as u32) << 16)
+                        })
+                        .collect(),
+                    _ => {
+                        tracing::warn!("Unsupported dtype for shared expert gate, zeroing");
+                        vec![0.0f32; t.numel()]
+                    }
+                };
+                let shape = t.shape().to_vec();
+                Tensor::from_f32(&f32_vals, shape).unwrap()
+            }
+        });
     if shared_expert_gate.is_some() {
         tracing::debug!("Layer {}: loaded shared expert gate", layer_idx);
     }
@@ -1604,10 +1819,7 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 /// Batched expert weights are stored as `[ne0, ne1, n_expert]` where the
 /// expert dimension is outermost (slowest). Each expert's 2D weight has
 /// shape `[ne0, ne1]` preserving column-major convention.
-fn extract_expert_tensor(
-    batched: &Tensor,
-    expert_idx: usize,
-) -> ModelResult<Tensor> {
+fn extract_expert_tensor(batched: &Tensor, expert_idx: usize) -> ModelResult<Tensor> {
     let shape = batched.shape();
     if shape.len() != 3 {
         return Err(ModelError::ConfigError(format!(
@@ -1647,8 +1859,7 @@ fn extract_expert_tensor(
         let raw_data = batched.data();
         let expert_bytes = &raw_data[byte_offset..byte_offset + bytes_per_expert];
 
-        let mut tensor =
-            Tensor::new(expert_bytes.to_vec(), per_expert_shape, batched.dtype())?;
+        let mut tensor = Tensor::new(expert_bytes.to_vec(), per_expert_shape, batched.dtype())?;
         tensor.set_name(format!("expert.{}", expert_idx));
         Ok(tensor)
     } else {
@@ -1676,9 +1887,7 @@ fn apply_gemma_norm_weight_offset(weight: Tensor) -> ModelResult<Tensor> {
 pub fn deltanet_config_from_source(source: &dyn ModelSource) -> Option<DeltaNetConfig> {
     let config = source.config();
     let arch = source.architecture();
-    if !config.has_ssm()
-        || matches!(arch, Architecture::Mamba | Architecture::Mamba2)
-    {
+    if !config.has_ssm() || matches!(arch, Architecture::Mamba | Architecture::Mamba2) {
         return None;
     }
     let d_inner = config.ssm_d_inner;
@@ -1722,6 +1931,102 @@ pub fn load_llama_model<P: AsRef<Path>>(path: P) -> ModelResult<LlamaModel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::config::{AttentionLayerConfig, AttentionLayerType};
+    use std::collections::HashMap;
+
+    /// Minimal in-memory ModelSource for exercising the assembly free functions
+    /// without a real GGUF file.
+    struct MockSource {
+        tensors: HashMap<String, Tensor>,
+        config: ModelConfig,
+        arch: Architecture,
+    }
+
+    impl ModelSource for MockSource {
+        fn config(&self) -> &ModelConfig {
+            &self.config
+        }
+        fn config_mut(&mut self) -> &mut ModelConfig {
+            &mut self.config
+        }
+        fn architecture(&self) -> Architecture {
+            self.arch
+        }
+        fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+            self.tensors
+                .get(name)
+                .cloned()
+                .ok_or_else(|| ModelError::MissingTensor(name.to_string()))
+        }
+        fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
+            self.tensors.get(name).cloned()
+        }
+    }
+
+    /// Gemma 4 global (full-attention) layers set `attention_k_eq_v`: the value
+    /// projection is tied to the key projection, so the GGUF omits `attn_v.weight`
+    /// entirely. The loader must alias V to K for those layers instead of failing
+    /// with `MissingTensor`.
+    #[test]
+    fn test_load_full_attention_aliases_v_to_k_when_v_absent() {
+        let hidden = 3840usize;
+        let num_heads = 16usize;
+        let kv_heads = 1usize; // global layer uses a single KV head
+        let head_dim = 512usize; // global head_dim
+        let kl = head_dim;
+        let q_out = num_heads * kl; // no attention gate
+
+        let mut tensors = HashMap::new();
+        // GGUF convention: weight shape is [in_features, out_features].
+        tensors.insert(
+            "blk.1.attn_k.weight".to_string(),
+            Tensor::zeros(vec![hidden, kv_heads * kl], DType::F32),
+        );
+        tensors.insert(
+            "blk.1.attn_output.weight".to_string(),
+            Tensor::zeros(vec![num_heads * head_dim, hidden], DType::F32),
+        );
+        // Deliberately NO "blk.1.attn_v.weight" — this is the global layer.
+
+        let mut config = ModelConfig::default();
+        config.num_heads = num_heads;
+        config.hidden_size = hidden;
+        config.attn_logit_softcap = 0.0;
+        config.attention_layer_configs = Some(vec![
+            AttentionLayerConfig {
+                layer_type: AttentionLayerType::Sliding,
+                head_dim: 256,
+                num_kv_heads: 8,
+                rope_freq_base: 10_000.0,
+                rope_dims: 256,
+                sliding_window: 1024,
+            },
+            AttentionLayerConfig {
+                layer_type: AttentionLayerType::Global,
+                head_dim: 512,
+                num_kv_heads: 1,
+                rope_freq_base: 1_000_000.0,
+                rope_dims: 128,
+                sliding_window: 0,
+            },
+        ]);
+
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Gemma4,
+        };
+        let wq = Tensor::zeros(vec![hidden, q_out], DType::F32);
+
+        let attn = load_full_attention(&src, 1, wq)
+            .expect("global layer with tied K/V should load without attn_v");
+
+        assert_eq!(
+            attn.wv.out_features, attn.wk.out_features,
+            "V projection must alias K projection when attn_v is absent"
+        );
+        assert_eq!(attn.wv.out_features, kv_heads * kl);
+    }
 
     #[test]
     fn test_architecture_detection() {

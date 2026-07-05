@@ -116,11 +116,7 @@ mod tests {
     fn min_pairwise_cosine_picks_worst_pair() {
         // Three vectors: A and B agree perfectly (cos=1), C disagrees with both
         // (cos=0 with A, cos=0 with B). Min should be 0.
-        let v = vec![
-            vec![1.0, 0.0],
-            vec![1.0, 0.0],
-            vec![0.0, 1.0],
-        ];
+        let v = vec![vec![1.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0]];
         assert!(close(min_pairwise_cosine(&v), 0.0));
     }
 

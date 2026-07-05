@@ -274,7 +274,13 @@ mod tests {
         //   dim=64 (qk_rope_head_dim), base=10000, original_max=4096,
         //   beta_fast=32, beta_slow=1.
         let p = v2_lite_params();
-        let (low, high) = yarn_correction_range(p.beta_fast, p.beta_slow, 64, p.freq_base, p.original_max_position_embeddings);
+        let (low, high) = yarn_correction_range(
+            p.beta_fast,
+            p.beta_slow,
+            64,
+            p.freq_base,
+            p.original_max_position_embeddings,
+        );
         // correction_dim(32) ≈ 10.47 → floor = 10
         // correction_dim(1)  ≈ 22.51 → ceil  = 23
         assert_eq!(low, 10);
@@ -287,7 +293,13 @@ mod tests {
         // correction_dim depends only on (num_rotations, dim, base, original_max),
         // NOT on the factor — so smaller base shifts the range.
         let p = kimi_k2_params();
-        let (low, high) = yarn_correction_range(p.beta_fast, p.beta_slow, 64, p.freq_base, p.original_max_position_embeddings);
+        let (low, high) = yarn_correction_range(
+            p.beta_fast,
+            p.beta_slow,
+            64,
+            p.freq_base,
+            p.original_max_position_embeddings,
+        );
         // base=50000 makes 2*ln(base) ≈ 21.64, dim=64
         // correction_dim(32) = 64 * ln(4096/(32*2π)) / 21.64
         //                    = 64 * ln(20.37) / 21.64

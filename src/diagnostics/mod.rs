@@ -20,20 +20,20 @@ pub mod report;
 pub mod shape;
 pub mod types;
 
-pub use compare::{compare, ReportContext};
-pub use generate::generate_profile;
+pub use compare::{ReportContext, compare};
 pub use error::DiagnosticError;
+pub use generate::generate_profile;
 pub use model_source::{GgufSource, ModelSource, SafetensorsSource};
 pub use profile::{
-    find_profile_for_architecture, list_builtin_profile_names, load_builtin_profile,
-    load_profile_file, Profile, SymbolSource,
+    Profile, SymbolSource, find_profile_for_architecture, list_builtin_profile_names,
+    load_builtin_profile, load_profile_file,
 };
-pub use render::{render_json, render_text, MAX_TENSOR_LIST};
+pub use render::{MAX_TENSOR_LIST, render_json, render_text};
 pub use report::{
-    ArchitectureInfo, DiagnosticReport, FormatInfo, Hypothesis, HypothesisTriggers,
-    MetadataDelta, MetadataDeltas, MissingTensor, ProfileRef, ResolvedSymbol,
+    ArchitectureInfo, DiagnosticReport, FormatInfo, Hypothesis, HypothesisTriggers, MetadataDelta,
+    MetadataDeltas, MissingTensor, ProfileRef, ResolvedSymbol, SCHEMA_VERSION,
     ShapeComparisonSkipped, ShapeMismatch, Summary, TensorPattern, UnexpectedTensor, Verdict,
-    Warning, SCHEMA_VERSION,
+    Warning,
 };
 pub use shape::{ShapeExpr, SymbolTable};
 pub use types::{MetadataBundle, MetadataValue, TensorDtype, TensorInventory, TensorRecord};

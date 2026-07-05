@@ -3,7 +3,7 @@
 //! This module contains PTX kernels for GPU-accelerated operations.
 //! Kernels are compiled at runtime using cudarc's nvrtc support.
 
-use cudarc::driver::{CudaDevice, CudaFunction};
+use cudarc::driver::{CudaContext, CudaFunction};
 use std::sync::Arc;
 
 use crate::backend::{BackendError, BackendResult};
@@ -1107,6 +1107,145 @@ __global__ void deltanet_recurrent(
     }
 }
 
+// ============================================================================
+// Mamba2: Depthwise 1D Convolution + bias + SiLU
+// ============================================================================
+//
+// Same as deltanet_conv1d_silu but with an optional per-channel bias added
+// before the SiLU (mamba2 checkpoints carry ssm_conv1d.bias; DeltaNet ones
+// do not). conv_state ring buffer is updated in place.
+__global__ void mamba2_conv1d_silu(
+    float* conv_state,
+    const float* xbc_in,
+    const float* conv_w,
+    const float* conv_b,
+    float* conv_out,
+    int channels,
+    int kernel_size,
+    int has_bias
+) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+
+    int buf_len = kernel_size - 1;
+
+    float sum = 0.0f;
+    for (int ki = 0; ki < buf_len; ki++) {
+        sum += conv_state[ki * channels + ch] * conv_w[ch * kernel_size + ki];
+    }
+    sum += xbc_in[ch] * conv_w[ch * kernel_size + (kernel_size - 1)];
+    if (has_bias != 0) {
+        sum += conv_b[ch];
+    }
+
+    float sig = 1.0f / (1.0f + expf(-sum));
+    conv_out[ch] = sum * sig;
+
+    for (int ki = 0; ki < buf_len - 1; ki++) {
+        conv_state[ki * channels + ch] = conv_state[(ki + 1) * channels + ch];
+    }
+    conv_state[(buf_len - 1) * channels + ch] = xbc_in[ch];
+}
+
+// ============================================================================
+// Mamba2: Per-head recurrent scan + silu(z) gate
+// ============================================================================
+//
+// One block per head, single thread per block (mirrors deltanet_recurrent;
+// head count is 80 for mamba2-2.7b so parallelism is across heads).
+//
+// The x||B||C conv+SiLU reuses deltanet_conv1d_silu (it is generic over
+// channels). The gated RMSNorm over d_inner runs as a separate rms_norm
+// launch afterwards because it needs a cross-head reduction.
+//
+// ssm_state: [n_heads * head_dim * d_state], s[(h*head_dim+p)*d_state + n]
+// conv_out:  [conv_ch] = silu(conv(x||B||C)), conv_ch = d_inner + 2*g*d_state
+// in_proj:   [d_inner (z) | conv_ch (raw x||B||C, unused here) | n_heads (dt)]
+// ssm_a:     [n_heads] stored negative, decay = exp(dt * A)
+// ssm_d:     [n_heads] skip connection (read only when has_d != 0)
+// dt_bias:   [n_heads]
+// output:    [d_inner] = (C·state + D*x) * silu(z), pre-norm
+// config_buf: [n_heads, head_dim, d_state, n_groups, d_inner, has_d]
+__global__ void mamba2_recurrent(
+    float* ssm_state,
+    const float* conv_out,
+    const float* in_proj,
+    const float* ssm_a,
+    const float* ssm_d,
+    const float* dt_bias,
+    float* output,
+    const int* config_buf
+) {
+    int n_heads  = config_buf[0];
+    int head_dim = config_buf[1];
+    int d_state  = config_buf[2];
+    int n_groups = config_buf[3];
+    int d_inner  = config_buf[4];
+    int has_d    = config_buf[5];
+
+    int h = blockIdx.x;
+    if (h >= n_heads) return;
+    if (threadIdx.x != 0) return;
+
+    int conv_ch = d_inner + 2 * n_groups * d_state;
+    int group_size = n_heads / n_groups;
+    int g = h / group_size;
+
+    // dt = softplus(dt_raw + dt_bias)
+    float dt_val = in_proj[d_inner + conv_ch + h] + dt_bias[h];
+    float dt = dt_val > 20.0f ? dt_val : logf(1.0f + expf(dt_val));
+    float decay = expf(dt * ssm_a[h]);
+
+    const float* b = conv_out + d_inner + g * d_state;
+    const float* c = conv_out + d_inner + n_groups * d_state + g * d_state;
+
+    for (int p = 0; p < head_dim; p++) {
+        int idx = h * head_dim + p;
+        float x = conv_out[idx];
+        float* s = ssm_state + idx * d_state;
+        float acc = 0.0f;
+        for (int n = 0; n < d_state; n++) {
+            s[n] = decay * s[n] + dt * b[n] * x;
+            acc += c[n] * s[n];
+        }
+        if (has_d != 0) acc += ssm_d[h] * x;
+
+        float z = in_proj[idx];
+        float silu_z = z / (1.0f + expf(-z));
+        output[idx] = acc * silu_z;
+    }
+}
+
+// ============================================================================
+// Mamba2: Per-group RMS normalization
+// ============================================================================
+//
+// Normalizes each contiguous group of d_inner/n_groups channels with its own
+// RMS statistic (mamba2 stores ssm_norm as [d_inner/g, g]). One block per
+// group, single thread (group sizes are ~1-8k, launched once per token).
+__global__ void mamba2_group_norm(
+    const float* y,
+    const float* norm_w,
+    float* out,
+    int group_size,
+    float eps
+) {
+    int g = blockIdx.x;
+    if (threadIdx.x != 0) return;
+
+    const float* yg = y + g * group_size;
+    float* og = out + g * group_size;
+
+    float ss = 0.0f;
+    for (int i = 0; i < group_size; i++) {
+        ss += yg[i] * yg[i];
+    }
+    float inv_rms = rsqrtf(ss / (float)group_size + eps);
+    for (int i = 0; i < group_size; i++) {
+        og[i] = yg[i] * inv_rms * norm_w[g * group_size + i];
+    }
+}
+
 // Per-head RMS normalization for QK norm (Qwen3)
 // data: [num_heads * kl] in-place
 // norm_weight: [norm_dim]
@@ -1768,6 +1907,10 @@ pub struct CudaKernels {
     // DeltaNet
     pub deltanet_conv1d_silu: CudaFunction,
     pub deltanet_recurrent: CudaFunction,
+    // Mamba2
+    pub mamba2_conv1d_silu: CudaFunction,
+    pub mamba2_recurrent: CudaFunction,
+    pub mamba2_group_norm: CudaFunction,
 
     // MoE accumulation
     pub scaled_add_f32: CudaFunction,
@@ -1775,7 +1918,7 @@ pub struct CudaKernels {
 
 impl CudaKernels {
     /// Compile and load all CUDA kernels
-    pub fn new(device: Arc<CudaDevice>) -> BackendResult<Self> {
+    pub fn new(ctx: Arc<CudaContext>) -> BackendResult<Self> {
         let mut include_paths = Vec::new();
         for candidate in &[
             "/usr/local/cuda/include",
@@ -1798,324 +1941,66 @@ impl CudaKernels {
             BackendError::InitializationFailed(format!("NVRTC compile failed: {}", e))
         })?;
 
-        // Load module
-        device
-            .load_ptx(
-                ptx,
-                "llama_kernels",
-                &[
-                    "add_f32",
-                    "mul_f32",
-                    "scale_f32",
-                    "silu_f32",
-                    "gelu_f32",
-                    "rms_norm_sum_sq",
-                    "rms_norm_scale",
-                    "rms_norm_fused",
-                    "layer_norm_fused",
-                    "gelu_inplace",
-                    "softmax_max",
-                    "softmax_exp_sum",
-                    "softmax_div",
-                    "softmax_fused",
-                    "vec_mat_f32",
-                    "rope_single_pos",
-                    "vec_mat_q4k",
-                    "vec_mat_q8_0",
-                    "vec_mat_q4_0",
-                    "vec_mat_q6k",
-                    "vec_mat_q5k",
-                    "attention_single_head",
-                    "attention_full",
-                    "update_kv_cache",
-                    "attention_multihead",
-                    "qk_norm_per_head",
-                    "partial_rope",
-                    "attention_gate_sigmoid",
-                    "split_q_gate",
-                    "f32_to_f16",
-                    "f16_to_f32",
-                    "vec_mat_f16",
-                    "add_f16",
-                    "silu_f16",
-                    "mul_f16",
-                    "rms_norm_f16",
-                    "flash_attention_cached",
-                    "turboquant_attention_2bit",
-                    "rope_batch",
-                    "update_kv_cache_batch",
-                    "batched_linear",
-                    "scaled_add_f32",
-                    "deltanet_conv1d_silu",
-                    "deltanet_recurrent",
-                ],
-            )
+        // Load the PTX into a module on the context.
+        let module = ctx
+            .load_module(ptx)
             .map_err(|e| BackendError::InitializationFailed(format!("PTX load failed: {}", e)))?;
 
-        // Get function handles
+        // Resolve a kernel function by name from the loaded module.
+        let load = |name: &str| -> BackendResult<CudaFunction> {
+            module.load_function(name).map_err(|e| {
+                BackendError::InitializationFailed(format!("Kernel '{}' not found: {}", name, e))
+            })
+        };
+
         Ok(Self {
-            add_f32: device.get_func("llama_kernels", "add_f32").ok_or_else(|| {
-                BackendError::InitializationFailed("Kernel 'add_f32' not found".into())
-            })?,
-            mul_f32: device.get_func("llama_kernels", "mul_f32").ok_or_else(|| {
-                BackendError::InitializationFailed("Kernel 'mul_f32' not found".into())
-            })?,
-            scale_f32: device
-                .get_func("llama_kernels", "scale_f32")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'scale_f32' not found".into())
-                })?,
-            silu_f32: device
-                .get_func("llama_kernels", "silu_f32")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'silu_f32' not found".into())
-                })?,
-            gelu_f32: device
-                .get_func("llama_kernels", "gelu_f32")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'gelu_f32' not found".into())
-                })?,
-            rms_norm_sum_sq: device
-                .get_func("llama_kernels", "rms_norm_sum_sq")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'rms_norm_sum_sq' not found".into())
-                })?,
-            rms_norm_scale: device
-                .get_func("llama_kernels", "rms_norm_scale")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'rms_norm_scale' not found".into())
-                })?,
-            rms_norm_fused: device
-                .get_func("llama_kernels", "rms_norm_fused")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'rms_norm_fused' not found".into())
-                })?,
-            layer_norm_fused: device
-                .get_func("llama_kernels", "layer_norm_fused")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'layer_norm_fused' not found".into(),
-                    )
-                })?,
-            gelu_inplace: device
-                .get_func("llama_kernels", "gelu_inplace")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'gelu_inplace' not found".into())
-                })?,
-            softmax_max: device
-                .get_func("llama_kernels", "softmax_max")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'softmax_max' not found".into())
-                })?,
-            softmax_exp_sum: device
-                .get_func("llama_kernels", "softmax_exp_sum")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'softmax_exp_sum' not found".into())
-                })?,
-            softmax_div: device
-                .get_func("llama_kernels", "softmax_div")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'softmax_div' not found".into())
-                })?,
-            softmax_fused: device
-                .get_func("llama_kernels", "softmax_fused")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'softmax_fused' not found".into())
-                })?,
-            vec_mat_f32: device
-                .get_func("llama_kernels", "vec_mat_f32")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'vec_mat_f32' not found".into())
-                })?,
-            rope_single_pos: device
-                .get_func("llama_kernels", "rope_single_pos")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'rope_single_pos' not found".into())
-                })?,
-            vec_mat_q4k: device
-                .get_func("llama_kernels", "vec_mat_q4k")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'vec_mat_q4k' not found".into())
-                })?,
-            vec_mat_q8_0: device
-                .get_func("llama_kernels", "vec_mat_q8_0")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'vec_mat_q8_0' not found".into())
-                })?,
-            vec_mat_q4_0: device
-                .get_func("llama_kernels", "vec_mat_q4_0")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'vec_mat_q4_0' not found".into())
-                })?,
-            vec_mat_q6k: device
-                .get_func("llama_kernels", "vec_mat_q6k")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'vec_mat_q6k' not found".into())
-                })?,
-            vec_mat_q5k: device
-                .get_func("llama_kernels", "vec_mat_q5k")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'vec_mat_q5k' not found".into())
-                })?,
-            attention_single_head: device
-                .get_func("llama_kernels", "attention_single_head")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'attention_single_head' not found".into(),
-                    )
-                })?,
-            attention_full: device
-                .get_func("llama_kernels", "attention_full")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'attention_full' not found".into(),
-                    )
-                })?,
-            qk_norm_per_head: device
-                .get_func("llama_kernels", "qk_norm_per_head")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'qk_norm_per_head' not found".into(),
-                    )
-                })?,
-            partial_rope: device
-                .get_func("llama_kernels", "partial_rope")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'partial_rope' not found".into(),
-                    )
-                })?,
-            attention_gate_sigmoid: device
-                .get_func("llama_kernels", "attention_gate_sigmoid")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'attention_gate_sigmoid' not found".into(),
-                    )
-                })?,
-            split_q_gate: device
-                .get_func("llama_kernels", "split_q_gate")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'split_q_gate' not found".into(),
-                    )
-                })?,
-            f32_to_f16: device
-                .get_func("llama_kernels", "f32_to_f16")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'f32_to_f16' not found".into(),
-                    )
-                })?,
-            f16_to_f32: device
-                .get_func("llama_kernels", "f16_to_f32")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'f16_to_f32' not found".into(),
-                    )
-                })?,
-            vec_mat_f16: device
-                .get_func("llama_kernels", "vec_mat_f16")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'vec_mat_f16' not found".into(),
-                    )
-                })?,
-            add_f16: device
-                .get_func("llama_kernels", "add_f16")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'add_f16' not found".into(),
-                    )
-                })?,
-            silu_f16: device
-                .get_func("llama_kernels", "silu_f16")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'silu_f16' not found".into(),
-                    )
-                })?,
-            mul_f16: device
-                .get_func("llama_kernels", "mul_f16")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'mul_f16' not found".into(),
-                    )
-                })?,
-            rms_norm_f16: device
-                .get_func("llama_kernels", "rms_norm_f16")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'rms_norm_f16' not found".into(),
-                    )
-                })?,
-            flash_attention_cached: device
-                .get_func("llama_kernels", "flash_attention_cached")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'flash_attention_cached' not found".into(),
-                    )
-                })?,
-            turboquant_attention_2bit: device
-                .get_func("llama_kernels", "turboquant_attention_2bit")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'turboquant_attention_2bit' not found".into(),
-                    )
-                })?,
-            rope_batch: device
-                .get_func("llama_kernels", "rope_batch")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'rope_batch' not found".into(),
-                    )
-                })?,
-            update_kv_cache_batch: device
-                .get_func("llama_kernels", "update_kv_cache_batch")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'update_kv_cache_batch' not found".into(),
-                    )
-                })?,
-            batched_linear: device
-                .get_func("llama_kernels", "batched_linear")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'batched_linear' not found".into(),
-                    )
-                })?,
-            update_kv_cache: device
-                .get_func("llama_kernels", "update_kv_cache")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed("Kernel 'update_kv_cache' not found".into())
-                })?,
-            attention_multihead: device
-                .get_func("llama_kernels", "attention_multihead")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'attention_multihead' not found".into(),
-                    )
-                })?,
-            scaled_add_f32: device
-                .get_func("llama_kernels", "scaled_add_f32")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'scaled_add_f32' not found".into(),
-                    )
-                })?,
-            deltanet_conv1d_silu: device
-                .get_func("llama_kernels", "deltanet_conv1d_silu")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'deltanet_conv1d_silu' not found".into(),
-                    )
-                })?,
-            deltanet_recurrent: device
-                .get_func("llama_kernels", "deltanet_recurrent")
-                .ok_or_else(|| {
-                    BackendError::InitializationFailed(
-                        "Kernel 'deltanet_recurrent' not found".into(),
-                    )
-                })?,
+            add_f32: load("add_f32")?,
+            mul_f32: load("mul_f32")?,
+            scale_f32: load("scale_f32")?,
+            silu_f32: load("silu_f32")?,
+            gelu_f32: load("gelu_f32")?,
+            rms_norm_sum_sq: load("rms_norm_sum_sq")?,
+            rms_norm_scale: load("rms_norm_scale")?,
+            rms_norm_fused: load("rms_norm_fused")?,
+            layer_norm_fused: load("layer_norm_fused")?,
+            gelu_inplace: load("gelu_inplace")?,
+            softmax_max: load("softmax_max")?,
+            softmax_exp_sum: load("softmax_exp_sum")?,
+            softmax_div: load("softmax_div")?,
+            softmax_fused: load("softmax_fused")?,
+            vec_mat_f32: load("vec_mat_f32")?,
+            rope_single_pos: load("rope_single_pos")?,
+            vec_mat_q4k: load("vec_mat_q4k")?,
+            vec_mat_q8_0: load("vec_mat_q8_0")?,
+            vec_mat_q4_0: load("vec_mat_q4_0")?,
+            vec_mat_q6k: load("vec_mat_q6k")?,
+            vec_mat_q5k: load("vec_mat_q5k")?,
+            attention_single_head: load("attention_single_head")?,
+            attention_full: load("attention_full")?,
+            qk_norm_per_head: load("qk_norm_per_head")?,
+            partial_rope: load("partial_rope")?,
+            attention_gate_sigmoid: load("attention_gate_sigmoid")?,
+            split_q_gate: load("split_q_gate")?,
+            f32_to_f16: load("f32_to_f16")?,
+            f16_to_f32: load("f16_to_f32")?,
+            vec_mat_f16: load("vec_mat_f16")?,
+            add_f16: load("add_f16")?,
+            silu_f16: load("silu_f16")?,
+            mul_f16: load("mul_f16")?,
+            rms_norm_f16: load("rms_norm_f16")?,
+            flash_attention_cached: load("flash_attention_cached")?,
+            turboquant_attention_2bit: load("turboquant_attention_2bit")?,
+            rope_batch: load("rope_batch")?,
+            update_kv_cache_batch: load("update_kv_cache_batch")?,
+            batched_linear: load("batched_linear")?,
+            update_kv_cache: load("update_kv_cache")?,
+            attention_multihead: load("attention_multihead")?,
+            scaled_add_f32: load("scaled_add_f32")?,
+            deltanet_conv1d_silu: load("deltanet_conv1d_silu")?,
+            deltanet_recurrent: load("deltanet_recurrent")?,
+            mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
+            mamba2_recurrent: load("mamba2_recurrent")?,
+            mamba2_group_norm: load("mamba2_group_norm")?,
         })
     }
 }

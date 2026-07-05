@@ -466,7 +466,8 @@ mod tests {
         let cfg = DeepSeekMoeConfig::default();
         let bad_router = Tensor::zeros(vec![3, 5], DType::F32); // expects [4, 5]
         let experts: Vec<MoeExpert> = (0..4).map(|_| MoeExpert::new(5, 5)).collect();
-        let err = DeepSeekMoeLayer::new(cfg, 5, 4, 2, bad_router, None, experts, vec![]).unwrap_err();
+        let err =
+            DeepSeekMoeLayer::new(cfg, 5, 4, 2, bad_router, None, experts, vec![]).unwrap_err();
         match err {
             ModelError::ConfigError(_) => {}
             other => panic!("expected ConfigError, got {other:?}"),

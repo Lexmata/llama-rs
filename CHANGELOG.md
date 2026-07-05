@@ -5,6 +5,69 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-07-05
+
+### Added
+
+- Mamba2 (state space duality) architecture support, CPU and CUDA. `Architecture::Mamba2` previously fell through to the Mamba1 loader and failed on every real checkpoint. The new implementation (designed clean-room from the SSD paper plus GGUF inspection) covers the per-head scalar decay `exp(dt*A)`, grouped B/C with `ssm.group_count`, dt taken directly from the input projection with a per-head bias, and a gated RMSNorm with per-group statistics (`ssm_norm` is stored `[d_inner/g, g]`). On CUDA the whole layer runs on GPU via three new kernels (`mamba2_conv1d_silu`, `mamba2_recurrent`, `mamba2_group_norm`). Verified end-to-end on state-spaces mamba2-2.7b (Q5_K), whiff-mamba2-50M (bf16), and Codestral Mamba 7B (Q4_0, group_count=8) with token-exact CPU/CUDA parity on x86_64 (RTX 4090) and aarch64 (DGX Spark GB10). GGUF note: `ssm.time_step_rank` holds the head count for mamba2; `head_dim = inner_size / n_heads`.
+
+### Fixed
+
+- BF16/F16 GGUF weights failed at inference with `DTypeMismatch: expected F32, got BF16` — `Linear::forward` routed all non-quantized dtypes to the F32-only `vec_mat`. Half-precision weights now go through the fused `vec_mat_q` path, which already supported them.
+
+## [0.17.1] - 2026-07-01
+
+### Changed
+
+- README: note that model support is scoped by consumer-hardware development — we don't have enterprise-grade GPUs to validate against, so models too large for something like a DGX Spark are currently out of reach for us to support.
+
+## [0.17.0] - 2026-06-16
+
+### Added
+
+- Correct Gemma 4 GGUF inference on both CPU and CUDA backends. Verified end-to-end against the `yuxinlu1/gemma-4-12B-coder-fable5-composer2.5-v1-GGUF` (Q8_0) model: greedy generation produces coherent output matching the CPU reference. Multiple architecture details had to be wired up: per-layer `head_count_kv` (8-head SWA layers / 1-head global), V tied to K for global layers (`attention_k_eq_v` — no `attn_v` shipped in the GGUF), attention softmax scale fixed at 1.0 (per-head QK-RMSNorm sets the dot-product magnitude — the conventional `1/sqrt(head_dim)` is wrong here), the 4-norm sandwich (`pre_attention_norm`, `post_attention_norm`, `pre_ffw_norm`, `post_ffw_norm`) with `layer_output_scale`, `sqrt(hidden)` embedding scale, GeGLU (`gelu_pytorch_tanh`) FFN, and dual RoPE (NeoX, base 10000 for SWA / 1e6 for global).
+
+### Changed
+
+- Forward-port the CUDA backend to `cudarc` 0.19 (the bump that v0.16.1 claimed but had been reverted to 0.12 during the Gemma 4 work because the 0.19 API change left the backend uncompilable). The 0.19 API split required:
+  - `CudaDevice` → `CudaContext` + `CudaStream` (memory ops and kernel launches now hang off the stream).
+  - `load_ptx` + `get_func` → `load_module` + `load_function` (returns `Result`, not `Option`).
+  - `LaunchAsync::launch` → `stream.launch_builder().arg()…launch()` gated behind the `PushKernelArg` trait.
+  - A `launch_kernel!` macro in `src/backend/cuda/mod.rs` wraps all 47 launch sites — binds each argument to a `let` (fixes E0716: the builder borrows `.arg()` operands until `.launch()`, so scalar temporaries like `&(n as i32)` were dropped mid-borrow), pulls `PushKernelArg` into scope, and discards the `Result<Option<…>>` the builder returns.
+  - Stream memory ops use the non-deprecated methods (`clone_htod` / `clone_dtoh` / `memcpy_*`); `CudaSlice::len()` is now inherent so the `DeviceSlice` import is gone.
+  - CUDA build clean on DGX Spark (Grace-Blackwell, aarch64, CUDA 13).
+
+### Fixed
+
+- GPU path: 4-norm sandwich + `layer_output_scale` were not applied in the CUDA serial-residual path (only CPU had them), producing garbled output on Gemma 4. Added an intermediate hidden-size scratch buffer and the `post_ffw_norm` upload.
+- GPU path: KV cache was sized by a scalar `num_kv_heads`, so all 40 SWA layers received 1-head caches and attention silently read garbage. KV cache is now sized per-layer from the parsed `head_count_kv` array.
+- GPU path: embedding scale (`sqrt(hidden)`) was missing — Gemma 4's residual entered the stack ~62× too small. RMSNorm scale-invariance hid the bug until later layers diverged.
+- GPU path: FFN was hardcoded to SiLU; Gemma 4 uses GeGLU with `gelu_pytorch_tanh`. Both halves of the gated MLP now use the tanh-approximated GELU.
+
+## [0.16.1] - 2026-05-19
+
+### Changed
+
+- Dependency sweep to latest stable. Major-version bumps: `thiserror` 1→2, `rand` 0.8→0.10, `rand_distr` 0.4→0.6, `reqwest` 0.12→0.13 (rustls feature renamed; now uses `rustls` + `webpki-roots`), `axum` 0.7→0.8, `tower-http` 0.5→0.6, `indicatif` 0.17→0.18, `directories` 5→6, `clap_mangen` 0.2→0.3, `sha2` 0.10→0.11, `sha1` 0.10→0.11, `toml` 0.8→1.1, `prost` 0.13→0.14, `tonic` 0.12→0.14 (codegen moved to new `tonic-prost-build` build dep + `tonic-prost` runtime dep), `rusqlite` 0.31→0.39, `cudarc` 0.12→0.19, `metal` 0.28→0.33, `windows` 0.58→0.62. Cargo.lock refreshed to pull latest patch versions for everything else.
+
+### Fixed
+
+- `rand` 0.10 migration: `StdRng::from_entropy()` → `StdRng::from_rng(&mut rand::rng())`, `rng.gen()` / `gen_range()` → `rng.random()` / `random_range()` via the new `RngExt` trait (`src/sampling/mod.rs`, `src/rag/sqlite_store.rs`, `src/model/turboquant/rotation.rs`).
+- `tonic-build` 0.14 split: `configure()` moved from `tonic-build` to the new `tonic-prost-build` crate; `build.rs` updated.
+- Examples and integration tests now pass the `skip_kv: bool` argument added to `TransformerLayer::forward` (`examples/trace_full_forward.rs`, `examples/trace_all_layers.rs`, `examples/compare_hidden_states.rs`, `tests/hidden_state_test.rs`).
+
+### Removed
+
+- Unused `bincode` dependency dropped. (`bincode` 3.0 ships a deliberate `compile_error!` placeholder; the crate was never referenced from `src/`.)
+
+## [0.16.0] - 2026-05-19
+
+### Added
+
+- `council` feature: orchestrated multi-round debate across N network-connected agents (`council/agent.rs`, `council/grpc_agent.rs`, `council/http_agent.rs`), with a synthesizer that produces a single final answer. Pulls in `distributed`, `server`, `client`, and `huggingface` as transitive dependencies; new `council-e2e` feature for end-to-end tests.
+- `llama-rs-inspect` diagnostics subcommands — `list-profiles`, `diff-profile`, `generate-profile` — and a new `src/diagnostics/` module for identifying where unfamiliar GGUF/SafeTensors models diverge from supported architectures. 64 unit tests + 7 CLI smoke tests.
+- `llama-rs chat --api-key <KEY>` (env `LLAMA_API_KEY`): bearer-token auth on the remote chat client. Required when the server is fronted by an auth proxy (e.g. nginx). The `/health` probe and both streaming and non-streaming POSTs to `/v1/chat/completions` carry `Authorization: Bearer <KEY>`. Default behavior unchanged when unset.
+
 ## [0.15.1] - 2026-04-21
 
 ### Fixed

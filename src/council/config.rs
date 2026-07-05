@@ -37,9 +37,7 @@ pub struct CouncilConfig {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EmbedderConfig {
     /// Local GGUF embedding model loaded by the orchestrator.
-    LocalGguf {
-        path: PathBuf,
-    },
+    LocalGguf { path: PathBuf },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -327,7 +325,10 @@ mod tests {
             timeout_ms = 1000
         "#;
         let err = CouncilConfig::from_toml_str(toml).unwrap_err();
-        assert!(matches!(err, ConfigError::SynthesizerCount(0)), "got {err:?}");
+        assert!(
+            matches!(err, ConfigError::SynthesizerCount(0)),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -362,12 +363,18 @@ mod tests {
             timeout_ms = 1000
         "#;
         let err = CouncilConfig::from_toml_str(toml).unwrap_err();
-        assert!(matches!(err, ConfigError::SynthesizerCount(2)), "got {err:?}");
+        assert!(
+            matches!(err, ConfigError::SynthesizerCount(2)),
+            "got {err:?}"
+        );
     }
 
     #[test]
     fn rejects_invalid_threshold() {
-        let bad = good_config().replace("convergence_threshold = 0.92", "convergence_threshold = 1.5");
+        let bad = good_config().replace(
+            "convergence_threshold = 0.92",
+            "convergence_threshold = 1.5",
+        );
         let err = CouncilConfig::from_toml_str(&bad).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidThreshold(_)));
     }
@@ -403,7 +410,13 @@ mod tests {
         let bad = good_config().replace("min_quorum = 2", "min_quorum = 5");
         let err = CouncilConfig::from_toml_str(&bad).unwrap_err();
         assert!(
-            matches!(err, ConfigError::InvalidQuorum { quorum: 5, experts: 2 }),
+            matches!(
+                err,
+                ConfigError::InvalidQuorum {
+                    quorum: 5,
+                    experts: 2
+                }
+            ),
             "got {err:?}"
         );
     }

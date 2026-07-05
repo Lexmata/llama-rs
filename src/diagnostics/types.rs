@@ -150,10 +150,7 @@ mod tests {
             MetadataValue::UInt(42),
             MetadataValue::Float(3.14),
             MetadataValue::String("hello".into()),
-            MetadataValue::Array(vec![
-                MetadataValue::UInt(1),
-                MetadataValue::UInt(2),
-            ]),
+            MetadataValue::Array(vec![MetadataValue::UInt(1), MetadataValue::UInt(2)]),
         ];
         for mv in cases {
             let json = serde_json::to_string(&mv).unwrap();

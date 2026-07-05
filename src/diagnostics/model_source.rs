@@ -3,10 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::diagnostics::DiagnosticError;
 use crate::diagnostics::types::{
     MetadataBundle, MetadataValue, TensorDtype, TensorInventory, TensorRecord,
 };
-use crate::diagnostics::DiagnosticError;
 
 pub trait ModelSource {
     /// Architecture identifier declared by the model. For GGUF this is
@@ -36,9 +36,8 @@ pub struct GgufSource {
 impl GgufSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DiagnosticError> {
         let path_ref = path.as_ref();
-        let file = crate::gguf::GgufFile::open(path_ref).map_err(|e| {
-            DiagnosticError::ReadModel(format!("open {}: {e}", path_ref.display()))
-        })?;
+        let file = crate::gguf::GgufFile::open(path_ref)
+            .map_err(|e| DiagnosticError::ReadModel(format!("open {}: {e}", path_ref.display())))?;
         Ok(Self { file })
     }
 }
@@ -92,9 +91,7 @@ fn from_gguf_value(v: &crate::gguf::MetadataValue) -> MetadataValue {
         G::Float64(x) => MetadataValue::Float(*x),
         G::Bool(x) => MetadataValue::Bool(*x),
         G::String(s) => MetadataValue::String(s.clone()),
-        G::Array(a) => MetadataValue::Array(
-            a.values.iter().map(from_gguf_value).collect(),
-        ),
+        G::Array(a) => MetadataValue::Array(a.values.iter().map(from_gguf_value).collect()),
     }
 }
 
@@ -137,10 +134,9 @@ impl SafetensorsSource {
         let path = path.as_ref();
 
         if path.is_dir() {
-            let sharded = crate::safetensors::ShardedSafeTensors::open(path)
-                .map_err(|e| {
-                    DiagnosticError::ReadModel(format!("open dir {}: {e}", path.display()))
-                })?;
+            let sharded = crate::safetensors::ShardedSafeTensors::open(path).map_err(|e| {
+                DiagnosticError::ReadModel(format!("open dir {}: {e}", path.display()))
+            })?;
             let shard_count = count_shards(path);
             let (declared_arch, metadata) = load_config_json(path);
             let tensors = enumerate_sharded(&sharded);
@@ -152,13 +148,9 @@ impl SafetensorsSource {
                 label: format!("SafeTensors ({} shards)", shard_count),
             })
         } else {
-            let single = crate::safetensors::SafeTensorsFile::open(path).map_err(|e| {
-                DiagnosticError::ReadModel(format!("open {}: {e}", path.display()))
-            })?;
-            let (declared_arch, metadata) = path
-                .parent()
-                .map(load_config_json)
-                .unwrap_or_default();
+            let single = crate::safetensors::SafeTensorsFile::open(path)
+                .map_err(|e| DiagnosticError::ReadModel(format!("open {}: {e}", path.display())))?;
+            let (declared_arch, metadata) = path.parent().map(load_config_json).unwrap_or_default();
             let tensors = enumerate_single(&single);
             Ok(Self {
                 root: path.to_path_buf(),
@@ -292,7 +284,10 @@ fn flatten_json(value: &serde_json::Value, prefix: String, out: &mut MetadataBun
             }
         }
         serde_json::Value::Array(arr) => {
-            let values = arr.iter().filter_map(convert_scalar_json).collect::<Vec<_>>();
+            let values = arr
+                .iter()
+                .filter_map(convert_scalar_json)
+                .collect::<Vec<_>>();
             if !values.is_empty() {
                 out.insert(prefix, MetadataValue::Array(values));
             }

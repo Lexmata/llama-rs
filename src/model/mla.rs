@@ -42,7 +42,7 @@ use crate::backend::Backend;
 use crate::model::config::MlaConfig;
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{Linear, RMSNorm};
-use crate::model::rope_yarn::{apply_yarn_rope, build_yarn_inv_freq, YarnParams};
+use crate::model::rope_yarn::{YarnParams, apply_yarn_rope, build_yarn_inv_freq};
 use crate::tensor::{DType, Tensor};
 
 /// One MLA attention layer.
@@ -168,7 +168,14 @@ impl MlaLayer {
         let num_heads = self.num_heads;
         let _ = norm_eps; // kv_a_norm and q_a_norm carry their own eps internally.
 
-        Self::check_cache_shapes(k_cache, v_cache, num_heads, qk_head_dim, v_head_dim, position)?;
+        Self::check_cache_shapes(
+            k_cache,
+            v_cache,
+            num_heads,
+            qk_head_dim,
+            v_head_dim,
+            position,
+        )?;
 
         // -----------------------------------------------------------------
         // Q path: [hidden] -> [num_heads, qk_head_dim], split into nope+pe.
@@ -207,14 +214,24 @@ impl MlaLayer {
                     .copy_from_slice(&q_full_data[row_off..row_off + qk_rope]);
             }
         }
-        apply_yarn_rope(&mut q_pe_t, position, &self.rope_inv_freq, self.rope_cos_sin_mscale)?;
+        apply_yarn_rope(
+            &mut q_pe_t,
+            position,
+            &self.rope_inv_freq,
+            self.rope_cos_sin_mscale,
+        )?;
 
         let mut k_pe_t = Tensor::zeros(vec![1, 1, qk_rope], DType::F32);
         {
             let k_pe_data = k_pe_t.as_f32_mut()?;
             k_pe_data.copy_from_slice(k_pe.as_f32()?);
         }
-        apply_yarn_rope(&mut k_pe_t, position, &self.rope_inv_freq, self.rope_cos_sin_mscale)?;
+        apply_yarn_rope(
+            &mut k_pe_t,
+            position,
+            &self.rope_inv_freq,
+            self.rope_cos_sin_mscale,
+        )?;
 
         // -----------------------------------------------------------------
         // Build full K row [num_heads, qk_head_dim] from k_nope + broadcast(k_pe)
@@ -235,7 +252,8 @@ impl MlaLayer {
         )?;
 
         // Reassemble Q for attention: Q = [q_nope | q_pe_rotated]
-        let q_for_attn = Self::reassemble_q(&q_full, &q_pe_t, num_heads, qk_nope, qk_rope, qk_head_dim)?;
+        let q_for_attn =
+            Self::reassemble_q(&q_full, &q_pe_t, num_heads, qk_nope, qk_rope, qk_head_dim)?;
 
         // -----------------------------------------------------------------
         // Attention: per-head dot products against cached K/V up to `position`.
@@ -317,26 +335,34 @@ impl MlaLayer {
     ) -> ModelResult<Tensor> {
         let mut q = Tensor::zeros(vec![num_heads * qk_head_dim], DType::F32);
         if let Some(ref q_proj) = self.q_proj {
-            q_proj.forward(hidden_in, &mut q, backend).map_err(ModelError::Backend)?;
+            q_proj
+                .forward(hidden_in, &mut q, backend)
+                .map_err(ModelError::Backend)?;
         } else {
-            let q_a = self.q_a_proj.as_ref().ok_or_else(|| {
-                ModelError::ConfigError("missing q_a_proj on Q-LoRA path".into())
+            let q_a = self
+                .q_a_proj
+                .as_ref()
+                .ok_or_else(|| ModelError::ConfigError("missing q_a_proj on Q-LoRA path".into()))?;
+            let q_norm = self
+                .q_a_norm
+                .as_ref()
+                .ok_or_else(|| ModelError::ConfigError("missing q_a_norm on Q-LoRA path".into()))?;
+            let q_b = self
+                .q_b_proj
+                .as_ref()
+                .ok_or_else(|| ModelError::ConfigError("missing q_b_proj on Q-LoRA path".into()))?;
+            let q_lora_rank = self.mla.q_lora_rank.ok_or_else(|| {
+                ModelError::ConfigError("q_lora_rank unset on Q-LoRA path".into())
             })?;
-            let q_norm = self.q_a_norm.as_ref().ok_or_else(|| {
-                ModelError::ConfigError("missing q_a_norm on Q-LoRA path".into())
-            })?;
-            let q_b = self.q_b_proj.as_ref().ok_or_else(|| {
-                ModelError::ConfigError("missing q_b_proj on Q-LoRA path".into())
-            })?;
-            let q_lora_rank = self
-                .mla
-                .q_lora_rank
-                .ok_or_else(|| ModelError::ConfigError("q_lora_rank unset on Q-LoRA path".into()))?;
             let mut q_low = Tensor::zeros(vec![q_lora_rank], DType::F32);
-            q_a.forward(hidden_in, &mut q_low, backend).map_err(ModelError::Backend)?;
+            q_a.forward(hidden_in, &mut q_low, backend)
+                .map_err(ModelError::Backend)?;
             let mut q_low_n = Tensor::zeros(vec![q_lora_rank], DType::F32);
-            q_norm.forward(&q_low, &mut q_low_n, backend).map_err(ModelError::Backend)?;
-            q_b.forward(&q_low_n, &mut q, backend).map_err(ModelError::Backend)?;
+            q_norm
+                .forward(&q_low, &mut q_low_n, backend)
+                .map_err(ModelError::Backend)?;
+            q_b.forward(&q_low_n, &mut q, backend)
+                .map_err(ModelError::Backend)?;
         }
         // q is [num_heads * qk_head_dim] — keep flat; reshape happens implicitly
         // when downstream code indexes by `head * qk_head_dim + d`.
@@ -471,9 +497,9 @@ impl MlaLayer {
 
     fn attention(
         &self,
-        q: &Tensor,        // [num_heads, qk_head_dim]
-        k_cache: &Tensor,  // [num_heads, max_seq, qk_head_dim]
-        v_cache: &Tensor,  // [num_heads, max_seq, v_head_dim]
+        q: &Tensor,       // [num_heads, qk_head_dim]
+        k_cache: &Tensor, // [num_heads, max_seq, qk_head_dim]
+        v_cache: &Tensor, // [num_heads, max_seq, v_head_dim]
         position: usize,
         num_heads: usize,
         qk_head_dim: usize,
@@ -573,15 +599,20 @@ mod tests {
         let kv_a_norm = RMSNorm::new(constant_tensor(vec![mla.kv_lora_rank], 1.0), 1e-6).unwrap();
         let kv_b = Linear::new(
             constant_tensor(
-                vec![mla.kv_lora_rank, num_heads * (mla.qk_nope_head_dim + mla.v_head_dim)],
+                vec![
+                    mla.kv_lora_rank,
+                    num_heads * (mla.qk_nope_head_dim + mla.v_head_dim),
+                ],
                 0.03,
             ),
             None,
         )
         .unwrap();
-        let o_proj =
-            Linear::new(constant_tensor(vec![num_heads * mla.v_head_dim, hidden], 0.05), None)
-                .unwrap();
+        let o_proj = Linear::new(
+            constant_tensor(vec![num_heads * mla.v_head_dim, hidden], 0.05),
+            None,
+        )
+        .unwrap();
 
         let yarn = YarnParams {
             freq_base: 10_000.0,
@@ -664,13 +695,25 @@ mod tests {
         let x = Tensor::from_f32(&x_data, vec![hidden]).unwrap();
         let mut out = Tensor::zeros(vec![hidden], DType::F32);
 
-        layer.forward(&x, &mut out, &mut k_cache, &mut v_cache, 0, &backend, 1e-6).unwrap();
+        layer
+            .forward(&x, &mut out, &mut k_cache, &mut v_cache, 0, &backend, 1e-6)
+            .unwrap();
 
         assert_eq!(out.shape(), &[hidden]);
         // Cache slot 0 should be populated for both k and v.
-        let k_slot_sum: f32 = k_cache.as_f32().unwrap().iter().take(qk_head_dim * num_heads).sum();
+        let k_slot_sum: f32 = k_cache
+            .as_f32()
+            .unwrap()
+            .iter()
+            .take(qk_head_dim * num_heads)
+            .sum();
         assert!(k_slot_sum != 0.0, "k_cache slot 0 should be non-zero");
-        let v_slot_sum: f32 = v_cache.as_f32().unwrap().iter().take(v_head * num_heads).sum();
+        let v_slot_sum: f32 = v_cache
+            .as_f32()
+            .unwrap()
+            .iter()
+            .take(v_head * num_heads)
+            .sum();
         assert!(v_slot_sum != 0.0, "v_cache slot 0 should be non-zero");
     }
 
@@ -699,8 +742,28 @@ mod tests {
         let mut out0 = Tensor::zeros(vec![hidden], DType::F32);
         let mut out1 = Tensor::zeros(vec![hidden], DType::F32);
 
-        layer.forward(&x0, &mut out0, &mut k_cache, &mut v_cache, 0, &backend, 1e-6).unwrap();
-        layer.forward(&x1, &mut out1, &mut k_cache, &mut v_cache, 1, &backend, 1e-6).unwrap();
+        layer
+            .forward(
+                &x0,
+                &mut out0,
+                &mut k_cache,
+                &mut v_cache,
+                0,
+                &backend,
+                1e-6,
+            )
+            .unwrap();
+        layer
+            .forward(
+                &x1,
+                &mut out1,
+                &mut k_cache,
+                &mut v_cache,
+                1,
+                &backend,
+                1e-6,
+            )
+            .unwrap();
 
         // Slot 1 also populated.
         let k_data = k_cache.as_f32().unwrap();
@@ -726,14 +789,21 @@ mod tests {
         let hidden = 16;
         let max_seq = 2;
         let num_heads = layer.num_heads;
-        let mut k_cache =
-            Tensor::zeros(vec![num_heads, max_seq, mla.qk_head_dim()], DType::F32);
+        let mut k_cache = Tensor::zeros(vec![num_heads, max_seq, mla.qk_head_dim()], DType::F32);
         let mut v_cache = Tensor::zeros(vec![num_heads, max_seq, mla.v_head_dim], DType::F32);
         let x = Tensor::from_f32(&vec![0.01_f32; hidden], vec![hidden]).unwrap();
         let mut out = Tensor::zeros(vec![hidden], DType::F32);
 
         let err = layer
-            .forward(&x, &mut out, &mut k_cache, &mut v_cache, /*position=*/ 2, &backend, 1e-6)
+            .forward(
+                &x,
+                &mut out,
+                &mut k_cache,
+                &mut v_cache,
+                /*position=*/ 2,
+                &backend,
+                1e-6,
+            )
             .unwrap_err();
         match err {
             ModelError::ContextLengthExceeded { current, max } => {

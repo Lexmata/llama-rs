@@ -56,10 +56,7 @@ pub async fn build_agents(
         let id = id.clone();
         let model = a.model.clone();
         let timeout_ms = a.timeout_ms;
-        let api_key = a
-            .api_key_env
-            .as_ref()
-            .and_then(|k| std::env::var(k).ok());
+        let api_key = a.api_key_env.as_ref().and_then(|k| std::env::var(k).ok());
         let endpoint_err = a.endpoint.clone();
         async move {
             let agent: Arc<dyn Agent> = if endpoint.starts_with("grpc://") {
@@ -72,12 +69,14 @@ pub async fn build_agents(
                         })?,
                 )
             } else {
-                Arc::new(OpenAiHttpAgent::new(id, model, endpoint, timeout_ms, api_key).map_err(
-                    |source| BuildAgentsError::Connect {
-                        endpoint: endpoint_err.clone(),
-                        source,
-                    },
-                )?)
+                Arc::new(
+                    OpenAiHttpAgent::new(id, model, endpoint, timeout_ms, api_key).map_err(
+                        |source| BuildAgentsError::Connect {
+                            endpoint: endpoint_err.clone(),
+                            source,
+                        },
+                    )?,
+                )
             };
             Ok::<_, BuildAgentsError>((role, agent))
         }
