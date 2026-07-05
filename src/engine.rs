@@ -169,6 +169,9 @@ pub enum ChatTemplate {
     UserAssistant,
     /// ChatML: `<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n`
     ChatML,
+    /// Moonshot variant (Moonlight, Kimi K2):
+    /// `<|im_user|>user<|im_middle|>...<|im_end|><|im_assistant|>assistant<|im_middle|>`
+    MoonshotChatML,
     /// Llama-2: `[INST] ... [/INST]`
     Llama2,
     /// No template detected, use raw text.
@@ -187,6 +190,8 @@ impl ChatTemplate {
 
         if template.contains("<|user|>") {
             Some(ChatTemplate::UserAssistant)
+        } else if template.contains("<|im_middle|>") {
+            Some(ChatTemplate::MoonshotChatML)
         } else if template.contains("<|im_start|>") {
             Some(ChatTemplate::ChatML)
         } else if template.contains("[INST]") {
@@ -235,6 +240,7 @@ impl ChatTemplate {
         // If prompt already contains chat tokens, return as-is
         if prompt.contains("<|user|>")
             || prompt.contains("<|im_start|>")
+            || prompt.contains("<|im_middle|>")
             || prompt.contains("[INST]")
         {
             return prompt.to_string();
@@ -252,6 +258,12 @@ impl ChatTemplate {
             }
             ChatTemplate::Llama2 => {
                 format!("[INST] {} [/INST]", prompt)
+            }
+            ChatTemplate::MoonshotChatML => {
+                format!(
+                    "<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|><|im_user|>user<|im_middle|>{}<|im_end|><|im_assistant|>assistant<|im_middle|>",
+                    prompt
+                )
             }
             ChatTemplate::None => prompt.to_string(),
         }
@@ -275,6 +287,12 @@ impl ChatTemplate {
             ChatTemplate::Llama2 => {
                 format!(
                     "[INST] <<SYS>>\n{}\n<</SYS>>\n\n{} [/INST]",
+                    system_prompt, user_message
+                )
+            }
+            ChatTemplate::MoonshotChatML => {
+                format!(
+                    "<|im_system|>system<|im_middle|>{}<|im_end|><|im_user|>user<|im_middle|>{}<|im_end|><|im_assistant|>assistant<|im_middle|>",
                     system_prompt, user_message
                 )
             }
@@ -302,6 +320,12 @@ impl ChatTemplate {
             ChatTemplate::Llama2 => {
                 format!(" [INST] {} [/INST]", user_message)
             }
+            ChatTemplate::MoonshotChatML => {
+                format!(
+                    "<|im_user|>user<|im_middle|>{}<|im_end|><|im_assistant|>assistant<|im_middle|>",
+                    user_message
+                )
+            }
             ChatTemplate::None => {
                 format!("\n\nUser: {}\n\nAssistant:", user_message)
             }
@@ -315,6 +339,7 @@ impl ChatTemplate {
             ChatTemplate::UserAssistant => &["<|user|>", "<|end|>"],
             ChatTemplate::ChatML => &["<|im_end|>", "<|im_start|>"],
             ChatTemplate::Llama2 => &["[INST]", "</s>"],
+            ChatTemplate::MoonshotChatML => &["<|im_end|>", "<|im_user|>"],
             ChatTemplate::None => &["User:", "\nUser:"],
         }
     }
@@ -495,7 +520,7 @@ impl Engine {
 
         // Load tokenizer
         tracing::info!("Loading tokenizer...");
-        let tokenizer = if let Some(ref tok_path) = config.tokenizer_path {
+        let mut tokenizer = if let Some(ref tok_path) = config.tokenizer_path {
             // User-specified tokenizer
             if tok_path.ends_with(".json") {
                 Tokenizer::from_hf_json(tok_path)?
@@ -504,18 +529,43 @@ impl Engine {
                 Tokenizer::from_gguf(&tok_gguf)?
             }
         } else {
-            // Look for tokenizer.json in the model directory
+            // Look for tokenizer.json (HF fast) or tiktoken.model (Moonshot)
+            // in the model directory.
             let tok_path = dir.join("tokenizer.json");
+            let tiktoken_path = dir.join("tiktoken.model");
             if tok_path.exists() {
                 tracing::info!("Using tokenizer.json from: {}", tok_path.display());
                 Tokenizer::from_hf_json(&tok_path)?
+            } else if tiktoken_path.exists() {
+                tracing::info!("Using tiktoken.model from: {}", tiktoken_path.display());
+                Tokenizer::from_tiktoken(&tiktoken_path)?
             } else {
                 return Err(EngineError::Other(format!(
-                    "No tokenizer.json found in {}. Use --tokenizer to specify one.",
+                    "No tokenizer.json or tiktoken.model found in {}. Use --tokenizer to specify one.",
                     dir.display()
                 )));
             }
         };
+        // generation_config.json's eos_token_id overrides the tokenizer's:
+        // instruct models often stop on a turn marker (e.g. Moonlight stops
+        // on <|im_end|>, not [EOS]) and never emit the tokenizer EOS.
+        {
+            let gen_config_path = dir.join("generation_config.json");
+            if let Ok(gen_str) = std::fs::read_to_string(&gen_config_path)
+                && let Ok(gen_cfg) = serde_json::from_str::<serde_json::Value>(&gen_str)
+                && let Some(eos) = gen_cfg.get("eos_token_id")
+            {
+                let id = eos
+                    .as_u64()
+                    .or_else(|| eos.as_array()?.first()?.as_u64())
+                    .map(|v| v as u32);
+                if let Some(id) = id {
+                    tracing::info!("Generation EOS from generation_config.json: {id}");
+                    tokenizer.special_tokens.eos_token_id = id;
+                }
+            }
+        }
+
         tracing::info!("Vocabulary size: {}", tokenizer.vocab_size);
 
         // Load model weights from SafeTensors
