@@ -268,19 +268,31 @@ impl DeepSeekModel {
 
 impl Model for DeepSeekModel {
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
-        // Use the existing InferenceContext but keep its standard kv_cache
-        // empty (zero layers) — DeepSeekModel routes attention through its
-        // own MlaKvCache which lives outside the trait. Callers that want
-        // multi-token forward must use `forward_with_mla_cache` directly.
-        InferenceContext::new(&self.config, backend)
+        // The standard kv_cache stays unused (MLA K/V head dims differ);
+        // attention state lives in the context's mla_cache instead.
+        let mut ctx = InferenceContext::new(&self.config, backend);
+        ctx.mla_cache = Some(MlaKvCache::new(
+            self.config.num_layers,
+            self.config.num_heads,
+            self.config.max_seq_len,
+            self.config.mla.qk_head_dim(),
+            self.config.mla.v_head_dim,
+        ));
+        ctx
     }
 
-    fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
-        Err(ModelError::ConfigError(
-            "DeepSeekModel requires forward_with_mla_cache (separate MLA cache); the standard \
-             Model::forward path uses InferenceContext.kv_cache which is not MLA-shaped"
-                .into(),
-        ))
+    fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.mla_cache.as_mut().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DeepSeekModel requires an InferenceContext with an MLA cache \
+                 (create it via DeepSeekModel::create_context)"
+                    .into(),
+            )
+        })?;
+        let logits = self.forward_with_mla_cache(tokens, cache, backend.as_ref())?;
+        ctx.position = cache.seq_len;
+        Ok(logits)
     }
 
     fn config(&self) -> &ModelConfig {
@@ -332,6 +344,187 @@ impl DeepSeekModel {
 
         self.compute_logits(&hidden_normed, backend)
     }
+}
+
+/// Slice a batched expert tensor (`[n_experts, out, in]` expert-major, F32)
+/// into per-expert GGUF-convention `[in, out]` tensors. The bytes of each
+/// PyTorch row-major `[out, in]` block are identical to GGML column-major
+/// `[in, out]`, so this is a chunked copy with a shape stamp.
+fn split_experts(batched: &Tensor, n_experts: usize, in_dim: usize) -> ModelResult<Vec<Tensor>> {
+    let data = batched.as_f32()?;
+    if n_experts == 0 || !data.len().is_multiple_of(n_experts) {
+        return Err(ModelError::ConfigError(format!(
+            "batched expert tensor numel {} not divisible by {} experts",
+            data.len(),
+            n_experts
+        )));
+    }
+    let per = data.len() / n_experts;
+    if !per.is_multiple_of(in_dim) {
+        return Err(ModelError::ConfigError(format!(
+            "expert tensor size {per} not divisible by in_dim {in_dim}"
+        )));
+    }
+    let out_dim = per / in_dim;
+    data.chunks_exact(per)
+        .map(|c| Ok(Tensor::from_f32(c, vec![in_dim, out_dim])?))
+        .collect()
+}
+
+/// Assemble a [`DeepSeekModel`] from any [`ModelSource`].
+///
+/// Today this serves the SafeTensors path (V2-Lite / V3 / Kimi K2 tensor
+/// names via `TensorNameMapper`); the GGUF path joins once the GGUF loader
+/// parses MLA metadata into `ModelConfig`.
+pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResult<DeepSeekModel> {
+    let config = source.config().clone();
+    let architecture = source.architecture();
+    let mla = config.mla;
+    let hidden = config.hidden_size;
+    let num_heads = config.num_heads;
+    let eps = config.norm_eps;
+
+    let rc = &config.rope_config;
+    let yarn = crate::model::rope_yarn::YarnParams {
+        freq_base: rc.freq_base,
+        factor: rc.freq_scale,
+        original_max_position_embeddings: rc.original_max_position_embeddings as f32,
+        beta_fast: rc.yarn_beta_fast,
+        beta_slow: rc.yarn_beta_slow,
+        mscale: rc.yarn_mscale,
+        mscale_all_dim: rc.yarn_mscale_all_dim,
+    };
+
+    let token_embd = source.load_tensor("token_embd.weight")?;
+
+    let moe_cfg = &config.deepseek_moe;
+    let mut layers = Vec::with_capacity(config.num_layers);
+    for layer_idx in 0..config.num_layers {
+        let p = format!("blk.{layer_idx}");
+        let norm = |name: &str| -> ModelResult<RMSNorm> {
+            RMSNorm::new(source.load_tensor(&format!("{p}.{name}"))?, eps)
+        };
+        let linear = |name: &str| -> ModelResult<Linear> {
+            Linear::new(source.load_tensor(&format!("{p}.{name}"))?, None)
+        };
+
+        let input_layernorm = norm("attn_norm.weight")?;
+        let post_attention_layernorm = norm("ffn_norm.weight")?;
+
+        // Q path: LoRA triple (V3 / Kimi K2) or direct q_proj (V2-Lite).
+        let (q_proj, q_a_proj, q_a_norm, q_b_proj) =
+            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a_proj.weight")) {
+                (
+                    None,
+                    Some(Linear::new(qa, None)?),
+                    Some(norm("attn_q_a_norm.weight")?),
+                    Some(linear("attn_q_b_proj.weight")?),
+                )
+            } else {
+                (Some(linear("attn_q.weight")?), None, None, None)
+            };
+
+        let mla_layer = MlaLayer::new(
+            mla,
+            num_heads,
+            q_proj,
+            q_a_proj,
+            q_a_norm,
+            q_b_proj,
+            linear("attn_kv_a_proj_with_mqa.weight")?,
+            norm("attn_kv_a_norm.weight")?,
+            linear("attn_kv_b_proj.weight")?,
+            linear("attn_output.weight")?,
+            yarn,
+        )?;
+
+        let is_moe = config.num_experts > 0
+            && layer_idx >= moe_cfg.first_k_dense_replace
+            && layer_idx.is_multiple_of(moe_cfg.moe_layer_freq.max(1));
+        let ffn = if is_moe {
+            let n_exp = config.num_experts;
+            // Router bytes are HF row-major [n_experts, hidden]; the loader's
+            // 2D transpose only swapped shape metadata, so restamp the shape.
+            let router = source
+                .load_tensor(&format!("{p}.ffn_gate.weight"))?
+                .reshape(vec![n_exp, hidden])?;
+            let routing_bias = source.try_load_tensor(&format!("{p}.ffn_expert_bias"));
+
+            let gate_b = source.load_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
+            let up_b = source.load_tensor(&format!("{p}.ffn_up_exps.weight"))?;
+            let down_b = source.load_tensor(&format!("{p}.ffn_down_exps.weight"))?;
+            let gates = split_experts(&gate_b, n_exp, hidden)?;
+            let ups = split_experts(&up_b, n_exp, hidden)?;
+            // down_proj is [inter, hidden]: in_dim is the expert intermediate.
+            let e_inter = gates
+                .first()
+                .map(|t| t.shape()[1])
+                .ok_or_else(|| ModelError::ConfigError("MoE layer with 0 experts".into()))?;
+            let downs = split_experts(&down_b, n_exp, e_inter)?;
+
+            let routed: Vec<crate::model::moe::MoeExpert> = gates
+                .into_iter()
+                .zip(ups)
+                .zip(downs)
+                .map(|((g, u), d)| crate::model::moe::MoeExpert {
+                    gate_proj: g,
+                    up_proj: u,
+                    down_proj: d,
+                    use_gelu: false,
+                })
+                .collect();
+
+            // HF fuses the shared experts into single tensors
+            // ([hidden, n_shared*inter]); one merged MoeExpert is
+            // mathematically identical since down_proj sums contributions.
+            let shared = if moe_cfg.n_shared_experts > 0 {
+                vec![crate::model::moe::MoeExpert {
+                    gate_proj: source.load_tensor(&format!("{p}.ffn_shared_gate.weight"))?,
+                    up_proj: source.load_tensor(&format!("{p}.ffn_shared_up.weight"))?,
+                    down_proj: source.load_tensor(&format!("{p}.ffn_shared_down.weight"))?,
+                    use_gelu: false,
+                }]
+            } else {
+                Vec::new()
+            };
+
+            DeepSeekFfn::Moe(DeepSeekMoeLayer::new(
+                moe_cfg.clone(),
+                hidden,
+                n_exp,
+                config.num_experts_per_token,
+                router,
+                routing_bias,
+                routed,
+                shared,
+            )?)
+        } else {
+            DeepSeekFfn::Dense(FeedForward::new(
+                linear("ffn_gate.weight")?,
+                linear("ffn_up.weight")?,
+                linear("ffn_down.weight")?,
+            ))
+        };
+
+        layers.push(DeepSeekLayer {
+            input_layernorm,
+            mla: mla_layer,
+            post_attention_layernorm,
+            ffn,
+        });
+    }
+
+    let output_norm = RMSNorm::new(source.load_tensor("output_norm.weight")?, eps)?;
+    let lm_head = Linear::new(source.load_tensor("output.weight")?, None)?;
+
+    DeepSeekModel::new(
+        config,
+        architecture,
+        token_embd,
+        layers,
+        output_norm,
+        lm_head,
+    )
 }
 
 #[cfg(test)]
@@ -594,5 +787,165 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    /// In-memory ModelSource serving tensors under the loader's internal
+    /// names, shaped exactly as SafeTensorsLoader delivers them (2D weights
+    /// transposed to GGML [in, out]; router as [hidden, n_experts]; batched
+    /// expert tensors as [n_experts, out, in] expert-major).
+    struct MockSource {
+        config: ModelConfig,
+        tensors: std::collections::HashMap<String, Tensor>,
+    }
+
+    impl crate::model::ModelSource for MockSource {
+        fn config(&self) -> &ModelConfig {
+            &self.config
+        }
+        fn config_mut(&mut self) -> &mut ModelConfig {
+            &mut self.config
+        }
+        fn architecture(&self) -> Architecture {
+            Architecture::DeepSeekV2
+        }
+        fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+            self.try_load_tensor(name)
+                .ok_or_else(|| ModelError::MissingTensor(name.to_string()))
+        }
+        fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
+            self.tensors.get(name).cloned()
+        }
+    }
+
+    fn const_tensor(shape: Vec<usize>, value: f32) -> Tensor {
+        let n: usize = shape.iter().product();
+        Tensor::from_f32(&vec![value; n], shape).unwrap()
+    }
+
+    /// Same dims as `tiny_deepseek_model()`, but expressed as raw named
+    /// tensors the way the SafeTensors path provides them.
+    fn mock_source() -> MockSource {
+        let (_, config) = tiny_deepseek_model();
+        let hidden = config.hidden_size;
+        let vocab = config.vocab_size;
+        let heads = config.num_heads;
+        let mla = config.mla;
+        let qk = mla.qk_head_dim();
+        let inter = config.intermediate_size;
+        let e_inter = config.expert_intermediate_size;
+        let n_exp = config.num_experts;
+
+        let mut t = std::collections::HashMap::new();
+        let embd: Vec<f32> = (0..vocab * hidden).map(|i| (i as f32) * 0.001).collect();
+        t.insert(
+            "token_embd.weight".into(),
+            Tensor::from_f32(&embd, vec![vocab, hidden]).unwrap(),
+        );
+        t.insert("output_norm.weight".into(), const_tensor(vec![hidden], 1.0));
+        t.insert(
+            "output.weight".into(),
+            const_tensor(vec![hidden, vocab], 0.01),
+        );
+
+        for layer in 0..config.num_layers {
+            let p = format!("blk.{layer}");
+            t.insert(
+                format!("{p}.attn_norm.weight"),
+                const_tensor(vec![hidden], 1.0),
+            );
+            t.insert(
+                format!("{p}.ffn_norm.weight"),
+                const_tensor(vec![hidden], 1.0),
+            );
+            t.insert(
+                format!("{p}.attn_q.weight"),
+                const_tensor(vec![hidden, heads * qk], 0.02),
+            );
+            t.insert(
+                format!("{p}.attn_kv_a_proj_with_mqa.weight"),
+                const_tensor(vec![hidden, mla.kv_lora_rank + mla.qk_rope_head_dim], 0.03),
+            );
+            t.insert(
+                format!("{p}.attn_kv_a_norm.weight"),
+                const_tensor(vec![mla.kv_lora_rank], 1.0),
+            );
+            t.insert(
+                format!("{p}.attn_kv_b_proj.weight"),
+                const_tensor(
+                    vec![
+                        mla.kv_lora_rank,
+                        heads * (mla.qk_nope_head_dim + mla.v_head_dim),
+                    ],
+                    0.04,
+                ),
+            );
+            t.insert(
+                format!("{p}.attn_output.weight"),
+                const_tensor(vec![heads * mla.v_head_dim, hidden], 0.05),
+            );
+
+            if layer < config.deepseek_moe.first_k_dense_replace {
+                t.insert(
+                    format!("{p}.ffn_gate.weight"),
+                    const_tensor(vec![hidden, inter], 0.02),
+                );
+                t.insert(
+                    format!("{p}.ffn_up.weight"),
+                    const_tensor(vec![hidden, inter], 0.03),
+                );
+                t.insert(
+                    format!("{p}.ffn_down.weight"),
+                    const_tensor(vec![inter, hidden], 0.04),
+                );
+            } else {
+                // Router: SafeTensorsLoader transposes HF [n_exp, hidden] to
+                // [hidden, n_exp] (metadata only; bytes are row-per-expert).
+                t.insert(
+                    format!("{p}.ffn_gate.weight"),
+                    const_tensor(vec![hidden, n_exp], 0.1),
+                );
+                t.insert(
+                    format!("{p}.ffn_gate_exps.weight"),
+                    const_tensor(vec![n_exp, e_inter, hidden], 0.02),
+                );
+                t.insert(
+                    format!("{p}.ffn_up_exps.weight"),
+                    const_tensor(vec![n_exp, e_inter, hidden], 0.03),
+                );
+                t.insert(
+                    format!("{p}.ffn_down_exps.weight"),
+                    const_tensor(vec![n_exp, hidden, e_inter], 0.04),
+                );
+            }
+        }
+        MockSource { config, tensors: t }
+    }
+
+    /// Engine-path integration: build from a ModelSource, then drive through
+    /// the Model trait (create_context → forward with ctx-held MLA cache),
+    /// exactly as Engine::generate does.
+    #[test]
+    fn test_build_from_source_and_trait_forward() {
+        let source = mock_source();
+        let model = build_deepseek_model(&source).unwrap();
+
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+        let mut ctx = model.create_context(backend);
+        assert!(
+            ctx.mla_cache.is_some(),
+            "create_context must allocate the MLA cache"
+        );
+
+        // Prefill two tokens through the trait entry point.
+        let logits = Model::forward(&model, &[1, 2], &mut ctx).unwrap();
+        let l = logits.as_f32().unwrap();
+        assert_eq!(l.len(), source.config.vocab_size);
+        assert!(l.iter().all(|v| v.is_finite()), "logits must be finite");
+        assert_eq!(ctx.position, 2);
+
+        // Autoregressive continuation with a single token.
+        let logits2 = Model::forward(&model, &[3], &mut ctx).unwrap();
+        assert!(logits2.as_f32().unwrap().iter().all(|v| v.is_finite()));
+        assert_eq!(ctx.position, 3);
     }
 }

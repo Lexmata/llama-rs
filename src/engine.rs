@@ -416,6 +416,13 @@ impl Engine {
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(bert_model),
             )
+        } else if arch.uses_mla() {
+            // The GGUF metadata parser doesn't populate the MLA/DeepSeek-MoE
+            // config yet — only the SafeTensors path can build these models.
+            return Err(EngineError::Other(format!(
+                "{arch:?} GGUF loading is not supported yet; load the SafeTensors \
+                 release of this model instead (directory with config.json)"
+            )));
         } else {
             let concrete_model = loader.build_model()?;
 
@@ -540,16 +547,33 @@ impl Engine {
             architecture,
         );
 
-        // Build model using the shared format-independent builder
-        let concrete_model = build_llama_model(&loader)?;
-
-        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if config.use_gpu {
-            Self::select_gpu_model(concrete_model, &model_config, &config)
-        } else {
+        // Build model using the shared format-independent builder.
+        // MLA architectures (DeepSeek V2/V3, Kimi K2) have their own model
+        // type with a compressed-shape KV cache; everything else goes
+        // through the LLaMA-shaped builder.
+        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture.uses_mla() {
+            if config.use_gpu {
+                return Err(EngineError::Other(
+                    "DeepSeek/Kimi GPU inference is not supported yet; run on CPU \
+                     (omit --gpu)"
+                        .into(),
+                ));
+            }
+            let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             (
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
-                Box::new(concrete_model),
+                Box::new(ds_model),
             )
+        } else {
+            let concrete_model = build_llama_model(&loader)?;
+            if config.use_gpu {
+                Self::select_gpu_model(concrete_model, &model_config, &config)
+            } else {
+                (
+                    Arc::new(crate::backend::cpu::CpuBackend::new()),
+                    Box::new(concrete_model),
+                )
+            }
         };
 
         // Detect chat template from tokenizer_config.json, then fall back
