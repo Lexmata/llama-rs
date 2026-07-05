@@ -125,6 +125,21 @@ impl SafeTensorsLoader {
     }
 }
 
+/// Parse `blk.{L}.ffn_{gate|up|down}_exps.weight` into the layer number and
+/// the per-expert HF projection filename.
+fn parse_batched_expert_name(internal_name: &str) -> Option<(usize, &'static str)> {
+    let rest = internal_name.strip_prefix("blk.")?;
+    let (layer_str, suffix) = rest.split_once('.')?;
+    let layer_num: usize = layer_str.parse().ok()?;
+    let hf_proj_name = match suffix {
+        "ffn_gate_exps.weight" => "gate_proj.weight",
+        "ffn_up_exps.weight" => "up_proj.weight",
+        "ffn_down_exps.weight" => "down_proj.weight",
+        _ => return None,
+    };
+    Some((layer_num, hf_proj_name))
+}
+
 impl ModelSource for SafeTensorsLoader {
     fn config(&self) -> &ModelConfig {
         &self.config
@@ -157,6 +172,26 @@ impl ModelSource for SafeTensorsLoader {
             .files
             .tensor_data(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
+
+        // Keep 2D half-precision weights native: every matmul consumer
+        // (Linear, MoeExpert) routes non-F32 dtypes through the
+        // half-capable vec_mat_q, and converting a bf16 checkpoint to F32
+        // doubles resident memory (OOM on 30 GB+ models). 1-D tensors
+        // (norms, biases) are consumed as raw f32 slices, so they still
+        // convert below.
+        if info.shape.len() == 2 {
+            let native = match info.dtype {
+                SafeTensorsDtype::BF16 => Some(crate::tensor::DType::BF16),
+                SafeTensorsDtype::F16 => Some(crate::tensor::DType::F16),
+                _ => None,
+            };
+            if let Some(dtype) = native {
+                let shape = vec![info.shape[1], info.shape[0]];
+                let mut tensor = Tensor::new(data.to_vec(), shape, dtype)?;
+                tensor.set_name(name);
+                return Ok(tensor);
+            }
+        }
 
         // Convert to F32
         let mut f32_data = match info.dtype {
@@ -228,32 +263,12 @@ impl SafeTensorsLoader {
     ///   model.layers.L.mlp.experts.63.gate_proj.weight
     /// and stacks them into a 3D tensor [n_experts, intermediate, hidden].
     fn load_batched_expert_tensor(&self, internal_name: &str) -> ModelResult<Tensor> {
-        // Parse layer number and projection type from blk.{L}.ffn_{proj}_exps.weight
-        let parts: Vec<&str> = internal_name.split('.').collect();
-        if parts.len() != 3 || parts[0] != "blk" || !parts[2].ends_with("_exps.weight") {
-            return Err(ModelError::MissingTensor(format!(
-                "Invalid batched expert tensor name: {internal_name}"
-            )));
-        }
-
-        let layer_num: usize = parts[1].parse().map_err(|_| {
-            ModelError::MissingTensor(format!("Invalid layer number in {internal_name}"))
-        })?;
-
-        let proj_type = parts[2].strip_suffix("_exps.weight").ok_or_else(|| {
-            ModelError::MissingTensor(format!("Invalid projection suffix in {internal_name}"))
-        })?;
-
-        let hf_proj_name = match proj_type {
-            "ffn_gate" => "gate_proj.weight",
-            "ffn_up" => "up_proj.weight",
-            "ffn_down" => "down_proj.weight",
-            _ => {
-                return Err(ModelError::MissingTensor(format!(
-                    "Unknown projection type in {internal_name}"
-                )));
-            }
-        };
+        let (layer_num, hf_proj_name) =
+            parse_batched_expert_name(internal_name).ok_or_else(|| {
+                ModelError::MissingTensor(format!(
+                    "Invalid batched expert tensor name: {internal_name}"
+                ))
+            })?;
         // Determine number of experts from config
         let n_experts = self.config.num_experts;
         if n_experts == 0 {
@@ -279,10 +294,11 @@ impl SafeTensorsLoader {
         let out_dim = first_info.shape[0];
         let in_dim = first_info.shape[1];
         let expert_size = out_dim * in_dim;
+        let first_dtype = first_info.dtype;
 
-        // Allocate batched tensor: [n_experts, out_dim, in_dim]
-        let total_size = n_experts * expert_size;
-        let mut batched_data = Vec::with_capacity(total_size);
+        // Raw bytes, expert-major; dtype preserved (see below).
+        let mut batched_data: Vec<u8> =
+            Vec::with_capacity(n_experts * expert_size * first_dtype.element_size());
 
         // Load and concatenate all experts
         for expert_idx in 0..n_experts {
@@ -308,29 +324,32 @@ impl SafeTensorsLoader {
                 )));
             }
 
-            // Convert to F32 and append
-            let expert_f32 = match info.dtype {
-                SafeTensorsDtype::F32 => data
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect(),
-                SafeTensorsDtype::BF16 => bf16_to_f32(data),
-                SafeTensorsDtype::F16 => f16_to_f32(data),
-                other => {
-                    return Err(ModelError::ConfigError(format!(
-                        "Unsupported dtype for {}: {:?}",
-                        hf_name, other
-                    )));
-                }
-            };
-
-            batched_data.extend(expert_f32);
+            // Dtype must be uniform across experts; bytes are appended
+            // as-is so half-precision checkpoints stay half-precision.
+            if info.dtype != first_dtype {
+                return Err(ModelError::ConfigError(format!(
+                    "Expert {} dtype {:?} differs from first expert {:?}",
+                    hf_name, info.dtype, first_dtype
+                )));
+            }
+            batched_data.extend_from_slice(data);
         }
 
-        // Transpose to GGML convention: [n_experts, in_dim, out_dim]
-        // HF: [n_experts, out_dim, in_dim] → GGML: [n_experts, in_dim, out_dim]
+        let dtype = match first_dtype {
+            SafeTensorsDtype::F32 => crate::tensor::DType::F32,
+            SafeTensorsDtype::BF16 => crate::tensor::DType::BF16,
+            SafeTensorsDtype::F16 => crate::tensor::DType::F16,
+            other => {
+                return Err(ModelError::ConfigError(format!(
+                    "Unsupported expert dtype {other:?} for {internal_name}"
+                )));
+            }
+        };
+
+        // GGML convention: [n_experts, in_dim, out_dim]. Each PyTorch
+        // row-major [out, in] block is byte-identical to GGML [in, out].
         let shape = vec![n_experts, in_dim, out_dim];
-        let mut tensor = Tensor::from_f32(&batched_data, shape)?;
+        let mut tensor = Tensor::new(batched_data, shape, dtype)?;
         tensor.set_name(internal_name);
         Ok(tensor)
     }
@@ -341,6 +360,31 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    /// The old parser split on '.' and required exactly 3 parts, rejecting
+    /// every real batched name (`blk.1.ffn_gate_exps.weight` has 4) — the
+    /// first V2-Lite load on Spark died on this.
+    #[test]
+    fn test_parse_batched_expert_name() {
+        assert_eq!(
+            parse_batched_expert_name("blk.1.ffn_gate_exps.weight"),
+            Some((1, "gate_proj.weight"))
+        );
+        assert_eq!(
+            parse_batched_expert_name("blk.25.ffn_up_exps.weight"),
+            Some((25, "up_proj.weight"))
+        );
+        assert_eq!(
+            parse_batched_expert_name("blk.0.ffn_down_exps.weight"),
+            Some((0, "down_proj.weight"))
+        );
+        assert_eq!(parse_batched_expert_name("blk.1.ffn_gate.weight"), None);
+        assert_eq!(
+            parse_batched_expert_name("blk.x.ffn_gate_exps.weight"),
+            None
+        );
+        assert_eq!(parse_batched_expert_name("token_embd.weight"), None);
+    }
 
     /// Create a minimal SafeTensors file with the given tensors.
     fn write_safetensors_file(path: &std::path::Path, tensors: &[(&str, Vec<usize>, &[f32])]) {
@@ -374,6 +418,79 @@ mod tests {
             .unwrap();
         f.write_all(header_bytes).unwrap();
         f.write_all(&data_buf).unwrap();
+    }
+
+    /// Like `write_safetensors_file` but stores values as BF16.
+    fn write_safetensors_file_bf16(path: &std::path::Path, tensors: &[(&str, Vec<usize>, &[f32])]) {
+        let mut data_buf = Vec::new();
+        let mut header = serde_json::Map::new();
+
+        for &(name, ref shape, values) in tensors {
+            let start = data_buf.len();
+            for &v in values {
+                data_buf.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+            }
+            let end = data_buf.len();
+
+            let shape_json: Vec<serde_json::Value> = shape
+                .iter()
+                .map(|&d| serde_json::Value::Number(serde_json::Number::from(d)))
+                .collect();
+
+            let mut obj = serde_json::Map::new();
+            obj.insert("dtype".into(), "BF16".into());
+            obj.insert("shape".into(), serde_json::Value::Array(shape_json));
+            obj.insert("data_offsets".into(), serde_json::json!([start, end]));
+            header.insert(name.to_string(), serde_json::Value::Object(obj));
+        }
+
+        let header_str = serde_json::to_string(&serde_json::Value::Object(header)).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        f.write_all(header_bytes).unwrap();
+        f.write_all(&data_buf).unwrap();
+    }
+
+    /// 2D BF16 weights must stay BF16 in memory (matmuls route them through
+    /// the half-capable vec_mat_q); converting a 30 GB checkpoint to F32
+    /// doubles resident memory and OOM-killed the V2-Lite load on Spark.
+    /// 1-D tensors (norm weights, biases) still convert to F32 because
+    /// RMSNorm and friends consume raw f32 slices.
+    #[test]
+    fn test_bf16_2d_weights_stay_native() {
+        let dir = TempDir::new().unwrap();
+        write_config_json(dir.path(), "llama");
+        write_safetensors_file_bf16(
+            &dir.path().join("model.safetensors"),
+            &[
+                ("model.embed_tokens.weight", vec![8, 64], &[0.5; 512]),
+                ("model.norm.weight", vec![64], &[1.0; 64]),
+            ],
+        );
+
+        let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+
+        let embd = loader.load_tensor("token_embd.weight").unwrap();
+        assert_eq!(embd.dtype(), crate::tensor::DType::BF16, "2D stays BF16");
+        // PyTorch [8, 64] -> GGML [64, 8]
+        assert_eq!(embd.shape(), &[64, 8]);
+        assert_eq!(embd.data().len(), 512 * 2, "bf16 bytes, not f32");
+
+        let norm = loader.load_tensor("output_norm.weight").unwrap();
+        assert_eq!(
+            norm.dtype(),
+            crate::tensor::DType::F32,
+            "1D converts to F32"
+        );
+        assert!(
+            norm.as_f32()
+                .unwrap()
+                .iter()
+                .all(|&v| (v - 1.0).abs() < 1e-2)
+        );
     }
 
     /// Write a minimal config.json for testing.

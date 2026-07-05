@@ -346,29 +346,61 @@ impl DeepSeekModel {
     }
 }
 
-/// Slice a batched expert tensor (`[n_experts, out, in]` expert-major, F32)
-/// into per-expert GGUF-convention `[in, out]` tensors. The bytes of each
-/// PyTorch row-major `[out, in]` block are identical to GGML column-major
-/// `[in, out]`, so this is a chunked copy with a shape stamp.
+/// Slice a batched expert tensor (`[n_experts, out, in]` expert-major) into
+/// per-expert GGUF-convention `[in, out]` tensors, preserving the dtype
+/// (F32 / BF16 / F16). The bytes of each PyTorch row-major `[out, in]`
+/// block are identical to GGML column-major `[in, out]`, so this is a
+/// chunked byte copy with a shape stamp.
 fn split_experts(batched: &Tensor, n_experts: usize, in_dim: usize) -> ModelResult<Vec<Tensor>> {
-    let data = batched.as_f32()?;
-    if n_experts == 0 || !data.len().is_multiple_of(n_experts) {
+    let numel = batched.numel();
+    if n_experts == 0 || !numel.is_multiple_of(n_experts) {
         return Err(ModelError::ConfigError(format!(
-            "batched expert tensor numel {} not divisible by {} experts",
-            data.len(),
-            n_experts
+            "batched expert tensor numel {numel} not divisible by {n_experts} experts"
         )));
     }
-    let per = data.len() / n_experts;
+    let per = numel / n_experts;
     if !per.is_multiple_of(in_dim) {
         return Err(ModelError::ConfigError(format!(
             "expert tensor size {per} not divisible by in_dim {in_dim}"
         )));
     }
     let out_dim = per / in_dim;
-    data.chunks_exact(per)
-        .map(|c| Ok(Tensor::from_f32(c, vec![in_dim, out_dim])?))
+    let bytes = batched.data();
+    let per_bytes = bytes.len() / n_experts;
+    bytes
+        .chunks_exact(per_bytes)
+        .map(|c| {
+            Ok(Tensor::new(
+                c.to_vec(),
+                vec![in_dim, out_dim],
+                batched.dtype(),
+            )?)
+        })
         .collect()
+}
+
+/// Convert a tensor consumed as raw f32 (embedding table, router) to F32.
+fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
+    let shape = t.shape().to_vec();
+    let f32_data: Vec<f32> = match t.dtype() {
+        DType::F32 => return Ok(t),
+        DType::BF16 => t
+            .data()
+            .chunks_exact(2)
+            .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect(),
+        DType::F16 => t
+            .data()
+            .chunks_exact(2)
+            .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect(),
+        other => {
+            return Err(ModelError::ConfigError(format!(
+                "cannot convert {other:?} tensor to F32"
+            )));
+        }
+    };
+    Ok(Tensor::from_f32(&f32_data, shape)?)
 }
 
 /// Assemble a [`DeepSeekModel`] from any [`ModelSource`].
@@ -395,7 +427,8 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         mscale_all_dim: rc.yarn_mscale_all_dim,
     };
 
-    let token_embd = source.load_tensor("token_embd.weight")?;
+    // embed_token reads raw f32 rows; convert once (vocab × hidden only).
+    let token_embd = tensor_to_f32(source.load_tensor("token_embd.weight")?)?;
 
     let moe_cfg = &config.deepseek_moe;
     let mut layers = Vec::with_capacity(config.num_layers);
@@ -445,8 +478,8 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             let n_exp = config.num_experts;
             // Router bytes are HF row-major [n_experts, hidden]; the loader's
             // 2D transpose only swapped shape metadata, so restamp the shape.
-            let router = source
-                .load_tensor(&format!("{p}.ffn_gate.weight"))?
+            // Routing math reads raw f32, so convert (n_experts × hidden only).
+            let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate.weight"))?)?
                 .reshape(vec![n_exp, hidden])?;
             let routing_bias = source.try_load_tensor(&format!("{p}.ffn_expert_bias"));
 
