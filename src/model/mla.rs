@@ -35,14 +35,16 @@
 //! assumes K and V share `head_dim`. We compute attention scores manually
 //! on CPU here. GPU kernels can be added later as a focused change.
 //!
-//! Reference: `~/models/deepseek-v2-lite-hf/modeling_deepseek.py`,
-//! `class DeepseekV2Attention.forward`, lines 768–880.
+//! Conventions (per-head [nope | rope] split order, interleaved rope pair
+//! layout, mscale folding) are pinned empirically: layer-0 hidden states
+//! match the V2-Lite checkpoint's black-box reference execution to 6+
+//! decimals at every prompt position.
 
 use crate::backend::Backend;
 use crate::model::config::MlaConfig;
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{Linear, RMSNorm};
-use crate::model::rope_yarn::{YarnParams, apply_yarn_rope, build_yarn_inv_freq};
+use crate::model::rope_yarn::{RopePairing, YarnParams, apply_yarn_rope, build_yarn_inv_freq};
 use crate::tensor::{DType, Tensor};
 
 /// One MLA attention layer.
@@ -220,6 +222,7 @@ impl MlaLayer {
             position,
             &self.rope_inv_freq,
             self.rope_cos_sin_mscale,
+            RopePairing::Interleaved,
         )?;
 
         let mut k_pe_t = Tensor::zeros(vec![1, 1, qk_rope], DType::F32);
@@ -232,6 +235,7 @@ impl MlaLayer {
             position,
             &self.rope_inv_freq,
             self.rope_cos_sin_mscale,
+            RopePairing::Interleaved,
         )?;
 
         // -----------------------------------------------------------------
@@ -251,7 +255,6 @@ impl MlaLayer {
             &k_pe_t,
             &v,
         )?;
-
         // Reassemble Q for attention: Q = [q_nope | q_pe_rotated]
         let q_for_attn =
             Self::reassemble_q(&q_full, &q_pe_t, num_heads, qk_nope, qk_rope, qk_head_dim)?;

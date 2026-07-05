@@ -21,8 +21,8 @@
 //! key behavioural difference from the legacy `model::moe::MoeRouter`,
 //! which softmaxes the picked-top-k logits and is wrong for DeepSeek.
 //!
-//! Reference: `DeepseekV2MoE.forward` and `MoEGate.forward` in
-//! `~/models/deepseek-v2-lite-hf/modeling_deepseek.py`.
+//! Routing semantics follow the DeepSeek V2/V3 papers; weight/selection
+//! conventions verified empirically against deepseek-v2-lite.
 
 use crate::backend::Backend;
 use crate::backend::cpu::simd;

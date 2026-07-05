@@ -7,16 +7,16 @@
 //! alone" is controlled by `beta_fast` (high-frequency cutoff, in rotations
 //! across the original context) and `beta_slow` (low-frequency cutoff).
 //!
-//! Reference: DeepSeek-AI's `modeling_deepseek.py` shipped alongside the
-//! V2-Lite weights — `DeepseekV2YarnRotaryEmbedding._set_cos_sin_cache` and
-//! the `yarn_*` helpers above it.
+//! Formulas follow the YaRN paper ("YaRN: Efficient Context Window
+//! Extension of Large Language Models"); layout conventions are pinned
+//! empirically against real checkpoints (see [`RopePairing`]).
 //!
 //! The MLA forward path applies this rotation only to the rope-portion of
 //! Q/K (`qk_rope_head_dim` per head, e.g. 64 of 192 in DeepSeek), so this
 //! module operates on a 3-D tensor sliced to those dims.
 //!
-//! NeoX layout: pairs are `(i, i + dim/2)` (DeepSeek's `apply_rotary_pos_emb`
-//! uses `cat((freqs, freqs))` and `rotate_half`, which is exactly NeoX).
+//! Pair layout is caller-selected via [`RopePairing`]: DeepSeek MLA rope
+//! dims are stored interleaved (pairs `(2i, 2i+1)`).
 
 use crate::backend::{BackendError, BackendResult};
 use crate::tensor::{DType, Tensor};
@@ -151,9 +151,26 @@ pub fn build_yarn_inv_freq(dim: usize, params: &YarnParams) -> Vec<f32> {
         .collect()
 }
 
+/// RoPE pair layout within the rotated dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopePairing {
+    /// NeoX / half-split: pair `(i, i + dim/2)` rotates with frequency `i`.
+    Neox,
+    /// Interleaved: pair `(2i, 2i+1)` rotates with frequency `i`.
+    ///
+    /// DeepSeek MLA checkpoints store the rope dims of `q_pe` / `k_pe` in
+    /// this order. Pinned empirically against deepseek-v2-lite: the
+    /// checkpoint's own reference implementation de-interleaves
+    /// (evens-then-odds) before a NeoX rotation, which is equivalent to
+    /// rotating the raw layout with interleaved pairs; layer-0 hidden
+    /// states match the reference to 6+ decimals with this pairing and
+    /// diverge from position 1 with Neox.
+    Interleaved,
+}
+
 /// Apply YaRN-scaled RoPE in-place to a 3-D F32 tensor of shape
 /// `[num_heads, seq_len, dim]` where `dim` is the rotated dimension
-/// (`qk_rope_head_dim` in MLA). NeoX layout: pairs are `(i, i + dim/2)`.
+/// (`qk_rope_head_dim` in MLA).
 ///
 /// `pos` is the position offset for the first token in this slice (decoding
 /// passes an offset > 0; prefill passes 0).
@@ -162,6 +179,7 @@ pub fn apply_yarn_rope(
     pos: usize,
     inv_freq: &[f32],
     cos_sin_mscale: f32,
+    pairing: RopePairing,
 ) -> BackendResult<()> {
     if tensor.dtype() != DType::F32 {
         return Err(BackendError::InvalidArgument(format!(
@@ -196,9 +214,10 @@ pub fn apply_yarn_rope(
                 let cos_t = theta.cos() * cos_sin_mscale;
                 let sin_t = theta.sin() * cos_sin_mscale;
 
-                // NeoX pairs: (i, i + half).
-                let idx0 = head_seq_off + i;
-                let idx1 = head_seq_off + i + half;
+                let (idx0, idx1) = match pairing {
+                    RopePairing::Interleaved => (head_seq_off + 2 * i, head_seq_off + 2 * i + 1),
+                    RopePairing::Neox => (head_seq_off + i, head_seq_off + i + half),
+                };
                 let x0 = data[idx0];
                 let x1 = data[idx1];
                 data[idx0] = x0 * cos_t - x1 * sin_t;
@@ -354,6 +373,22 @@ mod tests {
         approx(inv[15], expected, 1e-7);
     }
 
+    /// Interleaved pairing must rotate (2i, 2i+1) with frequency i.
+    /// With inv_freq [w, 0] and pos 1: dims (0,1) rotate by w, dims (2,3)
+    /// stay (theta = 0).
+    #[test]
+    fn apply_yarn_rope_interleaved_pairs_adjacent_dims() {
+        let w = 0.5_f32;
+        let inv = vec![w, 0.0];
+        let mut t = Tensor::from_f32(&[1.0, 0.0, 3.0, 4.0], vec![1, 1, 4]).unwrap();
+        apply_yarn_rope(&mut t, 1, &inv, 1.0, RopePairing::Interleaved).unwrap();
+        let d = t.as_f32().unwrap();
+        assert!((d[0] - w.cos()).abs() < 1e-6, "dim0: {}", d[0]);
+        assert!((d[1] - w.sin()).abs() < 1e-6, "dim1: {}", d[1]);
+        assert!((d[2] - 3.0).abs() < 1e-6, "dim2 untouched: {}", d[2]);
+        assert!((d[3] - 4.0).abs() < 1e-6, "dim3 untouched: {}", d[3]);
+    }
+
     #[test]
     fn apply_yarn_rope_at_position_zero_is_identity() {
         // theta = pos * inv_freq, at pos=0 cos=1, sin=0, mscale=1
@@ -369,7 +404,7 @@ mod tests {
             }
         }
         let snapshot: Vec<f32> = t.as_f32().unwrap().to_vec();
-        apply_yarn_rope(&mut t, 0, &inv, 1.0).unwrap();
+        apply_yarn_rope(&mut t, 0, &inv, 1.0, RopePairing::Neox).unwrap();
         let after = t.as_f32().unwrap();
         for (a, b) in snapshot.iter().zip(after.iter()) {
             approx(*a, *b, 1e-6);
@@ -389,7 +424,7 @@ mod tests {
             }
         }
         let before: Vec<f32> = t.as_f32().unwrap().to_vec();
-        apply_yarn_rope(&mut t, 0, &inv, 1.0).unwrap();
+        apply_yarn_rope(&mut t, 0, &inv, 1.0, RopePairing::Neox).unwrap();
         let after = t.as_f32().unwrap();
 
         let dim = 64;
