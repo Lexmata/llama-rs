@@ -450,7 +450,7 @@ impl HfConfig {
         if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
             let alpha = self.rope_scaling.as_ref().and_then(|s| s.alpha).unwrap_or(1.0);
             if alpha != 1.0 {
-                freq_base = freq_base * alpha.powf(head_dim as f32 / (head_dim as f32 - 2.0));
+                freq_base = super::config::hunyuan_ntk_alpha_freq_base(freq_base, alpha, head_dim);
             }
         }
 

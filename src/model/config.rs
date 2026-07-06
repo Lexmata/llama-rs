@@ -516,6 +516,15 @@ impl ModelConfig {
     }
 }
 
+/// Hunyuan's "dynamic" RoPE scaling is NTK-alpha rescaling of the RoPE base,
+/// NOT YaRN despite the shared config field names (`beta_fast`/`beta_slow`/
+/// `mscale` are present in Hunyuan's config.json but unused by its
+/// `HunYuanDynamicNTKAlphaRotaryEmbedding` — confirmed against the actual
+/// modeling source). `alpha == 1.0` is a no-op.
+pub(crate) fn hunyuan_ntk_alpha_freq_base(base: f32, alpha: f32, head_dim: usize) -> f32 {
+    base * alpha.powf(head_dim as f32 / (head_dim as f32 - 2.0))
+}
+
 /// MoE expert-scoring function. Softmax = DeepSeek V2 / standard MoE,
 /// Sigmoid = DeepSeek V3 / Kimi K2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -768,5 +777,22 @@ mod tests {
         // Only layer 0 owns; all others share it.
         let mapping = ModelConfig::build_cla_kv_source_mapping(5, 5);
         assert_eq!(mapping, vec![0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn hunyuan_ntk_alpha_rescale_matches_dynamic_ntk_formula() {
+        // Hunyuan-7B: rope_theta=10000, alpha=1000, head_dim=128.
+        // base = base * alpha^(dim / (dim - 2))
+        let rescaled = hunyuan_ntk_alpha_freq_base(10000.0, 1000.0, 128);
+        let expected = 10000.0_f32 * 1000.0_f32.powf(128.0 / 126.0);
+        assert!(
+            (rescaled - expected).abs() < 1.0,
+            "got {rescaled}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn hunyuan_ntk_alpha_rescale_is_noop_at_alpha_one() {
+        assert_eq!(hunyuan_ntk_alpha_freq_base(10000.0, 1.0, 128), 10000.0);
     }
 }

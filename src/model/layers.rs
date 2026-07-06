@@ -944,38 +944,10 @@ impl Attention {
         let mut k_reshaped = k.reshape(vec![self.num_kv_heads, 1, kl])?;
         let v_reshaped = v.reshape(vec![self.num_kv_heads, 1, vl])?;
 
-        // Per-head QK normalization
-        if let Some(ref q_norm) = self.q_norm {
-            let q_data = q_reshaped.as_f32()?.to_vec();
-            let q_out = q_reshaped.as_f32_mut()?;
-            let norm_w = q_norm.weight.as_f32()?;
-            let norm_dim = norm_w.len();
-            for h in 0..self.num_heads {
-                let offset = h * kl;
-                let head_slice = &q_data[offset..offset + kl];
-                let ss: f32 =
-                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
-                let rms = (ss + q_norm.eps).sqrt();
-                for d in 0..norm_dim.min(kl) {
-                    q_out[offset + d] = head_slice[d] / rms * norm_w[d];
-                }
-            }
-        }
-        if let Some(ref k_norm) = self.k_norm {
-            let k_data = k_reshaped.as_f32()?.to_vec();
-            let k_out = k_reshaped.as_f32_mut()?;
-            let norm_w = k_norm.weight.as_f32()?;
-            let norm_dim = norm_w.len();
-            for h in 0..self.num_kv_heads {
-                let offset = h * kl;
-                let head_slice = &k_data[offset..offset + kl];
-                let ss: f32 =
-                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
-                let rms = (ss + k_norm.eps).sqrt();
-                for d in 0..norm_dim.min(kl) {
-                    k_out[offset + d] = head_slice[d] / rms * norm_w[d];
-                }
-            }
+        // Per-head QK normalization — applied before RoPE (Qwen3) unless
+        // qk_norm_after_rope is set (Hunyuan applies it after).
+        if !self.qk_norm_after_rope {
+            self.apply_qk_norm(&mut q_reshaped, &mut k_reshaped, false)?;
         }
 
         // RoPE
@@ -1037,6 +1009,10 @@ impl Attention {
                 freq_scale,
                 self.use_neox_rope,
             )?;
+        }
+
+        if self.qk_norm_after_rope {
+            self.apply_qk_norm(&mut q_reshaped, &mut k_reshaped, false)?;
         }
 
         // Write K/V to TurboQuant cache (compressed)
@@ -1856,6 +1832,101 @@ mod tests {
         assert_ne!(
             before_data, after_data,
             "qk_norm_after_rope=false and true must produce different output with a non-uniform norm weight"
+        );
+    }
+
+    #[test]
+    fn forward_turboquant_qk_norm_after_rope_differs_from_before_rope() {
+        // Mirrors qk_norm_after_rope_differs_from_before_rope_with_nonuniform_weight
+        // but exercises forward_turboquant (the TurboQuant-compressed KV-cache
+        // path) instead of forward (the plain f32 KV-cache path), proving the
+        // fix routes qk_norm_after_rope through apply_qk_norm() there too.
+        use super::super::kv_turboquant::TurboQuantKVCache;
+        use super::super::turboquant::TurboQuantConfig;
+
+        let head_dim = 4usize;
+        let num_heads = 1usize;
+        let num_kv_heads = 1usize;
+        let hidden = head_dim;
+
+        let make_attn = |after_rope: bool| {
+            let wq = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wk = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wv = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wo = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![head_dim, hidden]).unwrap(),
+                None,
+            ).unwrap();
+            let mut attn = Attention::with_rope_type(wq, wk, wv, wo, num_heads, num_kv_heads, head_dim, false);
+            let norm_w = Tensor::from_f32(&[2.0, 1.0, 2.0, 1.0], vec![head_dim]).unwrap();
+            let q_norm = RMSNorm::new(norm_w.clone(), 1e-6).unwrap();
+            let k_norm = RMSNorm::new(norm_w, 1e-6).unwrap();
+            attn.set_qk_norms(q_norm, k_norm);
+            attn.set_qk_norm_after_rope(after_rope);
+            attn
+        };
+
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![hidden]).unwrap();
+
+        // bits=3 (max supported), no QJL: highest-fidelity quantization
+        // available so the norm-before-vs-after-RoPE difference isn't washed
+        // out by compression error.
+        let tq_config = TurboQuantConfig {
+            bits: 3,
+            use_qjl: false,
+            dim: head_dim,
+        };
+
+        // Seed each cache with a prior (distinct) K/V entry so attention has
+        // more than one key to weigh — with only one cached key, softmax is
+        // trivially 1.0 and the output collapses to V regardless of Q/K,
+        // masking the very difference this test needs to detect.
+        let dummy_k = [0.3, -0.7, 0.9, -0.2];
+        let dummy_v = [5.0, -3.0, 2.0, 1.0];
+
+        let attn_before = make_attn(false);
+        let mut tq_cache_before =
+            TurboQuantKVCache::new(1, num_kv_heads, 8, head_dim, tq_config.clone());
+        tq_cache_before.write_kv(0, &dummy_k, &dummy_v);
+        let out_before = attn_before
+            .forward_turboquant(&x, &mut tq_cache_before, 0, 2, 10000.0, 1.0, &backend)
+            .unwrap();
+
+        let attn_after = make_attn(true);
+        let mut tq_cache_after =
+            TurboQuantKVCache::new(1, num_kv_heads, 8, head_dim, tq_config);
+        tq_cache_after.write_kv(0, &dummy_k, &dummy_v);
+        let out_after = attn_after
+            .forward_turboquant(&x, &mut tq_cache_after, 0, 2, 10000.0, 1.0, &backend)
+            .unwrap();
+
+        let before_data = out_before.as_f32().unwrap();
+        let after_data = out_after.as_f32().unwrap();
+        assert_ne!(
+            before_data, after_data,
+            "forward_turboquant: qk_norm_after_rope=false and true must produce different output with a non-uniform norm weight"
         );
     }
 }

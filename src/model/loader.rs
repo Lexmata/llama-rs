@@ -10,7 +10,9 @@ use crate::tensor::{DType, Tensor};
 
 use super::Architecture;
 use super::bert::{BertLayer, BertModel};
-use super::config::{ActivationType, ModelConfig, RopeConfig, RopeScalingType, RopeType};
+use super::config::{
+    ActivationType, ModelConfig, RopeConfig, RopeScalingType, RopeType, hunyuan_ntk_alpha_freq_base,
+};
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
 use super::error::{ModelError, ModelResult};
 use super::layers::{
@@ -895,15 +897,6 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
         per_layer_proj_norm,
         n_epl,
     )
-}
-
-/// Hunyuan's "dynamic" RoPE scaling is NTK-alpha rescaling of the RoPE base,
-/// NOT YaRN despite the shared config field names (`beta_fast`/`beta_slow`/
-/// `mscale` are present in Hunyuan's config.json but unused by its
-/// `HunYuanDynamicNTKAlphaRotaryEmbedding` — confirmed against the actual
-/// modeling source). `alpha == 1.0` is a no-op.
-fn hunyuan_ntk_alpha_freq_base(base: f32, alpha: f32, head_dim: usize) -> f32 {
-    base * alpha.powf(head_dim as f32 / (head_dim as f32 - 2.0))
 }
 
 /// Load a single transformer layer from any [`ModelSource`].
@@ -2060,23 +2053,6 @@ mod tests {
             "V projection must alias K projection when attn_v is absent"
         );
         assert_eq!(attn.wv.out_features, kv_heads * kl);
-    }
-
-    #[test]
-    fn hunyuan_ntk_alpha_rescale_matches_dynamic_ntk_formula() {
-        // Hunyuan-7B: rope_theta=10000, alpha=1000, head_dim=128.
-        // base = base * alpha^(dim / (dim - 2))
-        let rescaled = hunyuan_ntk_alpha_freq_base(10000.0, 1000.0, 128);
-        let expected = 10000.0_f32 * 1000.0_f32.powf(128.0 / 126.0);
-        assert!(
-            (rescaled - expected).abs() < 1.0,
-            "got {rescaled}, expected {expected}"
-        );
-    }
-
-    #[test]
-    fn hunyuan_ntk_alpha_rescale_is_noop_at_alpha_one() {
-        assert_eq!(hunyuan_ntk_alpha_freq_base(10000.0, 1.0, 128), 10000.0);
     }
 
     #[test]
