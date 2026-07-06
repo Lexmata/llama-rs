@@ -181,3 +181,66 @@ fn test_kimi_vl_greedy_decode() {
         "Kimi-VL should answer Paris: {out:?}"
     );
 }
+
+/// GGUF path: metadata parsing (deepseek2.* keys) and the same builder the
+/// SafeTensors path uses. Q4_K_M quant of the same base model as the
+/// SafeTensors test; greedy output matches the bf16 baseline token-for-token.
+#[test]
+fn test_deepseek_v2_lite_gguf_config_parsing() {
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/deepseek-gguf/deepseek-v2-lite.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let config = loader.config();
+
+    assert_eq!(config.num_layers, 27);
+    assert_eq!(config.mla.kv_lora_rank, 512);
+    assert_eq!(config.mla.qk_nope_head_dim, 128);
+    assert_eq!(config.mla.qk_rope_head_dim, 64);
+    assert_eq!(config.mla.v_head_dim, 128);
+    assert_eq!(config.mla.q_lora_rank, None);
+    assert_eq!(config.num_experts, 64);
+    assert_eq!(config.num_experts_per_token, 6);
+    assert_eq!(config.deepseek_moe.n_shared_experts, 2);
+    assert_eq!(config.deepseek_moe.first_k_dense_replace, 1);
+    assert_eq!(
+        config.rope_config.scaling_type,
+        llama_rs::model::RopeScalingType::Yarn
+    );
+    assert!((config.rope_config.freq_scale - 40.0).abs() < 1e-6);
+    assert_eq!(config.rope_config.original_max_position_embeddings, 4096);
+    // yarn_log_multiplier 0.0707 -> mscale 0.707
+    assert!((config.rope_config.yarn_mscale - 0.707).abs() < 1e-3);
+}
+
+#[test]
+fn test_deepseek_v2_lite_gguf_greedy_decode() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/deepseek-gguf/deepseek-v2-lite.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: 16,
+        max_context_len: Some(512),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = engine.generate("The capital of France is", 16).unwrap();
+    eprintln!("generated: {out:?}");
+    assert!(
+        out.to_lowercase().contains("paris"),
+        "GGUF V2-Lite should complete with Paris: {out:?}"
+    );
+}

@@ -380,6 +380,8 @@ fn split_experts(batched: &Tensor, n_experts: usize, in_dim: usize) -> ModelResu
 }
 
 /// Convert a tensor consumed as raw f32 (embedding table, router) to F32.
+/// Handles half precision directly and quantized dtypes (GGUF embeddings are
+/// typically K-quants) via the CPU dequantizer.
 fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
     let shape = t.shape().to_vec();
     let f32_data: Vec<f32> = match t.dtype() {
@@ -394,6 +396,13 @@ fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
             .chunks_exact(2)
             .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect(),
+        d if d.is_quantized() => {
+            let mut out = Tensor::zeros(vec![t.numel()], DType::F32);
+            crate::backend::cpu::CpuBackend::new()
+                .dequantize(&t, &mut out)
+                .map_err(ModelError::Backend)?;
+            return Ok(out.reshape(shape)?);
+        }
         other => {
             return Err(ModelError::ConfigError(format!(
                 "cannot convert {other:?} tensor to F32"
@@ -446,12 +455,12 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
 
         // Q path: LoRA triple (V3 / Kimi K2) or direct q_proj (V2-Lite).
         let (q_proj, q_a_proj, q_a_norm, q_b_proj) =
-            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a_proj.weight")) {
+            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a.weight")) {
                 (
                     None,
                     Some(Linear::new(qa, None)?),
                     Some(norm("attn_q_a_norm.weight")?),
-                    Some(linear("attn_q_b_proj.weight")?),
+                    Some(linear("attn_q_b.weight")?),
                 )
             } else {
                 (Some(linear("attn_q.weight")?), None, None, None)
@@ -464,9 +473,9 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             q_a_proj,
             q_a_norm,
             q_b_proj,
-            linear("attn_kv_a_proj_with_mqa.weight")?,
+            linear("attn_kv_a_mqa.weight")?,
             norm("attn_kv_a_norm.weight")?,
-            linear("attn_kv_b_proj.weight")?,
+            linear("attn_kv_b.weight")?,
             linear("attn_output.weight")?,
             yarn,
         )?;
@@ -476,10 +485,10 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             && layer_idx.is_multiple_of(moe_cfg.moe_layer_freq.max(1));
         let ffn = if is_moe {
             let n_exp = config.num_experts;
-            // Router bytes are HF row-major [n_experts, hidden]; the loader's
-            // 2D transpose only swapped shape metadata, so restamp the shape.
+            // Router bytes are expert-major [n_experts, hidden] in both
+            // formats; shape metadata may say [hidden, n_experts], so restamp.
             // Routing math reads raw f32, so convert (n_experts × hidden only).
-            let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate.weight"))?)?
+            let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate_inp.weight"))?)?
                 .reshape(vec![n_exp, hidden])?;
             let routing_bias = source.try_load_tensor(&format!("{p}.ffn_expert_bias"));
 
@@ -512,9 +521,9 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             // mathematically identical since down_proj sums contributions.
             let shared = if moe_cfg.n_shared_experts > 0 {
                 vec![crate::model::moe::MoeExpert {
-                    gate_proj: source.load_tensor(&format!("{p}.ffn_shared_gate.weight"))?,
-                    up_proj: source.load_tensor(&format!("{p}.ffn_shared_up.weight"))?,
-                    down_proj: source.load_tensor(&format!("{p}.ffn_shared_down.weight"))?,
+                    gate_proj: source.load_tensor(&format!("{p}.ffn_gate_shexp.weight"))?,
+                    up_proj: source.load_tensor(&format!("{p}.ffn_up_shexp.weight"))?,
+                    down_proj: source.load_tensor(&format!("{p}.ffn_down_shexp.weight"))?,
                     use_gelu: false,
                 }]
             } else {
@@ -895,7 +904,7 @@ mod tests {
                 const_tensor(vec![hidden, heads * qk], 0.02),
             );
             t.insert(
-                format!("{p}.attn_kv_a_proj_with_mqa.weight"),
+                format!("{p}.attn_kv_a_mqa.weight"),
                 const_tensor(vec![hidden, mla.kv_lora_rank + mla.qk_rope_head_dim], 0.03),
             );
             t.insert(
@@ -903,7 +912,7 @@ mod tests {
                 const_tensor(vec![mla.kv_lora_rank], 1.0),
             );
             t.insert(
-                format!("{p}.attn_kv_b_proj.weight"),
+                format!("{p}.attn_kv_b.weight"),
                 const_tensor(
                     vec![
                         mla.kv_lora_rank,
@@ -934,7 +943,7 @@ mod tests {
                 // Router: SafeTensorsLoader transposes HF [n_exp, hidden] to
                 // [hidden, n_exp] (metadata only; bytes are row-per-expert).
                 t.insert(
-                    format!("{p}.ffn_gate.weight"),
+                    format!("{p}.ffn_gate_inp.weight"),
                     const_tensor(vec![hidden, n_exp], 0.1),
                 );
                 t.insert(
