@@ -277,8 +277,19 @@ impl SafeTensorsLoader {
             ));
         }
 
-        // Load first expert to get dimensions
-        let first_hf_name = format!("model.layers.{}.mlp.experts.0.{}", layer_num, hf_proj_name);
+        // Load first expert to get dimensions. Kimi-VL / Kimi-K2.5 wrap the
+        // text backbone under a "language_model." prefix.
+        let name_for = |prefix: &str, expert: usize| {
+            format!(
+                "{}layers.{}.mlp.experts.{}.{}",
+                prefix, layer_num, expert, hf_proj_name
+            )
+        };
+        let prefix = ["model.", "language_model.model."]
+            .into_iter()
+            .find(|p| self.files.tensor_info(&name_for(p, 0)).is_some())
+            .ok_or_else(|| ModelError::MissingTensor(name_for("model.", 0)))?;
+        let first_hf_name = name_for(prefix, 0);
         let first_info = self
             .files
             .tensor_info(&first_hf_name)
@@ -302,10 +313,7 @@ impl SafeTensorsLoader {
 
         // Load and concatenate all experts
         for expert_idx in 0..n_experts {
-            let hf_name = format!(
-                "model.layers.{}.mlp.experts.{}.{}",
-                layer_num, expert_idx, hf_proj_name
-            );
+            let hf_name = name_for(prefix, expert_idx);
 
             let info = self
                 .files

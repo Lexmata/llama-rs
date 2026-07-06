@@ -86,6 +86,8 @@ impl TensorNameMapper {
         // standard models use "model." prefix.
         let normalized = hf_name
             .strip_prefix("model.language_model.")
+            // Kimi-VL / Kimi-K2.5 wrap the text backbone the other way round.
+            .or_else(|| hf_name.strip_prefix("language_model.model."))
             .or_else(|| hf_name.strip_prefix("model."))
             .unwrap_or(hf_name);
 
@@ -106,8 +108,8 @@ impl TensorNameMapper {
             _ => {}
         }
 
-        // Top-level lm_head (no prefix stripping needed)
-        if hf_name == "lm_head.weight" {
+        // Top-level lm_head (also under the Kimi language_model wrapper)
+        if hf_name == "lm_head.weight" || hf_name == "language_model.lm_head.weight" {
             return Some("output.weight".into());
         }
 
@@ -184,8 +186,11 @@ impl TensorNameMapper {
     /// The loader will collect all expert tensors for a given layer/projection,
     /// concatenate them along the expert dimension, and store as the batched tensor.
     pub fn map_deepseek_expert(hf_name: &str) -> Option<String> {
-        // Strip "model." prefix if present
-        let normalized = hf_name.strip_prefix("model.").unwrap_or(hf_name);
+        // Strip wrapper prefixes ("model.", Kimi's "language_model.model.").
+        let normalized = hf_name
+            .strip_prefix("language_model.model.")
+            .or_else(|| hf_name.strip_prefix("model."))
+            .unwrap_or(hf_name);
 
         // Pattern: layers.{L}.mlp.experts.{E}.{gate|up|down}_proj.weight
         if let Some(rest) = normalized.strip_prefix("layers.") {
@@ -263,6 +268,42 @@ mod tests {
     fn make_mapper(names: &[&str], arch: Architecture) -> TensorNameMapper {
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         TensorNameMapper::from_tensor_names(&names, arch)
+    }
+
+    /// Kimi-VL / Kimi-K2.5 wrap the DeepSeek backbone under a
+    /// "language_model." prefix (note: opposite order from Gemma 4's
+    /// "model.language_model."). Vision-tower tensors are simply unmapped.
+    #[test]
+    fn test_kimi_language_model_prefix() {
+        let names = vec![
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.norm.weight",
+            "language_model.lm_head.weight",
+            "language_model.model.layers.0.self_attn.kv_a_layernorm.weight",
+            "language_model.model.layers.0.mlp.gate.e_score_correction_bias",
+            "vision_tower.encoder.blocks.0.mlp.fc0.weight",
+        ];
+        let m = make_mapper(&names, Architecture::KimiK2);
+        assert_eq!(
+            m.to_hf("token_embd.weight"),
+            Some("language_model.model.embed_tokens.weight")
+        );
+        assert_eq!(
+            m.to_hf("output_norm.weight"),
+            Some("language_model.model.norm.weight")
+        );
+        assert_eq!(
+            m.to_hf("output.weight"),
+            Some("language_model.lm_head.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.attn_kv_a_norm.weight"),
+            Some("language_model.model.layers.0.self_attn.kv_a_layernorm.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.ffn_expert_bias"),
+            Some("language_model.model.layers.0.mlp.gate.e_score_correction_bias")
+        );
     }
 
     #[test]

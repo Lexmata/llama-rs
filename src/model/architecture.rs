@@ -210,9 +210,8 @@ impl Architecture {
             "deepseek" => Self::DeepSeek,
             "deepseek2" | "deepseekv2" | "deepseek_v2" => Self::DeepSeekV2,
             "deepseek3" | "deepseekv3" | "deepseek_v3" => Self::DeepSeekV3,
-            "kimi_k2" | "kimi-k2" | "kimi_k25" | "kimi-k25" | "kimi_k26" | "kimi-k26" => {
-                Self::KimiK2
-            }
+            "kimi_k2" | "kimi-k2" | "kimi_k25" | "kimi-k25" | "kimi_k26" | "kimi-k26"
+            | "kimi_vl" => Self::KimiK2,
             "codellama" | "code-llama" => Self::CodeLlama,
             "orion" => Self::Orion,
             "olmo" => Self::Olmo,

@@ -327,7 +327,9 @@ impl HfConfig {
             // K2.5 / K2.6 use the outer wrapper "kimi_k25"; from_json descends
             // into text_config but preserves the outer model_type, so we still
             // see "kimi_k25" here.
-            Some("kimi_k2") | Some("kimi_k25") | Some("kimi_k26") => Architecture::KimiK2,
+            Some("kimi_k2") | Some("kimi_k25") | Some("kimi_k26") | Some("kimi_vl") => {
+                Architecture::KimiK2
+            }
             Some("mixtral") => Architecture::Mixtral,
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
@@ -606,6 +608,132 @@ impl HfConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trimmed moonshotai/Kimi-K2.5 config.json (real values): outer
+    /// model_type "kimi_k25" wrapping a DeepseekV3ForCausalLM text_config.
+    /// Locks the wrapper-descent path for K2.x — full weights (1 T) exceed
+    /// all available hardware, so config parsing is the K2.5 gate.
+    #[test]
+    fn test_kimi_k25_wrapper_config() {
+        let json = r#"{
+            "model_type": "kimi_k25",
+            "architectures": ["KimiK25ForConditionalGeneration"],
+            "bos_token_id": 163584,
+            "eos_token_id": 163585,
+            "text_config": {
+                "model_type": "kimi_k2",
+                "architectures": ["DeepseekV3ForCausalLM"],
+                "hidden_size": 7168,
+                "intermediate_size": 18432,
+                "moe_intermediate_size": 2048,
+                "num_hidden_layers": 61,
+                "num_attention_heads": 64,
+                "num_key_value_heads": 64,
+                "q_lora_rank": 1536,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "n_routed_experts": 384,
+                "num_experts_per_tok": 8,
+                "n_shared_experts": 1,
+                "first_k_dense_replace": 1,
+                "moe_layer_freq": 1,
+                "scoring_func": "sigmoid",
+                "topk_method": "noaux_tc",
+                "norm_topk_prob": true,
+                "routed_scaling_factor": 2.827,
+                "n_group": 1,
+                "topk_group": 1,
+                "rope_theta": 50000.0,
+                "rope_scaling": {
+                    "beta_fast": 32.0,
+                    "beta_slow": 1.0,
+                    "factor": 64.0,
+                    "mscale": 1.0,
+                    "mscale_all_dim": 1.0,
+                    "original_max_position_embeddings": 4096,
+                    "type": "yarn"
+                },
+                "max_position_embeddings": 262144,
+                "vocab_size": 163840,
+                "rms_norm_eps": 1e-5,
+                "bos_token_id": 163584,
+                "eos_token_id": 163585
+            }
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(hf.architecture(), Architecture::KimiK2);
+        let c = hf.to_model_config().unwrap();
+        assert_eq!(c.hidden_size, 7168);
+        assert_eq!(c.num_layers, 61);
+        assert_eq!(c.num_heads, 64);
+        assert_eq!(c.mla.q_lora_rank, Some(1536));
+        assert_eq!(c.mla.kv_lora_rank, 512);
+        assert_eq!(c.mla.qk_rope_head_dim, 64);
+        assert_eq!(c.num_experts, 384);
+        assert_eq!(c.num_experts_per_token, 8);
+        assert_eq!(c.deepseek_moe.n_shared_experts, 1);
+        assert_eq!(c.deepseek_moe.scoring_func, ScoringFunc::Sigmoid);
+        assert_eq!(c.deepseek_moe.topk_method, TopkMethod::NoauxTc);
+        assert!(c.deepseek_moe.norm_topk_prob);
+        assert!((c.deepseek_moe.routed_scaling_factor - 2.827).abs() < 1e-3);
+        assert_eq!(c.rope_config.scaling_type, RopeScalingType::Yarn);
+        assert!((c.rope_config.freq_scale - 64.0).abs() < 1e-6);
+        assert_eq!(c.rope_config.original_max_position_embeddings, 4096);
+        assert_eq!(c.vocab_size, 163840);
+    }
+
+    /// Trimmed moonshotai/Kimi-VL-A3B config.json: outer "kimi_vl", and the
+    /// text_config carries NO inner model_type — the outer one must drive
+    /// detection. Same wrapper shape as K2.5, small enough to run E2E.
+    #[test]
+    fn test_kimi_vl_wrapper_config() {
+        let json = r#"{
+            "model_type": "kimi_vl",
+            "architectures": ["KimiVLForConditionalGeneration"],
+            "text_config": {
+                "hidden_size": 2048,
+                "intermediate_size": 11264,
+                "moe_intermediate_size": 1408,
+                "num_hidden_layers": 27,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 16,
+                "q_lora_rank": null,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "n_routed_experts": 64,
+                "num_experts_per_tok": 6,
+                "n_shared_experts": 2,
+                "first_k_dense_replace": 1,
+                "moe_layer_freq": 1,
+                "scoring_func": "sigmoid",
+                "topk_method": "noaux_tc",
+                "norm_topk_prob": true,
+                "routed_scaling_factor": 2.446,
+                "rope_theta": 800000.0,
+                "max_position_embeddings": 131072,
+                "vocab_size": 163840,
+                "rms_norm_eps": 1e-5,
+                "bos_token_id": 163584,
+                "eos_token_id": 163585
+            },
+            "vision_config": {"model_type": "moonvit", "hidden_size": 1152}
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(hf.architecture(), Architecture::KimiK2);
+        let c = hf.to_model_config().unwrap();
+        assert_eq!(c.hidden_size, 2048);
+        assert_eq!(c.num_layers, 27);
+        assert_eq!(c.mla.q_lora_rank, None);
+        assert_eq!(c.num_experts, 64);
+        assert_eq!(c.deepseek_moe.topk_method, TopkMethod::NoauxTc);
+        assert!((c.deepseek_moe.routed_scaling_factor - 2.446).abs() < 1e-3);
+        assert_eq!(c.rope_config.scaling_type, RopeScalingType::None);
+        assert!((c.rope_config.freq_base - 800000.0).abs() < 1.0);
+    }
 
     /// Trimmed DeepSeek-V2-Lite config.json — captures the MLA + softmax-MoE
     /// fields we care about end-to-end. Real V2-Lite weights are downloaded

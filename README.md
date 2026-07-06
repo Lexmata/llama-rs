@@ -137,6 +137,9 @@ llama-rs info model.onnx
 | Mixtral | ✅ | MoE with top-2 expert routing |
 | TinyLlama | ✅ | GQA support |
 | DeepSeek-Coder | ✅ | Linear RoPE scaling |
+| DeepSeek V2 | ✅ | MLA attention + MoE (softmax routing), YaRN; SafeTensors, CPU |
+| DeepSeek V3 / R1 | ✅ | MLA + aux-loss-free MoE (sigmoid, noaux_tc, correction bias); SafeTensors, CPU |
+| Kimi K2.5 / Kimi-VL | ✅ | DeepSeek-V3 text backbone via wrapper detection; TikToken tokenizer; text-only. Validated end-to-end on Kimi-VL-A3B; full K2.5 (1T) is config-validated only |
 | CodeLlama | ✅ | LLaMA-based |
 | Yi | ✅ | LLaMA-based |
 
