@@ -442,6 +442,7 @@ impl ModelLoader {
             kv_source_layer: None,
             mla,
             deepseek_moe,
+            num_nextn_predict_layers: 0,
         };
 
         // Gemma 4: heterogeneous attention layers.

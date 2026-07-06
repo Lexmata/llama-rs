@@ -244,3 +244,53 @@ fn test_deepseek_v2_lite_gguf_greedy_decode() {
         "GGUF V2-Lite should complete with Paris: {out:?}"
     );
 }
+
+/// MTP speculative decoding on real V3 weights (GigaChat3-10B ships one
+/// nextn head). The hard guarantee: --mtp output is token-identical to
+/// plain greedy (the head only proposes; the sampler-adjusted main-model
+/// decision always wins).
+#[test]
+fn test_gigachat_mtp_exactness() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = model_dir("gigachat3-10b-bf16") else {
+        return;
+    };
+    let mk = |use_mtp: bool| {
+        llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.clone(),
+            temperature: 0.0,
+            max_tokens: 24,
+            max_context_len: Some(256),
+            use_mtp,
+            ..Default::default()
+        })
+        .unwrap()
+        .generate("The capital of France is", 24)
+        .unwrap()
+    };
+    let plain = mk(false);
+    let mtp = mk(true);
+    eprintln!("plain: {plain:?}");
+    assert_eq!(plain, mtp, "MTP must not change greedy output");
+    assert!(plain.to_lowercase().contains("paris"));
+}
+
+#[test]
+fn test_gigachat_mtp_head_loads() {
+    let Some(path) = model_dir("gigachat3-10b-bf16") else {
+        return;
+    };
+    let loader =
+        llama_rs::safetensors::SafeTensorsLoader::load(std::path::Path::new(&path)).unwrap();
+    assert_eq!(loader.config().num_nextn_predict_layers, 1);
+    assert!(
+        loader
+            .try_load_tensor("blk.26.nextn.eh_proj.weight")
+            .is_some()
+    );
+    assert!(
+        loader
+            .try_load_tensor("blk.26.nextn.shared_head.weight")
+            .is_some()
+    );
+}

@@ -237,6 +237,28 @@ impl TensorNameMapper {
                     return Some(format!("blk.{}.attn_output.weight", layer_num));
                 }
 
+                // DeepSeek V3 MTP (nextn) head tensors — live at layer index
+                // num_layers. GGUF conversions drop these, so the internal
+                // names are our own (nextn.-prefixed).
+                "eh_proj.weight" => {
+                    return Some(format!("blk.{}.nextn.eh_proj.weight", layer_num));
+                }
+                "enorm.weight" => {
+                    return Some(format!("blk.{}.nextn.enorm.weight", layer_num));
+                }
+                "hnorm.weight" => {
+                    return Some(format!("blk.{}.nextn.hnorm.weight", layer_num));
+                }
+                "embed_tokens.weight" => {
+                    return Some(format!("blk.{}.nextn.token_embd.weight", layer_num));
+                }
+                "shared_head.norm.weight" => {
+                    return Some(format!("blk.{}.nextn.shared_head_norm.weight", layer_num));
+                }
+                "shared_head.head.weight" => {
+                    return Some(format!("blk.{}.nextn.shared_head.weight", layer_num));
+                }
+
                 // DeepSeek MoE router and shared experts. GGUF calls the
                 // router ffn_gate_inp, which also disambiguates it from the
                 // dense-layer ffn_gate.
@@ -307,6 +329,36 @@ mod tests {
         assert_eq!(
             m.to_hf("blk.0.exp_probs_b.bias"),
             Some("language_model.model.layers.0.mlp.gate.e_score_correction_bias")
+        );
+    }
+
+    /// MTP (nextn) tensors at layer index num_layers (GigaChat3 layout).
+    #[test]
+    fn test_deepseek_mtp_tensor_mapping() {
+        let names = vec![
+            "model.layers.26.eh_proj.weight",
+            "model.layers.26.enorm.weight",
+            "model.layers.26.hnorm.weight",
+            "model.layers.26.embed_tokens.weight",
+            "model.layers.26.shared_head.norm.weight",
+            "model.layers.26.shared_head.head.weight",
+        ];
+        let m = make_mapper(&names, Architecture::DeepSeekV3);
+        assert_eq!(
+            m.to_hf("blk.26.nextn.eh_proj.weight"),
+            Some("model.layers.26.eh_proj.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.26.nextn.token_embd.weight"),
+            Some("model.layers.26.embed_tokens.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.26.nextn.shared_head_norm.weight"),
+            Some("model.layers.26.shared_head.norm.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.26.nextn.shared_head.weight"),
+            Some("model.layers.26.shared_head.head.weight")
         );
     }
 

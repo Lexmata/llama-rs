@@ -112,6 +112,11 @@ pub struct EngineConfig {
 
     /// KV cache type for memory-efficient inference.
     pub kv_cache_type: crate::model::KVCacheType,
+
+    /// Use DeepSeek V3 multi-token-prediction speculative decoding when the
+    /// model ships an MTP head. Greedy (temperature 0) only — the MTP loop
+    /// guarantees token-identical output to plain greedy decoding.
+    pub use_mtp: bool,
 }
 
 impl Default for EngineConfig {
@@ -130,6 +135,7 @@ impl Default for EngineConfig {
             #[cfg(feature = "hailo")]
             hailo_config: None,
             kv_cache_type: crate::model::KVCacheType::F32,
+            use_mtp: false,
         }
     }
 }
@@ -1106,6 +1112,41 @@ impl Engine {
         // Wrap prompt with chat template
         let formatted = self.chat_template.wrap_prompt(prompt);
         let mut tokens = self.tokenizer.encode(&formatted, self.add_bos)?;
+
+        // MTP speculative decoding: greedy-only, DeepSeek models with a
+        // loaded MTP head. Token-identical to the plain path by design.
+        if self.engine_config.use_mtp
+            && self.sampler_config.temperature == 0.0
+            && let Some(ds) = self.model.as_deepseek()
+            && ds.has_mtp()
+            && let Some(cache) = ctx.mla_cache.as_mut()
+        {
+            let eos = self.tokenizer.special_tokens.eos_token_id;
+            let (generated, stats) = ds
+                .generate_mtp(
+                    &tokens,
+                    cache,
+                    ctx.backend.as_ref(),
+                    max_tokens,
+                    eos,
+                    &mut sampler,
+                )
+                .map_err(EngineError::Model)?;
+            // eprintln (not tracing): the CLI installs no subscriber, and
+            // the acceptance rate is the user-facing point of --mtp.
+            eprintln!(
+                "MTP: drafted {} accepted {} ({:.0}% acceptance)",
+                stats.drafted,
+                stats.accepted,
+                100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32
+            );
+            let end = generated
+                .iter()
+                .position(|&t| t == eos)
+                .unwrap_or(generated.len());
+            // Match the plain path's trim (engine.rs returns output.trim()).
+            return Ok(self.tokenizer.decode(&generated[..end])?.trim().to_string());
+        }
 
         let mut output = String::new();
 

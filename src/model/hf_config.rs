@@ -153,6 +153,8 @@ pub struct HfConfig {
     /// Output scale on routed-expert sum (V2-Lite: 1.0, Kimi K2: 2.827).
     #[serde(default)]
     pub routed_scaling_factor: Option<f32>,
+    /// DeepSeek V3 MTP head count.
+    pub num_nextn_predict_layers: Option<usize>,
     /// "softmax" or "sigmoid".
     #[serde(default)]
     pub scoring_func: Option<String>,
@@ -493,6 +495,7 @@ impl HfConfig {
             kv_source_layer: None,
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
+            num_nextn_predict_layers: 0,
         };
 
         // After building the base ModelConfig, add Gemma 4 heterogeneous attention
@@ -587,6 +590,7 @@ impl HfConfig {
                     _ => TopkMethod::Greedy,
                 };
 
+                config.num_nextn_predict_layers = self.num_nextn_predict_layers.unwrap_or(0);
                 config.deepseek_moe = DeepSeekMoeConfig {
                     n_shared_experts: self.n_shared_experts.unwrap_or(0),
                     first_k_dense_replace: self.first_k_dense_replace.unwrap_or(0),
