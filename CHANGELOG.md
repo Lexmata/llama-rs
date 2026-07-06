@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-07-06
+
+### Added
+
+- DeepSeek V2 and V3 / R1 architecture support (SafeTensors, CPU): MLA attention with a dedicated KV cache (K and V head dims differ), YaRN RoPE, and DeepSeek MoE routing — V2's softmax/greedy and V3's aux-loss-free sigmoid + `noaux_tc` with per-expert correction bias, top-k weight normalization, and routed scaling. Validated end-to-end against deepseek-v2-lite and Moonlight-16B-A3B (`DeepseekV3ForCausalLM`); layer-0 hidden states match the reference implementation to 6+ decimals. Convention note pinned empirically: DeepSeek MLA rope dims are stored interleaved — rotation pairs `(2i, 2i+1)`.
+- Kimi K2.5 / Kimi-VL wrapper-architecture support: outer `model_type` detection with `text_config` descent and `language_model.` tensor-prefix mapping. Validated end-to-end with Kimi-VL-A3B-Instruct (same wrapper, tokenizer, and routing as K2.5 at runnable scale); full K2.5 (1T params) is config-parse-validated.
+- TikToken tokenizer support (`tiktoken.model` rank-greedy byte-level BPE) for the Moonshot family, byte-exact against the reference tokenizer. Adds the `fancy-regex` dependency for the family's split pattern.
+- Moonshot chat template (`<|im_middle|>` style) and `generation_config.json` EOS override — instruct models that stop on turn markers rather than the tokenizer EOS now stop correctly.
+
+### Fixed
+
+- SafeTensors loading kept every tensor as F32, doubling resident memory for bf16 checkpoints (a 30 GB model needed ~63 GB and was OOM-killed). 2D half-precision weights now stay native end-to-end; `MoeExpert::forward` routes non-F32 dtypes through the half-capable fused matmul path.
+- HF tokenizer.json handling: byte-level BPE declared only in the decoder is now detected; the pipeline encode path applies the GPT-2 byte→unicode mapping (previously space-carrying tokens fell apart into character tokens); BOS/EOS resolve from `tokenizer_config.json` instead of name heuristics.
+
 ## [0.18.0] - 2026-07-05
 
 ### Added
