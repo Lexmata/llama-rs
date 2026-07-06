@@ -11,8 +11,10 @@ use crate::tensor::{DType, Tensor};
 use super::Architecture;
 use super::bert::{BertLayer, BertModel};
 use super::config::{
-    ActivationType, ModelConfig, RopeConfig, RopeScalingType, RopeType, hunyuan_ntk_alpha_freq_base,
+    ActivationType, DeepSeekMoeConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType,
+    ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
 };
+use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
 use super::error::{ModelError, ModelResult};
 use super::layers::{
@@ -493,6 +495,25 @@ impl ModelLoader {
                     cla_share_factor,
                 ));
             }
+        }
+
+        // Hunyuan-v1-MoE: softmax-gated MoE with 1 shared + N routed
+        // experts, no bias, no expert grouping. Reuses DeepSeekMoeLayer's
+        // gating math rather than a third MoE implementation.
+        if matches!(architecture, Architecture::HunyuanMoe) {
+            config.deepseek_moe = DeepSeekMoeConfig {
+                n_shared_experts: get_u32(&format!("{}.expert_shared_count", arch)).unwrap_or(0)
+                    as usize,
+                first_k_dense_replace: get_u32(&format!("{}.leading_dense_block_count", arch))
+                    .unwrap_or(0) as usize,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 1.0,
+                scoring_func: ScoringFunc::Softmax,
+                topk_method: TopkMethod::Greedy,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            };
         }
 
         Ok(config)
@@ -991,7 +1012,11 @@ fn load_transformer_layer(
 
     // Load FFN: MoE, dense, or dummy for pure Mamba without FFN
     let ffn_layer = if config.is_moe() {
-        load_moe_layer(source, layer_idx)?
+        if matches!(source.architecture(), Architecture::HunyuanMoe) {
+            load_hunyuan_moe_layer(source, layer_idx)?
+        } else {
+            load_moe_layer(source, layer_idx)?
+        }
     } else if is_mamba
         && source
             .try_load_tensor(&format!("{}.ffn_up.weight", prefix))
@@ -1841,6 +1866,85 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     Ok(FfnLayer::Moe(moe_layer))
 }
 
+/// Load a Hunyuan-v1-MoE FFN layer: softmax-gated MoE with 1 shared expert
+/// plus N routed experts, no expert-routing bias, no expert grouping.
+/// Reuses `DeepSeekMoeLayer` for the gating math; this is the first GGUF
+/// loader for that type. Hy3 (a later phase) will reuse this function's
+/// structure with different `DeepSeekMoeConfig` values (sigmoid scoring
+/// plus bias).
+fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<FfnLayer> {
+    let prefix = format!("blk.{}", layer_idx);
+    let config = source.config();
+    let num_experts = config.num_experts;
+    let hidden_dim = config.hidden_size;
+
+    // GGUF reports ffn_gate_inp.weight dims as [hidden_dim, num_experts]
+    // (ne0 = hidden, ne1 = num_experts), but the underlying flat data is
+    // already expert-major (row e occupies data[e*hidden_dim..(e+1)*hidden_dim]) —
+    // the same layout `MoeRouter::from_weight` relies on elsewhere in this
+    // file. `DeepSeekMoeLayer` expects the HF row-major convention
+    // `[num_experts, hidden_dim]`, so just relabel the shape; no data
+    // permutation is needed since the bytes are already in that order.
+    let router_weight = source
+        .load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?
+        .reshape(vec![num_experts, hidden_dim])
+        .map_err(|e| {
+            ModelError::ConfigError(format!("failed to reshape router weight: {:?}", e))
+        })?;
+
+    let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
+    let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
+    let down_exps = source.load_tensor(&format!("{}.ffn_down_exps.weight", prefix))?;
+
+    let mut routed_experts = Vec::with_capacity(num_experts);
+    for e in 0..num_experts {
+        let mut gate_proj = extract_expert_tensor(&gate_exps, e)?;
+        let mut up_proj = extract_expert_tensor(&up_exps, e)?;
+        let mut down_proj = extract_expert_tensor(&down_exps, e)?;
+
+        gate_proj.set_name(format!("blk.{}.ffn_gate.{}.weight", layer_idx, e));
+        up_proj.set_name(format!("blk.{}.ffn_up.{}.weight", layer_idx, e));
+        down_proj.set_name(format!("blk.{}.ffn_down.{}.weight", layer_idx, e));
+
+        routed_experts.push(MoeExpert {
+            gate_proj,
+            up_proj,
+            down_proj,
+            use_gelu: config.uses_gelu,
+        });
+    }
+
+    let mut shared_experts = Vec::new();
+    if let (Some(mut gate_shexp), Some(mut up_shexp), Some(mut down_shexp)) = (
+        source.try_load_tensor(&format!("{}.ffn_gate_shexp.weight", prefix)),
+        source.try_load_tensor(&format!("{}.ffn_up_shexp.weight", prefix)),
+        source.try_load_tensor(&format!("{}.ffn_down_shexp.weight", prefix)),
+    ) {
+        gate_shexp.set_name(format!("blk.{}.ffn_gate_shexp.0.weight", layer_idx));
+        up_shexp.set_name(format!("blk.{}.ffn_up_shexp.0.weight", layer_idx));
+        down_shexp.set_name(format!("blk.{}.ffn_down_shexp.0.weight", layer_idx));
+        shared_experts.push(MoeExpert {
+            gate_proj: gate_shexp,
+            up_proj: up_shexp,
+            down_proj: down_shexp,
+            use_gelu: config.uses_gelu,
+        });
+    }
+
+    let moe = DeepSeekMoeLayer::new(
+        config.deepseek_moe.clone(),
+        hidden_dim,
+        num_experts,
+        config.num_experts_per_token,
+        router_weight,
+        None, // Hunyuan-v1-MoE has no expert-routing bias (that's Hy3/NoauxTc)
+        routed_experts,
+        shared_experts,
+    )?;
+
+    Ok(FfnLayer::DeepSeekMoe(moe))
+}
+
 /// Extract a single expert's weight tensor from a batched 3D expert tensor.
 ///
 /// Batched expert weights are stored as `[ne0, ne1, n_expert]` where the
@@ -2105,6 +2209,72 @@ mod tests {
             attn.qk_norm_after_rope,
             "HunyuanDense must set qk_norm_after_rope"
         );
+    }
+
+    #[test]
+    fn test_load_hunyuan_moe_layer_builds_deepseek_moe_ffn() {
+        let hidden = 8usize;
+        let num_experts = 2usize;
+        let expert_ffn_dim = 4usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_gate_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_up_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_down_exps.weight".to_string(),
+            Tensor::zeros(vec![expert_ffn_dim, hidden, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_gate_shexp.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_up_shexp.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_down_shexp.weight".to_string(),
+            Tensor::zeros(vec![expert_ffn_dim, hidden], DType::F32),
+        );
+
+        let mut config = ModelConfig::default();
+        config.hidden_size = hidden;
+        config.num_experts = num_experts;
+        config.num_experts_per_token = 1;
+        config.expert_intermediate_size = expert_ffn_dim;
+        config.deepseek_moe = DeepSeekMoeConfig {
+            n_shared_experts: 1,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        let source = MockSource {
+            tensors,
+            config,
+            arch: Architecture::HunyuanMoe,
+        };
+
+        let ffn_layer = load_hunyuan_moe_layer(&source, 0).unwrap();
+        match ffn_layer {
+            FfnLayer::DeepSeekMoe(_) => {}
+            other => panic!("expected FfnLayer::DeepSeekMoe, got {other:?}"),
+        }
     }
 
     #[test]
