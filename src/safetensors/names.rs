@@ -32,6 +32,9 @@ impl TensorNameMapper {
         // MLA family (DeepSeek V2/V3 + Kimi K2) all share the same MLA tensor
         // naming, expert batching, and shared-expert layout.
         let is_deepseek = architecture.uses_mla();
+        // Hunyuan-v1-MoE (and Hy3) reuse DeepSeek's routed-expert batching
+        // shape but have their own router/shared-expert naming.
+        let is_hunyuan_moe = matches!(architecture, Architecture::HunyuanMoe);
 
         for hf_name in hf_names {
             // Try DeepSeek-specific patterns first (V2/V3 only)
@@ -42,6 +45,14 @@ impl TensorNameMapper {
                 // ambiguous and the loader builds those tensors directly. All
                 // other DeepSeek mappings (MLA projections, router, shared
                 // experts) are 1:1 and need a reverse entry.
+                if !is_batched_expert_internal(&internal) {
+                    internal_to_hf.insert(internal, hf_name.clone());
+                }
+                continue;
+            }
+
+            if is_hunyuan_moe && let Some(internal) = Self::map_hunyuan_moe_expert(hf_name) {
+                hf_to_internal.insert(hf_name.clone(), internal.clone());
                 if !is_batched_expert_internal(&internal) {
                     internal_to_hf.insert(internal, hf_name.clone());
                 }
@@ -263,6 +274,51 @@ impl TensorNameMapper {
 
         None
     }
+
+    /// Handle Hunyuan-v1-MoE (and Hy3) tensor naming. Routed-expert naming
+    /// is identical to DeepSeek's (`mlp.experts.{E}.*`), but the router and
+    /// shared-expert names differ, and internal target names follow the
+    /// GGUF/generic-MoE convention (`ffn_gate_inp`/`ffn_*_shexp`) rather
+    /// than DeepSeek's own differently-named internal convention
+    /// (`ffn_gate`/`ffn_shared_*`), so both loaders agree on one scheme.
+    pub fn map_hunyuan_moe_expert(hf_name: &str) -> Option<String> {
+        let normalized = hf_name
+            .strip_prefix("language_model.model.")
+            .or_else(|| hf_name.strip_prefix("model."))
+            .unwrap_or(hf_name);
+
+        let rest = normalized.strip_prefix("layers.")?;
+        let dot_pos = rest.find('.')?;
+        let layer_num: usize = rest[..dot_pos].parse().ok()?;
+        let suffix = &rest[dot_pos + 1..];
+
+        if let Some(expert_suffix) = suffix.strip_prefix("mlp.experts.") {
+            let dot_pos = expert_suffix.find('.')?;
+            let _expert_num: usize = expert_suffix[..dot_pos].parse().ok()?;
+            let proj_name = &expert_suffix[dot_pos + 1..];
+            let internal_suffix = match proj_name {
+                "gate_proj.weight" => "ffn_gate_exps.weight",
+                "up_proj.weight" => "ffn_up_exps.weight",
+                "down_proj.weight" => "ffn_down_exps.weight",
+                _ => return None,
+            };
+            return Some(format!("blk.{}.{}", layer_num, internal_suffix));
+        }
+
+        match suffix {
+            "mlp.gate.wg.weight" => Some(format!("blk.{}.ffn_gate_inp.weight", layer_num)),
+            "mlp.shared_mlp.gate_proj.weight" => {
+                Some(format!("blk.{}.ffn_gate_shexp.weight", layer_num))
+            }
+            "mlp.shared_mlp.up_proj.weight" => {
+                Some(format!("blk.{}.ffn_up_shexp.weight", layer_num))
+            }
+            "mlp.shared_mlp.down_proj.weight" => {
+                Some(format!("blk.{}.ffn_down_shexp.weight", layer_num))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +346,48 @@ mod tests {
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.key_layernorm.weight"),
             Some("blk.0.attn_k_norm.weight")
+        );
+    }
+
+    #[test]
+    fn maps_hunyuan_moe_router_shared_and_routed_experts() {
+        let names = vec![
+            "model.layers.0.mlp.gate.wg.weight",
+            "model.layers.0.mlp.shared_mlp.gate_proj.weight",
+            "model.layers.0.mlp.shared_mlp.up_proj.weight",
+            "model.layers.0.mlp.shared_mlp.down_proj.weight",
+            "model.layers.0.mlp.experts.0.gate_proj.weight",
+            "model.layers.0.mlp.experts.0.up_proj.weight",
+            "model.layers.0.mlp.experts.0.down_proj.weight",
+        ];
+        let m = make_mapper(&names, Architecture::HunyuanMoe);
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.gate.wg.weight"),
+            Some("blk.0.ffn_gate_inp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.shared_mlp.gate_proj.weight"),
+            Some("blk.0.ffn_gate_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.shared_mlp.up_proj.weight"),
+            Some("blk.0.ffn_up_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.shared_mlp.down_proj.weight"),
+            Some("blk.0.ffn_down_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.experts.0.gate_proj.weight"),
+            Some("blk.0.ffn_gate_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.experts.0.up_proj.weight"),
+            Some("blk.0.ffn_up_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.experts.0.down_proj.weight"),
+            Some("blk.0.ffn_down_exps.weight")
         );
     }
 
