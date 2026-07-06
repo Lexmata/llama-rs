@@ -5,6 +5,12 @@
 
 use llama_rs::model::ModelSource;
 
+/// The decode tests each hold ~30 GB of weights; cargo's parallel test
+/// threads would load both models at once and get OOM-killed on the 119 GB
+/// Spark host. Heavy tests serialize on this lock (poisoning ignored — a
+/// prior test's panic doesn't invalidate a fresh engine load).
+static HEAVY_MODEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn model_dir(name: &str) -> Option<String> {
     let home = std::env::var("HOME").ok()?;
     let path = format!("{home}/models/{name}");
@@ -47,6 +53,7 @@ fn test_deepseek_v2_lite_config_parsing() {
 /// Requires ~35 GB free RAM (bf16 weights kept native).
 #[test]
 fn test_deepseek_v2_lite_greedy_decode() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = model_path() else {
         return;
     };
@@ -100,6 +107,7 @@ fn test_moonlight_v3_config_parsing() {
 /// exercises the tiktoken tokenizer end-to-end.
 #[test]
 fn test_moonlight_v3_greedy_decode() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = model_dir("moonlight-16b-a3b-instruct") else {
         return;
     };
