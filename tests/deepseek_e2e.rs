@@ -128,3 +128,56 @@ fn test_moonlight_v3_greedy_decode() {
         "Moonlight should answer Paris: {out:?}"
     );
 }
+
+/// Kimi wrapper-path config parsing: Kimi-VL-A3B shares K2.5's exact wrapper
+/// shape (outer model_type + text_config + language_model.-prefixed tensors),
+/// small enough to actually run. Full K2.5 (1 T) can only be config-tested.
+#[test]
+fn test_kimi_vl_wrapper_config_parsing() {
+    let Some(path) = model_dir("kimi-vl-a3b-instruct") else {
+        return;
+    };
+    let loader =
+        llama_rs::safetensors::SafeTensorsLoader::load(std::path::Path::new(&path)).unwrap();
+    let config = loader.config();
+
+    assert_eq!(config.num_layers, 27);
+    assert_eq!(config.mla.kv_lora_rank, 512);
+    assert_eq!(
+        config.deepseek_moe.topk_method,
+        llama_rs::model::TopkMethod::NoauxTc
+    );
+    // Wrapped tensor names must resolve through the language_model. prefix.
+    assert!(
+        loader
+            .try_load_tensor("blk.0.attn_kv_a_norm.weight")
+            .is_some()
+    );
+    assert!(loader.try_load_tensor("blk.1.ffn_expert_bias").is_some());
+}
+
+/// Kimi wrapper E2E gate: coherent greedy answer from the wrapped text
+/// backbone (vision tower present in the checkpoint but untouched).
+#[test]
+fn test_kimi_vl_greedy_decode() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = model_dir("kimi-vl-a3b-instruct") else {
+        return;
+    };
+    let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: 32,
+        max_context_len: Some(256),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = engine
+        .generate("What is the capital of France? Answer in one sentence.", 32)
+        .unwrap();
+    eprintln!("generated: {out:?}");
+    assert!(
+        out.to_lowercase().contains("paris"),
+        "Kimi-VL should answer Paris: {out:?}"
+    );
+}
