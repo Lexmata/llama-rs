@@ -164,8 +164,16 @@ impl ModelLoader {
             .unwrap_or(1e-5);
 
         // Parse RoPE configuration
-        let freq_base = get_f32_or(&format!("{}.rope.freq_base", arch), 10000.0);
+        let mut freq_base = get_f32_or(&format!("{}.rope.freq_base", arch), 10000.0);
         let freq_scale = get_f32_or(&format!("{}.rope.scale_linear", arch), 1.0);
+
+        // Hunyuan NTK-alpha RoPE rescale (v1 dense/MoE only — Hy3 uses plain RoPE).
+        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
+            let alpha = get_f32_or(&format!("{}.rope.scaling.alpha", arch), 1.0);
+            if alpha != 1.0 {
+                freq_base = hunyuan_ntk_alpha_freq_base(freq_base, alpha, head_dim);
+            }
+        }
 
         // Determine RoPE type based on architecture
         // NeoX-style RoPE pairs (x[i], x[i+d/2]) — most modern architectures.
@@ -469,6 +477,18 @@ impl ModelLoader {
                     config.num_layers,
                     shared_layers,
                     config.attention_layer_configs.as_ref().unwrap(),
+                ));
+            }
+        }
+
+        // Hunyuan CLA: cross-layer KV sharing (v1 dense/MoE only).
+        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
+            let cla_share_factor =
+                get_u32(&format!("{}.attention.cla_share_factor", arch)).unwrap_or(1) as usize;
+            if cla_share_factor > 1 {
+                config.kv_source_layer = Some(ModelConfig::build_cla_kv_source_mapping(
+                    config.num_layers,
+                    cla_share_factor,
                 ));
             }
         }
@@ -877,6 +897,15 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
     )
 }
 
+/// Hunyuan's "dynamic" RoPE scaling is NTK-alpha rescaling of the RoPE base,
+/// NOT YaRN despite the shared config field names (`beta_fast`/`beta_slow`/
+/// `mscale` are present in Hunyuan's config.json but unused by its
+/// `HunYuanDynamicNTKAlphaRotaryEmbedding` — confirmed against the actual
+/// modeling source). `alpha == 1.0` is a no-op.
+fn hunyuan_ntk_alpha_freq_base(base: f32, alpha: f32, head_dim: usize) -> f32 {
+    base * alpha.powf(head_dim as f32 / (head_dim as f32 - 2.0))
+}
+
 /// Load a single transformer layer from any [`ModelSource`].
 fn load_transformer_layer(
     source: &dyn ModelSource,
@@ -1236,6 +1265,11 @@ fn load_full_attention(
     // Qwen3Next/Qwen35Moe use [nope | rope] layout; all others use [rope | nope]
     if matches!(arch, Architecture::Qwen3Next | Architecture::Qwen35Moe) {
         attention.set_rope_partial_at_end(true);
+    }
+
+    // Hunyuan applies per-head QK-norm AFTER RoPE (Qwen3-style is before).
+    if matches!(arch, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
+        attention.set_qk_norm_after_rope(true);
     }
 
     // MRoPE sections (Qwen 3.6)
@@ -2026,6 +2060,75 @@ mod tests {
             "V projection must alias K projection when attn_v is absent"
         );
         assert_eq!(attn.wv.out_features, kv_heads * kl);
+    }
+
+    #[test]
+    fn hunyuan_ntk_alpha_rescale_matches_dynamic_ntk_formula() {
+        // Hunyuan-7B: rope_theta=10000, alpha=1000, head_dim=128.
+        // base = base * alpha^(dim / (dim - 2))
+        let rescaled = hunyuan_ntk_alpha_freq_base(10000.0, 1000.0, 128);
+        let expected = 10000.0_f32 * 1000.0_f32.powf(128.0 / 126.0);
+        assert!(
+            (rescaled - expected).abs() < 1.0,
+            "got {rescaled}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn hunyuan_ntk_alpha_rescale_is_noop_at_alpha_one() {
+        assert_eq!(hunyuan_ntk_alpha_freq_base(10000.0, 1.0, 128), 10000.0);
+    }
+
+    #[test]
+    fn test_load_full_attention_sets_qk_norm_after_rope_for_hunyuan() {
+        let hidden = 64usize;
+        let num_heads = 4usize;
+        let kv_heads = 4usize;
+        let head_dim = 16usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.attn_q.weight".to_string(),
+            Tensor::zeros(vec![hidden, num_heads * head_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.attn_k.weight".to_string(),
+            Tensor::zeros(vec![hidden, kv_heads * head_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.attn_v.weight".to_string(),
+            Tensor::zeros(vec![hidden, kv_heads * head_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.attn_output.weight".to_string(),
+            Tensor::zeros(vec![num_heads * head_dim, hidden], DType::F32),
+        );
+
+        let mut config = ModelConfig::default();
+        config.num_heads = num_heads;
+        config.num_kv_heads = kv_heads;
+        config.head_dim = head_dim;
+        config.key_length = head_dim;
+        config.value_length = head_dim;
+        config.hidden_size = hidden;
+
+        let source = MockSource {
+            tensors,
+            config,
+            arch: Architecture::HunyuanDense,
+        };
+
+        let attn = load_full_attention(
+            &source,
+            0,
+            source.tensors.get("blk.0.attn_q.weight").unwrap().clone(),
+        )
+        .unwrap();
+
+        assert!(
+            attn.qk_norm_after_rope,
+            "HunyuanDense must set qk_norm_after_rope"
+        );
     }
 
     #[test]
