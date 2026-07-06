@@ -3,6 +3,14 @@
 use crate::model::Architecture;
 use std::collections::HashMap;
 
+/// True if `internal_name` is one of the batched MoE expert tensors that
+/// many HF tensors collapse into. Used to skip the reverse-mapping entry.
+fn is_batched_expert_internal(internal_name: &str) -> bool {
+    internal_name.ends_with(".ffn_gate_exps.weight")
+        || internal_name.ends_with(".ffn_up_exps.weight")
+        || internal_name.ends_with(".ffn_down_exps.weight")
+}
+
 /// Bidirectional mapper between HuggingFace and internal tensor names.
 pub struct TensorNameMapper {
     /// HuggingFace name → internal name
@@ -21,8 +29,26 @@ impl TensorNameMapper {
         let mut internal_to_hf = HashMap::new();
 
         let is_gemma = architecture.is_gemma();
+        // MLA family (DeepSeek V2/V3 + Kimi K2) all share the same MLA tensor
+        // naming, expert batching, and shared-expert layout.
+        let is_deepseek = architecture.uses_mla();
 
         for hf_name in hf_names {
+            // Try DeepSeek-specific patterns first (V2/V3 only)
+            if is_deepseek && let Some(internal) = Self::map_deepseek_expert(hf_name) {
+                hf_to_internal.insert(hf_name.clone(), internal.clone());
+                // Per-expert tensors all collapse to the same batched internal
+                // name (blk.L.ffn_*_exps.weight), so the reverse direction is
+                // ambiguous and the loader builds those tensors directly. All
+                // other DeepSeek mappings (MLA projections, router, shared
+                // experts) are 1:1 and need a reverse entry.
+                if !is_batched_expert_internal(&internal) {
+                    internal_to_hf.insert(internal, hf_name.clone());
+                }
+                continue;
+            }
+
+            // Standard mapping for non-expert tensors
             if let Some(internal) = Self::map_hf_to_internal(hf_name, is_gemma) {
                 hf_to_internal.insert(hf_name.clone(), internal.clone());
                 internal_to_hf.insert(internal, hf_name.clone());
@@ -60,6 +86,8 @@ impl TensorNameMapper {
         // standard models use "model." prefix.
         let normalized = hf_name
             .strip_prefix("model.language_model.")
+            // Kimi-VL / Kimi-K2.5 wrap the text backbone the other way round.
+            .or_else(|| hf_name.strip_prefix("language_model.model."))
             .or_else(|| hf_name.strip_prefix("model."))
             .unwrap_or(hf_name);
 
@@ -80,8 +108,8 @@ impl TensorNameMapper {
             _ => {}
         }
 
-        // Top-level lm_head (no prefix stripping needed)
-        if hf_name == "lm_head.weight" {
+        // Top-level lm_head (also under the Kimi language_model wrapper)
+        if hf_name == "lm_head.weight" || hf_name == "language_model.lm_head.weight" {
             return Some("output.weight".into());
         }
 
@@ -142,6 +170,95 @@ impl TensorNameMapper {
 
         None
     }
+
+    /// Handle DeepSeek V2/V3 expert batching.
+    ///
+    /// HuggingFace stores each expert as a separate tensor:
+    ///   layers.{L}.mlp.experts.{E}.gate_proj.weight
+    ///   layers.{L}.mlp.experts.{E}.up_proj.weight
+    ///   layers.{L}.mlp.experts.{E}.down_proj.weight
+    ///
+    /// Internal format batches all experts into a single 3D tensor:
+    ///   blk.{L}.ffn_gate_exps.weight  [n_experts, intermediate_size, hidden_size]
+    ///   blk.{L}.ffn_up_exps.weight    [n_experts, intermediate_size, hidden_size]
+    ///   blk.{L}.ffn_down_exps.weight  [n_experts, hidden_size, intermediate_size]
+    ///
+    /// The loader will collect all expert tensors for a given layer/projection,
+    /// concatenate them along the expert dimension, and store as the batched tensor.
+    pub fn map_deepseek_expert(hf_name: &str) -> Option<String> {
+        // Strip wrapper prefixes ("model.", Kimi's "language_model.model.").
+        let normalized = hf_name
+            .strip_prefix("language_model.model.")
+            .or_else(|| hf_name.strip_prefix("model."))
+            .unwrap_or(hf_name);
+
+        // Pattern: layers.{L}.mlp.experts.{E}.{gate|up|down}_proj.weight
+        if let Some(rest) = normalized.strip_prefix("layers.") {
+            let dot_pos = rest.find('.')?;
+            let layer_num: usize = rest[..dot_pos].parse().ok()?;
+            let suffix = &rest[dot_pos + 1..];
+
+            if let Some(expert_suffix) = suffix.strip_prefix("mlp.experts.") {
+                let dot_pos = expert_suffix.find('.')?;
+                let _expert_num: usize = expert_suffix[..dot_pos].parse().ok()?;
+                let proj_name = &expert_suffix[dot_pos + 1..];
+
+                let internal_suffix = match proj_name {
+                    "gate_proj.weight" => "ffn_gate_exps.weight",
+                    "up_proj.weight" => "ffn_up_exps.weight",
+                    "down_proj.weight" => "ffn_down_exps.weight",
+                    _ => return None,
+                };
+
+                return Some(format!("blk.{}.{}", layer_num, internal_suffix));
+            }
+
+            // DeepSeek V2/V3 MLA projections
+            match suffix {
+                "self_attn.q_a_proj.weight" => {
+                    return Some(format!("blk.{}.attn_q_a_proj.weight", layer_num));
+                }
+                "self_attn.q_a_layernorm.weight" => {
+                    return Some(format!("blk.{}.attn_q_a_norm.weight", layer_num));
+                }
+                "self_attn.q_b_proj.weight" => {
+                    return Some(format!("blk.{}.attn_q_b_proj.weight", layer_num));
+                }
+                "self_attn.kv_a_proj_with_mqa.weight" => {
+                    return Some(format!("blk.{}.attn_kv_a_proj_with_mqa.weight", layer_num));
+                }
+                "self_attn.kv_a_layernorm.weight" => {
+                    return Some(format!("blk.{}.attn_kv_a_norm.weight", layer_num));
+                }
+                "self_attn.kv_b_proj.weight" => {
+                    return Some(format!("blk.{}.attn_kv_b_proj.weight", layer_num));
+                }
+                "self_attn.o_proj.weight" => {
+                    return Some(format!("blk.{}.attn_output.weight", layer_num));
+                }
+
+                // DeepSeek MoE router and shared experts
+                "mlp.gate.weight" => return Some(format!("blk.{}.ffn_gate.weight", layer_num)),
+                // V3 / Kimi K2 noaux_tc routing bias
+                "mlp.gate.e_score_correction_bias" => {
+                    return Some(format!("blk.{}.ffn_expert_bias", layer_num));
+                }
+                "mlp.shared_experts.gate_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_shared_gate.weight", layer_num));
+                }
+                "mlp.shared_experts.up_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_shared_up.weight", layer_num));
+                }
+                "mlp.shared_experts.down_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_shared_down.weight", layer_num));
+                }
+
+                _ => {}
+            }
+        }
+
+        None
+    }
 }
 
 #[cfg(test)]
@@ -151,6 +268,52 @@ mod tests {
     fn make_mapper(names: &[&str], arch: Architecture) -> TensorNameMapper {
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         TensorNameMapper::from_tensor_names(&names, arch)
+    }
+
+    /// Kimi-VL / Kimi-K2.5 wrap the DeepSeek backbone under a
+    /// "language_model." prefix (note: opposite order from Gemma 4's
+    /// "model.language_model."). Vision-tower tensors are simply unmapped.
+    #[test]
+    fn test_kimi_language_model_prefix() {
+        let names = vec![
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.norm.weight",
+            "language_model.lm_head.weight",
+            "language_model.model.layers.0.self_attn.kv_a_layernorm.weight",
+            "language_model.model.layers.0.mlp.gate.e_score_correction_bias",
+            "vision_tower.encoder.blocks.0.mlp.fc0.weight",
+        ];
+        let m = make_mapper(&names, Architecture::KimiK2);
+        assert_eq!(
+            m.to_hf("token_embd.weight"),
+            Some("language_model.model.embed_tokens.weight")
+        );
+        assert_eq!(
+            m.to_hf("output_norm.weight"),
+            Some("language_model.model.norm.weight")
+        );
+        assert_eq!(
+            m.to_hf("output.weight"),
+            Some("language_model.lm_head.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.attn_kv_a_norm.weight"),
+            Some("language_model.model.layers.0.self_attn.kv_a_layernorm.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.ffn_expert_bias"),
+            Some("language_model.model.layers.0.mlp.gate.e_score_correction_bias")
+        );
+    }
+
+    #[test]
+    fn test_deepseek_v3_expert_bias_mapping() {
+        let names = vec!["model.layers.1.mlp.gate.e_score_correction_bias"];
+        let m = make_mapper(&names, Architecture::DeepSeekV3);
+        assert_eq!(
+            m.to_hf("blk.1.ffn_expert_bias"),
+            Some("model.layers.1.mlp.gate.e_score_correction_bias")
+        );
     }
 
     #[test]
@@ -358,6 +521,115 @@ mod tests {
             gemma.to_internal("model.layers.0.post_attention_layernorm.weight"),
             Some("blk.0.post_attention_norm.weight")
         );
+    }
+
+    #[test]
+    fn test_deepseek_mla_tensor_mapping() {
+        let names = vec![
+            "model.embed_tokens.weight",
+            "model.norm.weight",
+            "lm_head.weight",
+            // MLA projections (V3/Kimi K2: full Q-LoRA path)
+            "model.layers.0.self_attn.q_a_proj.weight",
+            "model.layers.0.self_attn.q_a_layernorm.weight",
+            "model.layers.0.self_attn.q_b_proj.weight",
+            "model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
+            "model.layers.0.self_attn.kv_a_layernorm.weight",
+            "model.layers.0.self_attn.kv_b_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            // Dense FFN on first layer (first_k_dense_replace=1)
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.post_attention_layernorm.weight",
+            // MoE FFN on layer 1
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.experts.0.gate_proj.weight",
+            "model.layers.1.mlp.experts.0.up_proj.weight",
+            "model.layers.1.mlp.experts.0.down_proj.weight",
+            "model.layers.1.mlp.experts.63.gate_proj.weight",
+            "model.layers.1.mlp.shared_experts.gate_proj.weight",
+            "model.layers.1.mlp.shared_experts.up_proj.weight",
+            "model.layers.1.mlp.shared_experts.down_proj.weight",
+        ];
+        let m = make_mapper(&names, Architecture::DeepSeekV2);
+
+        // MLA projections
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_a_proj.weight"),
+            Some("blk.0.attn_q_a_proj.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_a_layernorm.weight"),
+            Some("blk.0.attn_q_a_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_b_proj.weight"),
+            Some("blk.0.attn_q_b_proj.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
+            Some("blk.0.attn_kv_a_proj_with_mqa.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.kv_a_layernorm.weight"),
+            Some("blk.0.attn_kv_a_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.kv_b_proj.weight"),
+            Some("blk.0.attn_kv_b_proj.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.o_proj.weight"),
+            Some("blk.0.attn_output.weight")
+        );
+
+        // Dense FFN on layer 0
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.gate_proj.weight"),
+            Some("blk.0.ffn_gate.weight")
+        );
+
+        // MoE on layer 1: experts batch into one internal tensor (no reverse mapping)
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.experts.0.gate_proj.weight"),
+            Some("blk.1.ffn_gate_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.experts.63.gate_proj.weight"),
+            Some("blk.1.ffn_gate_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.experts.0.down_proj.weight"),
+            Some("blk.1.ffn_down_exps.weight")
+        );
+
+        // Router and shared experts
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.gate.weight"),
+            Some("blk.1.ffn_gate.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.shared_experts.gate_proj.weight"),
+            Some("blk.1.ffn_shared_gate.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.shared_experts.down_proj.weight"),
+            Some("blk.1.ffn_shared_down.weight")
+        );
+
+        // Reverse lookups for non-batched MLA tensors should work
+        assert_eq!(
+            m.to_hf("blk.0.attn_q_a_proj.weight"),
+            Some("model.layers.0.self_attn.q_a_proj.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.attn_kv_b_proj.weight"),
+            Some("model.layers.0.self_attn.kv_b_proj.weight")
+        );
+        // Batched expert tensors are loaded by the SafeTensorsLoader, not via to_hf
+        assert_eq!(m.to_hf("blk.1.ffn_gate_exps.weight"), None);
     }
 
     #[test]

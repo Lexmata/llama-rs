@@ -12,6 +12,8 @@ mod architecture;
 pub mod bert;
 pub mod cache;
 mod config;
+pub mod deepseek;
+pub mod deepseek_moe;
 pub mod deltanet;
 pub mod embeddings;
 mod error;
@@ -24,8 +26,10 @@ mod loader;
 pub mod lora;
 pub mod mamba;
 pub mod mamba2;
+pub mod mla;
 pub mod moe;
 pub mod paged;
+pub mod rope_yarn;
 pub mod speculative;
 pub mod turboquant;
 
@@ -35,8 +39,8 @@ pub use cache::{
     CachedPrefix, PrefixId, PrefixSharing, PromptCache, PromptCacheConfig, PromptCacheStats,
 };
 pub use config::{
-    ActivationType, AttentionLayerConfig, AttentionLayerType, ModelConfig, RopeConfig,
-    RopeScalingType, RopeType,
+    ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, MlaConfig,
+    ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod,
 };
 pub use deltanet::{
     DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
@@ -308,6 +312,9 @@ pub struct InferenceContext {
     pub recurrent_state: Option<RecurrentState>,
     /// Optional TurboQuant-compressed KV cache (replaces f32 cache for attention)
     pub tq_cache: Option<TurboQuantKVCache>,
+    /// MLA KV cache for DeepSeek-family models (K/V head dims differ, so the
+    /// standard `KVCache` cannot hold them). `None` for non-MLA models.
+    pub mla_cache: Option<deepseek::MlaKvCache>,
 }
 
 fn build_kv_cache(config: &ModelConfig) -> KVCache {
@@ -336,6 +343,7 @@ impl InferenceContext {
             position: 0,
             recurrent_state: None,
             tq_cache: None,
+            mla_cache: None,
         }
     }
 
@@ -361,6 +369,7 @@ impl InferenceContext {
             position: 0,
             recurrent_state: None,
             tq_cache,
+            mla_cache: None,
         }
     }
 
@@ -378,6 +387,7 @@ impl InferenceContext {
             position: 0,
             recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),
             tq_cache: None,
+            mla_cache: None,
         }
     }
 
@@ -390,6 +400,9 @@ impl InferenceContext {
         }
         if let Some(ref mut tq) = self.tq_cache {
             tq.reset();
+        }
+        if let Some(ref mut mla) = self.mla_cache {
+            mla.reset();
         }
     }
 

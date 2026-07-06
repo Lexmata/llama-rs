@@ -1,6 +1,6 @@
 [package]
 name = "llama-rs"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Lexmata LLC <jquinn@lexmata.ai>"]
@@ -101,6 +101,7 @@ tonic-prost = { version = "0.14", optional = true }
 
 # Council: SSE byte stream parsing
 bytes = { version = "1.11", optional = true }
+fancy-regex = "0.18.0"
 
 [build-dependencies]
 prost-build = "0.14"

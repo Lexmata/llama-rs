@@ -60,6 +60,12 @@ pub enum Architecture {
     Yi,
     DeepSeek,
     DeepSeekV2,
+    /// DeepSeek-V3 / DeepSeek-R1 — adds Q-LoRA, sigmoid scoring + noaux_tc routing,
+    /// shared-expert gate, routed_scaling_factor.
+    DeepSeekV3,
+    /// Moonshot Kimi K2 family (K2 / K2.5 / K2.6) — DeepSeek V3 backbone with
+    /// a Kimi-specific tokenizer and (optional) MoonViT vision wrapper.
+    KimiK2,
     CodeLlama,
     Orion,
     Olmo,
@@ -202,7 +208,10 @@ impl Architecture {
             "internlm2" => Self::InternLM2,
             "yi" => Self::Yi,
             "deepseek" => Self::DeepSeek,
-            "deepseek2" | "deepseekv2" => Self::DeepSeekV2,
+            "deepseek2" | "deepseekv2" | "deepseek_v2" => Self::DeepSeekV2,
+            "deepseek3" | "deepseekv3" | "deepseek_v3" => Self::DeepSeekV3,
+            "kimi_k2" | "kimi-k2" | "kimi_k25" | "kimi-k25" | "kimi_k26" | "kimi-k26"
+            | "kimi_vl" => Self::KimiK2,
             "codellama" | "code-llama" => Self::CodeLlama,
             "orion" => Self::Orion,
             "olmo" => Self::Olmo,
@@ -341,7 +350,9 @@ impl Architecture {
             Self::InternLM2 => "internlm2",
             Self::Yi => "yi",
             Self::DeepSeek => "deepseek",
-            Self::DeepSeekV2 => "deepseekv2",
+            Self::DeepSeekV2 => "deepseek_v2",
+            Self::DeepSeekV3 => "deepseek_v3",
+            Self::KimiK2 => "kimi_k2",
             Self::CodeLlama => "codellama",
             Self::Orion => "orion",
             Self::Olmo => "olmo",
@@ -441,6 +452,15 @@ impl Architecture {
             && !matches!(self, Self::Unknown | Self::T5 | Self::T5Encoder)
     }
 
+    /// Whether this architecture uses Multi-head Latent Attention (MLA) —
+    /// Q/KV LoRA decomposition with split nope/rope head dims.
+    pub fn uses_mla(&self) -> bool {
+        matches!(
+            self,
+            Self::DeepSeek | Self::DeepSeekV2 | Self::DeepSeekV3 | Self::KimiK2
+        )
+    }
+
     /// Check if this architecture uses Mixture of Experts
     pub fn is_moe(&self) -> bool {
         matches!(
@@ -450,6 +470,8 @@ impl Architecture {
                 | Self::Qwen3Moe
                 | Self::Qwen3Next
                 | Self::DeepSeekV2
+                | Self::DeepSeekV3
+                | Self::KimiK2
                 | Self::Dbrx
                 | Self::PhiMoe
                 | Self::Qwen35Moe
