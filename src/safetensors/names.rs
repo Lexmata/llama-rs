@@ -133,6 +133,10 @@ impl TensorNameMapper {
                 // Attention normalization
                 "self_attn.q_norm.weight" => "attn_q_norm.weight",
                 "self_attn.k_norm.weight" => "attn_k_norm.weight",
+                // Hunyuan names its per-head QK-norm weights differently
+                // from Qwen3's q_norm/k_norm.
+                "self_attn.query_layernorm.weight" => "attn_q_norm.weight",
+                "self_attn.key_layernorm.weight" => "attn_k_norm.weight",
 
                 // MLP projections
                 "mlp.gate_proj.weight" => "ffn_gate.weight",
@@ -268,6 +272,25 @@ mod tests {
     fn make_mapper(names: &[&str], arch: Architecture) -> TensorNameMapper {
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         TensorNameMapper::from_tensor_names(&names, arch)
+    }
+
+    /// Hunyuan-Dense names its per-head QK-norm weights
+    /// `query_layernorm`/`key_layernorm`, unlike Qwen3's `q_norm`/`k_norm`.
+    #[test]
+    fn maps_hunyuan_query_key_layernorm_to_attn_qk_norm() {
+        let names = vec![
+            "model.layers.0.self_attn.query_layernorm.weight",
+            "model.layers.0.self_attn.key_layernorm.weight",
+        ];
+        let m = make_mapper(&names, Architecture::HunyuanDense);
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.query_layernorm.weight"),
+            Some("blk.0.attn_q_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.key_layernorm.weight"),
+            Some("blk.0.attn_k_norm.weight")
+        );
     }
 
     /// Kimi-VL / Kimi-K2.5 wrap the DeepSeek backbone under a
