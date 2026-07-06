@@ -142,6 +142,9 @@ pub struct ModelConfig {
     pub num_experts_per_token: usize,
     /// Expert FFN intermediate dimension (may differ from dense intermediate_size)
     pub expert_intermediate_size: usize,
+    /// DeepSeek V3 multi-token-prediction heads appended after the main
+    /// layers (0 = none). Weights live at layer index `num_layers`.
+    pub num_nextn_predict_layers: usize,
     /// Per-head key dimension (defaults to head_dim if not specified)
     pub key_length: usize,
     /// Per-head value dimension (defaults to head_dim if not specified)
@@ -206,6 +209,7 @@ impl Default for ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
             ssm_d_inner: 0,
@@ -272,6 +276,7 @@ impl ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
             ssm_d_inner: 0,
@@ -341,6 +346,7 @@ impl ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
             ssm_d_inner: 0,

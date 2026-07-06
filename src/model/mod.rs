@@ -440,6 +440,12 @@ pub trait Model: Send + Sync {
         self.config().vocab_size
     }
 
+    /// Downcast hook for DeepSeek-specific capabilities (MTP speculative
+    /// decoding). Default None; only DeepSeekModel overrides.
+    fn as_deepseek(&self) -> Option<&deepseek::DeepSeekModel> {
+        None
+    }
+
     /// Get maximum sequence length
     fn max_seq_len(&self) -> usize {
         self.config().max_seq_len

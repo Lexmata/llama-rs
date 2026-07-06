@@ -234,18 +234,100 @@ impl ModelLoader {
             None
         };
 
+        // DeepSeek-family GGUFs carry YaRN under rope.scaling.* with the
+        // mscale folded into yarn_log_multiplier (= 0.1 * mscale; our
+        // yarn_get_mscale computes 0.1 * mscale * ln(factor) + 1).
+        let (scaling_type, freq_scale, rope_original_max) = if architecture.uses_mla()
+            && gguf.data.get_string(&format!("{}.rope.scaling.type", arch)) == Some("yarn")
+        {
+            (
+                RopeScalingType::Yarn,
+                get_f32_or(&format!("{}.rope.scaling.factor", arch), 1.0),
+                get_u32(&format!("{}.rope.scaling.original_context_length", arch))
+                    .map(|v| v as usize)
+                    .unwrap_or(max_seq_len),
+            )
+        } else {
+            (RopeScalingType::None, freq_scale, max_seq_len)
+        };
+        let yarn_mscale =
+            get_f32_or(&format!("{}.rope.scaling.yarn_log_multiplier", arch), 0.1) / 0.1;
+
         let rope_config = RopeConfig {
             freq_base,
             freq_scale,
             n_dims: rope_n_dims,
-            scaling_type: RopeScalingType::None,
-            original_max_position_embeddings: max_seq_len,
+            scaling_type,
+            original_max_position_embeddings: rope_original_max,
             rope_type,
             mrope_sections,
             yarn_beta_fast: 32.0,
             yarn_beta_slow: 1.0,
-            yarn_mscale: 1.0,
-            yarn_mscale_all_dim: 1.0,
+            yarn_mscale,
+            yarn_mscale_all_dim: yarn_mscale,
+        };
+
+        // DeepSeek family (MLA + DeepSeek MoE) metadata. Keys pinned by
+        // inspecting mradermacher/DeepSeek-V2-Lite-GGUF: qk_nope is
+        // key_length minus the rope dimension count; expert_weights_scale is
+        // the routed scaling factor; leading_dense_block_count is
+        // first_k_dense_replace. V2 GGUFs carry no scoring/topk keys
+        // (softmax + greedy are the V2 semantics); V3 GGUF gating keys get
+        // added when we can inspect one.
+        let (mla, deepseek_moe) = if architecture.uses_mla() {
+            let kv_lora_rank =
+                get_u32(&format!("{}.attention.kv_lora_rank", arch)).unwrap_or(0) as usize;
+            let key_length_mla =
+                get_u32(&format!("{}.attention.key_length", arch)).unwrap_or(0) as usize;
+            let qk_rope = get_u32(&format!("{}.rope.dimension_count", arch)).unwrap_or(0) as usize;
+            let mla = crate::model::MlaConfig {
+                q_lora_rank: get_u32(&format!("{}.attention.q_lora_rank", arch))
+                    .ok()
+                    .map(|v| v as usize),
+                kv_lora_rank,
+                qk_nope_head_dim: key_length_mla.saturating_sub(qk_rope),
+                qk_rope_head_dim: qk_rope,
+                v_head_dim: get_u32(&format!("{}.attention.value_length", arch)).unwrap_or(0)
+                    as usize,
+            };
+            let norm_topk = gguf
+                .data
+                .get_bool(&format!("{}.expert_weights_norm", arch))
+                .unwrap_or(false);
+            // expert_gating_func: 2 = sigmoid (V3 family, pinned from a real
+            // GigaChat3 V3 GGUF), absent/other = softmax (V2). V3's sigmoid
+            // always pairs with noaux_tc selection (the exp_probs_b bias).
+            let (scoring_func, topk_method) =
+                if get_u32(&format!("{}.expert_gating_func", arch)).unwrap_or(1) == 2 {
+                    (
+                        crate::model::ScoringFunc::Sigmoid,
+                        crate::model::TopkMethod::NoauxTc,
+                    )
+                } else {
+                    (
+                        crate::model::ScoringFunc::Softmax,
+                        crate::model::TopkMethod::Greedy,
+                    )
+                };
+            let deepseek_moe = crate::model::DeepSeekMoeConfig {
+                n_shared_experts: get_u32(&format!("{}.expert_shared_count", arch)).unwrap_or(0)
+                    as usize,
+                first_k_dense_replace: get_u32(&format!("{}.leading_dense_block_count", arch))
+                    .unwrap_or(0) as usize,
+                moe_layer_freq: 1,
+                routed_scaling_factor: get_f32_or(&format!("{}.expert_weights_scale", arch), 1.0),
+                scoring_func,
+                topk_method,
+                norm_topk_prob: norm_topk,
+                n_group: 1,
+                topk_group: 1,
+            };
+            (mla, deepseek_moe)
+        } else {
+            (
+                crate::model::MlaConfig::default(),
+                crate::model::DeepSeekMoeConfig::default(),
+            )
         };
 
         // Architecture-specific configuration
@@ -358,8 +440,9 @@ impl ModelLoader {
             has_ffn_gate,
             attention_layer_configs: None,
             kv_source_layer: None,
-            mla: crate::model::MlaConfig::default(),
-            deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
+            mla,
+            deepseek_moe,
+            num_nextn_predict_layers: 0,
         };
 
         // Gemma 4: heterogeneous attention layers.

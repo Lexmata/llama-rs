@@ -82,6 +82,99 @@ impl MlaKvCache {
     }
 }
 
+/// DeepSeek V3 multi-token-prediction head: predicts token t+2 from the
+/// main model's final hidden state at t and the embedding of token t+1
+/// (paper: h' = Block(eh_proj([enorm(emb(t+1)); hnorm(h_t)])), logits =
+/// head(head_norm(h'))). Concat order of the two normalized halves is a
+/// checkpoint layout convention pinned empirically via acceptance rate.
+#[derive(Debug)]
+pub struct MtpHead {
+    pub enorm: RMSNorm,
+    pub hnorm: RMSNorm,
+    pub eh_proj: Linear,
+    /// MTP's own embedding table copy, F32 `[vocab, hidden]`.
+    pub token_embd: Tensor,
+    pub block: DeepSeekLayer,
+    pub head_norm: RMSNorm,
+    pub head: Linear,
+}
+
+/// Counters from an MTP-speculative generation run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MtpStats {
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
+impl MtpHead {
+    /// One draft step. `hidden` is the main model's final hidden state (pre
+    /// output-norm) at the position of `token`; the head runs its own block
+    /// against its private single-layer cache at `position`.
+    /// Returns (logits, mtp_hidden).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward(
+        &self,
+        hidden: &Tensor,
+        token: u32,
+        cache: &mut MlaKvCache,
+        position: usize,
+        backend: &dyn Backend,
+        hidden_size: usize,
+        norm_eps: f32,
+    ) -> ModelResult<(Tensor, Tensor)> {
+        let emb_table = self.token_embd.as_f32()?;
+        let src = token as usize * hidden_size;
+        if src + hidden_size > emb_table.len() {
+            return Err(ModelError::ConfigError(format!(
+                "MTP embed: token {token} out of range"
+            )));
+        }
+        let emb = Tensor::from_f32(&emb_table[src..src + hidden_size], vec![hidden_size])?;
+
+        let mut e_n = Tensor::zeros(vec![hidden_size], DType::F32);
+        self.enorm
+            .forward(&emb, &mut e_n, backend)
+            .map_err(ModelError::Backend)?;
+        let mut h_n = Tensor::zeros(vec![hidden_size], DType::F32);
+        self.hnorm
+            .forward(hidden, &mut h_n, backend)
+            .map_err(ModelError::Backend)?;
+
+        // Fuse: eh_proj([enorm(emb) | hnorm(h)]).
+        let mut fused_in = vec![0.0f32; 2 * hidden_size];
+        fused_in[..hidden_size].copy_from_slice(e_n.as_f32()?);
+        fused_in[hidden_size..].copy_from_slice(h_n.as_f32()?);
+        let fused_t = Tensor::from_f32(&fused_in, vec![2 * hidden_size])?;
+        let mut x = Tensor::zeros(vec![hidden_size], DType::F32);
+        self.eh_proj
+            .forward(&fused_t, &mut x, backend)
+            .map_err(ModelError::Backend)?;
+
+        forward_deepseek_layer(
+            &self.block,
+            &mut x,
+            &mut cache.k_cache[0],
+            &mut cache.v_cache[0],
+            position,
+            backend,
+            hidden_size,
+            norm_eps,
+        )?;
+
+        let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
+        self.head_norm
+            .forward(&x, &mut normed, backend)
+            .map_err(ModelError::Backend)?;
+        let vocab = self.head.out_features;
+        let mut logits = Tensor::zeros(vec![vocab], DType::F32);
+        self.head
+            .forward(&normed, &mut logits, backend)
+            .map_err(ModelError::Backend)?;
+
+        Ok((logits, x))
+    }
+}
+
 /// Full DeepSeek V2/V3 / Kimi K2 model.
 pub struct DeepSeekModel {
     config: ModelConfig,
@@ -90,6 +183,7 @@ pub struct DeepSeekModel {
     layers: Vec<DeepSeekLayer>,
     output_norm: RMSNorm,
     lm_head: Linear,
+    mtp: Option<MtpHead>,
 }
 
 impl std::fmt::Debug for DeepSeekModel {
@@ -113,6 +207,7 @@ impl DeepSeekModel {
         layers: Vec<DeepSeekLayer>,
         output_norm: RMSNorm,
         lm_head: Linear,
+        mtp: Option<MtpHead>,
     ) -> ModelResult<Self> {
         if !architecture.uses_mla() {
             return Err(ModelError::ConfigError(format!(
@@ -147,7 +242,24 @@ impl DeepSeekModel {
             layers,
             output_norm,
             lm_head,
+            mtp,
         })
+    }
+
+    /// Whether this model carries a loaded MTP head.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Output projection (for GPU weight upload).
+    pub fn lm_head(&self) -> &Linear {
+        &self.lm_head
+    }
+
+    /// Test-only: consume the model and take its layers.
+    #[cfg(test)]
+    pub(crate) fn into_layers_for_test(self) -> Vec<DeepSeekLayer> {
+        self.layers
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -208,9 +320,34 @@ impl DeepSeekModel {
         position: usize,
         backend: &dyn Backend,
     ) -> ModelResult<()> {
-        let layer = &self.layers[layer_idx];
-        let hidden_size = self.config.hidden_size;
+        forward_deepseek_layer(
+            &self.layers[layer_idx],
+            hidden,
+            &mut cache.k_cache[layer_idx],
+            &mut cache.v_cache[layer_idx],
+            position,
+            backend,
+            self.config.hidden_size,
+            self.config.norm_eps,
+        )
+    }
+}
 
+/// One transformer block forward with residuals, against explicit K/V cache
+/// tensors (shared by the main stack and the MTP head, which carries its own
+/// single-layer cache).
+#[allow(clippy::too_many_arguments)]
+fn forward_deepseek_layer(
+    layer: &DeepSeekLayer,
+    hidden: &mut Tensor,
+    k_cache: &mut Tensor,
+    v_cache: &mut Tensor,
+    position: usize,
+    backend: &dyn Backend,
+    hidden_size: usize,
+    norm_eps: f32,
+) -> ModelResult<()> {
+    {
         // ---- Attention block: norm -> MLA -> residual ----
         let mut h_norm = Tensor::zeros(vec![hidden_size], DType::F32);
         layer
@@ -222,11 +359,11 @@ impl DeepSeekModel {
         layer.mla.forward(
             &h_norm,
             &mut attn_out,
-            &mut cache.k_cache[layer_idx],
-            &mut cache.v_cache[layer_idx],
+            k_cache,
+            v_cache,
             position,
             backend,
-            self.config.norm_eps,
+            norm_eps,
         )?;
 
         {
@@ -261,8 +398,153 @@ impl DeepSeekModel {
                 *h += f;
             }
         }
+    }
+    Ok(())
+}
 
-        Ok(())
+impl DeepSeekModel {
+    /// Forward `tokens`, returning `(logits, hidden)` for EVERY position
+    /// (hidden pre output-norm). Used by MTP speculation, which needs
+    /// per-position verification logits and the hidden state to draft from.
+    fn forward_capture(
+        &self,
+        tokens: &[u32],
+        cache: &mut MlaKvCache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<(Tensor, Tensor)>> {
+        if cache.seq_len + tokens.len() > cache.max_seq_len {
+            return Err(ModelError::ContextLengthExceeded {
+                current: cache.seq_len + tokens.len(),
+                max: cache.max_seq_len,
+            });
+        }
+        let mut out = Vec::with_capacity(tokens.len());
+        for (offset, &token) in tokens.iter().enumerate() {
+            let position = cache.seq_len + offset;
+            let mut hidden = self.embed_token(token)?;
+            for layer_idx in 0..self.config.num_layers {
+                self.forward_layer(layer_idx, &mut hidden, cache, position, backend)?;
+            }
+            let mut normed = Tensor::zeros(vec![self.config.hidden_size], DType::F32);
+            self.output_norm
+                .forward(&hidden, &mut normed, backend)
+                .map_err(ModelError::Backend)?;
+            let logits = self.compute_logits(&normed, backend)?;
+            out.push((logits, hidden));
+        }
+        cache.seq_len += tokens.len();
+        Ok(out)
+    }
+
+    /// Greedy generation with MTP speculative decoding (draft length 1).
+    ///
+    /// Exactness property: emits the identical token sequence to plain
+    /// greedy decoding — the MTP head only proposes; every accepted token is
+    /// verified against the main model's own argmax. Returns the generated
+    /// tokens (prompt excluded) and draft/accept counters.
+    pub fn generate_mtp(
+        &self,
+        prompt: &[u32],
+        cache: &mut MlaKvCache,
+        backend: &dyn Backend,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> ModelResult<(Vec<u32>, MtpStats)> {
+        let mtp = self.mtp.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("generate_mtp requires a loaded MTP head".into())
+        })?;
+        let hidden_size = self.config.hidden_size;
+        let eps = self.config.norm_eps;
+
+        // MTP block gets its own single-layer cache, advanced in lockstep
+        // with the main cache position of the token it drafts FROM.
+        let mut mtp_cache = MlaKvCache::new(
+            1,
+            self.config.num_heads,
+            cache.max_seq_len,
+            self.config.mla.qk_head_dim(),
+            self.config.mla.v_head_dim,
+        );
+
+        let argmax = |t: &Tensor| -> ModelResult<u32> {
+            let d = t.as_f32()?;
+            Ok(d.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0))
+        };
+
+        if prompt.is_empty() {
+            return Err(ModelError::ConfigError("empty prompt".into()));
+        }
+        // Context for the sampler's repetition penalty — must mirror the
+        // plain decode path exactly or greedy outputs diverge.
+        let mut all_tokens = prompt.to_vec();
+        let steps = self.forward_capture(prompt, cache, backend)?;
+        let (last_logits, mut hidden) = steps.into_iter().last().expect("nonempty");
+        let mut next = sampler.sample(&last_logits, &all_tokens);
+
+        let mut generated = Vec::new();
+        let mut stats = MtpStats::default();
+
+        while generated.len() < max_tokens {
+            if next == eos_token {
+                generated.push(next);
+                break;
+            }
+            if cache.seq_len + 2 > cache.max_seq_len {
+                // No room to speculate; finish with plain steps.
+                let steps = self.forward_capture(&[next], cache, backend)?;
+                generated.push(next);
+                all_tokens.push(next);
+                let (l, h) = steps.into_iter().last().expect("one");
+                hidden = h;
+                next = sampler.sample(&l, &all_tokens);
+                continue;
+            }
+
+            // Draft t2 from (hidden@next's predecessor, emb(next)).
+            mtp_cache.seq_len = cache.seq_len;
+            let (draft_logits, _mtp_h) = mtp.forward(
+                &hidden,
+                next,
+                &mut mtp_cache,
+                cache.seq_len,
+                backend,
+                hidden_size,
+                eps,
+            )?;
+            let draft = argmax(&draft_logits)?;
+            stats.drafted += 1;
+
+            // One main pass over [next, draft] verifies the draft.
+            let steps = self.forward_capture(&[next, draft], cache, backend)?;
+            let mut it = steps.into_iter();
+            let (l1, _h1) = it.next().expect("two");
+            let (l2, h2) = it.next().expect("two");
+
+            generated.push(next);
+            all_tokens.push(next);
+            let verified = sampler.sample(&l1, &all_tokens);
+            if verified == draft {
+                stats.accepted += 1;
+                all_tokens.push(draft);
+                if generated.len() < max_tokens {
+                    generated.push(draft);
+                }
+                hidden = h2;
+                next = sampler.sample(&l2, &all_tokens);
+            } else {
+                // Reject: drop the speculative slot from the cache.
+                cache.seq_len -= 1;
+                hidden = _h1;
+                next = verified;
+            }
+        }
+
+        Ok((generated, stats))
     }
 }
 
@@ -301,6 +583,10 @@ impl Model for DeepSeekModel {
 
     fn architecture(&self) -> Architecture {
         self.architecture
+    }
+
+    fn as_deepseek(&self) -> Option<&DeepSeekModel> {
+        Some(self)
     }
 }
 
@@ -351,7 +637,12 @@ impl DeepSeekModel {
 /// (F32 / BF16 / F16). The bytes of each PyTorch row-major `[out, in]`
 /// block are identical to GGML column-major `[in, out]`, so this is a
 /// chunked byte copy with a shape stamp.
-fn split_experts(batched: &Tensor, n_experts: usize, in_dim: usize) -> ModelResult<Vec<Tensor>> {
+fn split_experts(
+    batched: &Tensor,
+    n_experts: usize,
+    in_dim: usize,
+    name_prefix: &str,
+) -> ModelResult<Vec<Tensor>> {
     let numel = batched.numel();
     if n_experts == 0 || !numel.is_multiple_of(n_experts) {
         return Err(ModelError::ConfigError(format!(
@@ -369,17 +660,20 @@ fn split_experts(batched: &Tensor, n_experts: usize, in_dim: usize) -> ModelResu
     let per_bytes = bytes.len() / n_experts;
     bytes
         .chunks_exact(per_bytes)
-        .map(|c| {
-            Ok(Tensor::new(
-                c.to_vec(),
-                vec![in_dim, out_dim],
-                batched.dtype(),
-            )?)
+        .enumerate()
+        .map(|(e, c)| {
+            let mut t = Tensor::new(c.to_vec(), vec![in_dim, out_dim], batched.dtype())?;
+            // Named so CudaBackend's weight store can dispatch this expert's
+            // matmuls to the GPU.
+            t.set_name(format!("{name_prefix}.{e}.weight"));
+            Ok(t)
         })
         .collect()
 }
 
 /// Convert a tensor consumed as raw f32 (embedding table, router) to F32.
+/// Handles half precision directly and quantized dtypes (GGUF embeddings are
+/// typically K-quants) via the CPU dequantizer.
 fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
     let shape = t.shape().to_vec();
     let f32_data: Vec<f32> = match t.dtype() {
@@ -394,6 +688,13 @@ fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
             .chunks_exact(2)
             .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect(),
+        d if d.is_quantized() => {
+            let mut out = Tensor::zeros(vec![t.numel()], DType::F32);
+            crate::backend::cpu::CpuBackend::new()
+                .dequantize(&t, &mut out)
+                .map_err(ModelError::Backend)?;
+            return Ok(out.reshape(shape)?);
+        }
         other => {
             return Err(ModelError::ConfigError(format!(
                 "cannot convert {other:?} tensor to F32"
@@ -403,17 +704,12 @@ fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
     Ok(Tensor::from_f32(&f32_data, shape)?)
 }
 
-/// Assemble a [`DeepSeekModel`] from any [`ModelSource`].
-///
-/// Today this serves the SafeTensors path (V2-Lite / V3 / Kimi K2 tensor
-/// names via `TensorNameMapper`); the GGUF path joins once the GGUF loader
-/// parses MLA metadata into `ModelConfig`.
+/// Assemble a [`DeepSeekModel`] from any [`ModelSource`] — the SafeTensors
+/// path (HF names via `TensorNameMapper`) and the GGUF path (native names)
+/// resolve to the same internal tensor names.
 pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResult<DeepSeekModel> {
     let config = source.config().clone();
     let architecture = source.architecture();
-    let mla = config.mla;
-    let hidden = config.hidden_size;
-    let num_heads = config.num_heads;
     let eps = config.norm_eps;
 
     let rc = &config.rope_config;
@@ -430,9 +726,84 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
     // embed_token reads raw f32 rows; convert once (vocab × hidden only).
     let token_embd = tensor_to_f32(source.load_tensor("token_embd.weight")?)?;
 
-    let moe_cfg = &config.deepseek_moe;
     let mut layers = Vec::with_capacity(config.num_layers);
     for layer_idx in 0..config.num_layers {
+        layers.push(build_deepseek_layer(source, layer_idx, &config, yarn)?);
+    }
+
+    let output_norm = RMSNorm::new(source.load_tensor("output_norm.weight")?, eps)?;
+    let lm_head = Linear::new(source.load_tensor("output.weight")?, None)?;
+
+    // DeepSeek V3 MTP (nextn) head: a full extra block at layer index
+    // num_layers plus the fuse/norm/head tensors. GGUF conversions drop it,
+    // so probe by tensor presence rather than trusting the config alone.
+    let mtp = if config.num_nextn_predict_layers > 0 {
+        let idx = config.num_layers;
+        let np = format!("blk.{idx}.nextn");
+        match source.try_load_tensor(&format!("{np}.eh_proj.weight")) {
+            Some(eh_w) => {
+                if config.num_nextn_predict_layers > 1 {
+                    tracing::warn!(
+                        "model declares {} MTP heads; only the first is used",
+                        config.num_nextn_predict_layers
+                    );
+                }
+                Some(MtpHead {
+                    enorm: RMSNorm::new(source.load_tensor(&format!("{np}.enorm.weight"))?, eps)?,
+                    hnorm: RMSNorm::new(source.load_tensor(&format!("{np}.hnorm.weight"))?, eps)?,
+                    eh_proj: Linear::new(eh_w, None)?,
+                    token_embd: tensor_to_f32(
+                        source.load_tensor(&format!("{np}.token_embd.weight"))?,
+                    )?,
+                    block: build_deepseek_layer(source, idx, &config, yarn)?,
+                    head_norm: RMSNorm::new(
+                        source.load_tensor(&format!("{np}.shared_head_norm.weight"))?,
+                        eps,
+                    )?,
+                    head: Linear::new(
+                        source.load_tensor(&format!("{np}.shared_head.weight"))?,
+                        None,
+                    )?,
+                })
+            }
+            None => {
+                tracing::warn!(
+                    "config declares MTP heads but blk.{idx}.nextn tensors are absent; \
+                     continuing without MTP"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    DeepSeekModel::new(
+        config,
+        architecture,
+        token_embd,
+        layers,
+        output_norm,
+        lm_head,
+        mtp,
+    )
+}
+
+/// Build one DeepSeek transformer block from `blk.{layer_idx}.*` tensors.
+/// Used for the main stack and for the MTP head's block (which lives at
+/// layer index `num_layers`).
+fn build_deepseek_layer(
+    source: &dyn crate::model::ModelSource,
+    layer_idx: usize,
+    config: &ModelConfig,
+    yarn: crate::model::rope_yarn::YarnParams,
+) -> ModelResult<DeepSeekLayer> {
+    let eps = config.norm_eps;
+    let hidden = config.hidden_size;
+    let num_heads = config.num_heads;
+    let mla = config.mla;
+    let moe_cfg = &config.deepseek_moe;
+    {
         let p = format!("blk.{layer_idx}");
         let norm = |name: &str| -> ModelResult<RMSNorm> {
             RMSNorm::new(source.load_tensor(&format!("{p}.{name}"))?, eps)
@@ -446,12 +817,12 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
 
         // Q path: LoRA triple (V3 / Kimi K2) or direct q_proj (V2-Lite).
         let (q_proj, q_a_proj, q_a_norm, q_b_proj) =
-            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a_proj.weight")) {
+            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a.weight")) {
                 (
                     None,
                     Some(Linear::new(qa, None)?),
                     Some(norm("attn_q_a_norm.weight")?),
-                    Some(linear("attn_q_b_proj.weight")?),
+                    Some(linear("attn_q_b.weight")?),
                 )
             } else {
                 (Some(linear("attn_q.weight")?), None, None, None)
@@ -464,9 +835,9 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             q_a_proj,
             q_a_norm,
             q_b_proj,
-            linear("attn_kv_a_proj_with_mqa.weight")?,
+            linear("attn_kv_a_mqa.weight")?,
             norm("attn_kv_a_norm.weight")?,
-            linear("attn_kv_b_proj.weight")?,
+            linear("attn_kv_b.weight")?,
             linear("attn_output.weight")?,
             yarn,
         )?;
@@ -476,24 +847,24 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             && layer_idx.is_multiple_of(moe_cfg.moe_layer_freq.max(1));
         let ffn = if is_moe {
             let n_exp = config.num_experts;
-            // Router bytes are HF row-major [n_experts, hidden]; the loader's
-            // 2D transpose only swapped shape metadata, so restamp the shape.
+            // Router bytes are expert-major [n_experts, hidden] in both
+            // formats; shape metadata may say [hidden, n_experts], so restamp.
             // Routing math reads raw f32, so convert (n_experts × hidden only).
-            let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate.weight"))?)?
+            let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate_inp.weight"))?)?
                 .reshape(vec![n_exp, hidden])?;
-            let routing_bias = source.try_load_tensor(&format!("{p}.ffn_expert_bias"));
+            let routing_bias = source.try_load_tensor(&format!("{p}.exp_probs_b.bias"));
 
             let gate_b = source.load_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
             let up_b = source.load_tensor(&format!("{p}.ffn_up_exps.weight"))?;
             let down_b = source.load_tensor(&format!("{p}.ffn_down_exps.weight"))?;
-            let gates = split_experts(&gate_b, n_exp, hidden)?;
-            let ups = split_experts(&up_b, n_exp, hidden)?;
+            let gates = split_experts(&gate_b, n_exp, hidden, &format!("{p}.ffn_gate_exps"))?;
+            let ups = split_experts(&up_b, n_exp, hidden, &format!("{p}.ffn_up_exps"))?;
             // down_proj is [inter, hidden]: in_dim is the expert intermediate.
             let e_inter = gates
                 .first()
                 .map(|t| t.shape()[1])
                 .ok_or_else(|| ModelError::ConfigError("MoE layer with 0 experts".into()))?;
-            let downs = split_experts(&down_b, n_exp, e_inter)?;
+            let downs = split_experts(&down_b, n_exp, e_inter, &format!("{p}.ffn_down_exps"))?;
 
             let routed: Vec<crate::model::moe::MoeExpert> = gates
                 .into_iter()
@@ -512,9 +883,9 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             // mathematically identical since down_proj sums contributions.
             let shared = if moe_cfg.n_shared_experts > 0 {
                 vec![crate::model::moe::MoeExpert {
-                    gate_proj: source.load_tensor(&format!("{p}.ffn_shared_gate.weight"))?,
-                    up_proj: source.load_tensor(&format!("{p}.ffn_shared_up.weight"))?,
-                    down_proj: source.load_tensor(&format!("{p}.ffn_shared_down.weight"))?,
+                    gate_proj: source.load_tensor(&format!("{p}.ffn_gate_shexp.weight"))?,
+                    up_proj: source.load_tensor(&format!("{p}.ffn_up_shexp.weight"))?,
+                    down_proj: source.load_tensor(&format!("{p}.ffn_down_shexp.weight"))?,
                     use_gelu: false,
                 }]
             } else {
@@ -539,25 +910,13 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             ))
         };
 
-        layers.push(DeepSeekLayer {
+        Ok(DeepSeekLayer {
             input_layernorm,
             mla: mla_layer,
             post_attention_layernorm,
             ffn,
-        });
+        })
     }
-
-    let output_norm = RMSNorm::new(source.load_tensor("output_norm.weight")?, eps)?;
-    let lm_head = Linear::new(source.load_tensor("output.weight")?, None)?;
-
-    DeepSeekModel::new(
-        config,
-        architecture,
-        token_embd,
-        layers,
-        output_norm,
-        lm_head,
-    )
 }
 
 #[cfg(test)]
@@ -733,6 +1092,7 @@ mod tests {
             layers,
             output_norm,
             lm_head,
+            None,
         )
         .unwrap();
         (model, config)
@@ -764,6 +1124,7 @@ mod tests {
             vec![],
             output_norm,
             lm_head,
+            None,
         )
         .unwrap_err();
         match err {
@@ -820,6 +1181,122 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    /// MTP speculative decoding must emit the IDENTICAL token sequence to
+    /// plain greedy decoding — the head only proposes, the main model's
+    /// argmax always decides. Uses the tiny fixture plus a synthetic MTP
+    /// head (arbitrary weights; acceptance rate is irrelevant to exactness).
+    #[test]
+    fn test_mtp_greedy_exactness() {
+        let (model, config) = tiny_deepseek_model();
+        let backend = CpuBackend::default();
+
+        // Plain greedy reference over 6 tokens from prompt [3, 5].
+        let prompt = [3u32, 5];
+        let mut plain = Vec::new();
+        {
+            let mut cache = model.create_mla_cache();
+            let mut logits = model
+                .forward_with_mla_cache(&prompt, &mut cache, &backend)
+                .unwrap();
+            for _ in 0..6 {
+                let l = logits.as_f32().unwrap();
+                let t = l
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .unwrap()
+                    .0 as u32;
+                plain.push(t);
+                logits = model
+                    .forward_with_mla_cache(&[t], &mut cache, &backend)
+                    .unwrap();
+            }
+        }
+
+        // Same model with a synthetic MTP head bolted on.
+        let hidden = config.hidden_size;
+        let vocab = config.vocab_size;
+        let (layers_model, _) = tiny_deepseek_model();
+        let mtp_block = {
+            // Reuse the fixture's layer construction via a fresh tiny model.
+            let (m, _) = tiny_deepseek_model();
+            let mut ls = m.into_layers_for_test();
+            ls.remove(0)
+        };
+        let mtp = MtpHead {
+            enorm: const_norm(hidden, 1.0),
+            hnorm: const_norm(hidden, 1.0),
+            eh_proj: const_linear(vec![2 * hidden, hidden], 0.05),
+            token_embd: Tensor::from_f32(
+                &(0..vocab * hidden)
+                    .map(|i| (i as f32) * 0.001)
+                    .collect::<Vec<_>>(),
+                vec![vocab, hidden],
+            )
+            .unwrap(),
+            block: mtp_block,
+            head_norm: const_norm(hidden, 1.0),
+            head: const_linear(vec![hidden, vocab], 0.02),
+        };
+        let mut ls = layers_model.into_layers_for_test();
+        let token_embd = Tensor::from_f32(
+            &(0..vocab * hidden)
+                .map(|i| (i as f32) * 0.001)
+                .collect::<Vec<_>>(),
+            vec![vocab, hidden],
+        )
+        .unwrap();
+        let _ = ls.len();
+        let model2 = DeepSeekModel::new(
+            config.clone(),
+            Architecture::DeepSeekV2,
+            token_embd,
+            ls,
+            const_norm(hidden, 1.0),
+            const_linear(vec![hidden, vocab], 0.01),
+            Some(mtp),
+        )
+        .unwrap();
+
+        let mut cache = model2.create_mla_cache();
+        let mut sampler = crate::sampling::Sampler::new(
+            crate::sampling::SamplerConfig {
+                temperature: 0.0,
+                repeat_penalty: 1.0,
+                ..Default::default()
+            },
+            config.vocab_size,
+        );
+        let (mtp_tokens, stats) = model2
+            .generate_mtp(&prompt, &mut cache, &backend, 6, u32::MAX, &mut sampler)
+            .unwrap();
+
+        // model2 must equal ITS OWN plain greedy (weights match the fixture).
+        let mut plain2 = Vec::new();
+        {
+            let mut cache = model2.create_mla_cache();
+            let mut logits = model2
+                .forward_with_mla_cache(&prompt, &mut cache, &backend)
+                .unwrap();
+            for _ in 0..6 {
+                let l = logits.as_f32().unwrap();
+                let t = l
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .unwrap()
+                    .0 as u32;
+                plain2.push(t);
+                logits = model2
+                    .forward_with_mla_cache(&[t], &mut cache, &backend)
+                    .unwrap();
+            }
+        }
+        assert_eq!(mtp_tokens, plain2, "MTP must not change greedy output");
+        assert_eq!(stats.drafted, stats.drafted.max(1), "drafting happened");
+        let _ = plain;
     }
 
     /// In-memory ModelSource serving tensors under the loader's internal
@@ -895,7 +1372,7 @@ mod tests {
                 const_tensor(vec![hidden, heads * qk], 0.02),
             );
             t.insert(
-                format!("{p}.attn_kv_a_proj_with_mqa.weight"),
+                format!("{p}.attn_kv_a_mqa.weight"),
                 const_tensor(vec![hidden, mla.kv_lora_rank + mla.qk_rope_head_dim], 0.03),
             );
             t.insert(
@@ -903,7 +1380,7 @@ mod tests {
                 const_tensor(vec![mla.kv_lora_rank], 1.0),
             );
             t.insert(
-                format!("{p}.attn_kv_b_proj.weight"),
+                format!("{p}.attn_kv_b.weight"),
                 const_tensor(
                     vec![
                         mla.kv_lora_rank,
@@ -934,7 +1411,7 @@ mod tests {
                 // Router: SafeTensorsLoader transposes HF [n_exp, hidden] to
                 // [hidden, n_exp] (metadata only; bytes are row-per-expert).
                 t.insert(
-                    format!("{p}.ffn_gate.weight"),
+                    format!("{p}.ffn_gate_inp.weight"),
                     const_tensor(vec![hidden, n_exp], 0.1),
                 );
                 t.insert(

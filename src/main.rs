@@ -77,6 +77,11 @@ enum Commands {
         #[arg(long)]
         ctx_len: Option<usize>,
 
+        /// MTP speculative decoding (DeepSeek V3 models with an MTP head;
+        /// greedy sampling only)
+        #[arg(long)]
+        mtp: bool,
+
         /// Use Hailo AI accelerator for inference
         #[arg(long)]
         hailo: bool,
@@ -688,6 +693,7 @@ fn main() {
             seed,
             gpu,
             ctx_len,
+            mtp,
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
@@ -704,6 +710,7 @@ fn main() {
             config.use_gpu = gpu || config.use_gpu;
             config.tokenizer_path = tokenizer;
             config.max_context_len = ctx_len.or(config.max_context_len);
+            config.use_mtp = mtp || config.use_mtp;
             #[cfg(feature = "hailo")]
             {
                 if _hailo {
@@ -1160,12 +1167,22 @@ fn run_inference(
     let n_predict = config.max_tokens;
     let mut engine_config = config;
     engine_config.model_path = model_path.to_string();
+    let use_mtp = engine_config.use_mtp;
     let engine = Engine::load(engine_config)?;
 
     let raw_prompt = prompt.unwrap_or("Hello");
 
     print!("{}", raw_prompt);
     io::stdout().flush()?;
+
+    // MTP speculative decoding runs through the non-streaming generate()
+    // (the speculative loop verifies tokens in pairs, so per-token streaming
+    // does not apply).
+    if use_mtp {
+        let text = engine.generate(raw_prompt, n_predict)?;
+        println!("{}", text);
+        return Ok(());
+    }
 
     let mut count = 0;
     for token_result in engine.generate_streaming(raw_prompt, n_predict) {
@@ -1177,6 +1194,9 @@ fn run_inference(
 
     println!();
     eprintln!("\nGenerated {} tokens", count);
+    if let Some((hits, fallbacks)) = engine.backend().gpu_stats() {
+        eprintln!("GPU dispatch: {hits} hits, {fallbacks} cpu fallbacks");
+    }
 
     Ok(())
 }
