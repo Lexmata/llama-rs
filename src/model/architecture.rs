@@ -548,6 +548,8 @@ impl Architecture {
                 | Self::Gemma4
                 | Self::Cohere2
                 | Self::Olmo2
+                | Self::HunyuanDense
+                | Self::HunyuanMoe
         )
     }
 
@@ -767,5 +769,11 @@ mod tests {
         assert!(!arch.is_moe());
         assert!(!arch.has_combined_qkv());
         assert!(!arch.has_no_gate_ffn());
+    }
+
+    #[test]
+    fn hunyuan_variants_use_qk_norm() {
+        assert!(Architecture::HunyuanDense.uses_qk_norm());
+        assert!(Architecture::HunyuanMoe.uses_qk_norm());
     }
 }
