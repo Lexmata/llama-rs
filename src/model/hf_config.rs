@@ -32,7 +32,11 @@ where
 
     Ok(<Option<ScalarOrArray> as serde::Deserialize>::deserialize(deserializer)?.map(|v| match v {
         ScalarOrArray::Scalar(n) => n,
-        ScalarOrArray::Array(arr) => arr.first().copied().unwrap_or(0),
+        ScalarOrArray::Array(arr) => {
+            // Empty arrays aren't expected in practice (real Hunyuan
+            // configs always have >= 1 layer); 0 is a safe, inert fallback.
+            arr.first().copied().unwrap_or(0)
+        }
     }))
 }
 
@@ -200,11 +204,13 @@ pub struct HfConfig {
     #[serde(default)]
     pub num_experts: Option<usize>,
     /// Hunyuan-v1-MoE: top-k routed experts per token, per-layer array of a
-    /// uniform value in real configs.
+    /// uniform value in real configs (DeepSeek's analogous field is the
+    /// scalar `num_experts_per_tok`).
     #[serde(default)]
     pub moe_topk: Option<Vec<usize>>,
     /// Hunyuan-v1-MoE: number of shared experts, per-layer array of a
-    /// uniform value in real configs.
+    /// uniform value in real configs (DeepSeek's analogous field is the
+    /// scalar `n_shared_experts`).
     #[serde(default)]
     pub num_shared_expert: Option<Vec<usize>>,
     /// Hunyuan-v1-MoE: number of leading dense layers before MoE starts
@@ -713,6 +719,10 @@ impl HfConfig {
                 routed_scaling_factor: self.routed_scaling_factor.unwrap_or(1.0),
                 scoring_func: ScoringFunc::Softmax,
                 topk_method: TopkMethod::Greedy,
+                // Unlike DeepSeek's block above (which defaults to false),
+                // Hunyuan's real config.json omits norm_topk_prob and
+                // expects true — do not collapse these two defaults if
+                // this block is ever merged/refactored with DeepSeek's.
                 norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
                 n_group: 1,
                 topk_group: 1,
