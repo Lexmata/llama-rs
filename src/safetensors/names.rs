@@ -245,7 +245,7 @@ impl TensorNameMapper {
                 }
                 // V3 / Kimi K2 noaux_tc routing bias
                 "mlp.gate.e_score_correction_bias" => {
-                    return Some(format!("blk.{}.ffn_expert_bias", layer_num));
+                    return Some(format!("blk.{}.exp_probs_b.bias", layer_num));
                 }
                 "mlp.shared_experts.gate_proj.weight" => {
                     return Some(format!("blk.{}.ffn_gate_shexp.weight", layer_num));
@@ -305,7 +305,7 @@ mod tests {
             Some("language_model.model.layers.0.self_attn.kv_a_layernorm.weight")
         );
         assert_eq!(
-            m.to_hf("blk.0.ffn_expert_bias"),
+            m.to_hf("blk.0.exp_probs_b.bias"),
             Some("language_model.model.layers.0.mlp.gate.e_score_correction_bias")
         );
     }
@@ -315,7 +315,7 @@ mod tests {
         let names = vec!["model.layers.1.mlp.gate.e_score_correction_bias"];
         let m = make_mapper(&names, Architecture::DeepSeekV3);
         assert_eq!(
-            m.to_hf("blk.1.ffn_expert_bias"),
+            m.to_hf("blk.1.exp_probs_b.bias"),
             Some("model.layers.1.mlp.gate.e_score_correction_bias")
         );
     }

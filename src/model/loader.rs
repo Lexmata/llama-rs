@@ -294,6 +294,21 @@ impl ModelLoader {
                 .data
                 .get_bool(&format!("{}.expert_weights_norm", arch))
                 .unwrap_or(false);
+            // expert_gating_func: 2 = sigmoid (V3 family, pinned from a real
+            // GigaChat3 V3 GGUF), absent/other = softmax (V2). V3's sigmoid
+            // always pairs with noaux_tc selection (the exp_probs_b bias).
+            let (scoring_func, topk_method) =
+                if get_u32(&format!("{}.expert_gating_func", arch)).unwrap_or(1) == 2 {
+                    (
+                        crate::model::ScoringFunc::Sigmoid,
+                        crate::model::TopkMethod::NoauxTc,
+                    )
+                } else {
+                    (
+                        crate::model::ScoringFunc::Softmax,
+                        crate::model::TopkMethod::Greedy,
+                    )
+                };
             let deepseek_moe = crate::model::DeepSeekMoeConfig {
                 n_shared_experts: get_u32(&format!("{}.expert_shared_count", arch)).unwrap_or(0)
                     as usize,
@@ -301,8 +316,8 @@ impl ModelLoader {
                     .unwrap_or(0) as usize,
                 moe_layer_freq: 1,
                 routed_scaling_factor: get_f32_or(&format!("{}.expert_weights_scale", arch), 1.0),
-                scoring_func: crate::model::ScoringFunc::Softmax,
-                topk_method: crate::model::TopkMethod::Greedy,
+                scoring_func,
+                topk_method,
                 norm_topk_prob: norm_topk,
                 n_group: 1,
                 topk_group: 1,

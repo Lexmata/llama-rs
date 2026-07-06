@@ -490,7 +490,7 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             // Routing math reads raw f32, so convert (n_experts × hidden only).
             let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate_inp.weight"))?)?
                 .reshape(vec![n_exp, hidden])?;
-            let routing_bias = source.try_load_tensor(&format!("{p}.ffn_expert_bias"));
+            let routing_bias = source.try_load_tensor(&format!("{p}.exp_probs_b.bias"));
 
             let gate_b = source.load_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
             let up_b = source.load_tensor(&format!("{p}.ffn_up_exps.weight"))?;
