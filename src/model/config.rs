@@ -500,6 +500,20 @@ impl ModelConfig {
             })
             .collect()
     }
+
+    /// Build the CLA (cross-layer attention) KV-source mapping: every
+    /// `cla_share_factor`-th layer (starting at 0) owns its own KV cache
+    /// slot; the layers in between reuse the most recent owning layer's
+    /// slot instead of projecting new K/V. `cla_share_factor <= 1` means no
+    /// sharing (identity mapping).
+    pub fn build_cla_kv_source_mapping(num_layers: usize, cla_share_factor: usize) -> Vec<usize> {
+        if cla_share_factor <= 1 {
+            return (0..num_layers).collect();
+        }
+        (0..num_layers)
+            .map(|i| i - (i % cla_share_factor))
+            .collect()
+    }
 }
 
 /// MoE expert-scoring function. Softmax = DeepSeek V2 / standard MoE,
@@ -732,5 +746,27 @@ mod tests {
         assert_eq!(mapping[9], 4); // Global -> last global (4)
         assert_eq!(mapping[10], 3); // SWA -> 3
         assert_eq!(mapping[11], 3); // SWA -> 3
+    }
+
+    #[test]
+    fn cla_kv_source_mapping_factor_two() {
+        // 6 layers, share_factor=2: layer 0 owns, layer 1 shares layer 0;
+        // layer 2 owns, layer 3 shares layer 2; layer 4 owns, layer 5 shares layer 4.
+        let mapping = ModelConfig::build_cla_kv_source_mapping(6, 2);
+        assert_eq!(mapping, vec![0, 0, 2, 2, 4, 4]);
+    }
+
+    #[test]
+    fn cla_kv_source_mapping_factor_one_is_identity() {
+        // share_factor=1 means every layer owns its own KV (no sharing).
+        let mapping = ModelConfig::build_cla_kv_source_mapping(4, 1);
+        assert_eq!(mapping, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn cla_kv_source_mapping_factor_equals_num_layers() {
+        // Only layer 0 owns; all others share it.
+        let mapping = ModelConfig::build_cla_kv_source_mapping(5, 5);
+        assert_eq!(mapping, vec![0, 0, 0, 0, 0]);
     }
 }
