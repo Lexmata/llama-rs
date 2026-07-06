@@ -173,6 +173,12 @@ pub struct HfConfig {
     /// other layer owns its KV; the rest reuse it).
     #[serde(default)]
     pub cla_share_factor: Option<usize>,
+    /// Hunyuan CLA: whether cross-layer KV sharing is actually active.
+    /// `cla_share_factor` may be present in config.json even when this is
+    /// `false` (e.g. tencent/Hunyuan-7B-Instruct has both `cla_share_factor:
+    /// 2` and `use_cla: false`) — CLA only applies when this is `true`.
+    #[serde(default)]
+    pub use_cla: Option<bool>,
 }
 
 /// RoPE scaling configuration from config.json
@@ -560,8 +566,12 @@ impl HfConfig {
             }
         }
 
-        // Hunyuan CLA: cross-layer KV sharing (v1 dense/MoE only).
+        // Hunyuan CLA: cross-layer KV sharing (v1 dense/MoE only). Gated on
+        // `use_cla` explicitly — `cla_share_factor` may be present even when
+        // CLA is inactive (e.g. the real Hunyuan-7B-Instruct config has both
+        // `cla_share_factor: 2` and `use_cla: false`).
         if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe)
+            && self.use_cla == Some(true)
             && let Some(cla_share_factor) = self.cla_share_factor
             && cla_share_factor > 1
         {
@@ -862,6 +872,37 @@ mod tests {
         assert_eq!(kv_source[1], 0);
         assert_eq!(kv_source[2], 2);
         assert_eq!(kv_source[3], 2);
+    }
+
+    /// Real tencent/Hunyuan-7B-Instruct has cla_share_factor present but
+    /// use_cla explicitly false — CLA must NOT activate in this case.
+    const HUNYUAN_7B_DENSE_CONFIG_CLA_INACTIVE: &str = r#"{
+        "architectures": ["HunYuanDenseV1ForCausalLM"],
+        "model_type": "hunyuan_v1_dense",
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "attention_head_dim": 128,
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 10000.0,
+        "vocab_size": 128167,
+        "tie_word_embeddings": true,
+        "use_qk_norm": true,
+        "use_cla": false,
+        "cla_share_factor": 2
+    }"#;
+
+    #[test]
+    fn hunyuan_7b_dense_cla_inactive_when_use_cla_false() {
+        let config = HfConfig::from_json(HUNYUAN_7B_DENSE_CONFIG_CLA_INACTIVE).unwrap();
+        let model_config = config.to_model_config().unwrap();
+        assert!(
+            model_config.kv_source_layer.is_none(),
+            "CLA must not activate when use_cla is false, even if cla_share_factor is present"
+        );
     }
 
     /// Trimmed Kimi K2.5 wrapper — outer model_type is `kimi_k25`, the actual
