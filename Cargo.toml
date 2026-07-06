@@ -101,6 +101,7 @@ tonic-prost = { version = "0.14", optional = true }
 
 # Council: SSE byte stream parsing
 bytes = { version = "1.11", optional = true }
+fancy-regex = "0.18.0"
 
 [build-dependencies]
 prost-build = "0.14"

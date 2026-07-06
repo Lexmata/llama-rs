@@ -17,7 +17,8 @@ pub enum RopeType {
 pub struct RopeConfig {
     /// Base frequency for RoPE (typically 10000.0)
     pub freq_base: f32,
-    /// Frequency scale factor
+    /// Frequency scale factor (interpreted as 1/factor for linear scaling).
+    /// For YaRN this is also the factor (extension multiple over original_max).
     pub freq_scale: f32,
     /// Number of dimensions to apply RoPE to (usually head_dim)
     pub n_dims: usize,
@@ -31,6 +32,16 @@ pub struct RopeConfig {
     /// E.g., [11, 11, 10] means 3 axes with 22, 22, 20 dims each.
     /// When present, frequency index resets per section.
     pub mrope_sections: Option<Vec<usize>>,
+    /// YaRN: high-frequency boundary (in wavelength terms). DeepSeek default 32.
+    pub yarn_beta_fast: f32,
+    /// YaRN: low-frequency boundary. DeepSeek default 1.
+    pub yarn_beta_slow: f32,
+    /// YaRN: post-rotation magnitude scale (attention-temperature compensation).
+    /// `attn_factor` in the original YaRN paper. 1.0 = no compensation.
+    pub yarn_mscale: f32,
+    /// YaRN: same as `mscale` but applied across all dimensions (some configs
+    /// expose both with different values, e.g. V2-Lite has mscale=mscale_all_dim=0.707).
+    pub yarn_mscale_all_dim: f32,
 }
 
 impl Default for RopeConfig {
@@ -43,6 +54,10 @@ impl Default for RopeConfig {
             original_max_position_embeddings: 2048,
             rope_type: RopeType::Normal,
             mrope_sections: None,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            yarn_mscale: 1.0,
+            yarn_mscale_all_dim: 1.0,
         }
     }
 }
@@ -161,6 +176,13 @@ pub struct ModelConfig {
     /// Maps layer index to physical KV cache slot. Identity by default.
     /// For KV shared layers, multiple indices map to the same slot.
     pub kv_source_layer: Option<Vec<usize>>,
+    /// Multi-head Latent Attention parameters (DeepSeek V2/V3 / Kimi K2).
+    /// Inactive (`is_active() == false`) for non-MLA architectures.
+    pub mla: MlaConfig,
+    /// DeepSeek-style MoE parameters (DeepSeek V2/V3 / Kimi K2). Only
+    /// meaningful when `num_experts > 0` AND `n_shared_experts > 0` OR
+    /// `scoring_func != Softmax` OR `first_k_dense_replace > 0`.
+    pub deepseek_moe: DeepSeekMoeConfig,
 }
 
 impl Default for ModelConfig {
@@ -200,6 +222,8 @@ impl Default for ModelConfig {
             has_ffn_gate: true,
             attention_layer_configs: None,
             kv_source_layer: None,
+            mla: MlaConfig::default(),
+            deepseek_moe: DeepSeekMoeConfig::default(),
         }
     }
 }
@@ -235,6 +259,10 @@ impl ModelConfig {
                 original_max_position_embeddings: 2048,
                 rope_type: RopeType::Normal,
                 mrope_sections: None,
+                yarn_beta_fast: 32.0,
+                yarn_beta_slow: 1.0,
+                yarn_mscale: 1.0,
+                yarn_mscale_all_dim: 1.0,
             },
             use_parallel_residual: false,
             hidden_act: ActivationType::SiLU,
@@ -260,6 +288,8 @@ impl ModelConfig {
             has_ffn_gate: true,
             attention_layer_configs: None,
             kv_source_layer: None,
+            mla: crate::model::MlaConfig::default(),
+            deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
         }
     }
 
@@ -298,6 +328,10 @@ impl ModelConfig {
                 original_max_position_embeddings: 8192,
                 rope_type: RopeType::Normal,
                 mrope_sections: None,
+                yarn_beta_fast: 32.0,
+                yarn_beta_slow: 1.0,
+                yarn_mscale: 1.0,
+                yarn_mscale_all_dim: 1.0,
             },
             use_parallel_residual: false,
             hidden_act: ActivationType::SiLU,
@@ -323,6 +357,8 @@ impl ModelConfig {
             has_ffn_gate: true,
             attention_layer_configs: None,
             kv_source_layer: None,
+            mla: crate::model::MlaConfig::default(),
+            deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
         }
     }
 
@@ -464,6 +500,87 @@ impl ModelConfig {
             })
             .collect()
     }
+}
+
+/// MoE expert-scoring function. Softmax = DeepSeek V2 / standard MoE,
+/// Sigmoid = DeepSeek V3 / Kimi K2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScoringFunc {
+    #[default]
+    Softmax,
+    Sigmoid,
+}
+
+/// MoE top-k selection method.
+/// - `Greedy`: plain top-k over scores (DeepSeek V2 / V2-Lite default).
+/// - `GroupLimitedGreedy`: group-limited top-k (DeepSeek V2/V2.5 large variants).
+/// - `NoauxTc`: auxiliary-loss-free balancing via per-expert routing bias
+///   (DeepSeek V3 / Kimi K2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TopkMethod {
+    #[default]
+    Greedy,
+    GroupLimitedGreedy,
+    NoauxTc,
+}
+
+/// Multi-head Latent Attention (MLA) parameters used by DeepSeek V2/V3 and
+/// Kimi K2 family. All fields are 0/None when MLA is not in use.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MlaConfig {
+    /// Q-LoRA rank: hidden_size → q_lora_rank → num_heads * (qk_nope+qk_rope).
+    /// `None` means the architecture uses a direct q_proj (no Q-LoRA);
+    /// DeepSeek-V2-Lite is `None`, V3 / Kimi K2 are `Some(1536)`.
+    pub q_lora_rank: Option<usize>,
+    /// KV-LoRA rank — compressed latent dimension cached per token.
+    pub kv_lora_rank: usize,
+    /// Per-head dimension for the non-positional (NoPE) Q/K split.
+    pub qk_nope_head_dim: usize,
+    /// Per-head dimension for the rotary (RoPE) Q/K split.
+    pub qk_rope_head_dim: usize,
+    /// Per-head value dimension. May differ from qk_head_dim
+    /// (DeepSeek: qk_nope+qk_rope=192 but v_head=128).
+    pub v_head_dim: usize,
+}
+
+impl MlaConfig {
+    /// Total per-head Q/K dimension (nope + rope).
+    pub fn qk_head_dim(&self) -> usize {
+        self.qk_nope_head_dim + self.qk_rope_head_dim
+    }
+
+    /// Whether MLA is active (any non-zero dim).
+    pub fn is_active(&self) -> bool {
+        self.kv_lora_rank > 0 && self.qk_nope_head_dim > 0
+    }
+}
+
+/// DeepSeek-style MoE configuration (sparse routing + shared experts +
+/// optional dense layers at the bottom).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeepSeekMoeConfig {
+    /// Number of shared experts always evaluated for every token.
+    pub n_shared_experts: usize,
+    /// Number of leading dense layers before MoE kicks in. `1` means layer 0
+    /// is a normal dense FFN; layers 1..N are MoE. `0` = all layers are MoE.
+    pub first_k_dense_replace: usize,
+    /// MoE layer frequency: 1 = every layer (after first_k_dense_replace) is MoE.
+    /// >1 lets dense layers interleave with MoE layers.
+    pub moe_layer_freq: usize,
+    /// Routed-expert output scale (V2-Lite=1.0, Kimi K2=2.827).
+    pub routed_scaling_factor: f32,
+    /// Scoring function for routing.
+    pub scoring_func: ScoringFunc,
+    /// Top-k selection method.
+    pub topk_method: TopkMethod,
+    /// Renormalize the chosen top-k weights to sum to 1 (V3/K2 = true,
+    /// V2-Lite = false).
+    pub norm_topk_prob: bool,
+    /// Number of routing groups (V3/K2: split experts into n_group groups,
+    /// pick top-k groups, then top-k experts within those). 1 = no grouping.
+    pub n_group: usize,
+    /// Top-k groups under group-limited routing.
+    pub topk_group: usize,
 }
 
 /// Activation function types

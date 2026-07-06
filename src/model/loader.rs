@@ -242,6 +242,10 @@ impl ModelLoader {
             original_max_position_embeddings: max_seq_len,
             rope_type,
             mrope_sections,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            yarn_mscale: 1.0,
+            yarn_mscale_all_dim: 1.0,
         };
 
         // Architecture-specific configuration
@@ -354,6 +358,8 @@ impl ModelLoader {
             has_ffn_gate,
             attention_layer_configs: None,
             kv_source_layer: None,
+            mla: crate::model::MlaConfig::default(),
+            deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
         };
 
         // Gemma 4: heterogeneous attention layers.

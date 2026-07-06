@@ -6,7 +6,8 @@
 use std::path::Path;
 
 use crate::model::{
-    ActivationType, Architecture, ModelConfig, RopeConfig, RopeScalingType, RopeType,
+    ActivationType, Architecture, DeepSeekMoeConfig, MlaConfig, ModelConfig, RopeConfig,
+    RopeScalingType, RopeType, ScoringFunc, TopkMethod,
 };
 
 use super::error::{ModelError, ModelResult};
@@ -107,17 +108,94 @@ pub struct HfConfig {
     /// Hidden activation function name (alternative to hidden_act, used by Gemma 4)
     #[serde(default)]
     pub hidden_activation: Option<String>,
+
+    // ---------------------------------------------------------------------
+    // Multi-head Latent Attention (MLA) — DeepSeek V2/V3 / Kimi K2.
+    // All fields default to `None` and stay inactive for non-MLA architectures.
+    // ---------------------------------------------------------------------
+    /// Q-LoRA rank (V2-Lite: null/None — direct q_proj; V3 / Kimi K2: 1536).
+    #[serde(default)]
+    pub q_lora_rank: Option<usize>,
+    /// KV-LoRA rank (compressed latent dim cached per token).
+    #[serde(default)]
+    pub kv_lora_rank: Option<usize>,
+    /// Per-head dimension of the non-positional Q/K split.
+    #[serde(default)]
+    pub qk_nope_head_dim: Option<usize>,
+    /// Per-head dimension of the rotary Q/K split.
+    #[serde(default)]
+    pub qk_rope_head_dim: Option<usize>,
+    /// Per-head value dimension. Differs from qk_head_dim in DeepSeek (192 vs 128).
+    #[serde(default)]
+    pub v_head_dim: Option<usize>,
+
+    // ---------------------------------------------------------------------
+    // DeepSeek-style MoE.
+    // ---------------------------------------------------------------------
+    /// Per-expert FFN intermediate dimension (DeepSeek V2-Lite: 1408, Kimi K2: 2048).
+    #[serde(default)]
+    pub moe_intermediate_size: Option<usize>,
+    /// Number of routed experts (V2-Lite: 64, Kimi K2: 384).
+    #[serde(default)]
+    pub n_routed_experts: Option<usize>,
+    /// Number of shared experts (V2-Lite: 2, Kimi K2: 1).
+    #[serde(default)]
+    pub n_shared_experts: Option<usize>,
+    /// Top-k experts per token (V2-Lite: 6, Kimi K2: 8).
+    #[serde(default)]
+    pub num_experts_per_tok: Option<usize>,
+    /// Number of leading dense layers before MoE kicks in.
+    #[serde(default)]
+    pub first_k_dense_replace: Option<usize>,
+    /// MoE layer frequency.
+    #[serde(default)]
+    pub moe_layer_freq: Option<usize>,
+    /// Output scale on routed-expert sum (V2-Lite: 1.0, Kimi K2: 2.827).
+    #[serde(default)]
+    pub routed_scaling_factor: Option<f32>,
+    /// "softmax" or "sigmoid".
+    #[serde(default)]
+    pub scoring_func: Option<String>,
+    /// "greedy", "group_limited_greedy", or "noaux_tc".
+    #[serde(default)]
+    pub topk_method: Option<String>,
+    /// Renormalize the chosen top-k weights to sum to 1.
+    #[serde(default)]
+    pub norm_topk_prob: Option<bool>,
+    /// Number of routing groups.
+    #[serde(default)]
+    pub n_group: Option<usize>,
+    /// Top-k groups under group-limited routing.
+    #[serde(default)]
+    pub topk_group: Option<usize>,
 }
 
 /// RoPE scaling configuration from config.json
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct RopeScalingConfig {
-    /// Scaling type (e.g., "linear", "dynamic")
+    /// Scaling type (e.g., "linear", "dynamic", "yarn")
     #[serde(rename = "type")]
     pub scaling_type: Option<String>,
 
-    /// Scaling factor
+    /// Scaling factor (e.g., 4.0 for linear x4, 40.0 for V2-Lite YaRN, 64.0 for Kimi K2)
     pub factor: Option<f32>,
+
+    /// YaRN: high-frequency boundary (DeepSeek default 32).
+    #[serde(default)]
+    pub beta_fast: Option<f32>,
+    /// YaRN: low-frequency boundary (DeepSeek default 1).
+    #[serde(default)]
+    pub beta_slow: Option<f32>,
+    /// YaRN: post-rotation magnitude scale.
+    #[serde(default)]
+    pub mscale: Option<f32>,
+    /// YaRN: same as `mscale` but applied across all dimensions.
+    #[serde(default)]
+    pub mscale_all_dim: Option<f32>,
+    /// YaRN: original max position embeddings (defaults to model's
+    /// `max_position_embeddings` when absent).
+    #[serde(default)]
+    pub original_max_position_embeddings: Option<usize>,
 }
 
 impl HfConfig {
@@ -238,7 +316,18 @@ impl HfConfig {
             Some("qwen2") => Architecture::Qwen2,
             Some("codellama") => Architecture::CodeLlama,
             Some("yi") => Architecture::Yi,
-            Some("deepseek") | Some("deepseek_v2") => Architecture::DeepSeek,
+            // DeepSeek V1 (no MLA, dense)
+            Some("deepseek") => Architecture::DeepSeek,
+            // DeepSeek V2 family (MLA + softmax MoE) — V2-Lite reports "deepseek_v2"
+            Some("deepseek_v2") => Architecture::DeepSeekV2,
+            // DeepSeek V3 / R1 (MLA + sigmoid noaux_tc MoE + shared-expert gate)
+            Some("deepseek_v3") | Some("deepseekv3") => Architecture::DeepSeekV3,
+            // Moonshot Kimi K2 family — text backbone is DeepSeekV3, but detect
+            // separately so we can branch on tokenizer / EOS / vision wrapper.
+            // K2.5 / K2.6 use the outer wrapper "kimi_k25"; from_json descends
+            // into text_config but preserves the outer model_type, so we still
+            // see "kimi_k25" here.
+            Some("kimi_k2") | Some("kimi_k25") | Some("kimi_k26") => Architecture::KimiK2,
             Some("mixtral") => Architecture::Mixtral,
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
@@ -276,20 +365,81 @@ impl HfConfig {
         };
 
         let freq_base = self.rope_theta.unwrap_or(10000.0);
-        let freq_scale = self
+        let rope_factor = self
             .rope_scaling
             .as_ref()
             .and_then(|s| s.factor)
             .unwrap_or(1.0);
 
+        let rope_scaling_kind = self
+            .rope_scaling
+            .as_ref()
+            .and_then(|s| s.scaling_type.as_deref())
+            .map(|t| match t {
+                "yarn" => RopeScalingType::Yarn,
+                "linear" => RopeScalingType::Linear,
+                "dynamic" | "dynamic_ntk" => RopeScalingType::DynamicNtk,
+                _ => RopeScalingType::None,
+            })
+            .unwrap_or(RopeScalingType::None);
+
+        // Original context length is what RoPE was trained at; YaRN extends from
+        // there. For non-YaRN models this matches max_seq_len. For YaRN models
+        // (DeepSeek, Kimi K2) it's the smaller pre-extension window.
+        let original_max_position_embeddings = self
+            .rope_scaling
+            .as_ref()
+            .and_then(|s| s.original_max_position_embeddings)
+            .unwrap_or(max_seq_len);
+
+        // YaRN parameters — only used when scaling_type == Yarn.
+        let yarn_beta_fast = self
+            .rope_scaling
+            .as_ref()
+            .and_then(|s| s.beta_fast)
+            .unwrap_or(32.0);
+        let yarn_beta_slow = self
+            .rope_scaling
+            .as_ref()
+            .and_then(|s| s.beta_slow)
+            .unwrap_or(1.0);
+        let yarn_mscale = self
+            .rope_scaling
+            .as_ref()
+            .and_then(|s| s.mscale)
+            .unwrap_or(1.0);
+        let yarn_mscale_all_dim = self
+            .rope_scaling
+            .as_ref()
+            .and_then(|s| s.mscale_all_dim)
+            .unwrap_or(yarn_mscale);
+
+        // For YaRN we keep `freq_scale = factor` so downstream code can read it
+        // directly; the sentinel for "no scaling applied" is scaling_type==None.
+        // For linear scaling we follow the historical convention freq_scale=1/factor.
+        let freq_scale = match rope_scaling_kind {
+            RopeScalingType::Linear => {
+                if rope_factor > 0.0 {
+                    1.0 / rope_factor
+                } else {
+                    1.0
+                }
+            }
+            _ => rope_factor,
+        };
+
         let rope_config = RopeConfig {
             freq_base,
             freq_scale,
             n_dims: head_dim,
-            scaling_type: RopeScalingType::None,
-            original_max_position_embeddings: max_seq_len,
+            scaling_type: rope_scaling_kind,
+            original_max_position_embeddings,
             rope_type,
             mrope_sections: None,
+            yarn_beta_fast,
+            yarn_beta_slow,
+            yarn_mscale,
+            yarn_mscale_all_dim,
         };
 
         let act_str = self
@@ -339,6 +489,8 @@ impl HfConfig {
             has_ffn_gate: true,
             attention_layer_configs: None,
             kv_source_layer: None,
+            mla: crate::model::MlaConfig::default(),
+            deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
         };
 
         // After building the base ModelConfig, add Gemma 4 heterogeneous attention
@@ -388,6 +540,247 @@ impl HfConfig {
             }
         }
 
+        // DeepSeek V2/V3 / Kimi K2 — wire MLA dims and DeepSeek-style MoE.
+        if architecture.uses_mla() {
+            let qk_nope = self.qk_nope_head_dim.unwrap_or(0);
+            let qk_rope = self.qk_rope_head_dim.unwrap_or(0);
+            let v_head_dim = self.v_head_dim.unwrap_or(0);
+            let kv_lora_rank = self.kv_lora_rank.unwrap_or(0);
+
+            config.mla = MlaConfig {
+                q_lora_rank: self.q_lora_rank,
+                kv_lora_rank,
+                qk_nope_head_dim: qk_nope,
+                qk_rope_head_dim: qk_rope,
+                v_head_dim,
+            };
+
+            // For MLA the effective per-head Q/K dim is qk_nope+qk_rope, the
+            // V dim is v_head_dim. Reflect that into key_length/value_length so
+            // KV-cache sizing downstream is correct.
+            if config.mla.is_active() {
+                config.key_length = qk_nope + qk_rope;
+                config.value_length = v_head_dim;
+                config.head_dim = qk_nope + qk_rope;
+            }
+
+            // DeepSeek-style MoE — only set when n_routed_experts > 0.
+            let n_routed = self.n_routed_experts.unwrap_or(0);
+            if n_routed > 0 {
+                config.num_experts = n_routed;
+                config.num_experts_per_token = self
+                    .num_experts_per_tok
+                    .unwrap_or(config.num_experts_per_token);
+                if let Some(moe_intermediate) = self.moe_intermediate_size {
+                    config.expert_intermediate_size = moe_intermediate;
+                }
+
+                let scoring_func = match self.scoring_func.as_deref() {
+                    Some("sigmoid") => ScoringFunc::Sigmoid,
+                    _ => ScoringFunc::Softmax,
+                };
+                let topk_method = match self.topk_method.as_deref() {
+                    Some("noaux_tc") => TopkMethod::NoauxTc,
+                    Some("group_limited_greedy") => TopkMethod::GroupLimitedGreedy,
+                    _ => TopkMethod::Greedy,
+                };
+
+                config.deepseek_moe = DeepSeekMoeConfig {
+                    n_shared_experts: self.n_shared_experts.unwrap_or(0),
+                    first_k_dense_replace: self.first_k_dense_replace.unwrap_or(0),
+                    moe_layer_freq: self.moe_layer_freq.unwrap_or(1),
+                    routed_scaling_factor: self.routed_scaling_factor.unwrap_or(1.0),
+                    scoring_func,
+                    topk_method,
+                    norm_topk_prob: self.norm_topk_prob.unwrap_or(false),
+                    n_group: self.n_group.unwrap_or(1),
+                    topk_group: self.topk_group.unwrap_or(1),
+                };
+            }
+        }
+
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trimmed DeepSeek-V2-Lite config.json — captures the MLA + softmax-MoE
+    /// fields we care about end-to-end. Real V2-Lite weights are downloaded
+    /// to `~/models/deepseek-v2-lite-hf` on spark for forward-pass validation.
+    const V2_LITE_CONFIG: &str = r#"{
+        "architectures": ["DeepseekV2ForCausalLM"],
+        "model_type": "deepseek_v2",
+        "hidden_size": 2048,
+        "intermediate_size": 10944,
+        "num_hidden_layers": 27,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 16,
+        "max_position_embeddings": 163840,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000,
+        "vocab_size": 102400,
+        "tie_word_embeddings": false,
+        "kv_lora_rank": 512,
+        "q_lora_rank": null,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "moe_intermediate_size": 1408,
+        "n_routed_experts": 64,
+        "n_shared_experts": 2,
+        "num_experts_per_tok": 6,
+        "first_k_dense_replace": 1,
+        "moe_layer_freq": 1,
+        "routed_scaling_factor": 1.0,
+        "scoring_func": "softmax",
+        "topk_method": "greedy",
+        "norm_topk_prob": false,
+        "rope_scaling": {
+            "type": "yarn",
+            "factor": 40,
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "mscale": 0.707,
+            "mscale_all_dim": 0.707,
+            "original_max_position_embeddings": 4096
+        }
+    }"#;
+
+    /// Trimmed Kimi K2.5 wrapper — outer model_type is `kimi_k25`, the actual
+    /// transformer config sits under `text_config` with model_type `kimi_k2`.
+    /// `from_json` flattens text_config; we keep the outer `model_type`
+    /// override path so detection routes to `Architecture::KimiK2`.
+    const KIMI_K25_CONFIG: &str = r#"{
+        "architectures": ["KimiK25ForConditionalGeneration"],
+        "model_type": "kimi_k25",
+        "tie_word_embeddings": false,
+        "text_config": {
+            "architectures": ["DeepseekV3ForCausalLM"],
+            "model_type": "kimi_k2",
+            "hidden_size": 7168,
+            "intermediate_size": 18432,
+            "num_hidden_layers": 61,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "max_position_embeddings": 262144,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 50000,
+            "vocab_size": 163840,
+            "kv_lora_rank": 512,
+            "q_lora_rank": 1536,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "moe_intermediate_size": 2048,
+            "n_routed_experts": 384,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 8,
+            "first_k_dense_replace": 1,
+            "moe_layer_freq": 1,
+            "routed_scaling_factor": 2.827,
+            "scoring_func": "sigmoid",
+            "topk_method": "noaux_tc",
+            "norm_topk_prob": true,
+            "n_group": 1,
+            "topk_group": 1,
+            "rope_scaling": {
+                "type": "yarn",
+                "factor": 64,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 4096
+            }
+        }
+    }"#;
+
+    #[test]
+    fn parses_deepseek_v2_lite_into_model_config() {
+        let hf = HfConfig::from_json(V2_LITE_CONFIG).expect("parse V2-Lite config");
+        assert_eq!(hf.architecture(), Architecture::DeepSeekV2);
+
+        let cfg = hf.to_model_config().expect("V2-Lite to_model_config");
+
+        // Backbone shape
+        assert_eq!(cfg.num_layers, 27);
+        assert_eq!(cfg.hidden_size, 2048);
+        assert_eq!(cfg.num_heads, 16);
+        assert_eq!(cfg.num_kv_heads, 16);
+
+        // MLA dims (V2-Lite has no Q-LoRA)
+        assert!(cfg.mla.is_active());
+        assert_eq!(cfg.mla.q_lora_rank, None);
+        assert_eq!(cfg.mla.kv_lora_rank, 512);
+        assert_eq!(cfg.mla.qk_nope_head_dim, 128);
+        assert_eq!(cfg.mla.qk_rope_head_dim, 64);
+        assert_eq!(cfg.mla.v_head_dim, 128);
+        assert_eq!(cfg.mla.qk_head_dim(), 192);
+        assert_eq!(cfg.key_length, 192);
+        assert_eq!(cfg.value_length, 128);
+
+        // YaRN
+        assert_eq!(cfg.rope_config.scaling_type, RopeScalingType::Yarn);
+        assert_eq!(cfg.rope_config.freq_scale, 40.0);
+        assert_eq!(cfg.rope_config.original_max_position_embeddings, 4096);
+        assert_eq!(cfg.rope_config.yarn_beta_fast, 32.0);
+        assert_eq!(cfg.rope_config.yarn_beta_slow, 1.0);
+        assert!((cfg.rope_config.yarn_mscale - 0.707).abs() < 1e-6);
+        assert!((cfg.rope_config.yarn_mscale_all_dim - 0.707).abs() < 1e-6);
+
+        // MoE (V2-Lite: softmax greedy, no shared-gate, factor=1.0)
+        assert_eq!(cfg.num_experts, 64);
+        assert_eq!(cfg.num_experts_per_token, 6);
+        assert_eq!(cfg.expert_intermediate_size, 1408);
+        assert_eq!(cfg.deepseek_moe.n_shared_experts, 2);
+        assert_eq!(cfg.deepseek_moe.first_k_dense_replace, 1);
+        assert_eq!(cfg.deepseek_moe.moe_layer_freq, 1);
+        assert_eq!(cfg.deepseek_moe.routed_scaling_factor, 1.0);
+        assert_eq!(cfg.deepseek_moe.scoring_func, ScoringFunc::Softmax);
+        assert_eq!(cfg.deepseek_moe.topk_method, TopkMethod::Greedy);
+        assert!(!cfg.deepseek_moe.norm_topk_prob);
+    }
+
+    #[test]
+    fn parses_kimi_k25_into_model_config_via_text_config() {
+        let hf = HfConfig::from_json(KIMI_K25_CONFIG).expect("parse Kimi K2.5 config");
+        // Outer model_type "kimi_k25" wins over inner "kimi_k2" because
+        // from_json overrides the merged config's model_type with the outer value.
+        assert_eq!(hf.architecture(), Architecture::KimiK2);
+
+        let cfg = hf.to_model_config().expect("K2.5 to_model_config");
+
+        // Backbone (K2 spec)
+        assert_eq!(cfg.num_layers, 61);
+        assert_eq!(cfg.hidden_size, 7168);
+        assert_eq!(cfg.num_heads, 64);
+        assert_eq!(cfg.num_kv_heads, 64);
+
+        // MLA (K2 has Q-LoRA)
+        assert_eq!(cfg.mla.q_lora_rank, Some(1536));
+        assert_eq!(cfg.mla.kv_lora_rank, 512);
+        assert_eq!(cfg.mla.qk_nope_head_dim, 128);
+        assert_eq!(cfg.mla.qk_rope_head_dim, 64);
+        assert_eq!(cfg.mla.v_head_dim, 128);
+
+        // YaRN
+        assert_eq!(cfg.rope_config.scaling_type, RopeScalingType::Yarn);
+        assert_eq!(cfg.rope_config.freq_scale, 64.0);
+        assert_eq!(cfg.rope_config.original_max_position_embeddings, 4096);
+        assert_eq!(cfg.rope_config.freq_base, 50000.0);
+        assert_eq!(cfg.rope_config.yarn_mscale, 1.0);
+
+        // MoE — sigmoid + noaux_tc + norm_topk_prob + 2.827 scaling
+        assert_eq!(cfg.num_experts, 384);
+        assert_eq!(cfg.num_experts_per_token, 8);
+        assert_eq!(cfg.expert_intermediate_size, 2048);
+        assert_eq!(cfg.deepseek_moe.n_shared_experts, 1);
+        assert!((cfg.deepseek_moe.routed_scaling_factor - 2.827).abs() < 1e-6);
+        assert_eq!(cfg.deepseek_moe.scoring_func, ScoringFunc::Sigmoid);
+        assert_eq!(cfg.deepseek_moe.topk_method, TopkMethod::NoauxTc);
+        assert!(cfg.deepseek_moe.norm_topk_prob);
     }
 }

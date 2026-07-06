@@ -241,10 +241,11 @@ impl MoeExpert {
 
         // Gate projection: x @ gate_proj
         let mut gate_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
-        if self.gate_proj.dtype().is_quantized() {
-            backend.vec_mat_q(x, &self.gate_proj, &mut gate_out)?;
-        } else {
+        // vec_mat only handles F32; vec_mat_q handles quantized AND half (F16/BF16)
+        if self.gate_proj.dtype() == DType::F32 {
             backend.vec_mat(x, &self.gate_proj, &mut gate_out)?;
+        } else {
+            backend.vec_mat_q(x, &self.gate_proj, &mut gate_out)?;
         }
 
         // Apply activation to gate
@@ -261,10 +262,11 @@ impl MoeExpert {
 
         // Up projection: x @ up_proj
         let mut up_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
-        if self.up_proj.dtype().is_quantized() {
-            backend.vec_mat_q(x, &self.up_proj, &mut up_out)?;
-        } else {
+        // vec_mat only handles F32; vec_mat_q handles quantized AND half (F16/BF16)
+        if self.up_proj.dtype() == DType::F32 {
             backend.vec_mat(x, &self.up_proj, &mut up_out)?;
+        } else {
+            backend.vec_mat_q(x, &self.up_proj, &mut up_out)?;
         }
 
         // Element-wise multiply
@@ -273,10 +275,10 @@ impl MoeExpert {
 
         // Down projection: intermediate @ down_proj
         let mut output = Tensor::zeros(vec![hidden_dim], DType::F32);
-        if self.down_proj.dtype().is_quantized() {
-            backend.vec_mat_q(&intermediate, &self.down_proj, &mut output)?;
-        } else {
+        if self.down_proj.dtype() == DType::F32 {
             backend.vec_mat(&intermediate, &self.down_proj, &mut output)?;
+        } else {
+            backend.vec_mat_q(&intermediate, &self.down_proj, &mut output)?;
         }
 
         Ok(output)
@@ -503,6 +505,47 @@ impl MoeStats {
 mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
+
+    /// BF16 expert weights must route through vec_mat_q (which handles
+    /// halves), not the F32-only vec_mat — same dispatch bug Linear had.
+    /// Needed for memory-efficient SafeTensors loading of MoE models.
+    #[test]
+    fn test_expert_forward_bf16_weights() {
+        let hidden = 2;
+        let inter = 2;
+        let to_bf16 = |vals: &[f32], shape: Vec<usize>| {
+            let bytes: Vec<u8> = vals
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect();
+            Tensor::new(bytes, shape, DType::BF16).unwrap()
+        };
+        // GGUF convention [in, out], column-contiguous: W[i,j] = data[i + j*in]
+        let expert = MoeExpert {
+            gate_proj: to_bf16(&[1.0, 0.0, 0.0, 1.0], vec![hidden, inter]),
+            up_proj: to_bf16(&[0.5, 0.0, 0.0, 0.5], vec![hidden, inter]),
+            down_proj: to_bf16(&[1.0, 0.0, 0.0, 1.0], vec![inter, hidden]),
+            use_gelu: false,
+        };
+        let x = Tensor::from_f32(&[2.0, 3.0], vec![hidden]).unwrap();
+        let backend = CpuBackend::new();
+        let out = expert.forward(&x, &backend).unwrap();
+        let o = out.as_f32().unwrap();
+        // gate = x (identity), up = 0.5x; silu(gate) * up, down = identity
+        let expect = |v: f32| (v / (1.0 + (-v).exp())) * (0.5 * v);
+        assert!(
+            (o[0] - expect(2.0)).abs() < 1e-2,
+            "got {}, want {}",
+            o[0],
+            expect(2.0)
+        );
+        assert!(
+            (o[1] - expect(3.0)).abs() < 1e-2,
+            "got {}, want {}",
+            o[1],
+            expect(3.0)
+        );
+    }
 
     #[test]
     fn test_moe_config_default() {
