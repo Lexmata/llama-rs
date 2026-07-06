@@ -448,18 +448,9 @@ impl Engine {
                 Box::new(bert_model),
             )
         } else if arch.uses_mla() {
-            if config.use_gpu {
-                return Err(EngineError::Other(
-                    "DeepSeek/Kimi GPU inference is not supported yet; run on CPU \
-                     (omit --gpu)"
-                        .into(),
-                ));
-            }
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            (
-                Arc::new(crate::backend::cpu::CpuBackend::new()),
-                Box::new(ds_model),
-            )
+            let backend = Self::select_deepseek_backend(&ds_model, config.use_gpu)?;
+            (backend, Box::new(ds_model))
         } else {
             let concrete_model = loader.build_model()?;
 
@@ -614,18 +605,9 @@ impl Engine {
         // type with a compressed-shape KV cache; everything else goes
         // through the LLaMA-shaped builder.
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture.uses_mla() {
-            if config.use_gpu {
-                return Err(EngineError::Other(
-                    "DeepSeek/Kimi GPU inference is not supported yet; run on CPU \
-                     (omit --gpu)"
-                        .into(),
-                ));
-            }
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            (
-                Arc::new(crate::backend::cpu::CpuBackend::new()),
-                Box::new(ds_model),
-            )
+            let backend = Self::select_deepseek_backend(&ds_model, config.use_gpu)?;
+            (backend, Box::new(ds_model))
         } else {
             let concrete_model = build_llama_model(&loader)?;
             if config.use_gpu {
@@ -1101,6 +1083,35 @@ impl Engine {
             )
         } else {
             self.model.create_context(self.backend.clone())
+        }
+    }
+
+    /// Backend for a DeepSeek-family model. With `use_gpu` and the cuda
+    /// feature, matmul weights are pre-uploaded and CudaBackend dispatches
+    /// vec_mat/vec_mat_q to the GPU by tensor name; orchestration (norms,
+    /// attention softmax, routing) stays on CPU.
+    fn select_deepseek_backend(
+        model: &crate::model::deepseek::DeepSeekModel,
+        use_gpu: bool,
+    ) -> Result<Arc<dyn Backend>, EngineError> {
+        if !use_gpu {
+            let _ = model;
+            return Ok(Arc::new(crate::backend::cpu::CpuBackend::new()));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let mut cuda = crate::backend::cuda::CudaBackend::new()
+                .map_err(|e| EngineError::Other(format!("CUDA init: {e}")))?;
+            cuda.load_deepseek_weights(model)
+                .map_err(|e| EngineError::Other(format!("CUDA weight upload: {e}")))?;
+            eprintln!("DeepSeek GPU: matmul weights uploaded (named dispatch)");
+            Ok(Arc::new(cuda))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Err(EngineError::Other(
+                "GPU requested but the cuda feature is not enabled".into(),
+            ))
         }
     }
 

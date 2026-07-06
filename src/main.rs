@@ -1194,6 +1194,9 @@ fn run_inference(
 
     println!();
     eprintln!("\nGenerated {} tokens", count);
+    if let Some((hits, fallbacks)) = engine.backend().gpu_stats() {
+        eprintln!("GPU dispatch: {hits} hits, {fallbacks} cpu fallbacks");
+    }
 
     Ok(())
 }

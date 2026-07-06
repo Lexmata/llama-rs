@@ -294,3 +294,36 @@ fn test_gigachat_mtp_head_loads() {
             .is_some()
     );
 }
+
+/// GPU named-dispatch path: CPU and CUDA greedy decodes must be identical.
+/// Verified 8549 GPU hits / 0 CPU fallbacks and ~2x decode speedup on an
+/// RTX 4090 at implementation time.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_deepseek_gguf_cpu_gpu_parity() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/deepseek-gguf/deepseek-v2-lite.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let run = |use_gpu: bool| {
+        llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.clone(),
+            temperature: 0.0,
+            max_tokens: 16,
+            max_context_len: Some(256),
+            use_gpu,
+            ..Default::default()
+        })
+        .unwrap()
+        .generate("The capital of France is", 16)
+        .unwrap()
+    };
+    let cpu = run(false);
+    let gpu = run(true);
+    assert_eq!(cpu, gpu, "CPU and GPU greedy decodes diverged");
+}

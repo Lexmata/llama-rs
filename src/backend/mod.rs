@@ -30,6 +30,12 @@ pub trait Backend: Send + Sync {
     /// Get the name of this backend
     fn name(&self) -> &str;
 
+    /// GPU dispatch counters (hits, cpu_fallbacks) for backends that track
+    /// them. None for pure-CPU backends.
+    fn gpu_stats(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Check if this backend is available on the current system
     fn is_available(&self) -> bool;
 

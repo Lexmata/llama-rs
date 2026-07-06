@@ -170,6 +170,18 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Upload a DeepSeek model's matmul weights for named-dispatch GPU
+    /// acceleration (the model itself stays CPU-orchestrated).
+    #[cfg(feature = "cuda")]
+    pub fn load_deepseek_weights(
+        &mut self,
+        model: &crate::model::deepseek::DeepSeekModel,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_deepseek_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
     /// Check if GPU weights are loaded
     #[cfg(feature = "cuda")]
     pub fn has_gpu_weights(&self) -> bool {
@@ -248,6 +260,10 @@ fn launch_config_1d(n: usize, block_size: usize) -> LaunchConfig {
 impl Backend for CudaBackend {
     fn name(&self) -> &str {
         "cuda"
+    }
+
+    fn gpu_stats(&self) -> Option<(usize, usize)> {
+        Some(self.stats())
     }
 
     fn is_available(&self) -> bool {
@@ -694,6 +710,13 @@ impl Backend for CudaBackend {
             }
         }
 
+        if std::env::var("LLAMA_RS_GPU_DEBUG").is_ok() {
+            eprintln!(
+                "[GPUFB] vec_mat_q fallback: name={:?} dtype={:?}",
+                b.name(),
+                b.dtype()
+            );
+        }
         self.cpu_fallbacks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.cpu_backend.vec_mat_q(a, b, out)

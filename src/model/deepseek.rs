@@ -251,6 +251,11 @@ impl DeepSeekModel {
         self.mtp.is_some()
     }
 
+    /// Output projection (for GPU weight upload).
+    pub fn lm_head(&self) -> &Linear {
+        &self.lm_head
+    }
+
     /// Test-only: consume the model and take its layers.
     #[cfg(test)]
     pub(crate) fn into_layers_for_test(self) -> Vec<DeepSeekLayer> {
@@ -632,7 +637,12 @@ impl DeepSeekModel {
 /// (F32 / BF16 / F16). The bytes of each PyTorch row-major `[out, in]`
 /// block are identical to GGML column-major `[in, out]`, so this is a
 /// chunked byte copy with a shape stamp.
-fn split_experts(batched: &Tensor, n_experts: usize, in_dim: usize) -> ModelResult<Vec<Tensor>> {
+fn split_experts(
+    batched: &Tensor,
+    n_experts: usize,
+    in_dim: usize,
+    name_prefix: &str,
+) -> ModelResult<Vec<Tensor>> {
     let numel = batched.numel();
     if n_experts == 0 || !numel.is_multiple_of(n_experts) {
         return Err(ModelError::ConfigError(format!(
@@ -650,12 +660,13 @@ fn split_experts(batched: &Tensor, n_experts: usize, in_dim: usize) -> ModelResu
     let per_bytes = bytes.len() / n_experts;
     bytes
         .chunks_exact(per_bytes)
-        .map(|c| {
-            Ok(Tensor::new(
-                c.to_vec(),
-                vec![in_dim, out_dim],
-                batched.dtype(),
-            )?)
+        .enumerate()
+        .map(|(e, c)| {
+            let mut t = Tensor::new(c.to_vec(), vec![in_dim, out_dim], batched.dtype())?;
+            // Named so CudaBackend's weight store can dispatch this expert's
+            // matmuls to the GPU.
+            t.set_name(format!("{name_prefix}.{e}.weight"));
+            Ok(t)
         })
         .collect()
 }
@@ -846,14 +857,14 @@ fn build_deepseek_layer(
             let gate_b = source.load_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
             let up_b = source.load_tensor(&format!("{p}.ffn_up_exps.weight"))?;
             let down_b = source.load_tensor(&format!("{p}.ffn_down_exps.weight"))?;
-            let gates = split_experts(&gate_b, n_exp, hidden)?;
-            let ups = split_experts(&up_b, n_exp, hidden)?;
+            let gates = split_experts(&gate_b, n_exp, hidden, &format!("{p}.ffn_gate_exps"))?;
+            let ups = split_experts(&up_b, n_exp, hidden, &format!("{p}.ffn_up_exps"))?;
             // down_proj is [inter, hidden]: in_dim is the expert intermediate.
             let e_inter = gates
                 .first()
                 .map(|t| t.shape()[1])
                 .ok_or_else(|| ModelError::ConfigError("MoE layer with 0 experts".into()))?;
-            let downs = split_experts(&down_b, n_exp, e_inter)?;
+            let downs = split_experts(&down_b, n_exp, e_inter, &format!("{p}.ffn_down_exps"))?;
 
             let routed: Vec<crate::model::moe::MoeExpert> = gates
                 .into_iter()
