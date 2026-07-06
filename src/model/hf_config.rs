@@ -168,6 +168,11 @@ pub struct HfConfig {
     /// Top-k groups under group-limited routing.
     #[serde(default)]
     pub topk_group: Option<usize>,
+
+    /// Hunyuan CLA: number of layers per KV-owning group (e.g. 2 = every
+    /// other layer owns its KV; the rest reuse it).
+    #[serde(default)]
+    pub cla_share_factor: Option<usize>,
 }
 
 /// RoPE scaling configuration from config.json
@@ -196,6 +201,10 @@ pub struct RopeScalingConfig {
     /// `max_position_embeddings` when absent).
     #[serde(default)]
     pub original_max_position_embeddings: Option<usize>,
+    /// NTK-alpha scaling factor (Hunyuan `dynamic` rope_scaling.alpha).
+    /// Distinct from YaRN's `factor` — this rescales the RoPE base directly.
+    #[serde(default)]
+    pub alpha: Option<f32>,
 }
 
 impl HfConfig {
@@ -334,6 +343,7 @@ impl HfConfig {
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
             Some("gemma") => Architecture::Gemma,
+            Some("hunyuan_v1_dense") => Architecture::HunyuanDense,
             _ => Architecture::Unknown,
         }
     }
@@ -366,7 +376,7 @@ impl HfConfig {
             _ => RopeType::Normal,
         };
 
-        let freq_base = self.rope_theta.unwrap_or(10000.0);
+        let mut freq_base = self.rope_theta.unwrap_or(10000.0);
         let rope_factor = self
             .rope_scaling
             .as_ref()
@@ -429,6 +439,14 @@ impl HfConfig {
             }
             _ => rope_factor,
         };
+
+        // Hunyuan NTK-alpha RoPE rescale (v1 dense/MoE only).
+        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
+            let alpha = self.rope_scaling.as_ref().and_then(|s| s.alpha).unwrap_or(1.0);
+            if alpha != 1.0 {
+                freq_base = freq_base * alpha.powf(head_dim as f32 / (head_dim as f32 - 2.0));
+            }
+        }
 
         let rope_config = RopeConfig {
             freq_base,
@@ -540,6 +558,17 @@ impl HfConfig {
                     ));
                 }
             }
+        }
+
+        // Hunyuan CLA: cross-layer KV sharing (v1 dense/MoE only).
+        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe)
+            && let Some(cla_share_factor) = self.cla_share_factor
+            && cla_share_factor > 1
+        {
+            config.kv_source_layer = Some(ModelConfig::build_cla_kv_source_mapping(
+                config.num_layers,
+                cla_share_factor,
+            ));
         }
 
         // DeepSeek V2/V3 / Kimi K2 — wire MLA dims and DeepSeek-style MoE.
@@ -776,6 +805,64 @@ mod tests {
             "original_max_position_embeddings": 4096
         }
     }"#;
+
+    /// Trimmed real tencent/Hunyuan-7B-Instruct config.json.
+    const HUNYUAN_7B_DENSE_CONFIG: &str = r#"{
+        "architectures": ["HunYuanDenseV1ForCausalLM"],
+        "model_type": "hunyuan_v1_dense",
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "attention_head_dim": 128,
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 10000.0,
+        "vocab_size": 128167,
+        "tie_word_embeddings": true,
+        "use_qk_norm": true,
+        "use_cla": true,
+        "cla_share_factor": 2,
+        "rope_scaling": {
+            "type": "dynamic",
+            "alpha": 1000.0,
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 1.0,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0
+        }
+    }"#;
+
+    #[test]
+    fn hunyuan_7b_dense_detects_architecture_and_config() {
+        let config = HfConfig::from_json(HUNYUAN_7B_DENSE_CONFIG).unwrap();
+        assert_eq!(config.architecture(), Architecture::HunyuanDense);
+
+        let model_config = config.to_model_config().unwrap();
+        assert_eq!(model_config.hidden_size, 4096);
+        assert_eq!(model_config.num_layers, 32);
+        assert_eq!(model_config.num_heads, 32);
+        assert_eq!(model_config.num_kv_heads, 8);
+        assert_eq!(model_config.tie_word_embeddings, true);
+
+        // NTK-alpha: base = 10000 * 1000^(128/126), rescaled since alpha != 1.0.
+        let expected_base = 10000.0_f32 * 1000.0_f32.powf(128.0 / 126.0);
+        assert!(
+            (model_config.rope_config.freq_base - expected_base).abs() < 1.0,
+            "got {}, expected {}",
+            model_config.rope_config.freq_base,
+            expected_base
+        );
+
+        // CLA: cla_share_factor=2 over 32 layers -> even layers own, odd layers share.
+        let kv_source = model_config.kv_source_layer.expect("CLA mapping must be set");
+        assert_eq!(kv_source[0], 0);
+        assert_eq!(kv_source[1], 0);
+        assert_eq!(kv_source[2], 2);
+        assert_eq!(kv_source[3], 2);
+    }
 
     /// Trimmed Kimi K2.5 wrapper — outer model_type is `kimi_k25`, the actual
     /// transformer config sits under `text_config` with model_type `kimi_k2`.
