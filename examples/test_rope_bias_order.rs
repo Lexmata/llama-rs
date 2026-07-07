@@ -13,8 +13,10 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
         .data
         .get_tensor(name)
-        .expect(&format!("No tensor: {}", name));
-    let tensor_data = gguf.tensor_data(name).expect(&format!("No data: {}", name));
+        .unwrap_or_else(|| panic!("No tensor: {}", name));
+    let tensor_data = gguf
+        .tensor_data(name)
+        .unwrap_or_else(|| panic!("No data: {}", name));
     let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
     let dtype = DType::from(tensor_info.dtype);
     Tensor::new(tensor_data.to_vec(), shape, dtype).expect("Failed to create tensor")
@@ -256,7 +258,7 @@ fn run_inference(gguf: &GgufFile, backend: &CpuBackend, bias_before_rope: bool) 
             }
 
             let attn_proj = vec_mat(&attn_out, &wo, num_heads * head_dim, hidden_size);
-            let mut h_after_attn: Vec<f32> =
+            let h_after_attn: Vec<f32> =
                 h.iter().zip(attn_proj.iter()).map(|(a, b)| a + b).collect();
 
             let ffn_normed = rms_norm(&h_after_attn, &ffn_norm_w, eps);

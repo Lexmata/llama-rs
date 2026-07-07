@@ -1,7 +1,7 @@
 //! Trace hidden states through all layers
 
 use llama_rs::{
-    backend::{Backend, cpu::CpuBackend},
+    backend::cpu::CpuBackend,
     gguf::GgufFile,
     model::load_llama_model,
     tensor::{DType, Tensor},

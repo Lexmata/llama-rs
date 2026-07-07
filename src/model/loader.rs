@@ -2080,10 +2080,12 @@ mod tests {
         );
         // Deliberately NO "blk.1.attn_v.weight" — this is the global layer.
 
-        let mut config = ModelConfig::default();
-        config.num_heads = num_heads;
-        config.hidden_size = hidden;
-        config.attn_logit_softcap = 0.0;
+        let mut config = ModelConfig {
+            num_heads,
+            hidden_size: hidden,
+            attn_logit_softcap: 0.0,
+            ..Default::default()
+        };
         config.attention_layer_configs = Some(vec![
             AttentionLayerConfig {
                 layer_type: AttentionLayerType::Sliding,

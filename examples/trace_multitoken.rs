@@ -322,8 +322,8 @@ fn main() {
     println!("Token 17 ('2') logit: {:.4}, rank: {}", logits[17], rank_17);
     println!();
     println!("Top 5 predictions:");
-    for i in 0..5 {
-        println!("  {}: token {} = {:.4}", i + 1, indexed[i].0, indexed[i].1);
+    for (i, &(tok, logit)) in indexed.iter().take(5).enumerate() {
+        println!("  {}: token {} = {:.4}", i + 1, tok, logit);
     }
 
     println!();

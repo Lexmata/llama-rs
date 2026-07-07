@@ -1844,9 +1844,9 @@ mod tests {
     #[test]
     fn test_attention_gqa() {
         // Test Grouped Query Attention: 4 query heads, 2 KV heads
-        let q = Tensor::from_f32(&vec![1.0f32; 4 * 1 * 4], vec![4, 1, 4]).unwrap();
-        let k = Tensor::from_f32(&vec![1.0f32; 2 * 1 * 4], vec![2, 1, 4]).unwrap();
-        let v = Tensor::from_f32(&vec![1.0f32; 2 * 1 * 4], vec![2, 1, 4]).unwrap();
+        let q = Tensor::from_f32(&[1.0f32; 16], vec![4, 1, 4]).unwrap();
+        let k = Tensor::from_f32(&[1.0f32; 8], vec![2, 1, 4]).unwrap();
+        let v = Tensor::from_f32(&[1.0f32; 8], vec![2, 1, 4]).unwrap();
         let mut out = Tensor::zeros(vec![4, 1, 4], DType::F32);
 
         attention(&q, &k, &v, &mut out, 0.5).unwrap();

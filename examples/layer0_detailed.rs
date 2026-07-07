@@ -90,19 +90,6 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-fn softmax(scores: &mut [f32]) {
-    let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0f32;
-    for s in scores.iter_mut() {
-        *s = (*s - max_score).exp();
-        sum += *s;
-    }
-    let inv_sum = 1.0 / sum;
-    for s in scores.iter_mut() {
-        *s *= inv_sum;
-    }
-}
-
 fn apply_rope(data: &mut [f32], pos: usize, head_dim: usize, freq_base: f32) {
     let half_dim = head_dim / 2;
     let position = pos as f32;
@@ -311,7 +298,7 @@ fn main() {
 
     // ===== Step 7: Attention =====
     println!("===== Step 7: Attention (single token, kv_len=1) =====");
-    let kv_len = 1;
+    let _kv_len = 1;
     let queries_per_kv = num_heads / num_kv_heads;
     let mut attn_out = vec![0.0f32; num_heads * head_dim];
 
@@ -334,9 +321,7 @@ fn main() {
         // Softmax over single element = 1.0
         // So attention output = V
         let out_offset = head * head_dim;
-        for d in 0..head_dim {
-            attn_out[out_offset + d] = v_vec[d];
-        }
+        attn_out[out_offset..out_offset + head_dim].copy_from_slice(&v_vec[..head_dim]);
 
         if head < 2 {
             println!("Head {}: Q@K dot={:.4}, scaled={:.4}", head, dot, scaled);
@@ -368,7 +353,7 @@ fn main() {
 
     // ===== Step 9: Residual =====
     println!("===== Step 9: Residual Connection =====");
-    let mut h2: Vec<f32> = h.iter().zip(attn_proj.iter()).map(|(a, b)| a + b).collect();
+    let h2: Vec<f32> = h.iter().zip(attn_proj.iter()).map(|(a, b)| a + b).collect();
     let (h2_min, h2_max, h2_mean, _) = tensor_stats(&h2);
     println!(
         "After attention residual: min={:.6}, max={:.6}, mean={:.9}",

@@ -1172,11 +1172,13 @@ mod tests {
             mscale_all_dim: 1.0,
         };
         let _ = yarn;
-        let mut config = ModelConfig::default();
-        config.num_layers = 0;
-        config.vocab_size = 4;
-        config.hidden_size = 4;
-        let token_embd = Tensor::from_f32(&vec![0.0_f32; 16], vec![4, 4]).unwrap();
+        let config = ModelConfig {
+            num_layers: 0,
+            vocab_size: 4,
+            hidden_size: 4,
+            ..Default::default()
+        };
+        let token_embd = Tensor::from_f32(&[0.0_f32; 16], vec![4, 4]).unwrap();
         let output_norm = const_norm(4, 1.0);
         let lm_head = const_linear(vec![4, 4], 0.0);
         let err = DeepSeekModel::new(
@@ -1302,7 +1304,7 @@ mod tests {
             head_norm: const_norm(hidden, 1.0),
             head: const_linear(vec![hidden, vocab], 0.02),
         };
-        let mut ls = layers_model.into_layers_for_test();
+        let ls = layers_model.into_layers_for_test();
         let token_embd = Tensor::from_f32(
             &(0..vocab * hidden)
                 .map(|i| (i as f32) * 0.001)

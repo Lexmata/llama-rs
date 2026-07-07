@@ -28,14 +28,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // GGUF shape is [4864, 896]
     // In GGUF column-major, element (i, j) is at index i + j * 4864
-    let in_features = 4864;
-    let out_features = 896;
+    let _in_features = 4864;
+    let _out_features = 896;
 
     println!("\nFirst 256 dequantized elements (should be first Q6_K block):");
-    for i in 0..256 {
-        if i < 10 {
-            print!("{:.6}, ", data[i]);
-        }
+    for &d in &data[..10] {
+        print!("{d:.6}, ");
     }
     println!("...");
 

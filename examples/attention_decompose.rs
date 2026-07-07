@@ -23,8 +23,10 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
         .data
         .get_tensor(name)
-        .expect(&format!("No tensor: {}", name));
-    let tensor_data = gguf.tensor_data(name).expect(&format!("No data: {}", name));
+        .unwrap_or_else(|| panic!("No tensor: {}", name));
+    let tensor_data = gguf
+        .tensor_data(name)
+        .unwrap_or_else(|| panic!("No data: {}", name));
     let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
     let dtype = DType::from(tensor_info.dtype);
     Tensor::new(tensor_data.to_vec(), shape, dtype).expect("Failed to create tensor")
@@ -176,7 +178,7 @@ fn main() {
 
     // Decompose scores for query at position 3
     let q_vec_no_bias = &q_no_bias[query_pos][head * head_dim..(head + 1) * head_dim];
-    let q_vec_with_bias = &q_with_bias[query_pos][head * head_dim..(head + 1) * head_dim];
+    let _q_vec_with_bias = &q_with_bias[query_pos][head * head_dim..(head + 1) * head_dim];
 
     let qb = q_bias
         .as_ref()
@@ -191,8 +193,8 @@ fn main() {
 
     let mut scores_no_bias = vec![0.0f32; 4];
     let mut scores_with_bias = vec![0.0f32; 4];
-    let mut q_dot_kb = vec![0.0f32; 4]; // same for all key positions
-    let mut qb_dot_k = vec![0.0f32; 4];
+    let mut q_dot_kb = [0.0f32; 4]; // same for all key positions
+    let mut qb_dot_k = [0.0f32; 4];
     let qb_dot_kb: f32;
 
     // Q @ K_bias (same for all key positions)
@@ -231,7 +233,7 @@ fn main() {
 
     for kv_pos in 0..4 {
         let k_vec_no_bias = &k_no_bias[kv_pos][kv_head * head_dim..(kv_head + 1) * head_dim];
-        let k_vec_with_bias = &k_with_bias[kv_pos][kv_head * head_dim..(kv_head + 1) * head_dim];
+        let _k_vec_with_bias = &k_with_bias[kv_pos][kv_head * head_dim..(kv_head + 1) * head_dim];
 
         // Q @ K (content-content)
         let q_dot_k: f32 = q_vec_no_bias

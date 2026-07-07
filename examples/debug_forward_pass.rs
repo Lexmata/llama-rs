@@ -63,18 +63,6 @@ fn apply_rope_neox(data: &mut [f32], pos: usize, head_dim: usize, freq_base: f32
     }
 }
 
-fn softmax(scores: &mut [f32]) {
-    let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0f32;
-    for s in scores.iter_mut() {
-        *s = (*s - max_score).exp();
-        sum += *s;
-    }
-    for s in scores.iter_mut() {
-        *s /= sum;
-    }
-}
-
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
@@ -105,7 +93,7 @@ fn main() {
     let intermediate_size = 4864;
     let scale = 1.0 / (head_dim as f32).sqrt();
     let queries_per_kv = num_heads / num_kv_heads;
-    let max_seq_len = 512;
+    let _max_seq_len = 512;
     let n_layers = 24;
     let eps = 1e-6f32;
     let freq_base = 1000000.0f32;
@@ -230,7 +218,7 @@ fn main() {
 
             // Score (single position so softmax is 1.0)
             let dot: f32 = q_vec.iter().zip(k_vec.iter()).map(|(a, b)| a * b).sum();
-            let score = dot * scale; // For single position, softmax(score) = 1.0
+            let _score = dot * scale; // For single position, softmax(score) = 1.0
 
             // Copy value
             let v_vec = &v_caches[layer][kv_head];
@@ -293,14 +281,8 @@ fn main() {
     }
 
     println!("\nNumeric tokens [16-20]:");
-    for i in 16..21 {
+    for (i, &logit) in logits.iter().enumerate().take(21).skip(16) {
         let rank = indexed.iter().position(|(idx, _)| *idx == i).unwrap() + 1;
-        println!(
-            "  Token {} ('{}'), rank {}: {:.4}",
-            i,
-            i - 15,
-            rank,
-            logits[i]
-        );
+        println!("  Token {} ('{}'), rank {}: {:.4}", i, i - 15, rank, logit);
     }
 }

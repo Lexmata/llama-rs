@@ -508,7 +508,7 @@ mod tests {
         }
 
         let data = buffer.into_inner();
-        assert!(data.len() > 0);
+        assert!(!data.is_empty());
 
         // Check magic number
         let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);

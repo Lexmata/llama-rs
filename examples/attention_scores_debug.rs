@@ -10,8 +10,10 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
         .data
         .get_tensor(name)
-        .expect(&format!("No tensor: {}", name));
-    let tensor_data = gguf.tensor_data(name).expect(&format!("No data: {}", name));
+        .unwrap_or_else(|| panic!("No tensor: {name}"));
+    let tensor_data = gguf
+        .tensor_data(name)
+        .unwrap_or_else(|| panic!("No data: {name}"));
     let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
     let dtype = DType::from(tensor_info.dtype);
     Tensor::new(tensor_data.to_vec(), shape, dtype).expect("Failed to create tensor")
@@ -233,7 +235,7 @@ fn main() {
 
     let head = 0;
     let kv_head = 0;
-    let q_vec = &q[head * head_dim..(head + 1) * head_dim];
+    let _q_vec = &q[head * head_dim..(head + 1) * head_dim];
 
     // What would scores be WITHOUT biases?
     println!("Without biases:");
@@ -243,8 +245,8 @@ fn main() {
         .map(|(i, &v)| v - q_bias.as_ref().map(|b| b[i]).unwrap_or(0.0))
         .collect::<Vec<_>>()[head * head_dim..(head + 1) * head_dim];
 
-    for kv_pos in 0..4 {
-        let k_no_bias: Vec<f32> = all_k[kv_pos][kv_head * head_dim..(kv_head + 1) * head_dim]
+    for (kv_pos, k_row) in all_k.iter().enumerate().take(4) {
+        let k_no_bias: Vec<f32> = k_row[kv_head * head_dim..(kv_head + 1) * head_dim]
             .iter()
             .enumerate()
             .map(|(i, &v)| v - k_bias.as_ref().map(|b| b[i]).unwrap_or(0.0))

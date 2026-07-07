@@ -1,7 +1,7 @@
 //! Debug FFN computation to find the issue
 
 use llama_rs::{
-    backend::{Backend, cpu::CpuBackend},
+    backend::cpu::CpuBackend,
     model::load_llama_model,
     tensor::{DType, Tensor},
 };
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // At pos=0, attention output = V replicated
     let v_data = v.as_f32()?;
-    let v_heads: Vec<_> = v_data.chunks(head_dim).collect();
+    let _v_heads: Vec<_> = v_data.chunks(head_dim).collect();
 
     let mut attn_out = vec![0.0f32; num_heads * head_dim];
     let num_q_per_kv = num_heads / num_kv_heads;

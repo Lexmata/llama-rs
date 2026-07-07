@@ -39,7 +39,7 @@ fn main() {
     eprintln!("\nCreating GPU-only inference engine...");
     let upload_start = Instant::now();
     let mut gpu =
-        GpuOnlyInference::from_model(&model, 2048).expect("Failed to create GPU inference");
+        GpuOnlyInference::from_model(model, 2048).expect("Failed to create GPU inference");
     eprintln!("GPU ready in {:.2}s", upload_start.elapsed().as_secs_f32());
 
     // Create sampler

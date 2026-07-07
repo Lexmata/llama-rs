@@ -92,8 +92,8 @@ fn main() {
 
     println!();
     println!("Expected computation for head 1:");
-    let score10 = (-1.0 * 0.0 + 0.0 * 0.0 + 1.0 * 1.0 + 2.0 * 0.0) * scale;
-    let score11 = (-1.0 * 0.0 + 0.0 * 0.0 + 1.0 * 0.0 + 2.0 * 1.0) * scale;
+    let score10 = (-0.0 + 0.0 * 0.0 + 1.0 * 1.0 + 2.0 * 0.0) * scale;
+    let score11 = (-0.0 + 0.0 * 0.0 + 1.0 * 0.0 + 2.0 * 1.0) * scale;
     println!("  Score(pos0) = {} * {} = {}", 1.0, scale, score10);
     println!("  Score(pos1) = {} * {} = {}", 2.0, scale, score11);
 
@@ -144,7 +144,7 @@ fn main() {
     println!("=== GQA Test (4 query heads, 2 KV heads) ===");
 
     let num_heads = 4;
-    let num_kv_heads = 2;
+    let _num_kv_heads = 2;
     // Heads 0, 1 share KV head 0
     // Heads 2, 3 share KV head 1
 
