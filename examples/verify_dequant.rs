@@ -63,7 +63,7 @@ fn main() {
 
         // Simple NPY parsing - skip header and read f64 values
         // NPY header ends with '\n', then data follows
-        let header_end = npy_data.iter().position(|&b| b == b'\n').unwrap_or(0) + 1;
+        let _header_end = npy_data.iter().position(|&b| b == b'\n').unwrap_or(0) + 1;
 
         // Actually NPY header can be more complex. Let's just read the float data
         // The header describes dtype and shape. For float64, each value is 8 bytes

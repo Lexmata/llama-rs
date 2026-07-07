@@ -2,7 +2,6 @@
 //! Builds synthetic GGUF files in-process, writes to tempfiles, loads them back,
 //! and verifies metadata and tensor round-tripping.
 
-use bytemuck;
 use llama_rs::GgufFile;
 use llama_rs::gguf::{GgmlType, GgufWriter, TensorToWrite};
 use llama_rs::gguf::{MetadataArray, MetadataValue};
@@ -21,7 +20,7 @@ fn test_gguf_roundtrip_metadata() {
         let mut writer = GgufWriter::create(path).expect("create writer");
         writer.add_string("general.architecture", "llama");
         writer.add_u32("llama.block_count", 2);
-        writer.add_f32("test.float", 3.14);
+        writer.add_f32("test.float", 2.75);
         writer.add_bool("test.flag", true);
         writer.add_u64("test.big", 0x1234_5678_9abc_def0);
         writer.write().expect("write gguf");
@@ -30,7 +29,7 @@ fn test_gguf_roundtrip_metadata() {
     let gguf = GgufFile::open(path).expect("open gguf");
     assert_eq!(gguf.data.get_string("general.architecture"), Some("llama"));
     assert_eq!(gguf.data.get_u32("llama.block_count"), Some(2));
-    assert_eq!(gguf.data.get_f32("test.float"), Some(3.14));
+    assert_eq!(gguf.data.get_f32("test.float"), Some(2.75));
     assert_eq!(gguf.data.get_bool("test.flag"), Some(true));
     assert_eq!(gguf.data.get_u64("test.big"), Some(0x1234_5678_9abc_def0));
 }
@@ -287,7 +286,10 @@ fn test_embedded_mini_model() {
     ];
 
     for (name, expected_dims) in expected_tensors {
-        let info = gguf.data.get_tensor(name).expect(&format!("tensor {name}"));
+        let info = gguf
+            .data
+            .get_tensor(name)
+            .unwrap_or_else(|| panic!("tensor {name}"));
         assert_eq!(info.dims, expected_dims, "tensor {name}");
         assert_eq!(info.dtype, GgmlType::F32);
         assert!(gguf.tensor_data(name).is_some(), "tensor data for {name}");

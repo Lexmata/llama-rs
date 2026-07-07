@@ -88,7 +88,7 @@ fn main() {
     let num_heads = 14;
     let head_dim = 64;
     let num_kv_heads = 2;
-    let queries_per_kv = num_heads / num_kv_heads;
+    let _queries_per_kv = num_heads / num_kv_heads;
     let eps = 1e-6f32;
     let freq_base = 1000000.0f32;
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -170,8 +170,8 @@ fn main() {
             let kv_head = 0; // head 0 uses kv_head 0
 
             let mut scores = Vec::new();
-            for kv_pos in 0..=pos {
-                let k_head = &k_cache[kv_pos][kv_head * head_dim..(kv_head + 1) * head_dim];
+            for k_row in k_cache.iter().take(pos + 1) {
+                let k_head = &k_row[kv_head * head_dim..(kv_head + 1) * head_dim];
                 let dot: f32 = q_head.iter().zip(k_head).map(|(qi, ki)| qi * ki).sum();
                 scores.push(dot * scale);
             }

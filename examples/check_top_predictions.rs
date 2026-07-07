@@ -25,8 +25,7 @@ fn get_top_predictions(
     indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
 
     println!("{}:", desc);
-    for i in 0..n {
-        let (tok_id, logit) = indexed[i];
+    for (i, &(tok_id, logit)) in indexed.iter().take(n).enumerate() {
         let tok_str = tokenizer
             .decode(&[tok_id as u32])
             .unwrap_or_else(|_| format!("<{}>", tok_id));

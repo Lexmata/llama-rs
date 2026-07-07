@@ -88,7 +88,7 @@ fn main() {
     let num_heads = 14;
     let head_dim = 64;
     let num_kv_heads = 2;
-    let queries_per_kv = num_heads / num_kv_heads;
+    let _queries_per_kv = num_heads / num_kv_heads;
     let eps = 1e-6f32;
     let freq_base = 1000000.0f32;
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -98,7 +98,7 @@ fn main() {
     let wq = dequant(&backend, &load_tensor(&gguf, "blk.0.attn_q.weight"));
     let wk = dequant(&backend, &load_tensor(&gguf, "blk.0.attn_k.weight"));
     let wv = dequant(&backend, &load_tensor(&gguf, "blk.0.attn_v.weight"));
-    let wo = dequant(&backend, &load_tensor(&gguf, "blk.0.attn_output.weight"));
+    let _wo = dequant(&backend, &load_tensor(&gguf, "blk.0.attn_output.weight"));
 
     let q_bias = try_load_tensor(&gguf, "blk.0.attn_q.bias").map(|t| dequant(&backend, &t));
     let k_bias = try_load_tensor(&gguf, "blk.0.attn_k.bias").map(|t| dequant(&backend, &t));
@@ -169,8 +169,8 @@ fn main() {
         // Compute scores against all cached K
         println!("Attention scores (head 0):");
         let mut scores = Vec::new();
-        for kv_pos in 0..=pos {
-            let k_head = &k_cache[kv_pos][kv_head * head_dim..(kv_head + 1) * head_dim];
+        for (kv_pos, k_row) in k_cache.iter().enumerate().take(pos + 1) {
+            let k_head = &k_row[kv_head * head_dim..(kv_head + 1) * head_dim];
             let dot: f32 = q_head.iter().zip(k_head).map(|(qi, ki)| qi * ki).sum();
             let score = dot * scale;
             scores.push(score);

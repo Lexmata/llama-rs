@@ -10,8 +10,10 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
         .data
         .get_tensor(name)
-        .expect(&format!("No tensor: {}", name));
-    let tensor_data = gguf.tensor_data(name).expect(&format!("No data: {}", name));
+        .unwrap_or_else(|| panic!("No tensor: {}", name));
+    let tensor_data = gguf
+        .tensor_data(name)
+        .unwrap_or_else(|| panic!("No data: {}", name));
     let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
     let dtype = DType::from(tensor_info.dtype);
     Tensor::new(tensor_data.to_vec(), shape, dtype).expect("Failed to create tensor")
@@ -28,28 +30,6 @@ fn dequant(backend: &CpuBackend, t: &Tensor) -> Vec<f32> {
     }
 }
 
-fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let sum_sq: f32 = x.iter().map(|v| v * v).sum();
-    let rms = (sum_sq / x.len() as f32 + eps).sqrt();
-    let inv_rms = 1.0 / rms;
-    x.iter()
-        .zip(w.iter())
-        .map(|(v, wt)| v * inv_rms * wt)
-        .collect()
-}
-
-fn vec_mat(x: &[f32], w: &[f32], k: usize, n: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; n];
-    for j in 0..n {
-        let mut sum = 0.0f32;
-        for i in 0..k {
-            sum += x[i] * w[i + j * k];
-        }
-        out[j] = sum;
-    }
-    out
-}
-
 fn main() {
     let model_path = "/home/joseph/Models/qwen2.5-0.5b-instruct-q4_k_m.gguf";
     let gguf = GgufFile::open(Path::new(model_path)).expect("Failed to open GGUF");
@@ -57,7 +37,7 @@ fn main() {
 
     let hidden_size = 896;
     let vocab_size = 151936;
-    let eps = 1e-6f32;
+    let _eps = 1e-6f32;
 
     println!("=== Logit Analysis ===");
     println!();

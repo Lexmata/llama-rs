@@ -10,10 +10,10 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
         .data
         .get_tensor(name)
-        .expect(&format!("No tensor: {}", name));
+        .unwrap_or_else(|| panic!("No tensor: {name}"));
     let tensor_data = gguf
         .tensor_data(name)
-        .expect(&format!("No data for: {}", name));
+        .unwrap_or_else(|| panic!("No data for: {name}"));
     let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
     let dtype = DType::from(tensor_info.dtype);
     Tensor::new(tensor_data.to_vec(), shape, dtype).expect("Failed to create tensor")
@@ -94,7 +94,7 @@ fn main() {
     let q_weights = dequant(&backend, &q_proj);
     let k_weights = dequant(&backend, &k_proj);
     let v_weights = dequant(&backend, &v_proj);
-    let out_weights = dequant(&backend, &out_proj);
+    let _out_weights = dequant(&backend, &out_proj);
 
     println!("\nWeights loaded:");
     println!("  Q: [{}, {}]", q_proj.shape()[0], q_proj.shape()[1]);

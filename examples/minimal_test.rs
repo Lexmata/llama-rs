@@ -108,15 +108,9 @@ fn main() {
 
     // Check numeric tokens
     println!("\nNumeric tokens:");
-    for i in 16..21 {
+    for (i, &logit) in logits.iter().enumerate().take(21).skip(16) {
         let rank = indexed.iter().position(|(idx, _)| *idx == i).unwrap() + 1;
-        println!(
-            "  Token {} ('{}'), rank {}: {:.4}",
-            i,
-            i - 15,
-            rank,
-            logits[i]
-        );
+        println!("  Token {} ('{}'), rank {}: {:.4}", i, i - 15, rank, logit);
     }
 
     // Now test if THIS matches what llama-cpp would produce if we skip layers

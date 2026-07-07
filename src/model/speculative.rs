@@ -496,11 +496,12 @@ mod tests {
 
     #[test]
     fn test_speculative_stats() {
-        let mut stats = SpeculativeStats::default();
-        stats.total_tokens = 100;
-        stats.accepted_tokens = 75;
-        stats.rejected_tokens = 25;
-        stats.batches = 20;
+        let stats = SpeculativeStats {
+            total_tokens: 100,
+            accepted_tokens: 75,
+            rejected_tokens: 25,
+            batches: 20,
+        };
 
         assert!((stats.acceptance_rate() - 0.75).abs() < 0.01);
         assert!((stats.avg_accepted_per_batch() - 3.75).abs() < 0.01);

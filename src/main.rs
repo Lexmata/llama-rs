@@ -1148,19 +1148,19 @@ fn run_inference(
     prompt: Option<&str>,
     config: EngineConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Ok(gguf) = GgufFile::open(model_path) {
-        if let Some(arch_str) = gguf.data.get_string("general.architecture") {
-            let arch = llama_rs::model::Architecture::from_gguf_str(arch_str);
-            if arch.is_encoder_only() {
-                eprintln!(
-                    "Note: {} is an encoder-only model ({}). Running embeddings instead of text generation.",
-                    model_path.rsplit('/').next().unwrap_or(model_path),
-                    arch.as_str()
-                );
-                eprintln!("Use `llama-rs embed` for embedding extraction.\n");
-                let text = prompt.unwrap_or("Hello");
-                return run_embed(model_path, text, "json");
-            }
+    if let Ok(gguf) = GgufFile::open(model_path)
+        && let Some(arch_str) = gguf.data.get_string("general.architecture")
+    {
+        let arch = llama_rs::model::Architecture::from_gguf_str(arch_str);
+        if arch.is_encoder_only() {
+            eprintln!(
+                "Note: {} is an encoder-only model ({}). Running embeddings instead of text generation.",
+                model_path.rsplit('/').next().unwrap_or(model_path),
+                arch.as_str()
+            );
+            eprintln!("Use `llama-rs embed` for embedding extraction.\n");
+            let text = prompt.unwrap_or("Hello");
+            return run_embed(model_path, text, "json");
         }
     }
 
@@ -2011,7 +2011,7 @@ fn run_download(
                 println!("Run: llama-rs run {}", dir.display());
                 return Ok(());
             }
-            Ok(RepoType::Gguf) | _ => {
+            _ => {
                 // Existing GGUF listing behaviour
                 println!("\nFetching available GGUF files...");
                 let files = client.list_gguf_files(&repo_id)?;

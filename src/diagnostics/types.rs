@@ -148,7 +148,7 @@ mod tests {
             MetadataValue::Bool(true),
             MetadataValue::Int(-7),
             MetadataValue::UInt(42),
-            MetadataValue::Float(3.14),
+            MetadataValue::Float(2.75),
             MetadataValue::String("hello".into()),
             MetadataValue::Array(vec![MetadataValue::UInt(1), MetadataValue::UInt(2)]),
         ];

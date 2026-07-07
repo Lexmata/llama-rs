@@ -10,8 +10,10 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
         .data
         .get_tensor(name)
-        .expect(&format!("No tensor: {}", name));
-    let tensor_data = gguf.tensor_data(name).expect(&format!("No data: {}", name));
+        .unwrap_or_else(|| panic!("No tensor: {}", name));
+    let tensor_data = gguf
+        .tensor_data(name)
+        .unwrap_or_else(|| panic!("No data: {}", name));
     let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
     let dtype = DType::from(tensor_info.dtype);
     Tensor::new(tensor_data.to_vec(), shape, dtype).expect("Failed to create tensor")
@@ -270,7 +272,7 @@ fn main() {
             let (_, _, _, attn_rms) = stats(&attn_proj);
 
             // Residual
-            let mut h_after_attn: Vec<f32> =
+            let h_after_attn: Vec<f32> =
                 h.iter().zip(attn_proj.iter()).map(|(a, b)| a + b).collect();
 
             // === FFN ===

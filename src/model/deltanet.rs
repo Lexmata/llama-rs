@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn test_softplus() {
-        assert!((softplus(0.0) - 0.6931).abs() < 1e-3);
+        assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-3);
         assert!((softplus(25.0) - 25.0).abs() < 1e-6);
     }
 

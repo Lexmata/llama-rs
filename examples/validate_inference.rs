@@ -152,9 +152,7 @@ fn main() {
     println!("=== Manual Logit Test ===");
 
     // Use a random-ish hidden state
-    let test_hidden: Vec<f32> = (0..hidden_size)
-        .map(|i| ((i as f32 * 0.01).sin()))
-        .collect();
+    let test_hidden: Vec<f32> = (0..hidden_size).map(|i| (i as f32 * 0.01).sin()).collect();
     let (h_min, h_max, h_mean, _) = stats(&test_hidden);
     println!(
         "Test hidden: min={:.4}, max={:.4}, mean={:.4}",
@@ -171,13 +169,13 @@ fn main() {
 
     // Compute all logits
     let mut logits = vec![0.0f32; vocab_size];
-    for j in 0..vocab_size {
+    for (j, logit) in logits.iter_mut().enumerate() {
         let row_start = j * hidden_size;
         let mut sum = 0.0f32;
         for i in 0..hidden_size {
             sum += test_hidden[i] * out_w[row_start + i];
         }
-        logits[j] = sum;
+        *logit = sum;
     }
 
     let (l_min, l_max, l_mean, l_std) = stats(&logits);
@@ -190,7 +188,7 @@ fn main() {
     let mut indexed: Vec<(usize, f32)> = logits.iter().cloned().enumerate().collect();
     indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     println!("Top 5 predictions:");
-    for i in 0..5 {
-        println!("  {}: token {} = {:.4}", i + 1, indexed[i].0, indexed[i].1);
+    for (i, &(tok, logit)) in indexed.iter().take(5).enumerate() {
+        println!("  {}: token {} = {:.4}", i + 1, tok, logit);
     }
 }

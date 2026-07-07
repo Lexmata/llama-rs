@@ -1164,187 +1164,6 @@ pub fn dot_q8_k(weights: &[BlockQ8K], x: &[f32]) -> f32 {
 // Tests
 // =============================================================================
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_dot_product() {
-        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let b = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
-
-        let result = dot_f32(&a, &b);
-        assert!((result - 36.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_sum() {
-        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
-        let result = sum_f32(&a);
-        assert!((result - 55.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_max() {
-        let a = vec![1.0, 5.0, 3.0, 9.0, 2.0, 8.0, 4.0, 7.0, 6.0];
-        let result = max_f32(&a);
-        assert!((result - 9.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_rms_norm() {
-        let x = vec![1.0, 2.0, 3.0, 4.0];
-        let weight = vec![1.0, 1.0, 1.0, 1.0];
-        let mut out = vec![0.0; 4];
-
-        rms_norm(&x, &weight, 1e-6, &mut out);
-
-        // RMS = sqrt((1+4+9+16)/4) = sqrt(7.5) ≈ 2.739
-        // Each output should be x[i] / rms
-        let rms = (30.0f32 / 4.0).sqrt();
-        for i in 0..4 {
-            let expected = x[i] / rms;
-            assert!(
-                (out[i] - expected).abs() < 1e-5,
-                "mismatch at {}: {} vs {}",
-                i,
-                out[i],
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn test_scale() {
-        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let mut out = vec![0.0; 8];
-
-        scale_f32(&a, 2.0, &mut out);
-
-        for i in 0..8 {
-            assert!((out[i] - a[i] * 2.0).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn test_silu_mul_inplace() {
-        let mut gate = vec![1.0, -1.0, 2.0, 0.0, 0.5, -0.5, 3.0, -2.0];
-        let up = vec![2.0, 3.0, 1.0, 5.0, 4.0, 2.0, 0.5, 1.0];
-        let original_gate = gate.clone();
-
-        silu_mul_inplace(&mut gate, &up);
-
-        for i in 0..gate.len() {
-            let x = original_gate[i];
-            let expected = x / (1.0 + (-x).exp()) * up[i];
-            assert!(
-                (gate[i] - expected).abs() < 1e-5,
-                "mismatch at {}: {} vs {}",
-                i,
-                gate[i],
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn test_axpy() {
-        let x = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let mut y = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
-
-        axpy_f32(2.0, &x, &mut y);
-
-        let expected = vec![12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0, 96.0];
-        for i in 0..8 {
-            assert!(
-                (y[i] - expected[i]).abs() < 1e-6,
-                "mismatch at {}: {} vs {}",
-                i,
-                y[i],
-                expected[i]
-            );
-        }
-    }
-
-    #[test]
-    fn test_feature_detection() {
-        // Just ensure these don't panic
-        println!("AVX2: {}", has_avx2());
-        println!("AVX-512: {}", has_avx512());
-    }
-
-    #[test]
-    fn test_dot_sign_bits() {
-        let values: Vec<f32> = (0..128).map(|i| (i as f32) * 0.1).collect();
-        let mut bits = vec![0u64; 2];
-        for i in 0..128 {
-            if i % 2 == 0 {
-                bits[i / 64] |= 1u64 << (i % 64);
-            }
-        }
-        let result = dot_with_sign_bits_fast(&values, &bits, 128);
-        let mut expected = 0.0f32;
-        for i in 0..128 {
-            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-            expected += values[i] * sign;
-        }
-        assert!(
-            (result - expected).abs() < 1e-3,
-            "got {result}, expected {expected}"
-        );
-    }
-
-    #[test]
-    fn test_dot_sign_bits_fast_basic() {
-        let values = vec![1.0f32, 2.0, 3.0, 4.0];
-        let bits: Vec<u64> = vec![0b1010]; // bits: idx0=0(-1), idx1=1(+1), idx2=0(-1), idx3=1(+1)
-        let result = super::dot_with_sign_bits_fast(&values, &bits, 4);
-        let expected = -1.0 + 2.0 - 3.0 + 4.0; // 2.0
-        assert!(
-            (result - expected).abs() < 1e-5,
-            "got {result}, expected {expected}"
-        );
-    }
-
-    #[test]
-    fn test_dot_sign_bits_fast_all_ones() {
-        let n = 128;
-        let values: Vec<f32> = (0..n).map(|i| (i + 1) as f32).collect();
-        let bits: Vec<u64> = vec![u64::MAX; (n + 63) / 64];
-        let result = super::dot_with_sign_bits_fast(&values, &bits, n);
-        let expected: f32 = values.iter().sum();
-        assert!(
-            (result - expected).abs() < 1e-2,
-            "got {result}, expected {expected}"
-        );
-    }
-
-    #[test]
-    fn test_dot_sign_bits_fast_all_zeros() {
-        let n = 64;
-        let values: Vec<f32> = vec![1.0; n];
-        let bits: Vec<u64> = vec![0u64];
-        let result = super::dot_with_sign_bits_fast(&values, &bits, n);
-        let expected = -(n as f32);
-        assert!(
-            (result - expected).abs() < 1e-5,
-            "got {result}, expected {expected}"
-        );
-    }
-
-    #[test]
-    fn test_dot_sign_bits_fast_odd_count() {
-        let values = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
-        let bits: Vec<u64> = vec![0b1111111]; // all +1
-        let result = super::dot_with_sign_bits_fast(&values, &bits, 7);
-        let expected: f32 = values.iter().sum();
-        assert!(
-            (result - expected).abs() < 1e-5,
-            "got {result}, expected {expected}"
-        );
-    }
-}
-
 // =============================================================================
 // TurboQuant SIMD helpers
 // =============================================================================
@@ -1511,4 +1330,185 @@ unsafe fn dot_sign_bits_neon(values: &[f32], bits: &[u64], count: usize) -> f32 
     }
 
     vaddvq_f32(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dot_product() {
+        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let b = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+
+        let result = dot_f32(&a, &b);
+        assert!((result - 36.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_sum() {
+        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let result = sum_f32(&a);
+        assert!((result - 55.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_max() {
+        let a = vec![1.0, 5.0, 3.0, 9.0, 2.0, 8.0, 4.0, 7.0, 6.0];
+        let result = max_f32(&a);
+        assert!((result - 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_rms_norm() {
+        let x = vec![1.0, 2.0, 3.0, 4.0];
+        let weight = vec![1.0, 1.0, 1.0, 1.0];
+        let mut out = vec![0.0; 4];
+
+        rms_norm(&x, &weight, 1e-6, &mut out);
+
+        // RMS = sqrt((1+4+9+16)/4) = sqrt(7.5) ≈ 2.739
+        // Each output should be x[i] / rms
+        let rms = (30.0f32 / 4.0).sqrt();
+        for i in 0..4 {
+            let expected = x[i] / rms;
+            assert!(
+                (out[i] - expected).abs() < 1e-5,
+                "mismatch at {}: {} vs {}",
+                i,
+                out[i],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_scale() {
+        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let mut out = vec![0.0; 8];
+
+        scale_f32(&a, 2.0, &mut out);
+
+        for i in 0..8 {
+            assert!((out[i] - a[i] * 2.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_silu_mul_inplace() {
+        let mut gate = vec![1.0, -1.0, 2.0, 0.0, 0.5, -0.5, 3.0, -2.0];
+        let up = vec![2.0, 3.0, 1.0, 5.0, 4.0, 2.0, 0.5, 1.0];
+        let original_gate = gate.clone();
+
+        silu_mul_inplace(&mut gate, &up);
+
+        for i in 0..gate.len() {
+            let x = original_gate[i];
+            let expected = x / (1.0 + (-x).exp()) * up[i];
+            assert!(
+                (gate[i] - expected).abs() < 1e-5,
+                "mismatch at {}: {} vs {}",
+                i,
+                gate[i],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_axpy() {
+        let x = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let mut y = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+
+        axpy_f32(2.0, &x, &mut y);
+
+        let expected = [12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0, 96.0];
+        for i in 0..8 {
+            assert!(
+                (y[i] - expected[i]).abs() < 1e-6,
+                "mismatch at {}: {} vs {}",
+                i,
+                y[i],
+                expected[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_feature_detection() {
+        // Just ensure these don't panic
+        println!("AVX2: {}", has_avx2());
+        println!("AVX-512: {}", has_avx512());
+    }
+
+    #[test]
+    fn test_dot_sign_bits() {
+        let values: Vec<f32> = (0..128).map(|i| (i as f32) * 0.1).collect();
+        let mut bits = vec![0u64; 2];
+        for i in 0..128 {
+            if i % 2 == 0 {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        let result = dot_with_sign_bits_fast(&values, &bits, 128);
+        let mut expected = 0.0f32;
+        for (i, &v) in values.iter().enumerate() {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            expected += v * sign;
+        }
+        assert!(
+            (result - expected).abs() < 1e-3,
+            "got {result}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn test_dot_sign_bits_fast_basic() {
+        let values = vec![1.0f32, 2.0, 3.0, 4.0];
+        let bits: Vec<u64> = vec![0b1010]; // bits: idx0=0(-1), idx1=1(+1), idx2=0(-1), idx3=1(+1)
+        let result = super::dot_with_sign_bits_fast(&values, &bits, 4);
+        let expected = -1.0 + 2.0 - 3.0 + 4.0; // 2.0
+        assert!(
+            (result - expected).abs() < 1e-5,
+            "got {result}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn test_dot_sign_bits_fast_all_ones() {
+        let n: usize = 128;
+        let values: Vec<f32> = (0..n).map(|i| (i + 1) as f32).collect();
+        let bits: Vec<u64> = vec![u64::MAX; n.div_ceil(64)];
+        let result = super::dot_with_sign_bits_fast(&values, &bits, n);
+        let expected: f32 = values.iter().sum();
+        assert!(
+            (result - expected).abs() < 1e-2,
+            "got {result}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn test_dot_sign_bits_fast_all_zeros() {
+        let n = 64;
+        let values: Vec<f32> = vec![1.0; n];
+        let bits: Vec<u64> = vec![0u64];
+        let result = super::dot_with_sign_bits_fast(&values, &bits, n);
+        let expected = -(n as f32);
+        assert!(
+            (result - expected).abs() < 1e-5,
+            "got {result}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn test_dot_sign_bits_fast_odd_count() {
+        let values = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let bits: Vec<u64> = vec![0b1111111]; // all +1
+        let result = super::dot_with_sign_bits_fast(&values, &bits, 7);
+        let expected: f32 = values.iter().sum();
+        assert!(
+            (result - expected).abs() < 1e-5,
+            "got {result}, expected {expected}"
+        );
+    }
 }

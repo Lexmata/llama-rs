@@ -655,6 +655,18 @@ format = "json"
 "#
 }
 
+/// Parse a KV cache type string into a `KVCacheType` enum.
+pub fn parse_kv_cache_type(s: &str) -> crate::model::KVCacheType {
+    use crate::model::KVCacheType;
+    match s.to_lowercase().as_str() {
+        "turboquant2" | "tq2" => KVCacheType::TurboQuantMSE { bits: 2 },
+        "turboquant3" | "tq3" => KVCacheType::TurboQuantMSE { bits: 3 },
+        "turboquant2-qjl" | "tq2-qjl" => KVCacheType::TurboQuantProd { bits: 2 },
+        "turboquant3-qjl" | "tq3-qjl" => KVCacheType::TurboQuantProd { bits: 3 },
+        _ => KVCacheType::F32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,17 +823,5 @@ temperature = 0.3
             KVCacheType::TurboQuantProd { bits: 3 }
         );
         assert_eq!(parse_kv_cache_type(""), KVCacheType::F32);
-    }
-}
-
-/// Parse a KV cache type string into a `KVCacheType` enum.
-pub fn parse_kv_cache_type(s: &str) -> crate::model::KVCacheType {
-    use crate::model::KVCacheType;
-    match s.to_lowercase().as_str() {
-        "turboquant2" | "tq2" => KVCacheType::TurboQuantMSE { bits: 2 },
-        "turboquant3" | "tq3" => KVCacheType::TurboQuantMSE { bits: 3 },
-        "turboquant2-qjl" | "tq2-qjl" => KVCacheType::TurboQuantProd { bits: 2 },
-        "turboquant3-qjl" | "tq3-qjl" => KVCacheType::TurboQuantProd { bits: 3 },
-        _ => KVCacheType::F32,
     }
 }

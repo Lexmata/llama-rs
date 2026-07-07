@@ -342,7 +342,7 @@ fn main() {
 
     // Compare logits
     println!("Comparing logits (single token):");
-    compare(&logits_actual_data, &logits_manual, "logits");
+    compare(logits_actual_data, &logits_manual, "logits");
 
     // Check rank of token 17
     let mut indexed_actual: Vec<(usize, f32)> =
@@ -551,7 +551,7 @@ fn main() {
 
     // Compare logits
     println!("Comparing logits (two tokens):");
-    compare(&logits_actual2_data, &logits_manual2, "logits");
+    compare(logits_actual2_data, &logits_manual2, "logits");
 
     // Check rank of token 17
     let mut indexed_actual2: Vec<(usize, f32)> =

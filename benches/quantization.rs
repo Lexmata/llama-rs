@@ -3,7 +3,7 @@
 //! Run with: cargo bench
 
 use bytemuck::Zeroable;
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use llama_rs::Backend;
 use llama_rs::backend::cpu::CpuBackend;
 use llama_rs::tensor::quant::{
@@ -54,6 +54,7 @@ use llama_rs::tensor::quant::{
     dequantize_q8_k,
 };
 use llama_rs::tensor::{DType, Tensor};
+use std::hint::black_box;
 
 /// Benchmark tensor creation and basic operations
 fn tensor_creation(c: &mut Criterion) {

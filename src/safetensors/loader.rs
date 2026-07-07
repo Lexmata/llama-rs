@@ -614,7 +614,7 @@ mod tests {
             &dir_path.join("model.safetensors"),
             &[
                 ("model.norm.weight", vec![4], &norm_data),
-                ("model.embed_tokens.weight", vec![4, 4], &vec![0.5; 16]),
+                ("model.embed_tokens.weight", vec![4, 4], &[0.5; 16]),
             ],
         );
 

@@ -13,7 +13,6 @@ use llama_rs::backend::cpu::CpuBackend;
 use llama_rs::gguf::GgufFile;
 use llama_rs::tensor::{DType, Tensor};
 use std::path::Path;
-use std::sync::Arc;
 
 fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
@@ -331,7 +330,7 @@ fn main() {
             let up = vec_mat(&ffn_normed, &w_up, hidden_size, intermediate_size);
 
             // 3. SiLU(gate) * up
-            let mut intermediate: Vec<f32> = gate
+            let intermediate: Vec<f32> = gate
                 .iter()
                 .zip(up.iter())
                 .map(|(g, u)| silu(*g) * u)

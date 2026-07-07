@@ -774,7 +774,7 @@ mod tests {
         let mut slot1_nonzero = 0;
         for h in 0..num_heads {
             for d in 0..qk_head_dim {
-                if k_data[h * max_seq * qk_head_dim + 1 * qk_head_dim + d] != 0.0 {
+                if k_data[h * max_seq * qk_head_dim + qk_head_dim + d] != 0.0 {
                     slot1_nonzero += 1;
                 }
             }

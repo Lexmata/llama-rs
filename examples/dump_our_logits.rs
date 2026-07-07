@@ -303,13 +303,8 @@ fn main() {
 
     // Top 10
     println!("\n  Our top 10:");
-    for i in 0..10 {
-        println!(
-            "    {}. Token {}: logit = {:.4}",
-            i + 1,
-            indexed[i].0,
-            indexed[i].1
-        );
+    for (i, &(tok, logit)) in indexed.iter().take(10).enumerate() {
+        println!("    {}. Token {}: logit = {:.4}", i + 1, tok, logit);
     }
 
     // Save to binary file
