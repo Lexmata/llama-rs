@@ -264,7 +264,14 @@ pub fn upload_deepseek_weights(
      -> BackendResult<()> { store_up(&l.weight) };
 
     for layer in model.layers() {
+        // Norm weights (F32, small) — needed by the fused GPU forward.
+        up(&layer.input_layernorm.weight)?;
+        up(&layer.post_attention_layernorm.weight)?;
         let mla = &layer.mla;
+        up(&mla.kv_a_norm.weight)?;
+        if let Some(ref qn) = mla.q_a_norm {
+            up(&qn.weight)?;
+        }
         if let Some(ref q) = mla.q_proj {
             up_linear(&mut up, q)?;
         }
@@ -299,6 +306,7 @@ pub fn upload_deepseek_weights(
         }
     }
     up_linear(&mut up, model.lm_head())?;
+    up(&model.output_norm().weight)?;
 
     Ok(store)
 }

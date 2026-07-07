@@ -47,11 +47,13 @@ macro_rules! launch_kernel {
 }
 
 #[cfg(feature = "cuda")]
+pub mod deepseek_gpu;
+#[cfg(feature = "cuda")]
 pub mod dequant_weights;
 #[cfg(feature = "cuda")]
 pub mod gpu_only;
 #[cfg(feature = "cuda")]
-mod kernels;
+pub(crate) mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
 
