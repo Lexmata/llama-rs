@@ -518,6 +518,12 @@ impl ModelLoader {
 
         // Hy3: sigmoid-gated MoE with an aux-loss-free expert-routing bias
         // (NoauxTc), 1 shared + N routed experts, no expert grouping.
+        // Hardcoded here (unlike hf_config.rs's Hy3 MoE-wiring block, which
+        // derives scoring_func/topk_method from moe_router_use_sigmoid/
+        // moe_router_enable_expert_bias) because GGUF metadata has no
+        // boolean-equivalent keys yet to derive from — if a future Hy3
+        // GGUF exposes such keys, update this block to read them the same
+        // way hf_config.rs does, to keep the two loading paths consistent.
         if matches!(architecture, Architecture::Hy3) {
             config.deepseek_moe = DeepSeekMoeConfig {
                 n_shared_experts: get_u32(&format!("{}.expert_shared_count", arch)).unwrap_or(0)
@@ -1970,7 +1976,12 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
         expert_routing_bias,
         routed_experts,
         shared_experts,
-    )?;
+    )
+    .map_err(|e| {
+        ModelError::ConfigError(format!(
+            "layer {layer_idx} (tried tensor '{prefix}.ffn_expert_bias' for expert-routing bias): {e}"
+        ))
+    })?;
 
     Ok(FfnLayer::DeepSeekMoe(moe))
 }
@@ -2377,6 +2388,63 @@ mod tests {
         assert!(
             moe.expert_routing_bias.is_some(),
             "Hy3-shaped MockSource must produce Some(expert_routing_bias)"
+        );
+    }
+
+    #[test]
+    fn test_load_hunyuan_moe_layer_missing_bias_error_names_layer_and_tensor() {
+        let hidden = 8usize;
+        let num_experts = 2usize;
+        let expert_ffn_dim = 4usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.3.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.3.ffn_gate_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.3.ffn_up_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.3.ffn_down_exps.weight".to_string(),
+            Tensor::zeros(vec![expert_ffn_dim, hidden, num_experts], DType::F32),
+        );
+        // Deliberately no ffn_expert_bias tensor, and no shared expert tensors either.
+
+        let mut config = ModelConfig::default();
+        config.hidden_size = hidden;
+        config.num_experts = num_experts;
+        config.num_experts_per_token = 1;
+        config.expert_intermediate_size = expert_ffn_dim;
+        config.deepseek_moe = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 2.826,
+            scoring_func: ScoringFunc::Sigmoid,
+            topk_method: TopkMethod::NoauxTc,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        let source = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Hy3,
+        };
+
+        let err = load_hunyuan_moe_layer(&source, 3).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("layer 3"), "error should name the layer index, got: {msg}");
+        assert!(
+            msg.contains("blk.3.ffn_expert_bias"),
+            "error should name the exact tensor key that was tried, got: {msg}"
         );
     }
 
