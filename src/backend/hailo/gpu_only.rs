@@ -114,7 +114,7 @@ impl HailoGpuInference {
 
             match &layer.ffn_layer {
                 FfnLayer::Dense(_) | FfnLayer::NoGate(_) => {}
-                FfnLayer::Moe(_) | FfnLayer::Identity => {
+                FfnLayer::Moe(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
                     return Err(BackendError::Unsupported(
                         "Hailo backend does not support MoE or Identity FFN layers".into(),
                     ));

@@ -566,6 +566,11 @@ impl Dx12GpuInference {
                 FfnLayer::Dense(_) => self.dense_ffn_forward(layer_idx)?,
                 FfnLayer::NoGate(ffn) => self.nogate_ffn_forward(layer_idx, ffn.use_gelu)?,
                 FfnLayer::Moe(_) => self.moe_forward(layer_idx)?,
+                FfnLayer::DeepSeekMoe(_) => {
+                    return Err(BackendError::OperationFailed(
+                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the DirectX 12 GPU backend; use the CPU backend for this model".into(),
+                    ));
+                }
             }
 
             // hidden = residual + attn_out (ffn_down) + ffn_out (hidden_norm)
@@ -608,6 +613,11 @@ impl Dx12GpuInference {
                 FfnLayer::Dense(_) => self.dense_ffn_forward(layer_idx)?,
                 FfnLayer::NoGate(ffn) => self.nogate_ffn_forward(layer_idx, ffn.use_gelu)?,
                 FfnLayer::Moe(_) => self.moe_forward(layer_idx)?,
+                FfnLayer::DeepSeekMoe(_) => {
+                    return Err(BackendError::OperationFailed(
+                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the DirectX 12 GPU backend; use the CPU backend for this model".into(),
+                    ));
+                }
             }
 
             // Post-FFN normalization (Gemma2): normalize FFN output before residual
@@ -1432,6 +1442,11 @@ fn upload_layer_weights(
             if let Some(ref gate) = moe.shared_expert_gate {
                 store.upload_f32(ctx, &format!("blk.{}.ffn_gate_shexp_gate", i), gate)?;
             }
+        }
+        FfnLayer::DeepSeekMoe(_) => {
+            return Err(BackendError::OperationFailed(
+                "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the DirectX 12 GPU backend; use the CPU backend for this model".into(),
+            ));
         }
     }
 
