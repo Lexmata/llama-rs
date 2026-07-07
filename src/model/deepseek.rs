@@ -256,6 +256,21 @@ impl DeepSeekModel {
         &self.lm_head
     }
 
+    /// Final normalization (for GPU weight upload).
+    pub fn output_norm(&self) -> &RMSNorm {
+        &self.output_norm
+    }
+
+    /// Token embedding table (F32 `[vocab, hidden]` or transposed).
+    pub fn token_embd(&self) -> &Tensor {
+        &self.token_embd
+    }
+
+    /// Public embedding lookup for external (GPU) forward paths.
+    pub fn embed_token_pub(&self, token: u32) -> ModelResult<Tensor> {
+        self.embed_token(token)
+    }
+
     /// Test-only: consume the model and take its layers.
     #[cfg(test)]
     pub(crate) fn into_layers_for_test(self) -> Vec<DeepSeekLayer> {

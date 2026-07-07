@@ -1246,6 +1246,144 @@ __global__ void mamba2_group_norm(
     }
 }
 
+// ============================================================================
+// DeepSeek MLA: interleaved RoPE + KV cache row write
+// ============================================================================
+//
+// One block per head, single thread (head dims are small; parallelism is
+// across heads — the proven deltanet/mamba2 pattern).
+//
+// q:   [heads * (qk_nope+qk_rope)] — q_pe (last qk_rope of each head) is
+//      rotated IN PLACE with interleaved pairs (2i, 2i+1), the DeepSeek
+//      checkpoint layout.
+// kva: [kv_lora + qk_rope] — the shared k_pe lives at offset kv_lora; it is
+//      read-only here (every head computes the same rotation into its own
+//      cache row, so there is no race).
+// kvb: [heads * (qk_nope + v_head)] — per-head [k_nope | v].
+__global__ void mla_rope_write(
+    float* q,
+    const float* kva,
+    const float* kvb,
+    float* k_cache,
+    float* v_cache,
+    const float* inv_freq,
+    float mscale,
+    int position,
+    int heads,
+    int qk_nope,
+    int qk_rope,
+    int v_head,
+    int max_seq,
+    int kv_lora
+) {
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    int qk_head = qk_nope + qk_rope;
+    int half = qk_rope / 2;
+    float pos = (float)position;
+
+    // Rope q_pe in place.
+    float* qpe = q + h * qk_head + qk_nope;
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta) * mscale;
+        float s = sinf(theta) * mscale;
+        float x0 = qpe[2 * i];
+        float x1 = qpe[2 * i + 1];
+        qpe[2 * i] = x0 * c - x1 * s;
+        qpe[2 * i + 1] = x0 * s + x1 * c;
+    }
+
+    // K row: [k_nope | rope(k_pe)].
+    float* krow = k_cache + ((size_t)h * max_seq + position) * qk_head;
+    const float* knope = kvb + h * (qk_nope + v_head);
+    for (int d = 0; d < qk_nope; d++) {
+        krow[d] = knope[d];
+    }
+    const float* kpe = kva + kv_lora;
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta) * mscale;
+        float s = sinf(theta) * mscale;
+        float x0 = kpe[2 * i];
+        float x1 = kpe[2 * i + 1];
+        krow[qk_nope + 2 * i] = x0 * c - x1 * s;
+        krow[qk_nope + 2 * i + 1] = x0 * s + x1 * c;
+    }
+
+    // V row.
+    float* vrow = v_cache + ((size_t)h * max_seq + position) * v_head;
+    const float* v = kvb + h * (qk_nope + v_head) + qk_nope;
+    for (int d = 0; d < v_head; d++) {
+        vrow[d] = v[d];
+    }
+}
+
+// ============================================================================
+// DeepSeek MLA: per-head attention over the cache (K dim != V dim)
+// ============================================================================
+__global__ void mla_attn(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* scores,   // [heads * max_seq] scratch
+    float* out,      // [heads * v_head]
+    float softmax_scale,
+    int position,
+    int heads,
+    int qk_head,
+    int v_head,
+    int max_seq
+) {
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    int kv_len = position + 1;
+    const float* qh = q + h * qk_head;
+    const float* kh = k_cache + (size_t)h * max_seq * qk_head;
+    float* sh = scores + (size_t)h * max_seq;
+
+    float max_logit = -1e30f;
+    for (int t = 0; t < kv_len; t++) {
+        const float* kt = kh + (size_t)t * qk_head;
+        float dot = 0.0f;
+        for (int d = 0; d < qk_head; d++) {
+            dot += qh[d] * kt[d];
+        }
+        dot *= softmax_scale;
+        sh[t] = dot;
+        if (dot > max_logit) max_logit = dot;
+    }
+    float denom = 0.0f;
+    for (int t = 0; t < kv_len; t++) {
+        sh[t] = expf(sh[t] - max_logit);
+        denom += sh[t];
+    }
+    float inv = 1.0f / denom;
+
+    const float* vh = v_cache + (size_t)h * max_seq * v_head;
+    float* oh = out + h * v_head;
+    for (int d = 0; d < v_head; d++) {
+        oh[d] = 0.0f;
+    }
+    for (int t = 0; t < kv_len; t++) {
+        float w = sh[t] * inv;
+        const float* vt = vh + (size_t)t * v_head;
+        for (int d = 0; d < v_head; d++) {
+            oh[d] += w * vt[d];
+        }
+    }
+}
+
+// ============================================================================
+// out += w * x  (MoE expert accumulation)
+// ============================================================================
+__global__ void scale_add_f32(float* out, const float* x, float w, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] += w * x[i];
+    }
+}
+
 // Per-head RMS normalization for QK norm (Qwen3)
 // data: [num_heads * kl] in-place
 // norm_weight: [norm_dim]
@@ -1907,6 +2045,10 @@ pub struct CudaKernels {
     // DeltaNet
     pub deltanet_conv1d_silu: CudaFunction,
     pub deltanet_recurrent: CudaFunction,
+    // DeepSeek MLA
+    pub mla_rope_write: CudaFunction,
+    pub mla_attn: CudaFunction,
+    pub scale_add_f32: CudaFunction,
     // Mamba2
     pub mamba2_conv1d_silu: CudaFunction,
     pub mamba2_recurrent: CudaFunction,
@@ -1998,6 +2140,9 @@ impl CudaKernels {
             scaled_add_f32: load("scaled_add_f32")?,
             deltanet_conv1d_silu: load("deltanet_conv1d_silu")?,
             deltanet_recurrent: load("deltanet_recurrent")?,
+            mla_rope_write: load("mla_rope_write")?,
+            mla_attn: load("mla_attn")?,
+            scale_add_f32: load("scale_add_f32")?,
             mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
             mamba2_recurrent: load("mamba2_recurrent")?,
             mamba2_group_norm: load("mamba2_group_norm")?,

@@ -121,7 +121,7 @@ struct InferenceConfig {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn rms_norm_gpu(
+pub(crate) fn rms_norm_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
     stream: &Arc<CudaStream>,
@@ -195,7 +195,7 @@ fn layer_norm_gpu(
 
 /// Dispatch to RMSNorm or LayerNorm depending on whether a bias weight exists
 #[allow(clippy::too_many_arguments)]
-fn norm_gpu(
+pub(crate) fn norm_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
     stream: &Arc<CudaStream>,
@@ -232,7 +232,7 @@ fn norm_gpu(
     }
 }
 
-fn linear_gpu(
+pub(crate) fn linear_gpu(
     kernels: &CudaKernels,
     weights: &GpuWeightStore,
     stream: &Arc<CudaStream>,
@@ -384,7 +384,7 @@ fn linear_gpu(
     Ok(())
 }
 
-fn add_gpu(
+pub(crate) fn add_gpu(
     kernels: &CudaKernels,
     stream: &Arc<CudaStream>,
     hidden_size: usize,
@@ -402,7 +402,7 @@ fn add_gpu(
         .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
-fn mul_gpu(
+pub(crate) fn mul_gpu(
     kernels: &CudaKernels,
     stream: &Arc<CudaStream>,
     n: usize,
@@ -419,7 +419,7 @@ fn mul_gpu(
         .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
 }
 
-fn silu_gpu(
+pub(crate) fn silu_gpu(
     kernels: &CudaKernels,
     stream: &Arc<CudaStream>,
     n: usize,

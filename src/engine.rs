@@ -449,8 +449,7 @@ impl Engine {
             )
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            let backend = Self::select_deepseek_backend(&ds_model, config.use_gpu)?;
-            (backend, Box::new(ds_model))
+            Self::select_deepseek_model(ds_model, &model_config, &config)
         } else {
             let concrete_model = loader.build_model()?;
 
@@ -606,8 +605,7 @@ impl Engine {
         // through the LLaMA-shaped builder.
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            let backend = Self::select_deepseek_backend(&ds_model, config.use_gpu)?;
-            (backend, Box::new(ds_model))
+            Self::select_deepseek_model(ds_model, &model_config, &config)
         } else {
             let concrete_model = build_llama_model(&loader)?;
             if config.use_gpu {
@@ -1086,32 +1084,62 @@ impl Engine {
         }
     }
 
-    /// Backend for a DeepSeek-family model. With `use_gpu` and the cuda
-    /// feature, matmul weights are pre-uploaded and CudaBackend dispatches
-    /// vec_mat/vec_mat_q to the GPU by tensor name; orchestration (norms,
-    /// attention softmax, routing) stays on CPU.
-    fn select_deepseek_backend(
-        model: &crate::model::deepseek::DeepSeekModel,
-        use_gpu: bool,
-    ) -> Result<Arc<dyn Backend>, EngineError> {
-        if !use_gpu {
-            let _ = model;
-            return Ok(Arc::new(crate::backend::cpu::CpuBackend::new()));
+    /// Model + backend selection for DeepSeek-family models. With `use_gpu`
+    /// and the cuda feature, the model is consumed into the fused full-GPU
+    /// forward (resident activations, MLA kernels); MTP speculative decoding
+    /// is unavailable on the GPU path (the plain fused decode runs instead).
+    fn select_deepseek_model(
+        model: crate::model::deepseek::DeepSeekModel,
+        config: &ModelConfig,
+        engine_config: &EngineConfig,
+    ) -> (Arc<dyn Backend>, Box<dyn Model>) {
+        if !engine_config.use_gpu {
+            return (
+                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                Box::new(model),
+            );
         }
         #[cfg(feature = "cuda")]
         {
-            let mut cuda = crate::backend::cuda::CudaBackend::new()
-                .map_err(|e| EngineError::Other(format!("CUDA init: {e}")))?;
-            cuda.load_deepseek_weights(model)
-                .map_err(|e| EngineError::Other(format!("CUDA weight upload: {e}")))?;
-            eprintln!("DeepSeek GPU: matmul weights uploaded (named dispatch)");
-            Ok(Arc::new(cuda))
+            let gpu_seq_len = match engine_config.max_context_len {
+                Some(cap) if cap > 0 && cap < config.max_seq_len => cap,
+                _ => config.max_seq_len,
+            };
+            let architecture = model.architecture();
+            let model_config = model.config().clone();
+            match crate::backend::cuda::deepseek_gpu::DeepSeekGpuInference::from_model(
+                model,
+                gpu_seq_len,
+            ) {
+                Ok(gpu) => {
+                    if engine_config.use_mtp {
+                        eprintln!(
+                            "note: --mtp is not available on the fused GPU path; \
+                             running plain GPU decoding"
+                        );
+                    }
+                    let wrapper =
+                        crate::backend::GpuModelWrapper::new(gpu, model_config, architecture);
+                    (
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(wrapper),
+                    )
+                }
+                Err(e) => {
+                    eprintln!("Error: DeepSeek GPU inference init failed: {}", e);
+                    eprintln!("The model was consumed during init. Please restart without --gpu.");
+                    std::process::exit(1);
+                }
+            }
         }
         #[cfg(not(feature = "cuda"))]
         {
-            Err(EngineError::Other(
-                "GPU requested but the cuda feature is not enabled".into(),
-            ))
+            eprintln!("GPU requested but the cuda feature is not enabled; using CPU");
+            let _ = config;
+            (
+                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                Box::new(model),
+            )
         }
     }
 
