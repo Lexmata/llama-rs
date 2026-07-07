@@ -277,8 +277,18 @@ impl ModelLoader {
         let (mla, deepseek_moe) = if architecture.uses_mla() {
             let kv_lora_rank =
                 get_u32(&format!("{}.attention.kv_lora_rank", arch)).unwrap_or(0) as usize;
-            let key_length_mla =
-                get_u32(&format!("{}.attention.key_length", arch)).unwrap_or(0) as usize;
+            // Newer deepseek2 conversions (inspected on a Kimi-VL GGUF) put
+            // the compressed MQA-view dims in key_length/value_length
+            // (kv_lora_rank + rope / kv_lora_rank) and the real per-head
+            // dims in key_length_mla/value_length_mla; older ones (our
+            // V2-Lite file) store the per-head dims directly with no *_mla
+            // keys. Prefer *_mla when present.
+            let key_length_mla = get_u32(&format!("{}.attention.key_length_mla", arch))
+                .or_else(|_| get_u32(&format!("{}.attention.key_length", arch)))
+                .unwrap_or(0) as usize;
+            let value_length_mla = get_u32(&format!("{}.attention.value_length_mla", arch))
+                .or_else(|_| get_u32(&format!("{}.attention.value_length", arch)))
+                .unwrap_or(0) as usize;
             let qk_rope = get_u32(&format!("{}.rope.dimension_count", arch)).unwrap_or(0) as usize;
             let mla = crate::model::MlaConfig {
                 q_lora_rank: get_u32(&format!("{}.attention.q_lora_rank", arch))
@@ -287,8 +297,7 @@ impl ModelLoader {
                 kv_lora_rank,
                 qk_nope_head_dim: key_length_mla.saturating_sub(qk_rope),
                 qk_rope_head_dim: qk_rope,
-                v_head_dim: get_u32(&format!("{}.attention.value_length", arch)).unwrap_or(0)
-                    as usize,
+                v_head_dim: value_length_mla,
             };
             let norm_topk = gguf
                 .data

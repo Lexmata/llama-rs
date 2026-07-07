@@ -686,6 +686,50 @@ fn split_experts(
         .collect()
 }
 
+/// Reassemble `attn_kv_b` from the pre-split absorbed-MLA form some newer
+/// deepseek2 GGUFs ship (inspected on a Kimi-VL conversion): `attn_k_b`
+/// `[qk_nope, kv_lora, heads]` is the per-head k half stored transposed
+/// (rows = latent), `attn_v_b` `[kv_lora, v_head, heads]` is the v half in
+/// standard layout. The forward expects one `[kv_lora, heads*(qk_nope +
+/// v_head)]` Linear with per-head `[k rows; v rows]` ordering, so transpose
+/// k per head and interleave. Result is F32 (sources are quantized) and
+/// named `attn_kv_b.weight` so GPU weight upload finds it.
+fn fuse_kv_b(
+    source: &dyn crate::model::ModelSource,
+    prefix: &str,
+    mla: &crate::model::MlaConfig,
+    num_heads: usize,
+) -> ModelResult<Linear> {
+    let kb = tensor_to_f32(source.load_tensor(&format!("{prefix}.attn_k_b.weight"))?)?;
+    let vb = tensor_to_f32(source.load_tensor(&format!("{prefix}.attn_v_b.weight"))?)?;
+    let (qk_nope, v_head, lora) = (mla.qk_nope_head_dim, mla.v_head_dim, mla.kv_lora_rank);
+    let kb_d = kb.as_f32()?;
+    let vb_d = vb.as_f32()?;
+    if kb_d.len() != num_heads * lora * qk_nope || vb_d.len() != num_heads * lora * v_head {
+        return Err(ModelError::ConfigError(format!(
+            "{prefix}.attn_k_b/attn_v_b sizes {}/{} don't match heads={num_heads} lora={lora} qk_nope={qk_nope} v_head={v_head}",
+            kb_d.len(),
+            vb_d.len()
+        )));
+    }
+    let inner = qk_nope + v_head;
+    let mut fused = vec![0f32; num_heads * inner * lora];
+    for h in 0..num_heads {
+        for q in 0..qk_nope {
+            let dst = (h * inner + q) * lora;
+            for l in 0..lora {
+                fused[dst + l] = kb_d[(h * lora + l) * qk_nope + q];
+            }
+        }
+        let dst = (h * inner + qk_nope) * lora;
+        let src = h * v_head * lora;
+        fused[dst..dst + v_head * lora].copy_from_slice(&vb_d[src..src + v_head * lora]);
+    }
+    let t = Tensor::from_f32(&fused, vec![lora, num_heads * inner])?
+        .with_name(format!("{prefix}.attn_kv_b.weight"));
+    Linear::new(t, None)
+}
+
 /// Convert a tensor consumed as raw f32 (embedding table, router) to F32.
 /// Handles half precision directly and quantized dtypes (GGUF embeddings are
 /// typically K-quants) via the CPU dequantizer.
@@ -852,7 +896,10 @@ fn build_deepseek_layer(
             q_b_proj,
             linear("attn_kv_a_mqa.weight")?,
             norm("attn_kv_a_norm.weight")?,
-            linear("attn_kv_b.weight")?,
+            match source.try_load_tensor(&format!("{p}.attn_kv_b.weight")) {
+                Some(t) => Linear::new(t, None)?,
+                None => fuse_kv_b(source, &p, &mla, num_heads)?,
+            },
             linear("attn_output.weight")?,
             yarn,
         )?;
