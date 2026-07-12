@@ -33,6 +33,10 @@ pub struct QuantizeOptions {
     pub weights_only: bool,
     /// Minimum tensor elements to quantize (small tensors stay F32)
     pub min_elements: usize,
+    /// If set, split output across multiple shard files so no single file
+    /// exceeds this many tensor-data bytes. `None` (default) writes a
+    /// single output file, matching prior behavior.
+    pub max_shard_bytes: Option<u64>,
 }
 
 impl Default for QuantizeOptions {
@@ -42,6 +46,7 @@ impl Default for QuantizeOptions {
             threads: 4,
             weights_only: true,
             min_elements: 256,
+            max_shard_bytes: None,
         }
     }
 }
@@ -139,8 +144,8 @@ pub fn quantize_model(
         builder = builder.tensor(tensor);
     }
 
-    // 4. Write output file
-    builder.write_to_file(output_path)?;
+    // 4. Write output file(s)
+    builder.write_to_file_split(output_path, options.max_shard_bytes)?;
 
     Ok(stats)
 }
@@ -501,4 +506,51 @@ fn quantize_from_f32(data: &[f32], target: GgmlType) -> Result<Vec<u8>, GgufErro
     };
 
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_quantize_model_splits_when_max_shard_bytes_set() {
+        use crate::gguf::writer::{GgufBuilder, TensorToWrite};
+
+        let dir = std::env::temp_dir().join(format!("quantize-split-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let input = dir.join("in.gguf");
+        // Use larger tensors (4096 elements = 16KB each in F32).
+        // After Q4_0 quantization, each becomes ~2.3KB (within max_shard_bytes=1024 limits forcing split).
+        GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .tensor(TensorToWrite::new(
+                "layer.weight",
+                vec![4096],
+                GgmlType::F32,
+                vec![0u8; 16384],
+            ))
+            .tensor(TensorToWrite::new(
+                "layer2.weight",
+                vec![4096],
+                GgmlType::F32,
+                vec![0u8; 16384],
+            ))
+            .write_to_file(&input)
+            .unwrap();
+
+        let output = dir.join("out.gguf");
+        let options = QuantizeOptions {
+            weights_only: false,
+            max_shard_bytes: Some(1024),
+            ..Default::default()
+        };
+        quantize_model(&input, &output, &options, None).unwrap();
+
+        assert!(dir.join("out-00001-of-00002.gguf").exists());
+        assert!(dir.join("out-00002-of-00002.gguf").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
