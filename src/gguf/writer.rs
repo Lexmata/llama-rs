@@ -539,6 +539,11 @@ impl GgufBuilder {
             }
             writer.add_u16("split.no", no as u16);
             writer.add_u16("split.count", count as u16);
+            // Written identically into every shard so each file is
+            // self-describing (useful for external tooling that only sees
+            // one shard in isolation), but only shard 1's copy is
+            // authoritative: `GgufFile::open` reads `split.tensors.count`
+            // solely from the canonical (shard-1) metadata.
             writer.add_metadata(
                 "split.tensors.count",
                 MetadataValue::Int32(total_tensor_count as i32),
@@ -686,6 +691,88 @@ mod tests {
         assert!(shard1.exists(), "shard 1 should exist");
         assert!(shard2.exists(), "shard 2 should exist");
         assert!(!out.exists(), "unsplit filename should not be written when split occurs");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_write_to_file_split_oversized_tensor_gets_own_shard() {
+        let dir = std::env::temp_dir().join(format!("gguf-split-test3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The first tensor alone (32 bytes) already exceeds max_shard_bytes
+        // (16), so binning must still place it in a shard by itself rather
+        // than erroring or looping forever. The second (16-byte) tensor
+        // fits under the limit and gets its own shard too.
+        let builder = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .tensor(TensorToWrite::new("big.weight", vec![8], GgmlType::F32, vec![7u8; 32]))
+            .tensor(TensorToWrite::new("small.weight", vec![4], GgmlType::F32, vec![9u8; 16]));
+
+        let out = dir.join("model.gguf");
+        builder.write_to_file_split(&out, Some(16)).unwrap();
+
+        let shard1 = dir.join("model-00001-of-00002.gguf");
+        let shard2 = dir.join("model-00002-of-00002.gguf");
+        assert!(shard1.exists(), "oversized tensor should still get its own shard");
+        assert!(shard2.exists(), "remaining tensor should get the second shard");
+        assert!(!out.exists(), "unsplit filename should not be written when split occurs");
+
+        // Round-trip through GgufFile to confirm both tensors are intact.
+        let gguf = super::super::GgufFile::open(&dir).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 2);
+        assert_eq!(gguf.tensor_data("big.weight").unwrap(), &[7u8; 32][..]);
+        assert_eq!(gguf.tensor_data("small.weight").unwrap(), &[9u8; 16][..]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_write_to_file_split_empty_tensor_list_writes_single_file() {
+        let dir = std::env::temp_dir().join(format!("gguf-split-test4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let builder = GgufBuilder::new().version(3).architecture("llama");
+        let out = dir.join("empty.gguf");
+        builder.write_to_file_split(&out, Some(16)).unwrap();
+
+        assert!(out.exists(), "should write a single non-split file");
+        assert!(
+            !dir.join("empty-00001-of-00001.gguf").exists(),
+            "should not use a split filename suffix for a single shard"
+        );
+
+        let gguf = super::super::GgufFile::open(&out).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 0);
+        assert_eq!(gguf.data.get_u16("split.count"), None, "no split metadata expected");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_write_to_file_split_no_file_stem_errors() {
+        // A >1-shard split forces the code past the single-shard branch
+        // (which writes straight to `path` without needing a stem) and
+        // into the guard that requires `path.file_stem()` to succeed. A
+        // path like `.../model/..` has no file_name (and thus no stem) per
+        // `std::path::Path` semantics, so this guard is reachable without
+        // ever touching the filesystem (the error fires before any file is
+        // created).
+        let dir = std::env::temp_dir().join(format!("gguf-split-test5-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let builder = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![1u8; 16]))
+            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, vec![2u8; 16]));
+
+        let out = dir.join("model").join("..");
+        assert!(out.file_stem().is_none(), "test setup must produce a stem-less path");
+
+        let err = builder.write_to_file_split(&out, Some(16)).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidData(msg) if msg.contains("file stem")));
 
         std::fs::remove_dir_all(&dir).ok();
     }

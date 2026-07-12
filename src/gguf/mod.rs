@@ -74,8 +74,8 @@ impl GgufFile {
 
         for shard_no in 1..=split_count {
             let idx = (shard_no - 1) as usize;
-            let (shard_data, shard_mmap) = match pending.take() {
-                Some((n, d, m)) if n == shard_no => (d, m),
+            let (shard_data, shard_mmap, shard_path) = match pending.take() {
+                Some((n, d, m)) if n == shard_no => (d, m, resolved.clone()),
                 other => {
                     pending = other;
                     let shard_path = split::sibling_shard_path(
@@ -84,14 +84,31 @@ impl GgufFile {
                         shard_no as u32,
                         split_count as u32,
                     );
-                    Self::open_shard(&shard_path).map_err(|e| {
+                    let (data, mmap) = Self::open_shard(&shard_path).map_err(|e| {
                         GgufError::InvalidData(format!(
                             "failed to open split shard {}: {e}",
                             shard_path.display()
                         ))
-                    })?
+                    })?;
+                    (data, mmap, shard_path)
                 }
             };
+
+            // Every shard in a well-formed split set must self-report its
+            // own `split.no`/`split.count`, matching this shard's slot in
+            // the set. This catches a stray/corrupted file that happens to
+            // match the naming convention but isn't actually part of this
+            // split set from silently being merged in.
+            let self_no = shard_data.get_u16("split.no");
+            let self_count = shard_data.get_u16("split.count");
+            if self_no != Some(shard_no) || self_count != Some(split_count) {
+                return Err(GgufError::InvalidData(format!(
+                    "{} is expected to be split shard {shard_no} of {split_count} but its own \
+                     metadata reports split.no={self_no:?}, split.count={self_count:?}",
+                    shard_path.display()
+                )));
+            }
+
             shard_datas[idx] = Some(shard_data);
             mmaps[idx] = Some(shard_mmap);
         }
@@ -312,6 +329,96 @@ mod tests {
 
         let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
         assert!(matches!(err, GgufError::InvalidData(_)));
+    }
+
+    #[test]
+    fn test_open_directory_with_ambiguous_non_split_files_errors() {
+        let dir = TempDir::new().unwrap();
+
+        // Two independent, non-split single-file GGUF models in the same
+        // directory. Neither matches the shard-1 naming convention, so
+        // `resolve_entry_path` can't disambiguate and must error, naming
+        // both files.
+        let mut b1 = GgufBuilder::new().version(3).architecture("llama");
+        b1 = b1.tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![0u8; 16]));
+        b1.write_to_file(dir.path().join("model-one.gguf")).unwrap();
+
+        let mut b2 = GgufBuilder::new().version(3).architecture("llama");
+        b2 = b2.tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, vec![0u8; 16]));
+        b2.write_to_file(dir.path().join("model-two.gguf")).unwrap();
+
+        let err = GgufFile::open(dir.path()).unwrap_err();
+        let GgufError::InvalidData(msg) = &err else {
+            panic!("expected InvalidData, got {err:?}");
+        };
+        assert!(msg.contains("model-one.gguf"), "message should name model-one.gguf: {msg}");
+        assert!(msg.contains("model-two.gguf"), "message should name model-two.gguf: {msg}");
+    }
+
+    #[test]
+    fn test_open_split_tensors_count_mismatch_errors() {
+        let dir = TempDir::new().unwrap();
+        let a = vec![1.0f32, 2.0, 3.0, 4.0];
+        let b = vec![5.0f32, 6.0, 7.0, 8.0];
+
+        // Shard 1 deliberately claims 5 tensors via split.tensors.count,
+        // but only 2 tensors actually exist across the 2 shards.
+        let mut b1 = GgufBuilder::new().version(3).architecture("llama");
+        b1 = b1
+            .metadata("split.tensors.count", MetadataValue::Int32(5))
+            .metadata("split.no", MetadataValue::Uint16(1))
+            .metadata("split.count", MetadataValue::Uint16(2))
+            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&a).to_vec()));
+        b1.write_to_file(dir.path().join("model-00001-of-00002.gguf")).unwrap();
+
+        let mut b2 = GgufBuilder::new().version(3).architecture("llama");
+        b2 = b2
+            .metadata("split.no", MetadataValue::Uint16(2))
+            .metadata("split.count", MetadataValue::Uint16(2))
+            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&b).to_vec()));
+        b2.write_to_file(dir.path().join("model-00002-of-00002.gguf")).unwrap();
+
+        let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidData(_)));
+    }
+
+    #[test]
+    fn test_open_sibling_shard_with_mismatched_split_metadata_errors() {
+        let dir = TempDir::new().unwrap();
+        let a = vec![1.0f32, 2.0, 3.0, 4.0];
+        let b = vec![5.0f32, 6.0, 7.0, 8.0];
+        let c = vec![9.0f32, 10.0, 11.0, 12.0];
+
+        let mut b1 = GgufBuilder::new().version(3).architecture("llama");
+        b1 = b1
+            .metadata("split.tensors.count", MetadataValue::Int32(3))
+            .metadata("split.no", MetadataValue::Uint16(1))
+            .metadata("split.count", MetadataValue::Uint16(3))
+            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&a).to_vec()));
+        b1.write_to_file(dir.path().join("model-00001-of-00003.gguf")).unwrap();
+
+        // Middle shard is a stray/corrupted file: its filename matches the
+        // convention for slot 2 of 3, but its own metadata claims to be
+        // shard 5 of 9 instead.
+        let mut b2 = GgufBuilder::new().version(3).architecture("llama");
+        b2 = b2
+            .metadata("split.no", MetadataValue::Uint16(5))
+            .metadata("split.count", MetadataValue::Uint16(9))
+            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&b).to_vec()));
+        b2.write_to_file(dir.path().join("model-00002-of-00003.gguf")).unwrap();
+
+        let mut b3 = GgufBuilder::new().version(3).architecture("llama");
+        b3 = b3
+            .metadata("split.no", MetadataValue::Uint16(3))
+            .metadata("split.count", MetadataValue::Uint16(3))
+            .tensor(TensorToWrite::new("c.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&c).to_vec()));
+        b3.write_to_file(dir.path().join("model-00003-of-00003.gguf")).unwrap();
+
+        let err = GgufFile::open(dir.path().join("model-00001-of-00003.gguf")).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidData(_)));
+
+        let err_dir = GgufFile::open(dir.path()).unwrap_err();
+        assert!(matches!(err_dir, GgufError::InvalidData(_)));
     }
 
     #[test]
