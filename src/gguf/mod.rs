@@ -4,6 +4,7 @@ mod constants;
 mod error;
 mod quantize;
 mod reader;
+mod split;
 mod types;
 mod writer;
 
