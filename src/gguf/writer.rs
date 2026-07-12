@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::GgufError;
 use super::constants::{GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GgmlType, GgufMetadataValueType};
@@ -101,6 +101,11 @@ impl<W: Write + Seek> GgufWriter<W> {
     /// Add string metadata
     pub fn add_string(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
         self.add_metadata(key, MetadataValue::String(value.into()))
+    }
+
+    /// Add u16 metadata
+    pub fn add_u16(&mut self, key: impl Into<String>, value: u16) -> &mut Self {
+        self.add_metadata(key, MetadataValue::Uint16(value))
     }
 
     /// Add u32 metadata
@@ -464,22 +469,123 @@ impl GgufBuilder {
         self
     }
 
-    /// Write to a file
+    /// Write to a file. Never splits — equivalent to
+    /// `write_to_file_split(path, None)`.
     pub fn write_to_file<P: AsRef<Path>>(self, path: P) -> Result<(), GgufError> {
-        let mut writer = GgufWriter::create(path)?;
-        writer.set_version(self.version);
-        writer.set_alignment(self.alignment);
-
-        for (key, value) in self.metadata {
-            writer.add_metadata(key, value);
-        }
-
-        for tensor in self.tensors {
-            writer.add_tensor(tensor);
-        }
-
-        writer.write()
+        self.write_to_file_split(path, None)
     }
+
+    /// Write to a file, splitting into multiple shard files if
+    /// `max_shard_bytes` is set and the tensor data exceeds it.
+    ///
+    /// Tensors are binned greedily, in insertion order, into shards under
+    /// `max_shard_bytes` each (a single oversized tensor gets its own
+    /// shard). If binning yields exactly one shard, output is identical to
+    /// `write_to_file` (no split metadata, no filename suffix). Otherwise
+    /// each shard is written as `{stem}-{NNNNN}-of-{MMMMM}.gguf` next to
+    /// `path`; shard 1 carries the full metadata plus `split.no` /
+    /// `split.count` / `split.tensors.count`, later shards carry only the
+    /// three `split.*` keys.
+    pub fn write_to_file_split<P: AsRef<Path>>(
+        self,
+        path: P,
+        max_shard_bytes: Option<u64>,
+    ) -> Result<(), GgufError> {
+        let path = path.as_ref();
+        let GgufBuilder {
+            version,
+            alignment,
+            metadata,
+            tensors,
+        } = self;
+        let shards = bin_tensors(tensors, max_shard_bytes);
+
+        if shards.len() <= 1 {
+            let mut writer = GgufWriter::create(path)?;
+            writer.set_version(version);
+            writer.set_alignment(alignment);
+            for (key, value) in metadata {
+                writer.add_metadata(key, value);
+            }
+            for tensor in shards.into_iter().flatten() {
+                writer.add_tensor(tensor);
+            }
+            return writer.write();
+        }
+
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| GgufError::InvalidData("output path has no file stem".into()))?
+            .to_string();
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let count = shards.len() as u32;
+        let total_tensor_count: usize = shards.iter().map(Vec::len).sum();
+
+        for (i, shard_tensors) in shards.into_iter().enumerate() {
+            let no = (i + 1) as u32;
+            let shard_path = dir.join(super::split::split_file_name(&stem, no, count));
+            let mut writer = GgufWriter::create(&shard_path)?;
+            writer.set_version(version);
+            writer.set_alignment(alignment);
+
+            if no == 1 {
+                for (key, value) in &metadata {
+                    writer.add_metadata(key.clone(), value.clone());
+                }
+            }
+            writer.add_u16("split.no", no as u16);
+            writer.add_u16("split.count", count as u16);
+            // Written identically into every shard so each file is
+            // self-describing (useful for external tooling that only sees
+            // one shard in isolation), but only shard 1's copy is
+            // authoritative: `GgufFile::open` reads `split.tensors.count`
+            // solely from the canonical (shard-1) metadata.
+            writer.add_metadata(
+                "split.tensors.count",
+                MetadataValue::Int32(total_tensor_count as i32),
+            );
+
+            for tensor in shard_tensors {
+                writer.add_tensor(tensor);
+            }
+            writer.write()?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Greedily bin tensors, in order, into shards under `max_shard_bytes`
+/// each. `None` returns everything as a single "shard" (no splitting).
+fn bin_tensors(
+    tensors: Vec<TensorToWrite>,
+    max_shard_bytes: Option<u64>,
+) -> Vec<Vec<TensorToWrite>> {
+    let Some(max_shard_bytes) = max_shard_bytes else {
+        return vec![tensors];
+    };
+
+    let mut shards: Vec<Vec<TensorToWrite>> = Vec::new();
+    let mut current: Vec<TensorToWrite> = Vec::new();
+    let mut current_bytes: u64 = 0;
+
+    for tensor in tensors {
+        let size = tensor.data_size() as u64;
+        if !current.is_empty() && current_bytes + size > max_shard_bytes {
+            shards.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes += size;
+        current.push(tensor);
+    }
+    if !current.is_empty() || shards.is_empty() {
+        shards.push(current);
+    }
+    shards
 }
 
 #[cfg(test)]
@@ -542,5 +648,132 @@ mod tests {
 
         assert_eq!(tensor.num_elements(), 1024 * 4096);
         assert_eq!(tensor.dims.len(), 2);
+    }
+
+    #[test]
+    fn test_write_to_file_split_none_matches_write_to_file() {
+        let dir = std::env::temp_dir().join(format!("gguf-split-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_builder = || {
+            GgufBuilder::new()
+                .version(3)
+                .architecture("llama")
+                .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![0u8; 16]))
+        };
+
+        let p1 = dir.join("plain.gguf");
+        make_builder().write_to_file(&p1).unwrap();
+        let p2 = dir.join("split_none.gguf");
+        make_builder().write_to_file_split(&p2, None).unwrap();
+
+        assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&p2).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_write_to_file_split_produces_numbered_shards() {
+        let dir = std::env::temp_dir().join(format!("gguf-split-test2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Two 16-byte tensors, max_shard_bytes=16 forces one tensor per shard.
+        let builder = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![1u8; 16]))
+            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, vec![2u8; 16]));
+
+        let out = dir.join("model.gguf");
+        builder.write_to_file_split(&out, Some(16)).unwrap();
+
+        let shard1 = dir.join("model-00001-of-00002.gguf");
+        let shard2 = dir.join("model-00002-of-00002.gguf");
+        assert!(shard1.exists(), "shard 1 should exist");
+        assert!(shard2.exists(), "shard 2 should exist");
+        assert!(!out.exists(), "unsplit filename should not be written when split occurs");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_write_to_file_split_oversized_tensor_gets_own_shard() {
+        let dir = std::env::temp_dir().join(format!("gguf-split-test3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The first tensor alone (32 bytes) already exceeds max_shard_bytes
+        // (16), so binning must still place it in a shard by itself rather
+        // than erroring or looping forever. The second (16-byte) tensor
+        // fits under the limit and gets its own shard too.
+        let builder = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .tensor(TensorToWrite::new("big.weight", vec![8], GgmlType::F32, vec![7u8; 32]))
+            .tensor(TensorToWrite::new("small.weight", vec![4], GgmlType::F32, vec![9u8; 16]));
+
+        let out = dir.join("model.gguf");
+        builder.write_to_file_split(&out, Some(16)).unwrap();
+
+        let shard1 = dir.join("model-00001-of-00002.gguf");
+        let shard2 = dir.join("model-00002-of-00002.gguf");
+        assert!(shard1.exists(), "oversized tensor should still get its own shard");
+        assert!(shard2.exists(), "remaining tensor should get the second shard");
+        assert!(!out.exists(), "unsplit filename should not be written when split occurs");
+
+        // Round-trip through GgufFile to confirm both tensors are intact.
+        let gguf = super::super::GgufFile::open(&dir).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 2);
+        assert_eq!(gguf.tensor_data("big.weight").unwrap(), &[7u8; 32][..]);
+        assert_eq!(gguf.tensor_data("small.weight").unwrap(), &[9u8; 16][..]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_write_to_file_split_empty_tensor_list_writes_single_file() {
+        let dir = std::env::temp_dir().join(format!("gguf-split-test4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let builder = GgufBuilder::new().version(3).architecture("llama");
+        let out = dir.join("empty.gguf");
+        builder.write_to_file_split(&out, Some(16)).unwrap();
+
+        assert!(out.exists(), "should write a single non-split file");
+        assert!(
+            !dir.join("empty-00001-of-00001.gguf").exists(),
+            "should not use a split filename suffix for a single shard"
+        );
+
+        let gguf = super::super::GgufFile::open(&out).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 0);
+        assert_eq!(gguf.data.get_u16("split.count"), None, "no split metadata expected");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_write_to_file_split_no_file_stem_errors() {
+        // A >1-shard split forces the code past the single-shard branch
+        // (which writes straight to `path` without needing a stem) and
+        // into the guard that requires `path.file_stem()` to succeed. A
+        // path like `.../model/..` has no file_name (and thus no stem) per
+        // `std::path::Path` semantics, so this guard is reachable without
+        // ever touching the filesystem (the error fires before any file is
+        // created).
+        let dir = std::env::temp_dir().join(format!("gguf-split-test5-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let builder = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![1u8; 16]))
+            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, vec![2u8; 16]));
+
+        let out = dir.join("model").join("..");
+        assert!(out.file_stem().is_none(), "test setup must produce a stem-less path");
+
+        let err = builder.write_to_file_split(&out, Some(16)).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidData(msg) if msg.contains("file stem")));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

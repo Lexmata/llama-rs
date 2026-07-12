@@ -35,6 +35,9 @@ pub struct TensorInfo {
     pub dims: Vec<u64>,
     pub dtype: GgmlType,
     pub offset: u64,
+    /// Index into the owning `GgufFile`'s internal shard list. `0` for an
+    /// ordinary single-file GGUF.
+    pub shard: u32,
 }
 
 impl TensorInfo {
@@ -71,6 +74,13 @@ impl GgufData {
     pub fn get_string(&self, key: &str) -> Option<&str> {
         match self.metadata.get(key)? {
             MetadataValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn get_u16(&self, key: &str) -> Option<u16> {
+        match self.metadata.get(key)? {
+            MetadataValue::Uint16(v) => Some(*v),
             _ => None,
         }
     }
@@ -179,5 +189,15 @@ mod tests {
     fn test_get_u32_array_wraps_scalar() {
         let d = data_with("k", MetadataValue::Uint32(7));
         assert_eq!(d.get_u32_array("k"), Some(vec![7]));
+    }
+
+    #[test]
+    fn test_get_u16_reads_uint16() {
+        let d = data_with("split.count", MetadataValue::Uint16(5));
+        assert_eq!(d.get_u16("split.count"), Some(5));
+        assert_eq!(d.get_u16("missing"), None);
+        // Wrong variant must not be silently coerced.
+        let d2 = data_with("split.count", MetadataValue::Uint32(5));
+        assert_eq!(d2.get_u16("split.count"), None);
     }
 }
