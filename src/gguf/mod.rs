@@ -15,41 +15,284 @@ pub use reader::GgufReader;
 pub use types::{GgufData, GgufHeader, MetadataArray, MetadataValue, TensorInfo};
 pub use writer::{GgufBuilder, GgufWriter, TensorToWrite};
 
-/// High-level GGUF file handle with memory-mapped tensor data
+use std::path::{Path, PathBuf};
+
+/// High-level GGUF file handle with memory-mapped tensor data. Transparently
+/// merges split shards (`{stem}-{NNNNN}-of-{MMMMM}.gguf`) when present.
+#[derive(Debug)]
 pub struct GgufFile {
     pub data: GgufData,
-    mmap: memmap2::Mmap,
+    mmaps: Vec<memmap2::Mmap>,
+    data_offsets: Vec<u64>,
 }
 
 impl GgufFile {
-    pub fn open<P: AsRef<std::path::Path>>(path: P) -> Result<Self, GgufError> {
-        let file = std::fs::File::open(&path)?;
-        let data = GgufReader::open(&path)?.read()?;
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, GgufError> {
+        let resolved = Self::resolve_entry_path(path.as_ref())?;
+        let (opened_data, opened_mmap) = Self::open_shard(&resolved)?;
+
+        let split_count = opened_data.get_u16("split.count").unwrap_or(0);
+        if split_count <= 1 {
+            let data_offset = opened_data.data_offset;
+            let mut data = opened_data;
+            for t in &mut data.tensors {
+                t.shard = 0;
+            }
+            return Ok(Self {
+                data,
+                mmaps: vec![opened_mmap],
+                data_offsets: vec![data_offset],
+            });
+        }
+
+        let split_no = opened_data.get_u16("split.no").ok_or_else(|| {
+            GgufError::InvalidData("split.count present without split.no".into())
+        })?;
+        let split_name = split::parse_split_name(&resolved).ok_or_else(|| {
+            GgufError::InvalidData(format!(
+                "{} has split.count metadata but its name doesn't match the \
+                 '<stem>-NNNNN-of-MMMMM.gguf' split convention",
+                resolved.display()
+            ))
+        })?;
+        if split_name.count != split_count as u32 {
+            return Err(GgufError::InvalidData(format!(
+                "{} names itself as shard {} of {} but its split.count metadata says {split_count}",
+                resolved.display(),
+                split_name.no,
+                split_name.count
+            )));
+        }
+        let dir = resolved
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let mut pending = Some((split_no, opened_data, opened_mmap));
+        let mut shard_datas: Vec<Option<GgufData>> = (0..split_count).map(|_| None).collect();
+        let mut mmaps: Vec<Option<memmap2::Mmap>> = (0..split_count).map(|_| None).collect();
+
+        for shard_no in 1..=split_count {
+            let idx = (shard_no - 1) as usize;
+            let (shard_data, shard_mmap) = match pending.take() {
+                Some((n, d, m)) if n == shard_no => (d, m),
+                other => {
+                    pending = other;
+                    let shard_path = split::sibling_shard_path(
+                        &dir,
+                        &split_name.stem,
+                        shard_no as u32,
+                        split_count as u32,
+                    );
+                    Self::open_shard(&shard_path).map_err(|e| {
+                        GgufError::InvalidData(format!(
+                            "failed to open split shard {}: {e}",
+                            shard_path.display()
+                        ))
+                    })?
+                }
+            };
+            shard_datas[idx] = Some(shard_data);
+            mmaps[idx] = Some(shard_mmap);
+        }
+
+        let mut data_offsets = Vec::with_capacity(split_count as usize);
+        let mut all_tensors = Vec::new();
+        let mut canonical_header = None;
+        let mut canonical_metadata = None;
+
+        for (idx, shard_data) in shard_datas.into_iter().enumerate() {
+            let shard_data = shard_data.expect("every shard index populated by the loop above");
+            data_offsets.push(shard_data.data_offset);
+            if idx == 0 {
+                canonical_header = Some(shard_data.header);
+                canonical_metadata = Some(shard_data.metadata);
+            }
+            for mut t in shard_data.tensors {
+                t.shard = idx as u32;
+                all_tensors.push(t);
+            }
+        }
+
+        let metadata = canonical_metadata.expect("shard 1 always populated");
+        if let Some(expected) = metadata
+            .get("split.tensors.count")
+            .and_then(|v| match v {
+                MetadataValue::Int32(n) => Some(*n as usize),
+                MetadataValue::Uint32(n) => Some(*n as usize),
+                _ => None,
+            })
+            .filter(|expected| *expected != all_tensors.len())
+        {
+            return Err(GgufError::InvalidData(format!(
+                "split.tensors.count says {expected} tensors but {split_count} shards contain {}",
+                all_tensors.len()
+            )));
+        }
+
+        let data = GgufData {
+            header: canonical_header.expect("shard 1 always populated"),
+            metadata,
+            tensors: all_tensors,
+            data_offset: data_offsets[0],
+        };
+
+        Ok(Self {
+            data,
+            mmaps: mmaps
+                .into_iter()
+                .map(|m| m.expect("every shard index populated by the loop above"))
+                .collect(),
+            data_offsets,
+        })
+    }
+
+    /// Resolve a user-supplied path to a concrete GGUF file: pass a file
+    /// path through unchanged; for a directory, prefer the file matching
+    /// `*-00001-of-*.gguf`, else the sole `.gguf` file, else error.
+    fn resolve_entry_path(path: &Path) -> Result<PathBuf, GgufError> {
+        if !path.is_dir() {
+            return Ok(path.to_path_buf());
+        }
+
+        let mut candidates = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let p = entry?.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("gguf") {
+                candidates.push(p);
+            }
+        }
+
+        if let Some(shard_one) = candidates
+            .iter()
+            .find(|p| split::parse_split_name(p).is_some_and(|s| s.no == 1))
+        {
+            return Ok(shard_one.clone());
+        }
+
+        match candidates.len() {
+            1 => Ok(candidates.into_iter().next().unwrap()),
+            0 => Err(GgufError::InvalidData(format!(
+                "no .gguf files found in {}",
+                path.display()
+            ))),
+            _ => {
+                let names: Vec<_> = candidates
+                    .iter()
+                    .filter_map(|p| p.file_name()?.to_str())
+                    .collect();
+                Err(GgufError::InvalidData(format!(
+                    "multiple .gguf files found in {} and none is shard 1 of a split set: {}",
+                    path.display(),
+                    names.join(", ")
+                )))
+            }
+        }
+    }
+
+    fn open_shard(path: &Path) -> Result<(GgufData, memmap2::Mmap), GgufError> {
+        let file = std::fs::File::open(path)?;
+        let data = GgufReader::open(path)?.read()?;
         // SAFETY: memmap2::Mmap ensures safe memory access. The file handle is kept
         // alive for the lifetime of this struct. External modifications to the file
         // could cause undefined behavior, but this is documented in memmap2.
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
-        Ok(Self { data, mmap })
+        Ok((data, mmap))
     }
 
     pub fn tensor_data(&self, name: &str) -> Option<&[u8]> {
         let info = self.data.get_tensor(name)?;
-        let start = (self.data.data_offset + info.offset) as usize;
-        let end = start.checked_add(info.data_size())?;
-        if end > self.mmap.len() {
-            return None;
-        }
-        Some(&self.mmap[start..end])
+        self.tensor_bytes(info)
     }
 
     /// Get raw tensor data by index.
     pub fn tensor_data_by_index(&self, index: usize) -> Option<&[u8]> {
         let info = self.data.tensors.get(index)?;
-        let start = (self.data.data_offset + info.offset) as usize;
+        self.tensor_bytes(info)
+    }
+
+    fn tensor_bytes(&self, info: &TensorInfo) -> Option<&[u8]> {
+        let mmap = self.mmaps.get(info.shard as usize)?;
+        let data_offset = *self.data_offsets.get(info.shard as usize)?;
+        let start = (data_offset + info.offset) as usize;
         let end = start.checked_add(info.data_size())?;
-        if end > self.mmap.len() {
+        if end > mmap.len() {
             return None;
         }
-        Some(&self.mmap[start..end])
+        Some(&mmap[start..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::writer::{GgufBuilder, TensorToWrite};
+    use tempfile::TempDir;
+
+    fn write_single_shard(dir: &std::path::Path, name: &str, no: u32, count: u32, tensor_name: &str, bytes: &[u8]) {
+        let mut b = GgufBuilder::new().version(3).architecture("llama");
+        if no == 1 {
+            b = b.metadata("split.tensors.count", MetadataValue::Int32(2));
+        }
+        b = b
+            .metadata("split.no", MetadataValue::Uint16(no as u16))
+            .metadata("split.count", MetadataValue::Uint16(count as u16))
+            .tensor(TensorToWrite::new(tensor_name, vec![4], GgmlType::F32, bytes.to_vec()));
+        b.write_to_file(dir.join(name)).unwrap();
+    }
+
+    #[test]
+    fn test_open_merges_split_shards() {
+        let dir = TempDir::new().unwrap();
+        let a = vec![1.0f32, 2.0, 3.0, 4.0];
+        let b = vec![5.0f32, 6.0, 7.0, 8.0];
+        write_single_shard(dir.path(), "model-00001-of-00002.gguf", 1, 2, "a.weight", bytemuck::cast_slice(&a));
+        write_single_shard(dir.path(), "model-00002-of-00002.gguf", 2, 2, "b.weight", bytemuck::cast_slice(&b));
+
+        // Opening the *second* shard directly must still discover shard 1
+        // and merge both.
+        let gguf = GgufFile::open(dir.path().join("model-00002-of-00002.gguf")).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 2);
+
+        let a_bytes = gguf.tensor_data("a.weight").unwrap();
+        assert_eq!(bytemuck::cast_slice::<u8, f32>(a_bytes), &a[..]);
+        let b_bytes = gguf.tensor_data("b.weight").unwrap();
+        assert_eq!(bytemuck::cast_slice::<u8, f32>(b_bytes), &b[..]);
+    }
+
+    #[test]
+    fn test_open_directory_resolves_to_shard_one() {
+        let dir = TempDir::new().unwrap();
+        let a = vec![1.0f32, 2.0, 3.0, 4.0];
+        let b = vec![5.0f32, 6.0, 7.0, 8.0];
+        write_single_shard(dir.path(), "model-00001-of-00002.gguf", 1, 2, "a.weight", bytemuck::cast_slice(&a));
+        write_single_shard(dir.path(), "model-00002-of-00002.gguf", 2, 2, "b.weight", bytemuck::cast_slice(&b));
+
+        let gguf = GgufFile::open(dir.path()).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 2);
+    }
+
+    #[test]
+    fn test_open_missing_sibling_shard_errors() {
+        let dir = TempDir::new().unwrap();
+        let a = vec![1.0f32, 2.0, 3.0, 4.0];
+        write_single_shard(dir.path(), "model-00001-of-00002.gguf", 1, 2, "a.weight", bytemuck::cast_slice(&a));
+        // shard 2 deliberately not written
+
+        let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidData(_) | GgufError::Io(_)));
+    }
+
+    #[test]
+    fn test_open_non_split_file_unaffected() {
+        let dir = TempDir::new().unwrap();
+        let mut b = GgufBuilder::new().version(3).architecture("llama");
+        b = b.tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![0u8; 16]));
+        let path = dir.path().join("model.gguf");
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 1);
+        assert_eq!(gguf.data.tensors[0].shard, 0);
     }
 }
