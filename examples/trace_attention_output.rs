@@ -10,8 +10,10 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
         .data
         .get_tensor(name)
-        .expect(&format!("No tensor: {}", name));
-    let tensor_data = gguf.tensor_data(name).expect(&format!("No data: {}", name));
+        .unwrap_or_else(|| panic!("No tensor: {}", name));
+    let tensor_data = gguf
+        .tensor_data(name)
+        .unwrap_or_else(|| panic!("No data: {}", name));
     let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
     let dtype = DType::from(tensor_info.dtype);
     Tensor::new(tensor_data.to_vec(), shape, dtype).expect("Failed to create tensor")
@@ -71,18 +73,6 @@ fn apply_rope(data: &mut [f32], pos: usize, head_dim: usize, freq_base: f32) {
         let x1 = data[idx1];
         data[idx0] = x0 * cos_t - x1 * sin_t;
         data[idx1] = x0 * sin_t + x1 * cos_t;
-    }
-}
-
-fn softmax(scores: &mut [f32]) {
-    let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0f32;
-    for s in scores.iter_mut() {
-        *s = (*s - max_score).exp();
-        sum += *s;
-    }
-    for s in scores.iter_mut() {
-        *s /= sum;
     }
 }
 

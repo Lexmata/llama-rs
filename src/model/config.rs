@@ -142,6 +142,9 @@ pub struct ModelConfig {
     pub num_experts_per_token: usize,
     /// Expert FFN intermediate dimension (may differ from dense intermediate_size)
     pub expert_intermediate_size: usize,
+    /// DeepSeek V3 multi-token-prediction heads appended after the main
+    /// layers (0 = none). Weights live at layer index `num_layers`.
+    pub num_nextn_predict_layers: usize,
     /// Per-head key dimension (defaults to head_dim if not specified)
     pub key_length: usize,
     /// Per-head value dimension (defaults to head_dim if not specified)
@@ -206,6 +209,7 @@ impl Default for ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
             ssm_d_inner: 0,
@@ -272,6 +276,7 @@ impl ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
             ssm_d_inner: 0,
@@ -341,6 +346,7 @@ impl ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
             ssm_d_inner: 0,
@@ -640,19 +646,19 @@ mod tests {
             128,
         );
         assert_eq!(configs.len(), 12);
-        for i in 0..12 {
+        for (i, cfg) in configs.iter().enumerate() {
             if i % 6 == 5 {
-                assert_eq!(configs[i].layer_type, AttentionLayerType::Global);
-                assert_eq!(configs[i].head_dim, 512);
-                assert_eq!(configs[i].num_kv_heads, 2);
-                assert_eq!(configs[i].sliding_window, 0);
-                assert_eq!(configs[i].rope_dims, 128);
+                assert_eq!(cfg.layer_type, AttentionLayerType::Global);
+                assert_eq!(cfg.head_dim, 512);
+                assert_eq!(cfg.num_kv_heads, 2);
+                assert_eq!(cfg.sliding_window, 0);
+                assert_eq!(cfg.rope_dims, 128);
             } else {
-                assert_eq!(configs[i].layer_type, AttentionLayerType::Sliding);
-                assert_eq!(configs[i].head_dim, 256);
-                assert_eq!(configs[i].num_kv_heads, 4);
-                assert_eq!(configs[i].sliding_window, 1024);
-                assert_eq!(configs[i].rope_dims, 256);
+                assert_eq!(cfg.layer_type, AttentionLayerType::Sliding);
+                assert_eq!(cfg.head_dim, 256);
+                assert_eq!(cfg.num_kv_heads, 4);
+                assert_eq!(cfg.sliding_window, 1024);
+                assert_eq!(cfg.rope_dims, 256);
             }
         }
     }
@@ -720,8 +726,8 @@ mod tests {
         let mapping = ModelConfig::build_kv_source_mapping(12, 7, &configs);
         assert_eq!(mapping.len(), 12);
         // Layers 0-4 own their cache
-        for i in 0..5 {
-            assert_eq!(mapping[i], i, "layer {i}");
+        for (i, &m) in mapping.iter().enumerate().take(5) {
+            assert_eq!(m, i, "layer {i}");
         }
         // Last KV-owning SWA layer = 3, last KV-owning global layer = 4
         // Shared layers map by type:

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-07-12
+
+### Added
+
+- DeepSeek GGUF loading: `deepseek2.*` metadata parsing (`yarn_log_multiplier` → mscale, `expert_gating_func=2` → sigmoid/`noaux_tc`), internal names canonicalized to GGUF spellings so one builder serves both SafeTensors and GGUF, block-aligned quantized expert slicing. V2-Lite Q4_K_M greedy output is token-identical to the bf16 SafeTensors baseline.
+- MTP (multi-token prediction) speculative decoding: loads the V3 nextn head from SafeTensors (GGUF drops it); greedy speculative loop with sampler-consistent verification and cache truncation on rejection. `--mtp` output is byte-identical to plain greedy; GigaChat3-10B-bf16 measured at 60% acceptance.
+- GPU matmul dispatch for DeepSeek (stage 1): named-weight upload/dispatch runs every DeepSeek matmul on CUDA with CPU orchestration. RTX 4090 / V2-Lite Q4_K_M: ~2.1x decode speedup over CPU, exact CPU/GPU parity.
+- Fused full-GPU DeepSeek forward (stage 2): `DeepSeekGpuInference` keeps activations resident on device across all layers, with new `mla_rope_write`/`mla_attn` kernels for the split K/V head-dim MLA attention. RTX 4090 / V2-Lite Q4_K_M: ~8.8s vs 21.4s CPU for a 96-token greedy decode (2.4x), token-identical output.
+- Split GGUF (multi-shard) load and write support: `GgufFile::open` transparently merges `model-00001-of-00005.gguf`-style shard sets (any single shard path or the containing directory), with per-shard `split.no`/`split.count` metadata cross-validated against expected shard slots. `GgufBuilder::write_to_file_split` adds opt-in split-file writing, wired into `quantize_model` via `QuantizeOptions.max_shard_bytes`. Clean-room, derived from the GGUF format's documented split convention.
+
+### Fixed
+
+- Newer `deepseek2` GGUF conversions (Kimi-VL-A3B and similar) failed to load with `MissingTensor("blk.0.attn_kv_b.weight")` and a wrong config parse before that. Fixed by preferring `*_mla`-suffixed key/value length metadata when present (older conversions carry no `*_mla` keys and fall back unchanged), and by reassembling pre-split `attn_k_b`/`attn_v_b` tensors into the single fused `attn_kv_b.weight` the forward pass expects. Validated on Kimi-VL-A3B-Instruct Q4_K_M with token-identical CPU/GPU output.
+
+### Changed
+
+- `cargo clippy --all-targets` is now clean (previously only `lib`/`bins` were checked); cleared 96 accumulated findings across examples, benches, and test modules, including two examples that no longer compiled after the stage-2 GPU forward changed `GpuOnlyInference::from_model`'s signature. No behavior changes.
+
 ## [0.19.0] - 2026-07-06
 
 ### Added

@@ -5,7 +5,7 @@
 //! results to the llama.cpp reference implementation.
 
 use llama_rs::{
-    backend::{Backend, cpu::CpuBackend},
+    backend::cpu::CpuBackend,
     model::load_llama_model,
     tensor::{DType, Tensor},
 };
@@ -169,7 +169,7 @@ fn test_full_forward_produces_valid_logits() {
                 None,
                 false,
             )
-            .expect(&format!("Failed to forward through layer {}", layer_idx));
+            .unwrap_or_else(|e| panic!("Failed to forward through layer {layer_idx}: {e:?}"));
     }
 
     // Final norm

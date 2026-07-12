@@ -144,11 +144,18 @@ impl DeepSeekMoeLayer {
                 x.shape()
             )));
         }
+        let (topk_idx, topk_weight) = self.select_experts(x.as_f32()?)?;
+        self.forward_selected(x, &topk_idx, &topk_weight, backend)
+    }
 
+    /// Routing decision only (steps 1–6 of the reference flow): returns the
+    /// selected expert indices and their final weights. Split out so the GPU
+    /// path can make the (tiny) routing decision on CPU while running the
+    /// expert matmuls on device.
+    pub fn select_experts(&self, h: &[f32]) -> ModelResult<(Vec<usize>, Vec<f32>)> {
         // -----------------------------------------------------------------
         // 1. Router logits: r[e] = sum_d router_weight[e, d] * x[d].
         // -----------------------------------------------------------------
-        let h = x.as_f32()?;
         let w = self.router_weight.as_f32()?;
         let mut logits = vec![0.0_f32; self.num_routed_experts];
         for e in 0..self.num_routed_experts {
@@ -240,6 +247,17 @@ impl DeepSeekMoeLayer {
             }
         }
 
+        Ok((topk_idx, topk_weight))
+    }
+
+    /// Run the already-selected experts (plus shared experts) and weighted-sum.
+    pub fn forward_selected(
+        &self,
+        x: &Tensor,
+        topk_idx: &[usize],
+        topk_weight: &[f32],
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
         // -----------------------------------------------------------------
         // 7. Run picked experts and weighted-sum into the output.
         // -----------------------------------------------------------------

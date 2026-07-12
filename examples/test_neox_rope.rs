@@ -99,6 +99,7 @@ enum RopeStyle {
     NeoX,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_full_forward(
     tokens: &[u32],
     gguf: &GgufFile,

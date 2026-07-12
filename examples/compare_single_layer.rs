@@ -18,13 +18,6 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     Tensor::new(data.to_vec(), shape, DType::from(info.dtype)).unwrap()
 }
 
-fn try_load_tensor(gguf: &GgufFile, name: &str) -> Option<Tensor> {
-    let info = gguf.data.get_tensor(name)?;
-    let data = gguf.tensor_data(name)?;
-    let shape: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
-    Tensor::new(data.to_vec(), shape, DType::from(info.dtype)).ok()
-}
-
 fn dequant(backend: &CpuBackend, t: &Tensor) -> Vec<f32> {
     if t.dtype() == DType::F32 {
         t.as_f32().unwrap().to_vec()
@@ -46,8 +39,8 @@ fn main() {
 
     // Load just the embedding and output layers (no transformer layers)
     let emb = dequant(&backend, &load_tensor(&gguf, "token_embd.weight"));
-    let output_norm_w = dequant(&backend, &load_tensor(&gguf, "output_norm.weight"));
-    let output_w = dequant(&backend, &load_tensor(&gguf, "output.weight"));
+    let _output_norm_w = dequant(&backend, &load_tensor(&gguf, "output_norm.weight"));
+    let _output_w = dequant(&backend, &load_tensor(&gguf, "output.weight"));
 
     println!("=== Embedding verification ===");
 

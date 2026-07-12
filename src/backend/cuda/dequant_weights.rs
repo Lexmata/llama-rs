@@ -241,6 +241,76 @@ fn upload_weight(store: &mut GpuWeightStore, name: &str, tensor: &Tensor) -> Bac
 /// MoE expert weights (512 per layer) are NOT pre-uploaded — they are streamed
 /// on-the-fly (only the 10 active experts per token per layer) via
 /// `upload_expert_weight`.
+/// Upload every matmul weight of a DeepSeek model to the GPU store. The
+/// model stays CPU-orchestrated; CudaBackend's vec_mat/vec_mat_q find these
+/// by tensor name at call time, so the matmul FLOPs (the bulk of the work)
+/// run on GPU with only activation-sized transfers.
+pub fn upload_deepseek_weights(
+    stream: Arc<CudaStream>,
+    model: &crate::model::deepseek::DeepSeekModel,
+) -> BackendResult<GpuWeightStore> {
+    let mut store = GpuWeightStore::new(stream);
+    let mut up = |t: &Tensor| -> BackendResult<()> {
+        match t.name() {
+            Some(name) => {
+                let name = name.to_string();
+                upload_weight(&mut store, &name, t)
+            }
+            None => Ok(()), // unnamed tensors stay CPU-side
+        }
+    };
+    let up_linear = |store_up: &mut dyn FnMut(&Tensor) -> BackendResult<()>,
+                     l: &crate::model::layers::Linear|
+     -> BackendResult<()> { store_up(&l.weight) };
+
+    for layer in model.layers() {
+        // Norm weights (F32, small) — needed by the fused GPU forward.
+        up(&layer.input_layernorm.weight)?;
+        up(&layer.post_attention_layernorm.weight)?;
+        let mla = &layer.mla;
+        up(&mla.kv_a_norm.weight)?;
+        if let Some(ref qn) = mla.q_a_norm {
+            up(&qn.weight)?;
+        }
+        if let Some(ref q) = mla.q_proj {
+            up_linear(&mut up, q)?;
+        }
+        if let Some(ref qa) = mla.q_a_proj {
+            up_linear(&mut up, qa)?;
+        }
+        if let Some(ref qb) = mla.q_b_proj {
+            up_linear(&mut up, qb)?;
+        }
+        up_linear(&mut up, &mla.kv_a_proj_with_mqa)?;
+        up_linear(&mut up, &mla.kv_b_proj)?;
+        up_linear(&mut up, &mla.o_proj)?;
+
+        match &layer.ffn {
+            crate::model::deepseek::DeepSeekFfn::Dense(ffn) => {
+                up_linear(&mut up, &ffn.w_gate)?;
+                up_linear(&mut up, &ffn.w_up)?;
+                up_linear(&mut up, &ffn.w_down)?;
+            }
+            crate::model::deepseek::DeepSeekFfn::Moe(moe) => {
+                for e in &moe.routed_experts {
+                    up(&e.gate_proj)?;
+                    up(&e.up_proj)?;
+                    up(&e.down_proj)?;
+                }
+                for e in &moe.shared_experts {
+                    up(&e.gate_proj)?;
+                    up(&e.up_proj)?;
+                    up(&e.down_proj)?;
+                }
+            }
+        }
+    }
+    up_linear(&mut up, model.lm_head())?;
+    up(&model.output_norm().weight)?;
+
+    Ok(store)
+}
+
 pub fn upload_model_weights(
     stream: Arc<CudaStream>,
     layers: &[crate::model::TransformerLayer],

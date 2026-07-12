@@ -216,41 +216,67 @@ impl TensorNameMapper {
             // DeepSeek V2/V3 MLA projections
             match suffix {
                 "self_attn.q_a_proj.weight" => {
-                    return Some(format!("blk.{}.attn_q_a_proj.weight", layer_num));
+                    return Some(format!("blk.{}.attn_q_a.weight", layer_num));
                 }
                 "self_attn.q_a_layernorm.weight" => {
                     return Some(format!("blk.{}.attn_q_a_norm.weight", layer_num));
                 }
                 "self_attn.q_b_proj.weight" => {
-                    return Some(format!("blk.{}.attn_q_b_proj.weight", layer_num));
+                    return Some(format!("blk.{}.attn_q_b.weight", layer_num));
                 }
                 "self_attn.kv_a_proj_with_mqa.weight" => {
-                    return Some(format!("blk.{}.attn_kv_a_proj_with_mqa.weight", layer_num));
+                    return Some(format!("blk.{}.attn_kv_a_mqa.weight", layer_num));
                 }
                 "self_attn.kv_a_layernorm.weight" => {
                     return Some(format!("blk.{}.attn_kv_a_norm.weight", layer_num));
                 }
                 "self_attn.kv_b_proj.weight" => {
-                    return Some(format!("blk.{}.attn_kv_b_proj.weight", layer_num));
+                    return Some(format!("blk.{}.attn_kv_b.weight", layer_num));
                 }
                 "self_attn.o_proj.weight" => {
                     return Some(format!("blk.{}.attn_output.weight", layer_num));
                 }
 
-                // DeepSeek MoE router and shared experts
-                "mlp.gate.weight" => return Some(format!("blk.{}.ffn_gate.weight", layer_num)),
+                // DeepSeek V3 MTP (nextn) head tensors — live at layer index
+                // num_layers. GGUF conversions drop these, so the internal
+                // names are our own (nextn.-prefixed).
+                "eh_proj.weight" => {
+                    return Some(format!("blk.{}.nextn.eh_proj.weight", layer_num));
+                }
+                "enorm.weight" => {
+                    return Some(format!("blk.{}.nextn.enorm.weight", layer_num));
+                }
+                "hnorm.weight" => {
+                    return Some(format!("blk.{}.nextn.hnorm.weight", layer_num));
+                }
+                "embed_tokens.weight" => {
+                    return Some(format!("blk.{}.nextn.token_embd.weight", layer_num));
+                }
+                "shared_head.norm.weight" => {
+                    return Some(format!("blk.{}.nextn.shared_head_norm.weight", layer_num));
+                }
+                "shared_head.head.weight" => {
+                    return Some(format!("blk.{}.nextn.shared_head.weight", layer_num));
+                }
+
+                // DeepSeek MoE router and shared experts. GGUF calls the
+                // router ffn_gate_inp, which also disambiguates it from the
+                // dense-layer ffn_gate.
+                "mlp.gate.weight" => {
+                    return Some(format!("blk.{}.ffn_gate_inp.weight", layer_num));
+                }
                 // V3 / Kimi K2 noaux_tc routing bias
                 "mlp.gate.e_score_correction_bias" => {
-                    return Some(format!("blk.{}.ffn_expert_bias", layer_num));
+                    return Some(format!("blk.{}.exp_probs_b.bias", layer_num));
                 }
                 "mlp.shared_experts.gate_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_shared_gate.weight", layer_num));
+                    return Some(format!("blk.{}.ffn_gate_shexp.weight", layer_num));
                 }
                 "mlp.shared_experts.up_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_shared_up.weight", layer_num));
+                    return Some(format!("blk.{}.ffn_up_shexp.weight", layer_num));
                 }
                 "mlp.shared_experts.down_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_shared_down.weight", layer_num));
+                    return Some(format!("blk.{}.ffn_down_shexp.weight", layer_num));
                 }
 
                 _ => {}
@@ -301,8 +327,38 @@ mod tests {
             Some("language_model.model.layers.0.self_attn.kv_a_layernorm.weight")
         );
         assert_eq!(
-            m.to_hf("blk.0.ffn_expert_bias"),
+            m.to_hf("blk.0.exp_probs_b.bias"),
             Some("language_model.model.layers.0.mlp.gate.e_score_correction_bias")
+        );
+    }
+
+    /// MTP (nextn) tensors at layer index num_layers (GigaChat3 layout).
+    #[test]
+    fn test_deepseek_mtp_tensor_mapping() {
+        let names = vec![
+            "model.layers.26.eh_proj.weight",
+            "model.layers.26.enorm.weight",
+            "model.layers.26.hnorm.weight",
+            "model.layers.26.embed_tokens.weight",
+            "model.layers.26.shared_head.norm.weight",
+            "model.layers.26.shared_head.head.weight",
+        ];
+        let m = make_mapper(&names, Architecture::DeepSeekV3);
+        assert_eq!(
+            m.to_hf("blk.26.nextn.eh_proj.weight"),
+            Some("model.layers.26.eh_proj.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.26.nextn.token_embd.weight"),
+            Some("model.layers.26.embed_tokens.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.26.nextn.shared_head_norm.weight"),
+            Some("model.layers.26.shared_head.norm.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.26.nextn.shared_head.weight"),
+            Some("model.layers.26.shared_head.head.weight")
         );
     }
 
@@ -311,7 +367,7 @@ mod tests {
         let names = vec!["model.layers.1.mlp.gate.e_score_correction_bias"];
         let m = make_mapper(&names, Architecture::DeepSeekV3);
         assert_eq!(
-            m.to_hf("blk.1.ffn_expert_bias"),
+            m.to_hf("blk.1.exp_probs_b.bias"),
             Some("model.layers.1.mlp.gate.e_score_correction_bias")
         );
     }
@@ -558,7 +614,7 @@ mod tests {
         // MLA projections
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.q_a_proj.weight"),
-            Some("blk.0.attn_q_a_proj.weight")
+            Some("blk.0.attn_q_a.weight")
         );
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.q_a_layernorm.weight"),
@@ -566,11 +622,11 @@ mod tests {
         );
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.q_b_proj.weight"),
-            Some("blk.0.attn_q_b_proj.weight")
+            Some("blk.0.attn_q_b.weight")
         );
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
-            Some("blk.0.attn_kv_a_proj_with_mqa.weight")
+            Some("blk.0.attn_kv_a_mqa.weight")
         );
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.kv_a_layernorm.weight"),
@@ -578,7 +634,7 @@ mod tests {
         );
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.kv_b_proj.weight"),
-            Some("blk.0.attn_kv_b_proj.weight")
+            Some("blk.0.attn_kv_b.weight")
         );
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.o_proj.weight"),
@@ -608,24 +664,24 @@ mod tests {
         // Router and shared experts
         assert_eq!(
             m.to_internal("model.layers.1.mlp.gate.weight"),
-            Some("blk.1.ffn_gate.weight")
+            Some("blk.1.ffn_gate_inp.weight")
         );
         assert_eq!(
             m.to_internal("model.layers.1.mlp.shared_experts.gate_proj.weight"),
-            Some("blk.1.ffn_shared_gate.weight")
+            Some("blk.1.ffn_gate_shexp.weight")
         );
         assert_eq!(
             m.to_internal("model.layers.1.mlp.shared_experts.down_proj.weight"),
-            Some("blk.1.ffn_shared_down.weight")
+            Some("blk.1.ffn_down_shexp.weight")
         );
 
         // Reverse lookups for non-batched MLA tensors should work
         assert_eq!(
-            m.to_hf("blk.0.attn_q_a_proj.weight"),
+            m.to_hf("blk.0.attn_q_a.weight"),
             Some("model.layers.0.self_attn.q_a_proj.weight")
         );
         assert_eq!(
-            m.to_hf("blk.0.attn_kv_b_proj.weight"),
+            m.to_hf("blk.0.attn_kv_b.weight"),
             Some("model.layers.0.self_attn.kv_b_proj.weight")
         );
         // Batched expert tensors are loaded by the SafeTensorsLoader, not via to_hf

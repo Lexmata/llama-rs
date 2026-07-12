@@ -1,4 +1,3 @@
-use llama_rs::Model;
 use llama_rs::model::load_llama_model;
 use std::path::Path;
 

@@ -6,7 +6,7 @@
 //! Usage: cargo run --example compare_hidden_states -- <token_id>
 
 use llama_rs::{
-    backend::{Backend, cpu::CpuBackend},
+    backend::cpu::CpuBackend,
     model::load_llama_model,
     tensor::{DType, Tensor},
 };

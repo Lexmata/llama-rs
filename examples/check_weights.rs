@@ -35,26 +35,26 @@ fn main() {
     }
 
     // Now check the actual data for attn_output.weight
-    if let Some(info) = gguf.data.get_tensor("blk.0.attn_output.weight") {
-        if let Some(data) = gguf.tensor_data("blk.0.attn_output.weight") {
-            let shape: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
-            let dtype = DType::from(info.dtype);
-            let tensor = Tensor::new(data.to_vec(), shape.clone(), dtype).unwrap();
+    if let Some(info) = gguf.data.get_tensor("blk.0.attn_output.weight")
+        && let Some(data) = gguf.tensor_data("blk.0.attn_output.weight")
+    {
+        let shape: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
+        let dtype = DType::from(info.dtype);
+        let tensor = Tensor::new(data.to_vec(), shape.clone(), dtype).unwrap();
 
-            let numel = tensor.numel();
-            let mut dequant = Tensor::zeros(vec![numel], DType::F32);
-            backend
-                .dequantize(&tensor, &mut dequant)
-                .expect("dequant failed");
-            let weights = dequant.as_f32().unwrap();
+        let numel = tensor.numel();
+        let mut dequant = Tensor::zeros(vec![numel], DType::F32);
+        backend
+            .dequantize(&tensor, &mut dequant)
+            .expect("dequant failed");
+        let weights = dequant.as_f32().unwrap();
 
-            println!("\nattn_output.weight dequantized:");
-            println!("  First 10: {:?}", &weights[..10]);
-            println!(
-                "  Min: {:.6}, Max: {:.6}",
-                weights.iter().cloned().fold(f32::INFINITY, f32::min),
-                weights.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
-            );
-        }
+        println!("\nattn_output.weight dequantized:");
+        println!("  First 10: {:?}", &weights[..10]);
+        println!(
+            "  Min: {:.6}, Max: {:.6}",
+            weights.iter().cloned().fold(f32::INFINITY, f32::min),
+            weights.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+        );
     }
 }

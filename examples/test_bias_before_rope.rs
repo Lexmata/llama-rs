@@ -6,10 +6,8 @@
 use llama_rs::backend::Backend;
 use llama_rs::backend::cpu::CpuBackend;
 use llama_rs::gguf::GgufFile;
-use llama_rs::model::{InferenceContext, Model, ModelLoader};
 use llama_rs::tensor::{DType, Tensor};
 use std::path::Path;
-use std::sync::Arc;
 
 fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let info = gguf.data.get_tensor(name).unwrap();
@@ -84,6 +82,7 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_full_forward(
     tokens: &[u32],
     gguf: &GgufFile,
@@ -306,7 +305,7 @@ fn main() {
     let gguf = GgufFile::open(Path::new(model_path)).expect("Failed to open GGUF");
     let backend = CpuBackend::new();
 
-    let hidden_size = 896;
+    let _hidden_size = 896;
     let eps = 1e-6f32;
     let freq_base = 1000000.0f32;
 

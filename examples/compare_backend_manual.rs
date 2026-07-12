@@ -15,8 +15,10 @@ fn load_tensor(gguf: &GgufFile, name: &str) -> Tensor {
     let tensor_info = gguf
         .data
         .get_tensor(name)
-        .expect(&format!("No tensor: {}", name));
-    let tensor_data = gguf.tensor_data(name).expect(&format!("No data: {}", name));
+        .unwrap_or_else(|| panic!("No tensor: {name}"));
+    let tensor_data = gguf
+        .tensor_data(name)
+        .unwrap_or_else(|| panic!("No data: {name}"));
     let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
     let dtype = DType::from(tensor_info.dtype);
     Tensor::new(tensor_data.to_vec(), shape, dtype).expect("Failed to create tensor")
@@ -142,7 +144,7 @@ fn main() {
     let manual_normed = manual_rms_norm(&tok_emb, &norm_w_data, eps);
 
     // Backend
-    let mut input_tensor = Tensor::from_f32(&tok_emb, vec![hidden_size]).unwrap();
+    let input_tensor = Tensor::from_f32(&tok_emb, vec![hidden_size]).unwrap();
     let mut backend_normed = Tensor::zeros(vec![hidden_size], DType::F32);
     backend
         .rms_norm(&input_tensor, &attn_norm_w, eps, &mut backend_normed)
@@ -235,7 +237,7 @@ fn main() {
     println!("--- Test 4: Full Linear forward (with bias) ---");
 
     // Load bias
-    if let Some(q_bias_info) = gguf.data.get_tensor("blk.0.attn_q.bias") {
+    if gguf.data.get_tensor("blk.0.attn_q.bias").is_some() {
         let q_bias = load_tensor(&gguf, "blk.0.attn_q.bias");
         let q_bias_data = q_bias.as_f32().unwrap();
 

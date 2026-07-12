@@ -350,7 +350,7 @@ impl Architecture {
             Self::InternLM2 => "internlm2",
             Self::Yi => "yi",
             Self::DeepSeek => "deepseek",
-            Self::DeepSeekV2 => "deepseek_v2",
+            Self::DeepSeekV2 => "deepseek2",
             Self::DeepSeekV3 => "deepseek_v3",
             Self::KimiK2 => "kimi_k2",
             Self::CodeLlama => "codellama",

@@ -14,7 +14,7 @@ fn main() {
     let num_heads = 14;
     let num_kv_heads = 2;
     let head_dim = 64;
-    let intermediate_size = 4864;
+    let _intermediate_size = 4864;
     let vocab_size = 151936;
 
     println!("\n=== Expected Dimensions ===");

@@ -354,7 +354,7 @@ mod tests {
 
         let config_qjl = make_config(128, 2, true);
         let engine_qjl = TurboQuantEngine::new(&config_qjl, 1, 2);
-        let expected = pd / 4 + (pd + 63) / 64 * 8 + 4;
+        let expected = pd / 4 + pd.div_ceil(64) * 8 + 4;
         assert_eq!(engine_qjl.bytes_per_entry(), expected);
     }
 

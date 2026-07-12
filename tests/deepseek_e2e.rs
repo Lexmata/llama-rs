@@ -99,7 +99,7 @@ fn test_moonlight_v3_config_parsing() {
     assert!(config.deepseek_moe.norm_topk_prob);
     assert!((config.deepseek_moe.routed_scaling_factor - 2.446).abs() < 1e-3);
     // The noaux_tc bias tensor must be reachable through the name mapper.
-    assert!(loader.try_load_tensor("blk.1.ffn_expert_bias").is_some());
+    assert!(loader.try_load_tensor("blk.1.exp_probs_b.bias").is_some());
 }
 
 /// V3 routing verification gate: coherent chat-templated greedy answer with
@@ -153,7 +153,7 @@ fn test_kimi_vl_wrapper_config_parsing() {
             .try_load_tensor("blk.0.attn_kv_a_norm.weight")
             .is_some()
     );
-    assert!(loader.try_load_tensor("blk.1.ffn_expert_bias").is_some());
+    assert!(loader.try_load_tensor("blk.1.exp_probs_b.bias").is_some());
 }
 
 /// Kimi wrapper E2E gate: coherent greedy answer from the wrapped text
@@ -180,4 +180,254 @@ fn test_kimi_vl_greedy_decode() {
         out.to_lowercase().contains("paris"),
         "Kimi-VL should answer Paris: {out:?}"
     );
+}
+
+/// GGUF path: metadata parsing (deepseek2.* keys) and the same builder the
+/// SafeTensors path uses. Q4_K_M quant of the same base model as the
+/// SafeTensors test; greedy output matches the bf16 baseline token-for-token.
+#[test]
+fn test_deepseek_v2_lite_gguf_config_parsing() {
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/deepseek-gguf/deepseek-v2-lite.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let config = loader.config();
+
+    assert_eq!(config.num_layers, 27);
+    assert_eq!(config.mla.kv_lora_rank, 512);
+    assert_eq!(config.mla.qk_nope_head_dim, 128);
+    assert_eq!(config.mla.qk_rope_head_dim, 64);
+    assert_eq!(config.mla.v_head_dim, 128);
+    assert_eq!(config.mla.q_lora_rank, None);
+    assert_eq!(config.num_experts, 64);
+    assert_eq!(config.num_experts_per_token, 6);
+    assert_eq!(config.deepseek_moe.n_shared_experts, 2);
+    assert_eq!(config.deepseek_moe.first_k_dense_replace, 1);
+    assert_eq!(
+        config.rope_config.scaling_type,
+        llama_rs::model::RopeScalingType::Yarn
+    );
+    assert!((config.rope_config.freq_scale - 40.0).abs() < 1e-6);
+    assert_eq!(config.rope_config.original_max_position_embeddings, 4096);
+    // yarn_log_multiplier 0.0707 -> mscale 0.707
+    assert!((config.rope_config.yarn_mscale - 0.707).abs() < 1e-3);
+}
+
+#[test]
+fn test_deepseek_v2_lite_gguf_greedy_decode() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/deepseek-gguf/deepseek-v2-lite.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: 16,
+        max_context_len: Some(512),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = engine.generate("The capital of France is", 16).unwrap();
+    eprintln!("generated: {out:?}");
+    assert!(
+        out.to_lowercase().contains("paris"),
+        "GGUF V2-Lite should complete with Paris: {out:?}"
+    );
+}
+
+/// Kimi-VL GGUF conversion: newer deepseek2 GGUFs store the compressed
+/// MQA-view dims in attention.key_length/value_length (576/512 =
+/// kv_lora_rank + rope / kv_lora_rank) and the real per-head MLA dims in
+/// attention.key_length_mla/value_length_mla (192/128). Older conversions
+/// (our V2-Lite file) put the per-head dims directly in key_length and
+/// carry no *_mla keys — the loader must prefer *_mla when present.
+#[test]
+fn test_kimi_vl_gguf_config_parsing() {
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/kimi-vl/kimi-vl-a3b-instruct.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let config = loader.config();
+
+    assert_eq!(config.num_layers, 27);
+    assert_eq!(config.mla.kv_lora_rank, 512);
+    assert_eq!(config.mla.qk_nope_head_dim, 128);
+    assert_eq!(config.mla.qk_rope_head_dim, 64);
+    assert_eq!(config.mla.v_head_dim, 128);
+    assert_eq!(config.mla.q_lora_rank, None);
+    assert_eq!(config.num_experts, 64);
+    assert_eq!(config.num_experts_per_token, 6);
+    assert_eq!(config.deepseek_moe.n_shared_experts, 2);
+    assert_eq!(config.deepseek_moe.first_k_dense_replace, 1);
+    assert_eq!(
+        config.deepseek_moe.scoring_func,
+        llama_rs::model::ScoringFunc::Sigmoid
+    );
+    assert!((config.deepseek_moe.routed_scaling_factor - 2.446).abs() < 1e-3);
+    assert!(config.deepseek_moe.norm_topk_prob);
+    // Kimi-VL: plain rope at theta 800k, no YaRN.
+    assert_eq!(
+        config.rope_config.scaling_type,
+        llama_rs::model::RopeScalingType::None
+    );
+    assert!((config.rope_config.freq_base - 800000.0).abs() < 1.0);
+}
+
+#[test]
+fn test_kimi_vl_gguf_greedy_decode() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/kimi-vl/kimi-vl-a3b-instruct.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: 16,
+        max_context_len: Some(512),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = engine.generate("The capital of France is", 16).unwrap();
+    eprintln!("generated: {out:?}");
+    assert!(
+        out.to_lowercase().contains("paris"),
+        "GGUF Kimi-VL should complete with Paris: {out:?}"
+    );
+}
+
+/// Kimi backbone through the fused GPU path: CPU and CUDA greedy decodes
+/// must be identical (sigmoid/noaux_tc routing, theta-800k plain rope, no
+/// q_lora — the config corners V2-Lite doesn't exercise).
+#[cfg(feature = "cuda")]
+#[test]
+fn test_kimi_vl_gguf_cpu_gpu_parity() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/kimi-vl/kimi-vl-a3b-instruct.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let run = |use_gpu: bool| {
+        llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.clone(),
+            temperature: 0.0,
+            max_tokens: 16,
+            max_context_len: Some(256),
+            use_gpu,
+            ..Default::default()
+        })
+        .unwrap()
+        .generate("The capital of France is", 16)
+        .unwrap()
+    };
+    let cpu = run(false);
+    let gpu = run(true);
+    eprintln!("cpu: {cpu:?}");
+    assert_eq!(cpu, gpu, "CPU and GPU greedy decodes diverged on Kimi-VL");
+}
+
+/// MTP speculative decoding on real V3 weights (GigaChat3-10B ships one
+/// nextn head). The hard guarantee: --mtp output is token-identical to
+/// plain greedy (the head only proposes; the sampler-adjusted main-model
+/// decision always wins).
+#[test]
+fn test_gigachat_mtp_exactness() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = model_dir("gigachat3-10b-bf16") else {
+        return;
+    };
+    let mk = |use_mtp: bool| {
+        llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.clone(),
+            temperature: 0.0,
+            max_tokens: 24,
+            max_context_len: Some(256),
+            use_mtp,
+            ..Default::default()
+        })
+        .unwrap()
+        .generate("The capital of France is", 24)
+        .unwrap()
+    };
+    let plain = mk(false);
+    let mtp = mk(true);
+    eprintln!("plain: {plain:?}");
+    assert_eq!(plain, mtp, "MTP must not change greedy output");
+    assert!(plain.to_lowercase().contains("paris"));
+}
+
+#[test]
+fn test_gigachat_mtp_head_loads() {
+    let Some(path) = model_dir("gigachat3-10b-bf16") else {
+        return;
+    };
+    let loader =
+        llama_rs::safetensors::SafeTensorsLoader::load(std::path::Path::new(&path)).unwrap();
+    assert_eq!(loader.config().num_nextn_predict_layers, 1);
+    assert!(
+        loader
+            .try_load_tensor("blk.26.nextn.eh_proj.weight")
+            .is_some()
+    );
+    assert!(
+        loader
+            .try_load_tensor("blk.26.nextn.shared_head.weight")
+            .is_some()
+    );
+}
+
+/// GPU named-dispatch path: CPU and CUDA greedy decodes must be identical.
+/// Verified 8549 GPU hits / 0 CPU fallbacks and ~2x decode speedup on an
+/// RTX 4090 at implementation time.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_deepseek_gguf_cpu_gpu_parity() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    let path = format!("{home}/models/deepseek-gguf/deepseek-v2-lite.Q4_K_M.gguf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: {path} not found");
+        return;
+    }
+    let run = |use_gpu: bool| {
+        llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.clone(),
+            temperature: 0.0,
+            max_tokens: 16,
+            max_context_len: Some(256),
+            use_gpu,
+            ..Default::default()
+        })
+        .unwrap()
+        .generate("The capital of France is", 16)
+        .unwrap()
+    };
+    let cpu = run(false);
+    let gpu = run(true);
+    assert_eq!(cpu, gpu, "CPU and GPU greedy decodes diverged");
 }

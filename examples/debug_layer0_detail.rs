@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Expected: at pos=0, attention output should equal V (replicated)
     let v_data = v.as_f32()?;
-    let num_q_per_kv = num_heads / num_kv_heads;
+    let _num_q_per_kv = num_heads / num_kv_heads;
     println!(
         "\n  Expected (V head 0 replicated): first 5 = [{:.4}, {:.4}, {:.4}, {:.4}, {:.4}]",
         v_data[0], v_data[1], v_data[2], v_data[3], v_data[4]

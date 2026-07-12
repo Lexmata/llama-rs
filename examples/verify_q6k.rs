@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // In column-major: W[i,j] = data[i + j * in_features]
     println!("\nFirst row (in=0) first 10 elements:");
     for j in 0..10.min(out_features) {
-        let idx = 0 + j * in_features;
+        let idx = j * in_features;
         print!("{:.6}, ", data[idx]);
     }
     println!();
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // First few elements of column 0 (first in_features for out=0)
     println!("\nFirst column (out=0) first 10 elements:");
     for i in 0..10.min(in_features) {
-        let idx = i + 0 * in_features;
+        let idx = i;
         print!("{:.6}, ", data[idx]);
     }
     println!();
@@ -72,9 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut test_input = Tensor::zeros(vec![intermediate_size], DType::F32);
     {
         let inp_data = test_input.as_f32_mut()?;
-        for i in 0..intermediate_size {
-            inp_data[i] = 1.0; // Simple: sum of each column
-        }
+        inp_data[..intermediate_size].fill(1.0); // Simple: sum of each column
     }
 
     let mut test_output = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -100,10 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The output[j] should be sum of column j, which is sum_i(W[i,j])
     // Let's verify by computing manually
     println!("\nManual verification of first output:");
-    let mut manual_sum = 0.0f32;
-    for i in 0..intermediate_size {
-        manual_sum += data[i + 0 * in_features]; // Column 0
-    }
+    let manual_sum: f32 = data[..intermediate_size].iter().sum(); // Column 0
     println!("  Manual sum of column 0: {:.6}", manual_sum);
     println!("  vec_mat output[0]: {:.6}", out_data[0]);
 
