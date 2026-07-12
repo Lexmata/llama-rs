@@ -335,6 +335,7 @@ impl<R: Read + Seek> GgufReader<R> {
             dims,
             dtype,
             offset,
+            shard: 0,
         })
     }
 }
