@@ -28,7 +28,13 @@ pub(crate) fn parse_split_name(path: &Path) -> Option<SplitName> {
     if prefix.len() < 6 {
         return None;
     }
-    let (base, no_part) = prefix.split_at(prefix.len() - 6);
+    // Ensure the split point lands on a UTF-8 char boundary; multi-byte characters
+    // positioned such that len() - 6 lands mid-character would panic without this check.
+    let split_idx = prefix.len() - 6;
+    if !prefix.is_char_boundary(split_idx) {
+        return None;
+    }
+    let (base, no_part) = prefix.split_at(split_idx);
     let no_part = no_part.strip_prefix('-')?;
     if no_part.len() != 5 || !no_part.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -81,5 +87,13 @@ mod tests {
     fn test_sibling_shard_path_joins_dir() {
         let p = sibling_shard_path(Path::new("/models"), "model", 3, 5);
         assert_eq!(p, Path::new("/models/model-00003-of-00005.gguf"));
+    }
+
+    #[test]
+    fn test_parse_split_name_rejects_multibyte_without_panicking() {
+        // "é" is 2 UTF-8 bytes; this filename's prefix, once "-of-00005" and
+        // ".gguf" are stripped, has its 6-byte numeric suffix boundary land
+        // mid-character. Must return None, not panic.
+        assert!(parse_split_name(Path::new("/models/aé12345-of-00005.gguf")).is_none());
     }
 }
