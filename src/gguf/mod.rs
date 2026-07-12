@@ -313,4 +313,39 @@ mod tests {
         let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
         assert!(matches!(err, GgufError::InvalidData(_)));
     }
+
+    #[test]
+    fn test_write_split_then_read_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let a: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let b: Vec<f32> = (0..64).map(|i| (i * 2) as f32).collect();
+
+        let builder = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![64],
+                GgmlType::F32,
+                bytemuck::cast_slice(&a).to_vec(),
+            ))
+            .tensor(TensorToWrite::new(
+                "b.weight",
+                vec![64],
+                GgmlType::F32,
+                bytemuck::cast_slice(&b).to_vec(),
+            ));
+
+        let out = dir.path().join("roundtrip.gguf");
+        builder.write_to_file_split(&out, Some(256)).unwrap();
+
+        // Open via the directory, not a specific shard.
+        let gguf = GgufFile::open(dir.path()).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 2);
+
+        let a_bytes = gguf.tensor_data("a.weight").unwrap();
+        assert_eq!(bytemuck::cast_slice::<u8, f32>(a_bytes), &a[..]);
+        let b_bytes = gguf.tensor_data("b.weight").unwrap();
+        assert_eq!(bytemuck::cast_slice::<u8, f32>(b_bytes), &b[..]);
+    }
 }
