@@ -295,4 +295,22 @@ mod tests {
         assert_eq!(gguf.data.tensors.len(), 1);
         assert_eq!(gguf.data.tensors[0].shard, 0);
     }
+
+    #[test]
+    fn test_open_split_count_mismatch_errors() {
+        let dir = TempDir::new().unwrap();
+        let data = vec![1.0f32, 2.0, 3.0, 4.0];
+
+        // File named as "model-00001-of-00002.gguf" (implies count=2 from filename)
+        // but with split.count metadata set to 3 (mismatch)
+        let mut b = GgufBuilder::new().version(3).architecture("llama");
+        b = b
+            .metadata("split.no", MetadataValue::Uint16(1))
+            .metadata("split.count", MetadataValue::Uint16(3))  // Mismatch: filename says 2, metadata says 3
+            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&data).to_vec()));
+        b.write_to_file(dir.path().join("model-00001-of-00002.gguf")).unwrap();
+
+        let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
+        assert!(matches!(err, GgufError::InvalidData(_)));
+    }
 }
