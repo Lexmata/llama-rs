@@ -1234,9 +1234,8 @@ fn run_inference(
     }
     if let Some(store) = engine.expert_store() {
         let stats = store.stats();
-        tracing::info!("Streaming expert store stats: {:?}", stats);
-        // eprintln too (matching the MTP stats precedent): the CLI installs
-        // no tracing subscriber, and the perf report reads these counters.
+        // eprintln (not tracing): the CLI installs no subscriber, and
+        // the perf report reads these counters.
         eprintln!("Streaming expert store stats: {:?}", stats);
     }
 
