@@ -199,6 +199,7 @@ impl ExpertStore {
             Vec::new()
         } else {
             let mut out = Vec::with_capacity(miss_keys.len());
+            let mut thread_error: Option<String> = None;
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for chunk in miss_keys.chunks(miss_keys.len().div_ceil(io_threads).max(1)) {
@@ -210,9 +211,28 @@ impl ExpertStore {
                     }));
                 }
                 for h in handles {
-                    out.extend(h.join().expect("expert fetch thread panicked"));
+                    match h.join() {
+                        Ok(thread_results) => out.extend(thread_results),
+                        Err(e) => {
+                            // Extract panic message if possible; map thread panic to String error.
+                            // We collect only the first error but must join all threads before scope exit.
+                            if thread_error.is_none() {
+                                let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                                    format!("expert fetch thread panicked: {}", s)
+                                } else if let Some(s) = e.downcast_ref::<String>() {
+                                    format!("expert fetch thread panicked: {}", s)
+                                } else {
+                                    "expert fetch thread panicked".to_string()
+                                };
+                                thread_error = Some(msg);
+                            }
+                        }
+                    }
                 }
             });
+            if let Some(e) = thread_error {
+                return Err(e);
+            }
             out
         };
 
