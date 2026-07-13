@@ -437,7 +437,7 @@ impl SafeTensorsLoader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
@@ -729,21 +729,105 @@ mod tests {
 
     /// Minimal MoE-shaped SafeTensors dir: config.json (1 layer, 2 experts)
     /// plus per-expert gate/up/down tensors for layer 0. hidden=4, ffn=8.
-    /// Returns (dir, n_experts).
-    fn write_tiny_moe_safetensors_fixture() -> (TempDir, usize) {
+    ///
+    /// Also carries a full set of dense attention/FFN/norm tensors so the
+    /// directory is loadable end-to-end via `Engine::load` (architecture is
+    /// plain `llama`, which never routes to the per-expert tensors — those
+    /// exist purely so streaming's per-expert spec resolution has something
+    /// to find). Returns (dir, n_experts).
+    pub(crate) fn write_tiny_moe_safetensors_fixture() -> (TempDir, usize) {
         let dir = TempDir::new().unwrap();
-        write_config_json(dir.path(), "llama");
 
-        let n_experts = 2;
         let hidden = 4usize;
         let ffn = 8usize;
+        let vocab = 8usize;
+        let config = serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": hidden,
+            "intermediate_size": ffn,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": vocab,
+            "head_dim": hidden,
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let n_experts = 2;
         let mut tensors: Vec<(&str, Vec<usize>, &[f32])> = Vec::new();
 
         // Base tensors so the loader has something non-expert to map too.
-        let embd_data = vec![0.1f32; 8 * hidden];
+        let embd_data = vec![0.1f32; vocab * hidden];
         let norm_data = vec![1.0f32; hidden];
-        tensors.push(("model.embed_tokens.weight", vec![8, hidden], &embd_data));
+        tensors.push(("model.embed_tokens.weight", vec![vocab, hidden], &embd_data));
         tensors.push(("model.norm.weight", vec![hidden], &norm_data));
+
+        // Dense attention block (llama architecture never routes through
+        // the per-expert tensors below, so these are required for a full
+        // `Engine::load` to succeed).
+        let attn_norm_data = vec![1.0f32; hidden];
+        let ffn_norm_data = vec![1.0f32; hidden];
+        let q_data = vec![0.05f32; hidden * hidden];
+        let k_data = vec![0.06f32; hidden * hidden];
+        let v_data = vec![0.07f32; hidden * hidden];
+        let o_data = vec![0.08f32; hidden * hidden];
+        tensors.push((
+            "model.layers.0.input_layernorm.weight",
+            vec![hidden],
+            &attn_norm_data,
+        ));
+        tensors.push((
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![hidden],
+            &ffn_norm_data,
+        ));
+        tensors.push((
+            "model.layers.0.self_attn.q_proj.weight",
+            vec![hidden, hidden],
+            &q_data,
+        ));
+        tensors.push((
+            "model.layers.0.self_attn.k_proj.weight",
+            vec![hidden, hidden],
+            &k_data,
+        ));
+        tensors.push((
+            "model.layers.0.self_attn.v_proj.weight",
+            vec![hidden, hidden],
+            &v_data,
+        ));
+        tensors.push((
+            "model.layers.0.self_attn.o_proj.weight",
+            vec![hidden, hidden],
+            &o_data,
+        ));
+
+        // Dense (non-expert) FFN, required because the fixture's
+        // architecture (plain `llama`) is not detected as MoE.
+        let dense_gate_data = vec![0.11f32; ffn * hidden];
+        let dense_up_data = vec![0.12f32; ffn * hidden];
+        let dense_down_data = vec![0.13f32; hidden * ffn];
+        tensors.push((
+            "model.layers.0.mlp.gate_proj.weight",
+            vec![ffn, hidden],
+            &dense_gate_data,
+        ));
+        tensors.push((
+            "model.layers.0.mlp.up_proj.weight",
+            vec![ffn, hidden],
+            &dense_up_data,
+        ));
+        tensors.push((
+            "model.layers.0.mlp.down_proj.weight",
+            vec![hidden, ffn],
+            &dense_down_data,
+        ));
 
         // Per-expert projections: gate/up are [ffn, hidden] (out, in);
         // down is [hidden, ffn] (out, in), PyTorch convention.
