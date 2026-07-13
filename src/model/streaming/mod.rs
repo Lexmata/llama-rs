@@ -6,7 +6,8 @@ mod spec;
 pub(crate) mod store;
 
 pub use config::{
-    available_ram_bytes, parse_budget, streaming_config_from_flags, CacheMode, StreamingConfig,
+    available_ram_bytes, parse_budget, streaming_config_from_flags, CacheMode, RequantMode,
+    StreamingConfig,
 };
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, WeightSource};

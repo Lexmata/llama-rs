@@ -83,3 +83,25 @@ fn safetensors_streaming_engages_and_records_misses() {
     assert!(stats.misses > 0, "expected cache misses under SafeTensors streaming");
     assert!(stats.evictions > 0, "tiny budget should force evictions");
 }
+
+/// `--streaming-requant q8_0` is best-effort and lossy relative to the
+/// resident path, so this does not assert bit-identity with resident
+/// (impractical to arrange eagerly-quantized weights through the public
+/// API — see Task 7 brief). Instead it asserts the documented weaker
+/// property: requant ON is deterministic — identical inputs produce
+/// identical token streams across repeated runs.
+#[test]
+fn safetensors_requant_is_deterministic() {
+    let (dir, path) = common::write_tiny_moe_safetensors();
+    let _keep = dir;
+    let cfg = || StreamingConfig {
+        enabled: true,
+        cache: CacheMode::Lru,
+        budget_bytes: Some(1 << 20),
+        requant: Some(llama_rs::model::streaming::RequantMode::Q8_0),
+        ..Default::default()
+    };
+    let a = common::greedy_tokens_bytes_safetensors(&path, Some(cfg()), &[1, 2, 3], 8);
+    let b = common::greedy_tokens_bytes_safetensors(&path, Some(cfg()), &[1, 2, 3], 8);
+    assert_eq!(a, b, "requant path must be deterministic");
+}

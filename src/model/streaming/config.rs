@@ -9,6 +9,14 @@ pub enum CacheMode {
     ViewOnly,
 }
 
+/// Cache requantization mode: shrinks cached tensors' resident footprint by
+/// requantizing on materialization (best-effort per tensor — see
+/// `materialize_owned`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequantMode {
+    Q8_0,
+}
+
 /// # Stability
 ///
 /// This API is experimental (spec phase 1 of 9) and may change in breaking
@@ -23,6 +31,9 @@ pub struct StreamingConfig {
     pub budget_bytes: Option<u64>,
     pub io_threads: usize,
     pub cache: CacheMode,
+    /// Opt-in cache requantization (`--streaming-requant`). `None` (default)
+    /// caches tensors at their source dtype.
+    pub requant: Option<RequantMode>,
 }
 
 impl Default for StreamingConfig {
@@ -32,6 +43,7 @@ impl Default for StreamingConfig {
             budget_bytes: None,
             io_threads: 8,
             cache: CacheMode::Lru,
+            requant: None,
         }
     }
 }
@@ -46,6 +58,7 @@ pub fn streaming_config_from_flags(
     budget: Option<&str>,
     io_threads: usize,
     cache: &str,
+    requant: Option<&str>,
     available_ram: u64,
 ) -> Result<StreamingConfig, String> {
     let cache_mode = match cache {
@@ -54,6 +67,15 @@ pub fn streaming_config_from_flags(
         other => {
             return Err(format!(
                 "invalid --streaming-cache value: {other:?} (expected \"lru\" or \"off\")"
+            ));
+        }
+    };
+    let requant_mode = match requant {
+        None => None,
+        Some("q8_0") => Some(RequantMode::Q8_0),
+        Some(other) => {
+            return Err(format!(
+                "invalid --streaming-requant value: {other:?} (expected \"q8_0\")"
             ));
         }
     };
@@ -67,6 +89,7 @@ pub fn streaming_config_from_flags(
         budget_bytes,
         io_threads,
         cache: cache_mode,
+        requant: requant_mode,
     })
 }
 
@@ -186,21 +209,30 @@ mod tests {
 
     #[test]
     fn flags_to_config() {
-        let c = streaming_config_from_flags(true, Some("10%"), 4, "off", 1000).unwrap();
+        let c = streaming_config_from_flags(true, Some("10%"), 4, "off", None, 1000).unwrap();
         assert!(c.enabled);
         assert_eq!(c.budget_bytes, Some(100));
         assert_eq!(c.io_threads, 4);
         assert_eq!(c.cache, CacheMode::ViewOnly);
-        let d = streaming_config_from_flags(false, None, 8, "lru", 1000).unwrap();
+        let d = streaming_config_from_flags(false, None, 8, "lru", None, 1000).unwrap();
         assert!(!d.enabled);
         assert_eq!(d.budget_bytes, None);
-        assert!(streaming_config_from_flags(true, None, 8, "bogus", 1000).is_err());
+        assert!(streaming_config_from_flags(true, None, 8, "bogus", None, 1000).is_err());
     }
 
     #[test]
     fn default_budget_resolves_to_half_available_ram() {
-        let c = streaming_config_from_flags(true, None, 8, "lru", 1000).unwrap();
+        let c = streaming_config_from_flags(true, None, 8, "lru", None, 1000).unwrap();
         assert_eq!(c.budget_bytes, Some(500));
+    }
+
+    #[test]
+    fn requant_flag_parses() {
+        let c = streaming_config_from_flags(true, None, 8, "lru", Some("q8_0"), 1000).unwrap();
+        assert_eq!(c.requant, Some(RequantMode::Q8_0));
+        assert!(streaming_config_from_flags(true, None, 8, "lru", Some("q4_k"), 1000).is_err());
+        let d = streaming_config_from_flags(true, None, 8, "lru", None, 1000).unwrap();
+        assert_eq!(d.requant, None);
     }
 
     #[test]
