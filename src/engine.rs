@@ -1100,8 +1100,13 @@ impl Engine {
     }
 
     /// The streaming expert cache, if `--streaming` (or `EngineConfig::streaming`)
-    /// was set and the model has routed MoE experts. `None` for non-streaming
-    /// loads or architectures without a streamable expert bank.
+    /// was enabled for this load. `None` only for non-streaming loads.
+    ///
+    /// Note: this is `Some` whenever streaming was requested, even for a
+    /// dense (non-MoE) architecture — the store is constructed eagerly in
+    /// `ModelLoader::set_streaming` before the architecture's layers are
+    /// built, so it can't yet know whether any layer will register experts.
+    /// A dense model's store simply never has anything registered in it.
     pub fn expert_store(&self) -> Option<&Arc<crate::model::streaming::ExpertStore>> {
         self.expert_store.as_ref()
     }

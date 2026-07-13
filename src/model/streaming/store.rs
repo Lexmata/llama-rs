@@ -309,10 +309,14 @@ impl ExpertStore {
             }
         }
 
-        Ok(results
+        results
             .into_iter()
-            .map(|r| r.expect("every expert id resolved to a cache entry"))
-            .collect())
+            .map(|r| {
+                r.ok_or_else(|| {
+                    "internal error: expert id did not resolve to a cache entry".to_string()
+                })
+            })
+            .collect()
     }
 
     /// LRU (1b): owned buffer, copied out of the mmap once and cached.

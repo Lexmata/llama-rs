@@ -1676,7 +1676,12 @@ mod tests {
                 MetadataValue::Uint32(inter as u32),
             )
             .metadata("deepseek2.expert_count", MetadataValue::Uint32(n_exp as u32))
-            .metadata("deepseek2.expert_used_count", MetadataValue::Uint32(1))
+            // top_k == n_exp so every forward pass visits BOTH experts,
+            // strengthening the bit-identity oracle below: a single-expert
+            // top_k=1 forward could tie-break onto expert 0 every time
+            // (the router weights are constant) and never exercise the
+            // second expert's slice at all.
+            .metadata("deepseek2.expert_used_count", MetadataValue::Uint32(2))
             .metadata(
                 "deepseek2.expert_feed_forward_length",
                 MetadataValue::Uint32(e_inter as u32),
