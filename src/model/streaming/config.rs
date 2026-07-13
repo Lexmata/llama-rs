@@ -9,6 +9,10 @@ pub enum CacheMode {
     ViewOnly,
 }
 
+/// # Stability
+///
+/// This API is experimental (spec phase 1 of 9) and may change in breaking
+/// ways in 0.x minor releases.
 #[derive(Debug, Clone)]
 pub struct StreamingConfig {
     pub enabled: bool,
@@ -77,9 +81,30 @@ pub fn available_ram_bytes() -> u64 {
     const FALLBACK: u64 = 4 * 1024 * 1024 * 1024;
 
     let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
+        eprintln!(
+            "warning: could not determine available RAM (/proc/meminfo unreadable); \
+             assuming 4 GiB — set --streaming-budget explicitly"
+        );
         return FALLBACK;
     };
 
+    match available_ram_from_meminfo(&contents) {
+        Some(bytes) => bytes,
+        None => {
+            eprintln!(
+                "warning: could not determine available RAM (/proc/meminfo unreadable); \
+                 assuming 4 GiB — set --streaming-budget explicitly"
+            );
+            FALLBACK
+        }
+    }
+}
+
+/// Pure parser for `/proc/meminfo` contents: prefers `MemAvailable`, falls
+/// back to half of `MemTotal`, and returns `None` if neither key is present
+/// or parseable (kept separate from [`available_ram_bytes`] so the parsing
+/// logic is unit-testable without touching the filesystem).
+fn available_ram_from_meminfo(contents: &str) -> Option<u64> {
     let read_kb = |key: &str| -> Option<u64> {
         contents.lines().find_map(|line| {
             let rest = line.strip_prefix(key)?;
@@ -88,12 +113,12 @@ pub fn available_ram_bytes() -> u64 {
     };
 
     if let Some(kb) = read_kb("MemAvailable:") {
-        return kb * 1024;
+        return Some(kb * 1024);
     }
     if let Some(kb) = read_kb("MemTotal:") {
-        return (kb * 1024) / 2;
+        return Some((kb * 1024) / 2);
     }
-    FALLBACK
+    None
 }
 
 /// Parse `--streaming-budget` values: `"50%"`, `"24G"`, `"512M"`, or bytes.
@@ -181,5 +206,29 @@ mod tests {
     #[test]
     fn available_ram_is_positive() {
         assert!(available_ram_bytes() > 0);
+    }
+
+    #[test]
+    fn meminfo_prefers_mem_available() {
+        let contents = "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\nMemFree:         100 kB\n";
+        assert_eq!(
+            available_ram_from_meminfo(contents),
+            Some(8192000 * 1024)
+        );
+    }
+
+    #[test]
+    fn meminfo_falls_back_to_half_mem_total() {
+        let contents = "MemTotal:       16384000 kB\nMemFree:         100 kB\n";
+        assert_eq!(
+            available_ram_from_meminfo(contents),
+            Some((16384000 * 1024) / 2)
+        );
+    }
+
+    #[test]
+    fn meminfo_garbage_returns_none() {
+        assert_eq!(available_ram_from_meminfo(""), None);
+        assert_eq!(available_ram_from_meminfo("not meminfo at all\ngarbage\n"), None);
     }
 }

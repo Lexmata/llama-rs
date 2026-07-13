@@ -46,7 +46,9 @@ impl TensorSpec {
                 self.name
             ));
         }
-        let expert_numel = ne0 * ne1;
+        let expert_numel = ne0.checked_mul(ne1).ok_or_else(|| {
+            format!("tensor dimension overflow for {}", self.name)
+        })?;
         let bytes_per_expert = if self.dtype.is_quantized() {
             let bs = self.dtype.block_size();
             if !expert_numel.is_multiple_of(bs) {
@@ -55,13 +57,30 @@ impl TensorSpec {
                     self.name
                 ));
             }
-            (expert_numel / bs) * self.dtype.block_bytes()
+            (expert_numel / bs)
+                .checked_mul(self.dtype.block_bytes())
+                .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?
         } else {
-            self.dtype.size_for_elements(expert_numel)
+            // size_for_elements does div_ceil/mul internally; guard the
+            // block count multiply the same way it would to avoid a silent
+            // wrap on crafted (near-usize::MAX) element counts.
+            let bs = self.dtype.block_size();
+            let n_blocks = expert_numel.div_ceil(bs);
+            n_blocks
+                .checked_mul(self.dtype.block_bytes())
+                .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?
         };
+        let byte_offset = expert_idx
+            .checked_mul(bytes_per_expert)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?;
+        let offset = self
+            .offset
+            .checked_add(byte_offset)
+            .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?;
         Ok(TensorSpec {
             shard: self.shard,
-            offset: self.offset + (expert_idx * bytes_per_expert) as u64,
+            offset,
             len: bytes_per_expert,
             dtype: self.dtype,
             shape: vec![ne0, ne1],
@@ -121,9 +140,49 @@ impl TensorSpec {
             ));
         }
         let per_bytes = self.len / n_experts;
+        // Pin the stamped [in_dim, out_dim] shape to the actual per-expert
+        // byte length so a crafted GGUF can't decorrelate shape metadata
+        // from the real data layout.
+        let numel = in_dim.checked_mul(out_dim).ok_or_else(|| {
+            format!("tensor dimension overflow for {}", self.name)
+        })?;
+        if self.dtype.is_quantized() {
+            let bs = self.dtype.block_size();
+            if !numel.is_multiple_of(bs) {
+                return Err(format!(
+                    "per-expert numel {numel} not block-aligned ({bs}) for {}",
+                    self.name
+                ));
+            }
+            let expected = (numel / bs)
+                .checked_mul(self.dtype.block_bytes())
+                .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?;
+            if expected != per_bytes {
+                return Err(format!(
+                    "declared shape [{in_dim}, {out_dim}] implies {expected} bytes per expert but tensor data implies {per_bytes} for {}",
+                    self.name
+                ));
+            }
+        } else {
+            let expected = self.dtype.size_for_elements(numel);
+            if expected != per_bytes {
+                return Err(format!(
+                    "declared shape [{in_dim}, {out_dim}] implies {expected} bytes per expert but tensor data implies {per_bytes} for {}",
+                    self.name
+                ));
+            }
+        }
+        let byte_offset = expert_idx
+            .checked_mul(per_bytes)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?;
+        let offset = self
+            .offset
+            .checked_add(byte_offset)
+            .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?;
         Ok(TensorSpec {
             shard: self.shard,
-            offset: self.offset + (expert_idx * per_bytes) as u64,
+            offset,
             len: per_bytes,
             dtype: self.dtype,
             shape: vec![in_dim, out_dim],
@@ -243,5 +302,64 @@ mod tests {
         assert_eq!(e2.len, per_bytes);
         assert_eq!(e2.shape, vec![in_, out]); // [in, out], same as expert-major
         assert_eq!(e2.name, "blk.0.ffn_gate_exps.weight.expert.2");
+    }
+
+    /// A crafted GGUF can stamp arbitrary dims; near-usize::MAX dims must be
+    /// rejected with an `Err`, never panic (checked_mul on the ne0*ne1
+    /// product and downstream byte math).
+    #[test]
+    fn expert_slice_overflow_dims_no_panic() {
+        let spec = TensorSpec {
+            shard: 0,
+            offset: 0,
+            len: usize::MAX,
+            dtype: DType::F32,
+            shape: vec![usize::MAX / 2, 4, 3],
+            name: "blk.0.ffn_gate_exps.weight".into(),
+        };
+        let result = std::panic::catch_unwind(|| spec.expert_slice(0));
+        assert!(result.is_ok(), "expert_slice must not panic on overflow-prone dims");
+        assert!(result.unwrap().is_err(), "expert_slice must return Err on overflow");
+    }
+
+    /// If the declared per-expert shape doesn't match the byte length the
+    /// fused tensor actually carries (a crafted/corrupt GGUF stamping
+    /// mismatched shape vs. data), `expert_slice_major` must reject it by
+    /// name rather than silently slicing the wrong number of bytes.
+    #[test]
+    fn expert_slice_major_rejects_shape_length_mismatch() {
+        // len implies 4 bytes/element * 4 * 8 = 128 bytes per expert (n_experts=4),
+        // but shape claims in=4, out=100 -> mismatched expected byte count.
+        let spec = TensorSpec {
+            shard: 0,
+            offset: 0,
+            len: 4 * 8 * 4 * 4, // n_experts * out * in_ * 4 bytes (F32) = 512
+            dtype: DType::F32,
+            shape: vec![4, 100, 4], // n_experts=4 first, out=100, in=4 (bogus out)
+            name: "blk.0.ffn_gate_exps.weight".into(),
+        };
+        let err = spec.expert_slice_major(0, 4).unwrap_err();
+        assert!(
+            err.contains("blk.0.ffn_gate_exps.weight"),
+            "error must name the tensor: {err}"
+        );
+    }
+
+    /// Ambiguous square case: shape `[N, X, N]` with `n_experts == N` — both
+    /// the expert-major and ne-order branch-selection rules agree because
+    /// `shape[0] == shape[2] == n_experts`. Byte math must still be the
+    /// deterministic equal-chunk division, and the stamped shape must pass
+    /// the shape<->length cross-check (locks the branch-agreement claim).
+    #[test]
+    fn expert_slice_major_ambiguous_square_case() {
+        let n_experts = 4;
+        let spec = expert_major_spec(n_experts, 8, n_experts, DType::F32); // shape [4, 8, 4]
+        assert_eq!(spec.shape, vec![4, 8, 4]);
+        let per_bytes = spec.len / n_experts;
+        let e1 = spec.expert_slice_major(1, n_experts).unwrap();
+        assert_eq!(e1.offset, spec.offset + per_bytes as u64);
+        assert_eq!(e1.len, per_bytes);
+        assert_eq!(e1.shape, vec![n_experts, 8]); // [in, out] under either convention
+        assert_eq!(e1.name, "blk.0.ffn_gate_exps.weight.expert.1");
     }
 }

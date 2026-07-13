@@ -939,40 +939,15 @@ fn build_deepseek_layer(
 
             let routed: crate::model::moe::ExpertBank = if streaming {
                 let store = store.unwrap();
-                let gate_spec = source.try_tensor_spec(&format!("{p}.ffn_gate_exps.weight"));
-                let up_spec = source.try_tensor_spec(&format!("{p}.ffn_up_exps.weight"));
-                let down_spec = source.try_tensor_spec(&format!("{p}.ffn_down_exps.weight"));
-                match (gate_spec, up_spec, down_spec) {
-                    (Some(g), Some(u), Some(d)) => {
-                        let specs: Vec<crate::model::streaming::ExpertSpec> = (0..n_exp)
-                            .map(|e| -> ModelResult<crate::model::streaming::ExpertSpec> {
-                                Ok(crate::model::streaming::ExpertSpec {
-                                    gate: g
-                                        .expert_slice_major(e, n_exp)
-                                        .map_err(ModelError::ConfigError)?,
-                                    up: u
-                                        .expert_slice_major(e, n_exp)
-                                        .map_err(ModelError::ConfigError)?,
-                                    down: d
-                                        .expert_slice_major(e, n_exp)
-                                        .map_err(ModelError::ConfigError)?,
-                                    use_gelu: false,
-                                })
-                            })
-                            .collect::<ModelResult<_>>()?;
-                        store.register_layer(layer_idx, specs);
-                        crate::model::moe::ExpertBank::Streamed {
-                            store,
-                            layer_idx,
-                            num_experts: n_exp,
-                        }
-                    }
-                    _ => {
-                        return Err(ModelError::ConfigError(format!(
-                            "streaming enabled but fused expert tensors missing for layer {layer_idx}"
-                        )));
-                    }
-                }
+                crate::model::streaming::register_streamed_layer(
+                    source,
+                    store,
+                    layer_idx,
+                    &p,
+                    n_exp,
+                    false,
+                    |s, e| s.expert_slice_major(e, n_exp),
+                )?
             } else {
                 let gate_b = source.load_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
                 let up_b = source.load_tensor(&format!("{p}.ffn_up_exps.weight"))?;
@@ -1895,6 +1870,7 @@ mod tests {
         loader.set_streaming(crate::model::streaming::StreamingConfig {
             enabled: true,
             cache: crate::model::streaming::CacheMode::Lru,
+            budget_bytes: Some(64 * 1024 * 1024),
             ..Default::default()
         });
         let store = loader.expert_store().expect("store constructed");

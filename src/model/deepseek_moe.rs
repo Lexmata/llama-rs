@@ -269,21 +269,14 @@ impl DeepSeekMoeLayer {
         // (spec Task 9). `fetched` keeps the streamed Arcs alive across the
         // loop below.
         // -----------------------------------------------------------------
-        let fetched: Vec<std::sync::Arc<crate::model::streaming::CachedExpert>>;
-        let expert_refs: Vec<&MoeExpert> = match &self.routed_experts {
-            ExpertBank::Resident(v) => topk_idx.iter().map(|&i| &v[i]).collect(),
-            ExpertBank::Streamed {
-                store, layer_idx, ..
-            } => {
-                fetched = store
-                    .get_many(*layer_idx, topk_idx)
-                    .map_err(crate::backend::BackendError::Streaming)?;
-                fetched.iter().map(|c| &c.expert).collect()
-            }
-        };
+        let resolved = self
+            .routed_experts
+            .resolve(topk_idx)
+            .map_err(ModelError::Backend)?;
 
         let mut output_data = vec![0.0_f32; self.hidden_dim];
-        for (expert, &weight) in expert_refs.iter().zip(topk_weight.iter()) {
+        for (position, (&id, &weight)) in topk_idx.iter().zip(topk_weight.iter()).enumerate() {
+            let expert = resolved.expert(position, id);
             let expert_out = expert.forward(x, backend).map_err(ModelError::Backend)?;
             let expert_data = expert_out.as_f32()?;
             for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {

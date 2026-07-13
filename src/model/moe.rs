@@ -323,6 +323,40 @@ impl ExpertBank {
             Self::Streamed { .. } => None,
         }
     }
+
+    /// Resolve the selected expert ids once, up front. For the streamed
+    /// bank this performs the `get_many` fetch; for the resident bank it
+    /// borrows in place (no allocation).
+    pub fn resolve(&self, ids: &[usize]) -> Result<ResolvedExperts<'_>, crate::backend::BackendError> {
+        match self {
+            Self::Resident(v) => Ok(ResolvedExperts::Resident(v)),
+            Self::Streamed { store, layer_idx, .. } => Ok(ResolvedExperts::Streamed(
+                store
+                    .get_many(*layer_idx, ids)
+                    .map_err(crate::backend::BackendError::Streaming)?,
+            )),
+        }
+    }
+}
+
+/// Resolved view of the routed experts for one token's selection. Holds
+/// streamed Arcs alive for the duration of the compute.
+pub enum ResolvedExperts<'a> {
+    Resident(&'a [MoeExpert]),
+    Streamed(Vec<std::sync::Arc<crate::model::streaming::CachedExpert>>),
+}
+
+impl ResolvedExperts<'_> {
+    /// Expert for the `position`-th selected id (`id` = the routed index).
+    /// Resident indexes by id; streamed indexes by position (`get_many`
+    /// returns request order).
+    #[inline]
+    pub fn expert(&self, position: usize, id: usize) -> &MoeExpert {
+        match self {
+            Self::Resident(v) => &v[id],
+            Self::Streamed(f) => &f[position].expert,
+        }
+    }
 }
 
 /// Mixture of Experts layer
@@ -407,24 +441,17 @@ impl MoeLayer {
 
             // Resolve this token's routed experts once, up front. For the
             // streamed bank this is the get_many fetch (spec §1); for the
-            // resident bank it borrows in place. `fetched` keeps streamed
-            // Arcs alive across the parallel compute below.
-            let fetched: Vec<std::sync::Arc<crate::model::streaming::CachedExpert>>;
-            let expert_refs: Vec<&MoeExpert> = match &self.experts {
-                ExpertBank::Resident(v) => indices.iter().map(|&i| &v[i]).collect(),
-                ExpertBank::Streamed { store, layer_idx, .. } => {
-                    fetched = store
-                        .get_many(*layer_idx, indices.as_slice())
-                        .map_err(crate::backend::BackendError::Streaming)?;
-                    fetched.iter().map(|c| &c.expert).collect()
-                }
-            };
+            // resident bank it borrows in place (no allocation). `resolved`
+            // keeps streamed Arcs alive across the parallel compute below.
+            let resolved = self.experts.resolve(indices.as_slice())?;
 
             // Run selected experts in parallel
-            let expert_results: Vec<(Vec<f32>, f32)> = expert_refs
+            let expert_results: Vec<(Vec<f32>, f32)> = indices
                 .par_iter()
                 .zip(weights.par_iter())
-                .map(|(expert, &weight)| {
+                .enumerate()
+                .map(|(position, (&id, &weight))| {
+                    let expert = resolved.expert(position, id);
                     let out = expert
                         .forward(&token_input, backend)
                         .expect("expert forward failed");

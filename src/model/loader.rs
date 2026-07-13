@@ -22,7 +22,7 @@ use super::llama::LlamaModel;
 use super::mamba::{MambaConfig, MambaLayer};
 use super::mamba2::{Mamba2Config, Mamba2Layer};
 use super::moe::{ExpertBank, MoeConfig, MoeExpert, MoeLayer, MoeRouter};
-use super::streaming::{ExpertSpec, ExpertStore, StreamingConfig, TensorSpec, WeightSource};
+use super::streaming::{ExpertStore, StreamingConfig, TensorSpec, WeightSource};
 
 /// Trait for model weight sources (GGUF, ONNX, SafeTensors).
 ///
@@ -1887,34 +1887,15 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 
     let experts = if streaming {
         let store = store.unwrap();
-        let gate_spec = source.try_tensor_spec(&format!("{prefix}.ffn_gate_exps.weight"));
-        let up_spec = source.try_tensor_spec(&format!("{prefix}.ffn_up_exps.weight"));
-        let down_spec = source.try_tensor_spec(&format!("{prefix}.ffn_down_exps.weight"));
-        match (gate_spec, up_spec, down_spec) {
-            (Some(g), Some(u), Some(d)) => {
-                let specs: Vec<ExpertSpec> = (0..num_experts)
-                    .map(|e| -> ModelResult<ExpertSpec> {
-                        Ok(ExpertSpec {
-                            gate: g.expert_slice(e).map_err(ModelError::ConfigError)?,
-                            up: u.expert_slice(e).map_err(ModelError::ConfigError)?,
-                            down: d.expert_slice(e).map_err(ModelError::ConfigError)?,
-                            use_gelu: config.uses_gelu,
-                        })
-                    })
-                    .collect::<ModelResult<_>>()?;
-                store.register_layer(layer_idx, specs);
-                ExpertBank::Streamed {
-                    store,
-                    layer_idx,
-                    num_experts,
-                }
-            }
-            _ => {
-                return Err(ModelError::ConfigError(format!(
-                    "streaming enabled but fused expert tensors missing for layer {layer_idx}"
-                )));
-            }
-        }
+        super::streaming::register_streamed_layer(
+            source,
+            store,
+            layer_idx,
+            &prefix,
+            num_experts,
+            config.uses_gelu,
+            |s, e| s.expert_slice(e),
+        )?
     } else {
         let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
         let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
@@ -2230,5 +2211,166 @@ mod tests {
         assert!(Architecture::GPT2.is_llama_like());
         assert!(!Architecture::Bert.is_llama_like());
         assert!(!Architecture::Mamba.is_llama_like());
+    }
+
+    /// Writes a tiny dense (non-MoE) llama-shaped GGUF: 1 layer, hidden=8,
+    /// 2 heads, plain (non-fused) `ffn_gate`/`ffn_up`/`ffn_down`, F32
+    /// throughout, `expert_count` absent (defaults to 0 in `parse_config`).
+    fn write_tiny_dense_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_dense.gguf");
+
+        let hidden = 8usize;
+        let heads = 2usize;
+        let head_dim = hidden / heads;
+        let inter = 16usize;
+        let vocab = 12usize;
+
+        let const_bytes = |n: usize, value: f32| -> Vec<u8> {
+            vec![value; n].iter().flat_map(|f| f.to_le_bytes()).collect()
+        };
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .metadata(
+                "llama.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .metadata("llama.block_count", MetadataValue::Uint32(1))
+            .metadata(
+                "llama.attention.head_count",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .metadata(
+                "llama.attention.head_count_kv",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .metadata(
+                "llama.feed_forward_length",
+                MetadataValue::Uint32(inter as u32),
+            );
+
+        b = b
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                GgmlType::F32,
+                const_bytes(hidden * vocab, 0.01),
+            ))
+            .tensor(TensorToWrite::new(
+                "output_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "output.weight",
+                vec![hidden as u64, vocab as u64],
+                GgmlType::F32,
+                const_bytes(hidden * vocab, 0.01),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_q.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_k.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_v.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_output.weight",
+                vec![(heads * head_dim) as u64, hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_gate.weight",
+                vec![hidden as u64, inter as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_up.weight",
+                vec![hidden as u64, inter as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_down.weight",
+                vec![inter as u64, hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ));
+
+        b.write_to_file(&path).unwrap();
+        (dir, path)
+    }
+
+    /// Streaming is opt-in per format/model shape: enabling it via
+    /// `set_streaming` on a dense (non-MoE) model must be inert. There are
+    /// no fused expert tensors to register, so `load_moe_layer` is never
+    /// entered (`config.is_moe()` is false when `expert_count` is absent),
+    /// and `build_model` must succeed exactly as it would without streaming.
+    #[test]
+    fn test_streaming_enabled_is_inert_for_dense_model() {
+        let (dir, path) = write_tiny_dense_gguf();
+        let _keep = dir;
+
+        let mut loader = ModelLoader::load(&path).unwrap();
+        assert_eq!(
+            loader.config().num_experts, 0,
+            "fixture must be dense (no expert_count metadata)"
+        );
+
+        loader.set_streaming(StreamingConfig {
+            enabled: true,
+            cache: crate::model::streaming::CacheMode::ViewOnly,
+            ..Default::default()
+        });
+        let store = loader
+            .expert_store
+            .clone()
+            .expect("set_streaming(enabled) always constructs a store");
+
+        let model = loader.build_model();
+        assert!(
+            model.is_ok(),
+            "dense model build must succeed with streaming enabled: {:?}",
+            model.err()
+        );
+
+        // No MoE layer was ever loaded, so nothing was registered with the
+        // store and no fetch ever happened — stats stay entirely at zero.
+        let stats = store.stats();
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 0);
+        assert_eq!(stats.bytes_read, 0);
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.resident_bytes, 0);
     }
 }
