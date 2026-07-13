@@ -29,6 +29,66 @@ impl Default for StreamingConfig {
     }
 }
 
+/// Build a [`StreamingConfig`] from the CLI's `--streaming*` flags.
+///
+/// `cache` must be `"lru"` or `"off"` — anything else is a startup error
+/// rather than a silent default, so a typo'd flag doesn't quietly disable
+/// the cache.
+pub fn streaming_config_from_flags(
+    streaming: bool,
+    budget: Option<&str>,
+    io_threads: usize,
+    cache: &str,
+    available_ram: u64,
+) -> Result<StreamingConfig, String> {
+    let cache_mode = match cache {
+        "lru" => CacheMode::Lru,
+        "off" => CacheMode::ViewOnly,
+        other => {
+            return Err(format!(
+                "invalid --streaming-cache value: {other:?} (expected \"lru\" or \"off\")"
+            ));
+        }
+    };
+    let budget_bytes = budget.map(|b| parse_budget(b, available_ram)).transpose()?;
+    Ok(StreamingConfig {
+        enabled: streaming,
+        budget_bytes,
+        io_threads,
+        cache: cache_mode,
+    })
+}
+
+/// Available RAM, in bytes, for sizing the default streaming budget.
+///
+/// On Linux, reads `MemAvailable` from `/proc/meminfo` (the kernel's own
+/// estimate of RAM available for new allocations without swapping). Falls
+/// back to 50% of `MemTotal` if `MemAvailable` isn't present (older
+/// kernels), and to a conservative 4 GiB if `/proc/meminfo` can't be read
+/// at all (e.g. non-Linux platforms).
+pub fn available_ram_bytes() -> u64 {
+    const FALLBACK: u64 = 4 * 1024 * 1024 * 1024;
+
+    let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
+        return FALLBACK;
+    };
+
+    let read_kb = |key: &str| -> Option<u64> {
+        contents.lines().find_map(|line| {
+            let rest = line.strip_prefix(key)?;
+            rest.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()
+        })
+    };
+
+    if let Some(kb) = read_kb("MemAvailable:") {
+        return kb * 1024;
+    }
+    if let Some(kb) = read_kb("MemTotal:") {
+        return (kb * 1024) / 2;
+    }
+    FALLBACK
+}
+
 /// Parse `--streaming-budget` values: `"50%"`, `"24G"`, `"512M"`, or bytes.
 pub fn parse_budget(s: &str, available_ram: u64) -> Result<u64, String> {
     let s = s.trim();
@@ -90,5 +150,22 @@ mod tests {
 
         // Percent at u64::MAX: 50% of u64::MAX should return u64::MAX / 2 (no wrapping).
         assert_eq!(parse_budget("50%", u64::MAX).unwrap(), u64::MAX / 2);
+    }
+
+    #[test]
+    fn flags_to_config() {
+        let c = streaming_config_from_flags(true, Some("10%"), 4, "off", 1000).unwrap();
+        assert!(c.enabled);
+        assert_eq!(c.budget_bytes, Some(100));
+        assert_eq!(c.io_threads, 4);
+        assert_eq!(c.cache, CacheMode::ViewOnly);
+        let d = streaming_config_from_flags(false, None, 8, "lru", 1000).unwrap();
+        assert!(!d.enabled);
+        assert!(streaming_config_from_flags(true, None, 8, "bogus", 1000).is_err());
+    }
+
+    #[test]
+    fn available_ram_is_positive() {
+        assert!(available_ram_bytes() > 0);
     }
 }

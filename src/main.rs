@@ -98,6 +98,24 @@ enum Commands {
         /// turboquant2-qjl (2-bit with QJL correction), turboquant3-qjl (3-bit with QJL)
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
+
+        /// Stream MoE expert weights from disk instead of loading them into RAM
+        /// (for models larger than RAM). Opt-in; see docs.
+        #[arg(long, default_value_t = false)]
+        streaming: bool,
+
+        /// RAM budget for the streaming expert cache: "50%", "24G", "512M", or bytes.
+        /// Default: 50% of available RAM.
+        #[arg(long, value_name = "SIZE")]
+        streaming_budget: Option<String>,
+
+        /// Loader threads for streaming fetches.
+        #[arg(long, default_value_t = 8)]
+        streaming_io_threads: usize,
+
+        /// Streaming cache mode: "lru" (default) or "off" (zero-copy debug mode).
+        #[arg(long, default_value = "lru")]
+        streaming_cache: String,
     },
 
     /// Interactive chat mode (local model or remote server)
@@ -698,6 +716,10 @@ fn main() {
             hef_dir: _hef_dir,
             tokenizer,
             kv_cache_type,
+            streaming,
+            streaming_budget,
+            streaming_io_threads,
+            streaming_cache,
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
@@ -711,6 +733,19 @@ fn main() {
             config.tokenizer_path = tokenizer;
             config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
+            match llama_rs::model::streaming::streaming_config_from_flags(
+                streaming,
+                streaming_budget.as_deref(),
+                streaming_io_threads,
+                &streaming_cache,
+                llama_rs::model::streaming::available_ram_bytes(),
+            ) {
+                Ok(streaming_cfg) => config.streaming = Some(streaming_cfg),
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            }
             #[cfg(feature = "hailo")]
             {
                 if _hailo {
@@ -1196,6 +1231,13 @@ fn run_inference(
     eprintln!("\nGenerated {} tokens", count);
     if let Some((hits, fallbacks)) = engine.backend().gpu_stats() {
         eprintln!("GPU dispatch: {hits} hits, {fallbacks} cpu fallbacks");
+    }
+    if let Some(store) = engine.expert_store() {
+        let stats = store.stats();
+        tracing::info!("Streaming expert store stats: {:?}", stats);
+        // eprintln too (matching the MTP stats precedent): the CLI installs
+        // no tracing subscriber, and the perf report reads these counters.
+        eprintln!("Streaming expert store stats: {:?}", stats);
     }
 
     Ok(())

@@ -69,23 +69,45 @@ impl TensorSpec {
         })
     }
 
-    /// Sub-spec addressing one expert inside a DeepSeek-style expert-major
-    /// fused tensor `[n_experts, out, in]` (see `split_experts`'s doc
-    /// comment in `model::deepseek` and the byte math it uses:
-    /// `per_bytes = bytes.len() / n_experts`, contiguous per-expert chunks —
-    /// mirrored here exactly, including its divisibility error, so the
-    /// bit-identity oracle holds regardless of dtype/block alignment).
+    /// Sub-spec addressing one expert inside a DeepSeek-style fused expert
+    /// tensor. The byte math mirrors `split_experts` in `model::deepseek`
+    /// exactly (`per_bytes = bytes.len() / n_experts`, contiguous per-expert
+    /// chunks — including its divisibility error), so the bit-identity
+    /// oracle holds regardless of dtype/block alignment.
+    ///
+    /// Accepts either shape-metadata convention for the fused tensor —
+    /// experts are the slowest-varying dimension in both, so the byte
+    /// layout is identical and only the stamped per-expert `[in, out]`
+    /// shape differs:
+    /// - expert-major `[n_experts, out, in]` (our synthetic fixtures), or
+    /// - GGUF ne-order `[in, out, n_experts]` (real converted GGUFs, which
+    ///   store dims fastest-first; inspected on DeepSeek V2-Lite where
+    ///   `ffn_gate_exps.weight` reads `[2048, 1408, 64]`).
     pub fn expert_slice_major(
         &self,
         expert_idx: usize,
         n_experts: usize,
     ) -> Result<TensorSpec, String> {
-        if self.shape.len() != 3 || self.shape[0] != n_experts {
+        if self.shape.len() != 3 {
             return Err(format!(
-                "expected expert-major 3D tensor [n_experts={n_experts}, out, in] for {}, got {:?}",
+                "expected fused 3D expert tensor for {}, got {:?}",
                 self.name, self.shape
             ));
         }
+        // Disambiguation note: if shape[0] == shape[2] == n_experts the two
+        // conventions stamp the same [in, out], so picking either is safe.
+        let (out_dim, in_dim) = if self.shape[0] == n_experts {
+            // Expert-major [n_experts, out, in].
+            (self.shape[1], self.shape[2])
+        } else if self.shape[2] == n_experts {
+            // GGUF ne-order [in, out, n_experts].
+            (self.shape[1], self.shape[0])
+        } else {
+            return Err(format!(
+                "expected fused expert tensor with n_experts={n_experts} as first or last dim for {}, got {:?}",
+                self.name, self.shape
+            ));
+        };
         if expert_idx >= n_experts {
             return Err(format!(
                 "expert index {expert_idx} out of bounds ({n_experts}) for {}",
@@ -99,7 +121,6 @@ impl TensorSpec {
             ));
         }
         let per_bytes = self.len / n_experts;
-        let (out_dim, in_dim) = (self.shape[1], self.shape[2]);
         Ok(TensorSpec {
             shard: self.shard,
             offset: self.offset + (expert_idx * per_bytes) as u64,
@@ -192,11 +213,35 @@ mod tests {
         assert!(bad_shape.expert_slice_major(0, 4).is_err());
 
         let mut mismatched = spec.clone();
-        mismatched.shape = vec![3, 8, 4]; // shape[0] != n_experts
+        mismatched.shape = vec![3, 8, 5]; // n_experts in neither first nor last dim
         assert!(mismatched.expert_slice_major(0, 4).is_err());
 
         let mut bad_len = spec.clone();
         bad_len.len += 1; // no longer divisible by n_experts
         assert!(bad_len.expert_slice_major(0, 4).is_err());
+    }
+
+    /// Real converted GGUFs store fused expert dims in ne-order (fastest
+    /// dim first): `[in, out, n_experts]`. Byte math must match the
+    /// expert-major case exactly; only the shape source differs.
+    #[test]
+    fn expert_slice_major_gguf_ne_order() {
+        let n_experts = 4;
+        let (in_, out) = (16, 8);
+        let numel = n_experts * out * in_;
+        let spec = TensorSpec {
+            shard: 0,
+            offset: 2048,
+            len: DType::F32.size_for_elements(numel),
+            dtype: DType::F32,
+            shape: vec![in_, out, n_experts], // ne-order, experts last
+            name: "blk.0.ffn_gate_exps.weight".into(),
+        };
+        let per_bytes = spec.len / n_experts;
+        let e2 = spec.expert_slice_major(2, n_experts).unwrap();
+        assert_eq!(e2.offset, 2048 + (2 * per_bytes) as u64);
+        assert_eq!(e2.len, per_bytes);
+        assert_eq!(e2.shape, vec![in_, out]); // [in, out], same as expert-major
+        assert_eq!(e2.name, "blk.0.ffn_gate_exps.weight.expert.2");
     }
 }

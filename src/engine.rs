@@ -117,6 +117,13 @@ pub struct EngineConfig {
     /// model ships an MTP head. Greedy (temperature 0) only — the MTP loop
     /// guarantees token-identical output to plain greedy decoding.
     pub use_mtp: bool,
+
+    /// Opt-in expert weight streaming (phase 1: CPU + GGUF). When `Some`,
+    /// routed MoE experts are fetched from disk on demand through an
+    /// `ExpertStore` instead of being fully resident. Not part of the TOML
+    /// config surface — set from CLI flags only.
+    #[serde(skip)]
+    pub streaming: Option<crate::model::streaming::StreamingConfig>,
 }
 
 impl Default for EngineConfig {
@@ -136,6 +143,7 @@ impl Default for EngineConfig {
             hailo_config: None,
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
+            streaming: None,
         }
     }
 }
@@ -369,6 +377,7 @@ pub struct Engine {
     chat_template: ChatTemplate,
     add_bos: bool,
     engine_config: EngineConfig,
+    expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
 }
 
 impl Engine {
@@ -428,7 +437,19 @@ impl Engine {
 
         // Load model weights
         tracing::info!("Loading model weights...");
-        let loader = ModelLoader::load(&config.model_path)?;
+        let mut loader = ModelLoader::load(&config.model_path)?;
+        if let Some(streaming_cfg) = config.streaming.clone()
+            && streaming_cfg.enabled
+        {
+            tracing::info!(
+                "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
+                streaming_cfg.budget_bytes,
+                streaming_cfg.io_threads,
+                streaming_cfg.cache,
+            );
+            loader.set_streaming(streaming_cfg);
+        }
+        let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
         tracing::info!(
             "Model: {} layers, {} heads, {} hidden dim, {} ctx",
@@ -502,6 +523,7 @@ impl Engine {
             chat_template,
             add_bos,
             engine_config: config,
+            expert_store,
         })
     }
 
@@ -659,6 +681,7 @@ impl Engine {
             chat_template,
             add_bos,
             engine_config: config,
+            expert_store: None,
         })
     }
 
@@ -754,6 +777,7 @@ impl Engine {
             chat_template,
             add_bos,
             engine_config: config,
+            expert_store: None,
         })
     }
 
@@ -1064,6 +1088,13 @@ impl Engine {
     /// Whether to add a BOS token when encoding prompts.
     pub fn add_bos(&self) -> bool {
         self.add_bos
+    }
+
+    /// The streaming expert cache, if `--streaming` (or `EngineConfig::streaming`)
+    /// was set and the model has routed MoE experts. `None` for non-streaming
+    /// loads or architectures without a streamable expert bank.
+    pub fn expert_store(&self) -> Option<&Arc<crate::model::streaming::ExpertStore>> {
+        self.expert_store.as_ref()
     }
 
     /// Generate text from a prompt.
