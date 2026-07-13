@@ -4,6 +4,7 @@
 //! and construct model instances.
 
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::tensor::{DType, Tensor};
@@ -21,6 +22,7 @@ use super::llama::LlamaModel;
 use super::mamba::{MambaConfig, MambaLayer};
 use super::mamba2::{Mamba2Config, Mamba2Layer};
 use super::moe::{ExpertBank, MoeConfig, MoeExpert, MoeLayer, MoeRouter};
+use super::streaming::{ExpertSpec, ExpertStore, StreamingConfig, TensorSpec, WeightSource};
 
 /// Trait for model weight sources (GGUF, ONNX, SafeTensors).
 ///
@@ -42,16 +44,41 @@ pub trait ModelSource {
 
     /// Try to load a tensor (None if not found).
     fn try_load_tensor(&self, name: &str) -> Option<Tensor>;
+
+    /// Streaming configuration for this source. Defaults to a disabled
+    /// static config; formats that don't support streaming never need to
+    /// override this.
+    fn streaming_config(&self) -> &StreamingConfig {
+        static DISABLED: LazyLock<StreamingConfig> = LazyLock::new(StreamingConfig::default);
+        &DISABLED
+    }
+
+    /// The expert store backing this source, if streaming was enabled via
+    /// `ModelLoader::set_streaming`. Defaults to `None`.
+    fn expert_store(&self) -> Option<Arc<ExpertStore>> {
+        None
+    }
+
+    /// Try to resolve a lazy `TensorSpec` for `name` without materializing
+    /// the tensor. Defaults to `None`; only sources with a retained mmap
+    /// (currently GGUF) can implement this.
+    fn try_tensor_spec(&self, _name: &str) -> Option<TensorSpec> {
+        None
+    }
 }
 
 /// Model loader for GGUF files
 pub struct ModelLoader {
     /// Loaded GGUF file
-    gguf: GgufFile,
+    gguf: Arc<GgufFile>,
     /// Detected architecture
     architecture: Architecture,
     /// Parsed model configuration
     config: ModelConfig,
+    /// Expert-weight streaming configuration (disabled by default).
+    streaming: StreamingConfig,
+    /// Expert store constructed by `set_streaming`, if streaming is enabled.
+    expert_store: Option<Arc<ExpertStore>>,
 }
 
 impl ModelLoader {
@@ -75,10 +102,28 @@ impl ModelLoader {
         let config = Self::parse_config(&gguf, &architecture)?;
 
         Ok(Self {
-            gguf,
+            gguf: Arc::new(gguf),
             architecture,
             config,
+            streaming: StreamingConfig::default(),
+            expert_store: None,
         })
+    }
+
+    /// Enable expert-weight streaming for this load. Must be called before
+    /// `build_model`/`build_bert_model` — those consume `self` and the
+    /// expert store is only wired into `load_moe_layer` at build time.
+    ///
+    /// When `config.enabled`, this constructs an `Arc<ExpertStore>` over the
+    /// already-retained `Arc<GgufFile>` (no re-open, no extra mmap).
+    pub fn set_streaming(&mut self, config: StreamingConfig) {
+        if config.enabled {
+            let source = Arc::new(WeightSource::Gguf(Arc::clone(&self.gguf)));
+            self.expert_store = Some(Arc::new(ExpertStore::new(source, config.clone())));
+        } else {
+            self.expert_store = None;
+        }
+        self.streaming = config;
     }
 
     /// Parse model configuration from GGUF metadata
@@ -589,7 +634,13 @@ impl ModelLoader {
     /// via the [`ModelSource`] trait, so that SafeTensors and other loaders can
     /// reuse the same layer assembly logic.
     pub fn build_model(self) -> ModelResult<LlamaModel> {
-        build_llama_model(&self)
+        let model = build_llama_model(&self)?;
+        if let Some(store) = &self.expert_store {
+            store
+                .validate_budget(self.config.num_experts_per_token)
+                .map_err(ModelError::ConfigError)?;
+        }
+        Ok(model)
     }
 
     /// Build a BERT encoder-only model from loaded weights
@@ -858,6 +909,18 @@ impl ModelSource for ModelLoader {
 
     fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
         self.gguf_try_load_tensor(name)
+    }
+
+    fn streaming_config(&self) -> &StreamingConfig {
+        &self.streaming
+    }
+
+    fn expert_store(&self) -> Option<Arc<ExpertStore>> {
+        self.expert_store.clone()
+    }
+
+    fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
+        self.gguf.tensor_spec(name)
     }
 }
 
@@ -1815,29 +1878,67 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
         false, // Qwen3 MoE uses softmax, not log-softmax normalization
     );
 
-    // Load batched expert weights and split into individual experts
+    // Load batched expert weights and split into individual experts, or —
+    // when streaming is enabled and the fused tensors resolve to lazy
+    // specs — register them with the ExpertStore instead of copying.
     // GGUF stores these as 3D tensors: [n_expert, ffn_dim, hidden_dim] or similar
-    let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
-    let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
-    let down_exps = source.load_tensor(&format!("{}.ffn_down_exps.weight", prefix))?;
+    let store = source.expert_store();
+    let streaming = source.streaming_config().enabled && store.is_some();
 
-    let mut experts = Vec::with_capacity(num_experts);
-    for e in 0..num_experts {
-        let mut gate_proj = extract_expert_tensor(&gate_exps, e)?;
-        let mut up_proj = extract_expert_tensor(&up_exps, e)?;
-        let mut down_proj = extract_expert_tensor(&down_exps, e)?;
+    let experts = if streaming {
+        let store = store.unwrap();
+        let gate_spec = source.try_tensor_spec(&format!("{prefix}.ffn_gate_exps.weight"));
+        let up_spec = source.try_tensor_spec(&format!("{prefix}.ffn_up_exps.weight"));
+        let down_spec = source.try_tensor_spec(&format!("{prefix}.ffn_down_exps.weight"));
+        match (gate_spec, up_spec, down_spec) {
+            (Some(g), Some(u), Some(d)) => {
+                let specs: Vec<ExpertSpec> = (0..num_experts)
+                    .map(|e| -> ModelResult<ExpertSpec> {
+                        Ok(ExpertSpec {
+                            gate: g.expert_slice(e).map_err(ModelError::ConfigError)?,
+                            up: u.expert_slice(e).map_err(ModelError::ConfigError)?,
+                            down: d.expert_slice(e).map_err(ModelError::ConfigError)?,
+                            use_gelu: config.uses_gelu,
+                        })
+                    })
+                    .collect::<ModelResult<_>>()?;
+                store.register_layer(layer_idx, specs);
+                ExpertBank::Streamed {
+                    store,
+                    layer_idx,
+                    num_experts,
+                }
+            }
+            _ => {
+                return Err(ModelError::ConfigError(format!(
+                    "streaming enabled but fused expert tensors missing for layer {layer_idx}"
+                )));
+            }
+        }
+    } else {
+        let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
+        let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
+        let down_exps = source.load_tensor(&format!("{}.ffn_down_exps.weight", prefix))?;
 
-        gate_proj.set_name(format!("blk.{}.ffn_gate.{}.weight", layer_idx, e));
-        up_proj.set_name(format!("blk.{}.ffn_up.{}.weight", layer_idx, e));
-        down_proj.set_name(format!("blk.{}.ffn_down.{}.weight", layer_idx, e));
+        let mut experts = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            let mut gate_proj = extract_expert_tensor(&gate_exps, e)?;
+            let mut up_proj = extract_expert_tensor(&up_exps, e)?;
+            let mut down_proj = extract_expert_tensor(&down_exps, e)?;
 
-        experts.push(MoeExpert {
-            gate_proj,
-            up_proj,
-            down_proj,
-            use_gelu: config.uses_gelu,
-        });
-    }
+            gate_proj.set_name(format!("blk.{}.ffn_gate.{}.weight", layer_idx, e));
+            up_proj.set_name(format!("blk.{}.ffn_up.{}.weight", layer_idx, e));
+            down_proj.set_name(format!("blk.{}.ffn_down.{}.weight", layer_idx, e));
+
+            experts.push(MoeExpert {
+                gate_proj,
+                up_proj,
+                down_proj,
+                use_gelu: config.uses_gelu,
+            });
+        }
+        ExpertBank::Resident(experts)
+    };
 
     // Load shared experts if present (Qwen3Next)
     let mut shared_experts = Vec::new();
@@ -1899,7 +2000,7 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 
     let mut moe_layer = MoeLayer::new(hidden_dim, moe_config);
     moe_layer.router = router;
-    moe_layer.experts = ExpertBank::Resident(experts);
+    moe_layer.experts = experts;
     moe_layer.shared_experts = shared_experts;
     moe_layer.shared_expert_gate = shared_expert_gate;
 
