@@ -837,7 +837,8 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         None
     };
 
-    DeepSeekModel::new(
+    let num_experts_per_token = config.num_experts_per_token;
+    let model = DeepSeekModel::new(
         config,
         architecture,
         token_embd,
@@ -845,7 +846,20 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         output_norm,
         lm_head,
         mtp,
-    )
+    )?;
+
+    // Mirror the floor check `ModelLoader::build_model` performs for dense
+    // models: the DeepSeek/MLA path is built directly via this free function
+    // rather than through `build_model`, so it must validate the streaming
+    // budget itself or the check is silently bypassed (see loader.rs
+    // `build_model`).
+    if let Some(store) = source.expert_store() {
+        store
+            .validate_budget(num_experts_per_token)
+            .map_err(ModelError::ConfigError)?;
+    }
+
+    Ok(model)
 }
 
 /// Build one DeepSeek transformer block from `blk.{layer_idx}.*` tensors.
@@ -1890,5 +1904,35 @@ mod tests {
 
         let stats = store.stats();
         assert!(stats.misses > 0, "expected cache misses under streaming");
+    }
+
+    /// `build_model` validates the streaming budget floor, but the DeepSeek
+    /// (MLA) path is built via `build_deepseek_model` directly and never
+    /// went through `build_model` — so an under-floor budget was silently
+    /// accepted instead of rejected at load. Verify `build_deepseek_model`
+    /// enforces the floor itself.
+    #[test]
+    fn deepseek_build_rejects_budget_below_floor() {
+        let (dir, path) = write_synthetic_deepseek_gguf();
+        let _keep = dir;
+
+        let mut loader = crate::model::ModelLoader::load(&path).unwrap();
+        loader.set_streaming(crate::model::streaming::StreamingConfig {
+            enabled: true,
+            cache: crate::model::streaming::CacheMode::Lru,
+            budget_bytes: Some(64),
+            ..Default::default()
+        });
+
+        let err = build_deepseek_model(&loader).expect_err("budget is far below the floor");
+        match err {
+            ModelError::ConfigError(msg) => {
+                assert!(
+                    msg.contains("minimum working set"),
+                    "error should explain the computed minimum, got: {msg}"
+                );
+            }
+            other => panic!("expected ModelError::ConfigError, got: {other:?}"),
+        }
     }
 }
