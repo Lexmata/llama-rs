@@ -68,6 +68,47 @@ impl TensorSpec {
             name: format!("{}.expert.{}", self.name, expert_idx),
         })
     }
+
+    /// Sub-spec addressing one expert inside a DeepSeek-style expert-major
+    /// fused tensor `[n_experts, out, in]` (see `split_experts`'s doc
+    /// comment in `model::deepseek` and the byte math it uses:
+    /// `per_bytes = bytes.len() / n_experts`, contiguous per-expert chunks —
+    /// mirrored here exactly, including its divisibility error, so the
+    /// bit-identity oracle holds regardless of dtype/block alignment).
+    pub fn expert_slice_major(
+        &self,
+        expert_idx: usize,
+        n_experts: usize,
+    ) -> Result<TensorSpec, String> {
+        if self.shape.len() != 3 || self.shape[0] != n_experts {
+            return Err(format!(
+                "expected expert-major 3D tensor [n_experts={n_experts}, out, in] for {}, got {:?}",
+                self.name, self.shape
+            ));
+        }
+        if expert_idx >= n_experts {
+            return Err(format!(
+                "expert index {expert_idx} out of bounds ({n_experts}) for {}",
+                self.name
+            ));
+        }
+        if n_experts == 0 || !self.len.is_multiple_of(n_experts) {
+            return Err(format!(
+                "batched expert tensor length {} not divisible by {n_experts} experts for {}",
+                self.len, self.name
+            ));
+        }
+        let per_bytes = self.len / n_experts;
+        let (out_dim, in_dim) = (self.shape[1], self.shape[2]);
+        Ok(TensorSpec {
+            shard: self.shard,
+            offset: self.offset + (expert_idx * per_bytes) as u64,
+            len: per_bytes,
+            dtype: self.dtype,
+            shape: vec![in_dim, out_dim],
+            name: format!("{}.expert.{}", self.name, expert_idx),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -115,5 +156,47 @@ mod tests {
         let mut bad = spec.clone();
         bad.shape = vec![8, 12]; // not 3D
         assert!(bad.expert_slice(0).is_err());
+    }
+
+    /// DeepSeek-style expert-major fused spec: shape `[n_experts, out, in]`.
+    fn expert_major_spec(n_experts: usize, out: usize, in_: usize, dtype: DType) -> TensorSpec {
+        let numel = n_experts * out * in_;
+        TensorSpec {
+            shard: 0,
+            offset: 2048, // non-zero to catch offset math bugs
+            len: dtype.size_for_elements(numel),
+            dtype,
+            shape: vec![n_experts, out, in_],
+            name: "blk.0.ffn_gate_exps.weight".into(),
+        }
+    }
+
+    #[test]
+    fn expert_slice_major_equal_chunk_offsets() {
+        let spec = expert_major_spec(4, 8, 4, DType::F32);
+        let per_bytes = spec.len / 4;
+        let e2 = spec.expert_slice_major(2, 4).unwrap();
+        assert_eq!(e2.offset, 2048 + (2 * per_bytes) as u64);
+        assert_eq!(e2.len, per_bytes);
+        assert_eq!(e2.shape, vec![4, 8]); // [in, out]
+        assert_eq!(e2.name, "blk.0.ffn_gate_exps.weight.expert.2");
+    }
+
+    #[test]
+    fn expert_slice_major_rejects_bad_input() {
+        let spec = expert_major_spec(4, 8, 4, DType::F32);
+        assert!(spec.expert_slice_major(4, 4).is_err()); // index out of bounds
+
+        let mut bad_shape = spec.clone();
+        bad_shape.shape = vec![8, 4]; // not 3D
+        assert!(bad_shape.expert_slice_major(0, 4).is_err());
+
+        let mut mismatched = spec.clone();
+        mismatched.shape = vec![3, 8, 4]; // shape[0] != n_experts
+        assert!(mismatched.expert_slice_major(0, 4).is_err());
+
+        let mut bad_len = spec.clone();
+        bad_len.len += 1; // no longer divisible by n_experts
+        assert!(bad_len.expert_slice_major(0, 4).is_err());
     }
 }
