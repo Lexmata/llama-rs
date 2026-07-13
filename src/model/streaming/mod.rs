@@ -3,6 +3,8 @@
 
 mod config;
 mod spec;
+mod store;
 
 pub use config::{parse_budget, CacheMode, StreamingConfig};
 pub use spec::{ExpertSpec, TensorSpec};
+pub use store::{CachedExpert, ExpertStore, WeightSource};
