@@ -129,6 +129,32 @@ impl ExpertStore {
         self.cache.lock().unwrap().stats
     }
 
+    /// Spec §6: fail fast at load if the budget can't hold the largest
+    /// single-layer working set. Floor = top_k × largest expert × 2
+    /// (headroom absorbs the in-flight-reference transient).
+    pub fn validate_budget(&self, top_k: usize) -> Result<(), String> {
+        if self.config.cache == CacheMode::ViewOnly {
+            return Ok(());
+        }
+        let Some(budget) = self.config.budget_bytes else { return Ok(()) };
+        let layers = self.layers.lock().unwrap();
+        let max_expert = layers
+            .values()
+            .flat_map(|specs| specs.iter())
+            .map(|s| s.gate.len + s.up.len + s.down.len)
+            .max()
+            .unwrap_or(0);
+        let floor = (top_k * max_expert * 2) as u64;
+        if budget < floor {
+            return Err(format!(
+                "--streaming-budget {budget} is below the minimum working set: \
+                 need at least {floor} bytes (top_k={top_k} × largest expert \
+                 {max_expert} bytes × 2 headroom)"
+            ));
+        }
+        Ok(())
+    }
+
     /// Fetch the requested experts, in request order (spec §1: the only
     /// API the forward pass uses).
     pub fn get_many(
@@ -527,5 +553,28 @@ mod tests {
             assert_eq!(x.expert.up_proj.data(), y.expert.up_proj.data());
             assert_eq!(x.expert.down_proj.data(), y.expert.down_proj.data());
         }
+    }
+
+    #[test]
+    fn budget_floor_rejects_tiny_budget() {
+        let (_dir, f, specs) = test_fixture_n(2);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let mk = |budget: u64| {
+            let store = ExpertStore::new(
+                Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+                StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::Lru,
+                    budget_bytes: Some(budget),
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs.clone());
+            store
+        };
+        // top_k=2 -> floor = 2 * per_expert * 2.
+        let err = mk(1024).validate_budget(2).unwrap_err();
+        assert!(err.contains(&format!("{}", 2 * per_expert * 2)), "err was: {err}");
+        assert!(mk((2 * per_expert * 2) as u64).validate_budget(2).is_ok());
     }
 }
