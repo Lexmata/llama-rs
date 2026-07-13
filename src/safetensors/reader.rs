@@ -85,6 +85,7 @@ impl SafeTensorInfo {
 }
 
 /// A parsed SafeTensors file with memory-mapped data
+#[derive(Debug)]
 pub struct SafeTensorsFile {
     mmap: Mmap,
     tensors: HashMap<String, SafeTensorInfo>,
@@ -232,6 +233,7 @@ impl SafeTensorsFile {
 }
 
 /// Manages a sharded SafeTensors model
+#[derive(Debug)]
 pub struct ShardedSafeTensors {
     shards: Vec<SafeTensorsFile>,
     tensor_to_shard: HashMap<String, usize>, // tensor name -> shard index
@@ -401,6 +403,60 @@ pub fn f16_to_f32(data: &[u8]) -> Vec<f32> {
     f16s.iter()
         .map(|&bits| half::f16::from_bits(bits).to_f32())
         .collect()
+}
+
+/// Test helper: write a minimal SafeTensors file to disk.
+/// Used by both store.rs and reader.rs tests.
+#[cfg(test)]
+pub(crate) fn write_test_safetensors(
+    dir: &Path,
+    tensors: &[(&str, Vec<usize>, SafeTensorsDtype, Vec<u8>)],
+) {
+    use std::fs;
+    use std::io::Write;
+
+    fs::create_dir_all(dir).unwrap();
+
+    let mut header_obj = serde_json::json!({});
+    let mut data_offset = 0;
+
+    for (name, shape, dtype, data) in tensors {
+        let data_start = data_offset;
+        let data_end = data_offset + data.len();
+        data_offset = data_end;
+
+        let dtype_str = match dtype {
+            SafeTensorsDtype::F32 => "F32",
+            SafeTensorsDtype::F16 => "F16",
+            SafeTensorsDtype::BF16 => "BF16",
+            SafeTensorsDtype::F64 => "F64",
+            SafeTensorsDtype::I8 => "I8",
+            SafeTensorsDtype::I16 => "I16",
+            SafeTensorsDtype::I32 => "I32",
+            SafeTensorsDtype::I64 => "I64",
+            SafeTensorsDtype::U8 => "U8",
+            SafeTensorsDtype::Bool => "BOOL",
+        };
+
+        header_obj[name] = serde_json::json!({
+            "dtype": dtype_str,
+            "shape": shape,
+            "data_offsets": [data_start, data_end]
+        });
+    }
+
+    let header_str = serde_json::to_string(&header_obj).unwrap();
+    let header_bytes = header_str.as_bytes();
+
+    let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+        .unwrap();
+    file.write_all(header_bytes).unwrap();
+
+    for (_, _, _, data) in tensors {
+        file.write_all(data).unwrap();
+    }
+    file.flush().unwrap();
 }
 
 #[cfg(test)]
@@ -592,7 +648,8 @@ mod tests {
         assert!(st.tensor_data("nonexistent").is_none());
     }
 
-    fn write_test_safetensors(
+    #[cfg(test)]
+    pub(crate) fn write_test_safetensors(
         dir: &Path,
         tensors: &[(&str, Vec<usize>, SafeTensorsDtype, Vec<u8>)],
     ) {

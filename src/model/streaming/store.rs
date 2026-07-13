@@ -18,16 +18,16 @@ use super::spec::{ExpertSpec, TensorSpec};
 #[derive(Debug)]
 pub enum WeightSource {
     Gguf(Arc<GgufFile>),
-    // SafeTensors variant arrives in phase 2.
+    SafeTensors(Arc<crate::safetensors::ShardedSafeTensors>),
 }
 
 impl WeightSource {
     pub fn bytes(&self, spec: &TensorSpec) -> Result<&[u8], String> {
-        match self {
-            Self::Gguf(f) => f
-                .tensor_slice(spec.shard, spec.offset, spec.len)
-                .ok_or_else(|| format!("tensor bytes out of range for {}", spec.name)),
-        }
+        let slice = match self {
+            Self::Gguf(f) => f.tensor_slice(spec.shard, spec.offset, spec.len),
+            Self::SafeTensors(f) => f.tensor_slice(spec.shard, spec.offset, spec.len),
+        };
+        slice.ok_or_else(|| format!("tensor bytes out of range for {}", spec.name))
     }
 }
 
@@ -788,5 +788,22 @@ mod tests {
         // With nothing held, resident bytes must be back within budget.
         let _drain = store.get_many(0, &[0]).unwrap();
         assert!(store.stats().resident_bytes <= (per_expert * 4) as u64);
+    }
+
+    #[test]
+    fn safetensors_source_resolves_bytes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let payload: Vec<u8> = (0..24).collect();
+        crate::safetensors::reader::write_test_safetensors(
+            dir.path(),
+            &[("w", vec![3, 4], crate::safetensors::SafeTensorsDtype::BF16, payload.clone())],
+        );
+        let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
+        let spec = st.tensor_spec("w").unwrap();
+        let source = WeightSource::SafeTensors(Arc::clone(&st));
+        assert_eq!(source.bytes(&spec).unwrap(), payload.as_slice());
+        let mut bad = spec.clone();
+        bad.len = usize::MAX;
+        assert!(source.bytes(&bad).is_err());
     }
 }
