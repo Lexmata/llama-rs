@@ -3,4 +3,4 @@
 
 mod spec;
 
-pub use spec::TensorSpec;
+pub use spec::{ExpertSpec, TensorSpec};
