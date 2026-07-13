@@ -394,6 +394,15 @@ impl Engine {
             return Err(EngineError::Other("model_path is required".into()));
         }
 
+        if config.use_gpu
+            && let Some(streaming_cfg) = config.streaming.as_ref()
+            && streaming_cfg.enabled
+        {
+            return Err(EngineError::Other(
+                "streaming is CPU-only in phase 1; drop --streaming or the GPU flag".into(),
+            ));
+        }
+
         let path = std::path::Path::new(&config.model_path);
 
         // Detect format by extension or directory contents
@@ -1869,6 +1878,65 @@ impl<'a> Iterator for ChatStream<'a> {
                 self.remaining -= 1;
                 Some(Err(EngineError::Tokenizer(e)))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Streaming is CPU-only in phase 1. `--streaming --gpu` previously
+    /// panicked deep in the load path (a `.expect` in the CUDA DeepSeek
+    /// dequant path, or a mid-generation panic on the generic GPU path)
+    /// instead of failing fast with a config error. This check must run
+    /// before any model file I/O, so a bogus `model_path` is enough to
+    /// prove it fires first.
+    #[test]
+    fn streaming_with_gpu_fails_fast_as_config_error() {
+        let config = EngineConfig {
+            model_path: "/nonexistent/path/does-not-exist.gguf".into(),
+            use_gpu: true,
+            streaming: Some(crate::model::streaming::StreamingConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let err = Engine::load(config).err().expect("streaming + gpu must be rejected");
+        match err {
+            EngineError::Other(msg) => {
+                assert!(
+                    msg.contains("CPU-only"),
+                    "expected a CPU-only explanation, got: {msg}"
+                );
+            }
+            other => panic!("expected EngineError::Other, got: {other:?}"),
+        }
+    }
+
+    /// Streaming without GPU, or GPU without streaming, must not trip the
+    /// new check (they should fail later, on the missing model file, not
+    /// on the streaming/GPU guard).
+    #[test]
+    fn streaming_without_gpu_is_not_rejected_by_the_gpu_guard() {
+        let config = EngineConfig {
+            model_path: "/nonexistent/path/does-not-exist.gguf".into(),
+            use_gpu: false,
+            streaming: Some(crate::model::streaming::StreamingConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let err = Engine::load(config).err().expect("bogus model path must still fail");
+        if let EngineError::Other(msg) = &err {
+            assert!(
+                !msg.contains("CPU-only"),
+                "the gpu guard should not fire when use_gpu is false"
+            );
         }
     }
 }
