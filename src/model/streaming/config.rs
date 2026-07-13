@@ -37,7 +37,10 @@ pub fn parse_budget(s: &str, available_ram: u64) -> Result<u64, String> {
         if p == 0 || p > 100 {
             return Err(format!("budget percent must be 1-100, got {p}"));
         }
-        return Ok(available_ram * p / 100);
+        // Use u128 to avoid overflow: (available_ram * p / 100) can overflow when available_ram is large.
+        // Safe to cast to u64 because p <= 100, so result always fits in u64.
+        let result = (available_ram as u128 * p as u128 / 100) as u64;
+        return Ok(result);
     }
     let (num, mult) = match s.chars().last() {
         Some('G') | Some('g') => (&s[..s.len() - 1], 1024u64 * 1024 * 1024),
@@ -45,8 +48,11 @@ pub fn parse_budget(s: &str, available_ram: u64) -> Result<u64, String> {
         _ => (s, 1),
     };
     num.parse::<u64>()
-        .map(|n| n * mult)
         .map_err(|_| format!("bad budget value: {s}"))
+        .and_then(|n| {
+            n.checked_mul(mult)
+                .ok_or_else(|| format!("budget value out of range: {s}"))
+        })
 }
 
 #[cfg(test)]
@@ -71,5 +77,18 @@ mod tests {
         assert!(!c.enabled);
         assert_eq!(c.io_threads, 8);
         assert!(matches!(c.cache, CacheMode::Lru));
+    }
+
+    #[test]
+    fn parse_budget_overflow_cases() {
+        let ram = 64 * 1024 * 1024 * 1024u64;
+        // Oversized input: "18000000000G" causes multiplication overflow.
+        assert!(parse_budget("18000000000G", ram).is_err());
+
+        // Percent at u64::MAX: 100% of u64::MAX should return u64::MAX exactly.
+        assert_eq!(parse_budget("100%", u64::MAX).unwrap(), u64::MAX);
+
+        // Percent at u64::MAX: 50% of u64::MAX should return u64::MAX / 2 (no wrapping).
+        assert_eq!(parse_budget("50%", u64::MAX).unwrap(), u64::MAX / 2);
     }
 }
