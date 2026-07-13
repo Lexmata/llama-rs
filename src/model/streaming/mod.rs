@@ -3,7 +3,7 @@
 
 mod config;
 mod spec;
-mod store;
+pub(crate) mod store;
 
 pub use config::{parse_budget, CacheMode, StreamingConfig};
 pub use spec::{ExpertSpec, TensorSpec};

@@ -20,7 +20,7 @@ use super::layers::{
 use super::llama::LlamaModel;
 use super::mamba::{MambaConfig, MambaLayer};
 use super::mamba2::{Mamba2Config, Mamba2Layer};
-use super::moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter};
+use super::moe::{ExpertBank, MoeConfig, MoeExpert, MoeLayer, MoeRouter};
 
 /// Trait for model weight sources (GGUF, ONNX, SafeTensors).
 ///
@@ -1899,7 +1899,7 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 
     let mut moe_layer = MoeLayer::new(hidden_dim, moe_config);
     moe_layer.router = router;
-    moe_layer.experts = experts;
+    moe_layer.experts = ExpertBank::Resident(experts);
     moe_layer.shared_experts = shared_experts;
     moe_layer.shared_expert_gate = shared_expert_gate;
 

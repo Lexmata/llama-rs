@@ -108,67 +108,80 @@ impl ExpertStore {
     }
 }
 
+/// Writes a GGUF holding fused gate/up/down expert tensors for ONE layer:
+/// 2 experts, hidden=4, ffn=8, F32. Returns (dir, file, per-expert specs).
+/// Shared by `store.rs` and `moe.rs` test modules (Task 5).
+///
+/// Per-expert f32 payload is deterministic: expert `e`'s values are
+/// `(e * 1000 + i) as f32` for `i` in `0..hidden*ffn` — recompute inline if a
+/// caller needs the raw data rather than specs.
+#[cfg(test)]
+pub(crate) fn test_fixture() -> (
+    tempfile::TempDir,
+    Arc<GgufFile>,
+    Vec<super::spec::ExpertSpec>,
+) {
+    use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let hidden = 4usize;
+    let ffn = 8usize;
+    let n_exp = 2usize;
+    // Distinct recognizable values per expert.
+    let expert_vals: Vec<Vec<f32>> = (0..n_exp)
+        .map(|e| (0..hidden * ffn).map(|i| (e * 1000 + i) as f32).collect())
+        .collect();
+    let fused: Vec<f32> = expert_vals.concat();
+    let fused_bytes: Vec<u8> = fused.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let down: Vec<f32> = fused.clone(); // reuse same payload, shape [ffn, hidden, n_exp]
+    let down_bytes: Vec<u8> = down.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+    let mut b = GgufBuilder::new().version(3).architecture("llama");
+    for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"] {
+        b = b.tensor(TensorToWrite::new(
+            name,
+            vec![hidden as u64, ffn as u64, n_exp as u64],
+            GgmlType::F32,
+            fused_bytes.clone(),
+        ));
+    }
+    b = b.tensor(TensorToWrite::new(
+        "blk.0.ffn_down_exps.weight",
+        vec![ffn as u64, hidden as u64, n_exp as u64],
+        GgmlType::F32,
+        down_bytes,
+    ));
+    b.write_to_file(dir.path().join("m.gguf")).unwrap();
+    let f = Arc::new(GgufFile::open(dir.path().join("m.gguf")).unwrap());
+
+    let gate = f.tensor_spec("blk.0.ffn_gate_exps.weight").unwrap();
+    let up = f.tensor_spec("blk.0.ffn_up_exps.weight").unwrap();
+    let down = f.tensor_spec("blk.0.ffn_down_exps.weight").unwrap();
+    let specs = (0..n_exp)
+        .map(|e| super::spec::ExpertSpec {
+            gate: gate.expert_slice(e).unwrap(),
+            up: up.expert_slice(e).unwrap(),
+            down: down.expert_slice(e).unwrap(),
+            use_gelu: false,
+        })
+        .collect();
+
+    (dir, f, specs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::{GgmlType, GgufBuilder, GgufFile, TensorToWrite};
     use crate::model::streaming::{CacheMode, StreamingConfig};
-    use tempfile::TempDir;
-
-    /// Writes a GGUF holding fused gate/up/down expert tensors for ONE layer:
-    /// 2 experts, hidden=4, ffn=8, F32. Returns (dir, file, per-expert f32 data).
-    fn fixture() -> (TempDir, Arc<GgufFile>, Vec<Vec<f32>>) {
-        let dir = TempDir::new().unwrap();
-        let hidden = 4usize;
-        let ffn = 8usize;
-        let n_exp = 2usize;
-        // Distinct recognizable values per expert.
-        let expert_vals: Vec<Vec<f32>> = (0..n_exp)
-            .map(|e| (0..hidden * ffn).map(|i| (e * 1000 + i) as f32).collect())
-            .collect();
-        let fused: Vec<f32> = expert_vals.concat();
-        let fused_bytes: Vec<u8> = fused.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let down: Vec<f32> = fused.clone(); // reuse same payload, shape [ffn, hidden, n_exp]
-        let down_bytes: Vec<u8> = down.iter().flat_map(|f| f.to_le_bytes()).collect();
-
-        let mut b = GgufBuilder::new().version(3).architecture("llama");
-        for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"] {
-            b = b.tensor(TensorToWrite::new(
-                name,
-                vec![hidden as u64, ffn as u64, n_exp as u64],
-                GgmlType::F32,
-                fused_bytes.clone(),
-            ));
-        }
-        b = b.tensor(TensorToWrite::new(
-            "blk.0.ffn_down_exps.weight",
-            vec![ffn as u64, hidden as u64, n_exp as u64],
-            GgmlType::F32,
-            down_bytes,
-        ));
-        b.write_to_file(dir.path().join("m.gguf")).unwrap();
-        let f = Arc::new(GgufFile::open(dir.path().join("m.gguf")).unwrap());
-        (dir, f, expert_vals)
-    }
-
-    fn layer0_specs(f: &GgufFile) -> Vec<ExpertSpec> {
-        let gate = f.tensor_spec("blk.0.ffn_gate_exps.weight").unwrap();
-        let up = f.tensor_spec("blk.0.ffn_up_exps.weight").unwrap();
-        let down = f.tensor_spec("blk.0.ffn_down_exps.weight").unwrap();
-        (0..2)
-            .map(|e| ExpertSpec {
-                gate: gate.expert_slice(e).unwrap(),
-                up: up.expert_slice(e).unwrap(),
-                down: down.expert_slice(e).unwrap(),
-                use_gelu: false,
-            })
-            .collect()
-    }
 
     #[test]
     fn view_mode_returns_correct_expert_bytes() {
-        let (_dir, f, expert_vals) = fixture();
-        let specs = layer0_specs(&f);
+        let (_dir, f, specs) = test_fixture();
+        let hidden = 4usize;
+        let ffn = 8usize;
+        let expert_vals: Vec<Vec<f32>> = (0..2)
+            .map(|e| (0..hidden * ffn).map(|i| (e * 1000 + i) as f32).collect())
+            .collect();
         let source = Arc::new(WeightSource::Gguf(f));
         let store = ExpertStore::new(
             source,
