@@ -12,7 +12,10 @@ pub enum CacheMode {
 #[derive(Debug, Clone)]
 pub struct StreamingConfig {
     pub enabled: bool,
-    /// RAM cap for the expert cache. None = 50% of available RAM at load.
+    /// RAM cap for the expert cache. None = unlimited (explicit opt-out
+    /// only; not reachable from the CLI, which always resolves a default
+    /// of 50% of available RAM when streaming is enabled and no
+    /// `--streaming-budget` is given).
     pub budget_bytes: Option<u64>,
     pub io_threads: usize,
     pub cache: CacheMode,
@@ -50,7 +53,11 @@ pub fn streaming_config_from_flags(
             ));
         }
     };
-    let budget_bytes = budget.map(|b| parse_budget(b, available_ram)).transpose()?;
+    let budget_bytes = match budget {
+        Some(b) => Some(parse_budget(b, available_ram)?),
+        None if streaming => Some(available_ram / 2),
+        None => None,
+    };
     Ok(StreamingConfig {
         enabled: streaming,
         budget_bytes,
@@ -161,7 +168,14 @@ mod tests {
         assert_eq!(c.cache, CacheMode::ViewOnly);
         let d = streaming_config_from_flags(false, None, 8, "lru", 1000).unwrap();
         assert!(!d.enabled);
+        assert_eq!(d.budget_bytes, None);
         assert!(streaming_config_from_flags(true, None, 8, "bogus", 1000).is_err());
+    }
+
+    #[test]
+    fn default_budget_resolves_to_half_available_ram() {
+        let c = streaming_config_from_flags(true, None, 8, "lru", 1000).unwrap();
+        assert_eq!(c.budget_bytes, Some(500));
     }
 
     #[test]
