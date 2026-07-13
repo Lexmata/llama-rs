@@ -8,7 +8,7 @@ pub(crate) mod store;
 pub use config::{
     available_ram_bytes, parse_budget, streaming_config_from_flags, CacheMode, StreamingConfig,
 };
-pub use spec::{ExpertSpec, TensorSpec};
+pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, WeightSource};
 
 /// Resolve the three fused expert tensors for a MoE layer (`{prefix}.ffn_{gate,up,down}_exps.weight`)
@@ -40,32 +40,44 @@ pub(crate) fn register_streamed_layer(
     let up_spec = source.try_tensor_spec(&up_name);
     let down_spec = source.try_tensor_spec(&down_name);
 
-    let (g, u, d) = match (gate_spec, up_spec, down_spec) {
-        (Some(g), Some(u), Some(d)) => (g, u, d),
-        (gate, up, _) => {
-            let missing = if gate.is_none() {
-                &gate_name
-            } else if up.is_none() {
-                &up_name
-            } else {
-                &down_name
-            };
-            return Err(ModelError::ConfigError(format!(
-                "streaming enabled but fused expert tensor '{missing}' missing for layer {layer_idx}"
-            )));
+    let specs: Vec<ExpertSpec> = match (gate_spec, up_spec, down_spec) {
+        (Some(g), Some(u), Some(d)) => (0..num_experts)
+            .map(|e| -> crate::model::ModelResult<ExpertSpec> {
+                Ok(ExpertSpec {
+                    gate: slice(&g, e).map_err(ModelError::ConfigError)?,
+                    up: slice(&u, e).map_err(ModelError::ConfigError)?,
+                    down: slice(&d, e).map_err(ModelError::ConfigError)?,
+                    use_gelu,
+                })
+            })
+            .collect::<crate::model::ModelResult<_>>()?,
+        _ => {
+            // Fused triple incomplete (expected for SafeTensors/HF layouts,
+            // which store experts as separate tensors) — fall back to the
+            // per-expert path for all experts x three projections. Only
+            // error, naming the layer and first missing item, if that also
+            // fails.
+            let per_expert: Result<Vec<ExpertSpec>, String> = (0..num_experts)
+                .map(|e| {
+                    let get = |proj: ExpertProj, label: &str| {
+                        source.try_per_expert_spec(layer_idx, e, proj).ok_or_else(|| {
+                            format!(
+                                "streaming enabled but no fused or per-expert spec for \
+                                 layer {layer_idx} expert {e} ({label})"
+                            )
+                        })
+                    };
+                    Ok(ExpertSpec {
+                        gate: get(ExpertProj::Gate, "gate")?,
+                        up: get(ExpertProj::Up, "up")?,
+                        down: get(ExpertProj::Down, "down")?,
+                        use_gelu,
+                    })
+                })
+                .collect();
+            per_expert.map_err(ModelError::ConfigError)?
         }
     };
-
-    let specs: Vec<ExpertSpec> = (0..num_experts)
-        .map(|e| -> crate::model::ModelResult<ExpertSpec> {
-            Ok(ExpertSpec {
-                gate: slice(&g, e).map_err(ModelError::ConfigError)?,
-                up: slice(&u, e).map_err(ModelError::ConfigError)?,
-                down: slice(&d, e).map_err(ModelError::ConfigError)?,
-                use_gelu,
-            })
-        })
-        .collect::<crate::model::ModelResult<_>>()?;
 
     store.register_layer(layer_idx, specs);
     Ok(crate::model::moe::ExpertBank::Streamed {
@@ -73,4 +85,84 @@ pub(crate) fn register_streamed_layer(
         layer_idx,
         num_experts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn register_streamed_layer_falls_back_to_per_expert_specs() {
+        let (_dir, gguf, specs) = crate::model::streaming::store::test_fixture_n(2);
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(gguf)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            },
+        ));
+
+        struct PerExpertSource {
+            cfg: crate::model::ModelConfig,
+            specs: Vec<ExpertSpec>,
+        }
+        impl crate::model::loader::ModelSource for PerExpertSource {
+            fn config(&self) -> &crate::model::ModelConfig {
+                &self.cfg
+            }
+            fn config_mut(&mut self) -> &mut crate::model::ModelConfig {
+                &mut self.cfg
+            }
+            fn architecture(&self) -> crate::model::Architecture {
+                crate::model::Architecture::Llama
+            }
+            fn load_tensor(&self, name: &str) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                Err(crate::model::ModelError::MissingTensor(name.into()))
+            }
+            fn try_load_tensor(&self, _name: &str) -> Option<crate::tensor::Tensor> {
+                None
+            }
+            // fused path misses (default try_tensor_spec -> None)
+            fn try_per_expert_spec(
+                &self,
+                _layer: usize,
+                e: usize,
+                proj: ExpertProj,
+            ) -> Option<TensorSpec> {
+                let s = self.specs.get(e)?;
+                Some(match proj {
+                    ExpertProj::Gate => s.gate.clone(),
+                    ExpertProj::Up => s.up.clone(),
+                    ExpertProj::Down => s.down.clone(),
+                })
+            }
+        }
+
+        let src = PerExpertSource {
+            cfg: Default::default(),
+            specs: specs.clone(),
+        };
+        let bank = register_streamed_layer(
+            &src,
+            Arc::clone(&store),
+            0,
+            "blk.0",
+            2,
+            false,
+            |s, e| s.expert_slice(e),
+        )
+        .unwrap();
+        assert!(matches!(
+            bank,
+            crate::model::moe::ExpertBank::Streamed {
+                num_experts: 2,
+                ..
+            }
+        ));
+        // The store actually serves the registered experts.
+        let got = store.get_many(0, &[0, 1]).unwrap();
+        assert_eq!(got.len(), 2);
+    }
 }

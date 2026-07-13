@@ -65,6 +65,18 @@ pub trait ModelSource {
     fn try_tensor_spec(&self, _name: &str) -> Option<TensorSpec> {
         None
     }
+
+    /// Per-expert lazy handle for sources that store experts as separate
+    /// tensors (SafeTensors/HF layout) instead of fused 3D blobs (GGUF).
+    /// Default: not supported.
+    fn try_per_expert_spec(
+        &self,
+        _layer_idx: usize,
+        _expert_idx: usize,
+        _proj: crate::model::streaming::ExpertProj,
+    ) -> Option<TensorSpec> {
+        None
+    }
 }
 
 /// Model loader for GGUF files

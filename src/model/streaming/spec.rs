@@ -19,6 +19,14 @@ pub struct TensorSpec {
     pub name: String,
 }
 
+/// Which of an expert's three projections a per-expert spec addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertProj {
+    Gate,
+    Up,
+    Down,
+}
+
 /// Lazy handles for one routed expert's three projections.
 #[derive(Debug, Clone)]
 pub struct ExpertSpec {
