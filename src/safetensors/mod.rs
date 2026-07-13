@@ -5,7 +5,7 @@
 
 mod loader;
 mod names;
-pub mod reader;
+pub(crate) mod reader;
 
 pub use loader::SafeTensorsLoader;
 pub use names::TensorNameMapper;
