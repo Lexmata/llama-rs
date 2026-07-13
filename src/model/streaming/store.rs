@@ -132,6 +132,7 @@ impl ExpertStore {
     /// Spec §6: fail fast at load if the budget can't hold the largest
     /// single-layer working set. Floor = top_k × largest expert × 2
     /// (headroom absorbs the in-flight-reference transient).
+    /// Note: this check is a no-op if no layers are registered yet.
     pub fn validate_budget(&self, top_k: usize) -> Result<(), String> {
         if self.config.cache == CacheMode::ViewOnly {
             return Ok(());
@@ -144,7 +145,9 @@ impl ExpertStore {
             .map(|s| s.gate.len + s.up.len + s.down.len)
             .max()
             .unwrap_or(0);
-        let floor = (top_k * max_expert * 2) as u64;
+        let floor = (top_k as u64)
+            .saturating_mul(max_expert as u64)
+            .saturating_mul(2);
         if budget < floor {
             return Err(format!(
                 "--streaming-budget {budget} is below the minimum working set: \
@@ -576,5 +579,27 @@ mod tests {
         let err = mk(1024).validate_budget(2).unwrap_err();
         assert!(err.contains(&format!("{}", 2 * per_expert * 2)), "err was: {err}");
         assert!(mk((2 * per_expert * 2) as u64).validate_budget(2).is_ok());
+    }
+
+    #[test]
+    fn budget_floor_saturating_arithmetic_on_overflow() {
+        // Regression test for floor overflow (Task 7): ensure saturating u64
+        // arithmetic in validate_budget does not panic in debug and correctly
+        // rejects when floor saturates.
+        let (_dir, f, specs) = test_fixture_n(2);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1024 * 1024 * 1024), // 1 GB budget
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        // top_k=usize::MAX would overflow in usize arithmetic (top_k * max_expert * 2);
+        // saturating u64 arithmetic should saturate and exceed the budget,
+        // returning Err, never panic (would panic in debug with old wrapping code).
+        assert!(store.validate_budget(usize::MAX).is_err());
     }
 }
