@@ -31,6 +31,7 @@ pub mod moe;
 pub mod paged;
 pub mod rope_yarn;
 pub mod speculative;
+pub mod streaming;
 pub mod turboquant;
 
 pub use architecture::Architecture;

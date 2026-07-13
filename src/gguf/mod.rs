@@ -238,6 +238,32 @@ impl GgufFile {
         }
         Some(&mmap[start..end])
     }
+
+    /// Bounds-checked raw slice by (shard, data-relative offset, len).
+    /// The streaming layer's only byte-access path (spec §1).
+    pub fn tensor_slice(&self, shard: usize, offset: u64, len: usize) -> Option<&[u8]> {
+        let mmap = self.mmaps.get(shard)?;
+        let data_offset = *self.data_offsets.get(shard)?;
+        let start = usize::try_from(data_offset.checked_add(offset)?).ok()?;
+        let end = start.checked_add(len)?;
+        if end > mmap.len() {
+            return None;
+        }
+        Some(&mmap[start..end])
+    }
+
+    /// Build a lazy handle for a tensor without copying its data.
+    pub fn tensor_spec(&self, name: &str) -> Option<crate::model::streaming::TensorSpec> {
+        let info = self.data.get_tensor(name)?;
+        Some(crate::model::streaming::TensorSpec {
+            shard: info.shard as usize,
+            offset: info.offset,
+            len: info.data_size(),
+            dtype: crate::tensor::DType::from(info.dtype),
+            shape: info.dims.iter().map(|&d| d as usize).collect(),
+            name: name.to_string(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -454,5 +480,32 @@ mod tests {
         assert_eq!(bytemuck::cast_slice::<u8, f32>(a_bytes), &a[..]);
         let b_bytes = gguf.tensor_data("b.weight").unwrap();
         assert_eq!(bytemuck::cast_slice::<u8, f32>(b_bytes), &b[..]);
+    }
+
+    #[test]
+    fn tensor_spec_slice_matches_tensor_data() {
+        let dir = TempDir::new().unwrap();
+        let bytes: Vec<u8> = (0..16).collect(); // 4 f32 values
+        let mut b = GgufBuilder::new().version(3).architecture("llama");
+        b = b.tensor(TensorToWrite::new(
+            "blk.0.ffn_gate_exps.weight",
+            vec![4],
+            GgmlType::F32,
+            bytes.clone(),
+        ));
+        b.write_to_file(dir.path().join("m.gguf")).unwrap();
+
+        let f = GgufFile::open(dir.path().join("m.gguf")).unwrap();
+        let spec = f.tensor_spec("blk.0.ffn_gate_exps.weight").unwrap();
+        assert_eq!(spec.len, 16);
+        assert_eq!(spec.shape, vec![4]);
+        // The spec-addressed slice must be the same bytes tensor_data returns.
+        assert_eq!(
+            f.tensor_slice(spec.shard, spec.offset, spec.len).unwrap(),
+            f.tensor_data("blk.0.ffn_gate_exps.weight").unwrap()
+        );
+        // Out-of-bounds reads return None, never panic.
+        assert!(f.tensor_slice(spec.shard, spec.offset, usize::MAX).is_none());
+        assert!(f.tensor_slice(99, 0, 4).is_none());
     }
 }
