@@ -374,10 +374,11 @@ impl ShardedSafeTensors {
             [out, inn] => vec![*inn, *out],
             other => other.to_vec(),
         };
+        let len = info.data_end.checked_sub(info.data_start)?;
         Some(crate::model::streaming::TensorSpec {
             shard,
             offset: info.data_start as u64,
-            len: info.byte_size(),
+            len,
             dtype,
             shape,
             name: name.to_string(),
@@ -674,5 +675,42 @@ mod tests {
         assert!(st.tensor_slice(99, 0, 4).is_none());
         // unknown name / unsupported dtype -> None
         assert!(st.tensor_spec("nope").is_none());
+    }
+
+    #[test]
+    fn tensor_spec_malformed_reversed_offsets() {
+        // Regression test: malformed file with reversed offsets (data_end < data_start)
+        // must not panic in tensor_spec, should return None gracefully.
+        let dir = tempfile::TempDir::new().unwrap();
+        use std::fs;
+        use std::io::Write;
+
+        fs::create_dir_all(dir.path()).unwrap();
+
+        // Manually construct a malformed header with reversed offsets
+        // data_offsets: [100, 50] (end < start)
+        let header_json = serde_json::json!({
+            "bad_tensor": {
+                "dtype": "F32",
+                "shape": [2, 3],
+                "data_offsets": [100, 50]
+            }
+        });
+
+        let header_str = serde_json::to_string(&header_json).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header_bytes).unwrap();
+        // Write minimal data padding (reversed offsets will be out of bounds anyway)
+        file.write_all(&[0u8; 200]).unwrap();
+        file.flush().unwrap();
+
+        let st = ShardedSafeTensors::open(dir.path()).unwrap();
+
+        // tensor_spec must return None for malformed offsets, never panic
+        assert!(st.tensor_spec("bad_tensor").is_none());
     }
 }
