@@ -602,4 +602,45 @@ mod tests {
         // returning Err, never panic (would panic in debug with old wrapping code).
         assert!(store.validate_budget(usize::MAX).is_err());
     }
+
+    #[test]
+    fn get_many_parallel_stress_holds_invariants() {
+        let (_dir, f, specs) = test_fixture_n(8);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some((per_expert * 3) as u64), // heavy eviction pressure
+                io_threads: 4,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let store = Arc::clone(&store);
+                s.spawn(move || {
+                    for i in 0..200 {
+                        let ids = [(t + i) % 8, (t + i + 3) % 8];
+                        let got = store.get_many(0, &ids).unwrap();
+                        // Data correctness under contention: first value of
+                        // expert e's gate is (e * 1000) per the fixture.
+                        for (arc, &e) in got.iter().zip(ids.iter()) {
+                            let v = arc.expert.gate_proj.as_f32().unwrap();
+                            assert_eq!(v[0], (e * 1000) as f32);
+                        }
+                    }
+                });
+            }
+        });
+
+        let s = store.stats();
+        assert_eq!(s.hits + s.misses, 8 * 200 * 2);
+        // With nothing held, resident bytes must be back within budget.
+        let _drain = store.get_many(0, &[0]).unwrap();
+        assert!(store.stats().resident_bytes <= (per_expert * 4) as u64);
+    }
 }
