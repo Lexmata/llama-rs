@@ -52,6 +52,17 @@ impl SafeTensorsDtype {
             Self::I8 | Self::U8 | Self::Bool => 1,
         }
     }
+
+    /// Map to the crate's DType. Only the dtypes streaming supports;
+    /// FP8 etc. return None (spec: phase 2 is BF16/F16/F32 only).
+    pub fn to_dtype(&self) -> Option<crate::tensor::DType> {
+        match self {
+            Self::BF16 => Some(crate::tensor::DType::BF16),
+            Self::F16 => Some(crate::tensor::DType::F16),
+            Self::F32 => Some(crate::tensor::DType::F32),
+            _ => None,
+        }
+    }
 }
 
 /// Metadata about a single tensor in a SafeTensors file
@@ -335,6 +346,43 @@ impl ShardedSafeTensors {
     pub fn num_tensors(&self) -> usize {
         self.tensor_to_shard.len()
     }
+
+    pub fn shard_of(&self, name: &str) -> Option<usize> {
+        self.tensor_to_shard.get(name).copied()
+    }
+
+    /// Bounds-checked raw slice by (shard, data-relative offset, len).
+    /// The streaming layer's only byte-access path for SafeTensors,
+    /// mirroring `GgufFile::tensor_slice`.
+    pub fn tensor_slice(&self, shard: usize, offset: u64, len: usize) -> Option<&[u8]> {
+        let file = self.shards.get(shard)?;
+        let start = usize::try_from(offset).ok()?.checked_add(file.data_offset)?;
+        let end = start.checked_add(len)?;
+        if end > file.mmap.len() {
+            return None;
+        }
+        Some(&file.mmap[start..end])
+    }
+
+    /// Lazy handle for a named tensor. Stamps the SAME transposed shape
+    /// the eager loader produces (2D [out,in] -> [in,out]; bytes unmoved).
+    pub fn tensor_spec(&self, name: &str) -> Option<crate::model::streaming::TensorSpec> {
+        let shard = self.shard_of(name)?;
+        let info = self.shards.get(shard)?.tensor_info(name)?;
+        let dtype = info.dtype.to_dtype()?;
+        let shape = match info.shape.as_slice() {
+            [out, inn] => vec![*inn, *out],
+            other => other.to_vec(),
+        };
+        Some(crate::model::streaming::TensorSpec {
+            shard,
+            offset: info.data_start as u64,
+            len: info.byte_size(),
+            dtype,
+            shape,
+            name: name.to_string(),
+        })
+    }
 }
 
 /// Convert BF16 bytes to F32 vec
@@ -541,5 +589,90 @@ mod tests {
 
         assert!(st.tensor_info("nonexistent").is_none());
         assert!(st.tensor_data("nonexistent").is_none());
+    }
+
+    fn write_test_safetensors(
+        dir: &Path,
+        tensors: &[(&str, Vec<usize>, SafeTensorsDtype, Vec<u8>)],
+    ) {
+        use std::fs;
+        use std::io::Write;
+
+        fs::create_dir_all(dir).unwrap();
+
+        let mut header_obj = serde_json::json!({});
+        let mut data_offset = 0;
+
+        for (name, shape, dtype, data) in tensors {
+            let data_start = data_offset;
+            let data_end = data_offset + data.len();
+            data_offset = data_end;
+
+            let dtype_str = match dtype {
+                SafeTensorsDtype::F32 => "F32",
+                SafeTensorsDtype::F16 => "F16",
+                SafeTensorsDtype::BF16 => "BF16",
+                SafeTensorsDtype::F64 => "F64",
+                SafeTensorsDtype::I8 => "I8",
+                SafeTensorsDtype::I16 => "I16",
+                SafeTensorsDtype::I32 => "I32",
+                SafeTensorsDtype::I64 => "I64",
+                SafeTensorsDtype::U8 => "U8",
+                SafeTensorsDtype::Bool => "BOOL",
+            };
+
+            header_obj[name] = serde_json::json!({
+                "dtype": dtype_str,
+                "shape": shape,
+                "data_offsets": [data_start, data_end]
+            });
+        }
+
+        let header_str = serde_json::to_string(&header_obj).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header_bytes).unwrap();
+
+        for (_, _, _, data) in tensors {
+            file.write_all(data).unwrap();
+        }
+        file.flush().unwrap();
+    }
+
+    #[test]
+    fn tensor_spec_and_slice_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // one BF16 2D tensor [out=3, in=4] => 24 bytes, and one F32 1D [4]
+        let bf16_bytes: Vec<u8> = (0..24).collect();
+        let f32_bytes: Vec<u8> = (0..16).collect();
+        write_test_safetensors(
+            dir.path(),
+            &[
+                ("w2d", vec![3, 4], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+                ("w1d", vec![4], SafeTensorsDtype::F32, f32_bytes.clone()),
+            ],
+        );
+        let st = ShardedSafeTensors::open(dir.path()).unwrap();
+
+        let spec = st.tensor_spec("w2d").unwrap();
+        assert_eq!(spec.shape, vec![4, 3]); // transposed [out,in] -> [in,out]
+        assert_eq!(spec.dtype, crate::tensor::DType::BF16);
+        assert_eq!(spec.len, 24);
+        assert_eq!(spec.name, "w2d");
+        // spec-addressed bytes == tensor_data bytes
+        assert_eq!(
+            st.tensor_slice(spec.shard, spec.offset, spec.len).unwrap(),
+            st.tensor_data("w2d").unwrap()
+        );
+        // 1D not transposed
+        assert_eq!(st.tensor_spec("w1d").unwrap().shape, vec![4]);
+        // bounds-checked, never panics
+        assert!(st.tensor_slice(spec.shard, spec.offset, usize::MAX).is_none());
+        assert!(st.tensor_slice(99, 0, 4).is_none());
+        // unknown name / unsupported dtype -> None
+        assert!(st.tensor_spec("nope").is_none());
     }
 }
