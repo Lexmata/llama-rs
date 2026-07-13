@@ -105,8 +105,10 @@ impl CacheState {
 pub struct ExpertStore {
     source: Arc<WeightSource>,
     config: StreamingConfig,
-    /// Per-layer expert specs, registered at load time.
-    layers: Mutex<HashMap<usize, Vec<ExpertSpec>>>,
+    /// Per-layer expert specs, registered at load time. Wrapped in an `Arc`
+    /// so `get_many` can clone the handle and drop `layers`'s lock before
+    /// doing any fetch work — see the invariant note on `get_many`.
+    layers: Mutex<HashMap<usize, Arc<Vec<ExpertSpec>>>>,
     cache: Mutex<CacheState>,
 }
 
@@ -121,7 +123,7 @@ impl ExpertStore {
     }
 
     pub fn register_layer(&self, layer_idx: usize, specs: Vec<ExpertSpec>) {
-        self.layers.lock().unwrap().insert(layer_idx, specs);
+        self.layers.lock().unwrap().insert(layer_idx, Arc::new(specs));
     }
 
     /// Snapshot of current cache counters (spec §1).
@@ -160,15 +162,23 @@ impl ExpertStore {
 
     /// Fetch the requested experts, in request order (spec §1: the only
     /// API the forward pass uses).
+    ///
+    /// The `layers` lock is held only long enough to clone out this layer's
+    /// `Arc<Vec<ExpertSpec>>` — it is never held across a fetch, so
+    /// concurrent `get_many` calls (even for the same layer) don't
+    /// serialize on it.
     pub fn get_many(
         &self,
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
-        let layers = self.layers.lock().unwrap();
-        let specs = layers
-            .get(&layer_idx)
-            .ok_or_else(|| format!("no experts registered for layer {layer_idx}"))?;
+        let specs = {
+            let layers = self.layers.lock().unwrap();
+            layers
+                .get(&layer_idx)
+                .cloned()
+                .ok_or_else(|| format!("no experts registered for layer {layer_idx}"))?
+        };
         // Validate ids up front so we fail before doing any cache work.
         for &e in expert_ids {
             if specs.get(e).is_none() {
@@ -183,7 +193,7 @@ impl ExpertStore {
                 .collect();
         }
 
-        self.get_many_lru(layer_idx, specs, expert_ids)
+        self.get_many_lru(layer_idx, &specs, expert_ids)
     }
 
     /// LRU cache path (1b): owned-buffer entries, budget-accounted, with
