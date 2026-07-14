@@ -494,6 +494,37 @@ pub fn greedy_tokens_bytes_safetensors(
         loader.set_streaming(cfg);
     }
     let model = llama_rs::model::deepseek::build_deepseek_model(&loader).unwrap();
+    greedy_tokens_bytes_from_model(&model, prompt, n)
+}
+
+/// Load `path` as a SafeTensors non-MLA MoE model (Qwen2/Qwen3-MoE family,
+/// optionally with streaming enabled) and greedy-decode `n` tokens from
+/// `prompt`, going through `SafeTensorsLoader` + `build_llama_model` — the
+/// same generic, name-driven path the engine uses for any non-MLA
+/// architecture (`engine.rs`'s `architecture.uses_mla()` branch).
+pub fn greedy_tokens_bytes_safetensors_llama(
+    path: &std::path::Path,
+    streaming: Option<llama_rs::model::streaming::StreamingConfig>,
+    prompt: &[u32],
+    n: usize,
+) -> Vec<u8> {
+    use llama_rs::model::build_llama_model;
+    use llama_rs::safetensors::SafeTensorsLoader;
+
+    let mut loader = SafeTensorsLoader::load(path).unwrap();
+    if let Some(cfg) = streaming {
+        loader.set_streaming(cfg);
+    }
+    let model = build_llama_model(&loader).unwrap();
+    greedy_tokens_bytes_from_model(&model, prompt, n)
+}
+
+fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
+    model: &M,
+    prompt: &[u32],
+    n: usize,
+) -> Vec<u8> {
+    use llama_rs::model::Model;
 
     let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
         std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
@@ -524,4 +555,181 @@ pub fn greedy_tokens_bytes_safetensors(
         bytes.extend_from_slice(&t.to_le_bytes());
     }
     bytes
+}
+
+// ---------------------------------------------------------------------
+// Qwen3-MoE (non-MLA) SafeTensors oracle fixture.
+//
+// Unlike the DeepSeek-shaped fixture above, this exercises the generic
+// `build_llama_model` path: direct (non-LoRA) Q/K/V/O projections, Qwen3
+// qk-norm, and the same per-expert HF tensor layout
+// (`mlp.experts.{E}.{gate,up,down}_proj.weight` + `mlp.gate.weight` router)
+// that `map_deepseek_expert` now maps for any `Architecture::is_moe()`.
+// ---------------------------------------------------------------------
+
+const QW_HIDDEN: usize = 8;
+const QW_N_HEADS: usize = 2;
+const QW_HEAD_DIM: usize = QW_HIDDEN / QW_N_HEADS;
+const QW_N_LAYERS: usize = 2;
+const QW_VOCAB: usize = 16;
+const QW_NUM_EXPERTS: usize = 4;
+const QW_TOP_K: usize = 2;
+const QW_EXPERT_FFN: usize = 8;
+
+/// Writes a tiny synthetic Qwen3-MoE-shaped SafeTensors checkpoint: 2
+/// layers (all MoE), hidden=8, 2 heads (no GQA), qk-norm, 4 routed experts
+/// (top-2, no shared experts, plain softmax router), BF16 per-expert
+/// projections. Mirrors `write_tiny_moe_safetensors`'s DeepSeek fixture but
+/// with Qwen3's direct attention projections and no MLA/shared-expert
+/// tensors.
+///
+/// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
+/// the model directory path.
+pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "qwen3_moe",
+        "hidden_size": QW_HIDDEN,
+        "intermediate_size": QW_HIDDEN * 2,
+        "num_hidden_layers": QW_N_LAYERS,
+        "num_attention_heads": QW_N_HEADS,
+        "num_key_value_heads": QW_N_HEADS,
+        "head_dim": QW_HEAD_DIM,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": QW_VOCAB,
+        "num_experts": QW_NUM_EXPERTS,
+        "num_experts_per_tok": QW_TOP_K,
+        "moe_intermediate_size": QW_EXPERT_FFN,
+        "rope_theta": 1000000.0,
+    });
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut entries: Vec<StEntry> = Vec::new();
+
+    entries.push((
+        "model.embed_tokens.weight".into(),
+        vec![QW_VOCAB, QW_HIDDEN],
+        "F32",
+        st_f32_bytes(&st_gen_vals(QW_VOCAB * QW_HIDDEN, 1)),
+    ));
+    entries.push((
+        "model.norm.weight".into(),
+        vec![QW_HIDDEN],
+        "F32",
+        st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
+    ));
+    entries.push((
+        "lm_head.weight".into(),
+        vec![QW_VOCAB, QW_HIDDEN],
+        "F32",
+        st_f32_bytes(&st_gen_vals(QW_VOCAB * QW_HIDDEN, 2)),
+    ));
+
+    for l in 0..QW_N_LAYERS {
+        let seed = 100 * (l as u32 + 1);
+        let p = format!("model.layers.{l}");
+
+        entries.push((
+            format!("{p}.input_layernorm.weight"),
+            vec![QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
+        ));
+        entries.push((
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
+        ));
+
+        // Direct (non-LoRA) Q/K/V projections: HF [out, in] = [heads*head_dim, hidden].
+        entries.push((
+            format!("{p}.self_attn.q_proj.weight"),
+            vec![QW_N_HEADS * QW_HEAD_DIM, QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&st_gen_vals(QW_N_HEADS * QW_HEAD_DIM * QW_HIDDEN, seed + 1)),
+        ));
+        entries.push((
+            format!("{p}.self_attn.k_proj.weight"),
+            vec![QW_N_HEADS * QW_HEAD_DIM, QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&st_gen_vals(QW_N_HEADS * QW_HEAD_DIM * QW_HIDDEN, seed + 2)),
+        ));
+        entries.push((
+            format!("{p}.self_attn.v_proj.weight"),
+            vec![QW_N_HEADS * QW_HEAD_DIM, QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&st_gen_vals(QW_N_HEADS * QW_HEAD_DIM * QW_HIDDEN, seed + 3)),
+        ));
+        entries.push((
+            format!("{p}.self_attn.o_proj.weight"),
+            vec![QW_HIDDEN, QW_N_HEADS * QW_HEAD_DIM],
+            "F32",
+            st_f32_bytes(&st_gen_vals(QW_HIDDEN * QW_N_HEADS * QW_HEAD_DIM, seed + 4)),
+        ));
+
+        // Qwen3 per-head qk-norm: shape [head_dim].
+        entries.push((
+            format!("{p}.self_attn.q_norm.weight"),
+            vec![QW_HEAD_DIM],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; QW_HEAD_DIM]),
+        ));
+        entries.push((
+            format!("{p}.self_attn.k_norm.weight"),
+            vec![QW_HEAD_DIM],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; QW_HEAD_DIM]),
+        ));
+
+        // Router: HF [out, in] = [n_experts, hidden] (expert-major).
+        entries.push((
+            format!("{p}.mlp.gate.weight"),
+            vec![QW_NUM_EXPERTS, QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&st_gen_vals(QW_NUM_EXPERTS * QW_HIDDEN, seed + 5)),
+        ));
+
+        // Per-expert projections, BF16, distinct per-expert values (same
+        // convention as `write_tiny_moe_safetensors`).
+        for e in 0..QW_NUM_EXPERTS {
+            let expert_seed = seed + 10 + (e as u32) * 1000;
+            entries.push((
+                format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                vec![QW_EXPERT_FFN, QW_HIDDEN],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(QW_EXPERT_FFN * QW_HIDDEN, expert_seed)),
+            ));
+            entries.push((
+                format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                vec![QW_EXPERT_FFN, QW_HIDDEN],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(QW_EXPERT_FFN * QW_HIDDEN, expert_seed + 1)),
+            ));
+            entries.push((
+                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                vec![QW_HIDDEN, QW_EXPERT_FFN],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(QW_HIDDEN * QW_EXPERT_FFN, expert_seed + 2)),
+            ));
+        }
+    }
+
+    write_mixed_safetensors(&dir.path().join("model.safetensors"), &entries);
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+/// The exact floor `ExpertStore::validate_budget(top_k)` computes for the
+/// Qwen3-MoE fixture: `top_k * largest_expert_bytes * 2`, BF16 (2
+/// bytes/element), mirroring `safetensors_floor_budget`.
+pub fn qwen3_moe_floor_budget() -> u64 {
+    let per_expert_bytes = 3 * QW_HIDDEN * QW_EXPERT_FFN * 2;
+    (QW_TOP_K as u64) * (per_expert_bytes as u64) * 2
 }
