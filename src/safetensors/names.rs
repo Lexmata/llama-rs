@@ -32,10 +32,18 @@ impl TensorNameMapper {
         // MLA family (DeepSeek V2/V3 + Kimi K2) all share the same MLA tensor
         // naming, expert batching, and shared-expert layout.
         let is_deepseek = architecture.uses_mla();
+        // Non-MLA MoE families (Qwen2/Qwen3-MoE) use the same
+        // `mlp.experts.{E}.{gate,up,down}_proj.weight` batching and
+        // `mlp.gate.weight` router name as DeepSeek's per-expert tensors —
+        // the MLA-only arms inside map_deepseek_expert (q_a/kv_a/o_proj,
+        // shared-expert, nextn) simply never match Qwen's HF names, so
+        // widening the gate is a no-op for those architectures.
+        let is_moe = is_deepseek || architecture.is_moe();
 
         for hf_name in hf_names {
-            // Try DeepSeek-specific patterns first (V2/V3 only)
-            if is_deepseek && let Some(internal) = Self::map_deepseek_expert(hf_name) {
+            // Try DeepSeek-shaped expert/router patterns first (also covers
+            // non-MLA MoE families with the same per-expert tensor layout).
+            if is_moe && let Some(internal) = Self::map_deepseek_expert(hf_name) {
                 hf_to_internal.insert(hf_name.clone(), internal.clone());
                 // Per-expert tensors all collapse to the same batched internal
                 // name (blk.L.ffn_*_exps.weight), so the reverse direction is
@@ -703,6 +711,48 @@ mod tests {
         assert_eq!(
             m.to_internal("model.layers.0.mlp.gate_proj.bias"),
             Some("blk.0.ffn_gate.bias")
+        );
+    }
+
+    /// Non-MLA MoE (Qwen3-MoE): per-expert tensors collapse to the same
+    /// batched internal names as DeepSeek's, the router maps to
+    /// ffn_gate_inp, and Qwen3's qk-norm tensors still map via the
+    /// standard (non-expert) path.
+    #[test]
+    fn test_qwen3_moe_expert_and_router_mapping() {
+        let names = vec![
+            "model.layers.0.mlp.experts.1.gate_proj.weight",
+            "model.layers.0.mlp.experts.1.up_proj.weight",
+            "model.layers.0.mlp.experts.1.down_proj.weight",
+            "model.layers.0.mlp.gate.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.self_attn.k_norm.weight",
+        ];
+        let m = make_mapper(&names, Architecture::Qwen3Moe);
+
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.experts.1.gate_proj.weight"),
+            Some("blk.0.ffn_gate_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.experts.1.up_proj.weight"),
+            Some("blk.0.ffn_up_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.experts.1.down_proj.weight"),
+            Some("blk.0.ffn_down_exps.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.gate.weight"),
+            Some("blk.0.ffn_gate_inp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.q_norm.weight"),
+            Some("blk.0.attn_q_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.self_attn.k_norm.weight"),
+            Some("blk.0.attn_k_norm.weight")
         );
     }
 }

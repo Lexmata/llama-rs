@@ -1915,9 +1915,9 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 
         let mut experts = Vec::with_capacity(num_experts);
         for e in 0..num_experts {
-            let mut gate_proj = extract_expert_tensor(&gate_exps, e)?;
-            let mut up_proj = extract_expert_tensor(&up_exps, e)?;
-            let mut down_proj = extract_expert_tensor(&down_exps, e)?;
+            let mut gate_proj = extract_expert_tensor(&gate_exps, e, num_experts)?;
+            let mut up_proj = extract_expert_tensor(&up_exps, e, num_experts)?;
+            let mut down_proj = extract_expert_tensor(&down_exps, e, num_experts)?;
 
             gate_proj.set_name(format!("blk.{}.ffn_gate.{}.weight", layer_idx, e));
             up_proj.set_name(format!("blk.{}.ffn_up.{}.weight", layer_idx, e));
@@ -2002,10 +2002,20 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 
 /// Extract a single expert's weight tensor from a batched 3D expert tensor.
 ///
-/// Batched expert weights are stored as `[ne0, ne1, n_expert]` where the
-/// expert dimension is outermost (slowest). Each expert's 2D weight has
-/// shape `[ne0, ne1]` preserving column-major convention.
-fn extract_expert_tensor(batched: &Tensor, expert_idx: usize) -> ModelResult<Tensor> {
+/// Two producer conventions coexist for this fused tensor, both expert-major
+/// in raw byte layout (each expert's block is contiguous, in expert-index
+/// order) but disagreeing on where the shape vector places the experts axis:
+///  * GGUF: `[ne0, ne1, n_expert]` — the expert dim is `ne[2]`, GGML's
+///    slowest-varying axis (last in the shape vec).
+///  * SafeTensors' `load_batched_expert_tensor`: `[n_expert, in_dim, out_dim]`
+///    — the expert dim is shape-vec index 0 (row-major expert-major stacking).
+/// Disambiguate using the caller-known `num_experts` rather than assuming a
+/// fixed position; each expert's 2D weight has shape `[ne0, ne1]`.
+fn extract_expert_tensor(
+    batched: &Tensor,
+    expert_idx: usize,
+    num_experts: usize,
+) -> ModelResult<Tensor> {
     let shape = batched.shape();
     if shape.len() != 3 {
         return Err(ModelError::ConfigError(format!(
@@ -2013,11 +2023,19 @@ fn extract_expert_tensor(batched: &Tensor, expert_idx: usize) -> ModelResult<Ten
             shape
         )));
     }
-    let ne0 = shape[0];
-    let ne1 = shape[1];
-    let num_experts = shape[2];
+    let (ne0, ne1, shape_num_experts) = if shape[0] == num_experts {
+        (shape[1], shape[2], shape[0])
+    } else {
+        (shape[0], shape[1], shape[2])
+    };
     let expert_numel = ne0 * ne1;
 
+    if shape_num_experts != num_experts {
+        return Err(ModelError::ConfigError(format!(
+            "Batched expert tensor shape {:?} doesn't encode {} experts",
+            shape, num_experts
+        )));
+    }
     if expert_idx >= num_experts {
         return Err(ModelError::ConfigError(format!(
             "Expert index {} out of bounds ({})",
@@ -2027,36 +2045,35 @@ fn extract_expert_tensor(batched: &Tensor, expert_idx: usize) -> ModelResult<Ten
 
     let per_expert_shape = vec![ne0, ne1];
 
-    if batched.dtype().is_quantized() {
-        let block_size = batched.dtype().block_size();
-        let block_bytes = batched.dtype().block_bytes();
+    // Slice raw bytes directly and preserve the source dtype (mirrors
+    // DeepSeek's `split_experts`, which never dequantizes BF16/F16 experts
+    // at load — matmul kernels consume half-precision weights directly).
+    // `block_size`/`block_bytes` are well-defined (1 element / dtype's
+    // element size) for F32/F16/BF16 too, so this one path correctly
+    // handles plain floating-point experts (the common non-MLA MoE
+    // SafeTensors case) and legacy/K-quant block formats (GGUF) alike —
+    // unlike the old `as_f32()`-only fallback, which rejected any non-F32,
+    // non-block-quantized dtype (e.g. BF16) with `InvalidDType`.
+    let block_size = batched.dtype().block_size();
+    let block_bytes = batched.dtype().block_bytes();
 
-        if !expert_numel.is_multiple_of(block_size) {
-            return Err(ModelError::ConfigError(format!(
-                "Expert tensor elements ({}) not aligned to block size ({})",
-                expert_numel, block_size
-            )));
-        }
-
-        let blocks_per_expert = expert_numel / block_size;
-        let bytes_per_expert = blocks_per_expert * block_bytes;
-        let byte_offset = expert_idx * bytes_per_expert;
-
-        let raw_data = batched.data();
-        let expert_bytes = &raw_data[byte_offset..byte_offset + bytes_per_expert];
-
-        let mut tensor = Tensor::new(expert_bytes.to_vec(), per_expert_shape, batched.dtype())?;
-        tensor.set_name(format!("expert.{}", expert_idx));
-        Ok(tensor)
-    } else {
-        let f32_data = batched.as_f32()?;
-        let offset = expert_idx * expert_numel;
-        let expert_slice = &f32_data[offset..offset + expert_numel];
-
-        let mut tensor = Tensor::from_f32(expert_slice, per_expert_shape)?;
-        tensor.set_name(format!("expert.{}", expert_idx));
-        Ok(tensor)
+    if !expert_numel.is_multiple_of(block_size) {
+        return Err(ModelError::ConfigError(format!(
+            "Expert tensor elements ({}) not aligned to block size ({})",
+            expert_numel, block_size
+        )));
     }
+
+    let blocks_per_expert = expert_numel / block_size;
+    let bytes_per_expert = blocks_per_expert * block_bytes;
+    let byte_offset = expert_idx * bytes_per_expert;
+
+    let raw_data = batched.data();
+    let expert_bytes = &raw_data[byte_offset..byte_offset + bytes_per_expert];
+
+    let mut tensor = Tensor::new(expert_bytes.to_vec(), per_expert_shape, batched.dtype())?;
+    tensor.set_name(format!("expert.{}", expert_idx));
+    Ok(tensor)
 }
 
 /// Gemma's HuggingFace implementation uses `(1 + weight)` in RMS norm, but

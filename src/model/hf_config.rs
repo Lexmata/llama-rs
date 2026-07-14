@@ -138,6 +138,9 @@ pub struct HfConfig {
     /// Number of routed experts (V2-Lite: 64, Kimi K2: 384).
     #[serde(default)]
     pub n_routed_experts: Option<usize>,
+    /// Number of experts (Qwen2-MoE / Qwen3-MoE HF key — non-MLA MoE family).
+    #[serde(default)]
+    pub num_experts: Option<usize>,
     /// Number of shared experts (V2-Lite: 2, Kimi K2: 1).
     #[serde(default)]
     pub n_shared_experts: Option<usize>,
@@ -333,6 +336,9 @@ impl HfConfig {
                 Architecture::KimiK2
             }
             Some("mixtral") => Architecture::Mixtral,
+            // Qwen2/Qwen3 MoE family (non-MLA, per-layer softmax router).
+            Some("qwen3_moe") => Architecture::Qwen3Moe,
+            Some("qwen2_moe") => Architecture::Qwen2Moe,
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
             Some("gemma") => Architecture::Gemma,
@@ -603,6 +609,18 @@ impl HfConfig {
                     topk_group: self.topk_group.unwrap_or(1),
                 };
             }
+        } else if architecture.is_moe() {
+            // Non-MLA MoE (Qwen2/Qwen3-MoE family): mirror the GGUF path's
+            // unconditional expert fields (loader.rs:256-260). Plain softmax
+            // router, per-layer — deepseek_moe stays default.
+            let n_experts = self.num_experts.or(self.n_routed_experts).unwrap_or(0);
+            if n_experts > 0 {
+                config.num_experts = n_experts;
+                config.num_experts_per_token = self.num_experts_per_tok.unwrap_or(0);
+                if let Some(moe_intermediate) = self.moe_intermediate_size {
+                    config.expert_intermediate_size = moe_intermediate;
+                }
+            }
         }
 
         Ok(config)
@@ -612,6 +630,61 @@ impl HfConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Non-MLA MoE (Qwen3-MoE family): plain softmax router, per-layer
+    /// experts, no MLA dims, no shared experts.
+    #[test]
+    fn test_qwen3_moe_config() {
+        let json = r#"{
+            "model_type": "qwen3_moe",
+            "architectures": ["Qwen3MoeForCausalLM"],
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 8,
+            "vocab_size": 1000,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(hf.architecture(), Architecture::Qwen3Moe);
+        let c = hf.to_model_config().unwrap();
+        assert_eq!(c.num_experts, 4);
+        assert_eq!(c.num_experts_per_token, 2);
+        assert_eq!(c.expert_intermediate_size, 8);
+        assert!(c.is_moe());
+        // MLA stays inactive for the non-MLA MoE family.
+        assert!(!c.mla.is_active());
+    }
+
+    /// Qwen2-MoE also reports `num_experts` (not `n_routed_experts`), and
+    /// the fallback to `n_routed_experts` covers any HF checkpoint that
+    /// uses the DeepSeek-style key name under this architecture instead.
+    #[test]
+    fn test_qwen2_moe_config_n_routed_experts_fallback() {
+        let json = r#"{
+            "model_type": "qwen2_moe",
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "n_routed_experts": 60,
+            "num_experts_per_tok": 4,
+            "moe_intermediate_size": 16,
+            "vocab_size": 1000
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(hf.architecture(), Architecture::Qwen2Moe);
+        let c = hf.to_model_config().unwrap();
+        assert_eq!(c.num_experts, 60);
+        assert_eq!(c.num_experts_per_token, 4);
+        assert_eq!(c.expert_intermediate_size, 16);
+    }
 
     /// Trimmed moonshotai/Kimi-K2.5 config.json (real values): outer
     /// model_type "kimi_k25" wrapping a DeepseekV3ForCausalLM text_config.
