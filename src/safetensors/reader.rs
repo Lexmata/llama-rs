@@ -206,8 +206,15 @@ impl SafeTensorsFile {
     /// Get the raw bytes for a tensor
     pub fn tensor_data(&self, name: &str) -> Option<&[u8]> {
         let info = self.tensors.get(name)?;
-        let start = self.data_offset + info.data_start;
-        let end = self.data_offset + info.data_end;
+        // A file-controlled header can claim `data_start > data_end` (or
+        // offsets large enough to overflow the `usize` addition below); both
+        // must be rejected here rather than producing a reversed/OOB slice
+        // or panicking on overflow.
+        if info.data_start > info.data_end {
+            return None;
+        }
+        let start = self.data_offset.checked_add(info.data_start)?;
+        let end = self.data_offset.checked_add(info.data_end)?;
 
         if end > self.mmap.len() {
             return None;
@@ -377,6 +384,15 @@ impl ShardedSafeTensors {
             other => other.to_vec(),
         };
         let len = info.data_end.checked_sub(info.data_start)?;
+        // A lying header can claim a byte length that disagrees with its own
+        // shape/dtype (e.g. shape says 128 BF16 elements but data_offsets
+        // span only 200 bytes instead of 256). Reject the spec outright
+        // rather than handing the streaming layer a slice whose length
+        // doesn't match what its shape/dtype imply.
+        let expected_len = info.n_elements().checked_mul(info.dtype.element_size())?;
+        if len != expected_len {
+            return None;
+        }
         Some(crate::model::streaming::TensorSpec {
             shard,
             offset: info.data_start as u64,
@@ -717,5 +733,78 @@ mod tests {
 
         // tensor_spec must return None for malformed offsets, never panic
         assert!(st.tensor_spec("bad_tensor").is_none());
+    }
+
+    #[test]
+    fn tensor_spec_rejects_shape_dtype_byte_length_mismatch() {
+        // A lying header: shape says [4, 32] BF16 (128 elements * 2 bytes =
+        // 256 bytes) but data_offsets only spans 200 bytes. tensor_spec must
+        // return None rather than handing out a spec whose `len` disagrees
+        // with what its own shape/dtype imply.
+        let dir = tempfile::TempDir::new().unwrap();
+        use std::fs;
+        use std::io::Write;
+
+        fs::create_dir_all(dir.path()).unwrap();
+
+        let header_json = serde_json::json!({
+            "lying_tensor": {
+                "dtype": "BF16",
+                "shape": [4, 32],
+                "data_offsets": [0, 200]
+            }
+        });
+
+        let header_str = serde_json::to_string(&header_json).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&[0u8; 200]).unwrap();
+        file.flush().unwrap();
+
+        let st = ShardedSafeTensors::open(dir.path()).unwrap();
+        assert!(st.tensor_spec("lying_tensor").is_none());
+    }
+
+    #[test]
+    fn tensor_data_rejects_reversed_and_overflowing_offsets() {
+        // Regression test for the rollup finding: `tensor_data`'s
+        // `data_start..data_end` slice must be bounds/ordering-checked, not
+        // sliced unchecked from a file-controlled header.
+        let dir = tempfile::TempDir::new().unwrap();
+        use std::fs;
+        use std::io::Write;
+
+        fs::create_dir_all(dir.path()).unwrap();
+
+        let header_json = serde_json::json!({
+            "reversed": {
+                "dtype": "F32",
+                "shape": [2, 3],
+                "data_offsets": [100, 50]
+            },
+            "overflowing": {
+                "dtype": "F32",
+                "shape": [2, 3],
+                "data_offsets": [0, usize::MAX]
+            }
+        });
+
+        let header_str = serde_json::to_string(&header_json).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&[0u8; 200]).unwrap();
+        file.flush().unwrap();
+
+        let st = SafeTensorsFile::open(dir.path().join("model.safetensors")).unwrap();
+        assert!(st.tensor_data("reversed").is_none());
+        assert!(st.tensor_data("overflowing").is_none());
     }
 }

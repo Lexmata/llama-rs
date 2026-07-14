@@ -19,25 +19,49 @@ use super::spec::{ExpertSpec, TensorSpec};
 /// once per process rather than once per skipped tensor.
 static REQUANT_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Requantize a BF16 or F16 byte buffer to Q8_0 block bytes. Widens to f32
-/// via the SafeTensors reader's existing bf16/f16 conversions (reused rather
-/// than duplicated — `store.rs` already depends on `crate::safetensors` for
-/// `WeightSource::SafeTensors`, so there is no new module cycle here).
-fn requant_bf16_to_q8_0(raw: &[u8], is_f16: bool) -> Vec<u8> {
+/// Widen a BF16 or F16 byte buffer to `f32`, panic-free.
+///
+/// Deliberately does NOT reuse `crate::safetensors::reader::{bf16_to_f32,
+/// f16_to_f32}`: those go through `bytemuck::cast_slice`, which PANICS if
+/// `raw` has odd length or isn't 2-byte aligned for `u16`. Both are
+/// file-controlled here (mmap slice length/alignment come straight from the
+/// SafeTensors header), so a lying/corrupt header must not be able to crash
+/// the process through this path. `chunks_exact(2)` + `u16::from_le_bytes`
+/// has no alignment requirement and never panics on odd-length input —
+/// callers get `None` and fall through to the raw-copy fallback instead.
+fn widen_to_f32_panic_free(raw: &[u8], is_f16: bool) -> Option<Vec<f32>> {
+    if raw.len() % 2 != 0 {
+        return None;
+    }
+    Some(
+        raw.chunks_exact(2)
+            .map(|c| {
+                let bits = u16::from_le_bytes([c[0], c[1]]);
+                if is_f16 {
+                    half::f16::from_bits(bits).to_f32()
+                } else {
+                    f32::from_bits((bits as u32) << 16)
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Requantize a BF16 or F16 byte buffer to Q8_0 block bytes. Returns `None`
+/// if `raw` can't be widened (odd length) — the caller falls through to the
+/// raw-copy fallback (with the existing once-warning) rather than the fetch
+/// panicking or silently truncating a partial trailing block.
+fn requant_bf16_to_q8_0(raw: &[u8], is_f16: bool) -> Option<Vec<u8>> {
     use crate::tensor::quant::{quantize_q8_0, BlockQ8_0};
 
-    let f32s: Vec<f32> = if is_f16 {
-        crate::safetensors::reader::f16_to_f32(raw)
-    } else {
-        crate::safetensors::reader::bf16_to_f32(raw)
-    };
+    let f32s = widen_to_f32_panic_free(raw, is_f16)?;
     let mut out = Vec::with_capacity((f32s.len() / 32) * std::mem::size_of::<BlockQ8_0>());
     for block in f32s.chunks_exact(32) {
         let arr: &[f32; 32] = block.try_into().unwrap();
         let q = quantize_q8_0(arr);
         out.extend_from_slice(bytemuck::bytes_of(&q));
     }
-    out
+    Some(out)
 }
 
 /// Retained, mmap-backed weight file. Lives in an Arc for the model's
@@ -462,15 +486,20 @@ impl ExpertStore {
 
     /// Best-effort requant dispatch for `materialize_owned`: returns the
     /// bytes to cache and the dtype to tag the tensor with. Raw copy (with
-    /// the tensor's own dtype) unless requant is enabled and the tensor
-    /// qualifies (BF16/F16, numel % 32 == 0, numel > 0).
+    /// the tensor's own dtype) unless requant is enabled, the tensor
+    /// qualifies (BF16/F16, numel % 32 == 0, numel > 0), AND the decode
+    /// actually succeeds (`widen_to_f32_panic_free` can still return `None`
+    /// for a byte length that doesn't match `numel`, e.g. odd-length data —
+    /// that also falls through to the raw-copy warning path below).
     fn maybe_requant(&self, ts: &TensorSpec, bytes: &[u8]) -> (Vec<u8>, DType) {
         if self.config.requant == Some(RequantMode::Q8_0) {
             let numel: usize = ts.shape.iter().product();
             let is_f16 = ts.dtype == DType::F16;
             let is_bf16 = ts.dtype == DType::BF16;
             if (is_f16 || is_bf16) && numel > 0 && numel % 32 == 0 {
-                return (requant_bf16_to_q8_0(bytes, is_f16), DType::Q8_0);
+                if let Some(q) = requant_bf16_to_q8_0(bytes, is_f16) {
+                    return (q, DType::Q8_0);
+                }
             }
             if REQUANT_FALLBACK_WARNED
                 .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
@@ -975,4 +1004,44 @@ mod tests {
         store.register_layer(0, specs);
         assert!(store.validate_budget(2).unwrap_err().contains("requant"));
     }
+
+    // --- Fix 1(b): panic-free BF16/F16 decode ---------------------------
+
+    #[test]
+    fn widen_to_f32_panic_free_rejects_odd_length_without_panicking() {
+        // 3 bytes cannot be split into u16s; the old bytemuck::cast_slice
+        // path would panic here. The new decode must return None.
+        let odd = [0x80u8, 0x3F, 0x00];
+        assert!(widen_to_f32_panic_free(&odd, false).is_none());
+        assert!(widen_to_f32_panic_free(&odd, true).is_none());
+
+        // Even-length, unaligned-offset slice (simulated by slicing a
+        // larger buffer at an odd start) must decode correctly without
+        // panicking — chunks_exact(2)/from_le_bytes has no alignment
+        // requirement, unlike bytemuck::cast_slice::<u16>.
+        let mut buf = vec![0u8; 5];
+        buf[1] = 0x80;
+        buf[2] = 0x3F; // bf16 1.0 at an odd byte offset within buf
+        let unaligned = &buf[1..3];
+        let widened = widen_to_f32_panic_free(unaligned, false).unwrap();
+        assert_eq!(widened.len(), 1);
+        assert!((widened[0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn requant_bf16_to_q8_0_falls_through_on_odd_length() {
+        let odd = [0x00u8, 0x00, 0x80];
+        assert!(requant_bf16_to_q8_0(&odd, false).is_none());
+    }
+
+    // Note: an end-to-end "odd-length expert falls back to raw copy" test
+    // is not constructible with a valid on-disk fixture: `Tensor::new`
+    // itself enforces `bytes.len() == numel * dtype_size`, and BF16's
+    // element size (2) means `numel * 2` is always even for any real
+    // tensor — the only way `raw.len()` is odd is a corrupt spec, which
+    // (post Fix 1(a)/1(c)) can no longer arise from a real header, and
+    // which would fail equally in the raw-copy path's own `Tensor::new`
+    // call, not just requant. `widen_to_f32_panic_free` /
+    // `requant_bf16_to_q8_0`'s panic-free behavior is covered directly
+    // above instead, per the fix spec's fallback instruction.
 }
