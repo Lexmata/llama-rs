@@ -12,6 +12,34 @@ use crate::model::{
 
 use super::error::{ModelError, ModelResult};
 
+/// Some Hunyuan config.json fields (e.g. `moe_intermediate_size`) are
+/// stored as a per-layer array of uniform values instead of DeepSeek's
+/// plain scalar for the same field name. Accept either shape and collapse
+/// an array to its first element (Hunyuan's real configs are uniform
+/// across layers for these fields).
+fn deserialize_scalar_or_first_of_array<'de, D>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum ScalarOrArray {
+        Scalar(usize),
+        Array(Vec<usize>),
+    }
+
+    Ok(<Option<ScalarOrArray> as serde::Deserialize>::deserialize(deserializer)?.map(|v| match v {
+        ScalarOrArray::Scalar(n) => n,
+        ScalarOrArray::Array(arr) => {
+            // Empty arrays aren't expected in practice (real Hunyuan
+            // configs always have >= 1 layer); 0 is a safe, inert fallback.
+            arr.first().copied().unwrap_or(0)
+        }
+    }))
+}
+
 /// Parsed HuggingFace config.json
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct HfConfig {
@@ -133,13 +161,16 @@ pub struct HfConfig {
     // DeepSeek-style MoE.
     // ---------------------------------------------------------------------
     /// Per-expert FFN intermediate dimension (DeepSeek V2-Lite: 1408, Kimi K2: 2048).
-    #[serde(default)]
+    /// Hunyuan stores this as a per-layer array of a uniform value instead
+    /// of a scalar — accept either shape.
+    #[serde(default, deserialize_with = "deserialize_scalar_or_first_of_array")]
     pub moe_intermediate_size: Option<usize>,
     /// Number of routed experts (V2-Lite: 64, Kimi K2: 384).
     #[serde(default)]
     pub n_routed_experts: Option<usize>,
-    /// Number of shared experts (V2-Lite: 2, Kimi K2: 1).
-    #[serde(default)]
+    /// Number of shared experts (V2-Lite: 2, Kimi K2: 1). Hy3's config.json
+    /// spells this `num_shared_experts` instead.
+    #[serde(default, alias = "num_shared_experts")]
     pub n_shared_experts: Option<usize>,
     /// Top-k experts per token (V2-Lite: 6, Kimi K2: 8).
     #[serde(default)]
@@ -151,7 +182,8 @@ pub struct HfConfig {
     #[serde(default)]
     pub moe_layer_freq: Option<usize>,
     /// Output scale on routed-expert sum (V2-Lite: 1.0, Kimi K2: 2.827).
-    #[serde(default)]
+    /// Hy3's config.json spells this `router_scaling_factor` instead.
+    #[serde(default, alias = "router_scaling_factor")]
     pub routed_scaling_factor: Option<f32>,
     /// DeepSeek V3 MTP head count.
     pub num_nextn_predict_layers: Option<usize>,
@@ -161,8 +193,9 @@ pub struct HfConfig {
     /// "greedy", "group_limited_greedy", or "noaux_tc".
     #[serde(default)]
     pub topk_method: Option<String>,
-    /// Renormalize the chosen top-k weights to sum to 1.
-    #[serde(default)]
+    /// Renormalize the chosen top-k weights to sum to 1. Hy3's config.json
+    /// spells this `route_norm` instead.
+    #[serde(default, alias = "route_norm")]
     pub norm_topk_prob: Option<bool>,
     /// Number of routing groups.
     #[serde(default)]
@@ -170,6 +203,46 @@ pub struct HfConfig {
     /// Top-k groups under group-limited routing.
     #[serde(default)]
     pub topk_group: Option<usize>,
+
+    /// Hunyuan-v1-MoE: total number of routed experts (plain scalar, unlike
+    /// DeepSeek's `n_routed_experts`).
+    #[serde(default)]
+    pub num_experts: Option<usize>,
+    /// Hunyuan-v1-MoE: top-k routed experts per token, per-layer array of a
+    /// uniform value in real configs (DeepSeek's analogous field is the
+    /// scalar `num_experts_per_tok`).
+    #[serde(default)]
+    pub moe_topk: Option<Vec<usize>>,
+    /// Hunyuan-v1-MoE: number of shared experts, per-layer array of a
+    /// uniform value in real configs (DeepSeek's analogous field is the
+    /// scalar `n_shared_experts`).
+    #[serde(default)]
+    pub num_shared_expert: Option<Vec<usize>>,
+    /// Hunyuan-v1-MoE: number of leading dense layers before MoE starts
+    /// (DeepSeek's analogous field is `first_k_dense_replace`).
+    #[serde(default)]
+    pub moe_layer_num_skipped: Option<usize>,
+
+    /// Hy3: whether the MoE router uses sigmoid scoring (DeepSeek infers
+    /// this from a `scoring_func` string field instead; Hy3 uses a bool).
+    #[serde(default)]
+    pub moe_router_use_sigmoid: Option<bool>,
+    /// Hy3: whether the MoE router has an aux-loss-free expert-routing bias
+    /// (DeepSeek infers this from a `topk_method` string field instead;
+    /// Hy3 uses a bool).
+    #[serde(default)]
+    pub moe_router_enable_expert_bias: Option<bool>,
+
+    /// Hunyuan CLA: number of layers per KV-owning group (e.g. 2 = every
+    /// other layer owns its KV; the rest reuse it).
+    #[serde(default)]
+    pub cla_share_factor: Option<usize>,
+    /// Hunyuan CLA: whether cross-layer KV sharing is actually active.
+    /// `cla_share_factor` may be present in config.json even when this is
+    /// `false` (e.g. tencent/Hunyuan-7B-Instruct has both `cla_share_factor:
+    /// 2` and `use_cla: false`) — CLA only applies when this is `true`.
+    #[serde(default)]
+    pub use_cla: Option<bool>,
 }
 
 /// RoPE scaling configuration from config.json
@@ -198,6 +271,10 @@ pub struct RopeScalingConfig {
     /// `max_position_embeddings` when absent).
     #[serde(default)]
     pub original_max_position_embeddings: Option<usize>,
+    /// NTK-alpha scaling factor (Hunyuan `dynamic` rope_scaling.alpha).
+    /// Distinct from YaRN's `factor` — this rescales the RoPE base directly.
+    #[serde(default)]
+    pub alpha: Option<f32>,
 }
 
 impl HfConfig {
@@ -305,6 +382,18 @@ impl HfConfig {
                     }
                 }
             }
+
+            // Hy3: rope_parameters is a FLAT object (not the Gemma 4
+            // sliding/full split above): { "rope_theta": 11158840.0,
+            // "rope_type": "default" }. Only fires if the top-level
+            // rope_theta field (and the Gemma 4 nested form above) didn't
+            // already set it.
+            if config.rope_theta.is_none()
+                && let Some(rp) = obj.get("rope_parameters").and_then(|v| v.as_object())
+                && let Some(theta) = rp.get("rope_theta").and_then(|v| v.as_f64())
+            {
+                config.rope_theta = Some(theta as f32);
+            }
         }
 
         Ok(config)
@@ -336,6 +425,9 @@ impl HfConfig {
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
             Some("gemma") => Architecture::Gemma,
+            Some("hunyuan_v1_dense") => Architecture::HunyuanDense,
+            Some("hunyuan_v1_moe") => Architecture::HunyuanMoe,
+            Some("hy_v3") => Architecture::Hy3,
             _ => Architecture::Unknown,
         }
     }
@@ -368,7 +460,7 @@ impl HfConfig {
             _ => RopeType::Normal,
         };
 
-        let freq_base = self.rope_theta.unwrap_or(10000.0);
+        let mut freq_base = self.rope_theta.unwrap_or(10000.0);
         let rope_factor = self
             .rope_scaling
             .as_ref()
@@ -431,6 +523,14 @@ impl HfConfig {
             }
             _ => rope_factor,
         };
+
+        // Hunyuan NTK-alpha RoPE rescale (v1 dense/MoE only).
+        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
+            let alpha = self.rope_scaling.as_ref().and_then(|s| s.alpha).unwrap_or(1.0);
+            if alpha != 1.0 {
+                freq_base = super::config::hunyuan_ntk_alpha_freq_base(freq_base, alpha, head_dim);
+            }
+        }
 
         let rope_config = RopeConfig {
             freq_base,
@@ -545,6 +645,21 @@ impl HfConfig {
             }
         }
 
+        // Hunyuan CLA: cross-layer KV sharing (v1 dense/MoE only). Gated on
+        // `use_cla` explicitly — `cla_share_factor` may be present even when
+        // CLA is inactive (e.g. the real Hunyuan-7B-Instruct config has both
+        // `cla_share_factor: 2` and `use_cla: false`).
+        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe)
+            && self.use_cla == Some(true)
+            && let Some(cla_share_factor) = self.cla_share_factor
+            && cla_share_factor > 1
+        {
+            config.kv_source_layer = Some(ModelConfig::build_cla_kv_source_mapping(
+                config.num_layers,
+                cla_share_factor,
+            ));
+        }
+
         // DeepSeek V2/V3 / Kimi K2 — wire MLA dims and DeepSeek-style MoE.
         if architecture.uses_mla() {
             let qk_nope = self.qk_nope_head_dim.unwrap_or(0);
@@ -603,6 +718,87 @@ impl HfConfig {
                     topk_group: self.topk_group.unwrap_or(1),
                 };
             }
+        }
+
+        // Hunyuan-v1-MoE: softmax-gated MoE, no bias, no expert grouping.
+        // Field names/shapes differ from DeepSeek's (see HfConfig field
+        // docs) even though the underlying DeepSeekMoeConfig shape is the
+        // same gating math.
+        if matches!(architecture, Architecture::HunyuanMoe)
+            && let Some(num_experts) = self.num_experts
+            && num_experts > 0
+        {
+            config.num_experts = num_experts;
+            config.num_experts_per_token = self
+                .moe_topk
+                .as_ref()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(config.num_experts_per_token);
+            if let Some(expert_intermediate) = self.moe_intermediate_size {
+                config.expert_intermediate_size = expert_intermediate;
+            }
+
+            config.deepseek_moe = DeepSeekMoeConfig {
+                n_shared_experts: self
+                    .num_shared_expert
+                    .as_ref()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0),
+                first_k_dense_replace: self.moe_layer_num_skipped.unwrap_or(0),
+                moe_layer_freq: 1,
+                routed_scaling_factor: self.routed_scaling_factor.unwrap_or(1.0),
+                scoring_func: ScoringFunc::Softmax,
+                topk_method: TopkMethod::Greedy,
+                // Unlike DeepSeek's block above (which defaults to false),
+                // Hunyuan's real config.json omits norm_topk_prob and
+                // expects true — do not collapse these two defaults if
+                // this block is ever merged/refactored with DeepSeek's.
+                norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
+                n_group: 1,
+                topk_group: 1,
+            };
+        }
+
+        // Hy3: sigmoid-gated MoE with an aux-loss-free expert-routing bias
+        // (NoauxTc). Unlike Hunyuan-v1-MoE, scoring_func/topk_method come
+        // from booleans (moe_router_use_sigmoid/moe_router_enable_expert_bias)
+        // rather than being hardcoded, since Hy3's config.json could in
+        // principle express either — though in practice both are always
+        // true for this architecture.
+        if matches!(architecture, Architecture::Hy3)
+            && let Some(num_experts) = self.num_experts
+            && num_experts > 0
+        {
+            config.num_experts = num_experts;
+            config.num_experts_per_token = self
+                .num_experts_per_tok
+                .unwrap_or(config.num_experts_per_token);
+            if let Some(expert_intermediate) = self.moe_intermediate_size {
+                config.expert_intermediate_size = expert_intermediate;
+            }
+
+            let scoring_func = if self.moe_router_use_sigmoid.unwrap_or(true) {
+                ScoringFunc::Sigmoid
+            } else {
+                ScoringFunc::Softmax
+            };
+            let topk_method = if self.moe_router_enable_expert_bias.unwrap_or(true) {
+                TopkMethod::NoauxTc
+            } else {
+                TopkMethod::Greedy
+            };
+
+            config.deepseek_moe = DeepSeekMoeConfig {
+                n_shared_experts: self.n_shared_experts.unwrap_or(0),
+                first_k_dense_replace: self.first_k_dense_replace.unwrap_or(0),
+                moe_layer_freq: 1,
+                routed_scaling_factor: self.routed_scaling_factor.unwrap_or(1.0),
+                scoring_func,
+                topk_method,
+                norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
+                n_group: 1,
+                topk_group: 1,
+            };
         }
 
         Ok(config)
@@ -781,6 +977,165 @@ mod tests {
         }
     }"#;
 
+    /// Trimmed real tencent/Hunyuan-7B-Instruct config.json.
+    const HUNYUAN_7B_DENSE_CONFIG: &str = r#"{
+        "architectures": ["HunYuanDenseV1ForCausalLM"],
+        "model_type": "hunyuan_v1_dense",
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "attention_head_dim": 128,
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 10000.0,
+        "vocab_size": 128167,
+        "tie_word_embeddings": true,
+        "use_qk_norm": true,
+        "use_cla": true,
+        "cla_share_factor": 2,
+        "rope_scaling": {
+            "type": "dynamic",
+            "alpha": 1000.0,
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 1.0,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0
+        }
+    }"#;
+
+    #[test]
+    fn hunyuan_7b_dense_detects_architecture_and_config() {
+        let config = HfConfig::from_json(HUNYUAN_7B_DENSE_CONFIG).unwrap();
+        assert_eq!(config.architecture(), Architecture::HunyuanDense);
+
+        let model_config = config.to_model_config().unwrap();
+        assert_eq!(model_config.hidden_size, 4096);
+        assert_eq!(model_config.num_layers, 32);
+        assert_eq!(model_config.num_heads, 32);
+        assert_eq!(model_config.num_kv_heads, 8);
+        assert_eq!(model_config.tie_word_embeddings, true);
+
+        // NTK-alpha: base = 10000 * 1000^(128/126), rescaled since alpha != 1.0.
+        let expected_base = 10000.0_f32 * 1000.0_f32.powf(128.0 / 126.0);
+        assert!(
+            (model_config.rope_config.freq_base - expected_base).abs() < 1.0,
+            "got {}, expected {}",
+            model_config.rope_config.freq_base,
+            expected_base
+        );
+
+        // CLA: cla_share_factor=2 over 32 layers -> even layers own, odd layers share.
+        let kv_source = model_config.kv_source_layer.expect("CLA mapping must be set");
+        assert_eq!(kv_source[0], 0);
+        assert_eq!(kv_source[1], 0);
+        assert_eq!(kv_source[2], 2);
+        assert_eq!(kv_source[3], 2);
+    }
+
+    /// Real tencent/Hunyuan-7B-Instruct has cla_share_factor present but
+    /// use_cla explicitly false — CLA must NOT activate in this case.
+    const HUNYUAN_7B_DENSE_CONFIG_CLA_INACTIVE: &str = r#"{
+        "architectures": ["HunYuanDenseV1ForCausalLM"],
+        "model_type": "hunyuan_v1_dense",
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "attention_head_dim": 128,
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 10000.0,
+        "vocab_size": 128167,
+        "tie_word_embeddings": true,
+        "use_qk_norm": true,
+        "use_cla": false,
+        "cla_share_factor": 2
+    }"#;
+
+    #[test]
+    fn hunyuan_7b_dense_cla_inactive_when_use_cla_false() {
+        let config = HfConfig::from_json(HUNYUAN_7B_DENSE_CONFIG_CLA_INACTIVE).unwrap();
+        let model_config = config.to_model_config().unwrap();
+        assert!(
+            model_config.kv_source_layer.is_none(),
+            "CLA must not activate when use_cla is false, even if cla_share_factor is present"
+        );
+    }
+
+    /// Trimmed real tencent/Hunyuan-A13B-Instruct config.json. Uniform
+    /// per-layer arrays (moe_topk, num_shared_expert, moe_intermediate_size)
+    /// collapse to their single repeated value in the real file.
+    const HUNYUAN_A13B_MOE_CONFIG: &str = r#"{
+        "architectures": ["HunYuanMoEV1ForCausalLM"],
+        "model_type": "hunyuan_v1_moe",
+        "hidden_size": 4096,
+        "intermediate_size": 3072,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 10000.0,
+        "vocab_size": 128167,
+        "tie_word_embeddings": true,
+        "use_qk_norm": true,
+        "use_cla": false,
+        "cla_share_factor": 2,
+        "num_experts": 64,
+        "moe_topk": [8, 8, 8, 8],
+        "num_shared_expert": [1, 1, 1, 1],
+        "moe_intermediate_size": [3072, 3072, 3072, 3072],
+        "moe_layer_num_skipped": 0,
+        "norm_topk_prob": true,
+        "routed_scaling_factor": 1.0,
+        "rope_scaling": {
+            "type": "dynamic",
+            "alpha": 1000.0,
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 1.0,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0
+        }
+    }"#;
+
+    #[test]
+    fn hunyuan_a13b_moe_detects_architecture_and_config() {
+        let config = HfConfig::from_json(HUNYUAN_A13B_MOE_CONFIG).unwrap();
+        assert_eq!(config.architecture(), Architecture::HunyuanMoe);
+
+        let model_config = config.to_model_config().unwrap();
+        assert_eq!(model_config.num_experts, 64);
+        assert_eq!(model_config.num_experts_per_token, 8);
+        assert_eq!(model_config.expert_intermediate_size, 3072);
+        assert_eq!(model_config.deepseek_moe.n_shared_experts, 1);
+        assert_eq!(model_config.deepseek_moe.first_k_dense_replace, 0);
+        assert_eq!(model_config.deepseek_moe.scoring_func, ScoringFunc::Softmax);
+        assert_eq!(model_config.deepseek_moe.topk_method, TopkMethod::Greedy);
+        assert!(model_config.deepseek_moe.norm_topk_prob);
+        assert_eq!(model_config.deepseek_moe.routed_scaling_factor, 1.0);
+        assert_eq!(model_config.deepseek_moe.n_group, 1);
+        assert_eq!(model_config.deepseek_moe.topk_group, 1);
+
+        // CLA still inactive (use_cla: false), same as the Phase 1 fix.
+        assert!(model_config.kv_source_layer.is_none());
+    }
+
+    #[test]
+    fn hunyuan_moe_intermediate_size_accepts_scalar_or_array() {
+        let array_json = r#"{"model_type": "hunyuan_v1_moe", "moe_intermediate_size": [512, 512]}"#;
+        let config = HfConfig::from_json(array_json).unwrap();
+        assert_eq!(config.moe_intermediate_size, Some(512));
+
+        let scalar_json = r#"{"model_type": "deepseek_v2", "moe_intermediate_size": 1408}"#;
+        let config = HfConfig::from_json(scalar_json).unwrap();
+        assert_eq!(config.moe_intermediate_size, Some(1408));
+    }
+
     /// Trimmed Kimi K2.5 wrapper — outer model_type is `kimi_k25`, the actual
     /// transformer config sits under `text_config` with model_type `kimi_k2`.
     /// `from_json` flattens text_config; we keep the outer `model_type`
@@ -914,5 +1269,75 @@ mod tests {
         assert_eq!(cfg.deepseek_moe.scoring_func, ScoringFunc::Sigmoid);
         assert_eq!(cfg.deepseek_moe.topk_method, TopkMethod::NoauxTc);
         assert!(cfg.deepseek_moe.norm_topk_prob);
+    }
+
+    /// Trimmed real tencent/Hy3/config.json (confirmed against the actual
+    /// released file during Phase 3 design revision — not a guess).
+    const HY3_CONFIG: &str = r#"{
+        "architectures": ["HYV3ForCausalLM"],
+        "model_type": "hy_v3",
+        "hidden_size": 4096,
+        "intermediate_size": 13312,
+        "moe_intermediate_size": 1536,
+        "num_hidden_layers": 80,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "max_position_embeddings": 262144,
+        "rms_norm_eps": 1e-05,
+        "vocab_size": 120832,
+        "tie_word_embeddings": false,
+        "first_k_dense_replace": 1,
+        "num_experts": 192,
+        "num_experts_per_tok": 8,
+        "num_shared_experts": 1,
+        "moe_router_enable_expert_bias": true,
+        "moe_router_use_sigmoid": true,
+        "route_norm": true,
+        "router_scaling_factor": 2.826,
+        "rope_parameters": {
+            "rope_theta": 11158840.0,
+            "rope_type": "default"
+        }
+    }"#;
+
+    #[test]
+    fn hy3_detects_architecture_and_config() {
+        let config = HfConfig::from_json(HY3_CONFIG).unwrap();
+        assert_eq!(config.architecture(), Architecture::Hy3);
+
+        let model_config = config.to_model_config().unwrap();
+        assert_eq!(model_config.num_experts, 192);
+        assert_eq!(model_config.num_experts_per_token, 8);
+        assert_eq!(model_config.expert_intermediate_size, 1536);
+        assert_eq!(model_config.deepseek_moe.n_shared_experts, 1);
+        assert_eq!(model_config.deepseek_moe.first_k_dense_replace, 1);
+        assert_eq!(model_config.deepseek_moe.scoring_func, ScoringFunc::Sigmoid);
+        assert_eq!(model_config.deepseek_moe.topk_method, TopkMethod::NoauxTc);
+        assert!(model_config.deepseek_moe.norm_topk_prob);
+        assert_eq!(model_config.deepseek_moe.routed_scaling_factor, 2.826);
+        assert_eq!(model_config.deepseek_moe.n_group, 1);
+        assert_eq!(model_config.deepseek_moe.topk_group, 1);
+
+        // rope_theta is nested under rope_parameters for Hy3, not top-level.
+        assert_eq!(model_config.rope_config.freq_base, 11158840.0);
+
+        // No CLA field exists for Hy3 at all — must stay inactive.
+        assert!(model_config.kv_source_layer.is_none());
+    }
+
+    #[test]
+    fn hy3_field_aliases_accept_renamed_deepseek_shaped_keys() {
+        let json = r#"{
+            "model_type": "hy_v3",
+            "num_experts": 4,
+            "num_shared_experts": 2,
+            "router_scaling_factor": 1.5,
+            "route_norm": false
+        }"#;
+        let config = HfConfig::from_json(json).unwrap();
+        assert_eq!(config.n_shared_experts, Some(2));
+        assert_eq!(config.routed_scaling_factor, Some(1.5));
+        assert_eq!(config.norm_topk_prob, Some(false));
     }
 }

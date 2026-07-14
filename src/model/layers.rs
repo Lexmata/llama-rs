@@ -306,6 +306,9 @@ pub struct Attention {
     pub q_norm: Option<RMSNorm>,
     /// Optional per-head K normalization (Qwen3)
     pub k_norm: Option<RMSNorm>,
+    /// Whether QK normalization is applied AFTER RoPE instead of before
+    /// (Hunyuan). Qwen3-style QK-norm (the default) applies it before RoPE.
+    pub qk_norm_after_rope: bool,
     /// Attention logit softcap (Gemma2: 50.0, 0.0 = disabled)
     pub attn_logit_softcap: f32,
     /// If true, partial RoPE applies to the LAST rope_dims per head [nope|rope].
@@ -365,6 +368,7 @@ impl Attention {
             has_attention_gate: false,
             q_norm: None,
             k_norm: None,
+            qk_norm_after_rope: false,
             attn_logit_softcap: 0.0,
             rope_partial_at_end: false,
             sliding_window: 0,
@@ -406,6 +410,7 @@ impl Attention {
             has_attention_gate,
             q_norm: None,
             k_norm: None,
+            qk_norm_after_rope: false,
             attn_logit_softcap: 0.0,
             rope_partial_at_end: false,
             sliding_window: 0,
@@ -427,6 +432,12 @@ impl Attention {
     pub fn set_qk_norms(&mut self, q_norm: RMSNorm, k_norm: RMSNorm) {
         self.q_norm = Some(q_norm);
         self.k_norm = Some(k_norm);
+    }
+
+    /// Set whether QK normalization is applied after RoPE instead of before
+    /// (Hunyuan; default is before-RoPE, used by Qwen3).
+    pub fn set_qk_norm_after_rope(&mut self, after_rope: bool) {
+        self.qk_norm_after_rope = after_rope;
     }
 
     /// Set attention logit softcap (Gemma2: 50.0, 0.0 = disabled)
@@ -517,38 +528,10 @@ impl Attention {
         let mut k_reshaped = k.reshape(vec![self.num_kv_heads, 1, kl])?;
         let mut v_reshaped = v.reshape(vec![self.num_kv_heads, 1, vl])?;
 
-        // Per-head QK normalization before RoPE
-        if let Some(ref q_norm) = self.q_norm {
-            let q_data = q_reshaped.as_f32()?.to_vec();
-            let q_out = q_reshaped.as_f32_mut()?;
-            let norm_w = q_norm.weight.as_f32()?;
-            let norm_dim = norm_w.len();
-            for h in 0..self.num_heads {
-                let offset = h * kl;
-                let head_slice = &q_data[offset..offset + kl];
-                let ss: f32 =
-                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
-                let rms = (ss + q_norm.eps).sqrt();
-                for d in 0..norm_dim.min(kl) {
-                    q_out[offset + d] = head_slice[d] / rms * norm_w[d];
-                }
-            }
-        }
-        if !skip_kv && let Some(ref k_norm) = self.k_norm {
-            let k_data = k_reshaped.as_f32()?.to_vec();
-            let k_out = k_reshaped.as_f32_mut()?;
-            let norm_w = k_norm.weight.as_f32()?;
-            let norm_dim = norm_w.len();
-            for h in 0..self.num_kv_heads {
-                let offset = h * kl;
-                let head_slice = &k_data[offset..offset + kl];
-                let ss: f32 =
-                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
-                let rms = (ss + k_norm.eps).sqrt();
-                for d in 0..norm_dim.min(kl) {
-                    k_out[offset + d] = head_slice[d] / rms * norm_w[d];
-                }
-            }
+        // Per-head QK normalization — applied before RoPE (Qwen3) unless
+        // qk_norm_after_rope is set (Hunyuan applies it after).
+        if !self.qk_norm_after_rope {
+            self.apply_qk_norm(&mut q_reshaped, &mut k_reshaped, skip_kv)?;
         }
 
         // V normalization: raw RMS norm without learned weights (Gemma 4)
@@ -715,6 +698,10 @@ impl Attention {
             )?;
         }
 
+        if self.qk_norm_after_rope {
+            self.apply_qk_norm(&mut q_reshaped, &mut k_reshaped, skip_kv)?;
+        }
+
         let max_seq_len = k_cache.shape()[1];
         let num_kv_heads = self.num_kv_heads;
 
@@ -848,6 +835,50 @@ impl Attention {
         Ok(out)
     }
 
+    /// Apply per-head Q/K RMSNorm in place. Called either before or after
+    /// RoPE depending on `qk_norm_after_rope`.
+    fn apply_qk_norm(
+        &self,
+        q_reshaped: &mut Tensor,
+        k_reshaped: &mut Tensor,
+        skip_kv: bool,
+    ) -> ModelResult<()> {
+        let kl = self.key_length;
+        if let Some(ref q_norm) = self.q_norm {
+            let q_data = q_reshaped.as_f32()?.to_vec();
+            let q_out = q_reshaped.as_f32_mut()?;
+            let norm_w = q_norm.weight.as_f32()?;
+            let norm_dim = norm_w.len();
+            for h in 0..self.num_heads {
+                let offset = h * kl;
+                let head_slice = &q_data[offset..offset + kl];
+                let ss: f32 =
+                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
+                let rms = (ss + q_norm.eps).sqrt();
+                for d in 0..norm_dim.min(kl) {
+                    q_out[offset + d] = head_slice[d] / rms * norm_w[d];
+                }
+            }
+        }
+        if !skip_kv && let Some(ref k_norm) = self.k_norm {
+            let k_data = k_reshaped.as_f32()?.to_vec();
+            let k_out = k_reshaped.as_f32_mut()?;
+            let norm_w = k_norm.weight.as_f32()?;
+            let norm_dim = norm_w.len();
+            for h in 0..self.num_kv_heads {
+                let offset = h * kl;
+                let head_slice = &k_data[offset..offset + kl];
+                let ss: f32 =
+                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
+                let rms = (ss + k_norm.eps).sqrt();
+                for d in 0..norm_dim.min(kl) {
+                    k_out[offset + d] = head_slice[d] / rms * norm_w[d];
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Forward pass with TurboQuant-compressed KV cache.
     ///
     /// Same Q/K/V projection and RoPE as standard `forward`, but stores K/V
@@ -913,38 +944,10 @@ impl Attention {
         let mut k_reshaped = k.reshape(vec![self.num_kv_heads, 1, kl])?;
         let v_reshaped = v.reshape(vec![self.num_kv_heads, 1, vl])?;
 
-        // Per-head QK normalization
-        if let Some(ref q_norm) = self.q_norm {
-            let q_data = q_reshaped.as_f32()?.to_vec();
-            let q_out = q_reshaped.as_f32_mut()?;
-            let norm_w = q_norm.weight.as_f32()?;
-            let norm_dim = norm_w.len();
-            for h in 0..self.num_heads {
-                let offset = h * kl;
-                let head_slice = &q_data[offset..offset + kl];
-                let ss: f32 =
-                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
-                let rms = (ss + q_norm.eps).sqrt();
-                for d in 0..norm_dim.min(kl) {
-                    q_out[offset + d] = head_slice[d] / rms * norm_w[d];
-                }
-            }
-        }
-        if let Some(ref k_norm) = self.k_norm {
-            let k_data = k_reshaped.as_f32()?.to_vec();
-            let k_out = k_reshaped.as_f32_mut()?;
-            let norm_w = k_norm.weight.as_f32()?;
-            let norm_dim = norm_w.len();
-            for h in 0..self.num_kv_heads {
-                let offset = h * kl;
-                let head_slice = &k_data[offset..offset + kl];
-                let ss: f32 =
-                    head_slice[..norm_dim].iter().map(|x| x * x).sum::<f32>() / norm_dim as f32;
-                let rms = (ss + k_norm.eps).sqrt();
-                for d in 0..norm_dim.min(kl) {
-                    k_out[offset + d] = head_slice[d] / rms * norm_w[d];
-                }
-            }
+        // Per-head QK normalization — applied before RoPE (Qwen3) unless
+        // qk_norm_after_rope is set (Hunyuan applies it after).
+        if !self.qk_norm_after_rope {
+            self.apply_qk_norm(&mut q_reshaped, &mut k_reshaped, false)?;
         }
 
         // RoPE
@@ -1006,6 +1009,10 @@ impl Attention {
                 freq_scale,
                 self.use_neox_rope,
             )?;
+        }
+
+        if self.qk_norm_after_rope {
+            self.apply_qk_norm(&mut q_reshaped, &mut k_reshaped, false)?;
         }
 
         // Write K/V to TurboQuant cache (compressed)
@@ -1181,6 +1188,10 @@ pub enum FfnLayer {
     NoGate(NoGateFeedForward),
     /// Mixture of Experts
     Moe(super::moe::MoeLayer),
+    /// Mixture of Experts with DeepSeek-style gating (softmax/sigmoid
+    /// scoring, optional expert-routing bias, routed_scaling_factor).
+    /// Used by Hunyuan-v1-MoE and Hy3, not just DeepSeek.
+    DeepSeekMoe(super::deepseek_moe::DeepSeekMoeLayer),
     /// No FFN (pure SSM layers like Mamba)
     Identity,
 }
@@ -1246,22 +1257,37 @@ impl TransformerLayer {
     pub fn ffn(&self) -> Option<&FeedForward> {
         match &self.ffn_layer {
             FfnLayer::Dense(ffn) => Some(ffn),
-            FfnLayer::NoGate(_) | FfnLayer::Moe(_) | FfnLayer::Identity => None,
+            FfnLayer::NoGate(_) | FfnLayer::Moe(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
+                None
+            }
         }
     }
 
     /// Get the MoE layer if this is not a dense or NoGate FFN layer
     pub fn moe(&self) -> Option<&super::moe::MoeLayer> {
         match &self.ffn_layer {
-            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => None,
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
+                None
+            }
             FfnLayer::Moe(moe) => Some(moe),
+        }
+    }
+
+    /// Get the DeepSeek-style MoE layer (Hunyuan-MoE, Hy3) if this is not a
+    /// dense, generic-MoE, or NoGate FFN layer
+    pub fn deepseek_moe(&self) -> Option<&super::deepseek_moe::DeepSeekMoeLayer> {
+        match &self.ffn_layer {
+            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => None,
+            FfnLayer::DeepSeekMoe(moe) => Some(moe),
         }
     }
 
     /// Get the NoGate FFN layer if this is not a dense or MoE layer
     pub fn no_gate_ffn(&self) -> Option<&NoGateFeedForward> {
         match &self.ffn_layer {
-            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::Identity => None,
+            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
+                None
+            }
             FfnLayer::NoGate(ffn) => Some(ffn),
         }
     }
@@ -1393,6 +1419,7 @@ impl TransformerLayer {
                     out
                 }
                 FfnLayer::Moe(moe) => moe.forward(&norm_out, backend)?,
+                FfnLayer::DeepSeekMoe(moe) => moe.forward(&norm_out, backend)?,
                 FfnLayer::Identity => unreachable!(),
             };
 
@@ -1444,6 +1471,7 @@ impl TransformerLayer {
                     out
                 }
                 FfnLayer::Moe(moe) => moe.forward(&ffn_norm_out, backend)?,
+                FfnLayer::DeepSeekMoe(moe) => moe.forward(&ffn_norm_out, backend)?,
                 FfnLayer::Identity => unreachable!(),
             };
 
@@ -1662,6 +1690,7 @@ impl TransformerLayer {
                     out
                 }
                 FfnLayer::Moe(moe) => moe.forward(&norm_out, backend)?,
+                FfnLayer::DeepSeekMoe(moe) => moe.forward(&norm_out, backend)?,
                 FfnLayer::Identity => unreachable!(),
             };
             {
@@ -1701,6 +1730,7 @@ impl TransformerLayer {
                     out
                 }
                 FfnLayer::Moe(moe) => moe.forward(&ffn_norm_out, backend)?,
+                FfnLayer::DeepSeekMoe(moe) => moe.forward(&ffn_norm_out, backend)?,
                 FfnLayer::Identity => unreachable!(),
             };
             if let Some(ref norm) = self.post_ffn_norm {
@@ -1744,5 +1774,254 @@ impl TransformerLayer {
 
             Ok(ffn_out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qk_norm_after_rope_differs_from_before_rope_with_nonuniform_weight() {
+        // head_dim=4 so RoPE has 2 rotation pairs. Non-uniform norm weight
+        // ([2.0, 1.0, 2.0, 1.0]) makes pre- vs post-RoPE norm application
+        // produce different results: RoPE mixes pairs (0,2) and (1,3) BEFORE
+        // the per-channel weight would be applied in the post-rope case, but
+        // the weight is applied to already-rotated components either way — the
+        // difference shows up because rotate_half pairs (i, i+d/2), and the
+        // weight is not the same at index i and i+d/2 here.
+        let head_dim = 4usize;
+        let num_heads = 1usize;
+        let num_kv_heads = 1usize;
+        let hidden = head_dim;
+
+        let make_attn = |after_rope: bool| {
+            let wq = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wk = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wv = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wo = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![head_dim, hidden]).unwrap(),
+                None,
+            ).unwrap();
+            let mut attn = Attention::with_rope_type(wq, wk, wv, wo, num_heads, num_kv_heads, head_dim, false);
+            let norm_w = Tensor::from_f32(&[2.0, 1.0, 2.0, 1.0], vec![head_dim]).unwrap();
+            let q_norm = RMSNorm::new(norm_w.clone(), 1e-6).unwrap();
+            let k_norm = RMSNorm::new(norm_w, 1e-6).unwrap();
+            attn.set_qk_norms(q_norm, k_norm);
+            attn.set_qk_norm_after_rope(after_rope);
+            attn
+        };
+
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![hidden]).unwrap();
+
+        let attn_before = make_attn(false);
+        let mut k_cache_before = Tensor::zeros(vec![num_kv_heads, 8, head_dim], DType::F32);
+        let mut v_cache_before = Tensor::zeros(vec![num_kv_heads, 8, head_dim], DType::F32);
+        let out_before = attn_before
+            .forward(&x, &mut k_cache_before, &mut v_cache_before, 2, 10000.0, 1.0, &backend, false)
+            .unwrap();
+
+        let attn_after = make_attn(true);
+        let mut k_cache_after = Tensor::zeros(vec![num_kv_heads, 8, head_dim], DType::F32);
+        let mut v_cache_after = Tensor::zeros(vec![num_kv_heads, 8, head_dim], DType::F32);
+        let out_after = attn_after
+            .forward(&x, &mut k_cache_after, &mut v_cache_after, 2, 10000.0, 1.0, &backend, false)
+            .unwrap();
+
+        let before_data = out_before.as_f32().unwrap();
+        let after_data = out_after.as_f32().unwrap();
+        assert_ne!(
+            before_data, after_data,
+            "qk_norm_after_rope=false and true must produce different output with a non-uniform norm weight"
+        );
+    }
+
+    #[test]
+    fn forward_turboquant_qk_norm_after_rope_differs_from_before_rope() {
+        // Mirrors qk_norm_after_rope_differs_from_before_rope_with_nonuniform_weight
+        // but exercises forward_turboquant (the TurboQuant-compressed KV-cache
+        // path) instead of forward (the plain f32 KV-cache path), proving the
+        // fix routes qk_norm_after_rope through apply_qk_norm() there too.
+        use super::super::kv_turboquant::TurboQuantKVCache;
+        use super::super::turboquant::TurboQuantConfig;
+
+        let head_dim = 4usize;
+        let num_heads = 1usize;
+        let num_kv_heads = 1usize;
+        let hidden = head_dim;
+
+        let make_attn = |after_rope: bool| {
+            let wq = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wk = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wv = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                None,
+            ).unwrap();
+            let wo = Linear::new(
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
+                                   0.0, 1.0, 0.0, 0.0,
+                                   0.0, 0.0, 1.0, 0.0,
+                                   0.0, 0.0, 0.0, 1.0], vec![head_dim, hidden]).unwrap(),
+                None,
+            ).unwrap();
+            let mut attn = Attention::with_rope_type(wq, wk, wv, wo, num_heads, num_kv_heads, head_dim, false);
+            let norm_w = Tensor::from_f32(&[2.0, 1.0, 2.0, 1.0], vec![head_dim]).unwrap();
+            let q_norm = RMSNorm::new(norm_w.clone(), 1e-6).unwrap();
+            let k_norm = RMSNorm::new(norm_w, 1e-6).unwrap();
+            attn.set_qk_norms(q_norm, k_norm);
+            attn.set_qk_norm_after_rope(after_rope);
+            attn
+        };
+
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![hidden]).unwrap();
+
+        // bits=3 (max supported), no QJL: highest-fidelity quantization
+        // available so the norm-before-vs-after-RoPE difference isn't washed
+        // out by compression error.
+        let tq_config = TurboQuantConfig {
+            bits: 3,
+            use_qjl: false,
+            dim: head_dim,
+        };
+
+        // Seed each cache with a prior (distinct) K/V entry so attention has
+        // more than one key to weigh — with only one cached key, softmax is
+        // trivially 1.0 and the output collapses to V regardless of Q/K,
+        // masking the very difference this test needs to detect.
+        let dummy_k = [0.3, -0.7, 0.9, -0.2];
+        let dummy_v = [5.0, -3.0, 2.0, 1.0];
+
+        let attn_before = make_attn(false);
+        let mut tq_cache_before =
+            TurboQuantKVCache::new(1, num_kv_heads, 8, head_dim, tq_config.clone());
+        tq_cache_before.write_kv(0, &dummy_k, &dummy_v);
+        let out_before = attn_before
+            .forward_turboquant(&x, &mut tq_cache_before, 0, 2, 10000.0, 1.0, &backend)
+            .unwrap();
+
+        let attn_after = make_attn(true);
+        let mut tq_cache_after =
+            TurboQuantKVCache::new(1, num_kv_heads, 8, head_dim, tq_config);
+        tq_cache_after.write_kv(0, &dummy_k, &dummy_v);
+        let out_after = attn_after
+            .forward_turboquant(&x, &mut tq_cache_after, 0, 2, 10000.0, 1.0, &backend)
+            .unwrap();
+
+        let before_data = out_before.as_f32().unwrap();
+        let after_data = out_after.as_f32().unwrap();
+        assert_ne!(
+            before_data, after_data,
+            "forward_turboquant: qk_norm_after_rope=false and true must produce different output with a non-uniform norm weight"
+        );
+    }
+
+    #[test]
+    fn ffn_layer_deepseek_moe_variant_routes_through_forward() {
+        use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
+        use crate::model::deepseek_moe::DeepSeekMoeLayer;
+        use crate::model::moe::MoeExpert;
+
+        let hidden = 4usize;
+        let num_experts = 2usize;
+
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        let router_weight = Tensor::from_f32(
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            vec![num_experts, hidden],
+        )
+        .unwrap();
+        let experts: Vec<MoeExpert> = (0..num_experts)
+            .map(|_| MoeExpert::new(hidden, hidden))
+            .collect();
+        let moe = DeepSeekMoeLayer::new(cfg, hidden, num_experts, 1, router_weight, None, experts, vec![])
+            .unwrap();
+
+        let attn_norm = NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![4]).unwrap(), 1e-5).unwrap(),
+        );
+        let ffn_norm = NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![4]).unwrap(), 1e-5).unwrap(),
+        );
+        let wq = Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        let wk = Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        let wv = Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        let wo = Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        let attn = Attention::new(wq, wk, wv, wo, 1, 1, 4);
+
+        let layer = TransformerLayer {
+            attn_norm,
+            attn_layer: AttentionLayer::FullAttention(attn),
+            post_attn_norm: None,
+            ffn_norm,
+            ffn_layer: FfnLayer::DeepSeekMoe(moe),
+            post_ffn_norm: None,
+            layer_idx: 0,
+            use_parallel_residual: false,
+            rope_freq_base_override: 0.0,
+            plie_inp_gate: None,
+            plie_proj: None,
+            plie_post_norm: None,
+            layer_output_scale: None,
+        };
+
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let mut k_cache = Tensor::zeros(vec![1, 8, 4], DType::F32);
+        let mut v_cache = Tensor::zeros(vec![1, 8, 4], DType::F32);
+        let x = Tensor::from_f32(&[1.0, 0.5, -0.5, 0.25], vec![4]).unwrap();
+
+        let out = layer
+            .forward(&x, &mut k_cache, &mut v_cache, 0, 10000.0, 1.0, &backend, None, None, false)
+            .unwrap();
+
+        assert_eq!(out.shape(), &[4]);
     }
 }
