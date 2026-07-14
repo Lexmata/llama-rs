@@ -292,7 +292,11 @@ pub fn upload_deepseek_weights(
                 up_linear(&mut up, &ffn.w_down)?;
             }
             crate::model::deepseek::DeepSeekFfn::Moe(moe) => {
-                for e in &moe.routed_experts {
+                let routed = moe.routed_experts.as_resident().expect(
+                    "CUDA DeepSeek MoE weight upload requires resident experts \
+                     (streaming not yet supported on this path)",
+                );
+                for e in routed {
                     up(&e.gate_proj)?;
                     up(&e.up_proj)?;
                     up(&e.down_proj)?;

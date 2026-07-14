@@ -245,7 +245,12 @@ impl MetalGpuInference {
         let expert_intermediate = layers
             .iter()
             .find_map(|l| l.moe())
-            .and_then(|m| m.experts.first().map(|e| e.gate_proj.shape()[1]))
+            .and_then(|m| {
+                m.experts
+                    .as_resident()
+                    .and_then(|v| v.first())
+                    .map(|e| e.gate_proj.shape()[1])
+            })
             .unwrap_or(model_config.intermediate_size);
 
         let config = InferenceConfig {
@@ -831,7 +836,11 @@ impl MetalGpuInference {
 
         for (sel_idx, &expert_idx) in top_indices.iter().enumerate() {
             let weight = routing_weights[sel_idx];
-            let expert = &moe.experts[expert_idx];
+            let expert = &moe
+                .experts
+                .as_resident()
+                .expect("Metal MoE path requires resident experts (streaming not yet supported)")
+                [expert_idx];
 
             let gate_name = format!("{}.ffn_experts.{}.gate.weight", prefix, expert_idx);
             let up_name = format!("{}.ffn_experts.{}.up.weight", prefix, expert_idx);

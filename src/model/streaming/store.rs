@@ -1,0 +1,792 @@
+//! ExpertStore: budget-accounted expert cache over a retained mmap (spec §1).
+
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, RwLock};
+
+use rayon::prelude::*;
+
+use crate::gguf::GgufFile;
+use crate::model::moe::MoeExpert;
+use crate::tensor::{Tensor, TensorStorage};
+
+use super::config::{CacheMode, StreamingConfig};
+use super::spec::{ExpertSpec, TensorSpec};
+
+/// Retained, mmap-backed weight file. Lives in an Arc for the model's
+/// lifetime — the single lifetime change streaming makes (spec §1).
+#[derive(Debug)]
+pub enum WeightSource {
+    Gguf(Arc<GgufFile>),
+    // SafeTensors variant arrives in phase 2.
+}
+
+impl WeightSource {
+    pub fn bytes(&self, spec: &TensorSpec) -> Result<&[u8], String> {
+        match self {
+            Self::Gguf(f) => f
+                .tensor_slice(spec.shard, spec.offset, spec.len)
+                .ok_or_else(|| format!("tensor bytes out of range for {}", spec.name)),
+        }
+    }
+}
+
+/// One routed expert, materialized and ready for `MoeExpert::forward`.
+#[derive(Debug)]
+pub struct CachedExpert {
+    pub expert: MoeExpert,
+    /// Accounted byte size (0 in ViewOnly mode — views own nothing).
+    pub bytes: usize,
+    /// Keeps the mmap alive while View-backed tensors reference it.
+    _source: Arc<WeightSource>,
+}
+
+/// Snapshot of streaming cache counters (spec §1: stats are first-class —
+/// the acceptance perf report reads these).
+///
+/// ViewOnly mode note: every ViewOnly access materializes a zero-copy view
+/// directly from the mmap — there is no cache to hit, so ViewOnly counts
+/// every access as a `miss` (and its bytes into `bytes_read`); `hits` stays
+/// 0 for the lifetime of a ViewOnly store.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StoreStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes_read: u64,
+    pub evictions: u64,
+    pub resident_bytes: u64,
+}
+
+/// A resident cache entry plus its recency stamp. The stamp is a plain
+/// `u64` from `CacheState::clock` rather than an intrusive list node: with
+/// it, `touch` is a single field write and `evict_to_budget` does a linear
+/// scan for the minimum stamp. Hits vastly outnumber evictions in this
+/// workload, so O(1) touch / O(n) evict is the right trade (was O(n) touch
+/// via a `Vec`-based recency list, which dominated hot-path cost).
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    expert: Arc<CachedExpert>,
+    last_used: u64,
+}
+
+/// Mutable LRU cache state, all mutated under a single `Mutex` (spec §1:
+/// fetches happen outside the lock, only bookkeeping happens inside it).
+///
+/// Lock poisoning: every lock site in this file recovers via
+/// `.unwrap_or_else(|p| p.into_inner())` instead of unwrapping the
+/// `PoisonError`. A single panicking holder (e.g. a fetch panic that
+/// escapes before the rayon `catch_unwind` boundary) must not permanently
+/// wedge every subsequent `get_many`/`stats` call — degraded-but-usable
+/// beats poisoned-forever for a cache.
+#[derive(Debug, Default)]
+struct CacheState {
+    entries: HashMap<(usize, usize), CacheEntry>,
+    /// Monotonically increasing recency counter; each touch stamps the
+    /// entry with the post-increment value, so higher = more recent.
+    clock: u64,
+    /// Evicted-but-still-referenced entries awaiting reclaim: their bytes
+    /// stay counted in `resident_bytes` until the last external Arc drops.
+    evicted_pending: Vec<Arc<CachedExpert>>,
+    stats: StoreStats,
+}
+
+impl CacheState {
+    /// Drain `evicted_pending` entries whose only remaining strong ref is
+    /// ours (i.e. the last external holder dropped), decrementing
+    /// `resident_bytes` for each. Called at the top of every `get_many`.
+    fn drain_reclaimed(&mut self) {
+        self.evicted_pending.retain(|e| {
+            if Arc::strong_count(e) == 1 {
+                debug_assert!(
+                    self.stats.resident_bytes >= e.bytes as u64,
+                    "resident_bytes underflow: eviction/reclaim accounting bug"
+                );
+                self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(e.bytes as u64);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Stamp `key`'s entry as most-recently-used: a single field write plus
+    /// the shared counter increment (O(1), no list mutation).
+    fn touch(&mut self, key: (usize, usize)) {
+        self.clock += 1;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = self.clock;
+        }
+    }
+
+    /// Evict least-recently-used entries until `resident_bytes` is within
+    /// `budget`. Linear scan for the minimum `last_used` per eviction:
+    /// evictions are rare relative to hits, so this is the right place to
+    /// pay O(n) rather than on every touch.
+    fn evict_to_budget(&mut self, budget: u64) {
+        while self.stats.resident_bytes > budget {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(victim) = self.entries.remove(&victim_key) {
+                self.stats.evictions += 1;
+                let victim = victim.expert;
+                if Arc::strong_count(&victim) == 1 {
+                    debug_assert!(
+                        self.stats.resident_bytes >= victim.bytes as u64,
+                        "resident_bytes underflow: eviction/reclaim accounting bug"
+                    );
+                    self.stats.resident_bytes =
+                        self.stats.resident_bytes.saturating_sub(victim.bytes as u64);
+                } else {
+                    self.evicted_pending.push(victim);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ExpertStore {
+    source: Arc<WeightSource>,
+    config: StreamingConfig,
+    /// Per-layer expert specs, registered at load time. Wrapped in an `Arc`
+    /// so `get_many` can clone the handle and drop `layers`'s lock before
+    /// doing any fetch work — see the invariant note on `get_many`. `RwLock`
+    /// rather than `Mutex`: registration is rare (load time), reads
+    /// (`get_many`) are the hot, highly concurrent path.
+    layers: RwLock<HashMap<usize, Arc<Vec<ExpertSpec>>>>,
+    cache: Mutex<CacheState>,
+}
+
+impl ExpertStore {
+    pub fn new(source: Arc<WeightSource>, config: StreamingConfig) -> Self {
+        Self {
+            source,
+            config,
+            layers: RwLock::new(HashMap::new()),
+            cache: Mutex::new(CacheState::default()),
+        }
+    }
+
+    pub fn register_layer(&self, layer_idx: usize, specs: Vec<ExpertSpec>) {
+        self.layers
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(layer_idx, Arc::new(specs));
+    }
+
+    /// Snapshot of current cache counters (spec §1). Drains reclaimable
+    /// evicted entries first so `resident_bytes` doesn't over-report bytes
+    /// whose last external Arc has already dropped.
+    pub fn stats(&self) -> StoreStats {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.drain_reclaimed();
+        cache.stats
+    }
+
+    /// Spec §6: fail fast at load if the budget can't hold the largest
+    /// single-layer working set. Floor = top_k × largest expert × 2
+    /// (headroom absorbs the in-flight-reference transient).
+    /// Note: this check is a no-op if no layers are registered yet.
+    pub fn validate_budget(&self, top_k: usize) -> Result<(), String> {
+        if self.config.cache == CacheMode::ViewOnly {
+            return Ok(());
+        }
+        let Some(budget) = self.config.budget_bytes else {
+            return Err(
+                "LRU cache requires a budget; use cache mode 'off' (ViewOnly) for unbounded \
+                 zero-copy streaming"
+                    .to_string(),
+            );
+        };
+        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+        let max_expert = layers
+            .values()
+            .flat_map(|specs| specs.iter())
+            .map(|s| s.gate.len + s.up.len + s.down.len)
+            .max()
+            .unwrap_or(0);
+        let floor = (top_k as u64)
+            .saturating_mul(max_expert as u64)
+            .saturating_mul(2);
+        if budget < floor {
+            return Err(format!(
+                "--streaming-budget {budget} is below the minimum working set: \
+                 need at least {floor} bytes (top_k={top_k} × largest expert \
+                 {max_expert} bytes × 2 headroom)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fetch the requested experts, in request order (spec §1: the only
+    /// API the forward pass uses).
+    ///
+    /// The `layers` lock is held only long enough to clone out this layer's
+    /// `Arc<Vec<ExpertSpec>>` — it is never held across a fetch, so
+    /// concurrent `get_many` calls (even for the same layer) don't
+    /// serialize on it.
+    pub fn get_many(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        let specs = {
+            let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+            layers
+                .get(&layer_idx)
+                .cloned()
+                .ok_or_else(|| format!("no experts registered for layer {layer_idx}"))?
+        };
+        // Validate ids up front so we fail before doing any cache work.
+        for &e in expert_ids {
+            if specs.get(e).is_none() {
+                return Err(format!("expert {e} out of range in layer {layer_idx}"));
+            }
+        }
+
+        if self.config.cache == CacheMode::ViewOnly {
+            let materialized: Vec<Arc<CachedExpert>> = expert_ids
+                .iter()
+                .map(|&e| self.materialize_view(&specs[e]))
+                .collect::<Result<_, _>>()?;
+            // Every ViewOnly access is a disk-backed (mmap) fetch: there is
+            // no cache to hit, so each materialized expert counts as a miss
+            // (see StoreStats doc comment).
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            for &e in expert_ids {
+                let spec = &specs[e];
+                cache.stats.misses += 1;
+                cache.stats.bytes_read += (spec.gate.len + spec.up.len + spec.down.len) as u64;
+            }
+            return Ok(materialized);
+        }
+
+        self.get_many_lru(layer_idx, &specs, expert_ids)
+    }
+
+    /// LRU cache path (1b): owned-buffer entries, budget-accounted, with
+    /// bounded-parallel miss fetching (spec §1).
+    fn get_many_lru(
+        &self,
+        layer_idx: usize,
+        specs: &[ExpertSpec],
+        expert_ids: &[usize],
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        // Look up what's already resident; collect misses (dedup'd for the
+        // fetch, but results are assembled in full request order below,
+        // including duplicates). Drain + classify share ONE lock guard —
+        // there is no fetch work between them, so merging avoids an extra
+        // lock/unlock round trip on every call.
+        let mut results: Vec<Option<Arc<CachedExpert>>> = vec![None; expert_ids.len()];
+        let mut miss_keys: Vec<(usize, usize)> = Vec::with_capacity(expert_ids.len());
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            // Drain any evicted-but-referenced entries whose last external
+            // Arc has since dropped — reclaims are observable at the top of
+            // each get_many call (implementation note).
+            cache.drain_reclaimed();
+            for (i, &e) in expert_ids.iter().enumerate() {
+                let key = (layer_idx, e);
+                if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
+                    cache.stats.hits += 1;
+                    cache.touch(key);
+                    results[i] = Some(entry);
+                } else if !miss_keys.contains(&key) {
+                    miss_keys.push(key);
+                }
+            }
+        }
+
+        // Sort ascending by expert index for kernel readahead-friendly
+        // sequential mmap access; assembly below is position-based (via
+        // `expert_ids`), so this reordering doesn't affect output order.
+        miss_keys.sort_unstable_by_key(|&(_, e)| e);
+
+        // Fetch misses in parallel via rayon, bounded by io_threads, OUTSIDE
+        // the lock. A panic inside any chunk propagates through the
+        // `collect()` call; `catch_unwind` maps that to an `Err` so a
+        // panicking fetch degrades to an error return rather than poisoning
+        // the whole process (the cache lock is unaffected since it's not
+        // held here).
+        type FetchResult = ((usize, usize), Result<Arc<CachedExpert>, String>);
+        let io_threads = self.config.io_threads.max(1);
+        let fetched: Vec<FetchResult> = if miss_keys.is_empty() {
+            Vec::new()
+        } else {
+            let chunk_size = miss_keys.len().div_ceil(io_threads).max(1);
+            let chunks_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                miss_keys
+                    .par_chunks(chunk_size)
+                    .map(|chunk| {
+                        chunk
+                            .iter()
+                            .map(|&(_, e)| ((layer_idx, e), self.materialize_owned(&specs[e])))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            }));
+            match chunks_result {
+                Ok(chunks) => chunks.into_iter().flatten().collect(),
+                Err(e) => {
+                    let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                        format!("expert fetch panicked: {}", s)
+                    } else if let Some(s) = e.downcast_ref::<String>() {
+                        format!("expert fetch panicked: {}", s)
+                    } else {
+                        "expert fetch panicked".to_string()
+                    };
+                    return Err(msg);
+                }
+            }
+        };
+
+        // Re-lock, insert fetched entries (first inserter wins on a race),
+        // then evict down to budget.
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            for (key, res) in fetched {
+                let entry = res?;
+                if let Some(existing) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
+                    // Racing get_many already inserted this expert first:
+                    // keep it, count our fetch as a hit, don't double-account.
+                    cache.stats.hits += 1;
+                    cache.touch(key);
+                    for (i, &e) in expert_ids.iter().enumerate() {
+                        if (layer_idx, e) == key {
+                            results[i] = Some(Arc::clone(&existing));
+                        }
+                    }
+                } else {
+                    cache.stats.misses += 1;
+                    cache.stats.bytes_read += entry.bytes as u64;
+                    cache.stats.resident_bytes += entry.bytes as u64;
+                    cache.clock += 1;
+                    let stamp = cache.clock;
+                    cache.entries.insert(
+                        key,
+                        CacheEntry {
+                            expert: Arc::clone(&entry),
+                            last_used: stamp,
+                        },
+                    );
+                    for (i, &e) in expert_ids.iter().enumerate() {
+                        if (layer_idx, e) == key {
+                            results[i] = Some(Arc::clone(&entry));
+                        }
+                    }
+                }
+            }
+            if let Some(budget) = self.config.budget_bytes {
+                cache.evict_to_budget(budget);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| {
+                r.ok_or_else(|| {
+                    "internal error: expert id did not resolve to a cache entry".to_string()
+                })
+            })
+            .collect()
+    }
+
+    /// LRU (1b): owned buffer, copied out of the mmap once and cached.
+    fn materialize_owned(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
+        let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
+            let bytes = self.source.bytes(ts)?;
+            let mut t = Tensor::new(bytes.to_vec(), ts.shape.clone(), ts.dtype)
+                .map_err(|e| format!("owned tensor for {}: {e}", ts.name))?;
+            t.set_name(ts.name.clone());
+            Ok(t)
+        };
+        let gate_proj = mk(&spec.gate)?;
+        let up_proj = mk(&spec.up)?;
+        let down_proj = mk(&spec.down)?;
+        let bytes = gate_proj.data().len() + up_proj.data().len() + down_proj.data().len();
+        Ok(Arc::new(CachedExpert {
+            expert: MoeExpert {
+                gate_proj,
+                up_proj,
+                down_proj,
+                use_gelu: spec.use_gelu,
+            },
+            bytes,
+            _source: Arc::clone(&self.source),
+        }))
+    }
+
+    /// ViewOnly (1a): zero-copy tensors pointing into the mmap.
+    fn materialize_view(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
+        let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
+            let bytes = self.source.bytes(ts)?;
+            // SAFETY: `bytes` points into the mmap held by `self.source`;
+            // CachedExpert carries an Arc to that source, so the view cannot
+            // outlive the mapping.
+            let storage = unsafe { TensorStorage::view(bytes.as_ptr(), bytes.len()) };
+            let mut t = unsafe { Tensor::from_storage(storage, ts.shape.clone(), ts.dtype, 0) }
+                .map_err(|e| format!("view tensor for {}: {e}", ts.name))?;
+            t.set_name(ts.name.clone());
+            Ok(t)
+        };
+        Ok(Arc::new(CachedExpert {
+            expert: MoeExpert {
+                gate_proj: mk(&spec.gate)?,
+                up_proj: mk(&spec.up)?,
+                down_proj: mk(&spec.down)?,
+                use_gelu: spec.use_gelu,
+            },
+            bytes: 0,
+            _source: Arc::clone(&self.source),
+        }))
+    }
+}
+
+/// Writes a GGUF holding fused gate/up/down expert tensors for ONE layer:
+/// 2 experts, hidden=4, ffn=8, F32. Returns (dir, file, per-expert specs).
+/// Shared by `store.rs` and `moe.rs` test modules (Task 5).
+///
+/// Per-expert f32 payload is deterministic: expert `e`'s values are
+/// `(e * 1000 + i) as f32` for `i` in `0..hidden*ffn` — recompute inline if a
+/// caller needs the raw data rather than specs.
+#[cfg(test)]
+pub(crate) fn test_fixture() -> (
+    tempfile::TempDir,
+    Arc<GgufFile>,
+    Vec<super::spec::ExpertSpec>,
+) {
+    test_fixture_n(2)
+}
+
+/// Generalization of `test_fixture` allowing an arbitrary expert count, so
+/// eviction tests (Task 6) can exercise more than 2 experts.
+#[cfg(test)]
+pub(crate) fn test_fixture_n(
+    n_exp: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<GgufFile>,
+    Vec<super::spec::ExpertSpec>,
+) {
+    use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let hidden = 4usize;
+    let ffn = 8usize;
+    // Distinct recognizable values per expert.
+    let expert_vals: Vec<Vec<f32>> = (0..n_exp)
+        .map(|e| (0..hidden * ffn).map(|i| (e * 1000 + i) as f32).collect())
+        .collect();
+    let fused: Vec<f32> = expert_vals.concat();
+    let fused_bytes: Vec<u8> = fused.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let down: Vec<f32> = fused.clone(); // reuse same payload, shape [ffn, hidden, n_exp]
+    let down_bytes: Vec<u8> = down.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+    let mut b = GgufBuilder::new().version(3).architecture("llama");
+    for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"] {
+        b = b.tensor(TensorToWrite::new(
+            name,
+            vec![hidden as u64, ffn as u64, n_exp as u64],
+            GgmlType::F32,
+            fused_bytes.clone(),
+        ));
+    }
+    b = b.tensor(TensorToWrite::new(
+        "blk.0.ffn_down_exps.weight",
+        vec![ffn as u64, hidden as u64, n_exp as u64],
+        GgmlType::F32,
+        down_bytes,
+    ));
+    b.write_to_file(dir.path().join("m.gguf")).unwrap();
+    let f = Arc::new(GgufFile::open(dir.path().join("m.gguf")).unwrap());
+
+    let gate = f.tensor_spec("blk.0.ffn_gate_exps.weight").unwrap();
+    let up = f.tensor_spec("blk.0.ffn_up_exps.weight").unwrap();
+    let down = f.tensor_spec("blk.0.ffn_down_exps.weight").unwrap();
+    let specs = (0..n_exp)
+        .map(|e| super::spec::ExpertSpec {
+            gate: gate.expert_slice(e).unwrap(),
+            up: up.expert_slice(e).unwrap(),
+            down: down.expert_slice(e).unwrap(),
+            use_gelu: false,
+        })
+        .collect();
+
+    (dir, f, specs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::streaming::{CacheMode, StreamingConfig};
+
+    #[test]
+    fn view_mode_returns_correct_expert_bytes() {
+        let (_dir, f, specs) = test_fixture();
+        let hidden = 4usize;
+        let ffn = 8usize;
+        let expert_vals: Vec<Vec<f32>> = (0..2)
+            .map(|e| (0..hidden * ffn).map(|i| (e * 1000 + i) as f32).collect())
+            .collect();
+        let source = Arc::new(WeightSource::Gguf(f));
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let got = store.get_many(0, &[1, 0]).unwrap();
+        assert_eq!(got.len(), 2);
+        // Order matches request order; bytes match the fixture's per-expert data.
+        // The fixture reuses the same per-expert values for gate/up/down, so
+        // all three projections should match `expert_vals` for their index.
+        let e1_gate = got[0].expert.gate_proj.as_f32().unwrap();
+        assert_eq!(e1_gate, expert_vals[1].as_slice());
+        let e1_up = got[0].expert.up_proj.as_f32().unwrap();
+        assert_eq!(e1_up, expert_vals[1].as_slice());
+        let e1_down = got[0].expert.down_proj.as_f32().unwrap();
+        assert_eq!(e1_down, expert_vals[1].as_slice());
+        let e0_gate = got[1].expert.gate_proj.as_f32().unwrap();
+        assert_eq!(e0_gate, expert_vals[0].as_slice());
+        let e0_up = got[1].expert.up_proj.as_f32().unwrap();
+        assert_eq!(e0_up, expert_vals[0].as_slice());
+        let e0_down = got[1].expert.down_proj.as_f32().unwrap();
+        assert_eq!(e0_down, expert_vals[0].as_slice());
+        // Unknown layer / expert id -> Err, not panic.
+        assert!(store.get_many(7, &[0]).is_err());
+        assert!(store.get_many(0, &[5]).is_err());
+    }
+
+    #[test]
+    fn lru_hits_misses_and_eviction() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert_bytes: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let source = Arc::new(WeightSource::Gguf(f));
+        // Budget fits exactly 2 experts.
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some((per_expert_bytes * 2) as u64),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let a = store.get_many(0, &[0, 1]).unwrap(); // 2 misses
+        drop(a);
+        let s = store.stats();
+        assert_eq!(s.misses, 2);
+        assert_eq!(s.resident_bytes, (per_expert_bytes * 2) as u64);
+
+        let b = store.get_many(0, &[0]).unwrap(); // hit
+        drop(b);
+        assert_eq!(store.stats().hits, 1);
+
+        let c = store.get_many(0, &[2]).unwrap(); // miss -> evicts LRU (expert 1)
+        drop(c);
+        let s = store.stats();
+        assert_eq!(s.misses, 3);
+        assert_eq!(s.evictions, 1);
+        assert!(s.resident_bytes <= (per_expert_bytes * 2) as u64);
+
+        let d = store.get_many(0, &[1]).unwrap(); // evicted -> miss again
+        drop(d);
+        assert_eq!(store.stats().misses, 4);
+    }
+
+    #[test]
+    fn evicted_entry_stays_valid_while_referenced() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert_bytes: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let source = Arc::new(WeightSource::Gguf(f));
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(per_expert_bytes as u64), // fits exactly 1
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let held = store.get_many(0, &[0]).unwrap();
+        let _evictor = store.get_many(0, &[1]).unwrap(); // forces eviction of 0
+        // Held Arc still reads valid data (spec §1 accounting semantics)...
+        let gate = held[0].expert.gate_proj.as_f32().unwrap();
+        assert_eq!(gate[0], 0.0); // expert 0's first fixture value
+        // ...and its bytes remain accounted until dropped.
+        assert!(store.stats().resident_bytes >= per_expert_bytes as u64);
+        drop(held);
+        let _touch = store.get_many(0, &[1]).unwrap(); // drains pending reclaim
+        assert!(store.stats().resident_bytes <= (per_expert_bytes * 2) as u64);
+    }
+
+    #[test]
+    fn lru_bit_identical_to_view_mode() {
+        let (_dir, f, specs) = test_fixture_n(2);
+        let mk = |mode| {
+            let store = ExpertStore::new(
+                Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+                StreamingConfig {
+                    enabled: true,
+                    cache: mode,
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs.clone());
+            store
+        };
+        let view = mk(CacheMode::ViewOnly);
+        let lru = mk(CacheMode::Lru);
+        let a = view.get_many(0, &[0, 1]).unwrap();
+        let b = lru.get_many(0, &[0, 1]).unwrap();
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.expert.gate_proj.data(), y.expert.gate_proj.data());
+            assert_eq!(x.expert.up_proj.data(), y.expert.up_proj.data());
+            assert_eq!(x.expert.down_proj.data(), y.expert.down_proj.data());
+        }
+    }
+
+    #[test]
+    fn budget_floor_rejects_tiny_budget() {
+        let (_dir, f, specs) = test_fixture_n(2);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let mk = |budget: u64| {
+            let store = ExpertStore::new(
+                Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+                StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::Lru,
+                    budget_bytes: Some(budget),
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs.clone());
+            store
+        };
+        // top_k=2 -> floor = 2 * per_expert * 2.
+        let err = mk(1024).validate_budget(2).unwrap_err();
+        assert!(err.contains(&format!("{}", 2 * per_expert * 2)), "err was: {err}");
+        assert!(mk((2 * per_expert * 2) as u64).validate_budget(2).is_ok());
+    }
+
+    #[test]
+    fn budget_floor_saturating_arithmetic_on_overflow() {
+        // Regression test for floor overflow (Task 7): ensure saturating u64
+        // arithmetic in validate_budget does not panic in debug and correctly
+        // rejects when floor saturates.
+        let (_dir, f, specs) = test_fixture_n(2);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1024 * 1024 * 1024), // 1 GB budget
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        // top_k=usize::MAX would overflow in usize arithmetic (top_k * max_expert * 2);
+        // saturating u64 arithmetic should saturate and exceed the budget,
+        // returning Err, never panic (would panic in debug with old wrapping code).
+        assert!(store.validate_budget(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn lru_without_budget_is_rejected() {
+        let (_dir, f, specs) = test_fixture_n(2);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: None,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let err = store.validate_budget(2).unwrap_err();
+        assert!(err.contains("requires a budget"), "err was: {err}");
+        assert!(err.contains("ViewOnly") || err.contains("'off'"), "err was: {err}");
+    }
+
+    #[test]
+    fn corrupt_spec_surfaces_err_not_panic() {
+        for mode in [CacheMode::ViewOnly, CacheMode::Lru] {
+            let (_dir, f, mut specs) = test_fixture();
+            // Inflate gate.len far beyond what the mmap actually holds so
+            // the bounds check in `WeightSource::bytes` fails.
+            specs[0].gate.len = usize::MAX / 2;
+            let gate_name = specs[0].gate.name.clone();
+            let store = ExpertStore::new(
+                Arc::new(WeightSource::Gguf(f)),
+                StreamingConfig {
+                    enabled: true,
+                    cache: mode,
+                    budget_bytes: Some(1 << 30),
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs);
+            let err = store.get_many(0, &[0]).unwrap_err();
+            assert!(
+                err.contains(&gate_name),
+                "mode {mode:?}: err {err} did not contain tensor name {gate_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_many_parallel_stress_holds_invariants() {
+        let (_dir, f, specs) = test_fixture_n(8);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some((per_expert * 3) as u64), // heavy eviction pressure
+                io_threads: 4,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let store = Arc::clone(&store);
+                s.spawn(move || {
+                    for i in 0..200 {
+                        let ids = [(t + i) % 8, (t + i + 3) % 8];
+                        let got = store.get_many(0, &ids).unwrap();
+                        // Data correctness under contention: first value of
+                        // expert e's gate is (e * 1000) per the fixture.
+                        for (arc, &e) in got.iter().zip(ids.iter()) {
+                            let v = arc.expert.gate_proj.as_f32().unwrap();
+                            assert_eq!(v[0], (e * 1000) as f32);
+                        }
+                    }
+                });
+            }
+        });
+
+        let s = store.stats();
+        assert_eq!(s.hits + s.misses, 8 * 200 * 2);
+        // With nothing held, resident bytes must be back within budget.
+        let _drain = store.get_many(0, &[0]).unwrap();
+        assert!(store.stats().resident_bytes <= (per_expert * 4) as u64);
+    }
+}

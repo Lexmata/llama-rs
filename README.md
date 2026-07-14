@@ -117,6 +117,44 @@ llama-rs run model.gguf -p "Once upon a time" -n 100 --temperature 0.8 --top-k 4
 llama-rs run model.gguf -p "1+1=" -n 5 --temperature 0
 ```
 
+### Weight streaming (experimental)
+
+For MoE models bigger than available RAM, `llama-rs run` can stream routed
+expert weights from disk on demand instead of loading every expert up
+front. Dense/shared weights, attention, and non-MoE layers are always
+resident; only routed experts are fetched lazily through a budget-accounted
+cache. Phase 1 covers GGUF on CPU only.
+
+```bash
+llama-rs run big-moe-model.gguf -p "Hello" -n 50 \
+  --streaming \
+  --streaming-budget 24G \
+  --streaming-io-threads 8 \
+  --streaming-cache lru
+```
+
+Flags:
+
+- `--streaming` — opt-in; off by default, and the default (no flags) behaves
+  identically to a normal load.
+- `--streaming-budget <SIZE>` — RAM cap for the expert cache: a percentage
+  (`"50%"`), a size (`"24G"`, `"512M"`), or a raw byte count. Defaults to
+  50% of available RAM (read from `/proc/meminfo` on Linux) if omitted.
+- `--streaming-io-threads <N>` — number of loader threads used for
+  streaming fetches (default 8).
+- `--streaming-cache <lru|off>` — `lru` (default) keeps a budget-accounted
+  LRU cache of fetched experts; `off` is a zero-copy, no-cache debug mode
+  that re-reads every expert from disk on every access.
+
+Honest cold-performance caveat: streaming trades RAM for disk I/O. The
+first pass over a model's experts (and any cache eviction under a tight
+budget) pays real read latency per token that a fully resident model does
+not, so decode throughput is markedly slower than non-streaming inference
+on the same hardware — this trades speed for the ability to run models
+that otherwise wouldn't fit in RAM at all. See
+[docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md](docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md)
+for the full design and current phase status.
+
 ### Model Information
 
 ```bash

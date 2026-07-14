@@ -285,6 +285,80 @@ impl MoeExpert {
     }
 }
 
+/// Routed experts: fully resident (default) or streamed from disk on
+/// demand through an ExpertStore (spec §1). Dense/shared experts are
+/// always resident.
+#[derive(Debug)]
+pub enum ExpertBank {
+    Resident(Vec<MoeExpert>),
+    Streamed {
+        store: std::sync::Arc<crate::model::streaming::ExpertStore>,
+        layer_idx: usize,
+        num_experts: usize,
+    },
+}
+
+impl ExpertBank {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Resident(v) => v.len(),
+            Self::Streamed { num_experts, .. } => *num_experts,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn as_resident(&self) -> Option<&Vec<MoeExpert>> {
+        match self {
+            Self::Resident(v) => Some(v),
+            Self::Streamed { .. } => None,
+        }
+    }
+
+    pub fn as_resident_mut(&mut self) -> Option<&mut Vec<MoeExpert>> {
+        match self {
+            Self::Resident(v) => Some(v),
+            Self::Streamed { .. } => None,
+        }
+    }
+
+    /// Resolve the selected expert ids once, up front. For the streamed
+    /// bank this performs the `get_many` fetch; for the resident bank it
+    /// borrows in place (no allocation).
+    pub fn resolve(&self, ids: &[usize]) -> Result<ResolvedExperts<'_>, crate::backend::BackendError> {
+        match self {
+            Self::Resident(v) => Ok(ResolvedExperts::Resident(v)),
+            Self::Streamed { store, layer_idx, .. } => Ok(ResolvedExperts::Streamed(
+                store
+                    .get_many(*layer_idx, ids)
+                    .map_err(crate::backend::BackendError::Streaming)?,
+            )),
+        }
+    }
+}
+
+/// Resolved view of the routed experts for one token's selection. Holds
+/// streamed Arcs alive for the duration of the compute.
+pub enum ResolvedExperts<'a> {
+    Resident(&'a [MoeExpert]),
+    Streamed(Vec<std::sync::Arc<crate::model::streaming::CachedExpert>>),
+}
+
+impl ResolvedExperts<'_> {
+    /// Expert for the `position`-th selected id (`id` = the routed index).
+    /// Resident indexes by id; streamed indexes by position (`get_many`
+    /// returns request order).
+    #[inline]
+    pub fn expert(&self, position: usize, id: usize) -> &MoeExpert {
+        match self {
+            Self::Resident(v) => &v[id],
+            Self::Streamed(f) => &f[position].expert,
+        }
+    }
+}
+
 /// Mixture of Experts layer
 #[derive(Debug)]
 pub struct MoeLayer {
@@ -293,7 +367,7 @@ pub struct MoeLayer {
     /// Router/gating network
     pub router: MoeRouter,
     /// Expert networks
-    pub experts: Vec<MoeExpert>,
+    pub experts: ExpertBank,
     /// Shared experts (if any)
     pub shared_experts: Vec<MoeExpert>,
     /// Optional shared expert gate weight [hidden_dim] for sigmoid gating
@@ -321,7 +395,7 @@ impl MoeLayer {
         Self {
             config,
             router,
-            experts,
+            experts: ExpertBank::Resident(experts),
             shared_experts,
             shared_expert_gate: None,
         }
@@ -365,12 +439,20 @@ impl MoeLayer {
                 Tensor::from_f32(&h_data[h_offset..h_offset + hidden_dim], vec![hidden_dim])?
             };
 
+            // Resolve this token's routed experts once, up front. For the
+            // streamed bank this is the get_many fetch (spec §1); for the
+            // resident bank it borrows in place (no allocation). `resolved`
+            // keeps streamed Arcs alive across the parallel compute below.
+            let resolved = self.experts.resolve(indices.as_slice())?;
+
             // Run selected experts in parallel
             let expert_results: Vec<(Vec<f32>, f32)> = indices
                 .par_iter()
                 .zip(weights.par_iter())
-                .map(|(&expert_idx, &weight)| {
-                    let out = self.experts[expert_idx]
+                .enumerate()
+                .map(|(position, (&id, &weight))| {
+                    let expert = resolved.expert(position, id);
+                    let out = expert
                         .forward(&token_input, backend)
                         .expect("expert forward failed");
                     (out.as_f32().unwrap().to_vec(), weight)
@@ -603,6 +685,81 @@ mod tests {
 
         let output = layer.forward(&input, &backend).unwrap();
         assert_eq!(output.shape(), &[64]);
+    }
+
+    fn test_moe_layer_fixture() -> MoeLayer {
+        let config = MoeConfig {
+            num_experts: 2,
+            num_experts_per_token: 2,
+            expert_hidden_dim: 8,
+            num_shared_experts: 0,
+            aux_loss_coef: 0.0,
+            normalize_router_logits: false,
+        };
+        let mut layer = MoeLayer::new(4, config);
+        let router_w: Vec<f32> = (0..4 * 2).map(|i| (i as f32) * 0.1).collect();
+        layer.router = MoeRouter::from_weight(
+            Tensor::from_f32(&router_w, vec![4, 2]).unwrap(),
+            2,
+            false,
+        );
+        layer
+    }
+
+    #[test]
+    fn streamed_forward_bit_identical_to_resident() {
+        use crate::model::streaming::{
+            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture();
+        let backend = crate::backend::cpu::CpuBackend::new();
+
+        // Resident bank: load experts eagerly via extract-style copies.
+        let resident: Vec<MoeExpert> = specs
+            .iter()
+            .map(|s| MoeExpert {
+                gate_proj: {
+                    let b = f.tensor_slice(s.gate.shard, s.gate.offset, s.gate.len).unwrap();
+                    Tensor::new(b.to_vec(), s.gate.shape.clone(), s.gate.dtype).unwrap()
+                },
+                up_proj: {
+                    let b = f.tensor_slice(s.up.shard, s.up.offset, s.up.len).unwrap();
+                    Tensor::new(b.to_vec(), s.up.shape.clone(), s.up.dtype).unwrap()
+                },
+                down_proj: {
+                    let b = f.tensor_slice(s.down.shard, s.down.offset, s.down.len).unwrap();
+                    Tensor::new(b.to_vec(), s.down.shape.clone(), s.down.dtype).unwrap()
+                },
+                use_gelu: false,
+            })
+            .collect();
+
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        let mut layer_r = test_moe_layer_fixture();
+        layer_r.experts = ExpertBank::Resident(resident);
+        let mut layer_s = test_moe_layer_fixture();
+        layer_s.experts = ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: specs.len(),
+        };
+
+        let x = Tensor::from_f32(&[0.5, -1.0, 2.0, 0.25], vec![4]).unwrap();
+        let out_r = layer_r.forward(&x, &backend).unwrap();
+        let out_s = layer_s.forward(&x, &backend).unwrap();
+        // THE oracle: byte-identical output (spec §7).
+        assert_eq!(out_r.data(), out_s.data());
     }
 
     #[test]

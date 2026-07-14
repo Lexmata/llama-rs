@@ -1,6 +1,7 @@
 use crate::tensor::DType;
 
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum BackendError {
     #[error("Backend not available: {0}")]
     NotAvailable(String),
@@ -34,4 +35,7 @@ pub enum BackendError {
 
     #[error("Operation failed: {0}")]
     OperationFailed(String),
+
+    #[error("streaming: {0}")]
+    Streaming(String),
 }

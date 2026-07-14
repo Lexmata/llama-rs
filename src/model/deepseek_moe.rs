@@ -28,7 +28,7 @@ use crate::backend::Backend;
 use crate::backend::cpu::simd;
 use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
 use crate::model::error::{ModelError, ModelResult};
-use crate::model::moe::MoeExpert;
+use crate::model::moe::{ExpertBank, MoeExpert};
 use crate::tensor::Tensor;
 
 /// One DeepSeek-style MoE FFN layer.
@@ -50,7 +50,10 @@ pub struct DeepSeekMoeLayer {
     /// V3 noaux_tc routing bias `[num_routed_experts]`. None for V2.
     pub expert_routing_bias: Option<Tensor>,
 
-    pub routed_experts: Vec<MoeExpert>,
+    /// Routed experts: resident (default) or streamed from disk on demand
+    /// through an `ExpertStore` (spec Task 9). Shared experts always stay
+    /// eager — they run on every token, so streaming buys nothing there.
+    pub routed_experts: ExpertBank,
     pub shared_experts: Vec<MoeExpert>,
 }
 
@@ -69,7 +72,7 @@ impl DeepSeekMoeLayer {
         top_k: usize,
         router_weight: Tensor,
         expert_routing_bias: Option<Tensor>,
-        routed_experts: Vec<MoeExpert>,
+        routed_experts: ExpertBank,
         shared_experts: Vec<MoeExpert>,
     ) -> ModelResult<Self> {
         if router_weight.shape() != [num_routed_experts, hidden_dim] {
@@ -260,12 +263,21 @@ impl DeepSeekMoeLayer {
     ) -> ModelResult<Tensor> {
         // -----------------------------------------------------------------
         // 7. Run picked experts and weighted-sum into the output.
+        //
+        // Resolve the selected experts once, up front: `Resident` borrows
+        // them in place; `Streamed` fetches them via `ExpertStore::get_many`
+        // (spec Task 9). `fetched` keeps the streamed Arcs alive across the
+        // loop below.
         // -----------------------------------------------------------------
+        let resolved = self
+            .routed_experts
+            .resolve(topk_idx)
+            .map_err(ModelError::Backend)?;
+
         let mut output_data = vec![0.0_f32; self.hidden_dim];
-        for (&expert_idx, &weight) in topk_idx.iter().zip(topk_weight.iter()) {
-            let expert_out = self.routed_experts[expert_idx]
-                .forward(x, backend)
-                .map_err(ModelError::Backend)?;
+        for (position, (&id, &weight)) in topk_idx.iter().zip(topk_weight.iter()).enumerate() {
+            let expert = resolved.expert(position, id);
+            let expert_out = expert.forward(x, backend).map_err(ModelError::Backend)?;
             let expert_data = expert_out.as_f32()?;
             for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {
                 *o += weight * e;
@@ -426,7 +438,17 @@ mod tests {
             n_group: 1,
             topk_group: 1,
         };
-        DeepSeekMoeLayer::new(cfg, hidden, 4, 2, router_weight, None, experts, vec![]).unwrap()
+        DeepSeekMoeLayer::new(
+            cfg,
+            hidden,
+            4,
+            2,
+            router_weight,
+            None,
+            ExpertBank::Resident(experts),
+            vec![],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -480,8 +502,17 @@ mod tests {
         let cfg = DeepSeekMoeConfig::default();
         let bad_router = Tensor::zeros(vec![3, 5], DType::F32); // expects [4, 5]
         let experts: Vec<MoeExpert> = (0..4).map(|_| MoeExpert::new(5, 5)).collect();
-        let err =
-            DeepSeekMoeLayer::new(cfg, 5, 4, 2, bad_router, None, experts, vec![]).unwrap_err();
+        let err = DeepSeekMoeLayer::new(
+            cfg,
+            5,
+            4,
+            2,
+            bad_router,
+            None,
+            ExpertBank::Resident(experts),
+            vec![],
+        )
+        .unwrap_err();
         match err {
             ModelError::ConfigError(_) => {}
             other => panic!("expected ConfigError, got {other:?}"),

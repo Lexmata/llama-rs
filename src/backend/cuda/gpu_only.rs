@@ -569,7 +569,8 @@ impl GpuOnlyInference {
             .find_map(|l| l.moe())
             .map(|m| {
                 m.experts
-                    .first()
+                    .as_resident()
+                    .and_then(|v| v.first())
                     .map(|e| e.gate_proj.shape()[1])
                     .unwrap_or(512)
             })
@@ -2296,7 +2297,11 @@ impl GpuOnlyInference {
         // 3. For each selected expert: upload weights, compute on GPU, accumulate
         for (sel_idx, &expert_idx) in top_indices.iter().enumerate() {
             let weight = routing_weights[sel_idx];
-            let expert = &moe.experts[expert_idx];
+            let expert = &moe
+                .experts
+                .as_resident()
+                .expect("CUDA MoE path requires resident experts (streaming not yet supported)")
+                [expert_idx];
 
             // Upload expert weights to GPU scratch store (transposed for kernels)
             let gate_name = format!("{}.moe_scratch.gate", prefix);
