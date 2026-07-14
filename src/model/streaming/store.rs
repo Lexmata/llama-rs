@@ -420,7 +420,15 @@ impl ExpertStore {
                     }
                 } else {
                     cache.stats.misses += 1;
-                    cache.stats.bytes_read += entry.bytes as u64;
+                    // `bytes_read` accounts disk I/O, not resident footprint:
+                    // under requant, `entry.bytes` is the post-quantization
+                    // (smaller) cached size, but the fetch actually read the
+                    // full on-disk (BF16/F16) tensor bytes. Use the spec's
+                    // on-disk lengths here; `resident_bytes`/eviction still
+                    // track the (possibly quantized) `entry.bytes`.
+                    let (_, e) = key;
+                    let disk_bytes = specs[e].gate.len + specs[e].up.len + specs[e].down.len;
+                    cache.stats.bytes_read += disk_bytes as u64;
                     cache.stats.resident_bytes += entry.bytes as u64;
                     cache.clock += 1;
                     let stamp = cache.clock;
@@ -1044,4 +1052,31 @@ mod tests {
     // call, not just requant. `widen_to_f32_panic_free` /
     // `requant_bf16_to_q8_0`'s panic-free behavior is covered directly
     // above instead, per the fix spec's fallback instruction.
+
+    // --- Fix 2: bytes_read counts disk bytes, not post-requant size -----
+
+    #[test]
+    fn requant_bytes_read_counts_disk_bytes_resident_counts_quantized() {
+        let (_dir, st, specs) = safetensors_test_fixture();
+        let disk_bytes: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::SafeTensors(st)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                requant: Some(RequantMode::Q8_0),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let got = store.get_many(0, &[0]).unwrap();
+        let quantized_bytes = got[0].bytes;
+        // Sanity: requant actually shrank the cached size vs. disk size.
+        assert!(quantized_bytes < disk_bytes);
+
+        let s = store.stats();
+        assert_eq!(s.bytes_read, disk_bytes as u64);
+        assert_eq!(s.resident_bytes, quantized_bytes as u64);
+    }
 }
