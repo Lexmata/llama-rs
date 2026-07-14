@@ -34,7 +34,11 @@ impl TensorNameMapper {
         let is_deepseek = architecture.uses_mla();
         // Hunyuan-v1-MoE (and Hy3) reuse DeepSeek's routed-expert batching
         // shape but have their own router/shared-expert naming.
-        let is_hunyuan_moe = matches!(architecture, Architecture::HunyuanMoe);
+        // Hunyuan-v1-MoE and Hy3 both reuse this expert-tensor-naming path
+        // (routed/shared-expert naming is identical between them; the
+        // router and expert-bias arms inside map_hunyuan_moe_expert
+        // disambiguate the rest).
+        let is_hunyuan_moe = matches!(architecture, Architecture::HunyuanMoe | Architecture::Hy3);
 
         for hf_name in hf_names {
             // Try DeepSeek-specific patterns first (V2/V3 only)
@@ -307,6 +311,11 @@ impl TensorNameMapper {
 
         match suffix {
             "mlp.gate.wg.weight" => Some(format!("blk.{}.ffn_gate_inp.weight", layer_num)),
+            // Hy3 names its router differently from Hunyuan-v1-MoE, but
+            // both map to the same internal ffn_gate_inp.weight convention.
+            "mlp.router.gate.weight" => Some(format!("blk.{}.ffn_gate_inp.weight", layer_num)),
+            // Hy3-only: aux-loss-free expert-routing bias (NoauxTc).
+            "mlp.expert_bias" => Some(format!("blk.{}.ffn_expert_bias", layer_num)),
             "mlp.shared_mlp.gate_proj.weight" => {
                 Some(format!("blk.{}.ffn_gate_shexp.weight", layer_num))
             }
@@ -388,6 +397,35 @@ mod tests {
         assert_eq!(
             m.to_internal("model.layers.0.mlp.experts.0.down_proj.weight"),
             Some("blk.0.ffn_down_exps.weight")
+        );
+    }
+
+    #[test]
+    fn maps_hy3_router_and_expert_bias() {
+        let names = vec![
+            "model.layers.1.mlp.router.gate.weight",
+            "model.layers.1.mlp.expert_bias",
+            "model.layers.1.mlp.shared_mlp.gate_proj.weight",
+            "model.layers.1.mlp.experts.0.gate_proj.weight",
+        ];
+        let m = make_mapper(&names, Architecture::Hy3);
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.router.gate.weight"),
+            Some("blk.1.ffn_gate_inp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.expert_bias"),
+            Some("blk.1.ffn_expert_bias")
+        );
+        // Shared/routed-expert naming already worked for HunyuanMoe (Phase 2) —
+        // confirm it also works when the architecture is Hy3.
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.shared_mlp.gate_proj.weight"),
+            Some("blk.1.ffn_gate_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.1.mlp.experts.0.gate_proj.weight"),
+            Some("blk.1.ffn_gate_exps.weight")
         );
     }
 

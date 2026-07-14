@@ -168,8 +168,9 @@ pub struct HfConfig {
     /// Number of routed experts (V2-Lite: 64, Kimi K2: 384).
     #[serde(default)]
     pub n_routed_experts: Option<usize>,
-    /// Number of shared experts (V2-Lite: 2, Kimi K2: 1).
-    #[serde(default)]
+    /// Number of shared experts (V2-Lite: 2, Kimi K2: 1). Hy3's config.json
+    /// spells this `num_shared_experts` instead.
+    #[serde(default, alias = "num_shared_experts")]
     pub n_shared_experts: Option<usize>,
     /// Top-k experts per token (V2-Lite: 6, Kimi K2: 8).
     #[serde(default)]
@@ -181,7 +182,8 @@ pub struct HfConfig {
     #[serde(default)]
     pub moe_layer_freq: Option<usize>,
     /// Output scale on routed-expert sum (V2-Lite: 1.0, Kimi K2: 2.827).
-    #[serde(default)]
+    /// Hy3's config.json spells this `router_scaling_factor` instead.
+    #[serde(default, alias = "router_scaling_factor")]
     pub routed_scaling_factor: Option<f32>,
     /// "softmax" or "sigmoid".
     #[serde(default)]
@@ -189,8 +191,9 @@ pub struct HfConfig {
     /// "greedy", "group_limited_greedy", or "noaux_tc".
     #[serde(default)]
     pub topk_method: Option<String>,
-    /// Renormalize the chosen top-k weights to sum to 1.
-    #[serde(default)]
+    /// Renormalize the chosen top-k weights to sum to 1. Hy3's config.json
+    /// spells this `route_norm` instead.
+    #[serde(default, alias = "route_norm")]
     pub norm_topk_prob: Option<bool>,
     /// Number of routing groups.
     #[serde(default)]
@@ -217,6 +220,16 @@ pub struct HfConfig {
     /// (DeepSeek's analogous field is `first_k_dense_replace`).
     #[serde(default)]
     pub moe_layer_num_skipped: Option<usize>,
+
+    /// Hy3: whether the MoE router uses sigmoid scoring (DeepSeek infers
+    /// this from a `scoring_func` string field instead; Hy3 uses a bool).
+    #[serde(default)]
+    pub moe_router_use_sigmoid: Option<bool>,
+    /// Hy3: whether the MoE router has an aux-loss-free expert-routing bias
+    /// (DeepSeek infers this from a `topk_method` string field instead;
+    /// Hy3 uses a bool).
+    #[serde(default)]
+    pub moe_router_enable_expert_bias: Option<bool>,
 
     /// Hunyuan CLA: number of layers per KV-owning group (e.g. 2 = every
     /// other layer owns its KV; the rest reuse it).
@@ -367,6 +380,18 @@ impl HfConfig {
                     }
                 }
             }
+
+            // Hy3: rope_parameters is a FLAT object (not the Gemma 4
+            // sliding/full split above): { "rope_theta": 11158840.0,
+            // "rope_type": "default" }. Only fires if the top-level
+            // rope_theta field (and the Gemma 4 nested form above) didn't
+            // already set it.
+            if config.rope_theta.is_none()
+                && let Some(rp) = obj.get("rope_parameters").and_then(|v| v.as_object())
+                && let Some(theta) = rp.get("rope_theta").and_then(|v| v.as_f64())
+            {
+                config.rope_theta = Some(theta as f32);
+            }
         }
 
         Ok(config)
@@ -400,6 +425,7 @@ impl HfConfig {
             Some("gemma") => Architecture::Gemma,
             Some("hunyuan_v1_dense") => Architecture::HunyuanDense,
             Some("hunyuan_v1_moe") => Architecture::HunyuanMoe,
+            Some("hy_v3") => Architecture::Hy3,
             _ => Architecture::Unknown,
         }
     }
@@ -723,6 +749,48 @@ impl HfConfig {
                 // Hunyuan's real config.json omits norm_topk_prob and
                 // expects true — do not collapse these two defaults if
                 // this block is ever merged/refactored with DeepSeek's.
+                norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
+                n_group: 1,
+                topk_group: 1,
+            };
+        }
+
+        // Hy3: sigmoid-gated MoE with an aux-loss-free expert-routing bias
+        // (NoauxTc). Unlike Hunyuan-v1-MoE, scoring_func/topk_method come
+        // from booleans (moe_router_use_sigmoid/moe_router_enable_expert_bias)
+        // rather than being hardcoded, since Hy3's config.json could in
+        // principle express either — though in practice both are always
+        // true for this architecture.
+        if matches!(architecture, Architecture::Hy3)
+            && let Some(num_experts) = self.num_experts
+            && num_experts > 0
+        {
+            config.num_experts = num_experts;
+            config.num_experts_per_token = self
+                .num_experts_per_tok
+                .unwrap_or(config.num_experts_per_token);
+            if let Some(expert_intermediate) = self.moe_intermediate_size {
+                config.expert_intermediate_size = expert_intermediate;
+            }
+
+            let scoring_func = if self.moe_router_use_sigmoid.unwrap_or(true) {
+                ScoringFunc::Sigmoid
+            } else {
+                ScoringFunc::Softmax
+            };
+            let topk_method = if self.moe_router_enable_expert_bias.unwrap_or(true) {
+                TopkMethod::NoauxTc
+            } else {
+                TopkMethod::Greedy
+            };
+
+            config.deepseek_moe = DeepSeekMoeConfig {
+                n_shared_experts: self.n_shared_experts.unwrap_or(0),
+                first_k_dense_replace: self.first_k_dense_replace.unwrap_or(0),
+                moe_layer_freq: 1,
+                routed_scaling_factor: self.routed_scaling_factor.unwrap_or(1.0),
+                scoring_func,
+                topk_method,
                 norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
                 n_group: 1,
                 topk_group: 1,
@@ -1197,5 +1265,75 @@ mod tests {
         assert_eq!(cfg.deepseek_moe.scoring_func, ScoringFunc::Sigmoid);
         assert_eq!(cfg.deepseek_moe.topk_method, TopkMethod::NoauxTc);
         assert!(cfg.deepseek_moe.norm_topk_prob);
+    }
+
+    /// Trimmed real tencent/Hy3/config.json (confirmed against the actual
+    /// released file during Phase 3 design revision — not a guess).
+    const HY3_CONFIG: &str = r#"{
+        "architectures": ["HYV3ForCausalLM"],
+        "model_type": "hy_v3",
+        "hidden_size": 4096,
+        "intermediate_size": 13312,
+        "moe_intermediate_size": 1536,
+        "num_hidden_layers": 80,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "max_position_embeddings": 262144,
+        "rms_norm_eps": 1e-05,
+        "vocab_size": 120832,
+        "tie_word_embeddings": false,
+        "first_k_dense_replace": 1,
+        "num_experts": 192,
+        "num_experts_per_tok": 8,
+        "num_shared_experts": 1,
+        "moe_router_enable_expert_bias": true,
+        "moe_router_use_sigmoid": true,
+        "route_norm": true,
+        "router_scaling_factor": 2.826,
+        "rope_parameters": {
+            "rope_theta": 11158840.0,
+            "rope_type": "default"
+        }
+    }"#;
+
+    #[test]
+    fn hy3_detects_architecture_and_config() {
+        let config = HfConfig::from_json(HY3_CONFIG).unwrap();
+        assert_eq!(config.architecture(), Architecture::Hy3);
+
+        let model_config = config.to_model_config().unwrap();
+        assert_eq!(model_config.num_experts, 192);
+        assert_eq!(model_config.num_experts_per_token, 8);
+        assert_eq!(model_config.expert_intermediate_size, 1536);
+        assert_eq!(model_config.deepseek_moe.n_shared_experts, 1);
+        assert_eq!(model_config.deepseek_moe.first_k_dense_replace, 1);
+        assert_eq!(model_config.deepseek_moe.scoring_func, ScoringFunc::Sigmoid);
+        assert_eq!(model_config.deepseek_moe.topk_method, TopkMethod::NoauxTc);
+        assert!(model_config.deepseek_moe.norm_topk_prob);
+        assert_eq!(model_config.deepseek_moe.routed_scaling_factor, 2.826);
+        assert_eq!(model_config.deepseek_moe.n_group, 1);
+        assert_eq!(model_config.deepseek_moe.topk_group, 1);
+
+        // rope_theta is nested under rope_parameters for Hy3, not top-level.
+        assert_eq!(model_config.rope_config.freq_base, 11158840.0);
+
+        // No CLA field exists for Hy3 at all — must stay inactive.
+        assert!(model_config.kv_source_layer.is_none());
+    }
+
+    #[test]
+    fn hy3_field_aliases_accept_renamed_deepseek_shaped_keys() {
+        let json = r#"{
+            "model_type": "hy_v3",
+            "num_experts": 4,
+            "num_shared_experts": 2,
+            "router_scaling_factor": 1.5,
+            "route_norm": false
+        }"#;
+        let config = HfConfig::from_json(json).unwrap();
+        assert_eq!(config.n_shared_experts, Some(2));
+        assert_eq!(config.routed_scaling_factor, Some(1.5));
+        assert_eq!(config.norm_topk_prob, Some(false));
     }
 }
