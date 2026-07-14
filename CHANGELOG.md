@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - feat(streaming): opt-in --streaming mode streams MoE expert weights from disk (phase 1: CPU + GGUF; LRU cache, budget accounting, bit-identical to resident)
+- SafeTensors expert streaming (BF16, F16, F32 experts with per-expert lazy resolution; reads 2–4× larger than Q4 GGUF, GGUF quants remain recommended for streaming)
+- `--streaming-requant <FORMAT>` flag to re-quantize streamed experts on load (e.g., `q8_0` reduces cache ~4× vs BF16); output is not bit-identical to resident inference. FP8 checkpoints remain unsupported pending `DType::FP8E4M3`.
 
 ### Changed (Breaking)
 

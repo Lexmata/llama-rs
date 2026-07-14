@@ -123,7 +123,8 @@ For MoE models bigger than available RAM, `llama-rs run` can stream routed
 expert weights from disk on demand instead of loading every expert up
 front. Dense/shared weights, attention, and non-MoE layers are always
 resident; only routed experts are fetched lazily through a budget-accounted
-cache. Phase 1 covers GGUF on CPU only.
+cache. Supports GGUF (all quantization formats) and SafeTensors (BF16, F16, F32
+experts with per-expert lazy resolution) on CPU.
 
 ```bash
 llama-rs run big-moe-model.gguf -p "Hello" -n 50 \
@@ -145,15 +146,23 @@ Flags:
 - `--streaming-cache <lru|off>` — `lru` (default) keeps a budget-accounted
   LRU cache of fetched experts; `off` is a zero-copy, no-cache debug mode
   that re-reads every expert from disk on every access.
+- `--streaming-requant <FORMAT>` — optionally re-quantize streamed experts
+  on load (e.g., `q8_0`). Reduces memory footprint (~4× for BF16→Q8_0) but
+  produces output that is not bit-identical to resident inference.
+
+**Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
+2–4× larger per read than quantized GGUF experts (e.g., Q4_K_M); GGUF
+quantized formats remain the recommended choice for streaming workloads
+when model quality permits. See
+[docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md](docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md)
+for the full design and current phase status.
 
 Honest cold-performance caveat: streaming trades RAM for disk I/O. The
 first pass over a model's experts (and any cache eviction under a tight
 budget) pays real read latency per token that a fully resident model does
 not, so decode throughput is markedly slower than non-streaming inference
 on the same hardware — this trades speed for the ability to run models
-that otherwise wouldn't fit in RAM at all. See
-[docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md](docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md)
-for the full design and current phase status.
+that otherwise wouldn't fit in RAM at all.
 
 ### Model Information
 
