@@ -1079,4 +1079,84 @@ mod tests {
         assert_eq!(s.bytes_read, disk_bytes as u64);
         assert_eq!(s.resident_bytes, quantized_bytes as u64);
     }
+
+    // --- Fix 3: requant numerical round-trip oracle ----------------------
+
+    #[test]
+    fn requant_q8_0_roundtrip_matches_original_within_tolerance() {
+        use crate::safetensors::reader::write_test_safetensors;
+        use crate::safetensors::SafeTensorsDtype;
+        use crate::tensor::quant::{dequantize_q8_0_blocks, BlockQ8_0};
+
+        // 128 elements (4 Q8_0 blocks), each an integer 0..128 — bf16 can
+        // represent every integer in this range exactly (8 significant
+        // bits), so the "widened" value is bit-identical to the original,
+        // isolating the test to Q8_0's own quantization error rather than
+        // also having to account for bf16 truncation error.
+        let numel = 128usize;
+        let original: Vec<f32> = (0..numel).map(|i| i as f32).collect();
+        let bf16_bytes: Vec<u8> = original
+            .iter()
+            .map(|&f| (f.to_bits() >> 16) as u16)
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        write_test_safetensors(
+            dir.path(),
+            &[
+                ("e0.gate", vec![4, 32], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+                ("e0.up", vec![4, 32], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+                ("e0.down", vec![32, 4], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+            ],
+        );
+        let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
+        let specs = vec![ExpertSpec {
+            gate: st.tensor_spec("e0.gate").unwrap(),
+            up: st.tensor_spec("e0.up").unwrap(),
+            down: st.tensor_spec("e0.down").unwrap(),
+            use_gelu: false,
+        }];
+
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::SafeTensors(st)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                requant: Some(RequantMode::Q8_0),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let got = store.get_many(0, &[0]).unwrap();
+        assert_eq!(got[0].expert.gate_proj.dtype(), crate::tensor::DType::Q8_0);
+
+        let cached_bytes = got[0].expert.gate_proj.data();
+        let blocks: &[BlockQ8_0] = bytemuck::cast_slice(cached_bytes);
+        assert_eq!(blocks.len(), numel / 32);
+        let mut dequantized = vec![0f32; numel];
+        dequantize_q8_0_blocks(blocks, &mut dequantized);
+
+        // Deterministic garbage would not pass this: assert each dequantized
+        // value is within half a Q8_0 quantization step of the true
+        // original (the same tolerance the format's own rounding admits),
+        // not merely "some value came out."
+        for block_idx in 0..blocks.len() {
+            let block_vals = &original[block_idx * 32..(block_idx + 1) * 32];
+            let amax = block_vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d = amax / 127.0;
+            // Half a quantization step, plus a small epsilon for f16
+            // rounding of the per-block scale factor itself.
+            let tol = d / 2.0 + d * 0.01 + 1e-6;
+            for i in 0..32 {
+                let orig = block_vals[i];
+                let deq = dequantized[block_idx * 32 + i];
+                assert!(
+                    (orig - deq).abs() <= tol,
+                    "block {block_idx} idx {i}: orig={orig} deq={deq} tol={tol}"
+                );
+            }
+        }
+    }
 }
