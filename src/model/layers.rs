@@ -1188,6 +1188,10 @@ pub enum FfnLayer {
     NoGate(NoGateFeedForward),
     /// Mixture of Experts
     Moe(super::moe::MoeLayer),
+    /// Mixture of Experts with DeepSeek-style gating (softmax/sigmoid
+    /// scoring, optional expert-routing bias, routed_scaling_factor).
+    /// Used by Hunyuan-v1-MoE and Hy3, not just DeepSeek.
+    DeepSeekMoe(super::deepseek_moe::DeepSeekMoeLayer),
     /// No FFN (pure SSM layers like Mamba)
     Identity,
 }
@@ -1253,22 +1257,37 @@ impl TransformerLayer {
     pub fn ffn(&self) -> Option<&FeedForward> {
         match &self.ffn_layer {
             FfnLayer::Dense(ffn) => Some(ffn),
-            FfnLayer::NoGate(_) | FfnLayer::Moe(_) | FfnLayer::Identity => None,
+            FfnLayer::NoGate(_) | FfnLayer::Moe(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
+                None
+            }
         }
     }
 
     /// Get the MoE layer if this is not a dense or NoGate FFN layer
     pub fn moe(&self) -> Option<&super::moe::MoeLayer> {
         match &self.ffn_layer {
-            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => None,
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
+                None
+            }
             FfnLayer::Moe(moe) => Some(moe),
+        }
+    }
+
+    /// Get the DeepSeek-style MoE layer (Hunyuan-MoE, Hy3) if this is not a
+    /// dense, generic-MoE, or NoGate FFN layer
+    pub fn deepseek_moe(&self) -> Option<&super::deepseek_moe::DeepSeekMoeLayer> {
+        match &self.ffn_layer {
+            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => None,
+            FfnLayer::DeepSeekMoe(moe) => Some(moe),
         }
     }
 
     /// Get the NoGate FFN layer if this is not a dense or MoE layer
     pub fn no_gate_ffn(&self) -> Option<&NoGateFeedForward> {
         match &self.ffn_layer {
-            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::Identity => None,
+            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
+                None
+            }
             FfnLayer::NoGate(ffn) => Some(ffn),
         }
     }
@@ -1400,6 +1419,7 @@ impl TransformerLayer {
                     out
                 }
                 FfnLayer::Moe(moe) => moe.forward(&norm_out, backend)?,
+                FfnLayer::DeepSeekMoe(moe) => moe.forward(&norm_out, backend)?,
                 FfnLayer::Identity => unreachable!(),
             };
 
@@ -1451,6 +1471,7 @@ impl TransformerLayer {
                     out
                 }
                 FfnLayer::Moe(moe) => moe.forward(&ffn_norm_out, backend)?,
+                FfnLayer::DeepSeekMoe(moe) => moe.forward(&ffn_norm_out, backend)?,
                 FfnLayer::Identity => unreachable!(),
             };
 
@@ -1669,6 +1690,7 @@ impl TransformerLayer {
                     out
                 }
                 FfnLayer::Moe(moe) => moe.forward(&norm_out, backend)?,
+                FfnLayer::DeepSeekMoe(moe) => moe.forward(&norm_out, backend)?,
                 FfnLayer::Identity => unreachable!(),
             };
             {
@@ -1708,6 +1730,7 @@ impl TransformerLayer {
                     out
                 }
                 FfnLayer::Moe(moe) => moe.forward(&ffn_norm_out, backend)?,
+                FfnLayer::DeepSeekMoe(moe) => moe.forward(&ffn_norm_out, backend)?,
                 FfnLayer::Identity => unreachable!(),
             };
             if let Some(ref norm) = self.post_ffn_norm {
@@ -1928,5 +1951,77 @@ mod tests {
             before_data, after_data,
             "forward_turboquant: qk_norm_after_rope=false and true must produce different output with a non-uniform norm weight"
         );
+    }
+
+    #[test]
+    fn ffn_layer_deepseek_moe_variant_routes_through_forward() {
+        use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
+        use crate::model::deepseek_moe::DeepSeekMoeLayer;
+        use crate::model::moe::MoeExpert;
+
+        let hidden = 4usize;
+        let num_experts = 2usize;
+
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        let router_weight = Tensor::from_f32(
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            vec![num_experts, hidden],
+        )
+        .unwrap();
+        let experts: Vec<MoeExpert> = (0..num_experts)
+            .map(|_| MoeExpert::new(hidden, hidden))
+            .collect();
+        let moe = DeepSeekMoeLayer::new(cfg, hidden, num_experts, 1, router_weight, None, experts, vec![])
+            .unwrap();
+
+        let attn_norm = NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![4]).unwrap(), 1e-5).unwrap(),
+        );
+        let ffn_norm = NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![4]).unwrap(), 1e-5).unwrap(),
+        );
+        let wq = Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        let wk = Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        let wv = Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        let wo = Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        let attn = Attention::new(wq, wk, wv, wo, 1, 1, 4);
+
+        let layer = TransformerLayer {
+            attn_norm,
+            attn_layer: AttentionLayer::FullAttention(attn),
+            post_attn_norm: None,
+            ffn_norm,
+            ffn_layer: FfnLayer::DeepSeekMoe(moe),
+            post_ffn_norm: None,
+            layer_idx: 0,
+            use_parallel_residual: false,
+            rope_freq_base_override: 0.0,
+            plie_inp_gate: None,
+            plie_proj: None,
+            plie_post_norm: None,
+            layer_output_scale: None,
+        };
+
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let mut k_cache = Tensor::zeros(vec![1, 8, 4], DType::F32);
+        let mut v_cache = Tensor::zeros(vec![1, 8, 4], DType::F32);
+        let x = Tensor::from_f32(&[1.0, 0.5, -0.5, 0.25], vec![4]).unwrap();
+
+        let out = layer
+            .forward(&x, &mut k_cache, &mut v_cache, 0, 10000.0, 1.0, &backend, None, None, false)
+            .unwrap();
+
+        assert_eq!(out.shape(), &[4]);
     }
 }

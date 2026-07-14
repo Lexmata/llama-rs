@@ -185,94 +185,145 @@ expert tensors in `loader.rs`. New metadata keys: `hunyuan.expert_count`,
 
 ## Phase 3 — Hy3
 
+**Revised 2026-07-06** against real released weights (`tencent/Hy3`, public
+since 2026-04-23 — the design below was originally written when only
+`Hy3-preview` was known and no real checkpoint existed to confirm tensor
+names or the reference forward-pass logic against; that gap is now closed).
+Ground truth pulled directly from the real `model.safetensors.index.json`
+(fetched to the `spark` GB10 host, 47,138 tensor entries, grepped
+structurally) and from `transformers`' own native `HYV3ForCausalLM`
+reference implementation (`transformers/models/hy_v3/modeling_hy_v3.py`,
+installed via pip on `spark` — this is the model's own reference
+implementation, not a competing inference engine, so consulting it is
+consistent with the clean-room policy the same way a published paper or
+model card would be).
+
 ### 3.1 Architecture registration
 
-New `Architecture::Hy3` (or similarly named) variant. GGUF arch string: no
-public Hy3 GGUF exists yet (Hy3-preview is HF-only, no community
-quantization found during design) — the string will be confirmed against a
-real file's `general.architecture` key once one exists; provisionally
-`hy3`/`hunyuan-v3` pending that confirmation. SafeTensors dispatch on
-`model_type == "hy_v3"` added to the `hf_config.rs:313` match.
+New `Architecture::Hy3` variant. GGUF arch string: still no public Hy3 GGUF
+or community quantization exists (confirmed again during this revision) —
+remains provisional, to be confirmed against a real file's
+`general.architecture` key once one exists. SafeTensors dispatch on
+`model_type == "hy_v3"` added to the `hf_config.rs` architecture match.
 
 ### 3.2 Attention block
 
-Same GQA + `qk_norm_after_rope` attention as Phase 1, but **no CLA**
-(`kv_source_layer` stays `None` — Hy3's config has no `cla_share_factor`
-field at all) and **plain RoPE** (`rope_theta=11158840.0`, `rope_type:
-"default"` — no `NtkAlpha` scaling variant applied).
+Same GQA attention as Phase 1/2, but with **two corrections from the
+original design**:
+
+- **QK-norm is applied BEFORE RoPE**, not after. Confirmed literally from
+  `HYV3Attention.forward`: `query_states = self.q_norm(query_states)` /
+  `key_states = self.k_norm(key_states)` happen, then
+  `apply_rotary_pos_emb(...)` is called afterward. This is the **existing**
+  Qwen3-style ordering already generic in this codebase (`qk_norm_after_rope`
+  defaults to `false`) — Hy3 needs `Architecture::Hy3` added to
+  `uses_qk_norm()` but does **NOT** need `set_qk_norm_after_rope(true)`
+  (unlike Hunyuan-Dense/MoE, which do). Zero new attention-ordering code.
+- **No CLA** (`kv_source_layer` stays `None` — Hy3's config has no
+  `cla_share_factor` field at all) and **plain RoPE**
+  (`rope_theta=11158840.0`, `rope_type: "default"` — no `NtkAlpha` scaling
+  variant applied), as originally designed.
 
 ### 3.3 MoE gating
 
+Confirmed literally from `HYV3MoE`/`HYV3TopKRouter.forward` (quoted from the
+real reference implementation):
+```python
+routing_weights = torch.sigmoid(router_logits)
+scores_for_choice = routing_weights + e_score_correction_bias
+_, top_k_index = torch.topk(scores_for_choice, self.top_k, dim=-1, sorted=False)
+top_k_weights = routing_weights.gather(1, top_k_index)          # unbiased weights
+top_k_weights = top_k_weights / (top_k_weights.sum(-1, keepdim=True) + 1e-20)  # always renorm
+top_k_weights = top_k_weights * self.router_scaling_factor       # scale after renorm
+...
+hidden_states = routed_output + self.shared_experts(hidden_states)  # plain addition
+```
+This is **exactly** `DeepSeekMoeLayer`'s existing `NoauxTc` + `Sigmoid` +
+`norm_topk_prob=true` + `routed_scaling_factor` path, already implemented
+and tested (bias affects only which experts get selected, not their
+weight — confirmed identical to the V3/Kimi-K2 convention this codebase's
+`deepseek_moe.rs` already encodes). Config:
 `DeepSeekMoeConfig { scoring_func: Sigmoid, topk_method: NoauxTc, n_group: 1,
 topk_group: 1, n_shared_experts: 1, routed_scaling_factor: 2.826,
-first_k_dense_replace: 1, norm_topk_prob: <route_norm> }`. Requires an
-`expert_routing_bias` tensor per `DeepSeekMoeLayer`'s existing `NoauxTc`
-contract (`deepseek_moe.rs:100-102`) — Hy3's `moe_router_enable_expert_bias:
-true` confirms this tensor exists in the checkpoint.
+first_k_dense_replace: 1, norm_topk_prob: true }`. `mlp_layer_types[0] ==
+"dense"` (all other layers `"sparse"`) confirms layer 0 is the one dense
+layer matching `first_k_dense_replace: 1`, exactly like Phase 2's
+`moe_layer_num_skipped`.
 
-### 3.4 MTP layer (standalone, per DeepSeek-V3 paper convention)
+### 3.4 MTP — dropped from scope
 
-New `MtpLayer` in `hunyuan.rs`:
-- `input_proj: Linear` (`2 * hidden_size -> hidden_size`) combining the final
-  hidden state at position `t` with `embed(token_{t+1})`.
-- One `TransformerLayer` (same shape as the main decoder's layers).
-- Reuses the main model's `output_norm` and `lm_head` (no separate output
-  head — matches `num_nextn_predict_layers: 1` being a single extra layer,
-  not a full separate model).
-
-New `SpeculativeMode::MultiTokenPrediction` variant in `speculative.rs`
-alongside `DraftModel`/`SelfSpeculative`: draft phase runs the cheap `MtpLayer`
-instead of the current `SelfSpeculative` stub (which doesn't actually do
-early-exit today — see the `let _ = effective_draft_layers; // will be used
-when partial forward is supported` TODO at the top of
-`generate_self_speculative`); verify phase runs the full 80-layer model
-unchanged.
-
-Built independently of the DeepSeek V3 MTP work landing on
-`feature/CAI-18-deepseek-gguf` (per explicit decision — that branch isn't
-merged to `develop` yet). Flagged as a likely future reconciliation point:
-once that branch merges, `SpeculativeMode::MultiTokenPrediction` may end up
-shared across both architectures rather than duplicated, but that's an
-explicitly separate follow-up ticket, not blocking this one.
+**Original design built a standalone `MtpLayer` + `SpeculativeMode::
+MultiTokenPrediction`. This is now out of scope**, confirmed by reading the
+real reference implementation: `HYV3Model.__init__` only builds
+`config.num_hidden_layers` (80) `HYV3DecoderLayer`s; there is no MTP class,
+no `enorm`/`hnorm`/`eh_proj` reference, and no `nextn`/`mtp` string anywhere
+in `modeling_hy_v3.py`. The checkpoint's `model.layers.80.*` tensors
+(`enorm.weight`, `hnorm.weight`, `eh_proj.weight`, `final_layernorm.weight`,
+plus a full extra decoder layer's worth of attention+MoE weights) are
+training-time-only auxiliary weights that even Tencent's own inference code
+never loads. Implementation should simply **not attempt to load layer index
+80** — only `num_hidden_layers` (80, i.e. indices 0-79) layers are part of
+the model actually used for generation.
 
 ### 3.5 Tensor naming
 
-SafeTensors: `model.embed_tokens`, `model.layers.N.self_attn.*` (as Phase 1,
-no `query_layernorm`/`key_layernorm` naming difference expected but to be
-confirmed once real Hy3 weights exist), `model.layers.N.mlp.gate.wg`,
-`.expert_bias` (or similarly named correction-bias tensor — exact name TBC
-against real weights), shared/routed expert tensors as Phase 2, plus
-`model.mtp_layers.0.*` (or similar — exact naming TBC; no real checkpoint to
-confirm against yet). `lm_head` present since `tie_word_embeddings: false`
-for Hy3.
+Confirmed directly from the real `tencent/Hy3/model.safetensors.index.json`
+(not guessed):
 
-GGUF: no public quantization exists; naming will follow the same
-`blk.N.*`/`{arch}.*` conventions as Phase 1/2 plus new keys for
-`hy3.expert_bias` and MTP tensor names, confirmed once a real GGUF exists.
+- `model.embed_tokens.weight`, `model.norm.weight`, `lm_head.weight`
+  (present since `tie_word_embeddings: false`).
+- Attention: `model.layers.N.self_attn.{q,k,v,o}_proj.weight`,
+  `self_attn.q_norm.weight` / `self_attn.k_norm.weight` — **same naming as
+  Qwen3/Phase 2's generic `q_norm`/`k_norm` arms, already handled by the
+  existing generic `map_hf_to_internal`**. No `query_layernorm`/
+  `key_layernorm` naming (that's Hunyuan v1-specific, confirmed NOT shared
+  by Hy3) — no new tensor-name mapping needed for attention at all.
+- Layer 0 (dense): `model.layers.0.mlp.{gate,up,down}_proj.weight` — plain
+  dense FFN naming, already handled generically.
+- Layers 1-79 (MoE): `model.layers.N.mlp.router.gate.weight` (router — new
+  name, not DeepSeek's `mlp.gate.weight` nor the `mlp.gate.wg.weight` this
+  design originally guessed), `model.layers.N.mlp.expert_bias` (flat name,
+  not nested under `mlp.gate.*`), `model.layers.N.mlp.shared_mlp.
+  {gate,up,down}_proj.weight` and `model.layers.N.mlp.experts.{E}.
+  {gate,up,down}_proj.weight` — **both identical to Phase 2's Hunyuan-v1-MoE
+  naming**, so `map_hunyuan_moe_expert`'s routed/shared-expert arms are
+  directly reusable; only the router arm's HF-side match string needs
+  updating/adding (`mlp.router.gate.weight`, not `mlp.gate.wg.weight`) plus a
+  new arm for `mlp.expert_bias` → an internal name `DeepSeekMoeLayer`'s
+  loader can read as the `expert_routing_bias` tensor.
+- Layer 80 (MTP): exists in the checkpoint but must NOT be loaded (see 3.4).
+
+GGUF: still no public quantization exists (re-confirmed) — naming will
+follow the same `blk.N.*`/`{arch}.*` conventions as Phase 1/2, confirmed
+once a real GGUF exists.
 
 ### 3.6 Testing
 
-- Config fixture: trimmed `tencent/Hy3-preview/config.json` (already pulled
-  during design — see Background).
+- Config fixture: trimmed real `tencent/Hy3/config.json` (re-fetched during
+  this revision, includes the corrected field set).
 - Unit tests for the `DeepSeekMoeConfig` values above (sigmoid scoring +
   bias + `routed_scaling_factor=2.826` combination) — largely covered by
   existing `deepseek_moe.rs` tests already exercising this exact combination
-  for DeepSeek V3/Kimi K2; add a Hy3-shaped fixture case for the specific
-  `n_group=1` (no grouping) path if not already covered.
-- No runtime verification possible (no public weights/GGUF) — config-parse +
-  unit-test correctness is the bar, matching Kimi K2.5's validation ceiling
-  in CAI-17.
+  for DeepSeek V3/Kimi K2.
+- Runtime verification ceiling: full model (~590GB bf16 / ~295GB FP8) is
+  too large even for the `spark` GB10 host (119GB unified memory) — no
+  end-to-end generation is possible without a quantization/conversion
+  pipeline this codebase doesn't have yet for Hy3. Verification bar is
+  config-parse + real-tensor-name/shape confirmation (via the safetensors
+  index, already done for this revision) — stronger than pure config-fixture
+  testing (Kimi K2.5's ceiling in CAI-17) since it's checked against the
+  actual real file's tensor manifest, but still short of full generation.
 
 ## Risks / open items
 
-- Hy3 tensor and GGUF-arch-string naming is provisional throughout Phase 3 —
-  there's nothing to confirm it against yet. Implementation should re-check
-  against any newly published Hy3 GGUF or weight release before finalizing
-  tensor-name constants.
+- Hy3's GGUF arch string remains provisional — no public GGUF exists yet
+  (re-confirmed 2026-07-06). SafeTensors tensor naming is now confirmed
+  against the real checkpoint (see Phase 3 revision), so only the GGUF-side
+  key/tensor-name convention still needs confirmation once a GGUF exists.
 - CLA's `skip_kv` mechanism is verified generically (Gemma sliding-window
   sharing) but not yet exercised with MoE FFN layers in between — Phase 2
   should add a test combining CLA-shared attention with an MoE (not dense)
   FFN layer to confirm the two features compose cleanly.
-- MTP (Phase 3) will very likely need rework once
-  `feature/CAI-18-deepseek-gguf` merges; scoped as an explicit known
-  duplication, not an oversight.
+- MTP is out of scope for Phase 3 (revised 2026-07-06) — confirmed via the
+  real reference implementation that inference never uses it, so this is no
+  longer a risk to track.
