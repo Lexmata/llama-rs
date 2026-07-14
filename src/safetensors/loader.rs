@@ -161,19 +161,32 @@ impl SafeTensorsLoader {
     }
 }
 
+/// Single source of truth for the HF per-expert projection filename suffix
+/// (`model.layers.L.mlp.experts.E.{gate,up,down}_proj.weight`), shared by
+/// `parse_batched_expert_name` (fused GGUF-style name -> suffix) and
+/// `try_per_expert_spec` (per-expert SafeTensors/HF layout), so the two
+/// match arms can't drift out of sync.
+fn expert_proj_hf_suffix(proj: ExpertProj) -> &'static str {
+    match proj {
+        ExpertProj::Gate => "gate_proj.weight",
+        ExpertProj::Up => "up_proj.weight",
+        ExpertProj::Down => "down_proj.weight",
+    }
+}
+
 /// Parse `blk.{L}.ffn_{gate|up|down}_exps.weight` into the layer number and
 /// the per-expert HF projection filename.
 fn parse_batched_expert_name(internal_name: &str) -> Option<(usize, &'static str)> {
     let rest = internal_name.strip_prefix("blk.")?;
     let (layer_str, suffix) = rest.split_once('.')?;
     let layer_num: usize = layer_str.parse().ok()?;
-    let hf_proj_name = match suffix {
-        "ffn_gate_exps.weight" => "gate_proj.weight",
-        "ffn_up_exps.weight" => "up_proj.weight",
-        "ffn_down_exps.weight" => "down_proj.weight",
+    let proj = match suffix {
+        "ffn_gate_exps.weight" => ExpertProj::Gate,
+        "ffn_up_exps.weight" => ExpertProj::Up,
+        "ffn_down_exps.weight" => ExpertProj::Down,
         _ => return None,
     };
-    Some((layer_num, hf_proj_name))
+    Some((layer_num, expert_proj_hf_suffix(proj)))
 }
 
 impl ModelSource for SafeTensorsLoader {
@@ -301,11 +314,7 @@ impl ModelSource for SafeTensorsLoader {
         expert_idx: usize,
         proj: ExpertProj,
     ) -> Option<TensorSpec> {
-        let proj_name = match proj {
-            ExpertProj::Gate => "gate_proj.weight",
-            ExpertProj::Up => "up_proj.weight",
-            ExpertProj::Down => "down_proj.weight",
-        };
+        let proj_name = expert_proj_hf_suffix(proj);
         let hf_name = self.expert_tensor_name(layer_idx, expert_idx, proj_name)?;
         self.files.tensor_spec(&hf_name)
     }

@@ -12,16 +12,29 @@ pub use config::{
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, WeightSource};
 
-/// Resolve the three fused expert tensors for a MoE layer (`{prefix}.ffn_{gate,up,down}_exps.weight`)
-/// as lazy `TensorSpec`s, slice them per-expert, and register the layer with
-/// the `ExpertStore`. Shared by `loader::load_moe_layer` and
-/// `deepseek`'s MoE layer construction — both resolve to the same
-/// fetch-slice-register-wrap sequence, differing only in how an individual
-/// expert's slice is carved out of the fused tensor (`slice`).
+/// Resolve the three expert tensors for a MoE layer as lazy `TensorSpec`s,
+/// slice them per-expert, and register the layer with the `ExpertStore`.
+/// Shared by `loader::load_moe_layer` and `deepseek`'s MoE layer
+/// construction — both resolve to the same fetch-slice-register-wrap
+/// sequence, differing only in how an individual expert's slice is carved
+/// out of the fused tensor (`slice`).
 ///
-/// On success returns `ExpertBank::Streamed` wrapping `store`. If any of the
-/// three fused tensors cannot be resolved as a lazy spec, returns a
-/// `ModelError::ConfigError` naming the first missing tensor.
+/// Two resolution paths, tried in order:
+/// 1. **Fused** (GGUF-style): `{prefix}.ffn_{gate,up,down}_exps.weight` each
+///    resolve as a single lazy spec via `try_tensor_spec`, and `slice` carves
+///    out each expert's row from it.
+/// 2. **Per-expert fallback** (SafeTensors/HF-style layouts, which store each
+///    expert as its own tensor rather than a fused 3D one): if any of the
+///    three fused names fails to resolve, falls back to calling
+///    `try_per_expert_spec` once per `(expert, projection)` for all
+///    `num_experts` experts.
+///
+/// Error contract: on success returns `ExpertBank::Streamed` wrapping
+/// `store`. The fallback is only an error if a per-expert spec is ALSO
+/// missing for some `(expert, projection)` — in that case returns a
+/// `ModelError::ConfigError` naming `layer_idx`, the expert index, and which
+/// projection (gate/up/down) was missing (the first one encountered, not
+/// necessarily the only one).
 pub(crate) fn register_streamed_layer(
     source: &dyn crate::model::loader::ModelSource,
     store: std::sync::Arc<ExpertStore>,

@@ -153,7 +153,9 @@ Flags:
 **Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
 2–4× larger per read than quantized GGUF experts (e.g., Q4_K_M); GGUF
 quantized formats remain the recommended choice for streaming workloads
-when model quality permits. See
+when model quality permits. SafeTensors MoE streaming currently applies to
+DeepSeek/MLA-family checkpoints (per-expert HF tensor layout); other
+SafeTensors MoE architectures are not yet covered. See
 [docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md](docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md)
 for the full design and current phase status.
 

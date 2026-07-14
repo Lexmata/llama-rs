@@ -30,7 +30,7 @@ static REQUANT_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 /// has no alignment requirement and never panics on odd-length input —
 /// callers get `None` and fall through to the raw-copy fallback instead.
 fn widen_to_f32_panic_free(raw: &[u8], is_f16: bool) -> Option<Vec<f32>> {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return None;
     }
     Some(
@@ -504,10 +504,12 @@ impl ExpertStore {
             let numel: usize = ts.shape.iter().product();
             let is_f16 = ts.dtype == DType::F16;
             let is_bf16 = ts.dtype == DType::BF16;
-            if (is_f16 || is_bf16) && numel > 0 && numel % 32 == 0 {
-                if let Some(q) = requant_bf16_to_q8_0(bytes, is_f16) {
-                    return (q, DType::Q8_0);
-                }
+            if (is_f16 || is_bf16)
+                && numel > 0
+                && numel.is_multiple_of(32)
+                && let Some(q) = requant_bf16_to_q8_0(bytes, is_f16)
+            {
+                return (q, DType::Q8_0);
             }
             if REQUANT_FALLBACK_WARNED
                 .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
