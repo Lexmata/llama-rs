@@ -35,6 +35,24 @@ pub use store::{CachedExpert, ExpertStore, WeightSource};
 /// `ModelError::ConfigError` naming `layer_idx`, the expert index, and which
 /// projection (gate/up/down) was missing (the first one encountered, not
 /// necessarily the only one).
+/// Which fused-tensor axis convention a caller's `slice` closure assumes.
+/// Qwen2/Qwen3-MoE (`loader.rs`) always slices via `TensorSpec::expert_slice`,
+/// which strictly reads `shape[2]` as the expert axis (ne-order only) — the
+/// same convention `extract_expert_tensor`/`check_fused_expert_count` assume,
+/// so the A2 pre-loop validation applies as-is. DeepSeek slices via
+/// `TensorSpec::expert_slice_major`, which auto-detects expert-major
+/// (`shape[0] == n_experts`) OR ne-order (`shape[2] == n_experts`) — a
+/// strict shape[2]-only check would wrongly reject a legitimate
+/// expert-major DeepSeek fused tensor, so that path skips the pre-check
+/// here (its own per-call axis detection already errors when neither axis
+/// matches; A3 covers the analogous gap for DeepSeek's non-streaming
+/// `split_experts` path instead).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FusedLayoutConvention {
+    NeOrderOnly,
+    EitherAxis,
+}
+
 pub(crate) fn register_streamed_layer(
     source: &dyn crate::model::loader::ModelSource,
     store: std::sync::Arc<ExpertStore>,
@@ -42,6 +60,7 @@ pub(crate) fn register_streamed_layer(
     prefix: &str,
     num_experts: usize,
     use_gelu: bool,
+    layout: FusedLayoutConvention,
     slice: impl Fn(&TensorSpec, usize) -> Result<TensorSpec, String>,
 ) -> crate::model::ModelResult<crate::model::moe::ExpertBank> {
     use crate::model::error::ModelError;
@@ -55,16 +74,40 @@ pub(crate) fn register_streamed_layer(
     let down_spec = source.try_tensor_spec(&down_name);
 
     let specs: Vec<ExpertSpec> = match (gate_spec, up_spec, down_spec) {
-        (Some(g), Some(u), Some(d)) => (0..num_experts)
-            .map(|e| -> crate::model::ModelResult<ExpertSpec> {
-                Ok(ExpertSpec {
-                    gate: slice(&g, e).map_err(ModelError::ConfigError)?,
-                    up: slice(&u, e).map_err(ModelError::ConfigError)?,
-                    down: slice(&d, e).map_err(ModelError::ConfigError)?,
-                    use_gelu,
+        (Some(g), Some(u), Some(d)) => {
+            // A2: same fused-count validation as `loader::load_moe_layer`'s
+            // non-streaming path, applied here before any per-expert slice
+            // is attempted — this fused (GGUF-style) path is the streaming
+            // equivalent of that gap. The SafeTensors per-expert fallback
+            // below has no fused tensor and needs no such check. Only
+            // applies under the strict ne-order convention (see
+            // `FusedLayoutConvention`).
+            if layout == FusedLayoutConvention::NeOrderOnly {
+                if let Some(mismatch) =
+                    crate::model::moe::check_fused_expert_count(&g.shape, num_experts)
+                {
+                    let mut msg = format!(
+                        "layer {layer_idx}: fused expert tensor encodes {} experts, config declares {num_experts}",
+                        mismatch.encoded
+                    );
+                    if mismatch.legacy_axis_first_hint {
+                        msg.push_str(crate::model::moe::LEGACY_AXIS_FIRST_HINT);
+                    }
+                    return Err(ModelError::ConfigError(msg));
+                }
+            }
+
+            (0..num_experts)
+                .map(|e| -> crate::model::ModelResult<ExpertSpec> {
+                    Ok(ExpertSpec {
+                        gate: slice(&g, e).map_err(ModelError::ConfigError)?,
+                        up: slice(&u, e).map_err(ModelError::ConfigError)?,
+                        down: slice(&d, e).map_err(ModelError::ConfigError)?,
+                        use_gelu,
+                    })
                 })
-            })
-            .collect::<crate::model::ModelResult<_>>()?,
+                .collect::<crate::model::ModelResult<_>>()?
+        }
         _ => {
             // Fused triple incomplete (expected for SafeTensors/HF layouts,
             // which store experts as separate tensors) — fall back to the
@@ -165,6 +208,7 @@ mod tests {
             "blk.0",
             2,
             false,
+            FusedLayoutConvention::NeOrderOnly,
             |s, e| s.expert_slice(e),
         )
         .unwrap();
@@ -178,5 +222,73 @@ mod tests {
         // The store actually serves the registered experts.
         let got = store.get_many(0, &[0, 1]).unwrap();
         assert_eq!(got.len(), 2);
+    }
+
+    /// A2: the streaming FUSED path (GGUF-style) must apply the same
+    /// fused-count validation as `loader::load_moe_layer`'s non-streaming
+    /// path — a fused tensor whose shape[2] disagrees with the caller's
+    /// `num_experts` must error before any per-expert slice is attempted,
+    /// not silently register a wrong-count layer.
+    #[test]
+    fn register_streamed_layer_fused_shape2_mismatch_errors() {
+        let (_dir, gguf, _specs) = crate::model::streaming::store::test_fixture_n(2);
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(gguf)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            },
+        ));
+
+        struct FusedMismatchSource {
+            cfg: crate::model::ModelConfig,
+        }
+        impl crate::model::loader::ModelSource for FusedMismatchSource {
+            fn config(&self) -> &crate::model::ModelConfig {
+                &self.cfg
+            }
+            fn config_mut(&mut self) -> &mut crate::model::ModelConfig {
+                &mut self.cfg
+            }
+            fn architecture(&self) -> crate::model::Architecture {
+                crate::model::Architecture::Qwen3Moe
+            }
+            fn load_tensor(&self, name: &str) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                Err(crate::model::ModelError::MissingTensor(name.into()))
+            }
+            fn try_load_tensor(&self, _name: &str) -> Option<crate::tensor::Tensor> {
+                None
+            }
+            fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
+                // Fused tensor encodes 4 experts; caller below asks for 2.
+                Some(TensorSpec {
+                    shard: 0,
+                    offset: 0,
+                    len: 4 * 2 * 4,
+                    dtype: crate::tensor::DType::F32,
+                    shape: vec![2, 2, 4],
+                    name: name.to_string(),
+                })
+            }
+        }
+
+        let src = FusedMismatchSource {
+            cfg: Default::default(),
+        };
+        let err = register_streamed_layer(
+            &src,
+            Arc::clone(&store),
+            0,
+            "blk.0",
+            2,
+            false,
+            FusedLayoutConvention::NeOrderOnly,
+            |s, e| s.expert_slice(e),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains('4'), "expected fused count in message: {msg}");
+        assert!(msg.contains('2'), "expected config count in message: {msg}");
     }
 }

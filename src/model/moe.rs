@@ -15,6 +15,54 @@ use crate::backend::cpu::simd;
 use crate::tensor::{DType, Tensor};
 use rayon::prelude::*;
 
+/// A2/A3: a fused expert tensor's own encoded expert count (`shape[2]` in
+/// the `[in, out, n_experts]` ne-order convention used by both GGUF and
+/// SafeTensors fused MoE tensors) disagrees with the count a caller is
+/// about to assume.
+///
+/// Both `loader::load_moe_layer` (non-MLA) and `deepseek::split_experts`'s
+/// call site share this exact failure class: extraction/splitting logic
+/// that derives its own count from something other than the fused
+/// tensor's true shape (a caller-bounded loop, or plain numel
+/// divisibility) can silently succeed against a fused tensor that encodes
+/// a different expert count, dropping or mis-slicing experts with no
+/// diagnostic until a mid-generation panic or wrong-token output. Catching
+/// this once, at load time, before any extraction is attempted, closes
+/// that gap for both call sites.
+pub(crate) struct FusedExpertCountMismatch {
+    /// The fused tensor's own `shape[2]`.
+    pub encoded: usize,
+    /// `shape[0]` also equals `expected` — the tensor is very likely the
+    /// legacy expert-axis-first layout (`[n_experts, in, out]`) misread
+    /// under the ne-order convention; callers should append a diagnostic
+    /// hint for this case.
+    pub legacy_axis_first_hint: bool,
+}
+
+/// Returns `Some` when a 3D fused tensor's encoded expert count
+/// (`shape[2]`) disagrees with `expected`. Non-3D shapes (e.g. an
+/// already-flattened tensor) are not this convention and return `None`,
+/// leaving validation to whatever the caller does next.
+pub(crate) fn check_fused_expert_count(
+    shape: &[usize],
+    expected: usize,
+) -> Option<FusedExpertCountMismatch> {
+    if shape.len() != 3 {
+        return None;
+    }
+    let encoded = shape[2];
+    if encoded == expected {
+        return None;
+    }
+    Some(FusedExpertCountMismatch {
+        encoded,
+        legacy_axis_first_hint: shape[0] == expected,
+    })
+}
+
+/// Shared diagnostic suffix appended when `legacy_axis_first_hint` fires.
+pub(crate) const LEGACY_AXIS_FIRST_HINT: &str = "; tensor appears to be expert-axis-first ([n_experts, ...]); expected ne-order ([in, out, n_experts])";
+
 /// MoE configuration
 #[derive(Debug, Clone)]
 pub struct MoeConfig {

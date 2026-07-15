@@ -1930,10 +1930,20 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     let store = source.expert_store();
     let streaming = source.streaming_config().enabled && store.is_some();
 
-    // Captures the fused expert tensor's shape[0] (non-streaming path only —
-    // it's the tensor we have directly in hand) so the C4 legacy-layout
-    // diagnostic below can compare it against the expected expert count.
-    let mut fused_shape0: Option<usize> = None;
+    // A2: load-time expert-count agreement check, BEFORE any extraction is
+    // attempted. `extract_expert_tensor` derives its own per-call expert
+    // count from the fused tensor's own shape[2] rather than trusting the
+    // caller's iteration bound, so a fused tensor whose encoded count
+    // disagrees with `config.num_experts` must be caught here — checking
+    // only `experts.len() == num_experts` post-loop is tautological (the
+    // loop always iterates exactly `0..num_experts`, so it always produces
+    // `num_experts` entries regardless of what the fused tensor actually
+    // encodes) and silently truncates/drops experts, or mis-slices a
+    // legacy expert-axis-first file whose router and config happen to
+    // agree. Placing this before the loop also ensures a too-small fused
+    // tensor surfaces this rich diagnostic instead of `extract_expert_tensor`'s
+    // raw "out of bounds" error.
+    let router_experts = router.num_experts();
 
     let experts = if streaming {
         let store = store.unwrap();
@@ -1944,14 +1954,24 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
             &prefix,
             num_experts,
             config.uses_gelu,
+            super::streaming::FusedLayoutConvention::NeOrderOnly,
             |s, e| s.expert_slice(e),
         )?
     } else {
         let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
         let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
         let down_exps = source.load_tensor(&format!("{}.ffn_down_exps.weight", prefix))?;
-        if gate_exps.shape().len() == 3 {
-            fused_shape0 = Some(gate_exps.shape()[0]);
+
+        if let Some(mismatch) = super::moe::check_fused_expert_count(gate_exps.shape(), num_experts)
+        {
+            let mut msg = format!(
+                "MoE layer {layer_idx}: expert count mismatch — router declares {router_experts} experts, fused tensor encodes {} experts, config declares {num_experts} (all three must agree)",
+                mismatch.encoded
+            );
+            if mismatch.legacy_axis_first_hint {
+                msg.push_str(super::moe::LEGACY_AXIS_FIRST_HINT);
+            }
+            return Err(ModelError::ConfigError(msg));
         }
 
         let mut experts = Vec::with_capacity(num_experts);
@@ -1974,31 +1994,16 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
         ExpertBank::Resident(experts)
     };
 
-    // C3: load-time expert-count agreement check. `extract_expert_tensor`
-    // derives its own expert count from the fused tensor's own shape rather
-    // than trusting the caller's iteration bound, so a fused/router tensor
-    // whose encoded expert count disagrees with `config.num_experts` no
-    // longer errors here — it used to silently load and panic mid-generation
-    // when the router (built from its own weight shape) later produced an
-    // out-of-range expert index into an `ExpertBank` sized to
-    // `config.num_experts`. Catch that at load time instead.
-    let router_experts = router.num_experts();
-    let loaded_experts = experts.len();
-    if router_experts != num_experts || loaded_experts != num_experts {
-        let mut msg = format!(
-            "MoE layer {layer_idx}: expert count mismatch — router declares {router_experts} experts, {loaded_experts} experts were loaded, config declares {num_experts} (all three must agree)"
-        );
-        // C4: a fused tensor still shaped expert-axis-first
-        // ([n_experts, in, out]) is silently mis-sliced by
-        // `extract_expert_tensor`'s single ne-order convention — hint at
-        // that specific cause when the fused tensor's shape[0] matches the
-        // expected expert count (the tell-tale sign of the legacy layout).
-        if fused_shape0 == Some(num_experts) {
-            msg.push_str(
-                "; tensor appears to be expert-axis-first ([n_experts, ...]); expected ne-order ([in, out, n_experts])",
-            );
-        }
-        return Err(ModelError::ConfigError(msg));
+    // S1: the fused-tensor-vs-config leg is validated above (pre-loop, for
+    // the non-streaming path) and inside `register_streamed_layer`'s FUSED
+    // branch (for the streaming path); the only remaining independent count
+    // to check post-hoc is the router's, since a fused tensor with no
+    // count-vs-config mismatch could still be paired with a router built
+    // from a differently-shaped weight.
+    if router_experts != num_experts {
+        return Err(ModelError::ConfigError(format!(
+            "MoE layer {layer_idx}: expert count mismatch — router declares {router_experts} experts, config declares {num_experts} (all three must agree)"
+        )));
     }
 
     // Load shared experts if present (Qwen3Next)
@@ -2366,6 +2371,154 @@ mod tests {
             msg.contains("expert-axis-first"),
             "expected legacy-layout hint: {msg}"
         );
+    }
+
+    /// A2: fused tensor encodes MORE experts than config declares, while
+    /// router and config agree (the "silent truncation" case: the old
+    /// tautological `loaded_experts != num_experts` check could never catch
+    /// this, since the extraction loop is bounded by `config.num_experts`
+    /// and therefore always produces exactly that many entries).
+    #[test]
+    fn test_load_moe_layer_fused_shape2_exceeds_config_errors_at_load() {
+        let hidden = 2usize;
+        let expert_ffn = 3usize;
+        let config_num_experts = 4usize;
+        let fused_num_experts = 8usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, config_num_experts], DType::F32),
+        );
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![hidden, expert_ffn, fused_num_experts], DType::F32),
+            );
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts: config_num_experts,
+            num_experts_per_token: 2,
+            expert_intermediate_size: expert_ffn,
+            ..Default::default()
+        };
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let err = load_moe_layer(&src, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains('8'), "expected fused count in message: {msg}");
+        assert!(msg.contains('4'), "expected config count in message: {msg}");
+    }
+
+    /// A2: a self-consistent legacy expert-axis-first file ([n, in, out])
+    /// where router and config both agree on `n` still gets caught, because
+    /// the pre-loop check reads the fused tensor's own shape[2] (= out,
+    /// which here is NOT n) rather than trusting the loop's iteration
+    /// count.
+    #[test]
+    fn test_load_moe_layer_self_consistent_legacy_layout_errors_at_load() {
+        let hidden = 3usize;
+        let n_experts = 4usize;
+        let legacy_out = 6usize; // deliberately != n_experts
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, n_experts], DType::F32),
+        );
+        // Legacy expert-axis-first layout: real shape [n_experts, hidden, out].
+        // Router and config both agree on n_experts; only the fused
+        // tensor's own shape[2] (= legacy_out) disagrees.
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![n_experts, hidden, legacy_out], DType::F32),
+            );
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts: n_experts,
+            num_experts_per_token: 2,
+            expert_intermediate_size: hidden,
+            ..Default::default()
+        };
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let err = load_moe_layer(&src, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("expert-axis-first"),
+            "expected legacy-layout hint: {msg}"
+        );
+    }
+
+    /// A2: fused tensor encodes FEWER experts than config declares — must
+    /// route through the rich three-count diagnostic, not
+    /// `extract_expert_tensor`'s raw "out of bounds" error (which used to
+    /// fire first because the count check ran after the extraction loop).
+    #[test]
+    fn test_load_moe_layer_fused_shape2_below_config_gets_rich_error_not_raw_bounds() {
+        let hidden = 2usize;
+        let expert_ffn = 3usize;
+        let config_num_experts = 8usize;
+        let fused_num_experts = 4usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, config_num_experts], DType::F32),
+        );
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![hidden, expert_ffn, fused_num_experts], DType::F32),
+            );
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts: config_num_experts,
+            num_experts_per_token: 2,
+            expert_intermediate_size: expert_ffn,
+            ..Default::default()
+        };
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let err = load_moe_layer(&src, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("out of bounds"),
+            "expected the rich mismatch diagnostic, not the raw bounds error: {msg}"
+        );
+        assert!(msg.contains('4'), "expected fused count in message: {msg}");
+        assert!(msg.contains('8'), "expected config count in message: {msg}");
     }
 
     /// A2: F16 shared-expert gate tensors must dequantize to F32 with
