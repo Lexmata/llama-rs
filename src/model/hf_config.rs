@@ -660,7 +660,9 @@ impl HfConfig {
                 // Qwen2MoeConfig class defaults norm_topk_prob to False;
                 // Qwen3MoeConfig (and everything else routed through this
                 // non-MLA MoE branch) defaults it to True. Explicit
-                // `norm_topk_prob` in config.json always wins.
+                // `norm_topk_prob` in config.json always wins. C4: promote
+                // this `matches!` to an `Architecture` method if a third
+                // family ever disagrees with both defaults.
                 config.moe_renormalize_topk = self
                     .norm_topk_prob
                     .unwrap_or(!matches!(architecture, Architecture::Qwen2Moe));
