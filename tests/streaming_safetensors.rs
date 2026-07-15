@@ -3,9 +3,8 @@
 
 mod common;
 
-use llama_rs::backend::Backend;
 use llama_rs::model::streaming::{CacheMode, StreamingConfig};
-use llama_rs::model::{Model, ModelSource};
+use llama_rs::model::ModelSource;
 use llama_rs::safetensors::SafeTensorsLoader;
 
 #[test]
@@ -58,26 +57,7 @@ fn safetensors_streaming_engages_and_records_misses() {
     let model = llama_rs::model::deepseek::build_deepseek_model(&loader).unwrap();
 
     // Greedy-decode 8 tokens from a fixed prompt of token ids.
-    let backend: std::sync::Arc<dyn Backend> =
-        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
-    let mut ctx = model.create_context(backend.clone());
-
-    let argmax = |logits: &llama_rs::tensor::Tensor| -> u32 {
-        let data = logits.as_f32().unwrap();
-        data.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap()
-            .0 as u32
-    };
-
-    let mut logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
-    let mut _next = argmax(&logits);
-
-    for _ in 1..8 {
-        logits = model.forward(&[_next], &mut ctx).unwrap();
-        _next = argmax(&logits);
-    }
+    let _ = common::greedy_tokens_bytes_from_model(&model, &[1, 2, 3], 8);
 
     let stats = store.stats();
     assert!(stats.misses > 0, "expected cache misses under SafeTensors streaming");
@@ -140,26 +120,7 @@ fn qwen3_moe_streaming_engages_and_records_misses() {
 
     let model = llama_rs::model::build_llama_model(&loader).unwrap();
 
-    let backend: std::sync::Arc<dyn Backend> =
-        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
-    let mut ctx = model.create_context(backend.clone());
-
-    let argmax = |logits: &llama_rs::tensor::Tensor| -> u32 {
-        let data = logits.as_f32().unwrap();
-        data.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap()
-            .0 as u32
-    };
-
-    let mut logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
-    let mut next = argmax(&logits);
-
-    for _ in 1..8 {
-        logits = model.forward(&[next], &mut ctx).unwrap();
-        next = argmax(&logits);
-    }
+    let _ = common::greedy_tokens_bytes_from_model(&model, &[1, 2, 3], 8);
 
     let stats = store.stats();
     assert!(

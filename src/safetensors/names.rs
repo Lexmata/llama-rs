@@ -11,6 +11,21 @@ fn is_batched_expert_internal(internal_name: &str) -> bool {
         || internal_name.ends_with(".ffn_down_exps.weight")
 }
 
+/// Whether `architecture`'s HF checkpoints use the DeepSeek-shaped
+/// `mlp.experts.{E}.{gate,up,down}_proj.weight` / `mlp.gate.weight` /
+/// `mlp.shared_expert(s)...` naming that `map_deepseek_expert` parses.
+///
+/// Scoped deliberately narrow: the MLA family (DeepSeek V2/V3, Kimi K2) plus
+/// the specific non-MLA Qwen-MoE variants verified to share this exact HF
+/// naming (Qwen2-MoE, Qwen3-MoE). Do NOT widen this to `architecture.is_moe()`
+/// generally — that set also includes Mixtral, Dbrx, GLM4Moe, and others
+/// with their own (different) HF naming conventions that were never
+/// correctly served by `map_deepseek_expert` and would silently mismatch if
+/// routed through it.
+fn uses_deepseek_style_expert_naming(architecture: Architecture) -> bool {
+    architecture.uses_mla() || matches!(architecture, Architecture::Qwen2Moe | Architecture::Qwen3Moe)
+}
+
 /// Bidirectional mapper between HuggingFace and internal tensor names.
 pub struct TensorNameMapper {
     /// HuggingFace name → internal name
@@ -29,25 +44,18 @@ impl TensorNameMapper {
         let mut internal_to_hf = HashMap::new();
 
         let is_gemma = architecture.is_gemma();
-        // MLA family (DeepSeek V2/V3 + Kimi K2) all share the same MLA tensor
-        // naming, expert batching, and shared-expert layout.
-        let is_deepseek = architecture.uses_mla();
-        // Non-MLA MoE families (Qwen2/Qwen3-MoE) use the same
-        // `mlp.experts.{E}.{gate,up,down}_proj.weight` batching and
-        // `mlp.gate.weight` router name as DeepSeek's per-expert tensors —
-        // the MLA-only arms inside map_deepseek_expert (q_a/kv_a/o_proj,
-        // shared-expert, nextn) simply never match Qwen's HF names, so
-        // widening the gate is a no-op for those architectures. The
-        // `is_deepseek` OR-term is load-bearing on its own: bare `DeepSeek`
-        // (V2 without MLA / non-MLA variants, if any) is not in `is_moe()`,
-        // so without `is_deepseek` here those tensors would fall through to
-        // `map_hf_to_internal` and lose their expert/router/MLA mappings.
-        let is_moe = is_deepseek || architecture.is_moe();
+        // MLA family (DeepSeek V2/V3 + Kimi K2) plus the specific non-MLA
+        // Qwen-MoE variants that share the same HF expert/router/shared-expert
+        // naming `map_deepseek_expert` parses. Deliberately NOT `is_moe()`:
+        // that set also includes Mixtral, Dbrx, GLM4Moe, and others with
+        // their own HF naming conventions that `map_deepseek_expert` was
+        // never written for.
+        let uses_deepseek_naming = uses_deepseek_style_expert_naming(architecture);
 
         for hf_name in hf_names {
             // Try DeepSeek-shaped expert/router patterns first (also covers
             // non-MLA MoE families with the same per-expert tensor layout).
-            if is_moe && let Some(internal) = Self::map_deepseek_expert(hf_name) {
+            if uses_deepseek_naming && let Some(internal) = Self::map_deepseek_expert(hf_name) {
                 hf_to_internal.insert(hf_name.clone(), internal.clone());
                 // Per-expert tensors all collapse to the same batched internal
                 // name (blk.L.ffn_*_exps.weight), so the reverse direction is
@@ -225,6 +233,25 @@ impl TensorNameMapper {
                 return Some(format!("blk.{}.{}", layer_num, internal_suffix));
             }
 
+            // DeepSeek's shared experts (plural "shared_experts") and
+            // Qwen2-MoE's single always-on shared expert (singular
+            // "shared_expert") map to the same internal ffn_*_shexp names —
+            // the loader doesn't care which HF family produced them.
+            // Normalize the prefix once so the plural/singular arms can't
+            // drift out of sync with each other.
+            if let Some(proj) = suffix
+                .strip_prefix("mlp.shared_experts.")
+                .or_else(|| suffix.strip_prefix("mlp.shared_expert."))
+            {
+                let internal_suffix = match proj {
+                    "gate_proj.weight" => "ffn_gate_shexp.weight",
+                    "up_proj.weight" => "ffn_up_shexp.weight",
+                    "down_proj.weight" => "ffn_down_shexp.weight",
+                    _ => return None,
+                };
+                return Some(format!("blk.{}.{}", layer_num, internal_suffix));
+            }
+
             // DeepSeek V2/V3 MLA projections
             match suffix {
                 "self_attn.q_a_proj.weight" => {
@@ -286,30 +313,9 @@ impl TensorNameMapper {
                 "mlp.gate.e_score_correction_bias" => {
                     return Some(format!("blk.{}.exp_probs_b.bias", layer_num));
                 }
-                "mlp.shared_experts.gate_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_gate_shexp.weight", layer_num));
-                }
-                "mlp.shared_experts.up_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_up_shexp.weight", layer_num));
-                }
-                "mlp.shared_experts.down_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_down_shexp.weight", layer_num));
-                }
-
-                // Qwen2-MoE uses the SINGULAR "shared_expert" (vs. DeepSeek's
-                // plural "shared_experts") for its single always-on shared
-                // expert, plus a dedicated gate that mixes its output in.
-                // Same internal names as DeepSeek's shared experts — the
-                // loader doesn't care which HF family produced them.
-                "mlp.shared_expert.gate_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_gate_shexp.weight", layer_num));
-                }
-                "mlp.shared_expert.up_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_up_shexp.weight", layer_num));
-                }
-                "mlp.shared_expert.down_proj.weight" => {
-                    return Some(format!("blk.{}.ffn_down_shexp.weight", layer_num));
-                }
+                // Qwen2-MoE's dedicated gate that mixes the singular shared
+                // expert's output in (the shared_expert(s) projections
+                // themselves are handled above, before this match).
                 "mlp.shared_expert_gate.weight" => {
                     return Some(format!("blk.{}.ffn_gate_inp_shexp.weight", layer_num));
                 }

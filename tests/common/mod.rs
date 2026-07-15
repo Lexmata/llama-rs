@@ -183,13 +183,22 @@ pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+/// The exact floor `ExpertStore::validate_budget(top_k)` computes for a
+/// fixture with `top_k` routed experts, given each expert's per-projection
+/// element count (`hidden * expert_ffn`, the same for gate/up/down here)
+/// and its per-element byte width. Shared by every fixture's
+/// `*_floor_budget` helper so the formula can't drift between them.
+fn moe_floor_budget(hidden: usize, expert_ffn: usize, top_k: usize, elem_bytes: usize) -> u64 {
+    let per_expert_bytes = 3 * hidden * expert_ffn * elem_bytes;
+    (top_k as u64) * (per_expert_bytes as u64) * 2
+}
+
 /// The exact floor `ExpertStore::validate_budget(top_k)` computes for this
 /// fixture: `top_k * largest_expert_bytes * 2`. Used to pick a
 /// pathologically tiny-but-valid LRU budget that forces eviction on every
 /// layer switch (2 layers x 4 experts compete for room for ~4 experts).
 pub fn floor_budget() -> u64 {
-    let per_expert_bytes = 3 * HIDDEN * EXPERT_FFN * std::mem::size_of::<f32>();
-    (TOP_K as u64) * (per_expert_bytes as u64) * 2
+    moe_floor_budget(HIDDEN, EXPERT_FFN, TOP_K, std::mem::size_of::<f32>())
 }
 
 /// Greedy-decode `n` tokens from `prompt` (prefill + n-1 autoregressive
@@ -309,6 +318,227 @@ fn write_mixed_safetensors(path: &std::path::Path, entries: &[StEntry]) {
     std::io::Write::write_all(&mut f, &data_buf).unwrap();
 }
 
+/// Which attention layout `write_moe_safetensors_common` should emit for a
+/// layer — the one axis these two fixtures genuinely differ on. Everything
+/// else (embeddings, norms, router, per-expert projections) is identical in
+/// shape/seed pattern between the DeepSeek-MLA and Qwen3-direct fixtures.
+enum AttnBlock {
+    /// DeepSeek-style MLA: fused q_proj, compressed kv_a (+ its layernorm),
+    /// decompressed kv_b, output projection. No qk-norm.
+    Mla {
+        kv_lora: usize,
+        qk_nope: usize,
+        qk_rope: usize,
+        v_head: usize,
+    },
+    /// Qwen3-style direct attention: separate q/k/v/o projections plus
+    /// per-head qk-norm.
+    Direct { head_dim: usize },
+}
+
+/// Appends one layer's attention-block tensor entries, matching
+/// `write_tiny_moe_safetensors`'s (MLA) and `write_tiny_qwen3_moe_safetensors`'s
+/// (direct) original entry order/seeds exactly.
+fn push_attn_entries(
+    entries: &mut Vec<StEntry>,
+    attn: &AttnBlock,
+    p: &str,
+    hidden: usize,
+    n_heads: usize,
+    seed: u32,
+) {
+    match attn {
+        AttnBlock::Mla {
+            kv_lora,
+            qk_nope,
+            qk_rope,
+            v_head,
+        } => {
+            let (kv_lora, qk_nope, qk_rope, v_head) = (*kv_lora, *qk_nope, *qk_rope, *v_head);
+            let qk_head_dim = qk_nope + qk_rope;
+
+            // Direct (non-LoRA) Q projection: HF [out, in] = [heads*qk_head_dim, hidden].
+            entries.push((
+                format!("{p}.self_attn.q_proj.weight"),
+                vec![n_heads * qk_head_dim, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * qk_head_dim * hidden, seed + 1)),
+            ));
+            // KV-A (compressed latent + rope) projection: [out, in] = [lora+qk_rope, hidden].
+            entries.push((
+                format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+                vec![kv_lora + qk_rope, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals((kv_lora + qk_rope) * hidden, seed + 2)),
+            ));
+            entries.push((
+                format!("{p}.self_attn.kv_a_layernorm.weight"),
+                vec![kv_lora],
+                "F32",
+                st_f32_bytes(&vec![1.0f32; kv_lora]),
+            ));
+            // KV-B (decompressed nope-K + V) projection: [out, in] = [heads*(nope+v), lora].
+            entries.push((
+                format!("{p}.self_attn.kv_b_proj.weight"),
+                vec![n_heads * (qk_nope + v_head), kv_lora],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * (qk_nope + v_head) * kv_lora, seed + 3)),
+            ));
+            // Output projection: [out, in] = [hidden, heads*v_head].
+            entries.push((
+                format!("{p}.self_attn.o_proj.weight"),
+                vec![hidden, n_heads * v_head],
+                "F32",
+                st_f32_bytes(&st_gen_vals(hidden * n_heads * v_head, seed + 4)),
+            ));
+        }
+        AttnBlock::Direct { head_dim } => {
+            let head_dim = *head_dim;
+
+            // Direct (non-LoRA) Q/K/V projections: HF [out, in] = [heads*head_dim, hidden].
+            entries.push((
+                format!("{p}.self_attn.q_proj.weight"),
+                vec![n_heads * head_dim, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * head_dim * hidden, seed + 1)),
+            ));
+            entries.push((
+                format!("{p}.self_attn.k_proj.weight"),
+                vec![n_heads * head_dim, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * head_dim * hidden, seed + 2)),
+            ));
+            entries.push((
+                format!("{p}.self_attn.v_proj.weight"),
+                vec![n_heads * head_dim, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * head_dim * hidden, seed + 3)),
+            ));
+            entries.push((
+                format!("{p}.self_attn.o_proj.weight"),
+                vec![hidden, n_heads * head_dim],
+                "F32",
+                st_f32_bytes(&st_gen_vals(hidden * n_heads * head_dim, seed + 4)),
+            ));
+
+            // Qwen3 per-head qk-norm: shape [head_dim].
+            entries.push((
+                format!("{p}.self_attn.q_norm.weight"),
+                vec![head_dim],
+                "F32",
+                st_f32_bytes(&vec![1.0f32; head_dim]),
+            ));
+            entries.push((
+                format!("{p}.self_attn.k_norm.weight"),
+                vec![head_dim],
+                "F32",
+                st_f32_bytes(&vec![1.0f32; head_dim]),
+            ));
+        }
+    }
+}
+
+/// Shared body of `write_tiny_moe_safetensors` (DeepSeek-MLA) and
+/// `write_tiny_qwen3_moe_safetensors` (Qwen3-direct): writes `config.json`
+/// (caller-supplied, since MLA vs non-MLA config keys differ entirely) plus
+/// embeddings/norms/lm_head/router/per-expert-projection tensor entries —
+/// identical in shape/seed pattern between the two fixtures — with the
+/// attention block carved out via `AttnBlock`.
+fn write_moe_safetensors_common(
+    dir_path: &std::path::Path,
+    config: serde_json::Value,
+    vocab: usize,
+    hidden: usize,
+    n_layers: usize,
+    n_heads: usize,
+    num_experts: usize,
+    expert_ffn: usize,
+    attn: AttnBlock,
+) {
+    std::fs::write(
+        dir_path.join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut entries: Vec<StEntry> = Vec::new();
+
+    entries.push((
+        "model.embed_tokens.weight".into(),
+        vec![vocab, hidden],
+        "F32",
+        st_f32_bytes(&st_gen_vals(vocab * hidden, 1)),
+    ));
+    entries.push((
+        "model.norm.weight".into(),
+        vec![hidden],
+        "F32",
+        st_f32_bytes(&vec![1.0f32; hidden]),
+    ));
+    entries.push((
+        "lm_head.weight".into(),
+        vec![vocab, hidden],
+        "F32",
+        st_f32_bytes(&st_gen_vals(vocab * hidden, 2)),
+    ));
+
+    for l in 0..n_layers {
+        let seed = 100 * (l as u32 + 1);
+        let p = format!("model.layers.{l}");
+
+        entries.push((
+            format!("{p}.input_layernorm.weight"),
+            vec![hidden],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; hidden]),
+        ));
+        entries.push((
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![hidden],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; hidden]),
+        ));
+
+        push_attn_entries(&mut entries, &attn, &p, hidden, n_heads, seed);
+
+        // Router: HF [out, in] = [n_experts, hidden] (expert-major).
+        entries.push((
+            format!("{p}.mlp.gate.weight"),
+            vec![num_experts, hidden],
+            "F32",
+            st_f32_bytes(&st_gen_vals(num_experts * hidden, seed + 5)),
+        ));
+
+        // Per-expert projections, BF16, distinct per-expert values (phase-1
+        // fixture convention: seed the small-magnitude generator with
+        // `e * 1000` so experts are distinguishable without blowing up the
+        // forward pass with raw weight magnitudes of that size).
+        for e in 0..num_experts {
+            let expert_seed = seed + 10 + (e as u32) * 1000;
+            entries.push((
+                format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                vec![expert_ffn, hidden],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(expert_ffn * hidden, expert_seed)),
+            ));
+            entries.push((
+                format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                vec![expert_ffn, hidden],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(expert_ffn * hidden, expert_seed + 1)),
+            ));
+            entries.push((
+                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                vec![hidden, expert_ffn],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(hidden * expert_ffn, expert_seed + 2)),
+            ));
+        }
+    }
+
+    write_mixed_safetensors(&dir_path.join("model.safetensors"), &entries);
+}
+
 /// Writes a tiny synthetic DeepSeek-V2-Lite-shaped SafeTensors checkpoint:
 /// 2 layers (both MoE — `first_k_dense_replace` defaults to 0), hidden=8,
 /// 2 heads, MLA (kv_lora=4, qk_nope=4, qk_rope=2, v_head=4), 4 routed
@@ -343,125 +573,23 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
         "scoring_func": "softmax",
         "topk_method": "greedy",
     });
-    std::fs::write(
-        dir.path().join("config.json"),
-        serde_json::to_string_pretty(&config).unwrap(),
-    )
-    .unwrap();
 
-    let qk_head_dim = ST_QK_NOPE + ST_QK_ROPE;
-    let mut entries: Vec<StEntry> = Vec::new();
-
-    entries.push((
-        "model.embed_tokens.weight".into(),
-        vec![ST_VOCAB, ST_HIDDEN],
-        "F32",
-        st_f32_bytes(&st_gen_vals(ST_VOCAB * ST_HIDDEN, 1)),
-    ));
-    entries.push((
-        "model.norm.weight".into(),
-        vec![ST_HIDDEN],
-        "F32",
-        st_f32_bytes(&vec![1.0f32; ST_HIDDEN]),
-    ));
-    entries.push((
-        "lm_head.weight".into(),
-        vec![ST_VOCAB, ST_HIDDEN],
-        "F32",
-        st_f32_bytes(&st_gen_vals(ST_VOCAB * ST_HIDDEN, 2)),
-    ));
-
-    for l in 0..ST_N_LAYERS {
-        let seed = 100 * (l as u32 + 1);
-        let p = format!("model.layers.{l}");
-
-        entries.push((
-            format!("{p}.input_layernorm.weight"),
-            vec![ST_HIDDEN],
-            "F32",
-            st_f32_bytes(&vec![1.0f32; ST_HIDDEN]),
-        ));
-        entries.push((
-            format!("{p}.post_attention_layernorm.weight"),
-            vec![ST_HIDDEN],
-            "F32",
-            st_f32_bytes(&vec![1.0f32; ST_HIDDEN]),
-        ));
-
-        // Direct (non-LoRA) Q projection: HF [out, in] = [heads*qk_head_dim, hidden].
-        entries.push((
-            format!("{p}.self_attn.q_proj.weight"),
-            vec![ST_N_HEADS * qk_head_dim, ST_HIDDEN],
-            "F32",
-            st_f32_bytes(&st_gen_vals(ST_N_HEADS * qk_head_dim * ST_HIDDEN, seed + 1)),
-        ));
-        // KV-A (compressed latent + rope) projection: [out, in] = [lora+qk_rope, hidden].
-        entries.push((
-            format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
-            vec![ST_KV_LORA + ST_QK_ROPE, ST_HIDDEN],
-            "F32",
-            st_f32_bytes(&st_gen_vals((ST_KV_LORA + ST_QK_ROPE) * ST_HIDDEN, seed + 2)),
-        ));
-        entries.push((
-            format!("{p}.self_attn.kv_a_layernorm.weight"),
-            vec![ST_KV_LORA],
-            "F32",
-            st_f32_bytes(&vec![1.0f32; ST_KV_LORA]),
-        ));
-        // KV-B (decompressed nope-K + V) projection: [out, in] = [heads*(nope+v), lora].
-        entries.push((
-            format!("{p}.self_attn.kv_b_proj.weight"),
-            vec![ST_N_HEADS * (ST_QK_NOPE + ST_V_HEAD), ST_KV_LORA],
-            "F32",
-            st_f32_bytes(&st_gen_vals(
-                ST_N_HEADS * (ST_QK_NOPE + ST_V_HEAD) * ST_KV_LORA,
-                seed + 3,
-            )),
-        ));
-        // Output projection: [out, in] = [hidden, heads*v_head].
-        entries.push((
-            format!("{p}.self_attn.o_proj.weight"),
-            vec![ST_HIDDEN, ST_N_HEADS * ST_V_HEAD],
-            "F32",
-            st_f32_bytes(&st_gen_vals(ST_HIDDEN * ST_N_HEADS * ST_V_HEAD, seed + 4)),
-        ));
-
-        // Router: HF [out, in] = [n_experts, hidden] (expert-major).
-        entries.push((
-            format!("{p}.mlp.gate.weight"),
-            vec![ST_NUM_EXPERTS, ST_HIDDEN],
-            "F32",
-            st_f32_bytes(&st_gen_vals(ST_NUM_EXPERTS * ST_HIDDEN, seed + 5)),
-        ));
-
-        // Per-expert projections, BF16, distinct per-expert values (phase-1
-        // fixture convention: seed the small-magnitude generator with
-        // `e * 1000` so experts are distinguishable without blowing up the
-        // forward pass with raw weight magnitudes of that size).
-        for e in 0..ST_NUM_EXPERTS {
-            let expert_seed = seed + 10 + (e as u32) * 1000;
-            entries.push((
-                format!("{p}.mlp.experts.{e}.gate_proj.weight"),
-                vec![ST_EXPERT_FFN, ST_HIDDEN],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(ST_EXPERT_FFN * ST_HIDDEN, expert_seed)),
-            ));
-            entries.push((
-                format!("{p}.mlp.experts.{e}.up_proj.weight"),
-                vec![ST_EXPERT_FFN, ST_HIDDEN],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(ST_EXPERT_FFN * ST_HIDDEN, expert_seed + 1)),
-            ));
-            entries.push((
-                format!("{p}.mlp.experts.{e}.down_proj.weight"),
-                vec![ST_HIDDEN, ST_EXPERT_FFN],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(ST_HIDDEN * ST_EXPERT_FFN, expert_seed + 2)),
-            ));
-        }
-    }
-
-    write_mixed_safetensors(&dir.path().join("model.safetensors"), &entries);
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        ST_VOCAB,
+        ST_HIDDEN,
+        ST_N_LAYERS,
+        ST_N_HEADS,
+        ST_NUM_EXPERTS,
+        ST_EXPERT_FFN,
+        AttnBlock::Mla {
+            kv_lora: ST_KV_LORA,
+            qk_nope: ST_QK_NOPE,
+            qk_rope: ST_QK_ROPE,
+            v_head: ST_V_HEAD,
+        },
+    );
     let path = dir.path().to_path_buf();
     (dir, path)
 }
@@ -471,8 +599,7 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
 /// sums gate+up+down BF16 byte lengths (2 bytes/element — per-expert
 /// projections stay BF16 through the streaming path, never converted to F32).
 pub fn safetensors_floor_budget() -> u64 {
-    let per_expert_bytes = 3 * ST_HIDDEN * ST_EXPERT_FFN * 2;
-    (ST_TOP_K as u64) * (per_expert_bytes as u64) * 2
+    moe_floor_budget(ST_HIDDEN, ST_EXPERT_FFN, ST_TOP_K, 2)
 }
 
 /// Load `path` as a SafeTensors DeepSeek/MLA MoE model (optionally with
@@ -519,7 +646,13 @@ pub fn greedy_tokens_bytes_safetensors_llama(
     greedy_tokens_bytes_from_model(&model, prompt, n)
 }
 
-fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
+/// Greedy-decode `n` tokens from `prompt` against an already-built model
+/// (prefill + n-1 autoregressive steps, argmax only). Exposed (not just
+/// used internally by `greedy_tokens_bytes_safetensors*`) so tests that
+/// need to inspect the model/store after decoding — e.g. the streaming
+/// engagement tests checking `ExpertStore::stats()` — can decode without
+/// re-implementing the same argmax/loop.
+pub fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
     model: &M,
     prompt: &[u32],
     n: usize,
@@ -574,7 +707,10 @@ const QW_N_LAYERS: usize = 2;
 const QW_VOCAB: usize = 16;
 const QW_NUM_EXPERTS: usize = 4;
 const QW_TOP_K: usize = 2;
-const QW_EXPERT_FFN: usize = 8;
+// Deliberately non-square vs. QW_HIDDEN: a square expert-FFN fixture can't
+// distinguish a correct [in, out] orientation from an accidentally
+// transposed one (both read/write the same shape). B1.
+const QW_EXPERT_FFN: usize = 16;
 
 /// Writes a tiny synthetic Qwen3-MoE-shaped SafeTensors checkpoint: 2
 /// layers (all MoE), hidden=8, 2 heads (no GQA), qk-norm, 4 routed experts
@@ -604,124 +740,19 @@ pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::Path
         "moe_intermediate_size": QW_EXPERT_FFN,
         "rope_theta": 1000000.0,
     });
-    std::fs::write(
-        dir.path().join("config.json"),
-        serde_json::to_string_pretty(&config).unwrap(),
-    )
-    .unwrap();
-
-    let mut entries: Vec<StEntry> = Vec::new();
-
-    entries.push((
-        "model.embed_tokens.weight".into(),
-        vec![QW_VOCAB, QW_HIDDEN],
-        "F32",
-        st_f32_bytes(&st_gen_vals(QW_VOCAB * QW_HIDDEN, 1)),
-    ));
-    entries.push((
-        "model.norm.weight".into(),
-        vec![QW_HIDDEN],
-        "F32",
-        st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
-    ));
-    entries.push((
-        "lm_head.weight".into(),
-        vec![QW_VOCAB, QW_HIDDEN],
-        "F32",
-        st_f32_bytes(&st_gen_vals(QW_VOCAB * QW_HIDDEN, 2)),
-    ));
-
-    for l in 0..QW_N_LAYERS {
-        let seed = 100 * (l as u32 + 1);
-        let p = format!("model.layers.{l}");
-
-        entries.push((
-            format!("{p}.input_layernorm.weight"),
-            vec![QW_HIDDEN],
-            "F32",
-            st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
-        ));
-        entries.push((
-            format!("{p}.post_attention_layernorm.weight"),
-            vec![QW_HIDDEN],
-            "F32",
-            st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
-        ));
-
-        // Direct (non-LoRA) Q/K/V projections: HF [out, in] = [heads*head_dim, hidden].
-        entries.push((
-            format!("{p}.self_attn.q_proj.weight"),
-            vec![QW_N_HEADS * QW_HEAD_DIM, QW_HIDDEN],
-            "F32",
-            st_f32_bytes(&st_gen_vals(QW_N_HEADS * QW_HEAD_DIM * QW_HIDDEN, seed + 1)),
-        ));
-        entries.push((
-            format!("{p}.self_attn.k_proj.weight"),
-            vec![QW_N_HEADS * QW_HEAD_DIM, QW_HIDDEN],
-            "F32",
-            st_f32_bytes(&st_gen_vals(QW_N_HEADS * QW_HEAD_DIM * QW_HIDDEN, seed + 2)),
-        ));
-        entries.push((
-            format!("{p}.self_attn.v_proj.weight"),
-            vec![QW_N_HEADS * QW_HEAD_DIM, QW_HIDDEN],
-            "F32",
-            st_f32_bytes(&st_gen_vals(QW_N_HEADS * QW_HEAD_DIM * QW_HIDDEN, seed + 3)),
-        ));
-        entries.push((
-            format!("{p}.self_attn.o_proj.weight"),
-            vec![QW_HIDDEN, QW_N_HEADS * QW_HEAD_DIM],
-            "F32",
-            st_f32_bytes(&st_gen_vals(QW_HIDDEN * QW_N_HEADS * QW_HEAD_DIM, seed + 4)),
-        ));
-
-        // Qwen3 per-head qk-norm: shape [head_dim].
-        entries.push((
-            format!("{p}.self_attn.q_norm.weight"),
-            vec![QW_HEAD_DIM],
-            "F32",
-            st_f32_bytes(&vec![1.0f32; QW_HEAD_DIM]),
-        ));
-        entries.push((
-            format!("{p}.self_attn.k_norm.weight"),
-            vec![QW_HEAD_DIM],
-            "F32",
-            st_f32_bytes(&vec![1.0f32; QW_HEAD_DIM]),
-        ));
-
-        // Router: HF [out, in] = [n_experts, hidden] (expert-major).
-        entries.push((
-            format!("{p}.mlp.gate.weight"),
-            vec![QW_NUM_EXPERTS, QW_HIDDEN],
-            "F32",
-            st_f32_bytes(&st_gen_vals(QW_NUM_EXPERTS * QW_HIDDEN, seed + 5)),
-        ));
-
-        // Per-expert projections, BF16, distinct per-expert values (same
-        // convention as `write_tiny_moe_safetensors`).
-        for e in 0..QW_NUM_EXPERTS {
-            let expert_seed = seed + 10 + (e as u32) * 1000;
-            entries.push((
-                format!("{p}.mlp.experts.{e}.gate_proj.weight"),
-                vec![QW_EXPERT_FFN, QW_HIDDEN],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(QW_EXPERT_FFN * QW_HIDDEN, expert_seed)),
-            ));
-            entries.push((
-                format!("{p}.mlp.experts.{e}.up_proj.weight"),
-                vec![QW_EXPERT_FFN, QW_HIDDEN],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(QW_EXPERT_FFN * QW_HIDDEN, expert_seed + 1)),
-            ));
-            entries.push((
-                format!("{p}.mlp.experts.{e}.down_proj.weight"),
-                vec![QW_HIDDEN, QW_EXPERT_FFN],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(QW_HIDDEN * QW_EXPERT_FFN, expert_seed + 2)),
-            ));
-        }
-    }
-
-    write_mixed_safetensors(&dir.path().join("model.safetensors"), &entries);
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        QW_VOCAB,
+        QW_HIDDEN,
+        QW_N_LAYERS,
+        QW_N_HEADS,
+        QW_NUM_EXPERTS,
+        QW_EXPERT_FFN,
+        AttnBlock::Direct {
+            head_dim: QW_HEAD_DIM,
+        },
+    );
     let path = dir.path().to_path_buf();
     (dir, path)
 }
@@ -730,6 +761,5 @@ pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::Path
 /// Qwen3-MoE fixture: `top_k * largest_expert_bytes * 2`, BF16 (2
 /// bytes/element), mirroring `safetensors_floor_budget`.
 pub fn qwen3_moe_floor_budget() -> u64 {
-    let per_expert_bytes = 3 * QW_HIDDEN * QW_EXPERT_FFN * 2;
-    (QW_TOP_K as u64) * (per_expert_bytes as u64) * 2
+    moe_floor_budget(QW_HIDDEN, QW_EXPERT_FFN, QW_TOP_K, 2)
 }

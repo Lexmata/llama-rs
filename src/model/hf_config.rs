@@ -355,6 +355,24 @@ impl HfConfig {
         }
     }
 
+    /// Sets the MoE fields shared verbatim by both the MLA (DeepSeek-style)
+    /// and non-MLA (Qwen2/Qwen3-MoE) branches of `to_model_config`:
+    /// `num_experts` and, if present, `expert_intermediate_size`.
+    /// `num_experts_per_token` is deliberately NOT included here — the two
+    /// branches disagree on how to handle a missing key (MLA keeps the
+    /// existing default; non-MLA hard-errors per A4) and folding that in
+    /// would erase the distinction.
+    fn apply_common_moe_fields(
+        config: &mut ModelConfig,
+        num_experts: usize,
+        moe_intermediate_size: Option<usize>,
+    ) {
+        config.num_experts = num_experts;
+        if let Some(moe_intermediate) = moe_intermediate_size {
+            config.expert_intermediate_size = moe_intermediate;
+        }
+    }
+
     /// Convert to internal ModelConfig
     pub fn to_model_config(&self) -> ModelResult<ModelConfig> {
         let hidden_size = self
@@ -590,13 +608,10 @@ impl HfConfig {
             // DeepSeek-style MoE — only set when n_routed_experts > 0.
             let n_routed = self.n_routed_experts.unwrap_or(0);
             if n_routed > 0 {
-                config.num_experts = n_routed;
+                Self::apply_common_moe_fields(&mut config, n_routed, self.moe_intermediate_size);
                 config.num_experts_per_token = self
                     .num_experts_per_tok
                     .unwrap_or(config.num_experts_per_token);
-                if let Some(moe_intermediate) = self.moe_intermediate_size {
-                    config.expert_intermediate_size = moe_intermediate;
-                }
 
                 let scoring_func = match self.scoring_func.as_deref() {
                     Some("sigmoid") => ScoringFunc::Sigmoid,
@@ -627,7 +642,7 @@ impl HfConfig {
             // router, per-layer — deepseek_moe stays default.
             let n_experts = self.num_experts.or(self.n_routed_experts).unwrap_or(0);
             if n_experts > 0 {
-                config.num_experts = n_experts;
+                Self::apply_common_moe_fields(&mut config, n_experts, self.moe_intermediate_size);
                 config.num_experts_per_token = self.num_experts_per_tok.ok_or_else(|| {
                     ModelError::ConfigError(
                         "qwen MoE config missing num_experts_per_tok".to_string(),
@@ -637,9 +652,6 @@ impl HfConfig {
                     return Err(ModelError::ConfigError(
                         "qwen MoE config missing num_experts_per_tok".to_string(),
                     ));
-                }
-                if let Some(moe_intermediate) = self.moe_intermediate_size {
-                    config.expert_intermediate_size = moe_intermediate;
                 }
                 // HF norm_topk_prob (default true for Qwen2/Qwen3-MoE
                 // checkpoints that omit the key) — see MoeConfig::renormalize_topk.
