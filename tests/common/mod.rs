@@ -763,3 +763,145 @@ pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::Path
 pub fn qwen3_moe_floor_budget() -> u64 {
     moe_floor_budget(QW_HIDDEN, QW_EXPERT_FFN, QW_TOP_K, 2)
 }
+
+/// C6: variant of `write_tiny_qwen3_moe_safetensors` with `mlp_only_layers:
+/// [0]` — layer 0 is forced dense (plain `mlp.{gate,up,down}_proj.weight`
+/// tensors, no router/experts), layer 1 stays MoE. Exercises the
+/// `ModelConfig::is_moe_layer` dense override end-to-end through the
+/// generic `build_llama_model` path, including whether the dense
+/// `mlp.*_proj` HF name mapping (`names.rs`) actually fires for a
+/// Qwen2Moe/Qwen3Moe-architecture model (it's arch-agnostic per-layer
+/// mapping, but this is the only test that loads a dense layer under a MoE
+/// architecture to confirm that in practice).
+pub fn write_tiny_qwen3_moe_safetensors_dense_layer0() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "qwen3_moe",
+        "hidden_size": QW_HIDDEN,
+        "intermediate_size": QW_HIDDEN * 2,
+        "num_hidden_layers": QW_N_LAYERS,
+        "num_attention_heads": QW_N_HEADS,
+        "num_key_value_heads": QW_N_HEADS,
+        "head_dim": QW_HEAD_DIM,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": QW_VOCAB,
+        "num_experts": QW_NUM_EXPERTS,
+        "num_experts_per_tok": QW_TOP_K,
+        "moe_intermediate_size": QW_EXPERT_FFN,
+        "rope_theta": 1000000.0,
+        "mlp_only_layers": [0],
+    });
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut entries: Vec<StEntry> = Vec::new();
+    entries.push((
+        "model.embed_tokens.weight".into(),
+        vec![QW_VOCAB, QW_HIDDEN],
+        "F32",
+        st_f32_bytes(&st_gen_vals(QW_VOCAB * QW_HIDDEN, 1)),
+    ));
+    entries.push((
+        "model.norm.weight".into(),
+        vec![QW_HIDDEN],
+        "F32",
+        st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
+    ));
+    entries.push((
+        "lm_head.weight".into(),
+        vec![QW_VOCAB, QW_HIDDEN],
+        "F32",
+        st_f32_bytes(&st_gen_vals(QW_VOCAB * QW_HIDDEN, 2)),
+    ));
+
+    let dense_intermediate = QW_HIDDEN * 2;
+    for l in 0..QW_N_LAYERS {
+        let seed = 100 * (l as u32 + 1);
+        let p = format!("model.layers.{l}");
+
+        entries.push((
+            format!("{p}.input_layernorm.weight"),
+            vec![QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
+        ));
+        entries.push((
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; QW_HIDDEN]),
+        ));
+
+        push_attn_entries(
+            &mut entries,
+            &AttnBlock::Direct {
+                head_dim: QW_HEAD_DIM,
+            },
+            &p,
+            QW_HIDDEN,
+            QW_N_HEADS,
+            seed,
+        );
+
+        if l == 0 {
+            // Forced-dense layer: plain gate/up/down FFN, no router/experts.
+            entries.push((
+                format!("{p}.mlp.gate_proj.weight"),
+                vec![dense_intermediate, QW_HIDDEN],
+                "F32",
+                st_f32_bytes(&st_gen_vals(dense_intermediate * QW_HIDDEN, seed + 20)),
+            ));
+            entries.push((
+                format!("{p}.mlp.up_proj.weight"),
+                vec![dense_intermediate, QW_HIDDEN],
+                "F32",
+                st_f32_bytes(&st_gen_vals(dense_intermediate * QW_HIDDEN, seed + 21)),
+            ));
+            entries.push((
+                format!("{p}.mlp.down_proj.weight"),
+                vec![QW_HIDDEN, dense_intermediate],
+                "F32",
+                st_f32_bytes(&st_gen_vals(QW_HIDDEN * dense_intermediate, seed + 22)),
+            ));
+            continue;
+        }
+
+        // Router: HF [out, in] = [n_experts, hidden] (expert-major).
+        entries.push((
+            format!("{p}.mlp.gate.weight"),
+            vec![QW_NUM_EXPERTS, QW_HIDDEN],
+            "F32",
+            st_f32_bytes(&st_gen_vals(QW_NUM_EXPERTS * QW_HIDDEN, seed + 5)),
+        ));
+        for e in 0..QW_NUM_EXPERTS {
+            let expert_seed = seed + 10 + (e as u32) * 1000;
+            entries.push((
+                format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                vec![QW_EXPERT_FFN, QW_HIDDEN],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(QW_EXPERT_FFN * QW_HIDDEN, expert_seed)),
+            ));
+            entries.push((
+                format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                vec![QW_EXPERT_FFN, QW_HIDDEN],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(QW_EXPERT_FFN * QW_HIDDEN, expert_seed + 1)),
+            ));
+            entries.push((
+                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                vec![QW_HIDDEN, QW_EXPERT_FFN],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(QW_HIDDEN * QW_EXPERT_FFN, expert_seed + 2)),
+            ));
+        }
+    }
+
+    write_mixed_safetensors(&dir.path().join("model.safetensors"), &entries);
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}

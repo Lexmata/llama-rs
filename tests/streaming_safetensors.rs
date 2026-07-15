@@ -130,6 +130,35 @@ fn qwen3_moe_streaming_engages_and_records_misses() {
     assert!(stats.evictions > 0, "tiny budget should force evictions");
 }
 
+/// C6: end-to-end forced-dense-layer coverage. `mlp_only_layers: [0]`
+/// forces layer 0 dense (plain `mlp.{gate,up,down}_proj` tensors, no
+/// router/experts) while layer 1 stays MoE. Must load successfully (the
+/// failure mode being guarded against is `MissingTensor` if the dense
+/// `mlp.*_proj` HF→internal name mapping doesn't fire for a
+/// Qwen2Moe/Qwen3Moe-architecture model) and must actually generate.
+#[test]
+fn qwen3_moe_forced_dense_layer0_loads_and_generates() {
+    let (dir, path) = common::write_tiny_qwen3_moe_safetensors_dense_layer0();
+    let _keep = dir;
+
+    let loader = SafeTensorsLoader::load(&path).unwrap();
+    assert!(
+        !loader.config().is_moe_layer(0),
+        "layer 0 must take the dense path (mlp_only_layers: [0])"
+    );
+    assert!(
+        loader.config().is_moe_layer(1),
+        "layer 1 must stay MoE"
+    );
+
+    let model = llama_rs::model::build_llama_model(&loader)
+        .expect("forced-dense layer 0 must load — dense mlp.*_proj name mapping must fire");
+
+    // Forward smoke: must produce finite logits, not just "doesn't panic".
+    let bytes = common::greedy_tokens_bytes_from_model(&model, &[1, 2, 3], 4);
+    assert_eq!(bytes.len(), 4 * 4, "expected 4 greedy-decoded token ids");
+}
+
 /// `--streaming-requant q8_0` is best-effort and lossy relative to the
 /// resident path, so this does not assert bit-identity with resident
 /// (impractical to arrange eagerly-quantized weights through the public
