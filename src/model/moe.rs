@@ -228,7 +228,17 @@ impl MoeRouter {
                 // HF norm_topk_prob=false: raw softmax-over-ALL-experts
                 // probabilities for the selected experts — these do NOT
                 // renormalize to sum to 1.0 over the selected subset.
-                let max_all = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                //
+                // When `self.normalize` already subtracted the max logit
+                // above, `logits`' true max is provably exactly `0.0` (`x -
+                // x == 0.0` for any finite f32), so re-folding the max here
+                // would just recompute that same `0.0` at O(num_experts)
+                // cost for nothing — skip the fold in that case.
+                let max_all = if self.normalize {
+                    0.0
+                } else {
+                    logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+                };
                 let exp_sum_all: f32 = logits.iter().map(|&l| (l - max_all).exp()).sum();
                 top_k_logits
                     .iter()

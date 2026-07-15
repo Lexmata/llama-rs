@@ -486,6 +486,15 @@ impl ModelLoader {
                 .data
                 .get_bool(&format!("{}.expert_weights_norm", arch))
                 .unwrap_or(true),
+            // TODO: mlp_only_layers / decoder_sparse_step are not yet read
+            // from GGUF metadata — HF's `to_model_config` (hf_config.rs)
+            // reads them from config.json for the same architectures, but
+            // the equivalent GGUF metadata key names for these (if any
+            // llama.cpp-style converter even emits them) haven't been
+            // pinned by inspection. Every non-MLA MoE GGUF layer is
+            // unconditionally MoE until this is filled in — do NOT invent
+            // key names without inspecting a real GGUF file first (clean
+            // room policy).
             mlp_only_layers: Vec::new(),
             decoder_sparse_step: 1,
             key_length,
@@ -2013,6 +2022,14 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
         renormalize_topk: config.moe_renormalize_topk,
     };
 
+    // `MoeLayer::new` builds its own zeroed `router`/`experts` from
+    // `moe_config` (including `renormalize_topk`) — both get immediately
+    // overwritten below with the real router/experts already loaded above.
+    // That's not dead work, though: `moe_config` (and the `MoeLayer::config`
+    // field it becomes) is the only place `num_experts_per_token`,
+    // `expert_hidden_dim`, and `num_shared_experts` end up, and
+    // `MoeLayer::forward` reads `self.config` directly for those at
+    // inference time.
     let mut moe_layer = MoeLayer::new(hidden_dim, moe_config);
     moe_layer.router = router;
     moe_layer.experts = experts;
@@ -2026,22 +2043,15 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 /// in place if needed (F32 passes through unchanged). Unsupported dtypes are
 /// zeroed with a warning rather than failing the whole load.
 fn shared_expert_gate_to_f32(t: Tensor) -> Tensor {
+    use crate::safetensors::reader::{bf16_to_f32, f16_to_f32};
+
     if t.dtype() == DType::F32 {
         return t;
     }
     let raw = t.data();
     let f32_vals: Vec<f32> = match t.dtype() {
-        DType::BF16 => raw
-            .chunks_exact(2)
-            .map(|c| {
-                let bits = u16::from_le_bytes([c[0], c[1]]);
-                f32::from_bits((bits as u32) << 16)
-            })
-            .collect(),
-        DType::F16 => raw
-            .chunks_exact(2)
-            .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
-            .collect(),
+        DType::BF16 => bf16_to_f32(raw),
+        DType::F16 => f16_to_f32(raw),
         _ => {
             tracing::warn!("Unsupported dtype for shared expert gate, zeroing");
             vec![0.0f32; t.numel()]
@@ -2064,6 +2074,12 @@ fn shared_expert_gate_to_f32(t: Tensor) -> Tensor {
 ///    producers agree on a single convention: the expert axis is always
 ///    `shape[2]`, and the expert count is derived from the tensor's own
 ///    shape rather than trusted from the caller.
+///
+/// This single-convention assumption is scoped to *this* (non-streaming,
+/// resident-expert) load path only. The streaming path's
+/// `TensorSpec::expert_slice_major` (streaming/spec.rs) deliberately still
+/// tolerates both the `[n_experts, out, in]` and GGUF `[in, out, n_experts]`
+/// shape conventions — do not assume that one converged too.
 fn extract_expert_tensor(batched: &Tensor, expert_idx: usize) -> ModelResult<Tensor> {
     let shape = batched.shape();
     if shape.len() != 3 {

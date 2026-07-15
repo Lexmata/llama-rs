@@ -205,35 +205,7 @@ pub fn floor_budget() -> u64 {
 /// steps), argmax only — no sampling. Serializes the chosen token ids as
 /// little-endian u32 bytes for byte-identity comparison across runs.
 pub fn greedy_tokens_bytes(model: &LlamaModel, prompt: &[u32], n: usize) -> Vec<u8> {
-    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
-        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
-    let mut ctx = model.create_context(backend.clone());
-    let mut out = Vec::with_capacity(n);
-
-    let argmax = |logits: &llama_rs::tensor::Tensor| -> u32 {
-        let data = logits.as_f32().unwrap();
-        data.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap()
-            .0 as u32
-    };
-
-    let mut logits = model.forward(prompt, &mut ctx).unwrap();
-    let mut next = argmax(&logits);
-    out.push(next);
-
-    for _ in 1..n {
-        logits = model.forward(&[next], &mut ctx).unwrap();
-        next = argmax(&logits);
-        out.push(next);
-    }
-
-    let mut bytes = Vec::with_capacity(out.len() * 4);
-    for t in out {
-        bytes.extend_from_slice(&t.to_le_bytes());
-    }
-    bytes
+    greedy_tokens_bytes_from_model(model, prompt, n)
 }
 
 // ---------------------------------------------------------------------
@@ -438,6 +410,19 @@ fn push_attn_entries(
     }
 }
 
+/// Shape parameters for `write_moe_safetensors_common`, grouped into a
+/// struct (rather than six adjacent positional `usize` params) so a caller
+/// can't accidentally transpose two of them at a call site — that class of
+/// bug wouldn't be caught by the type checker with bare positional args.
+pub struct MoeFixtureDims {
+    pub vocab: usize,
+    pub hidden: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub num_experts: usize,
+    pub expert_ffn: usize,
+}
+
 /// Shared body of `write_tiny_moe_safetensors` (DeepSeek-MLA) and
 /// `write_tiny_qwen3_moe_safetensors` (Qwen3-direct): writes `config.json`
 /// (caller-supplied, since MLA vs non-MLA config keys differ entirely) plus
@@ -447,14 +432,17 @@ fn push_attn_entries(
 fn write_moe_safetensors_common(
     dir_path: &std::path::Path,
     config: serde_json::Value,
-    vocab: usize,
-    hidden: usize,
-    n_layers: usize,
-    n_heads: usize,
-    num_experts: usize,
-    expert_ffn: usize,
+    dims: MoeFixtureDims,
     attn: AttnBlock,
 ) {
+    let MoeFixtureDims {
+        vocab,
+        hidden,
+        n_layers,
+        n_heads,
+        num_experts,
+        expert_ffn,
+    } = dims;
     std::fs::write(
         dir_path.join("config.json"),
         serde_json::to_string_pretty(&config).unwrap(),
@@ -577,12 +565,14 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
     write_moe_safetensors_common(
         dir.path(),
         config,
-        ST_VOCAB,
-        ST_HIDDEN,
-        ST_N_LAYERS,
-        ST_N_HEADS,
-        ST_NUM_EXPERTS,
-        ST_EXPERT_FFN,
+        MoeFixtureDims {
+            vocab: ST_VOCAB,
+            hidden: ST_HIDDEN,
+            n_layers: ST_N_LAYERS,
+            n_heads: ST_N_HEADS,
+            num_experts: ST_NUM_EXPERTS,
+            expert_ffn: ST_EXPERT_FFN,
+        },
         AttnBlock::Mla {
             kv_lora: ST_KV_LORA,
             qk_nope: ST_QK_NOPE,
@@ -743,12 +733,14 @@ pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::Path
     write_moe_safetensors_common(
         dir.path(),
         config,
-        QW_VOCAB,
-        QW_HIDDEN,
-        QW_N_LAYERS,
-        QW_N_HEADS,
-        QW_NUM_EXPERTS,
-        QW_EXPERT_FFN,
+        MoeFixtureDims {
+            vocab: QW_VOCAB,
+            hidden: QW_HIDDEN,
+            n_layers: QW_N_LAYERS,
+            n_heads: QW_N_HEADS,
+            num_experts: QW_NUM_EXPERTS,
+            expert_ffn: QW_EXPERT_FFN,
+        },
         AttnBlock::Direct {
             head_dim: QW_HEAD_DIM,
         },
