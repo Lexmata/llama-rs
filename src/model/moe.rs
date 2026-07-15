@@ -63,6 +63,33 @@ pub(crate) fn check_fused_expert_count(
 /// Shared diagnostic suffix appended when `legacy_axis_first_hint` fires.
 pub(crate) const LEGACY_AXIS_FIRST_HINT: &str = "; tensor appears to be expert-axis-first ([n_experts, ...]); expected ne-order ([in, out, n_experts])";
 
+/// A3: DeepSeek's fused expert tensors may be either expert-major
+/// (`shape[0] == n_experts`) or ne-order (`shape[2] == n_experts`) — see
+/// `TensorSpec::expert_slice_major`'s auto-detection, which the streaming
+/// path already relies on. `split_experts` (the non-streaming/resident
+/// path) has no equivalent check at all: it derives its per-expert split
+/// purely from `numel`/`n_experts` divisibility, with no signal from the
+/// tensor's own shape, so a fused tensor whose real encoded count
+/// disagrees with the caller's `n_experts` but is still evenly divisible
+/// would silently produce wrongly-shaped per-expert chunks. Returns `Some`
+/// (mismatch) only when NEITHER axis agrees with `expected` — either axis
+/// matching is a legitimate DeepSeek layout, not an error.
+pub(crate) fn check_fused_expert_count_either_axis(
+    shape: &[usize],
+    expected: usize,
+) -> Option<FusedExpertCountMismatch> {
+    if shape.len() != 3 {
+        return None;
+    }
+    if shape[0] == expected || shape[2] == expected {
+        return None;
+    }
+    Some(FusedExpertCountMismatch {
+        encoded: shape[2],
+        legacy_axis_first_hint: false,
+    })
+}
+
 /// MoE configuration
 #[derive(Debug, Clone)]
 pub struct MoeConfig {
