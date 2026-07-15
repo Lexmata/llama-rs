@@ -324,6 +324,14 @@ impl ModelLoader {
             yarn_mscale_all_dim: yarn_mscale,
         };
 
+        // A1: `{arch}.expert_weights_norm` is read once and routed to
+        // whichever field actually consumes it below — the MLA branch
+        // (deepseek_moe.norm_topk_prob, absent-key default false) and the
+        // non-MLA branch (moe_renormalize_topk, absent-key default is
+        // per-family, mirroring hf_config.rs's HF-side rule) are mutually
+        // exclusive per architecture, so one read suffices.
+        let expert_weights_norm_raw = gguf.data.get_bool(&format!("{}.expert_weights_norm", arch));
+
         // DeepSeek family (MLA + DeepSeek MoE) metadata. Keys pinned by
         // inspecting mradermacher/DeepSeek-V2-Lite-GGUF: qk_nope is
         // key_length minus the rope dimension count; expert_weights_scale is
@@ -356,10 +364,9 @@ impl ModelLoader {
                 qk_rope_head_dim: qk_rope,
                 v_head_dim: value_length_mla,
             };
-            let norm_topk = gguf
-                .data
-                .get_bool(&format!("{}.expert_weights_norm", arch))
-                .unwrap_or(false);
+            // MLA/DeepSeek-family absent-key default is false (V2 semantics
+            // — raw softmax weights, no renormalization).
+            let norm_topk = expert_weights_norm_raw.unwrap_or(false);
             // expert_gating_func: 2 = sigmoid (V3 family, pinned from a real
             // GigaChat3 V3 GGUF), absent/other = softmax (V2). V3's sigmoid
             // always pairs with noaux_tc selection (the exp_probs_b bias).
@@ -482,10 +489,20 @@ impl ModelLoader {
             num_experts,
             num_experts_per_token,
             expert_intermediate_size,
-            moe_renormalize_topk: gguf
-                .data
-                .get_bool(&format!("{}.expert_weights_norm", arch))
-                .unwrap_or(true),
+            // A1: for MLA architectures this field is inert (the MLA
+            // branch's actual renormalize flag lives in
+            // deepseek_moe.norm_topk_prob above) — stamp `true` as a
+            // harmless placeholder rather than re-deriving a value nothing
+            // reads. For non-MLA MoE, the absent-key default is per-family:
+            // HF's Qwen2MoeConfig class defaults norm_topk_prob to False;
+            // every other MoE family (Qwen3-MoE, etc.) defaults to True —
+            // see hf_config.rs's mirror of this rule. C4: promote to an
+            // Architecture method if a third family disagrees.
+            moe_renormalize_topk: if architecture.uses_mla() {
+                true
+            } else {
+                expert_weights_norm_raw.unwrap_or(!matches!(architecture, Architecture::Qwen2Moe))
+            },
             // TODO: mlp_only_layers / decoder_sparse_step are not yet read
             // from GGUF metadata — HF's `to_model_config` (hf_config.rs)
             // reads them from config.json for the same architectures, but
@@ -2626,7 +2643,7 @@ mod tests {
         assert_eq!(stats.resident_bytes, 0);
     }
 
-    /// C1: GGUF non-MLA MoE path must read `{arch}.expert_weights_norm` the
+    /// A1: GGUF non-MLA MoE path must read `{arch}.expert_weights_norm` the
     /// same way the MLA branch already does (loader.rs:359-362), rather than
     /// hardcoding `moe_renormalize_topk: true`. When the key is present and
     /// false, config must come out false.
@@ -2670,10 +2687,12 @@ mod tests {
         assert!(!config.moe_renormalize_topk);
     }
 
-    /// Absent `expert_weights_norm` must still default to `true` (unchanged
-    /// behavior for every previously supported GGUF).
+    /// A1: absent `expert_weights_norm` must default per-family, matching
+    /// the HF-side rule (hf_config.rs) rather than a single hardcoded
+    /// default for every non-MLA MoE architecture. HF's `Qwen2MoeConfig`
+    /// class defaults `norm_topk_prob` to `False`.
     #[test]
-    fn test_gguf_expert_weights_norm_absent_defaults_true() {
+    fn test_gguf_qwen2moe_expert_weights_norm_absent_defaults_false() {
         use crate::gguf::GgufBuilder;
 
         let mut b = GgufBuilder::new()
@@ -2705,6 +2724,109 @@ mod tests {
 
         let gguf = GgufFile::open(&path).unwrap();
         let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen2Moe).unwrap();
+        assert!(!config.moe_renormalize_topk);
+    }
+
+    /// A1: HF's `Qwen3MoeConfig` class (and every other non-MLA MoE
+    /// architecture) defaults `norm_topk_prob` to `True` when absent.
+    #[test]
+    fn test_gguf_qwen3moe_expert_weights_norm_absent_defaults_true() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen3moe")
+            .metadata("qwen3moe.vocab_size", MetadataValue::Uint32(8))
+            .metadata("qwen3moe.embedding_length", MetadataValue::Uint32(8))
+            .metadata("qwen3moe.block_count", MetadataValue::Uint32(1))
+            .metadata("qwen3moe.attention.head_count", MetadataValue::Uint32(2))
+            .metadata(
+                "qwen3moe.attention.head_count_kv",
+                MetadataValue::Uint32(2),
+            )
+            .metadata(
+                "qwen3moe.feed_forward_length",
+                MetadataValue::Uint32(16),
+            )
+            .metadata("qwen3moe.expert_count", MetadataValue::Uint32(4))
+            .metadata("qwen3moe.expert_used_count", MetadataValue::Uint32(2));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen3moe.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen3Moe).unwrap();
         assert!(config.moe_renormalize_topk);
+    }
+
+    /// A1: an explicit `expert_weights_norm` key always wins over the
+    /// per-family default, in both directions.
+    #[test]
+    fn test_gguf_expert_weights_norm_explicit_key_wins_both_ways() {
+        use crate::gguf::GgufBuilder;
+
+        let build = |arch_name: &str, value: bool| {
+            let mut b = GgufBuilder::new()
+                .version(3)
+                .architecture(arch_name)
+                .metadata(format!("{arch_name}.vocab_size"), MetadataValue::Uint32(8))
+                .metadata(
+                    format!("{arch_name}.embedding_length"),
+                    MetadataValue::Uint32(8),
+                )
+                .metadata(format!("{arch_name}.block_count"), MetadataValue::Uint32(1))
+                .metadata(
+                    format!("{arch_name}.attention.head_count"),
+                    MetadataValue::Uint32(2),
+                )
+                .metadata(
+                    format!("{arch_name}.attention.head_count_kv"),
+                    MetadataValue::Uint32(2),
+                )
+                .metadata(
+                    format!("{arch_name}.feed_forward_length"),
+                    MetadataValue::Uint32(16),
+                )
+                .metadata(
+                    format!("{arch_name}.expert_count"),
+                    MetadataValue::Uint32(4),
+                )
+                .metadata(
+                    format!("{arch_name}.expert_used_count"),
+                    MetadataValue::Uint32(2),
+                )
+                .metadata(
+                    format!("{arch_name}.expert_weights_norm"),
+                    MetadataValue::Bool(value),
+                );
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join(format!("{arch_name}.gguf"));
+            b = b.tensor(crate::gguf::TensorToWrite::new(
+                "token_embd.weight",
+                vec![8, 8],
+                crate::gguf::GgmlType::F32,
+                vec![0u8; 8 * 8 * 4],
+            ));
+            b.write_to_file(&path).unwrap();
+            (dir, path)
+        };
+
+        // Qwen2-MoE (default false) with explicit true.
+        let (_dir1, path) = build("qwen2moe", true);
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen2Moe).unwrap();
+        assert!(config.moe_renormalize_topk);
+
+        // Qwen3-MoE (default true) with explicit false.
+        let (_dir2, path) = build("qwen3moe", false);
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen3Moe).unwrap();
+        assert!(!config.moe_renormalize_topk);
     }
 }
