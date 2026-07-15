@@ -653,9 +653,14 @@ impl HfConfig {
                         "qwen MoE config missing num_experts_per_tok".to_string(),
                     ));
                 }
-                // HF norm_topk_prob (default true for Qwen2/Qwen3-MoE
-                // checkpoints that omit the key) — see MoeConfig::renormalize_topk.
-                config.moe_renormalize_topk = self.norm_topk_prob.unwrap_or(true);
+                // HF norm_topk_prob absent-key default is per-family: HF's
+                // Qwen2MoeConfig class defaults norm_topk_prob to False;
+                // Qwen3MoeConfig (and everything else routed through this
+                // non-MLA MoE branch) defaults it to True. Explicit
+                // `norm_topk_prob` in config.json always wins.
+                config.moe_renormalize_topk = self
+                    .norm_topk_prob
+                    .unwrap_or(!matches!(architecture, Architecture::Qwen2Moe));
                 // mlp_only_layers / decoder_sparse_step: some Qwen2/Qwen3-MoE
                 // layers may be forced dense — see ModelConfig::is_moe_layer.
                 config.mlp_only_layers = self.mlp_only_layers.clone().unwrap_or_default();
@@ -726,15 +731,18 @@ mod tests {
         assert_eq!(c.expert_intermediate_size, 16);
     }
 
-    /// A1: published Qwen2-MoE checkpoints ship `norm_topk_prob=false`
+    /// A1/C2: published Qwen2-MoE checkpoints ship `norm_topk_prob=false`
     /// (raw softmax-over-all-experts weights, not renormalized to sum to
-    /// 1 over the selected top-k). Absent key defaults to `true`.
+    /// 1 over the selected top-k). Explicit key always wins regardless of
+    /// family; the *absent*-key default is per-family (see the two tests
+    /// below), matching HF's own `Qwen2MoeConfig`/`Qwen3MoeConfig` class
+    /// defaults (norm_topk_prob=False / True respectively).
     #[test]
-    fn test_qwen_moe_norm_topk_prob_wiring() {
-        let base = |norm_topk_prob: &str| {
+    fn test_qwen_moe_norm_topk_prob_explicit_key_wins() {
+        let base = |model_type: &str, norm_topk_prob: &str| {
             format!(
                 r#"{{
-                "model_type": "qwen2_moe",
+                "model_type": "{model_type}",
                 "hidden_size": 128,
                 "intermediate_size": 512,
                 "num_hidden_layers": 2,
@@ -748,14 +756,61 @@ mod tests {
             }}"#
             )
         };
-        let hf_false = HfConfig::from_json(&base(r#", "norm_topk_prob": false"#)).unwrap();
-        assert!(!hf_false.to_model_config().unwrap().moe_renormalize_topk);
+        for model_type in ["qwen2_moe", "qwen3_moe"] {
+            let hf_false =
+                HfConfig::from_json(&base(model_type, r#", "norm_topk_prob": false"#)).unwrap();
+            assert!(
+                !hf_false.to_model_config().unwrap().moe_renormalize_topk,
+                "{model_type}: explicit false must win"
+            );
 
-        let hf_true = HfConfig::from_json(&base(r#", "norm_topk_prob": true"#)).unwrap();
-        assert!(hf_true.to_model_config().unwrap().moe_renormalize_topk);
+            let hf_true =
+                HfConfig::from_json(&base(model_type, r#", "norm_topk_prob": true"#)).unwrap();
+            assert!(
+                hf_true.to_model_config().unwrap().moe_renormalize_topk,
+                "{model_type}: explicit true must win"
+            );
+        }
+    }
 
-        let hf_absent = HfConfig::from_json(&base("")).unwrap();
-        assert!(hf_absent.to_model_config().unwrap().moe_renormalize_topk);
+    /// C2: HF's `Qwen2MoeConfig` class defaults `norm_topk_prob` to `False`.
+    /// A qwen2_moe checkpoint that omits the key must renormalize=false.
+    #[test]
+    fn test_qwen2_moe_norm_topk_prob_absent_defaults_false() {
+        let json = r#"{
+            "model_type": "qwen2_moe",
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 8,
+            "vocab_size": 1000
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert!(!hf.to_model_config().unwrap().moe_renormalize_topk);
+    }
+
+    /// C2: HF's `Qwen3MoeConfig` class defaults `norm_topk_prob` to `True`.
+    /// A qwen3_moe checkpoint that omits the key must renormalize=true.
+    #[test]
+    fn test_qwen3_moe_norm_topk_prob_absent_defaults_true() {
+        let json = r#"{
+            "model_type": "qwen3_moe",
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 8,
+            "vocab_size": 1000
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert!(hf.to_model_config().unwrap().moe_renormalize_topk);
     }
 
     /// A3: `mlp_only_layers` forces specific layers dense even though the
