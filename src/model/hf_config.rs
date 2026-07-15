@@ -643,16 +643,19 @@ impl HfConfig {
             let n_experts = self.num_experts.or(self.n_routed_experts).unwrap_or(0);
             if n_experts > 0 {
                 Self::apply_common_moe_fields(&mut config, n_experts, self.moe_intermediate_size);
-                config.num_experts_per_token = self.num_experts_per_tok.ok_or_else(|| {
-                    ModelError::ConfigError(
-                        "qwen MoE config missing num_experts_per_tok".to_string(),
-                    )
-                })?;
-                if config.num_experts_per_token == 0 {
-                    return Err(ModelError::ConfigError(
-                        "qwen MoE config missing num_experts_per_tok".to_string(),
-                    ));
-                }
+                config.num_experts_per_token = match self.num_experts_per_tok {
+                    None => {
+                        return Err(ModelError::ConfigError(
+                            "qwen MoE config missing num_experts_per_tok".to_string(),
+                        ));
+                    }
+                    Some(0) => {
+                        return Err(ModelError::ConfigError(
+                            "qwen MoE config num_experts_per_tok must be > 0".to_string(),
+                        ));
+                    }
+                    Some(v) => v,
+                };
                 // HF norm_topk_prob absent-key default is per-family: HF's
                 // Qwen2MoeConfig class defaults norm_topk_prob to False;
                 // Qwen3MoeConfig (and everything else routed through this
@@ -862,8 +865,10 @@ mod tests {
         assert!(c.is_moe_layer(3), "layer 3 (idx+1=4) is a multiple of 2");
     }
 
-    /// A4: missing `num_experts_per_tok` on a checkpoint that declares
-    /// experts must be a hard error, not a silent top_k=0.
+    /// A4/C5: missing `num_experts_per_tok` on a checkpoint that declares
+    /// experts must be a hard error, not a silent top_k=0, and the message
+    /// must accurately say the key is missing (not conflate it with the
+    /// present-but-zero case below).
     #[test]
     fn test_qwen_moe_missing_num_experts_per_tok_errors() {
         let json = r#"{
@@ -879,9 +884,39 @@ mod tests {
         }"#;
         let hf = HfConfig::from_json(json).unwrap();
         let err = hf.to_model_config().unwrap_err();
+        let msg = err.to_string();
         assert!(
-            err.to_string().contains("num_experts_per_tok"),
-            "expected num_experts_per_tok error, got: {err}"
+            msg.contains("missing num_experts_per_tok"),
+            "expected a 'missing' message for an absent key, got: {msg}"
+        );
+    }
+
+    /// C5: `num_experts_per_tok` present but `0` is a distinct error from
+    /// the key being absent — the old code said "missing" for both.
+    #[test]
+    fn test_qwen_moe_zero_num_experts_per_tok_errors() {
+        let json = r#"{
+            "model_type": "qwen2_moe",
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_experts": 4,
+            "num_experts_per_tok": 0,
+            "moe_intermediate_size": 8,
+            "vocab_size": 1000
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("must be > 0"),
+            "expected a 'must be > 0' message for a present-but-zero key, got: {msg}"
+        );
+        assert!(
+            !msg.contains("missing"),
+            "zero value must not be reported as missing: {msg}"
         );
     }
 
