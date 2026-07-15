@@ -138,6 +138,14 @@ impl MoeRouter {
         }
     }
 
+    /// Number of experts this router selects among (derived from the
+    /// router weight's own shape at construction — may disagree with a
+    /// separately-loaded expert bank or config value; callers that fuse
+    /// multiple independently-declared counts should cross-check them).
+    pub fn num_experts(&self) -> usize {
+        self.num_experts
+    }
+
     /// Route tokens to experts
     ///
     /// # Arguments
