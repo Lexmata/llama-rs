@@ -918,6 +918,10 @@ fn build_deepseek_layer(
             yarn,
         )?;
 
+        // DeepSeek's own per-layer dense/MoE gating — deliberately separate
+        // from `ModelConfig::is_moe_layer` (config.rs), which drives the
+        // Qwen2/Qwen3-MoE `mlp_only_layers`/`decoder_sparse_step` semantics
+        // instead. Keep both in sync if either family's gating rule changes.
         let is_moe = config.num_experts > 0
             && layer_idx >= moe_cfg.first_k_dense_replace
             && layer_idx.is_multiple_of(moe_cfg.moe_layer_freq.max(1));

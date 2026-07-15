@@ -267,6 +267,11 @@ impl ModelConfig {
     /// config semantics). Defaults (`mlp_only_layers` empty,
     /// `decoder_sparse_step == 1`) make every layer MoE when `is_moe()`,
     /// preserving GGUF's unconditional per-layer MoE behavior.
+    ///
+    /// Not used by DeepSeek: that family gates per-layer MoE separately, via
+    /// `first_k_dense_replace`/`moe_layer_freq` computed inline where its FFN
+    /// is built (`deepseek.rs`'s `is_moe` local, near
+    /// `moe_cfg.first_k_dense_replace`) rather than through this method.
     pub fn is_moe_layer(&self, idx: usize) -> bool {
         if !self.is_moe() {
             return false;
