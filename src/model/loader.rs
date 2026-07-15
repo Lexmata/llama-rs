@@ -482,7 +482,10 @@ impl ModelLoader {
             num_experts,
             num_experts_per_token,
             expert_intermediate_size,
-            moe_renormalize_topk: true,
+            moe_renormalize_topk: gguf
+                .data
+                .get_bool(&format!("{}.expert_weights_norm", arch))
+                .unwrap_or(true),
             mlp_only_layers: Vec::new(),
             decoder_sparse_step: 1,
             key_length,
@@ -2461,5 +2464,87 @@ mod tests {
         assert_eq!(stats.bytes_read, 0);
         assert_eq!(stats.evictions, 0);
         assert_eq!(stats.resident_bytes, 0);
+    }
+
+    /// C1: GGUF non-MLA MoE path must read `{arch}.expert_weights_norm` the
+    /// same way the MLA branch already does (loader.rs:359-362), rather than
+    /// hardcoding `moe_renormalize_topk: true`. When the key is present and
+    /// false, config must come out false.
+    #[test]
+    fn test_gguf_expert_weights_norm_false_disables_renormalize() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen2moe")
+            .metadata("qwen2moe.vocab_size", MetadataValue::Uint32(8))
+            .metadata("qwen2moe.embedding_length", MetadataValue::Uint32(8))
+            .metadata("qwen2moe.block_count", MetadataValue::Uint32(1))
+            .metadata("qwen2moe.attention.head_count", MetadataValue::Uint32(2))
+            .metadata(
+                "qwen2moe.attention.head_count_kv",
+                MetadataValue::Uint32(2),
+            )
+            .metadata(
+                "qwen2moe.feed_forward_length",
+                MetadataValue::Uint32(16),
+            )
+            .metadata("qwen2moe.expert_count", MetadataValue::Uint32(4))
+            .metadata("qwen2moe.expert_used_count", MetadataValue::Uint32(2))
+            .metadata(
+                "qwen2moe.expert_weights_norm",
+                MetadataValue::Bool(false),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen2moe.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen2Moe).unwrap();
+        assert!(!config.moe_renormalize_topk);
+    }
+
+    /// Absent `expert_weights_norm` must still default to `true` (unchanged
+    /// behavior for every previously supported GGUF).
+    #[test]
+    fn test_gguf_expert_weights_norm_absent_defaults_true() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen2moe")
+            .metadata("qwen2moe.vocab_size", MetadataValue::Uint32(8))
+            .metadata("qwen2moe.embedding_length", MetadataValue::Uint32(8))
+            .metadata("qwen2moe.block_count", MetadataValue::Uint32(1))
+            .metadata("qwen2moe.attention.head_count", MetadataValue::Uint32(2))
+            .metadata(
+                "qwen2moe.attention.head_count_kv",
+                MetadataValue::Uint32(2),
+            )
+            .metadata(
+                "qwen2moe.feed_forward_length",
+                MetadataValue::Uint32(16),
+            )
+            .metadata("qwen2moe.expert_count", MetadataValue::Uint32(4))
+            .metadata("qwen2moe.expert_used_count", MetadataValue::Uint32(2));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen2moe.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen2Moe).unwrap();
+        assert!(config.moe_renormalize_topk);
     }
 }
