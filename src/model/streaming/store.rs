@@ -19,46 +19,79 @@ use super::spec::{ExpertSpec, TensorSpec};
 /// once per process rather than once per skipped tensor.
 static REQUANT_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Widen a BF16 or F16 byte buffer to `f32`, panic-free.
-///
-/// Deliberately does NOT reuse `crate::safetensors::reader::{bf16_to_f32,
-/// f16_to_f32}`: those go through `bytemuck::cast_slice`, which PANICS if
-/// `raw` has odd length or isn't 2-byte aligned for `u16`. Both are
-/// file-controlled here (mmap slice length/alignment come straight from the
-/// SafeTensors header), so a lying/corrupt header must not be able to crash
-/// the process through this path. `chunks_exact(2)` + `u16::from_le_bytes`
-/// has no alignment requirement and never panics on odd-length input —
-/// callers get `None` and fall through to the raw-copy fallback instead.
-fn widen_to_f32_panic_free(raw: &[u8], is_f16: bool) -> Option<Vec<f32>> {
-    if !raw.len().is_multiple_of(2) {
-        return None;
+/// B2: fetch an `ExpertSpec`'s three projections ordered by `(shard,
+/// offset)` rather than the fixed gate/up/down call order, then hand back
+/// `(gate, up, down)` regardless of fetch order. Behavior-identical to
+/// calling `fetch` in gate/up/down order — this only changes which
+/// projection is read from disk first, which helps readahead on
+/// checkpoints whose on-disk projection order has been reshuffled (e.g. a
+/// resharded SafeTensors file where "up" happens to precede "gate" on
+/// disk).
+fn fetch_ordered<T>(
+    spec: &ExpertSpec,
+    mut fetch: impl FnMut(&TensorSpec) -> Result<T, String>,
+) -> Result<(T, T, T), String> {
+    let ts_at = |i: usize| -> &TensorSpec {
+        match i {
+            0 => &spec.gate,
+            1 => &spec.up,
+            _ => &spec.down,
+        }
+    };
+    let mut order = [0usize, 1, 2];
+    order.sort_by_key(|&i| {
+        let ts = ts_at(i);
+        (ts.shard, ts.offset)
+    });
+
+    let mut results: [Option<T>; 3] = [None, None, None];
+    for i in order {
+        results[i] = Some(fetch(ts_at(i))?);
     }
-    Some(
-        raw.chunks_exact(2)
-            .map(|c| {
-                let bits = u16::from_le_bytes([c[0], c[1]]);
-                if is_f16 {
-                    half::f16::from_bits(bits).to_f32()
-                } else {
-                    f32::from_bits((bits as u32) << 16)
-                }
-            })
-            .collect(),
-    )
+    let [a, b, c] = results;
+    Ok((
+        a.expect("every index visited exactly once"),
+        b.expect("every index visited exactly once"),
+        c.expect("every index visited exactly once"),
+    ))
 }
 
 /// Requantize a BF16 or F16 byte buffer to Q8_0 block bytes. Returns `None`
-/// if `raw` can't be widened (odd length) — the caller falls through to the
-/// raw-copy fallback (with the existing once-warning) rather than the fetch
-/// panicking or silently truncating a partial trailing block.
+/// if `raw`'s length isn't a whole number of Q8_0 blocks (32 elements * 2
+/// bytes/element = 64 bytes) — the caller falls through to the raw-copy
+/// fallback (with the existing once-warning) rather than the fetch
+/// panicking or silently truncating a partial trailing block. In practice
+/// `maybe_requant`'s own `numel % 32 == 0` gate (run before this is called)
+/// already guarantees a well-formed `raw` satisfies this, so this check is
+/// the byte-length restatement of that same invariant.
+///
+/// B1: widens and quantizes each 32-element block in one pass over a stack
+/// buffer, rather than widening the entire tensor to a transient
+/// `Vec<f32>` (numel * 4 bytes) and re-walking it — at V3-scale MoE tensor
+/// sizes the old two-pass approach's peak transient allocation was ~470MB
+/// larger than this fused version's.
 fn requant_bf16_to_q8_0(raw: &[u8], is_f16: bool) -> Option<Vec<u8>> {
     use crate::tensor::quant::{quantize_q8_0, BlockQ8_0};
 
-    let f32s = widen_to_f32_panic_free(raw, is_f16)?;
-    let mut out = Vec::with_capacity((f32s.len() / 32) * std::mem::size_of::<BlockQ8_0>());
-    for block in f32s.chunks_exact(32) {
-        let arr: &[f32; 32] = block.try_into().unwrap();
-        let q = quantize_q8_0(arr);
+    const BLOCK_ELEMS: usize = 32;
+    const BLOCK_BYTES: usize = BLOCK_ELEMS * 2; // BF16/F16 are 2 bytes/element
+
+    if raw.is_empty() || !raw.len().is_multiple_of(BLOCK_BYTES) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((raw.len() / BLOCK_BYTES) * std::mem::size_of::<BlockQ8_0>());
+    let mut block = [0f32; BLOCK_ELEMS];
+    for chunk in raw.chunks_exact(BLOCK_BYTES) {
+        for (dst, c) in block.iter_mut().zip(chunk.chunks_exact(2)) {
+            let bits = u16::from_le_bytes([c[0], c[1]]);
+            *dst = if is_f16 {
+                half::f16::from_bits(bits).to_f32()
+            } else {
+                f32::from_bits((bits as u32) << 16)
+            };
+        }
+        let q = quantize_q8_0(&block);
         out.extend_from_slice(bytemuck::bytes_of(&q));
     }
     Some(out)
@@ -476,9 +509,7 @@ impl ExpertStore {
             t.set_name(ts.name.clone());
             Ok(t)
         };
-        let gate_proj = mk(&spec.gate)?;
-        let up_proj = mk(&spec.up)?;
-        let down_proj = mk(&spec.down)?;
+        let (gate_proj, up_proj, down_proj) = fetch_ordered(spec, mk)?;
         let bytes = gate_proj.data().len() + up_proj.data().len() + down_proj.data().len();
         Ok(Arc::new(CachedExpert {
             expert: MoeExpert {
@@ -496,7 +527,7 @@ impl ExpertStore {
     /// bytes to cache and the dtype to tag the tensor with. Raw copy (with
     /// the tensor's own dtype) unless requant is enabled, the tensor
     /// qualifies (BF16/F16, numel % 32 == 0, numel > 0), AND the decode
-    /// actually succeeds (`widen_to_f32_panic_free` can still return `None`
+    /// actually succeeds (`requant_bf16_to_q8_0` can still return `None`
     /// for a byte length that doesn't match `numel`, e.g. odd-length data —
     /// that also falls through to the raw-copy warning path below).
     fn maybe_requant(&self, ts: &TensorSpec, bytes: &[u8]) -> (Vec<u8>, DType) {
@@ -539,11 +570,12 @@ impl ExpertStore {
             t.set_name(ts.name.clone());
             Ok(t)
         };
+        let (gate_proj, up_proj, down_proj) = fetch_ordered(spec, mk)?;
         Ok(Arc::new(CachedExpert {
             expert: MoeExpert {
-                gate_proj: mk(&spec.gate)?,
-                up_proj: mk(&spec.up)?,
-                down_proj: mk(&spec.down)?,
+                gate_proj,
+                up_proj,
+                down_proj,
                 use_gelu: spec.use_gelu,
             },
             bytes: 0,
@@ -1015,33 +1047,101 @@ mod tests {
         assert!(store.validate_budget(2).unwrap_err().contains("requant"));
     }
 
-    // --- Fix 1(b): panic-free BF16/F16 decode ---------------------------
+    // --- B2: (shard, offset)-ordered projection fetch --------------------
 
+    /// B2: `fetch_ordered` must fetch the three projections in ascending
+    /// `(shard, offset)` order — not the fixed gate/up/down call order —
+    /// while still returning `(gate, up, down)` correctly regardless of
+    /// fetch order.
     #[test]
-    fn widen_to_f32_panic_free_rejects_odd_length_without_panicking() {
-        // 3 bytes cannot be split into u16s; the old bytemuck::cast_slice
-        // path would panic here. The new decode must return None.
-        let odd = [0x80u8, 0x3F, 0x00];
-        assert!(widen_to_f32_panic_free(&odd, false).is_none());
-        assert!(widen_to_f32_panic_free(&odd, true).is_none());
+    fn fetch_ordered_visits_by_shard_then_offset_but_returns_gate_up_down() {
+        let mk_spec = |shard: usize, offset: u64, name: &str| TensorSpec {
+            shard,
+            offset,
+            len: 4,
+            dtype: DType::F32,
+            shape: vec![1],
+            name: name.to_string(),
+        };
+        // Deliberately out of (shard, offset) order relative to gate/up/down:
+        // up is shard 0 offset 0 (first on disk), down is shard 0 offset 4
+        // (second), gate is shard 1 offset 0 (last).
+        let spec = ExpertSpec {
+            gate: mk_spec(1, 0, "gate"),
+            up: mk_spec(0, 0, "up"),
+            down: mk_spec(0, 4, "down"),
+            use_gelu: false,
+        };
 
-        // Even-length, unaligned-offset slice (simulated by slicing a
-        // larger buffer at an odd start) must decode correctly without
-        // panicking — chunks_exact(2)/from_le_bytes has no alignment
-        // requirement, unlike bytemuck::cast_slice::<u16>.
-        let mut buf = vec![0u8; 5];
-        buf[1] = 0x80;
-        buf[2] = 0x3F; // bf16 1.0 at an odd byte offset within buf
-        let unaligned = &buf[1..3];
-        let widened = widen_to_f32_panic_free(unaligned, false).unwrap();
-        assert_eq!(widened.len(), 1);
-        assert!((widened[0] - 1.0).abs() < 1e-6);
+        let visit_order = std::cell::RefCell::new(Vec::new());
+        let (gate, up, down) = fetch_ordered(&spec, |ts: &TensorSpec| {
+            visit_order.borrow_mut().push(ts.name.clone());
+            Ok(ts.name.clone())
+        })
+        .unwrap();
+
+        assert_eq!(*visit_order.borrow(), vec!["up", "down", "gate"]);
+        assert_eq!((gate, up, down), ("gate".to_string(), "up".to_string(), "down".to_string()));
     }
+
+    // --- Fix 1(b) / B1: panic-free, fused BF16/F16 decode+quantize ------
+    //
+    // `widen_to_f32_panic_free` was deleted as part of B1 (fusing widen +
+    // quantize into a single per-block pass over a stack buffer, replacing
+    // the old widen-whole-tensor-then-requantize two-pass approach): it had
+    // no remaining callers once `requant_bf16_to_q8_0` stopped delegating
+    // to it. Its direct coverage (odd-length rejection, misaligned-slice
+    // decode correctness) now targets `requant_bf16_to_q8_0` itself, since
+    // that's the function actually doing the decode in the fused path.
 
     #[test]
     fn requant_bf16_to_q8_0_falls_through_on_odd_length() {
+        // 3 bytes is not a whole number of Q8_0 blocks (64 bytes each) —
+        // the old bytemuck::cast_slice-based path would panic here; the
+        // fused decode must return None.
         let odd = [0x00u8, 0x00, 0x80];
         assert!(requant_bf16_to_q8_0(&odd, false).is_none());
+
+        // Not block-aligned either (62 bytes = 31 elements, one short of a
+        // full 32-element Q8_0 block).
+        let short_of_block = vec![0u8; 62];
+        assert!(requant_bf16_to_q8_0(&short_of_block, false).is_none());
+    }
+
+    #[test]
+    fn requant_bf16_to_q8_0_decodes_misaligned_slice_without_panicking() {
+        use crate::tensor::quant::{dequantize_q8_0_blocks, quantize_q8_0, BlockQ8_0};
+
+        // 32 bf16-encoded integers (exactly one Q8_0 block), prefixed with
+        // one pad byte so the tensor data starts at an odd offset within
+        // the buffer — chunks_exact(2)/from_le_bytes has no alignment
+        // requirement, unlike bytemuck::cast_slice::<u16>, which the fused
+        // decode must not panic on.
+        let original: Vec<f32> = (0..32).map(|i| i as f32).collect();
+        let mut buf = vec![0xAAu8];
+        for &f in &original {
+            let bits = (f.to_bits() >> 16) as u16;
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        let misaligned = &buf[1..65]; // 32 * 2 = 64 bytes, odd start offset
+
+        let result = std::panic::catch_unwind(|| requant_bf16_to_q8_0(misaligned, false));
+        assert!(result.is_ok(), "requant_bf16_to_q8_0 must not panic on misaligned input");
+        let out = result.unwrap().expect("well-formed 64-byte input must decode");
+
+        let blocks: &[BlockQ8_0] = bytemuck::cast_slice(&out);
+        assert_eq!(blocks.len(), 1);
+        let mut dequantized = vec![0f32; 32];
+        dequantize_q8_0_blocks(blocks, &mut dequantized);
+
+        // Must match quantizing the same values directly (same block
+        // count/order, no corruption from the misaligned read).
+        let arr: [f32; 32] = original.clone().try_into().unwrap();
+        let expected = quantize_q8_0(&arr);
+        assert_eq!(out, bytemuck::bytes_of(&expected));
+        for (got, want) in dequantized.iter().zip(original.iter()) {
+            assert!((got - want).abs() <= 1.0, "got {got}, want {want}");
+        }
     }
 
     // Note: an end-to-end "odd-length expert falls back to raw copy" test
@@ -1051,9 +1151,9 @@ mod tests {
     // tensor — the only way `raw.len()` is odd is a corrupt spec, which
     // (post Fix 1(a)/1(c)) can no longer arise from a real header, and
     // which would fail equally in the raw-copy path's own `Tensor::new`
-    // call, not just requant. `widen_to_f32_panic_free` /
-    // `requant_bf16_to_q8_0`'s panic-free behavior is covered directly
-    // above instead, per the fix spec's fallback instruction.
+    // call, not just requant. `requant_bf16_to_q8_0`'s panic-free behavior
+    // is covered directly above instead, per the fix spec's fallback
+    // instruction.
 
     // --- Fix 2: bytes_read counts disk bytes, not post-requant size -----
 
