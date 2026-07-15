@@ -404,20 +404,27 @@ impl ShardedSafeTensors {
     }
 }
 
-/// Convert BF16 bytes to F32 vec
+/// Convert BF16 bytes to F32 vec.
+///
+/// A4: reads via `chunks_exact(2)` + `from_le_bytes` rather than
+/// `bytemuck::cast_slice`, which requires 2-byte alignment and panics
+/// otherwise. A mmap-view tensor's data offset is an arbitrary sum of
+/// preceding tensors' sizes and is not guaranteed to be 2-byte aligned
+/// (the same reasoning documented on safetensors/loader.rs's F32 arm,
+/// which avoids `cast_slice` for exactly this reason). Any trailing odd
+/// byte (a malformed input) is silently ignored, matching
+/// `cast_slice`'s behavior of operating only on whole elements.
 pub fn bf16_to_f32(data: &[u8]) -> Vec<f32> {
-    let bf16s: &[u16] = bytemuck::cast_slice(data);
-    bf16s
-        .iter()
-        .map(|&bits| f32::from_bits((bits as u32) << 16))
+    data.chunks_exact(2)
+        .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
 }
 
-/// Convert F16 bytes to F32 vec
+/// Convert F16 bytes to F32 vec. See `bf16_to_f32` for the alignment
+/// rationale (A4).
 pub fn f16_to_f32(data: &[u8]) -> Vec<f32> {
-    let f16s: &[u16] = bytemuck::cast_slice(data);
-    f16s.iter()
-        .map(|&bits| half::f16::from_bits(bits).to_f32())
+    data.chunks_exact(2)
+        .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
 }
 
@@ -480,6 +487,54 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// A4: `bf16_to_f32`/`f16_to_f32` must tolerate a 2-byte-misaligned
+    /// input slice (e.g. a mmap view whose data offset isn't a multiple of
+    /// 2), rather than panicking via `bytemuck::cast_slice`'s alignment
+    /// requirement — the deleted inline code this replaced tolerated any
+    /// alignment, and safetensors/loader.rs's F32 arm deliberately avoids
+    /// `cast_slice` for exactly this reason.
+    #[test]
+    fn test_bf16_to_f32_tolerates_misaligned_slice() {
+        // 34-byte buffer; &buf[1..33] is 32 bytes (16 bf16 values) starting
+        // at an odd offset relative to the allocation.
+        let vals: Vec<half::bf16> = (0..17).map(|i| half::bf16::from_f32(i as f32 * 0.5)).collect();
+        let mut buf = Vec::with_capacity(34);
+        buf.push(0xAAu8); // pad byte to force misalignment
+        for v in &vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(buf.len(), 1 + 17 * 2);
+
+        let misaligned = &buf[1..33]; // 16 values, odd start offset
+        let out = std::panic::catch_unwind(|| bf16_to_f32(misaligned));
+        assert!(out.is_ok(), "bf16_to_f32 must not panic on misaligned input");
+        let out = out.unwrap();
+        assert_eq!(out.len(), 16);
+        for (i, &f) in out.iter().enumerate() {
+            assert_eq!(f, vals[i].to_f32());
+        }
+    }
+
+    /// A4: same alignment tolerance for `f16_to_f32`.
+    #[test]
+    fn test_f16_to_f32_tolerates_misaligned_slice() {
+        let vals: Vec<half::f16> = (0..17).map(|i| half::f16::from_f32(i as f32 * 0.25)).collect();
+        let mut buf = Vec::with_capacity(34);
+        buf.push(0xAAu8);
+        for v in &vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let misaligned = &buf[1..33];
+        let out = std::panic::catch_unwind(|| f16_to_f32(misaligned));
+        assert!(out.is_ok(), "f16_to_f32 must not panic on misaligned input");
+        let out = out.unwrap();
+        assert_eq!(out.len(), 16);
+        for (i, &f) in out.iter().enumerate() {
+            assert_eq!(f, vals[i].to_f32());
+        }
+    }
 
     #[test]
     fn test_dtype_from_str() {
