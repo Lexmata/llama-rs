@@ -37,7 +37,11 @@ impl TensorNameMapper {
         // `mlp.gate.weight` router name as DeepSeek's per-expert tensors —
         // the MLA-only arms inside map_deepseek_expert (q_a/kv_a/o_proj,
         // shared-expert, nextn) simply never match Qwen's HF names, so
-        // widening the gate is a no-op for those architectures.
+        // widening the gate is a no-op for those architectures. The
+        // `is_deepseek` OR-term is load-bearing on its own: bare `DeepSeek`
+        // (V2 without MLA / non-MLA variants, if any) is not in `is_moe()`,
+        // so without `is_deepseek` here those tensors would fall through to
+        // `map_hf_to_internal` and lose their expert/router/MLA mappings.
         let is_moe = is_deepseek || architecture.is_moe();
 
         for hf_name in hf_names {
@@ -273,7 +277,12 @@ impl TensorNameMapper {
                 "mlp.gate.weight" => {
                     return Some(format!("blk.{}.ffn_gate_inp.weight", layer_num));
                 }
-                // V3 / Kimi K2 noaux_tc routing bias
+                // V3 / Kimi K2 noaux_tc routing bias. Qwen2/Qwen3-MoE HF
+                // checkpoints don't emit this tensor, but if a future
+                // non-MLA MoE variant did, mapping it here is harmless: those
+                // architectures leave topk_method at its default Greedy, and
+                // the greedy router never reads exp_probs_b — intentional
+                // and inert for non-MLA MoE.
                 "mlp.gate.e_score_correction_bias" => {
                     return Some(format!("blk.{}.exp_probs_b.bias", layer_num));
                 }
@@ -285,6 +294,24 @@ impl TensorNameMapper {
                 }
                 "mlp.shared_experts.down_proj.weight" => {
                     return Some(format!("blk.{}.ffn_down_shexp.weight", layer_num));
+                }
+
+                // Qwen2-MoE uses the SINGULAR "shared_expert" (vs. DeepSeek's
+                // plural "shared_experts") for its single always-on shared
+                // expert, plus a dedicated gate that mixes its output in.
+                // Same internal names as DeepSeek's shared experts — the
+                // loader doesn't care which HF family produced them.
+                "mlp.shared_expert.gate_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_gate_shexp.weight", layer_num));
+                }
+                "mlp.shared_expert.up_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_up_shexp.weight", layer_num));
+                }
+                "mlp.shared_expert.down_proj.weight" => {
+                    return Some(format!("blk.{}.ffn_down_shexp.weight", layer_num));
+                }
+                "mlp.shared_expert_gate.weight" => {
+                    return Some(format!("blk.{}.ffn_gate_inp_shexp.weight", layer_num));
                 }
 
                 _ => {}
@@ -753,6 +780,60 @@ mod tests {
         assert_eq!(
             m.to_internal("model.layers.0.self_attn.k_norm.weight"),
             Some("blk.0.attn_k_norm.weight")
+        );
+    }
+
+    /// Qwen2-MoE's single always-on shared expert uses SINGULAR
+    /// "shared_expert" naming (vs. DeepSeek's plural "shared_experts") plus
+    /// a dedicated "shared_expert_gate". Without an explicit arm, these
+    /// fall through both map_deepseek_expert and map_hf_to_internal and get
+    /// silently dropped, even though `is_moe` now routes Qwen2-MoE tensors
+    /// through map_deepseek_expert.
+    #[test]
+    fn test_qwen2_moe_shared_expert_mapping() {
+        let names = vec![
+            "model.layers.0.mlp.shared_expert.gate_proj.weight",
+            "model.layers.0.mlp.shared_expert.up_proj.weight",
+            "model.layers.0.mlp.shared_expert.down_proj.weight",
+            "model.layers.0.mlp.shared_expert_gate.weight",
+        ];
+        let m = make_mapper(&names, Architecture::Qwen2Moe);
+
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.shared_expert.gate_proj.weight"),
+            Some("blk.0.ffn_gate_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.shared_expert.up_proj.weight"),
+            Some("blk.0.ffn_up_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.shared_expert.down_proj.weight"),
+            Some("blk.0.ffn_down_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("model.layers.0.mlp.shared_expert_gate.weight"),
+            Some("blk.0.ffn_gate_inp_shexp.weight")
+        );
+
+        // Reverse lookup: these are 1:1 (not batched), so to_hf should work
+        // consistently with how other non-expert MLA/shared-expert arms
+        // round-trip.
+        assert_eq!(
+            m.to_hf("blk.0.ffn_gate_shexp.weight"),
+            Some("model.layers.0.mlp.shared_expert.gate_proj.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.ffn_up_shexp.weight"),
+            Some("model.layers.0.mlp.shared_expert.up_proj.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.ffn_down_shexp.weight"),
+            Some("model.layers.0.mlp.shared_expert.down_proj.weight")
+        );
+        assert_eq!(
+            m.to_hf("blk.0.ffn_gate_inp_shexp.weight"),
+            Some("model.layers.0.mlp.shared_expert_gate.weight")
         );
     }
 }

@@ -2023,6 +2023,17 @@ fn extract_expert_tensor(
             shape
         )));
     }
+    if shape[0] == num_experts && shape[2] == num_experts {
+        return Err(ModelError::ConfigError(format!(
+            "Ambiguous expert axis for tensor {:?}: shape {:?} matches \
+             num_experts ({}) at both position 0 (SafeTensors convention) \
+             and position 2 (GGUF convention) — cannot determine per-expert \
+             orientation",
+            batched.name().unwrap_or("<unnamed>"),
+            shape,
+            num_experts
+        )));
+    }
     let (ne0, ne1, shape_num_experts) = if shape[0] == num_experts {
         (shape[1], shape[2], shape[0])
     } else {
@@ -2164,6 +2175,25 @@ mod tests {
         fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
             self.tensors.get(name).cloned()
         }
+    }
+
+    /// When a batched expert tensor's shape matches `num_experts` at BOTH
+    /// position 0 (SafeTensors convention) and position 2 (GGUF convention),
+    /// the per-expert axis is genuinely ambiguous — the byte range picked
+    /// happens to be the same either way, but the *shape* assigned to each
+    /// extracted expert would silently differ. Fail loudly instead of
+    /// picking an orientation by fiat.
+    #[test]
+    fn test_extract_expert_tensor_ambiguous_axis_errors() {
+        let num_experts = 4usize;
+        let batched = Tensor::zeros(vec![num_experts, 8, num_experts], DType::F32);
+
+        let err = extract_expert_tensor(&batched, 0, num_experts).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Ambiguous"),
+            "expected ambiguity error, got: {msg}"
+        );
     }
 
     /// Gemma 4 global (full-attention) layers set `attention_k_eq_v`: the value
