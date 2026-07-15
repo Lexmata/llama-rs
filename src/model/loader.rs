@@ -482,6 +482,9 @@ impl ModelLoader {
             num_experts,
             num_experts_per_token,
             expert_intermediate_size,
+            moe_renormalize_topk: true,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             key_length,
             value_length,
             ssm_d_inner: get_u32(&format!("{}.ssm.inner_size", arch)).unwrap_or(0) as usize,
@@ -1135,7 +1138,7 @@ fn load_transformer_layer(
     };
 
     // Load FFN: MoE, dense, or dummy for pure Mamba without FFN
-    let ffn_layer = if config.is_moe() {
+    let ffn_layer = if config.is_moe_layer(layer_idx) {
         load_moe_layer(source, layer_idx)?
     } else if is_mamba
         && source
@@ -1888,6 +1891,7 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
         router_weight,
         config.num_experts_per_token,
         false, // Qwen3 MoE uses softmax, not log-softmax normalization
+        config.moe_renormalize_topk,
     );
 
     // Load batched expert weights and split into individual experts, or —
@@ -1915,9 +1919,9 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 
         let mut experts = Vec::with_capacity(num_experts);
         for e in 0..num_experts {
-            let mut gate_proj = extract_expert_tensor(&gate_exps, e, num_experts)?;
-            let mut up_proj = extract_expert_tensor(&up_exps, e, num_experts)?;
-            let mut down_proj = extract_expert_tensor(&down_exps, e, num_experts)?;
+            let mut gate_proj = extract_expert_tensor(&gate_exps, e)?;
+            let mut up_proj = extract_expert_tensor(&up_exps, e)?;
+            let mut down_proj = extract_expert_tensor(&down_exps, e)?;
 
             gate_proj.set_name(format!("blk.{}.ffn_gate.{}.weight", layer_idx, e));
             up_proj.set_name(format!("blk.{}.ffn_up.{}.weight", layer_idx, e));
@@ -1952,31 +1956,10 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     }
 
     // Load shared expert gate weight if present (Qwen3Next).
-    // This tensor may be BF16 — convert to F32 for inference.
+    // This tensor may be BF16/F16 — convert to F32 for inference.
     let shared_expert_gate = source
         .try_load_tensor(&format!("{}.ffn_gate_inp_shexp.weight", prefix))
-        .map(|t| {
-            if t.dtype() == DType::F32 {
-                t
-            } else {
-                let raw = t.data();
-                let f32_vals: Vec<f32> = match t.dtype() {
-                    DType::BF16 => raw
-                        .chunks_exact(2)
-                        .map(|c| {
-                            let bits = u16::from_le_bytes([c[0], c[1]]);
-                            f32::from_bits((bits as u32) << 16)
-                        })
-                        .collect(),
-                    _ => {
-                        tracing::warn!("Unsupported dtype for shared expert gate, zeroing");
-                        vec![0.0f32; t.numel()]
-                    }
-                };
-                let shape = t.shape().to_vec();
-                Tensor::from_f32(&f32_vals, shape).unwrap()
-            }
-        });
+        .map(shared_expert_gate_to_f32);
     if shared_expert_gate.is_some() {
         tracing::debug!("Layer {}: loaded shared expert gate", layer_idx);
     }
@@ -1989,6 +1972,7 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
         num_shared_experts: num_shared,
         aux_loss_coef: 0.0,
         normalize_router_logits: false,
+        renormalize_topk: config.moe_renormalize_topk,
     };
 
     let mut moe_layer = MoeLayer::new(hidden_dim, moe_config);
@@ -2000,6 +1984,35 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     Ok(FfnLayer::Moe(moe_layer))
 }
 
+/// Convert a shared-expert gate weight tensor to F32, dequantizing BF16/F16
+/// in place if needed (F32 passes through unchanged). Unsupported dtypes are
+/// zeroed with a warning rather than failing the whole load.
+fn shared_expert_gate_to_f32(t: Tensor) -> Tensor {
+    if t.dtype() == DType::F32 {
+        return t;
+    }
+    let raw = t.data();
+    let f32_vals: Vec<f32> = match t.dtype() {
+        DType::BF16 => raw
+            .chunks_exact(2)
+            .map(|c| {
+                let bits = u16::from_le_bytes([c[0], c[1]]);
+                f32::from_bits((bits as u32) << 16)
+            })
+            .collect(),
+        DType::F16 => raw
+            .chunks_exact(2)
+            .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect(),
+        _ => {
+            tracing::warn!("Unsupported dtype for shared expert gate, zeroing");
+            vec![0.0f32; t.numel()]
+        }
+    };
+    let shape = t.shape().to_vec();
+    Tensor::from_f32(&f32_vals, shape).unwrap()
+}
+
 /// Extract a single expert's weight tensor from a batched 3D expert tensor.
 ///
 /// Two producer conventions coexist for this fused tensor, both expert-major
@@ -2007,15 +2020,13 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
 /// order) but disagreeing on where the shape vector places the experts axis:
 ///  * GGUF: `[ne0, ne1, n_expert]` — the expert dim is `ne[2]`, GGML's
 ///    slowest-varying axis (last in the shape vec).
-///  * SafeTensors' `load_batched_expert_tensor`: `[n_expert, in_dim, out_dim]`
-///    — the expert dim is shape-vec index 0 (row-major expert-major stacking).
-/// Disambiguate using the caller-known `num_experts` rather than assuming a
-/// fixed position; each expert's 2D weight has shape `[ne0, ne1]`.
-fn extract_expert_tensor(
-    batched: &Tensor,
-    expert_idx: usize,
-    num_experts: usize,
-) -> ModelResult<Tensor> {
+///  * SafeTensors' `load_batched_expert_tensor` now normalizes its fused
+///    tensor to the same GGML-style `[ne0, ne1, n_expert]` shape at the
+///    fusion site (bytes are already expert-major, unchanged) — so both
+///    producers agree on a single convention: the expert axis is always
+///    `shape[2]`, and the expert count is derived from the tensor's own
+///    shape rather than trusted from the caller.
+fn extract_expert_tensor(batched: &Tensor, expert_idx: usize) -> ModelResult<Tensor> {
     let shape = batched.shape();
     if shape.len() != 3 {
         return Err(ModelError::ConfigError(format!(
@@ -2023,30 +2034,11 @@ fn extract_expert_tensor(
             shape
         )));
     }
-    if shape[0] == num_experts && shape[2] == num_experts {
-        return Err(ModelError::ConfigError(format!(
-            "Ambiguous expert axis for tensor {:?}: shape {:?} matches \
-             num_experts ({}) at both position 0 (SafeTensors convention) \
-             and position 2 (GGUF convention) — cannot determine per-expert \
-             orientation",
-            batched.name().unwrap_or("<unnamed>"),
-            shape,
-            num_experts
-        )));
-    }
-    let (ne0, ne1, shape_num_experts) = if shape[0] == num_experts {
-        (shape[1], shape[2], shape[0])
-    } else {
-        (shape[0], shape[1], shape[2])
-    };
+    let ne0 = shape[0];
+    let ne1 = shape[1];
+    let num_experts = shape[2];
     let expert_numel = ne0 * ne1;
 
-    if shape_num_experts != num_experts {
-        return Err(ModelError::ConfigError(format!(
-            "Batched expert tensor shape {:?} doesn't encode {} experts",
-            shape, num_experts
-        )));
-    }
     if expert_idx >= num_experts {
         return Err(ModelError::ConfigError(format!(
             "Expert index {} out of bounds ({})",
@@ -2177,23 +2169,61 @@ mod tests {
         }
     }
 
-    /// When a batched expert tensor's shape matches `num_experts` at BOTH
-    /// position 0 (SafeTensors convention) and position 2 (GGUF convention),
-    /// the per-expert axis is genuinely ambiguous — the byte range picked
-    /// happens to be the same either way, but the *shape* assigned to each
-    /// extracted expert would silently differ. Fail loudly instead of
-    /// picking an orientation by fiat.
+    /// `extract_expert_tensor` derives its own expert count from `shape[2]`
+    /// rather than trusting a caller-supplied count — restores pre-regression
+    /// acceptance of a fused tensor whose encoded expert count (`shape[2]`)
+    /// exceeds whatever count the caller happens to iterate over (e.g. a
+    /// fixture tensor with more experts than a config declares). Only
+    /// `expert_idx` bounds are checked.
     #[test]
-    fn test_extract_expert_tensor_ambiguous_axis_errors() {
-        let num_experts = 4usize;
-        let batched = Tensor::zeros(vec![num_experts, 8, num_experts], DType::F32);
+    fn test_extract_expert_tensor_accepts_shape2_exceeding_caller_count() {
+        // ne0=4, ne1=8, encoded num_experts=6.
+        let batched = Tensor::zeros(vec![4, 8, 6], DType::F32);
 
-        let err = extract_expert_tensor(&batched, 0, num_experts).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("Ambiguous"),
-            "expected ambiguity error, got: {msg}"
-        );
+        let t = extract_expert_tensor(&batched, 5).unwrap();
+        assert_eq!(t.shape(), &[4, 8]);
+
+        // Still bounds-checks against the tensor's own encoded count.
+        let err = extract_expert_tensor(&batched, 6).unwrap_err();
+        assert!(err.to_string().contains("out of bounds"));
+    }
+
+    /// A2: F16 shared-expert gate tensors must dequantize to F32 with
+    /// correct values, not silently zero (previously only BF16 was handled;
+    /// F16 fell through to the "unsupported dtype, zeroing" arm).
+    #[test]
+    fn test_shared_expert_gate_to_f32_handles_f16() {
+        let vals = [0.5f32, -1.25, 2.0, 0.0];
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        let t = Tensor::new(bytes, vec![4], DType::F16).unwrap();
+
+        let out = shared_expert_gate_to_f32(t);
+        assert_eq!(out.dtype(), DType::F32);
+        let data = out.as_f32().unwrap();
+        for (got, want) in data.iter().zip(vals.iter()) {
+            assert!((got - want).abs() < 1e-3, "got {got}, want {want}");
+        }
+    }
+
+    /// A2 regression guard: BF16 conversion must keep working (F16 arm was
+    /// added alongside it, must not disturb this path).
+    #[test]
+    fn test_shared_expert_gate_to_f32_handles_bf16() {
+        let vals = [0.5f32, -1.25, 2.0, 0.0];
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let t = Tensor::new(bytes, vec![4], DType::BF16).unwrap();
+
+        let out = shared_expert_gate_to_f32(t);
+        let data = out.as_f32().unwrap();
+        for (got, want) in data.iter().zip(vals.iter()) {
+            assert!((got - want).abs() < 1e-2, "got {got}, want {want}");
+        }
     }
 
     /// Gemma 4 global (full-attention) layers set `attention_k_eq_v`: the value

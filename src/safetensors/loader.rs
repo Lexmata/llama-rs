@@ -326,7 +326,7 @@ impl SafeTensorsLoader {
     /// DeepSeek V2/V3 HF models store 64 separate expert tensors:
     ///   model.layers.{L}.mlp.experts.{E}.gate_proj.weight (for E=0..63)
     /// but the internal format batches them into a single 3D tensor:
-    ///   blk.{L}.ffn_gate_exps.weight [n_experts, intermediate_size, hidden_size]
+    ///   blk.{L}.ffn_gate_exps.weight [hidden_size, intermediate_size, n_experts] (ne-order)
     fn is_batched_expert_tensor(&self, name: &str) -> bool {
         name.contains(".ffn_gate_exps.weight")
             || name.contains(".ffn_up_exps.weight")
@@ -340,7 +340,8 @@ impl SafeTensorsLoader {
     ///   model.layers.L.mlp.experts.1.gate_proj.weight
     ///   ...
     ///   model.layers.L.mlp.experts.63.gate_proj.weight
-    /// and stacks them into a 3D tensor [n_experts, intermediate, hidden].
+    /// and stacks them into a 3D tensor [hidden, intermediate, n_experts]
+    /// (ne-order — see `is_batched_expert_tensor`).
     fn load_batched_expert_tensor(&self, internal_name: &str) -> ModelResult<Tensor> {
         let (layer_num, hf_proj_name) =
             parse_batched_expert_name(internal_name).ok_or_else(|| {
@@ -436,9 +437,13 @@ impl SafeTensorsLoader {
             }
         };
 
-        // GGML convention: [n_experts, in_dim, out_dim]. Each PyTorch
-        // row-major [out, in] block is byte-identical to GGML [in, out].
-        let shape = vec![n_experts, in_dim, out_dim];
+        // GGML ne-order convention: [in_dim, out_dim, n_experts] — the
+        // expert axis is shape[2] (GGML's slowest-varying axis), matching
+        // GGUF's own batched expert tensors so `extract_expert_tensor` (the
+        // sole consumer) needs only one convention. Each PyTorch row-major
+        // [out, in] block is byte-identical to GGML [in, out]; bytes stay
+        // expert-major (unchanged) — only the shape *metadata* changes here.
+        let shape = vec![in_dim, out_dim, n_experts];
         let mut tensor = Tensor::new(batched_data, shape, dtype)?;
         tensor.set_name(internal_name);
         Ok(tensor)
@@ -884,7 +889,7 @@ pub(crate) mod tests {
 
         // The per-expert spec's transposed 2D shape must match what the
         // fused eager path (`load_batched_expert_tensor`) stamps per-expert:
-        // GGML [n_experts, in_dim, out_dim] sliced to [in_dim, out_dim].
+        // GGML ne-order [in_dim, out_dim, n_experts] sliced to [in_dim, out_dim].
         // gate/up: HF [out=8, in=4] -> transposed [in=4, out=8].
         let gate_spec = loader.try_per_expert_spec(0, 0, ExpertProj::Gate).unwrap();
         assert_eq!(gate_spec.shape, vec![4, 8]);
