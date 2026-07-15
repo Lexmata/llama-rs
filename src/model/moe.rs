@@ -30,6 +30,12 @@ pub struct MoeConfig {
     pub aux_loss_coef: f32,
     /// Whether to normalize router logits
     pub normalize_router_logits: bool,
+    /// Whether to renormalize the selected top-k routing weights to sum to
+    /// 1.0 (HF `norm_topk_prob`). When `false`, the routing weights are the
+    /// raw softmax-over-all-experts probabilities for the selected experts
+    /// (they do not sum to 1.0). Default `true` matches every previously
+    /// supported architecture's behavior.
+    pub renormalize_topk: bool,
 }
 
 impl Default for MoeConfig {
@@ -41,6 +47,7 @@ impl Default for MoeConfig {
             num_shared_experts: 0,
             aux_loss_coef: 0.01,
             normalize_router_logits: true,
+            renormalize_topk: true,
         }
     }
 }
@@ -55,6 +62,7 @@ impl MoeConfig {
             num_shared_experts: 0,
             aux_loss_coef: 0.01,
             normalize_router_logits: true,
+            renormalize_topk: true,
         }
     }
 
@@ -67,6 +75,7 @@ impl MoeConfig {
             num_shared_experts: num_shared,
             aux_loss_coef: 0.01,
             normalize_router_logits: true,
+            renormalize_topk: true,
         }
     }
 }
@@ -91,23 +100,33 @@ pub struct MoeRouter {
     top_k: usize,
     /// Whether to normalize logits
     normalize: bool,
+    /// Whether to renormalize the selected top-k weights to sum to 1.0
+    /// (HF `norm_topk_prob`). See `MoeConfig::renormalize_topk`.
+    renormalize_topk: bool,
 }
 
 impl MoeRouter {
     /// Create a new router
-    pub fn new(hidden_dim: usize, num_experts: usize, top_k: usize, normalize: bool) -> Self {
+    pub fn new(
+        hidden_dim: usize,
+        num_experts: usize,
+        top_k: usize,
+        normalize: bool,
+        renormalize_topk: bool,
+    ) -> Self {
         let weight = Tensor::zeros(vec![num_experts, hidden_dim], DType::F32);
         Self {
             weight,
             num_experts,
             top_k,
             normalize,
+            renormalize_topk,
         }
     }
 
     /// Create from existing weight tensor.
     /// GGML shape convention: `[hidden_dim, num_experts]` where dim 0 is fastest.
-    pub fn from_weight(weight: Tensor, top_k: usize, normalize: bool) -> Self {
+    pub fn from_weight(weight: Tensor, top_k: usize, normalize: bool, renormalize_topk: bool) -> Self {
         let shape = weight.shape();
         let num_experts = if shape.len() >= 2 { shape[1] } else { shape[0] };
         Self {
@@ -115,6 +134,7 @@ impl MoeRouter {
             num_experts,
             top_k,
             normalize,
+            renormalize_topk,
         }
     }
 
@@ -180,16 +200,33 @@ impl MoeRouter {
                 .map(|(_, l)| *l)
                 .collect();
 
-            // Softmax over top-k to get routing weights
-            let max_val = top_k_logits
-                .iter()
-                .cloned()
-                .fold(f32::NEG_INFINITY, f32::max);
-            let exp_sum: f32 = top_k_logits.iter().map(|&l| (l - max_val).exp()).sum();
-            let weights: Vec<f32> = top_k_logits
-                .iter()
-                .map(|&l| (l - max_val).exp() / exp_sum)
-                .collect();
+            // Routing weights for the selected experts.
+            let weights: Vec<f32> = if self.renormalize_topk {
+                // HF norm_topk_prob=true (default): softmax over the
+                // selected top-k logits only. This is mathematically
+                // equivalent to computing softmax over all experts and then
+                // renormalizing the selected subset to sum to 1.0 (the
+                // shared normalizer cancels), so it's expressed directly.
+                let max_val = top_k_logits
+                    .iter()
+                    .cloned()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let exp_sum: f32 = top_k_logits.iter().map(|&l| (l - max_val).exp()).sum();
+                top_k_logits
+                    .iter()
+                    .map(|&l| (l - max_val).exp() / exp_sum)
+                    .collect()
+            } else {
+                // HF norm_topk_prob=false: raw softmax-over-ALL-experts
+                // probabilities for the selected experts — these do NOT
+                // renormalize to sum to 1.0 over the selected subset.
+                let max_all = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let exp_sum_all: f32 = logits.iter().map(|&l| (l - max_all).exp()).sum();
+                top_k_logits
+                    .iter()
+                    .map(|&l| (l - max_all).exp() / exp_sum_all)
+                    .collect()
+            };
 
             all_indices.push(top_k_indices);
             all_weights.push(weights);
@@ -382,6 +419,7 @@ impl MoeLayer {
             config.num_experts,
             config.num_experts_per_token,
             config.normalize_router_logits,
+            config.renormalize_topk,
         );
 
         let experts = (0..config.num_experts)
@@ -645,7 +683,7 @@ mod tests {
 
     #[test]
     fn test_moe_router() {
-        let router = MoeRouter::new(64, 4, 2, true);
+        let router = MoeRouter::new(64, 4, 2, true, true);
         let hidden = Tensor::from_f32(&vec![0.1f32; 64], vec![64]).unwrap();
 
         let selection = router.route(&hidden).unwrap();
@@ -656,6 +694,49 @@ mod tests {
         // Weights should sum to ~1.0
         let weight_sum: f32 = selection.weights[0].iter().sum();
         assert!((weight_sum - 1.0).abs() < 0.01);
+    }
+
+    /// A1: `renormalize_topk=false` (HF `norm_topk_prob=false`) must yield
+    /// the raw softmax-over-ALL-experts probability for each selected
+    /// expert, NOT renormalized to sum to 1 over the selected top-k.
+    /// Hand-computed 3-expert case: logits [2.0, 1.0, 0.0], top_k=2 selects
+    /// experts 0 and 1 (weight[0]=hidden_dim=1 scalar, so logits == weight
+    /// values directly).
+    #[test]
+    fn test_moe_router_renormalize_topk_false_yields_raw_full_softmax() {
+        // GGML shape convention: [hidden_dim, num_experts] = [1, 3].
+        let weight = Tensor::from_f32(&[2.0, 1.0, 0.0], vec![1, 3]).unwrap();
+        let router = MoeRouter::from_weight(weight, 2, false, false);
+        let hidden = Tensor::from_f32(&[1.0], vec![1]).unwrap();
+
+        let selection = router.route(&hidden).unwrap();
+        assert_eq!(selection.indices[0], vec![0, 1]);
+
+        let exp_sum: f32 = [2.0f32, 1.0, 0.0].iter().map(|l| l.exp()).sum();
+        let expect_p0 = 2.0f32.exp() / exp_sum;
+        let expect_p1 = 1.0f32.exp() / exp_sum;
+
+        let w = &selection.weights[0];
+        assert!((w[0] - expect_p0).abs() < 1e-5, "got {}, want {}", w[0], expect_p0);
+        assert!((w[1] - expect_p1).abs() < 1e-5, "got {}, want {}", w[1], expect_p1);
+
+        // Sum over the selected subset must be < 1.0 (expert 2's mass is
+        // dropped, not redistributed).
+        let sum: f32 = w.iter().sum();
+        assert!(sum < 1.0 - 1e-4, "expected sum<1, got {sum}");
+    }
+
+    /// Sanity check that `renormalize_topk=true` (the pre-A1 default
+    /// behavior) DOES renormalize the same logits to sum to 1.0.
+    #[test]
+    fn test_moe_router_renormalize_topk_true_sums_to_one() {
+        let weight = Tensor::from_f32(&[2.0, 1.0, 0.0], vec![1, 3]).unwrap();
+        let router = MoeRouter::from_weight(weight, 2, false, true);
+        let hidden = Tensor::from_f32(&[1.0], vec![1]).unwrap();
+
+        let selection = router.route(&hidden).unwrap();
+        let sum: f32 = selection.weights[0].iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "expected sum==1, got {sum}");
     }
 
     #[test]
@@ -678,6 +759,7 @@ mod tests {
             num_shared_experts: 0,
             aux_loss_coef: 0.01,
             normalize_router_logits: true,
+            renormalize_topk: true,
         };
 
         let layer = MoeLayer::new(64, config);
@@ -695,6 +777,7 @@ mod tests {
             num_shared_experts: 0,
             aux_loss_coef: 0.0,
             normalize_router_logits: false,
+            renormalize_topk: true,
         };
         let mut layer = MoeLayer::new(4, config);
         let router_w: Vec<f32> = (0..4 * 2).map(|i| (i as f32) * 0.1).collect();
@@ -702,6 +785,7 @@ mod tests {
             Tensor::from_f32(&router_w, vec![4, 2]).unwrap(),
             2,
             false,
+            true,
         );
         layer
     }

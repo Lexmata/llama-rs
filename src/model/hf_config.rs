@@ -173,6 +173,15 @@ pub struct HfConfig {
     /// Top-k groups under group-limited routing.
     #[serde(default)]
     pub topk_group: Option<usize>,
+    /// Layer indices forced to use the dense FFN even in an MoE model
+    /// (Qwen2-MoE/Qwen3-MoE `mlp_only_layers`).
+    #[serde(default)]
+    pub mlp_only_layers: Option<Vec<usize>>,
+    /// Stride at which layers use MoE FFN instead of dense (Qwen2-MoE/
+    /// Qwen3-MoE `decoder_sparse_step`); layer `idx` (0-based) is MoE when
+    /// `(idx + 1) % decoder_sparse_step == 0`.
+    #[serde(default)]
+    pub decoder_sparse_step: Option<usize>,
 }
 
 /// RoPE scaling configuration from config.json
@@ -483,6 +492,9 @@ impl HfConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            moe_renormalize_topk: true,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             key_length: head_dim,
             value_length: head_dim,
             ssm_d_inner: 0,
@@ -616,10 +628,26 @@ impl HfConfig {
             let n_experts = self.num_experts.or(self.n_routed_experts).unwrap_or(0);
             if n_experts > 0 {
                 config.num_experts = n_experts;
-                config.num_experts_per_token = self.num_experts_per_tok.unwrap_or(0);
+                config.num_experts_per_token = self.num_experts_per_tok.ok_or_else(|| {
+                    ModelError::ConfigError(
+                        "qwen MoE config missing num_experts_per_tok".to_string(),
+                    )
+                })?;
+                if config.num_experts_per_token == 0 {
+                    return Err(ModelError::ConfigError(
+                        "qwen MoE config missing num_experts_per_tok".to_string(),
+                    ));
+                }
                 if let Some(moe_intermediate) = self.moe_intermediate_size {
                     config.expert_intermediate_size = moe_intermediate;
                 }
+                // HF norm_topk_prob (default true for Qwen2/Qwen3-MoE
+                // checkpoints that omit the key) — see MoeConfig::renormalize_topk.
+                config.moe_renormalize_topk = self.norm_topk_prob.unwrap_or(true);
+                // mlp_only_layers / decoder_sparse_step: some Qwen2/Qwen3-MoE
+                // layers may be forced dense — see ModelConfig::is_moe_layer.
+                config.mlp_only_layers = self.mlp_only_layers.clone().unwrap_or_default();
+                config.decoder_sparse_step = self.decoder_sparse_step.unwrap_or(1);
             }
         }
 
@@ -684,6 +712,110 @@ mod tests {
         assert_eq!(c.num_experts, 60);
         assert_eq!(c.num_experts_per_token, 4);
         assert_eq!(c.expert_intermediate_size, 16);
+    }
+
+    /// A1: published Qwen2-MoE checkpoints ship `norm_topk_prob=false`
+    /// (raw softmax-over-all-experts weights, not renormalized to sum to
+    /// 1 over the selected top-k). Absent key defaults to `true`.
+    #[test]
+    fn test_qwen_moe_norm_topk_prob_wiring() {
+        let base = |norm_topk_prob: &str| {
+            format!(
+                r#"{{
+                "model_type": "qwen2_moe",
+                "hidden_size": 128,
+                "intermediate_size": 512,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 8,
+                "vocab_size": 1000
+                {norm_topk_prob}
+            }}"#
+            )
+        };
+        let hf_false = HfConfig::from_json(&base(r#", "norm_topk_prob": false"#)).unwrap();
+        assert!(!hf_false.to_model_config().unwrap().moe_renormalize_topk);
+
+        let hf_true = HfConfig::from_json(&base(r#", "norm_topk_prob": true"#)).unwrap();
+        assert!(hf_true.to_model_config().unwrap().moe_renormalize_topk);
+
+        let hf_absent = HfConfig::from_json(&base("")).unwrap();
+        assert!(hf_absent.to_model_config().unwrap().moe_renormalize_topk);
+    }
+
+    /// A3: `mlp_only_layers` forces specific layers dense even though the
+    /// model is otherwise MoE.
+    #[test]
+    fn test_qwen_moe_mlp_only_layers() {
+        let json = r#"{
+            "model_type": "qwen2_moe",
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 8,
+            "vocab_size": 1000,
+            "mlp_only_layers": [0]
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let c = hf.to_model_config().unwrap();
+        assert!(c.is_moe());
+        assert!(!c.is_moe_layer(0), "layer 0 forced dense by mlp_only_layers");
+        assert!(c.is_moe_layer(1), "layer 1 should stay MoE");
+    }
+
+    /// A3: `decoder_sparse_step` — only every s-th layer (1-based: `(idx+1)
+    /// % step == 0`) uses MoE; the rest are dense.
+    #[test]
+    fn test_qwen_moe_decoder_sparse_step() {
+        let json = r#"{
+            "model_type": "qwen2_moe",
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 8,
+            "vocab_size": 1000,
+            "decoder_sparse_step": 2
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let c = hf.to_model_config().unwrap();
+        assert!(!c.is_moe_layer(0), "layer 0 (idx+1=1) not a multiple of 2");
+        assert!(c.is_moe_layer(1), "layer 1 (idx+1=2) is a multiple of 2");
+        assert!(!c.is_moe_layer(2), "layer 2 (idx+1=3) not a multiple of 2");
+        assert!(c.is_moe_layer(3), "layer 3 (idx+1=4) is a multiple of 2");
+    }
+
+    /// A4: missing `num_experts_per_tok` on a checkpoint that declares
+    /// experts must be a hard error, not a silent top_k=0.
+    #[test]
+    fn test_qwen_moe_missing_num_experts_per_tok_errors() {
+        let json = r#"{
+            "model_type": "qwen2_moe",
+            "hidden_size": 128,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_experts": 4,
+            "moe_intermediate_size": 8,
+            "vocab_size": 1000
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("num_experts_per_tok"),
+            "expected num_experts_per_tok error, got: {err}"
+        );
     }
 
     /// Trimmed moonshotai/Kimi-K2.5 config.json (real values): outer

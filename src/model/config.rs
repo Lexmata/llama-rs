@@ -142,6 +142,19 @@ pub struct ModelConfig {
     pub num_experts_per_token: usize,
     /// Expert FFN intermediate dimension (may differ from dense intermediate_size)
     pub expert_intermediate_size: usize,
+    /// Whether to renormalize the router's selected top-k weights to sum to
+    /// 1.0 (HF `norm_topk_prob`). Only meaningful for non-MLA MoE (the
+    /// DeepSeek-style router has its own `DeepSeekMoeConfig::norm_topk_prob`
+    /// handling). Default `true` matches GGUF's existing behavior.
+    pub moe_renormalize_topk: bool,
+    /// Layer indices forced to use the dense FFN path even though the model
+    /// is MoE overall (HF `mlp_only_layers`).
+    pub mlp_only_layers: Vec<usize>,
+    /// Stride at which layers use MoE FFN instead of dense (HF
+    /// `decoder_sparse_step`); layer `idx` is MoE when
+    /// `(idx + 1) % decoder_sparse_step == 0`. `1` (default) means every
+    /// layer is MoE, matching GGUF's unconditional behavior.
+    pub decoder_sparse_step: usize,
     /// DeepSeek V3 multi-token-prediction heads appended after the main
     /// layers (0 = none). Weights live at layer index `num_layers`.
     pub num_nextn_predict_layers: usize,
@@ -209,6 +222,9 @@ impl Default for ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            moe_renormalize_topk: true,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
@@ -241,6 +257,25 @@ impl ModelConfig {
     /// Check if this is an MoE model
     pub fn is_moe(&self) -> bool {
         self.num_experts > 0
+    }
+
+    /// Whether transformer layer `idx` uses the MoE FFN path (vs. dense).
+    ///
+    /// Combines HF `mlp_only_layers` (explicit dense override) and
+    /// `decoder_sparse_step` (MoE stride: layer `idx` is MoE when
+    /// `(idx + 1) % decoder_sparse_step == 0`, matching Qwen2/Qwen3-MoE
+    /// config semantics). Defaults (`mlp_only_layers` empty,
+    /// `decoder_sparse_step == 1`) make every layer MoE when `is_moe()`,
+    /// preserving GGUF's unconditional per-layer MoE behavior.
+    pub fn is_moe_layer(&self, idx: usize) -> bool {
+        if !self.is_moe() {
+            return false;
+        }
+        if self.mlp_only_layers.contains(&idx) {
+            return false;
+        }
+        let step = self.decoder_sparse_step.max(1);
+        (idx + 1).is_multiple_of(step)
     }
 
     /// Create config for LLaMA 7B
@@ -276,6 +311,9 @@ impl ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            moe_renormalize_topk: true,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
@@ -346,6 +384,9 @@ impl ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            moe_renormalize_topk: true,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
