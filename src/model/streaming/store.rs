@@ -445,6 +445,13 @@ impl ExpertStore {
         }
     }
 
+    /// This store's configured background-prefetch strategy. The forward loop
+    /// reads this to gate its (otherwise wasted) router peek: when `Off` there
+    /// is no pool and `prefetch` is a no-op, so the peek is skipped entirely.
+    pub(crate) fn prefetch_mode(&self) -> PrefetchMode {
+        self.inner.config.prefetch
+    }
+
     /// Advance the prefetch pool's epoch, cancelling last step's still-queued
     /// speculative loads (see `LoaderPool::bump_epoch`). Returns the new
     /// epoch, or 0 if there is no pool. Called at each generation/forward

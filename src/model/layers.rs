@@ -1802,6 +1802,63 @@ impl TransformerLayer {
         }
     }
 
+    /// If this layer's FFN is a streamed MoE, hand back a clone of the backing
+    /// `ExpertStore` and the layer index it registered under. `None` for any
+    /// resident/dense/non-MoE FFN. The forward loop uses this to reach the
+    /// store for its best-effort prefetch hooks (mode gate + submissions) and
+    /// for the per-forward generation-epoch bump.
+    pub fn streamed_store(
+        &self,
+    ) -> Option<(std::sync::Arc<super::streaming::ExpertStore>, usize)> {
+        match &self.ffn_layer {
+            FfnLayer::Moe(m) => m.experts.streamed_store(),
+            FfnLayer::DeepSeekMoe(m) => m.routed_experts.streamed_store(),
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => None,
+        }
+    }
+
+    /// Peek-route `hiddens` through THIS layer's MoE router and return the
+    /// order-preserving deduped union of routed expert ids across all of them.
+    /// Empty for a non-MoE FFN.
+    ///
+    /// Reused for both prefetch hooks: the deferred seam peeks THIS layer's
+    /// post-attention states (exact ids the FFN is about to demand-fetch), and
+    /// the lookahead hook peeks layer L+1's router on layer L's outputs (an
+    /// approximation of L+1's post-attention input). The routing is a tiny
+    /// matmul; the redundant re-route inside `forward_batch` is acceptable
+    /// (see the design resolution in the Task 8 report). This performs NO
+    /// fetch and mutates nothing.
+    pub fn peek_routed_union(&self, hiddens: &[&Tensor]) -> ModelResult<Vec<usize>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut union: Vec<usize> = Vec::new();
+        match &self.ffn_layer {
+            FfnLayer::Moe(m) => {
+                for &h in hiddens {
+                    let sel = m.router.route(h).map_err(ModelError::Backend)?;
+                    for idx in &sel.indices {
+                        for &id in idx {
+                            if seen.insert(id) {
+                                union.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+            FfnLayer::DeepSeekMoe(m) => {
+                for &h in hiddens {
+                    let (idx, _weights) = m.select_experts(h.as_f32()?)?;
+                    for id in idx {
+                        if seen.insert(id) {
+                            union.push(id);
+                        }
+                    }
+                }
+            }
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => {}
+        }
+        Ok(union)
+    }
+
     /// Apply the PLIE (Per-Layer Input Embedding) block.
     ///
     /// This is the Gemma 4 per-layer gating mechanism:

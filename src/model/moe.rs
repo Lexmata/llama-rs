@@ -444,6 +444,21 @@ impl ExpertBank {
         matches!(self, ExpertBank::Streamed { .. })
     }
 
+    /// If this bank streams from disk, hand back a clone of its `ExpertStore`
+    /// handle plus the layer index it registered under. `None` for a resident
+    /// bank. Used by the forward loop's prefetch hooks to reach the store
+    /// (mode gate + `prefetch`/`new_generation_epoch` submissions).
+    pub(crate) fn streamed_store(
+        &self,
+    ) -> Option<(std::sync::Arc<crate::model::streaming::ExpertStore>, usize)> {
+        match self {
+            Self::Resident(_) => None,
+            Self::Streamed {
+                store, layer_idx, ..
+            } => Some((std::sync::Arc::clone(store), *layer_idx)),
+        }
+    }
+
     pub fn as_resident(&self) -> Option<&Vec<MoeExpert>> {
         match self {
             Self::Resident(v) => Some(v),
