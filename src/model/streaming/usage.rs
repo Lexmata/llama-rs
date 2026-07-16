@@ -147,6 +147,13 @@ impl UsageFile {
         }
 
         // Entries [(layer u32, expert u32, heat f32)...]
+        // Drop entries with non-finite or non-positive heat, and entries whose
+        // (layer, expert) key doesn't correspond to a real layer/expert per the
+        // (already fingerprint-matched) expected fingerprint. A fingerprint match
+        // only guarantees layer *counts* line up, not that every stored key is
+        // in range — a crafted/corrupted file could still smuggle in a bogus
+        // key with an arbitrarily large heat that would otherwise become a
+        // permanent, unprunable "hottest unpinned" expert.
         let mut heats = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
             let layer = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
@@ -155,10 +162,19 @@ impl UsageFile {
             pos += 4;
             let heat = f32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
             pos += 4;
-            // Drop non-finite entries (NaN, Inf)
-            if heat.is_finite() {
-                heats.push((layer, expert, heat));
+            // Drop non-finite and non-positive entries.
+            if !heat.is_finite() || heat <= 0.0 {
+                continue;
             }
+            // Drop entries whose (layer, expert) key is out of range for the
+            // expected fingerprint.
+            let in_range = expected_fingerprint
+                .iter()
+                .any(|&(fp_layer, fp_expert_count)| fp_layer == layer && expert < fp_expert_count);
+            if !in_range {
+                continue;
+            }
+            heats.push((layer, expert, heat));
         }
 
         // CRC32 check
@@ -303,5 +319,25 @@ mod tests {
         let loaded = UsageFile::load(&path, &fp).unwrap();
         // Only the finite heat entry should be loaded
         assert_eq!(loaded.heats, vec![(0, 1, 1.5)]);
+    }
+
+    #[test]
+    fn usage_file_drops_out_of_range_and_non_positive_keys() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("m.llrs-usage");
+        let fp = vec![(0u32, 4u32)];
+        let uf = UsageFile {
+            fingerprint: fp.clone(),
+            heats: vec![
+                (0, 2, 5.0),         // valid: layer 0, expert 2 < 4
+                (0, 99, f32::MAX),   // invalid: expert out of range for layer 0
+                (0, 0, -1.0),        // invalid: non-positive heat
+            ],
+        };
+        uf.save(&path).unwrap();
+
+        let loaded = UsageFile::load(&path, &fp).unwrap();
+        // Only the in-range, positive-heat entry should survive.
+        assert_eq!(loaded.heats, vec![(0, 2, 5.0)]);
     }
 }
