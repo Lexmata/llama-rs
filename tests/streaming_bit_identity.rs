@@ -18,7 +18,7 @@ fn streamed_generation_bit_identical_to_resident() {
         }
         let model = loader.build_model().unwrap();
         // Greedy-decode 8 tokens from a fixed prompt of token ids.
-        common::greedy_tokens_bytes(&model, &[1, 2, 3], 8)
+        common::greedy_tokens_bytes_from_model(&model, &[1, 2, 3], 8)
     };
 
     let resident = run(None);
@@ -62,7 +62,7 @@ fn streaming_engages_and_records_misses() {
     let store = loader.expert_store().expect("store constructed");
 
     let model = loader.build_model().unwrap();
-    let _ = common::greedy_tokens_bytes(&model, &[1, 2, 3], 8);
+    let _ = common::greedy_tokens_bytes_from_model(&model, &[1, 2, 3], 8);
 
     let stats = store.stats();
     assert!(stats.misses > 0, "expected cache misses under streaming");

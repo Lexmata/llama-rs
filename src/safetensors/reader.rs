@@ -52,6 +52,17 @@ impl SafeTensorsDtype {
             Self::I8 | Self::U8 | Self::Bool => 1,
         }
     }
+
+    /// Map to the crate's DType. Only the dtypes streaming supports;
+    /// FP8 etc. return None (spec: phase 2 is BF16/F16/F32 only).
+    pub fn to_dtype(&self) -> Option<crate::tensor::DType> {
+        match self {
+            Self::BF16 => Some(crate::tensor::DType::BF16),
+            Self::F16 => Some(crate::tensor::DType::F16),
+            Self::F32 => Some(crate::tensor::DType::F32),
+            _ => None,
+        }
+    }
 }
 
 /// Metadata about a single tensor in a SafeTensors file
@@ -74,6 +85,7 @@ impl SafeTensorInfo {
 }
 
 /// A parsed SafeTensors file with memory-mapped data
+#[derive(Debug)]
 pub struct SafeTensorsFile {
     mmap: Mmap,
     tensors: HashMap<String, SafeTensorInfo>,
@@ -194,8 +206,15 @@ impl SafeTensorsFile {
     /// Get the raw bytes for a tensor
     pub fn tensor_data(&self, name: &str) -> Option<&[u8]> {
         let info = self.tensors.get(name)?;
-        let start = self.data_offset + info.data_start;
-        let end = self.data_offset + info.data_end;
+        // A file-controlled header can claim `data_start > data_end` (or
+        // offsets large enough to overflow the `usize` addition below); both
+        // must be rejected here rather than producing a reversed/OOB slice
+        // or panicking on overflow.
+        if info.data_start > info.data_end {
+            return None;
+        }
+        let start = self.data_offset.checked_add(info.data_start)?;
+        let end = self.data_offset.checked_add(info.data_end)?;
 
         if end > self.mmap.len() {
             return None;
@@ -221,6 +240,7 @@ impl SafeTensorsFile {
 }
 
 /// Manages a sharded SafeTensors model
+#[derive(Debug)]
 pub struct ShardedSafeTensors {
     shards: Vec<SafeTensorsFile>,
     tensor_to_shard: HashMap<String, usize>, // tensor name -> shard index
@@ -335,23 +355,131 @@ impl ShardedSafeTensors {
     pub fn num_tensors(&self) -> usize {
         self.tensor_to_shard.len()
     }
+
+    pub fn shard_of(&self, name: &str) -> Option<usize> {
+        self.tensor_to_shard.get(name).copied()
+    }
+
+    /// Bounds-checked raw slice by (shard, data-relative offset, len).
+    /// The streaming layer's only byte-access path for SafeTensors,
+    /// mirroring `GgufFile::tensor_slice`.
+    pub fn tensor_slice(&self, shard: usize, offset: u64, len: usize) -> Option<&[u8]> {
+        let file = self.shards.get(shard)?;
+        let start = usize::try_from(offset).ok()?.checked_add(file.data_offset)?;
+        let end = start.checked_add(len)?;
+        if end > file.mmap.len() {
+            return None;
+        }
+        Some(&file.mmap[start..end])
+    }
+
+    /// Lazy handle for a named tensor. Stamps the SAME transposed shape
+    /// the eager loader produces (2D [out,in] -> [in,out]; bytes unmoved).
+    pub fn tensor_spec(&self, name: &str) -> Option<crate::model::streaming::TensorSpec> {
+        let shard = self.shard_of(name)?;
+        let info = self.shards.get(shard)?.tensor_info(name)?;
+        let dtype = info.dtype.to_dtype()?;
+        let shape = match info.shape.as_slice() {
+            [out, inn] => vec![*inn, *out],
+            other => other.to_vec(),
+        };
+        let len = info.data_end.checked_sub(info.data_start)?;
+        // A lying header can claim a byte length that disagrees with its own
+        // shape/dtype (e.g. shape says 128 BF16 elements but data_offsets
+        // span only 200 bytes instead of 256). Reject the spec outright
+        // rather than handing the streaming layer a slice whose length
+        // doesn't match what its shape/dtype imply.
+        let expected_len = info.n_elements().checked_mul(info.dtype.element_size())?;
+        if len != expected_len {
+            return None;
+        }
+        Some(crate::model::streaming::TensorSpec {
+            shard,
+            offset: info.data_start as u64,
+            len,
+            dtype,
+            shape,
+            name: name.to_string(),
+        })
+    }
 }
 
-/// Convert BF16 bytes to F32 vec
+/// Convert BF16 bytes to F32 vec.
+///
+/// A4: reads via `chunks_exact(2)` + `from_le_bytes` rather than
+/// `bytemuck::cast_slice`, which requires 2-byte alignment and panics
+/// otherwise. A mmap-view tensor's data offset is an arbitrary sum of
+/// preceding tensors' sizes and is not guaranteed to be 2-byte aligned
+/// (the same reasoning documented on safetensors/loader.rs's F32 arm,
+/// which avoids `cast_slice` for exactly this reason). Any trailing odd
+/// byte (a malformed input) is silently ignored, matching
+/// `cast_slice`'s behavior of operating only on whole elements.
 pub fn bf16_to_f32(data: &[u8]) -> Vec<f32> {
-    let bf16s: &[u16] = bytemuck::cast_slice(data);
-    bf16s
-        .iter()
-        .map(|&bits| f32::from_bits((bits as u32) << 16))
+    data.chunks_exact(2)
+        .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
 }
 
-/// Convert F16 bytes to F32 vec
+/// Convert F16 bytes to F32 vec. See `bf16_to_f32` for the alignment
+/// rationale (A4).
 pub fn f16_to_f32(data: &[u8]) -> Vec<f32> {
-    let f16s: &[u16] = bytemuck::cast_slice(data);
-    f16s.iter()
-        .map(|&bits| half::f16::from_bits(bits).to_f32())
+    data.chunks_exact(2)
+        .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
+}
+
+/// Test helper: write a minimal SafeTensors file to disk.
+/// Used by both store.rs and reader.rs tests.
+#[cfg(test)]
+pub(crate) fn write_test_safetensors(
+    dir: &Path,
+    tensors: &[(&str, Vec<usize>, SafeTensorsDtype, Vec<u8>)],
+) {
+    use std::fs;
+    use std::io::Write;
+
+    fs::create_dir_all(dir).unwrap();
+
+    let mut header_obj = serde_json::json!({});
+    let mut data_offset = 0;
+
+    for (name, shape, dtype, data) in tensors {
+        let data_start = data_offset;
+        let data_end = data_offset + data.len();
+        data_offset = data_end;
+
+        let dtype_str = match dtype {
+            SafeTensorsDtype::F32 => "F32",
+            SafeTensorsDtype::F16 => "F16",
+            SafeTensorsDtype::BF16 => "BF16",
+            SafeTensorsDtype::F64 => "F64",
+            SafeTensorsDtype::I8 => "I8",
+            SafeTensorsDtype::I16 => "I16",
+            SafeTensorsDtype::I32 => "I32",
+            SafeTensorsDtype::I64 => "I64",
+            SafeTensorsDtype::U8 => "U8",
+            SafeTensorsDtype::Bool => "BOOL",
+        };
+
+        header_obj[name] = serde_json::json!({
+            "dtype": dtype_str,
+            "shape": shape,
+            "data_offsets": [data_start, data_end]
+        });
+    }
+
+    let header_str = serde_json::to_string(&header_obj).unwrap();
+    let header_bytes = header_str.as_bytes();
+
+    let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+        .unwrap();
+    file.write_all(header_bytes).unwrap();
+
+    for (_, _, _, data) in tensors {
+        file.write_all(data).unwrap();
+    }
+    file.flush().unwrap();
 }
 
 #[cfg(test)]
@@ -359,6 +487,54 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// A4: `bf16_to_f32`/`f16_to_f32` must tolerate a 2-byte-misaligned
+    /// input slice (e.g. a mmap view whose data offset isn't a multiple of
+    /// 2), rather than panicking via `bytemuck::cast_slice`'s alignment
+    /// requirement — the deleted inline code this replaced tolerated any
+    /// alignment, and safetensors/loader.rs's F32 arm deliberately avoids
+    /// `cast_slice` for exactly this reason.
+    #[test]
+    fn test_bf16_to_f32_tolerates_misaligned_slice() {
+        // 34-byte buffer; &buf[1..33] is 32 bytes (16 bf16 values) starting
+        // at an odd offset relative to the allocation.
+        let vals: Vec<half::bf16> = (0..17).map(|i| half::bf16::from_f32(i as f32 * 0.5)).collect();
+        let mut buf = Vec::with_capacity(34);
+        buf.push(0xAAu8); // pad byte to force misalignment
+        for v in &vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(buf.len(), 1 + 17 * 2);
+
+        let misaligned = &buf[1..33]; // 16 values, odd start offset
+        let out = std::panic::catch_unwind(|| bf16_to_f32(misaligned));
+        assert!(out.is_ok(), "bf16_to_f32 must not panic on misaligned input");
+        let out = out.unwrap();
+        assert_eq!(out.len(), 16);
+        for (i, &f) in out.iter().enumerate() {
+            assert_eq!(f, vals[i].to_f32());
+        }
+    }
+
+    /// A4: same alignment tolerance for `f16_to_f32`.
+    #[test]
+    fn test_f16_to_f32_tolerates_misaligned_slice() {
+        let vals: Vec<half::f16> = (0..17).map(|i| half::f16::from_f32(i as f32 * 0.25)).collect();
+        let mut buf = Vec::with_capacity(34);
+        buf.push(0xAAu8);
+        for v in &vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let misaligned = &buf[1..33];
+        let out = std::panic::catch_unwind(|| f16_to_f32(misaligned));
+        assert!(out.is_ok(), "f16_to_f32 must not panic on misaligned input");
+        let out = out.unwrap();
+        assert_eq!(out.len(), 16);
+        for (i, &f) in out.iter().enumerate() {
+            assert_eq!(f, vals[i].to_f32());
+        }
+    }
 
     #[test]
     fn test_dtype_from_str() {
@@ -541,5 +717,149 @@ mod tests {
 
         assert!(st.tensor_info("nonexistent").is_none());
         assert!(st.tensor_data("nonexistent").is_none());
+    }
+
+    #[test]
+    fn tensor_spec_and_slice_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // one BF16 2D tensor [out=3, in=4] => 24 bytes, and one F32 1D [4]
+        let bf16_bytes: Vec<u8> = (0..24).collect();
+        let f32_bytes: Vec<u8> = (0..16).collect();
+        write_test_safetensors(
+            dir.path(),
+            &[
+                ("w2d", vec![3, 4], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+                ("w1d", vec![4], SafeTensorsDtype::F32, f32_bytes.clone()),
+            ],
+        );
+        let st = ShardedSafeTensors::open(dir.path()).unwrap();
+
+        let spec = st.tensor_spec("w2d").unwrap();
+        assert_eq!(spec.shape, vec![4, 3]); // transposed [out,in] -> [in,out]
+        assert_eq!(spec.dtype, crate::tensor::DType::BF16);
+        assert_eq!(spec.len, 24);
+        assert_eq!(spec.name, "w2d");
+        // spec-addressed bytes == tensor_data bytes
+        assert_eq!(
+            st.tensor_slice(spec.shard, spec.offset, spec.len).unwrap(),
+            st.tensor_data("w2d").unwrap()
+        );
+        // 1D not transposed
+        assert_eq!(st.tensor_spec("w1d").unwrap().shape, vec![4]);
+        // bounds-checked, never panics
+        assert!(st.tensor_slice(spec.shard, spec.offset, usize::MAX).is_none());
+        assert!(st.tensor_slice(99, 0, 4).is_none());
+        // unknown name / unsupported dtype -> None
+        assert!(st.tensor_spec("nope").is_none());
+    }
+
+    #[test]
+    fn tensor_spec_malformed_reversed_offsets() {
+        // Regression test: malformed file with reversed offsets (data_end < data_start)
+        // must not panic in tensor_spec, should return None gracefully.
+        let dir = tempfile::TempDir::new().unwrap();
+        use std::fs;
+        use std::io::Write;
+
+        fs::create_dir_all(dir.path()).unwrap();
+
+        // Manually construct a malformed header with reversed offsets
+        // data_offsets: [100, 50] (end < start)
+        let header_json = serde_json::json!({
+            "bad_tensor": {
+                "dtype": "F32",
+                "shape": [2, 3],
+                "data_offsets": [100, 50]
+            }
+        });
+
+        let header_str = serde_json::to_string(&header_json).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header_bytes).unwrap();
+        // Write minimal data padding (reversed offsets will be out of bounds anyway)
+        file.write_all(&[0u8; 200]).unwrap();
+        file.flush().unwrap();
+
+        let st = ShardedSafeTensors::open(dir.path()).unwrap();
+
+        // tensor_spec must return None for malformed offsets, never panic
+        assert!(st.tensor_spec("bad_tensor").is_none());
+    }
+
+    #[test]
+    fn tensor_spec_rejects_shape_dtype_byte_length_mismatch() {
+        // A lying header: shape says [4, 32] BF16 (128 elements * 2 bytes =
+        // 256 bytes) but data_offsets only spans 200 bytes. tensor_spec must
+        // return None rather than handing out a spec whose `len` disagrees
+        // with what its own shape/dtype imply.
+        let dir = tempfile::TempDir::new().unwrap();
+        use std::fs;
+        use std::io::Write;
+
+        fs::create_dir_all(dir.path()).unwrap();
+
+        let header_json = serde_json::json!({
+            "lying_tensor": {
+                "dtype": "BF16",
+                "shape": [4, 32],
+                "data_offsets": [0, 200]
+            }
+        });
+
+        let header_str = serde_json::to_string(&header_json).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&[0u8; 200]).unwrap();
+        file.flush().unwrap();
+
+        let st = ShardedSafeTensors::open(dir.path()).unwrap();
+        assert!(st.tensor_spec("lying_tensor").is_none());
+    }
+
+    #[test]
+    fn tensor_data_rejects_reversed_and_overflowing_offsets() {
+        // Regression test for the rollup finding: `tensor_data`'s
+        // `data_start..data_end` slice must be bounds/ordering-checked, not
+        // sliced unchecked from a file-controlled header.
+        let dir = tempfile::TempDir::new().unwrap();
+        use std::fs;
+        use std::io::Write;
+
+        fs::create_dir_all(dir.path()).unwrap();
+
+        let header_json = serde_json::json!({
+            "reversed": {
+                "dtype": "F32",
+                "shape": [2, 3],
+                "data_offsets": [100, 50]
+            },
+            "overflowing": {
+                "dtype": "F32",
+                "shape": [2, 3],
+                "data_offsets": [0, usize::MAX]
+            }
+        });
+
+        let header_str = serde_json::to_string(&header_json).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&[0u8; 200]).unwrap();
+        file.flush().unwrap();
+
+        let st = SafeTensorsFile::open(dir.path().join("model.safetensors")).unwrap();
+        assert!(st.tensor_data("reversed").is_none());
+        assert!(st.tensor_data("overflowing").is_none());
     }
 }

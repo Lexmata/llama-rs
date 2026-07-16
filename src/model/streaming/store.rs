@@ -2,32 +2,116 @@
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rayon::prelude::*;
 
 use crate::gguf::GgufFile;
 use crate::model::moe::MoeExpert;
-use crate::tensor::{Tensor, TensorStorage};
+use crate::tensor::{DType, Tensor, TensorStorage};
 
-use super::config::{CacheMode, StreamingConfig};
+use super::config::{CacheMode, RequantMode, StreamingConfig};
 use super::spec::{ExpertSpec, TensorSpec};
+
+/// Set once the first tensor is skipped by `--streaming-requant` (dtype not
+/// BF16/F16, or numel not 32-aligned) so the fallback warning prints at most
+/// once per process rather than once per skipped tensor.
+static REQUANT_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// B2: fetch an `ExpertSpec`'s three projections ordered by `(shard,
+/// offset)` rather than the fixed gate/up/down call order, then hand back
+/// `(gate, up, down)` regardless of fetch order. Behavior-identical to
+/// calling `fetch` in gate/up/down order — this only changes which
+/// projection is read from disk first, which helps readahead on
+/// checkpoints whose on-disk projection order has been reshuffled (e.g. a
+/// resharded SafeTensors file where "up" happens to precede "gate" on
+/// disk).
+fn fetch_ordered<T>(
+    spec: &ExpertSpec,
+    mut fetch: impl FnMut(&TensorSpec) -> Result<T, String>,
+) -> Result<(T, T, T), String> {
+    let ts_at = |i: usize| -> &TensorSpec {
+        match i {
+            0 => &spec.gate,
+            1 => &spec.up,
+            _ => &spec.down,
+        }
+    };
+    let mut order = [0usize, 1, 2];
+    order.sort_by_key(|&i| {
+        let ts = ts_at(i);
+        (ts.shard, ts.offset)
+    });
+
+    let mut results: [Option<T>; 3] = [None, None, None];
+    for i in order {
+        results[i] = Some(fetch(ts_at(i))?);
+    }
+    let [a, b, c] = results;
+    Ok((
+        a.expect("every index visited exactly once"),
+        b.expect("every index visited exactly once"),
+        c.expect("every index visited exactly once"),
+    ))
+}
+
+/// Requantize a BF16 or F16 byte buffer to Q8_0 block bytes. Returns `None`
+/// if `raw`'s length isn't a whole number of Q8_0 blocks (32 elements * 2
+/// bytes/element = 64 bytes) — the caller falls through to the raw-copy
+/// fallback (with the existing once-warning) rather than the fetch
+/// panicking or silently truncating a partial trailing block. In practice
+/// `maybe_requant`'s own `numel % 32 == 0` gate (run before this is called)
+/// already guarantees a well-formed `raw` satisfies this, so this check is
+/// the byte-length restatement of that same invariant.
+///
+/// B1: widens and quantizes each 32-element block in one pass over a stack
+/// buffer, rather than widening the entire tensor to a transient
+/// `Vec<f32>` (numel * 4 bytes) and re-walking it — at V3-scale MoE tensor
+/// sizes the old two-pass approach's peak transient allocation was ~470MB
+/// larger than this fused version's.
+fn requant_bf16_to_q8_0(raw: &[u8], is_f16: bool) -> Option<Vec<u8>> {
+    use crate::tensor::quant::{quantize_q8_0, BlockQ8_0};
+
+    const BLOCK_ELEMS: usize = 32;
+    const BLOCK_BYTES: usize = BLOCK_ELEMS * 2; // BF16/F16 are 2 bytes/element
+
+    if raw.is_empty() || !raw.len().is_multiple_of(BLOCK_BYTES) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((raw.len() / BLOCK_BYTES) * std::mem::size_of::<BlockQ8_0>());
+    let mut block = [0f32; BLOCK_ELEMS];
+    for chunk in raw.chunks_exact(BLOCK_BYTES) {
+        for (dst, c) in block.iter_mut().zip(chunk.chunks_exact(2)) {
+            let bits = u16::from_le_bytes([c[0], c[1]]);
+            *dst = if is_f16 {
+                half::f16::from_bits(bits).to_f32()
+            } else {
+                f32::from_bits((bits as u32) << 16)
+            };
+        }
+        let q = quantize_q8_0(&block);
+        out.extend_from_slice(bytemuck::bytes_of(&q));
+    }
+    Some(out)
+}
 
 /// Retained, mmap-backed weight file. Lives in an Arc for the model's
 /// lifetime — the single lifetime change streaming makes (spec §1).
 #[derive(Debug)]
 pub enum WeightSource {
     Gguf(Arc<GgufFile>),
-    // SafeTensors variant arrives in phase 2.
+    SafeTensors(Arc<crate::safetensors::ShardedSafeTensors>),
 }
 
 impl WeightSource {
     pub fn bytes(&self, spec: &TensorSpec) -> Result<&[u8], String> {
-        match self {
-            Self::Gguf(f) => f
-                .tensor_slice(spec.shard, spec.offset, spec.len)
-                .ok_or_else(|| format!("tensor bytes out of range for {}", spec.name)),
-        }
+        let slice = match self {
+            Self::Gguf(f) => f.tensor_slice(spec.shard, spec.offset, spec.len),
+            Self::SafeTensors(f) => f.tensor_slice(spec.shard, spec.offset, spec.len),
+        };
+        slice.ok_or_else(|| format!("tensor bytes out of range for {}", spec.name))
     }
 }
 
@@ -195,6 +279,11 @@ impl ExpertStore {
     /// Note: this check is a no-op if no layers are registered yet.
     pub fn validate_budget(&self, top_k: usize) -> Result<(), String> {
         if self.config.cache == CacheMode::ViewOnly {
+            if self.config.requant.is_some() {
+                return Err(
+                    "requant requires the LRU cache (--streaming-cache lru)".to_string(),
+                );
+            }
             return Ok(());
         }
         let Some(budget) = self.config.budget_bytes else {
@@ -364,7 +453,15 @@ impl ExpertStore {
                     }
                 } else {
                     cache.stats.misses += 1;
-                    cache.stats.bytes_read += entry.bytes as u64;
+                    // `bytes_read` accounts disk I/O, not resident footprint:
+                    // under requant, `entry.bytes` is the post-quantization
+                    // (smaller) cached size, but the fetch actually read the
+                    // full on-disk (BF16/F16) tensor bytes. Use the spec's
+                    // on-disk lengths here; `resident_bytes`/eviction still
+                    // track the (possibly quantized) `entry.bytes`.
+                    let (_, e) = key;
+                    let disk_bytes = specs[e].gate.len + specs[e].up.len + specs[e].down.len;
+                    cache.stats.bytes_read += disk_bytes as u64;
                     cache.stats.resident_bytes += entry.bytes as u64;
                     cache.clock += 1;
                     let stamp = cache.clock;
@@ -398,17 +495,21 @@ impl ExpertStore {
     }
 
     /// LRU (1b): owned buffer, copied out of the mmap once and cached.
+    /// When `config.requant == Some(Q8_0)`, best-effort requantizes each
+    /// BF16/F16 tensor whose element count is 32-aligned down to Q8_0 on the
+    /// way into the cache (spec Task 7). Tensors that don't qualify (F32,
+    /// already-quantized dtypes, or non-32-aligned numel) fall through to a
+    /// raw copy — requant never fails a fetch.
     fn materialize_owned(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
             let bytes = self.source.bytes(ts)?;
-            let mut t = Tensor::new(bytes.to_vec(), ts.shape.clone(), ts.dtype)
+            let (data, dtype) = self.maybe_requant(ts, bytes);
+            let mut t = Tensor::new(data, ts.shape.clone(), dtype)
                 .map_err(|e| format!("owned tensor for {}: {e}", ts.name))?;
             t.set_name(ts.name.clone());
             Ok(t)
         };
-        let gate_proj = mk(&spec.gate)?;
-        let up_proj = mk(&spec.up)?;
-        let down_proj = mk(&spec.down)?;
+        let (gate_proj, up_proj, down_proj) = fetch_ordered(spec, mk)?;
         let bytes = gate_proj.data().len() + up_proj.data().len() + down_proj.data().len();
         Ok(Arc::new(CachedExpert {
             expert: MoeExpert {
@@ -420,6 +521,40 @@ impl ExpertStore {
             bytes,
             _source: Arc::clone(&self.source),
         }))
+    }
+
+    /// Best-effort requant dispatch for `materialize_owned`: returns the
+    /// bytes to cache and the dtype to tag the tensor with. Raw copy (with
+    /// the tensor's own dtype) unless requant is enabled, the tensor
+    /// qualifies (BF16/F16, numel % 32 == 0, numel > 0), AND the decode
+    /// actually succeeds (`requant_bf16_to_q8_0` can still return `None`
+    /// for a byte length that doesn't match `numel`, e.g. odd-length data —
+    /// that also falls through to the raw-copy warning path below).
+    fn maybe_requant(&self, ts: &TensorSpec, bytes: &[u8]) -> (Vec<u8>, DType) {
+        if self.config.requant == Some(RequantMode::Q8_0) {
+            let numel: usize = ts.shape.iter().product();
+            let is_f16 = ts.dtype == DType::F16;
+            let is_bf16 = ts.dtype == DType::BF16;
+            if (is_f16 || is_bf16)
+                && numel > 0
+                && numel.is_multiple_of(32)
+                && let Some(q) = requant_bf16_to_q8_0(bytes, is_f16)
+            {
+                return (q, DType::Q8_0);
+            }
+            if REQUANT_FALLBACK_WARNED
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                eprintln!(
+                    "warning: --streaming-requant q8_0 skipped tensor {} (dtype {:?}, \
+                     numel {numel}); falling back to raw cache — requant only supports \
+                     BF16/F16 tensors with a 32-aligned element count",
+                    ts.name, ts.dtype
+                );
+            }
+        }
+        (bytes.to_vec(), ts.dtype)
     }
 
     /// ViewOnly (1a): zero-copy tensors pointing into the mmap.
@@ -435,11 +570,12 @@ impl ExpertStore {
             t.set_name(ts.name.clone());
             Ok(t)
         };
+        let (gate_proj, up_proj, down_proj) = fetch_ordered(spec, mk)?;
         Ok(Arc::new(CachedExpert {
             expert: MoeExpert {
-                gate_proj: mk(&spec.gate)?,
-                up_proj: mk(&spec.up)?,
-                down_proj: mk(&spec.down)?,
+                gate_proj,
+                up_proj,
+                down_proj,
                 use_gelu: spec.use_gelu,
             },
             bytes: 0,
@@ -519,6 +655,73 @@ pub(crate) fn test_fixture_n(
         .collect();
 
     (dir, f, specs)
+}
+
+/// Writes a SafeTensors fixture with 2 experts, each holding separate
+/// (non-fused) gate/up/down BF16 tensors: gate/up on-disk shape `[4, 32]`
+/// (128 elements, 32-aligned), down on-disk shape `[32, 4]` (also 128
+/// elements). Used by the requant tests (Task 7), which need per-expert
+/// tensors big enough to hold whole Q8_0 blocks.
+#[cfg(test)]
+pub(crate) fn safetensors_test_fixture() -> (
+    tempfile::TempDir,
+    Arc<crate::safetensors::ShardedSafeTensors>,
+    Vec<super::spec::ExpertSpec>,
+) {
+    use crate::safetensors::reader::write_test_safetensors;
+    use crate::safetensors::SafeTensorsDtype;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let n_exp = 2usize;
+
+    let bf16_bytes = |seed: usize, numel: usize| -> Vec<u8> {
+        (0..numel)
+            .flat_map(|i| {
+                let f = (seed * 1000 + i) as f32;
+                let bits = (f.to_bits() >> 16) as u16; // truncate to BF16
+                bits.to_le_bytes()
+            })
+            .collect()
+    };
+
+    let mut owned: Vec<(String, Vec<usize>, SafeTensorsDtype, Vec<u8>)> = Vec::new();
+    for e in 0..n_exp {
+        owned.push((
+            format!("e{e}.gate"),
+            vec![4, 32],
+            SafeTensorsDtype::BF16,
+            bf16_bytes(e, 128),
+        ));
+        owned.push((
+            format!("e{e}.up"),
+            vec![4, 32],
+            SafeTensorsDtype::BF16,
+            bf16_bytes(e, 128),
+        ));
+        owned.push((
+            format!("e{e}.down"),
+            vec![32, 4],
+            SafeTensorsDtype::BF16,
+            bf16_bytes(e, 128),
+        ));
+    }
+    let refs: Vec<(&str, Vec<usize>, SafeTensorsDtype, Vec<u8>)> = owned
+        .iter()
+        .map(|(name, shape, dtype, data)| (name.as_str(), shape.clone(), *dtype, data.clone()))
+        .collect();
+    write_test_safetensors(dir.path(), &refs);
+
+    let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
+    let specs = (0..n_exp)
+        .map(|e| super::spec::ExpertSpec {
+            gate: st.tensor_spec(&format!("e{e}.gate")).unwrap(),
+            up: st.tensor_spec(&format!("e{e}.up")).unwrap(),
+            down: st.tensor_spec(&format!("e{e}.down")).unwrap(),
+            use_gelu: false,
+        })
+        .collect();
+
+    (dir, st, specs)
 }
 
 #[cfg(test)]
@@ -788,5 +991,274 @@ mod tests {
         // With nothing held, resident bytes must be back within budget.
         let _drain = store.get_many(0, &[0]).unwrap();
         assert!(store.stats().resident_bytes <= (per_expert * 4) as u64);
+    }
+
+    #[test]
+    fn safetensors_source_resolves_bytes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let payload: Vec<u8> = (0..24).collect();
+        crate::safetensors::reader::write_test_safetensors(
+            dir.path(),
+            &[("w", vec![3, 4], crate::safetensors::SafeTensorsDtype::BF16, payload.clone())],
+        );
+        let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
+        let spec = st.tensor_spec("w").unwrap();
+        let source = WeightSource::SafeTensors(Arc::clone(&st));
+        assert_eq!(source.bytes(&spec).unwrap(), payload.as_slice());
+        let mut bad = spec.clone();
+        bad.len = usize::MAX;
+        assert!(source.bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn requant_q8_0_quantizes_bf16_experts_into_cache() {
+        let (_dir, st, specs) = safetensors_test_fixture();
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::SafeTensors(st)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                requant: Some(RequantMode::Q8_0),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let got = store.get_many(0, &[0]).unwrap();
+        assert_eq!(got[0].expert.gate_proj.dtype(), crate::tensor::DType::Q8_0);
+        // Quantized cache entry is smaller than the BF16 original:
+        // 128 elems BF16 = 256 bytes -> 4 blocks * 34 = 136 bytes per tensor.
+        assert!(got[0].bytes < 3 * 256);
+    }
+
+    #[test]
+    fn requant_with_viewonly_is_rejected() {
+        let (_dir, st, specs) = safetensors_test_fixture();
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::SafeTensors(st)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                requant: Some(RequantMode::Q8_0),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        assert!(store.validate_budget(2).unwrap_err().contains("requant"));
+    }
+
+    // --- B2: (shard, offset)-ordered projection fetch --------------------
+
+    /// B2: `fetch_ordered` must fetch the three projections in ascending
+    /// `(shard, offset)` order — not the fixed gate/up/down call order —
+    /// while still returning `(gate, up, down)` correctly regardless of
+    /// fetch order.
+    #[test]
+    fn fetch_ordered_visits_by_shard_then_offset_but_returns_gate_up_down() {
+        let mk_spec = |shard: usize, offset: u64, name: &str| TensorSpec {
+            shard,
+            offset,
+            len: 4,
+            dtype: DType::F32,
+            shape: vec![1],
+            name: name.to_string(),
+        };
+        // Deliberately out of (shard, offset) order relative to gate/up/down:
+        // up is shard 0 offset 0 (first on disk), down is shard 0 offset 4
+        // (second), gate is shard 1 offset 0 (last).
+        let spec = ExpertSpec {
+            gate: mk_spec(1, 0, "gate"),
+            up: mk_spec(0, 0, "up"),
+            down: mk_spec(0, 4, "down"),
+            use_gelu: false,
+        };
+
+        let visit_order = std::cell::RefCell::new(Vec::new());
+        let (gate, up, down) = fetch_ordered(&spec, |ts: &TensorSpec| {
+            visit_order.borrow_mut().push(ts.name.clone());
+            Ok(ts.name.clone())
+        })
+        .unwrap();
+
+        assert_eq!(*visit_order.borrow(), vec!["up", "down", "gate"]);
+        assert_eq!((gate, up, down), ("gate".to_string(), "up".to_string(), "down".to_string()));
+    }
+
+    // --- Fix 1(b) / B1: panic-free, fused BF16/F16 decode+quantize ------
+    //
+    // `widen_to_f32_panic_free` was deleted as part of B1 (fusing widen +
+    // quantize into a single per-block pass over a stack buffer, replacing
+    // the old widen-whole-tensor-then-requantize two-pass approach): it had
+    // no remaining callers once `requant_bf16_to_q8_0` stopped delegating
+    // to it. Its direct coverage (odd-length rejection, misaligned-slice
+    // decode correctness) now targets `requant_bf16_to_q8_0` itself, since
+    // that's the function actually doing the decode in the fused path.
+
+    #[test]
+    fn requant_bf16_to_q8_0_falls_through_on_odd_length() {
+        // 3 bytes is not a whole number of Q8_0 blocks (64 bytes each) —
+        // the old bytemuck::cast_slice-based path would panic here; the
+        // fused decode must return None.
+        let odd = [0x00u8, 0x00, 0x80];
+        assert!(requant_bf16_to_q8_0(&odd, false).is_none());
+
+        // Not block-aligned either (62 bytes = 31 elements, one short of a
+        // full 32-element Q8_0 block).
+        let short_of_block = vec![0u8; 62];
+        assert!(requant_bf16_to_q8_0(&short_of_block, false).is_none());
+    }
+
+    #[test]
+    fn requant_bf16_to_q8_0_decodes_misaligned_slice_without_panicking() {
+        use crate::tensor::quant::{dequantize_q8_0_blocks, quantize_q8_0, BlockQ8_0};
+
+        // 32 bf16-encoded integers (exactly one Q8_0 block), prefixed with
+        // one pad byte so the tensor data starts at an odd offset within
+        // the buffer — chunks_exact(2)/from_le_bytes has no alignment
+        // requirement, unlike bytemuck::cast_slice::<u16>, which the fused
+        // decode must not panic on.
+        let original: Vec<f32> = (0..32).map(|i| i as f32).collect();
+        let mut buf = vec![0xAAu8];
+        for &f in &original {
+            let bits = (f.to_bits() >> 16) as u16;
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        let misaligned = &buf[1..65]; // 32 * 2 = 64 bytes, odd start offset
+
+        let result = std::panic::catch_unwind(|| requant_bf16_to_q8_0(misaligned, false));
+        assert!(result.is_ok(), "requant_bf16_to_q8_0 must not panic on misaligned input");
+        let out = result.unwrap().expect("well-formed 64-byte input must decode");
+
+        let blocks: &[BlockQ8_0] = bytemuck::cast_slice(&out);
+        assert_eq!(blocks.len(), 1);
+        let mut dequantized = vec![0f32; 32];
+        dequantize_q8_0_blocks(blocks, &mut dequantized);
+
+        // Must match quantizing the same values directly (same block
+        // count/order, no corruption from the misaligned read).
+        let arr: [f32; 32] = original.clone().try_into().unwrap();
+        let expected = quantize_q8_0(&arr);
+        assert_eq!(out, bytemuck::bytes_of(&expected));
+        for (got, want) in dequantized.iter().zip(original.iter()) {
+            assert!((got - want).abs() <= 1.0, "got {got}, want {want}");
+        }
+    }
+
+    // Note: an end-to-end "odd-length expert falls back to raw copy" test
+    // is not constructible with a valid on-disk fixture: `Tensor::new`
+    // itself enforces `bytes.len() == numel * dtype_size`, and BF16's
+    // element size (2) means `numel * 2` is always even for any real
+    // tensor — the only way `raw.len()` is odd is a corrupt spec, which
+    // (post Fix 1(a)/1(c)) can no longer arise from a real header, and
+    // which would fail equally in the raw-copy path's own `Tensor::new`
+    // call, not just requant. `requant_bf16_to_q8_0`'s panic-free behavior
+    // is covered directly above instead, per the fix spec's fallback
+    // instruction.
+
+    // --- Fix 2: bytes_read counts disk bytes, not post-requant size -----
+
+    #[test]
+    fn requant_bytes_read_counts_disk_bytes_resident_counts_quantized() {
+        let (_dir, st, specs) = safetensors_test_fixture();
+        let disk_bytes: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::SafeTensors(st)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                requant: Some(RequantMode::Q8_0),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let got = store.get_many(0, &[0]).unwrap();
+        let quantized_bytes = got[0].bytes;
+        // Sanity: requant actually shrank the cached size vs. disk size.
+        assert!(quantized_bytes < disk_bytes);
+
+        let s = store.stats();
+        assert_eq!(s.bytes_read, disk_bytes as u64);
+        assert_eq!(s.resident_bytes, quantized_bytes as u64);
+    }
+
+    // --- Fix 3: requant numerical round-trip oracle ----------------------
+
+    #[test]
+    fn requant_q8_0_roundtrip_matches_original_within_tolerance() {
+        use crate::safetensors::reader::write_test_safetensors;
+        use crate::safetensors::SafeTensorsDtype;
+        use crate::tensor::quant::{dequantize_q8_0_blocks, BlockQ8_0};
+
+        // 128 elements (4 Q8_0 blocks), each an integer 0..128 — bf16 can
+        // represent every integer in this range exactly (8 significant
+        // bits), so the "widened" value is bit-identical to the original,
+        // isolating the test to Q8_0's own quantization error rather than
+        // also having to account for bf16 truncation error.
+        let numel = 128usize;
+        let original: Vec<f32> = (0..numel).map(|i| i as f32).collect();
+        let bf16_bytes: Vec<u8> = original
+            .iter()
+            .map(|&f| (f.to_bits() >> 16) as u16)
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        write_test_safetensors(
+            dir.path(),
+            &[
+                ("e0.gate", vec![4, 32], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+                ("e0.up", vec![4, 32], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+                ("e0.down", vec![32, 4], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+            ],
+        );
+        let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
+        let specs = vec![ExpertSpec {
+            gate: st.tensor_spec("e0.gate").unwrap(),
+            up: st.tensor_spec("e0.up").unwrap(),
+            down: st.tensor_spec("e0.down").unwrap(),
+            use_gelu: false,
+        }];
+
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::SafeTensors(st)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                requant: Some(RequantMode::Q8_0),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let got = store.get_many(0, &[0]).unwrap();
+        assert_eq!(got[0].expert.gate_proj.dtype(), crate::tensor::DType::Q8_0);
+
+        let cached_bytes = got[0].expert.gate_proj.data();
+        let blocks: &[BlockQ8_0] = bytemuck::cast_slice(cached_bytes);
+        assert_eq!(blocks.len(), numel / 32);
+        let mut dequantized = vec![0f32; numel];
+        dequantize_q8_0_blocks(blocks, &mut dequantized);
+
+        // Deterministic garbage would not pass this: assert each dequantized
+        // value is within half a Q8_0 quantization step of the true
+        // original (the same tolerance the format's own rounding admits),
+        // not merely "some value came out."
+        for block_idx in 0..blocks.len() {
+            let block_vals = &original[block_idx * 32..(block_idx + 1) * 32];
+            let amax = block_vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d = amax / 127.0;
+            // Half a quantization step, plus a small epsilon for f16
+            // rounding of the per-block scale factor itself.
+            let tol = d / 2.0 + d * 0.01 + 1e-6;
+            for i in 0..32 {
+                let orig = block_vals[i];
+                let deq = dequantized[block_idx * 32 + i];
+                assert!(
+                    (orig - deq).abs() <= tol,
+                    "block {block_idx} idx {i}: orig={orig} deq={deq} tol={tol}"
+                );
+            }
+        }
     }
 }

@@ -116,6 +116,11 @@ enum Commands {
         /// Streaming cache mode: "lru" (default) or "off" (zero-copy debug mode).
         #[arg(long, default_value = "lru")]
         streaming_cache: String,
+
+        /// Requantize cached expert weights to shrink resident cache footprint.
+        /// Only "q8_0" is supported; requires --streaming-cache lru (default: off).
+        #[arg(long, value_name = "MODE")]
+        streaming_requant: Option<String>,
     },
 
     /// Interactive chat mode (local model or remote server)
@@ -720,6 +725,7 @@ fn main() {
             streaming_budget,
             streaming_io_threads,
             streaming_cache,
+            streaming_requant,
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
@@ -738,6 +744,7 @@ fn main() {
                 streaming_budget.as_deref(),
                 streaming_io_threads,
                 &streaming_cache,
+                streaming_requant.as_deref(),
                 llama_rs::model::streaming::available_ram_bytes(),
             ) {
                 Ok(streaming_cfg) => config.streaming = Some(streaming_cfg),

@@ -918,6 +918,10 @@ fn build_deepseek_layer(
             yarn,
         )?;
 
+        // DeepSeek's own per-layer dense/MoE gating — deliberately separate
+        // from `ModelConfig::is_moe_layer` (config.rs), which drives the
+        // Qwen2/Qwen3-MoE `mlp_only_layers`/`decoder_sparse_step` semantics
+        // instead. Keep both in sync if either family's gating rule changes.
         let is_moe = config.num_experts > 0
             && layer_idx >= moe_cfg.first_k_dense_replace
             && layer_idx.is_multiple_of(moe_cfg.moe_layer_freq.max(1));
@@ -946,12 +950,34 @@ fn build_deepseek_layer(
                     &p,
                     n_exp,
                     false,
+                    crate::model::streaming::FusedLayoutConvention::EitherAxis,
                     |s, e| s.expert_slice_major(e, n_exp),
                 )?
             } else {
                 let gate_b = source.load_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
                 let up_b = source.load_tensor(&format!("{p}.ffn_up_exps.weight"))?;
                 let down_b = source.load_tensor(&format!("{p}.ffn_down_exps.weight"))?;
+
+                // A3: `split_experts` derives its per-expert split purely
+                // from numel/n_exp divisibility — it has no independent
+                // signal of the fused tensor's real expert count, unlike
+                // loader.rs's `extract_expert_tensor` (which at least reads
+                // shape[2]). A fused tensor whose actual encoded count
+                // disagrees with `n_exp` but still happens to divide evenly
+                // would silently produce `n_exp` wrongly-shaped per-expert
+                // chunks with no diagnostic. Catch it at load time instead,
+                // allowing either axis (DeepSeek fused tensors may be
+                // expert-major or ne-order — see `expert_slice_major`).
+                if let Some(mismatch) =
+                    crate::model::moe::check_fused_expert_count_either_axis(gate_b.shape(), n_exp)
+                {
+                    return Err(ModelError::ConfigError(format!(
+                        "MoE layer {layer_idx}: expert count mismatch — fused tensor shape {:?} agrees with neither axis for {n_exp} experts (config declares {n_exp}, encoded count {})",
+                        gate_b.shape(),
+                        mismatch.encoded
+                    )));
+                }
+
                 let gates = split_experts(&gate_b, n_exp, hidden, &format!("{p}.ffn_gate_exps"))?;
                 let ups = split_experts(&up_b, n_exp, hidden, &format!("{p}.ffn_up_exps"))?;
                 // down_proj is [inter, hidden]: in_dim is the expert intermediate.
@@ -1557,6 +1583,41 @@ mod tests {
         let logits2 = Model::forward(&model, &[3], &mut ctx).unwrap();
         assert!(logits2.as_f32().unwrap().iter().all(|v| v.is_finite()));
         assert_eq!(ctx.position, 3);
+    }
+
+    /// A3: a DeepSeek fused expert tensor whose real encoded expert count
+    /// disagrees with `config.num_experts` on BOTH axes, but is still
+    /// evenly divisible by it, must error at load time instead of
+    /// `split_experts` silently producing wrongly-shaped per-expert
+    /// chunks. Same dims as `mock_source()`, except `ffn_gate_exps.weight`
+    /// is reshaped to `[4, hidden, e_inter/2]` (4 experts encoded on
+    /// neither axis for a 2-expert config) while `numel` (4 * hidden *
+    /// e_inter/2 == 2 * hidden * e_inter) stays divisible by n_exp=2, so
+    /// the pre-existing divisibility check alone would not catch it.
+    #[test]
+    fn test_build_deepseek_layer_fused_count_mismatch_errors_at_load() {
+        let mut source = mock_source();
+        let config = &source.config;
+        let hidden = config.hidden_size;
+        let e_inter = config.expert_intermediate_size;
+        let n_exp = config.num_experts;
+        assert_eq!(n_exp, 2, "test assumes the tiny_deepseek_model() 2-expert config");
+
+        // Original: [n_exp=2, e_inter, hidden] (numel = 2 * e_inter * hidden).
+        // Replacement: [4, hidden, e_inter/2] — neither axis is 2, numel is
+        // unchanged (4 * hidden * (e_inter/2) == 2 * e_inter * hidden).
+        assert!(e_inter % 2 == 0, "test assumes an even expert_intermediate_size");
+        let bogus = const_tensor(vec![4, hidden, e_inter / 2], 0.02);
+        source
+            .tensors
+            .insert("blk.1.ffn_gate_exps.weight".to_string(), bogus);
+
+        let err = build_deepseek_model(&source).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("neither axis"),
+            "expected the A3 fused-count diagnostic: {msg}"
+        );
     }
 
     // -----------------------------------------------------------------

@@ -3,7 +3,6 @@
 //! milliseconds, plus a greedy-decode helper with no sampling.
 
 use llama_rs::gguf::{GgmlType, GgufBuilder, MetadataValue, TensorToWrite};
-use llama_rs::model::{LlamaModel, Model};
 
 /// Fixture shape (kept in sync with `write_tiny_moe_gguf`). Exposed so
 /// `floor_budget` can replicate `ExpertStore::validate_budget`'s formula
@@ -183,19 +182,502 @@ pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+/// The exact floor `ExpertStore::validate_budget(top_k)` computes for a
+/// fixture with `top_k` routed experts, given each expert's per-projection
+/// element count (`hidden * expert_ffn`, the same for gate/up/down here)
+/// and its per-element byte width. Shared by every fixture's
+/// `*_floor_budget` helper so the formula can't drift between them.
+fn moe_floor_budget(hidden: usize, expert_ffn: usize, top_k: usize, elem_bytes: usize) -> u64 {
+    let per_expert_bytes = 3 * hidden * expert_ffn * elem_bytes;
+    (top_k as u64) * (per_expert_bytes as u64) * 2
+}
+
 /// The exact floor `ExpertStore::validate_budget(top_k)` computes for this
 /// fixture: `top_k * largest_expert_bytes * 2`. Used to pick a
 /// pathologically tiny-but-valid LRU budget that forces eviction on every
 /// layer switch (2 layers x 4 experts compete for room for ~4 experts).
 pub fn floor_budget() -> u64 {
-    let per_expert_bytes = 3 * HIDDEN * EXPERT_FFN * std::mem::size_of::<f32>();
-    (TOP_K as u64) * (per_expert_bytes as u64) * 2
+    moe_floor_budget(HIDDEN, EXPERT_FFN, TOP_K, std::mem::size_of::<f32>())
 }
 
-/// Greedy-decode `n` tokens from `prompt` (prefill + n-1 autoregressive
-/// steps), argmax only — no sampling. Serializes the chosen token ids as
-/// little-endian u32 bytes for byte-identity comparison across runs.
-pub fn greedy_tokens_bytes(model: &LlamaModel, prompt: &[u32], n: usize) -> Vec<u8> {
+// ---------------------------------------------------------------------
+// SafeTensors phase-2 oracle fixture.
+//
+// SafeTensors expert-weight streaming is currently wired only through the
+// DeepSeek/MLA model path (`build_deepseek_model`): `HfConfig::to_model_config`
+// only sets `num_experts` when `architecture.uses_mla()` is true, and
+// `register_streamed_layer` is only called from `deepseek.rs`. So — unlike
+// the GGUF oracle's plain `qwen3moe` MoE fixture — a real streamed-MoE
+// SafeTensors fixture must be DeepSeek-V2-Lite-shaped (direct `q_proj`, no
+// Q-LoRA, no shared experts, softmax/greedy routing) to actually exercise
+// per-expert streaming during a forward pass.
+// ---------------------------------------------------------------------
+
+const ST_HIDDEN: usize = 8;
+const ST_N_HEADS: usize = 2;
+const ST_N_LAYERS: usize = 2;
+const ST_VOCAB: usize = 16;
+const ST_NUM_EXPERTS: usize = 4;
+const ST_TOP_K: usize = 2;
+const ST_EXPERT_FFN: usize = 8;
+const ST_KV_LORA: usize = 4;
+const ST_QK_NOPE: usize = 4;
+const ST_QK_ROPE: usize = 2;
+const ST_V_HEAD: usize = 4;
+
+fn st_f32_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+fn st_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter()
+        .flat_map(|f| half::bf16::from_f32(*f).to_le_bytes())
+        .collect()
+}
+
+/// Deterministic small-magnitude values, decorrelated per tensor via `seed`
+/// (same convention as `gen_vals` above) — keeps the forward pass finite
+/// regardless of how many layers/experts/tokens are chained.
+fn st_gen_vals(n: usize, seed: u32) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let x = (i as f32) * 0.7 + (seed as f32) * 1.3;
+            0.02 * x.sin()
+        })
+        .collect()
+}
+
+/// One tensor entry destined for the SafeTensors file: HF name, shape
+/// (as stored, PyTorch `[out, in]` convention for 2D weights), dtype tag,
+/// and raw little-endian bytes.
+type StEntry = (String, Vec<usize>, &'static str, Vec<u8>);
+
+fn write_mixed_safetensors(path: &std::path::Path, entries: &[StEntry]) {
+    let mut data_buf = Vec::new();
+    let mut header = serde_json::Map::new();
+
+    for (name, shape, dtype, bytes) in entries {
+        let start = data_buf.len();
+        data_buf.extend_from_slice(bytes);
+        let end = data_buf.len();
+
+        let shape_json: Vec<serde_json::Value> = shape
+            .iter()
+            .map(|&d| serde_json::Value::Number(serde_json::Number::from(d)))
+            .collect();
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("dtype".into(), (*dtype).into());
+        obj.insert("shape".into(), serde_json::Value::Array(shape_json));
+        obj.insert("data_offsets".into(), serde_json::json!([start, end]));
+        header.insert(name.clone(), serde_json::Value::Object(obj));
+    }
+
+    let header_str = serde_json::to_string(&serde_json::Value::Object(header)).unwrap();
+    let header_bytes = header_str.as_bytes();
+
+    let mut f = std::fs::File::create(path).unwrap();
+    std::io::Write::write_all(&mut f, &(header_bytes.len() as u64).to_le_bytes()).unwrap();
+    std::io::Write::write_all(&mut f, header_bytes).unwrap();
+    std::io::Write::write_all(&mut f, &data_buf).unwrap();
+}
+
+/// Which attention layout `write_moe_safetensors_common` should emit for a
+/// layer — the one axis these two fixtures genuinely differ on. Everything
+/// else (embeddings, norms, router, per-expert projections) is identical in
+/// shape/seed pattern between the DeepSeek-MLA and Qwen3-direct fixtures.
+enum AttnBlock {
+    /// DeepSeek-style MLA: fused q_proj, compressed kv_a (+ its layernorm),
+    /// decompressed kv_b, output projection. No qk-norm.
+    Mla {
+        kv_lora: usize,
+        qk_nope: usize,
+        qk_rope: usize,
+        v_head: usize,
+    },
+    /// Qwen3-style direct attention: separate q/k/v/o projections plus
+    /// per-head qk-norm.
+    Direct { head_dim: usize },
+}
+
+/// Appends one layer's attention-block tensor entries, matching
+/// `write_tiny_moe_safetensors`'s (MLA) and `write_tiny_qwen3_moe_safetensors`'s
+/// (direct) original entry order/seeds exactly.
+fn push_attn_entries(
+    entries: &mut Vec<StEntry>,
+    attn: &AttnBlock,
+    p: &str,
+    hidden: usize,
+    n_heads: usize,
+    seed: u32,
+) {
+    match attn {
+        AttnBlock::Mla {
+            kv_lora,
+            qk_nope,
+            qk_rope,
+            v_head,
+        } => {
+            let (kv_lora, qk_nope, qk_rope, v_head) = (*kv_lora, *qk_nope, *qk_rope, *v_head);
+            let qk_head_dim = qk_nope + qk_rope;
+
+            // Direct (non-LoRA) Q projection: HF [out, in] = [heads*qk_head_dim, hidden].
+            entries.push((
+                format!("{p}.self_attn.q_proj.weight"),
+                vec![n_heads * qk_head_dim, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * qk_head_dim * hidden, seed + 1)),
+            ));
+            // KV-A (compressed latent + rope) projection: [out, in] = [lora+qk_rope, hidden].
+            entries.push((
+                format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+                vec![kv_lora + qk_rope, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals((kv_lora + qk_rope) * hidden, seed + 2)),
+            ));
+            entries.push((
+                format!("{p}.self_attn.kv_a_layernorm.weight"),
+                vec![kv_lora],
+                "F32",
+                st_f32_bytes(&vec![1.0f32; kv_lora]),
+            ));
+            // KV-B (decompressed nope-K + V) projection: [out, in] = [heads*(nope+v), lora].
+            entries.push((
+                format!("{p}.self_attn.kv_b_proj.weight"),
+                vec![n_heads * (qk_nope + v_head), kv_lora],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * (qk_nope + v_head) * kv_lora, seed + 3)),
+            ));
+            // Output projection: [out, in] = [hidden, heads*v_head].
+            entries.push((
+                format!("{p}.self_attn.o_proj.weight"),
+                vec![hidden, n_heads * v_head],
+                "F32",
+                st_f32_bytes(&st_gen_vals(hidden * n_heads * v_head, seed + 4)),
+            ));
+        }
+        AttnBlock::Direct { head_dim } => {
+            let head_dim = *head_dim;
+
+            // Direct (non-LoRA) Q/K/V projections: HF [out, in] = [heads*head_dim, hidden].
+            entries.push((
+                format!("{p}.self_attn.q_proj.weight"),
+                vec![n_heads * head_dim, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * head_dim * hidden, seed + 1)),
+            ));
+            entries.push((
+                format!("{p}.self_attn.k_proj.weight"),
+                vec![n_heads * head_dim, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * head_dim * hidden, seed + 2)),
+            ));
+            entries.push((
+                format!("{p}.self_attn.v_proj.weight"),
+                vec![n_heads * head_dim, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(n_heads * head_dim * hidden, seed + 3)),
+            ));
+            entries.push((
+                format!("{p}.self_attn.o_proj.weight"),
+                vec![hidden, n_heads * head_dim],
+                "F32",
+                st_f32_bytes(&st_gen_vals(hidden * n_heads * head_dim, seed + 4)),
+            ));
+
+            // Qwen3 per-head qk-norm: shape [head_dim].
+            entries.push((
+                format!("{p}.self_attn.q_norm.weight"),
+                vec![head_dim],
+                "F32",
+                st_f32_bytes(&vec![1.0f32; head_dim]),
+            ));
+            entries.push((
+                format!("{p}.self_attn.k_norm.weight"),
+                vec![head_dim],
+                "F32",
+                st_f32_bytes(&vec![1.0f32; head_dim]),
+            ));
+        }
+    }
+}
+
+/// Shape parameters for `write_moe_safetensors_common`, grouped into a
+/// struct (rather than six-plus adjacent positional `usize` params) so a
+/// caller can't accidentally transpose two of them at a call site — that
+/// class of bug wouldn't be caught by the type checker with bare
+/// positional args.
+pub struct MoeFixtureDims {
+    pub vocab: usize,
+    pub hidden: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub num_experts: usize,
+    pub expert_ffn: usize,
+    /// C1: layer indices that get a plain dense FFN (`mlp.{gate,up,down}_proj.weight`,
+    /// no router/experts) instead of the usual MoE router+experts block.
+    /// Empty for the plain (non-dense) fixtures.
+    pub dense_layers: Vec<usize>,
+}
+
+/// Shared body of `write_tiny_moe_safetensors` (DeepSeek-MLA),
+/// `write_tiny_qwen3_moe_safetensors` (Qwen3-direct), and
+/// `write_tiny_qwen3_moe_safetensors_dense_layer0` (Qwen3-direct with one
+/// forced-dense layer): writes `config.json` (caller-supplied, since MLA
+/// vs non-MLA config keys differ entirely) plus
+/// embeddings/norms/lm_head/router/per-expert-projection tensor entries —
+/// identical in shape/seed pattern across all three fixtures — with the
+/// attention block carved out via `AttnBlock` and any `dims.dense_layers`
+/// member getting a plain dense FFN instead of router+experts.
+fn write_moe_safetensors_common(
+    dir_path: &std::path::Path,
+    config: serde_json::Value,
+    dims: MoeFixtureDims,
+    attn: AttnBlock,
+) {
+    let MoeFixtureDims {
+        vocab,
+        hidden,
+        n_layers,
+        n_heads,
+        num_experts,
+        expert_ffn,
+        dense_layers,
+    } = dims;
+    std::fs::write(
+        dir_path.join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut entries: Vec<StEntry> = Vec::new();
+
+    entries.push((
+        "model.embed_tokens.weight".into(),
+        vec![vocab, hidden],
+        "F32",
+        st_f32_bytes(&st_gen_vals(vocab * hidden, 1)),
+    ));
+    entries.push((
+        "model.norm.weight".into(),
+        vec![hidden],
+        "F32",
+        st_f32_bytes(&vec![1.0f32; hidden]),
+    ));
+    entries.push((
+        "lm_head.weight".into(),
+        vec![vocab, hidden],
+        "F32",
+        st_f32_bytes(&st_gen_vals(vocab * hidden, 2)),
+    ));
+
+    // Dense-layer FFN intermediate size, matching this module's convention
+    // of `intermediate_size: hidden * 2` in every fixture's config.json.
+    let dense_intermediate = hidden * 2;
+
+    for l in 0..n_layers {
+        let seed = 100 * (l as u32 + 1);
+        let p = format!("model.layers.{l}");
+
+        entries.push((
+            format!("{p}.input_layernorm.weight"),
+            vec![hidden],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; hidden]),
+        ));
+        entries.push((
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![hidden],
+            "F32",
+            st_f32_bytes(&vec![1.0f32; hidden]),
+        ));
+
+        push_attn_entries(&mut entries, &attn, &p, hidden, n_heads, seed);
+
+        if dense_layers.contains(&l) {
+            // Forced-dense layer: plain gate/up/down FFN, no router/experts.
+            entries.push((
+                format!("{p}.mlp.gate_proj.weight"),
+                vec![dense_intermediate, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(dense_intermediate * hidden, seed + 20)),
+            ));
+            entries.push((
+                format!("{p}.mlp.up_proj.weight"),
+                vec![dense_intermediate, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(dense_intermediate * hidden, seed + 21)),
+            ));
+            entries.push((
+                format!("{p}.mlp.down_proj.weight"),
+                vec![hidden, dense_intermediate],
+                "F32",
+                st_f32_bytes(&st_gen_vals(hidden * dense_intermediate, seed + 22)),
+            ));
+            continue;
+        }
+
+        // Router: HF [out, in] = [n_experts, hidden] (expert-major).
+        entries.push((
+            format!("{p}.mlp.gate.weight"),
+            vec![num_experts, hidden],
+            "F32",
+            st_f32_bytes(&st_gen_vals(num_experts * hidden, seed + 5)),
+        ));
+
+        // Per-expert projections, BF16, distinct per-expert values (phase-1
+        // fixture convention: seed the small-magnitude generator with
+        // `e * 1000` so experts are distinguishable without blowing up the
+        // forward pass with raw weight magnitudes of that size).
+        for e in 0..num_experts {
+            let expert_seed = seed + 10 + (e as u32) * 1000;
+            entries.push((
+                format!("{p}.mlp.experts.{e}.gate_proj.weight"),
+                vec![expert_ffn, hidden],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(expert_ffn * hidden, expert_seed)),
+            ));
+            entries.push((
+                format!("{p}.mlp.experts.{e}.up_proj.weight"),
+                vec![expert_ffn, hidden],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(expert_ffn * hidden, expert_seed + 1)),
+            ));
+            entries.push((
+                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                vec![hidden, expert_ffn],
+                "BF16",
+                st_bf16_bytes(&st_gen_vals(hidden * expert_ffn, expert_seed + 2)),
+            ));
+        }
+    }
+
+    write_mixed_safetensors(&dir_path.join("model.safetensors"), &entries);
+}
+
+/// Writes a tiny synthetic DeepSeek-V2-Lite-shaped SafeTensors checkpoint:
+/// 2 layers (both MoE — `first_k_dense_replace` defaults to 0), hidden=8,
+/// 2 heads, MLA (kv_lora=4, qk_nope=4, qk_rope=2, v_head=4), 4 routed
+/// experts (top-2, no shared experts), BF16 per-expert projections.
+///
+/// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
+/// the model directory path (an `Engine`/`SafeTensorsLoader`-style directory
+/// containing `config.json` + `model.safetensors`).
+pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "deepseek_v2",
+        "hidden_size": ST_HIDDEN,
+        "intermediate_size": ST_HIDDEN * 2,
+        "num_hidden_layers": ST_N_LAYERS,
+        "num_attention_heads": ST_N_HEADS,
+        "num_key_value_heads": ST_N_HEADS,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": ST_VOCAB,
+        "kv_lora_rank": ST_KV_LORA,
+        "qk_nope_head_dim": ST_QK_NOPE,
+        "qk_rope_head_dim": ST_QK_ROPE,
+        "v_head_dim": ST_V_HEAD,
+        "moe_intermediate_size": ST_EXPERT_FFN,
+        "n_routed_experts": ST_NUM_EXPERTS,
+        "num_experts_per_tok": ST_TOP_K,
+        "n_shared_experts": 0,
+        "first_k_dense_replace": 0,
+        "moe_layer_freq": 1,
+        "scoring_func": "softmax",
+        "topk_method": "greedy",
+    });
+
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        MoeFixtureDims {
+            vocab: ST_VOCAB,
+            hidden: ST_HIDDEN,
+            n_layers: ST_N_LAYERS,
+            n_heads: ST_N_HEADS,
+            num_experts: ST_NUM_EXPERTS,
+            expert_ffn: ST_EXPERT_FFN,
+            dense_layers: Vec::new(),
+        },
+        AttnBlock::Mla {
+            kv_lora: ST_KV_LORA,
+            qk_nope: ST_QK_NOPE,
+            qk_rope: ST_QK_ROPE,
+            v_head: ST_V_HEAD,
+        },
+    );
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+/// The exact floor `ExpertStore::validate_budget(top_k)` computes for this
+/// fixture: `top_k * largest_expert_bytes * 2`, where `largest_expert_bytes`
+/// sums gate+up+down BF16 byte lengths (2 bytes/element — per-expert
+/// projections stay BF16 through the streaming path, never converted to F32).
+pub fn safetensors_floor_budget() -> u64 {
+    moe_floor_budget(ST_HIDDEN, ST_EXPERT_FFN, ST_TOP_K, 2)
+}
+
+/// Load `path` as a SafeTensors DeepSeek/MLA MoE model (optionally with
+/// streaming enabled) and greedy-decode `n` tokens from `prompt`, mirroring
+/// `greedy_tokens_bytes_from_model`'s approach but going through
+/// `SafeTensorsLoader` + `build_deepseek_model` instead of the GGUF
+/// `ModelLoader`.
+pub fn greedy_tokens_bytes_safetensors(
+    path: &std::path::Path,
+    streaming: Option<llama_rs::model::streaming::StreamingConfig>,
+    prompt: &[u32],
+    n: usize,
+) -> Vec<u8> {
+    use llama_rs::model::Model;
+    use llama_rs::safetensors::SafeTensorsLoader;
+
+    let mut loader = SafeTensorsLoader::load(path).unwrap();
+    if let Some(cfg) = streaming {
+        loader.set_streaming(cfg);
+    }
+    let model = llama_rs::model::deepseek::build_deepseek_model(&loader).unwrap();
+    greedy_tokens_bytes_from_model(&model, prompt, n)
+}
+
+/// Load `path` as a SafeTensors non-MLA MoE model (Qwen2/Qwen3-MoE family,
+/// optionally with streaming enabled) and greedy-decode `n` tokens from
+/// `prompt`, going through `SafeTensorsLoader` + `build_llama_model` — the
+/// same generic, name-driven path the engine uses for any non-MLA
+/// architecture (`engine.rs`'s `architecture.uses_mla()` branch).
+pub fn greedy_tokens_bytes_safetensors_llama(
+    path: &std::path::Path,
+    streaming: Option<llama_rs::model::streaming::StreamingConfig>,
+    prompt: &[u32],
+    n: usize,
+) -> Vec<u8> {
+    use llama_rs::model::build_llama_model;
+    use llama_rs::safetensors::SafeTensorsLoader;
+
+    let mut loader = SafeTensorsLoader::load(path).unwrap();
+    if let Some(cfg) = streaming {
+        loader.set_streaming(cfg);
+    }
+    let model = build_llama_model(&loader).unwrap();
+    greedy_tokens_bytes_from_model(&model, prompt, n)
+}
+
+/// Greedy-decode `n` tokens from `prompt` against an already-built model
+/// (prefill + n-1 autoregressive steps, argmax only). Exposed (not just
+/// used internally by `greedy_tokens_bytes_safetensors*`) so tests that
+/// need to inspect the model/store after decoding — e.g. the streaming
+/// engagement tests checking `ExpertStore::stats()` — can decode without
+/// re-implementing the same argmax/loop.
+pub fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
+    model: &M,
+    prompt: &[u32],
+    n: usize,
+) -> Vec<u8> {
+    use llama_rs::model::Model;
+
     let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
         std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
     let mut ctx = model.create_context(backend.clone());
@@ -225,4 +707,134 @@ pub fn greedy_tokens_bytes(model: &LlamaModel, prompt: &[u32], n: usize) -> Vec<
         bytes.extend_from_slice(&t.to_le_bytes());
     }
     bytes
+}
+
+// ---------------------------------------------------------------------
+// Qwen3-MoE (non-MLA) SafeTensors oracle fixture.
+//
+// Unlike the DeepSeek-shaped fixture above, this exercises the generic
+// `build_llama_model` path: direct (non-LoRA) Q/K/V/O projections, Qwen3
+// qk-norm, and the same per-expert HF tensor layout
+// (`mlp.experts.{E}.{gate,up,down}_proj.weight` + `mlp.gate.weight` router)
+// that `map_deepseek_expert` now maps for any `Architecture::is_moe()`.
+// ---------------------------------------------------------------------
+
+const QW_HIDDEN: usize = 8;
+const QW_N_HEADS: usize = 2;
+const QW_HEAD_DIM: usize = QW_HIDDEN / QW_N_HEADS;
+const QW_N_LAYERS: usize = 2;
+const QW_VOCAB: usize = 16;
+const QW_NUM_EXPERTS: usize = 4;
+const QW_TOP_K: usize = 2;
+// Deliberately non-square vs. QW_HIDDEN: a square expert-FFN fixture can't
+// distinguish a correct [in, out] orientation from an accidentally
+// transposed one (both read/write the same shape). B1.
+const QW_EXPERT_FFN: usize = 16;
+
+/// Writes a tiny synthetic Qwen3-MoE-shaped SafeTensors checkpoint: 2
+/// layers (all MoE), hidden=8, 2 heads (no GQA), qk-norm, 4 routed experts
+/// (top-2, no shared experts, plain softmax router), BF16 per-expert
+/// projections. Mirrors `write_tiny_moe_safetensors`'s DeepSeek fixture but
+/// with Qwen3's direct attention projections and no MLA/shared-expert
+/// tensors.
+///
+/// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
+/// the model directory path.
+pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "qwen3_moe",
+        "hidden_size": QW_HIDDEN,
+        "intermediate_size": QW_HIDDEN * 2,
+        "num_hidden_layers": QW_N_LAYERS,
+        "num_attention_heads": QW_N_HEADS,
+        "num_key_value_heads": QW_N_HEADS,
+        "head_dim": QW_HEAD_DIM,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": QW_VOCAB,
+        "num_experts": QW_NUM_EXPERTS,
+        "num_experts_per_tok": QW_TOP_K,
+        "moe_intermediate_size": QW_EXPERT_FFN,
+        "rope_theta": 1000000.0,
+    });
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        MoeFixtureDims {
+            vocab: QW_VOCAB,
+            hidden: QW_HIDDEN,
+            n_layers: QW_N_LAYERS,
+            n_heads: QW_N_HEADS,
+            num_experts: QW_NUM_EXPERTS,
+            expert_ffn: QW_EXPERT_FFN,
+            dense_layers: Vec::new(),
+        },
+        AttnBlock::Direct {
+            head_dim: QW_HEAD_DIM,
+        },
+    );
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+/// The exact floor `ExpertStore::validate_budget(top_k)` computes for the
+/// Qwen3-MoE fixture: `top_k * largest_expert_bytes * 2`, BF16 (2
+/// bytes/element), mirroring `safetensors_floor_budget`.
+pub fn qwen3_moe_floor_budget() -> u64 {
+    moe_floor_budget(QW_HIDDEN, QW_EXPERT_FFN, QW_TOP_K, 2)
+}
+
+/// C6: variant of `write_tiny_qwen3_moe_safetensors` with `mlp_only_layers:
+/// [0]` — layer 0 is forced dense (plain `mlp.{gate,up,down}_proj.weight`
+/// tensors, no router/experts), layer 1 stays MoE. Exercises the
+/// `ModelConfig::is_moe_layer` dense override end-to-end through the
+/// generic `build_llama_model` path, including whether the dense
+/// `mlp.*_proj` HF name mapping (`names.rs`) actually fires for a
+/// Qwen2Moe/Qwen3Moe-architecture model (it's arch-agnostic per-layer
+/// mapping, but this is the only test that loads a dense layer under a MoE
+/// architecture to confirm that in practice).
+///
+/// C1: thin wrapper around `write_moe_safetensors_common` with
+/// `dense_layers: vec![0]` — previously a ~100-line copy of that function's
+/// body.
+pub fn write_tiny_qwen3_moe_safetensors_dense_layer0() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "qwen3_moe",
+        "hidden_size": QW_HIDDEN,
+        "intermediate_size": QW_HIDDEN * 2,
+        "num_hidden_layers": QW_N_LAYERS,
+        "num_attention_heads": QW_N_HEADS,
+        "num_key_value_heads": QW_N_HEADS,
+        "head_dim": QW_HEAD_DIM,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": QW_VOCAB,
+        "num_experts": QW_NUM_EXPERTS,
+        "num_experts_per_tok": QW_TOP_K,
+        "moe_intermediate_size": QW_EXPERT_FFN,
+        "rope_theta": 1000000.0,
+        "mlp_only_layers": [0],
+    });
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        MoeFixtureDims {
+            vocab: QW_VOCAB,
+            hidden: QW_HIDDEN,
+            n_layers: QW_N_LAYERS,
+            n_heads: QW_N_HEADS,
+            num_experts: QW_NUM_EXPERTS,
+            expert_ffn: QW_EXPERT_FFN,
+            dense_layers: vec![0],
+        },
+        AttnBlock::Direct {
+            head_dim: QW_HEAD_DIM,
+        },
+    );
+    let path = dir.path().to_path_buf();
+    (dir, path)
 }

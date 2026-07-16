@@ -3,9 +3,9 @@
 //! Parses HuggingFace SafeTensors files for model weight loading.
 //! Supports both single-file and sharded (multi-file) models.
 
-mod loader;
+pub(crate) mod loader;
 mod names;
-mod reader;
+pub(crate) mod reader;
 
 pub use loader::SafeTensorsLoader;
 pub use names::TensorNameMapper;

@@ -604,6 +604,17 @@ impl Engine {
         // Load model weights from SafeTensors
         tracing::info!("Loading model weights...");
         let mut loader = SafeTensorsLoader::load(path)?;
+        if let Some(streaming_cfg) = config.streaming.clone()
+            && streaming_cfg.enabled
+        {
+            tracing::info!(
+                "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
+                streaming_cfg.budget_bytes,
+                streaming_cfg.io_threads,
+                streaming_cfg.cache,
+            );
+            loader.set_streaming(streaming_cfg);
+        }
 
         // Clamp context length if configured
         if let Some(cap) = config.max_context_len
@@ -618,6 +629,7 @@ impl Engine {
             loader.config_mut().max_seq_len = cap;
         }
 
+        let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
         let architecture = loader.architecture();
 
@@ -635,10 +647,22 @@ impl Engine {
         // type with a compressed-shape KV cache; everything else goes
         // through the LLaMA-shaped builder.
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture.uses_mla() {
+            // `build_deepseek_model` validates the streaming budget floor
+            // itself (it's a free function, bypassed by `ModelLoader::build_model`'s
+            // wrapper) -- do not duplicate that check here.
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config)
         } else {
             let concrete_model = build_llama_model(&loader)?;
+            // `build_llama_model` is the same free function `ModelLoader::build_model`
+            // delegates to for GGUF, but its budget-floor check lives in that
+            // wrapper, not in the free function -- so the SafeTensors path (which
+            // calls the free function directly) must validate it here itself.
+            if let Some(store) = &expert_store {
+                store
+                    .validate_budget(model_config.num_experts_per_token)
+                    .map_err(crate::model::ModelError::ConfigError)?;
+            }
             if config.use_gpu {
                 Self::select_gpu_model(concrete_model, &model_config, &config)
             } else {
@@ -690,7 +714,7 @@ impl Engine {
             chat_template,
             add_bos,
             engine_config: config,
-            expert_store: None,
+            expert_store,
         })
     }
 
@@ -2140,5 +2164,34 @@ mod tests {
             engine.expert_store().is_none(),
             "non-streaming load must not populate expert_store()"
         );
+    }
+
+    /// A streaming-enabled load of a SafeTensors directory must engage the
+    /// expert store, mirroring the GGUF path's wiring at load_gguf.
+    #[test]
+    fn safetensors_streaming_load_engages_store() {
+        use crate::model::streaming::{CacheMode, StreamingConfig};
+
+        let (dir, _n) = crate::safetensors::loader::tests::write_tiny_moe_safetensors_fixture();
+        // The fixture is loader-focused (Task 4) and has no tokenizer;
+        // Engine::load_safetensors requires one, so supply a minimal BPE
+        // tokenizer.json here rather than teaching the shared fixture about
+        // tokenizers it doesn't otherwise need.
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"model": {"type": "BPE", "vocab": {"<unk>":0,"<s>":1,"</s>":2,"a":3,"b":4,"c":5,"d":6,"e":7}, "merges": []}}"#,
+        )
+        .unwrap();
+        let config = EngineConfig {
+            model_path: dir.path().to_string_lossy().into_owned(),
+            streaming: Some(StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = Engine::load(config).expect("tiny MoE safetensors fixture must load");
+        assert!(engine.expert_store().is_some());
     }
 }

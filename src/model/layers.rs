@@ -1957,7 +1957,7 @@ mod tests {
     fn ffn_layer_deepseek_moe_variant_routes_through_forward() {
         use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
         use crate::model::deepseek_moe::DeepSeekMoeLayer;
-        use crate::model::moe::MoeExpert;
+        use crate::model::moe::{ExpertBank, MoeExpert};
 
         let hidden = 4usize;
         let num_experts = 2usize;
@@ -1982,8 +1982,17 @@ mod tests {
         let experts: Vec<MoeExpert> = (0..num_experts)
             .map(|_| MoeExpert::new(hidden, hidden))
             .collect();
-        let moe = DeepSeekMoeLayer::new(cfg, hidden, num_experts, 1, router_weight, None, experts, vec![])
-            .unwrap();
+        let moe = DeepSeekMoeLayer::new(
+            cfg,
+            hidden,
+            num_experts,
+            1,
+            router_weight,
+            None,
+            ExpertBank::Resident(experts),
+            vec![],
+        )
+        .unwrap();
 
         let attn_norm = NormLayer::RMS(
             RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![4]).unwrap(), 1e-5).unwrap(),
