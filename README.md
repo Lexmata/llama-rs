@@ -136,7 +136,9 @@ llama-rs run big-moe-model.gguf -p "Hello" -n 50 \
 
 Flags:
 
-- `--streaming` — opt-in; off by default, and the default (no flags) behaves
+- `--streaming` — opt-in; off by default. **When enabled, expert weights
+  stream from disk and usage profiles are persisted by default**
+  (see `--streaming-usage-file` to disable). The default (no flags) behaves
   identically to a normal load.
 - `--streaming-budget <SIZE>` — RAM cap for the expert cache: a percentage
   (`"50%"`), a size (`"24G"`, `"512M"`), or a raw byte count. Defaults to
@@ -149,6 +151,26 @@ Flags:
 - `--streaming-requant <FORMAT>` — optionally re-quantize streamed experts
   on load (e.g., `q8_0`). Reduces memory footprint (~4× for BF16→Q8_0) but
   produces output that is not bit-identical to resident inference.
+- `--streaming-usage-file <PATH|off>` — path to read/write the per-model
+  usage profile (default: `<model>.llrs-usage` in the model's directory);
+  `off` disables persistence (useful for ephemeral inference or testing).
+  Auto-invalidates on model structural change.
+- `--streaming-pin-budget <SIZE>` — expert memory budget for auto-pinning
+  the hottest experts from the usage profile (percentage, size, or bytes;
+  default: `budget - floor`). Pinning is carved OUT of the shared
+  `--streaming-budget`, not additive to it: total resident memory (pinned +
+  LRU combined) never exceeds `--streaming-budget`. An explicit value larger
+  than `budget - floor` is clamped down to that ceiling rather than
+  rejected, so the LRU tier always keeps at least its working-set floor.
+  Requires `--streaming-cache lru` (an explicit non-zero pin budget under
+  `--streaming-cache off` is a config error).
+- `--streaming-repin <N>` — live re-ranking of pinned experts: up to N
+  attempts per generation boundary (default: 0, disabled), each either
+  growing the pinned tier (pinning a hot unpinned expert directly, while
+  there's still room under the pin budget) or swapping the coldest-pinned
+  expert for a hotter unpinned one once the tier is full. Allows the pin
+  tier to adapt to shifting access patterns after initial warmup. Also
+  requires `--streaming-cache lru`.
 
 **Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
 2–4× larger per read than quantized GGUF experts (e.g., Q4_K_M); GGUF
@@ -165,6 +187,16 @@ budget) pays real read latency per token that a fully resident model does
 not, so decode throughput is markedly slower than non-streaming inference
 on the same hardware — this trades speed for the ability to run models
 that otherwise wouldn't fit in RAM at all.
+
+**Learning cache (warmth optimization):** With `--streaming` enabled,
+the cache layer automatically tracks per-expert routing heat across
+inference runs and persists a usage profile (`<model>.llrs-usage`) next to
+the model. This enables learning-cache optimization: hot experts can be
+pre-pinned to RAM on subsequent runs via `--streaming-pin-budget`,
+reducing cache misses and improving throughput at the cost of memory.
+The usage file is per-model (auto-invalidates on structural fingerprint
+change) and safe to delete anytime — the cache adapts to the current state.
+Live `--streaming-repin` allows re-ranking to adapt as access patterns shift.
 
 ### Model Information
 

@@ -2,7 +2,7 @@
 //! Qwen3-MoE-shaped GGUF small enough to load and generate from in
 //! milliseconds, plus a greedy-decode helper with no sampling.
 
-use llama_rs::gguf::{GgmlType, GgufBuilder, MetadataValue, TensorToWrite};
+use llama_rs::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
 
 /// Fixture shape (kept in sync with `write_tiny_moe_gguf`). Exposed so
 /// `floor_budget` can replicate `ExpertStore::validate_budget`'s formula
@@ -78,6 +78,19 @@ pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
         .metadata(
             format!("{arch}.expert_feed_forward_length"),
             MetadataValue::Uint32(EXPERT_FFN as u32),
+        )
+        // Minimal vocab so `Tokenizer::from_gguf` (and thus `Engine::load`)
+        // can build a tokenizer from this fixture directly, mirroring
+        // `write_tiny_moe_gguf_for_engine_test` in `src/engine.rs`'s own
+        // test module. Harmless for callers that only use the loader path
+        // and never construct a `Tokenizer`.
+        .metadata(
+            "tokenizer.ggml.tokens",
+            MetadataValue::Array(MetadataArray {
+                values: (0..VOCAB)
+                    .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                    .collect(),
+            }),
         );
 
     // Global tensors.
@@ -707,6 +720,87 @@ pub fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
         bytes.extend_from_slice(&t.to_le_bytes());
     }
     bytes
+}
+
+/// Phase-3 (learning cache) helper: load a tiny GGUF MoE fixture through
+/// `ModelLoader`, optionally enable streaming, grab the `ExpertStore` handle
+/// before `build_model` consumes the loader (mirroring
+/// `streaming_engages_and_records_misses` in `streaming_bit_identity.rs`),
+/// then run `store.auto_pin()` — the same step `Engine::load` performs right
+/// after `build_model` registers the layers (`engine.rs`) — before greedy
+/// decoding. Finally calls `store.on_generation_end()` (repin + decay +
+/// usage-file persist), mirroring the CLI's generation-end hook site since
+/// there's no engine-level callback exercised by this loader-only path.
+/// Returns the decoded bytes plus a stats snapshot taken after
+/// `on_generation_end` so callers can assert on `pin_hits`/`misses`/
+/// `pinned_bytes`.
+pub fn greedy_run_with_store(
+    path: &std::path::Path,
+    streaming: Option<llama_rs::model::streaming::StreamingConfig>,
+    prompt: &[u32],
+    n: usize,
+) -> (Vec<u8>, llama_rs::model::streaming::StoreStats) {
+    use llama_rs::model::{ModelLoader, ModelSource};
+
+    let mut loader = ModelLoader::load(path).unwrap();
+    if let Some(cfg) = streaming {
+        loader.set_streaming(cfg);
+    }
+    let store = loader.expert_store();
+    let model = loader.build_model().unwrap();
+
+    finish_greedy_run_with_store(store, &model, prompt, n)
+}
+
+/// Shared tail of `greedy_run_with_store`/`greedy_run_with_store_safetensors_llama`
+/// (simplify: was duplicated verbatim in both): auto-pin, greedy-decode,
+/// `on_generation_end`, snapshot stats. The two callers differ only in how
+/// the loader/model get built (GGUF `ModelLoader` vs. SafeTensors +
+/// `build_llama_model`).
+fn finish_greedy_run_with_store<M: llama_rs::model::Model + ?Sized>(
+    store: Option<std::sync::Arc<llama_rs::model::streaming::ExpertStore>>,
+    model: &M,
+    prompt: &[u32],
+    n: usize,
+) -> (Vec<u8>, llama_rs::model::streaming::StoreStats) {
+    if let Some(store) = &store {
+        let _ = store.auto_pin();
+    }
+
+    let bytes = greedy_tokens_bytes_from_model(model, prompt, n);
+
+    if let Some(store) = &store {
+        store.on_generation_end();
+    }
+
+    let stats = store.map(|s| s.stats()).unwrap_or_default();
+    (bytes, stats)
+}
+
+/// SafeTensors twin of `greedy_run_with_store`, going through
+/// `SafeTensorsLoader` + `build_llama_model` (the generic non-MLA path used
+/// by Qwen3-MoE and other direct-attention MoE architectures), otherwise
+/// identical: grab the store before `build_llama_model` consumes the
+/// loader, `auto_pin()` after building (layers must be registered first),
+/// greedy-decode, then `on_generation_end()`.
+pub fn greedy_run_with_store_safetensors_llama(
+    path: &std::path::Path,
+    streaming: Option<llama_rs::model::streaming::StreamingConfig>,
+    prompt: &[u32],
+    n: usize,
+) -> (Vec<u8>, llama_rs::model::streaming::StoreStats) {
+    use llama_rs::model::{build_llama_model, ModelSource};
+    use llama_rs::safetensors::SafeTensorsLoader;
+
+    let mut loader = SafeTensorsLoader::load(path).unwrap();
+    if let Some(cfg) = streaming {
+        loader.set_streaming(cfg);
+    }
+    let store: Option<std::sync::Arc<llama_rs::model::streaming::ExpertStore>> =
+        loader.expert_store();
+    let model = build_llama_model(&loader).unwrap();
+
+    finish_greedy_run_with_store(store, &model, prompt, n)
 }
 
 // ---------------------------------------------------------------------

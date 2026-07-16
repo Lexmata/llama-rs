@@ -34,6 +34,25 @@ pub struct StreamingConfig {
     /// Opt-in cache requantization (`--streaming-requant`). `None` (default)
     /// caches tensors at their source dtype.
     pub requant: Option<RequantMode>,
+    /// Path to the on-disk expert-usage learning cache. `None` disables
+    /// persistence. The CLI derives a default (`<model>.llrs-usage`, or
+    /// `llrs-usage` inside the model directory for directory-based models)
+    /// after resolving the model path, since this struct alone doesn't know
+    /// it.
+    pub usage_file: Option<std::path::PathBuf>,
+    /// Cap on how much of the shared `budget_bytes` streaming budget may be
+    /// occupied by the never-evicted pinned tier — pinning is carved OUT of
+    /// the streaming budget, NOT additive to it: total resident (pinned +
+    /// LRU) never exceeds `budget_bytes` (see
+    /// `ExpertStore::effective_pin_budget`/`evict_to_budget`). `None` =
+    /// auto-derive as `budget_bytes - working_set_floor`; `Some(0)` =
+    /// pinning disabled. An explicit value larger than `budget_bytes -
+    /// working_set_floor` is clamped down to that ceiling (can't starve the
+    /// LRU tier below its working-set floor) rather than rejected.
+    pub pin_budget: Option<u64>,
+    /// How many experts to re-pin per generation step based on updated
+    /// usage stats. `0` = off.
+    pub repin: usize,
 }
 
 impl Default for StreamingConfig {
@@ -44,6 +63,9 @@ impl Default for StreamingConfig {
             io_threads: 8,
             cache: CacheMode::Lru,
             requant: None,
+            usage_file: None,
+            pin_budget: None,
+            repin: 0,
         }
     }
 }
@@ -59,6 +81,9 @@ pub fn streaming_config_from_flags(
     io_threads: usize,
     cache: &str,
     requant: Option<&str>,
+    usage_file: Option<&str>,
+    pin_budget: Option<&str>,
+    repin: usize,
     available_ram: u64,
 ) -> Result<StreamingConfig, String> {
     let cache_mode = match cache {
@@ -84,12 +109,44 @@ pub fn streaming_config_from_flags(
         None if streaming => Some(available_ram / 2),
         None => None,
     };
+    // "off" explicitly disables persistence; any other value is a path;
+    // `None` (flag omitted) also resolves to `None` at this level — the CLI
+    // derives the model-relative default afterward, since this function
+    // doesn't know the model path.
+    let usage_file = match usage_file {
+        Some("off") => None,
+        Some(path) => Some(std::path::PathBuf::from(path)),
+        None => None,
+    };
+    let pin_budget = match pin_budget {
+        Some(b) => Some(parse_budget(b, available_ram)?),
+        None => None,
+    };
+    // Finding 6: pinning/repin require the LRU cache — `ExpertStore` already
+    // errors on an explicit `pin_experts` call in ViewOnly mode, but
+    // `auto_pin`/`repin_one` silently no-op instead, so
+    // `--streaming-cache off --streaming-pin-budget 24G --streaming-repin 8`
+    // looked like it should hold experts resident but did nothing. Reject
+    // that combination up front, at config-build time, rather than let it
+    // silently do nothing at runtime. Only EXPLICIT intent triggers this —
+    // the auto-derived (unset) `pin_budget` under ViewOnly must stay a silent
+    // no-op, since persistence-on-by-default under ViewOnly should still
+    // just record+persist heats without pinning (see `auto_pin`'s doc
+    // comment).
+    if cache_mode == CacheMode::ViewOnly && (pin_budget.is_some_and(|b| b > 0) || repin > 0) {
+        return Err(
+            "pinning/repin require the LRU cache (drop --streaming-cache off)".to_string(),
+        );
+    }
     Ok(StreamingConfig {
         enabled: streaming,
         budget_bytes,
         io_threads,
         cache: cache_mode,
         requant: requant_mode,
+        usage_file,
+        pin_budget,
+        repin,
     })
 }
 
@@ -209,30 +266,149 @@ mod tests {
 
     #[test]
     fn flags_to_config() {
-        let c = streaming_config_from_flags(true, Some("10%"), 4, "off", None, 1000).unwrap();
+        let c = streaming_config_from_flags(
+            true,
+            Some("10%"),
+            4,
+            "off",
+            None,
+            None,
+            None,
+            0,
+            1000,
+        )
+        .unwrap();
         assert!(c.enabled);
         assert_eq!(c.budget_bytes, Some(100));
         assert_eq!(c.io_threads, 4);
         assert_eq!(c.cache, CacheMode::ViewOnly);
-        let d = streaming_config_from_flags(false, None, 8, "lru", None, 1000).unwrap();
+        let d =
+            streaming_config_from_flags(false, None, 8, "lru", None, None, None, 0, 1000)
+                .unwrap();
         assert!(!d.enabled);
         assert_eq!(d.budget_bytes, None);
-        assert!(streaming_config_from_flags(true, None, 8, "bogus", None, 1000).is_err());
+        assert!(
+            streaming_config_from_flags(true, None, 8, "bogus", None, None, None, 0, 1000)
+                .is_err()
+        );
     }
 
     #[test]
     fn default_budget_resolves_to_half_available_ram() {
-        let c = streaming_config_from_flags(true, None, 8, "lru", None, 1000).unwrap();
+        let c = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, 1000)
+            .unwrap();
         assert_eq!(c.budget_bytes, Some(500));
     }
 
     #[test]
     fn requant_flag_parses() {
-        let c = streaming_config_from_flags(true, None, 8, "lru", Some("q8_0"), 1000).unwrap();
+        let c = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            Some("q8_0"),
+            None,
+            None,
+            0,
+            1000,
+        )
+        .unwrap();
         assert_eq!(c.requant, Some(RequantMode::Q8_0));
-        assert!(streaming_config_from_flags(true, None, 8, "lru", Some("q4_k"), 1000).is_err());
-        let d = streaming_config_from_flags(true, None, 8, "lru", None, 1000).unwrap();
+        assert!(streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            Some("q4_k"),
+            None,
+            None,
+            0,
+            1000
+        )
+        .is_err());
+        let d = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, 1000)
+            .unwrap();
         assert_eq!(d.requant, None);
+    }
+
+    #[test]
+    fn phase3_flags_parse() {
+        let c = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            Some("/tmp/x.usage"),
+            Some("1G"),
+            4,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(
+            c.usage_file,
+            Some(std::path::PathBuf::from("/tmp/x.usage"))
+        );
+        assert_eq!(c.pin_budget, Some(1 << 30));
+        assert_eq!(c.repin, 4);
+
+        let off = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            Some("off"),
+            None,
+            0,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(off.usage_file, None);
+        assert_eq!(off.pin_budget, None);
+    }
+
+    #[test]
+    fn viewonly_rejects_explicit_pin_budget_or_repin() {
+        // Finding 6: `--streaming-cache off` with an explicit pin/repin
+        // intent must be a config-time error, not a silent no-op.
+        let err = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "off",
+            None,
+            None,
+            Some("24G"),
+            0,
+            1000,
+        )
+        .unwrap_err();
+        assert!(err.contains("pinning/repin"), "err was: {err}");
+
+        let err = streaming_config_from_flags(true, None, 8, "off", None, None, None, 8, 1000)
+            .unwrap_err();
+        assert!(err.contains("pinning/repin"), "err was: {err}");
+
+        // An explicit pin_budget of exactly 0 is equivalent to "pinning
+        // disabled" and must NOT be rejected.
+        assert!(
+            streaming_config_from_flags(true, None, 8, "off", None, None, Some("0"), 0, 1000)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn viewonly_auto_derived_pin_budget_is_not_rejected() {
+        // Finding 6 note: the auto-derived (unset) pin_budget under ViewOnly
+        // must stay a silent no-op — only EXPLICIT pin_budget/repin intent
+        // is rejected. persistence-on-by-default under ViewOnly should
+        // still just record+persist heats without pinning.
+        let c = streaming_config_from_flags(true, None, 8, "off", None, None, None, 0, 1000)
+            .unwrap();
+        assert_eq!(c.pin_budget, None);
+        assert_eq!(c.cache, CacheMode::ViewOnly);
     }
 
     #[test]

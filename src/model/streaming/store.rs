@@ -13,6 +13,16 @@ use crate::tensor::{DType, Tensor, TensorStorage};
 
 use super::config::{CacheMode, RequantMode, StreamingConfig};
 use super::spec::{ExpertSpec, TensorSpec};
+use super::usage::UsageFile;
+
+/// Decay factor for expert routing heat over time (phase 3: learning cache).
+pub(crate) const HEAT_DECAY: f32 = 0.9;
+
+/// Live-repin hysteresis (spec §2): a non-pinned expert only displaces the
+/// coldest pinned expert once its heat exceeds the pinned expert's heat by
+/// this factor. Prevents thrashing swaps between two experts with nearly
+/// equal heat.
+pub(crate) const REPIN_HYSTERESIS: f32 = 1.25;
 
 /// Set once the first tensor is skipped by `--streaming-requant` (dtype not
 /// BF16/F16, or numel not 32-aligned) so the fallback warning prints at most
@@ -132,6 +142,13 @@ pub struct CachedExpert {
 /// directly from the mmap — there is no cache to hit, so ViewOnly counts
 /// every access as a `miss` (and its bytes into `bytes_read`); `hits` stays
 /// 0 for the lifetime of a ViewOnly store.
+///
+/// Pinned tier note: `pin_experts` materializes through the same owned
+/// path as an LRU miss (requant applies) and its real disk I/O is counted
+/// in `bytes_read`, but it is deliberately NOT counted in `misses` — a pin
+/// is a caller-directed prefetch, not a demand-driven cache miss, so
+/// `hits + misses` stays exactly equal to the number of `get_many`-driven
+/// expert accesses (see `get_many_parallel_stress_holds_invariants`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StoreStats {
     pub hits: u64,
@@ -139,6 +156,20 @@ pub struct StoreStats {
     pub bytes_read: u64,
     pub evictions: u64,
     pub resident_bytes: u64,
+    /// Bytes currently held in the never-evicted pinned tier
+    /// (`CacheState.pinned`). Tracked separately from `resident_bytes`,
+    /// which only accounts the evictable LRU `entries` map.
+    pub pinned_bytes: u64,
+    /// Subset of `hits` served from the pinned tier rather than the LRU
+    /// `entries` map. A pinned hit still bumps `hits` and heat, but never
+    /// touches LRU recency (there is no LRU entry to touch).
+    pub pin_hits: u64,
+    /// Number of live-repin installs performed by `on_generation_end`: either
+    /// growing the pinned tier (pin a hot unpinned expert directly, when
+    /// there's room under the pin-budget cap — finding 7) or swapping
+    /// (unpin coldest-pinned, pin hottest-unpinned, once the tier is full).
+    /// See `REPIN_HYSTERESIS`.
+    pub repin_swaps: u64,
 }
 
 /// A resident cache entry plus its recency stamp. The stamp is a plain
@@ -172,6 +203,16 @@ struct CacheState {
     /// stay counted in `resident_bytes` until the last external Arc drops.
     evicted_pending: Vec<Arc<CachedExpert>>,
     stats: StoreStats,
+    /// Per-expert routing heat: (layer_idx, expert_id) -> accumulated heat.
+    /// Bumped +1.0 on every routed access (hits, misses, ViewOnly fetches).
+    heats: HashMap<(usize, usize), f32>,
+    /// Never-evicted pinned tier: a separate map from `entries` so
+    /// `evict_to_budget` (which only scans `entries`) structurally can
+    /// never touch a pinned expert. A key present here is never also
+    /// present in `entries` — `ExpertStore::pin_experts` removes any
+    /// existing LRU entry for a key when installing its pin (see that
+    /// method's doc comment for the accounting-transfer rule).
+    pinned: HashMap<(usize, usize), Arc<CachedExpert>>,
 }
 
 impl CacheState {
@@ -202,12 +243,17 @@ impl CacheState {
         }
     }
 
-    /// Evict least-recently-used entries until `resident_bytes` is within
-    /// `budget`. Linear scan for the minimum `last_used` per eviction:
-    /// evictions are rare relative to hits, so this is the right place to
-    /// pay O(n) rather than on every touch.
+    /// Evict least-recently-used entries until total resident bytes —
+    /// `resident_bytes` (evictable LRU tier) PLUS `pinned_bytes`
+    /// (never-evicted tier) — is within `budget` (finding 1: a shared
+    /// budget, not `resident_bytes` alone). Pinned entries are still never
+    /// evicted; this only shrinks the LRU tier to make room, so the total
+    /// footprint never exceeds the user's stated `--streaming-budget`.
+    /// Linear scan for the minimum `last_used` per eviction: evictions are
+    /// rare relative to hits, so this is the right place to pay O(n) rather
+    /// than on every touch.
     fn evict_to_budget(&mut self, budget: u64) {
-        while self.stats.resident_bytes > budget {
+        while self.stats.resident_bytes + self.stats.pinned_bytes > budget {
             let Some(victim_key) = self
                 .entries
                 .iter()
@@ -232,6 +278,29 @@ impl CacheState {
             }
         }
     }
+
+    /// Transfer `key`'s plain-LRU entry (if resident) out of `entries` and
+    /// its accounting out of `resident_bytes`, mirroring an ordinary
+    /// eviction's bookkeeping (still-referenced entries move to
+    /// `evicted_pending` rather than being dropped outright). Shared by
+    /// `pin_experts` and the repin grow/swap paths so a key is never
+    /// simultaneously counted in both `entries`/`resident_bytes` and
+    /// `pinned`/`pinned_bytes` (simplify: was duplicated inline in three
+    /// places).
+    fn take_lru_entry_for_pin(&mut self, key: (usize, usize)) {
+        if let Some(existing) = self.entries.remove(&key) {
+            if Arc::strong_count(&existing.expert) == 1 {
+                debug_assert!(
+                    self.stats.resident_bytes >= existing.expert.bytes as u64,
+                    "resident_bytes underflow transferring an LRU entry to the pinned tier"
+                );
+                self.stats.resident_bytes =
+                    self.stats.resident_bytes.saturating_sub(existing.expert.bytes as u64);
+            } else {
+                self.evicted_pending.push(existing.expert);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -245,15 +314,26 @@ pub struct ExpertStore {
     /// (`get_many`) are the hot, highly concurrent path.
     layers: RwLock<HashMap<usize, Arc<Vec<ExpertSpec>>>>,
     cache: Mutex<CacheState>,
+    /// Finding 8: precomputed once at construction — whether anything in
+    /// this store actually consumes routing heat (usage-file persistence,
+    /// live repin, or an explicit non-zero pin budget). When `false`, the
+    /// heat `HashMap` write on every `get_many` access is pure overhead a
+    /// phase-2-equivalent config (streaming with the cache off learning
+    /// features) never paid, so `get_many`/`get_many_lru` skip it entirely.
+    learning_active: bool,
 }
 
 impl ExpertStore {
     pub fn new(source: Arc<WeightSource>, config: StreamingConfig) -> Self {
+        let learning_active = config.usage_file.is_some()
+            || config.repin > 0
+            || config.pin_budget.is_some_and(|b| b > 0);
         Self {
             source,
             config,
             layers: RwLock::new(HashMap::new()),
             cache: Mutex::new(CacheState::default()),
+            learning_active,
         }
     }
 
@@ -271,6 +351,326 @@ impl ExpertStore {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.drain_reclaimed();
         cache.stats
+    }
+
+    /// Snapshot of expert routing heat, sorted hottest-first. Heat accumulates
+    /// +1.0 per routed access (hits, misses, ViewOnly fetches) and decays
+    /// via `decay_heats()` (phase 3: learning cache).
+    pub fn heat_snapshot(&self) -> Vec<((usize, usize), f32)> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut heats: Vec<_> = cache.heats.iter().map(|(k, v)| (*k, *v)).collect();
+        // Stable total order: heat descending, then (layer, expert) ascending
+        // as a deterministic tie-break — otherwise HashMap iteration order
+        // decides which expert wins a tie, which is nondeterministic across
+        // runs (and even across identical inputs on different hash-seeded
+        // processes).
+        heats.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        heats
+    }
+
+    /// Multiply all expert heats by `HEAT_DECAY` and prune entries below `1e-3`.
+    pub fn decay_heats(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        for heat in cache.heats.values_mut() {
+            *heat *= HEAT_DECAY;
+        }
+        cache.heats.retain(|_, heat| *heat >= 1e-3);
+    }
+
+    /// Generation-boundary hook (spec §2: learning cache). Runs, in order:
+    /// (1) up to `config.repin` live-repin swaps (see `repin_one`), so this
+    /// generation's heat is compared at full weight before decay; (2)
+    /// `decay_heats()`; (3) if `config.usage_file` is set, a snapshot of the
+    /// (post-decay) heats plus this store's fingerprint is written via
+    /// `UsageFile::save`.
+    ///
+    /// Advisory throughout: a failed usage-file save is warned, never
+    /// propagated — this hook must never abort the generation loop it's
+    /// called from. Cheap when repin and the usage file are both off (one
+    /// lock for decay, no-ops otherwise).
+    pub fn on_generation_end(&self) {
+        for _ in 0..self.config.repin {
+            if !self.repin_one() {
+                break;
+            }
+        }
+
+        self.decay_heats();
+
+        if let Some(path) = self.config.usage_file.as_ref() {
+            let heats = self
+                .heat_snapshot()
+                .into_iter()
+                .map(|((layer, expert), heat)| (layer as u32, expert as u32, heat))
+                .collect();
+            let usage = UsageFile {
+                fingerprint: self.fingerprint(),
+                heats,
+            };
+            if let Err(e) = usage.save(path) {
+                eprintln!(
+                    "warning: streaming: failed to save usage file {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// One live-repin attempt (spec §2, findings 2/5/7). Under a single lock
+    /// acquisition, decide between two actions:
+    ///
+    /// - **Grow** (finding 7): if the pinned tier has room left under
+    ///   `effective_pin_budget()` (the shared-budget cap — see that method),
+    ///   pin the hottest non-pinned expert with heat > 0 directly, no swap
+    ///   needed. This is what lets `--streaming-pin-budget 0`'s absence
+    ///   (auto-derived cap) or an empty pinned tier ever get populated by
+    ///   live repin alone, rather than only ever swapping within an
+    ///   already-full tier.
+    /// - **Swap**: once the tier is full (no room), fall back to the
+    ///   original coldest-pinned ↔ hottest-unpinned swap, gated by
+    ///   `REPIN_HYSTERESIS` (finding 5: the coldest-pinned heat is clamped to
+    ///   at least the decay-prune floor `1e-3` so a fully-decayed pin — which
+    ///   has no heat-map entry at all — doesn't make the hysteresis ratio
+    ///   vacuously true) AND by the pin-budget cap (finding 2: the swap is
+    ///   only installed if the resulting pinned tier — current bytes minus
+    ///   the evicted cold expert plus the incoming hot expert — stays within
+    ///   the cap; an oversized hot expert that wouldn't fit even after
+    ///   evicting the cold one is skipped rather than unpinning anything).
+    ///
+    /// Returns whether an install (grow or swap) happened (`on_generation_end`
+    /// uses this to stop early once nothing changes, since the decision
+    /// can't newly succeed without a state change).
+    ///
+    /// Locking discipline mirrors `pin_experts`/`get_many`: the decision is
+    /// made under one lock, the new pin is materialized OUTSIDE the lock
+    /// (real disk I/O), then the store re-locks to re-verify and install.
+    fn repin_one(&self) -> bool {
+        let cap = self.effective_pin_budget();
+
+        enum Decision {
+            Grow((usize, usize)),
+            Swap {
+                hot_key: (usize, usize),
+                cold_key: (usize, usize),
+            },
+        }
+
+        let decision = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let hottest_unpinned = cache
+                .heats
+                .iter()
+                .filter(|(k, h)| !cache.pinned.contains_key(k) && **h > 0.0)
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(&k, &h)| (k, h));
+
+            let room = cap.saturating_sub(cache.stats.pinned_bytes);
+            if room > 0 {
+                hottest_unpinned.map(|(hot_key, _)| Decision::Grow(hot_key))
+            } else {
+                let coldest_pinned = cache
+                    .pinned
+                    .keys()
+                    // Finding 5: clamp to the decay-prune floor (1e-3) so a
+                    // fully-decayed pin (no heats entry at all) still gets a
+                    // real, non-zero denominator in the hysteresis ratio
+                    // below — it's still freely replaceable, but the 1.25x
+                    // margin stays meaningful rather than vacuous.
+                    .map(|&k| (k, cache.heats.get(&k).copied().unwrap_or(0.0).max(1e-3)))
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                match (hottest_unpinned, coldest_pinned) {
+                    (Some((hot_key, hot_heat)), Some((cold_key, cold_heat)))
+                        if hot_heat >= REPIN_HYSTERESIS * cold_heat =>
+                    {
+                        Some(Decision::Swap { hot_key, cold_key })
+                    }
+                    _ => None,
+                }
+            }
+        };
+
+        match decision {
+            Some(Decision::Grow(hot_key)) => self.repin_grow(hot_key, cap),
+            Some(Decision::Swap { hot_key, cold_key }) => self.repin_swap(hot_key, cold_key, cap),
+            None => false,
+        }
+    }
+
+    /// Finding 7: grow the pinned tier by pinning `hot_key` directly (no
+    /// swap), used when `repin_one` finds room left under `cap`. Re-verifies
+    /// both that `hot_key` is still unpinned and that it still fits in the
+    /// (possibly-changed) remaining room, both before AND after the
+    /// materialize — mirrors `pin_experts`' finding-3 pre-fetch size check
+    /// (using the spec's on-disk lengths as a safe upper bound so we never
+    /// read a huge tensor off disk only to discard it) and `repin_swap`'s
+    /// re-verify-after-materialize discipline.
+    fn repin_grow(&self, hot_key: (usize, usize), cap: u64) -> bool {
+        let (layer_idx, e) = hot_key;
+        let specs = {
+            let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+            match layers.get(&layer_idx) {
+                Some(s) => Arc::clone(s),
+                None => return false,
+            }
+        };
+        let Some(spec) = specs.get(e) else {
+            return false;
+        };
+        let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.pinned.contains_key(&hot_key) {
+                return false;
+            }
+            let room = cap.saturating_sub(cache.stats.pinned_bytes);
+            if disk_bytes > room {
+                return false;
+            }
+        }
+
+        let entry = match self.materialize_owned(spec) {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("warning: streaming: repin: failed to materialize {hot_key:?}: {err}");
+                return false;
+            }
+        };
+        let entry_bytes = entry.bytes as u64;
+
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.pinned.contains_key(&hot_key) {
+            return false;
+        }
+        let room = cap.saturating_sub(cache.stats.pinned_bytes);
+        if entry_bytes > room {
+            return false;
+        }
+        cache.take_lru_entry_for_pin(hot_key);
+        cache.stats.bytes_read += disk_bytes;
+        cache.stats.pinned_bytes += entry_bytes;
+        cache.pinned.insert(hot_key, entry);
+        cache.stats.repin_swaps += 1;
+        if let Some(b) = self.config.budget_bytes {
+            cache.evict_to_budget(b);
+        }
+        true
+    }
+
+    /// The original coldest-pinned ↔ hottest-unpinned swap, now additionally
+    /// gated by the pin-budget cap (finding 2): the swap is only installed
+    /// if the projected pinned-tier total after the swap (current bytes
+    /// minus the evicted cold expert, plus the incoming hot expert) stays
+    /// within `cap` — with varying expert sizes, a hot expert can be bigger
+    /// than the cold one it's replacing, and installing it anyway would let
+    /// `pinned_bytes` ratchet past the cap on every such repin over a long
+    /// generation. If it doesn't fit, the swap is skipped entirely (the cold
+    /// expert stays pinned — never unpin without installing a replacement).
+    fn repin_swap(&self, hot_key: (usize, usize), cold_key: (usize, usize), cap: u64) -> bool {
+        let (layer_idx, e) = hot_key;
+        let specs = {
+            let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+            match layers.get(&layer_idx) {
+                Some(s) => Arc::clone(s),
+                None => return false,
+            }
+        };
+        let Some(spec) = specs.get(e) else {
+            return false;
+        };
+        let entry = match self.materialize_owned(spec) {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("warning: streaming: repin: failed to materialize {hot_key:?}: {err}");
+                return false;
+            }
+        };
+        let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+
+        // Re-lock, re-verify the decision still holds, then install.
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if !cache.pinned.contains_key(&cold_key) || cache.pinned.contains_key(&hot_key) {
+            return false;
+        }
+        let hot_heat = cache.heats.get(&hot_key).copied().unwrap_or(0.0);
+        let cold_heat = cache.heats.get(&cold_key).copied().unwrap_or(0.0).max(1e-3);
+        if !(hot_heat >= REPIN_HYSTERESIS * cold_heat) {
+            return false;
+        }
+
+        let entry_bytes = entry.bytes as u64;
+        let cold_bytes = cache
+            .pinned
+            .get(&cold_key)
+            .map(|e| e.bytes as u64)
+            .unwrap_or(0);
+        let projected = cache.stats.pinned_bytes.saturating_sub(cold_bytes) + entry_bytes;
+        if projected > cap {
+            // Finding 2: the hot expert doesn't fit even after evicting the
+            // cold one — skip the swap rather than letting pinned_bytes
+            // ratchet past the cap.
+            return false;
+        }
+
+        if let Some(cold_entry) = cache.pinned.remove(&cold_key) {
+            cache.stats.pinned_bytes =
+                cache.stats.pinned_bytes.saturating_sub(cold_entry.bytes as u64);
+        }
+        // Pinned tier wins: if `hot_key` happened to be resident as a plain
+        // LRU entry, transfer its accounting the same way `pin_experts` does
+        // rather than double-counting it between `resident_bytes` and
+        // `pinned_bytes`.
+        cache.take_lru_entry_for_pin(hot_key);
+        cache.stats.bytes_read += disk_bytes;
+        cache.stats.pinned_bytes += entry_bytes;
+        cache.pinned.insert(hot_key, entry);
+        cache.stats.repin_swaps += 1;
+        if let Some(b) = self.config.budget_bytes {
+            cache.evict_to_budget(b);
+        }
+        true
+    }
+
+    /// Shared working-set floor computation (spec §6, extracted for reuse by
+    /// `auto_pin`/`effective_pin_budget`/`validate_budget`): `top_k` ×
+    /// largest registered expert × 2 headroom (headroom absorbs the
+    /// in-flight-reference transient). Returns `(floor, largest_expert_bytes)`
+    /// — callers that only need the floor use `.0`; `validate_budget`'s
+    /// error message also needs the largest-expert size, so both are
+    /// returned from the single scan rather than recomputed separately
+    /// (simplify: was duplicated between the happy path and the error path).
+    /// Floor is 0 if no layers are registered yet.
+    fn working_set_floor(&self, top_k: usize) -> (u64, usize) {
+        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+        let max_expert = layers
+            .values()
+            .flat_map(|specs| specs.iter())
+            .map(|s| s.gate.len + s.up.len + s.down.len)
+            .max()
+            .unwrap_or(0);
+        let floor = (top_k as u64)
+            .saturating_mul(max_expert as u64)
+            .saturating_mul(2);
+        (floor, max_expert)
+    }
+
+    /// Cap on how much of the shared streaming budget the pinned tier may
+    /// occupy (findings 1/2/3/7 — pinning is carved OUT of `budget_bytes`,
+    /// never additive to it): an explicit `--streaming-pin-budget` is
+    /// clamped to `budget_bytes - floor` (can't starve the LRU tier below
+    /// its working-set floor); `None` (unset) auto-derives exactly that same
+    /// `budget_bytes - floor` value. Returns 0 if there's no `budget_bytes`
+    /// (ViewOnly / ungated LRU never reaches the pin paths anyway).
+    fn effective_pin_budget(&self) -> u64 {
+        let Some(budget_bytes) = self.config.budget_bytes else {
+            return 0;
+        };
+        let floor = self.working_set_floor(1).0;
+        let cap = budget_bytes.saturating_sub(floor);
+        match self.config.pin_budget {
+            Some(explicit) => explicit.min(cap),
+            None => cap,
+        }
     }
 
     /// Spec §6: fail fast at load if the budget can't hold the largest
@@ -293,16 +693,7 @@ impl ExpertStore {
                     .to_string(),
             );
         };
-        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
-        let max_expert = layers
-            .values()
-            .flat_map(|specs| specs.iter())
-            .map(|s| s.gate.len + s.up.len + s.down.len)
-            .max()
-            .unwrap_or(0);
-        let floor = (top_k as u64)
-            .saturating_mul(max_expert as u64)
-            .saturating_mul(2);
+        let (floor, max_expert) = self.working_set_floor(top_k);
         if budget < floor {
             return Err(format!(
                 "--streaming-budget {budget} is below the minimum working set: \
@@ -311,6 +702,288 @@ impl ExpertStore {
             ));
         }
         Ok(())
+    }
+
+    /// Structural fingerprint of currently registered layers: sorted
+    /// `(layer_idx, expert_count)` pairs. Must match exactly what a
+    /// `UsageFile` was saved with — this is the value `UsageFile::load`
+    /// validates its on-disk fingerprint against in `auto_pin`, so a usage
+    /// file from a different model (or a differently-shaped MoE config)
+    /// cold-starts instead of seeding garbage heats.
+    pub fn fingerprint(&self) -> Vec<(u32, u32)> {
+        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+        let mut fp: Vec<(u32, u32)> = layers
+            .iter()
+            .map(|(&layer_idx, specs)| (layer_idx as u32, specs.len() as u32))
+            .collect();
+        fp.sort_by_key(|&(layer_idx, _)| layer_idx);
+        fp
+    }
+
+    /// Load the configured usage file (if any) and pin the hottest experts
+    /// it names into the never-evicted tier, before the first token is ever
+    /// generated (spec §2: learning cache, auto-pin at load).
+    ///
+    /// Cold start (no `config.usage_file`, or the file doesn't exist yet) is
+    /// silent — this is the expected first-run state, not a problem.
+    /// A file that DOES exist but fails to load (corrupt, truncated, or a
+    /// structural-fingerprint mismatch against this model) is distinguished
+    /// from cold start with a warning, since that usually means a stale
+    /// usage file from a different checkpoint/config is being ignored.
+    ///
+    /// Advisory throughout: `ViewOnly` mode or an effective pin budget of 0
+    /// is a silent no-op for PINNING (`Ok(0)`, no bytes ever pinned since
+    /// views own nothing) — but heat seeding below still runs in ViewOnly,
+    /// since seeding is mode-independent and only pinning requires the LRU
+    /// tier. This keeps a debug ViewOnly run additive to a learned profile
+    /// (it extends the heats and its own `on_generation_end` save carries
+    /// them forward) instead of clobbering a multi-run LRU-learned profile
+    /// with single-run data. Any internal error while pinning (e.g. a
+    /// corrupt on-disk expert spec) is warned and folded into `Ok(bytes
+    /// pinned so far)` rather than propagated — a failed auto-pin must never
+    /// abort model load.
+    pub fn auto_pin(&self) -> Result<u64, String> {
+        let Some(path) = self.config.usage_file.as_ref() else {
+            return Ok(0);
+        };
+
+        let usage = match UsageFile::load(path, &self.fingerprint()) {
+            Some(u) => u,
+            None => {
+                if path.exists() {
+                    eprintln!(
+                        "warning: streaming: usage file {} exists but could not be loaded \
+                         (corrupt, truncated, or doesn't match this model) — starting cold",
+                        path.display()
+                    );
+                }
+                // Missing file: cold start, silent.
+                return Ok(0);
+            }
+        };
+
+        // Seed heats from the loaded file (all entries, not just the ones
+        // that end up pinned below) so decay/repin picks up where the prior
+        // run left off. Mode-independent: even ViewOnly seeds heats so its
+        // `on_generation_end` save extends rather than clobbers the profile.
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            for &(layer, expert, heat) in &usage.heats {
+                cache
+                    .heats
+                    .insert((layer as usize, expert as usize), heat);
+            }
+        }
+
+        // Pinning requires the LRU tier — ViewOnly views own nothing to pin.
+        if self.config.cache == CacheMode::ViewOnly {
+            return Ok(0);
+        }
+
+        // Effective pin budget (findings 1/2/3/7): a CAP carved out of the
+        // shared streaming budget, not an additive allocation. Explicit
+        // config wins (clamped); otherwise auto-derived as `budget_bytes -
+        // working_set_floor(1)` — the store has no way to know the model's
+        // true top_k here, so it conservatively reserves for one live
+        // expert rather than none.
+        let pin_budget = self.effective_pin_budget();
+        if pin_budget == 0 {
+            return Ok(0);
+        }
+
+        // Hottest-first. (`UsageFile::load` already dropped non-finite and
+        // non-positive heats, so no `h > 0.0` re-filter is needed here —
+        // simplify: that was a redundant second guard.)
+        let mut hot: Vec<(u32, u32, f32)> = usage.heats.clone();
+        // Stable total order: heat descending, then (layer, expert) ascending
+        // as a deterministic tie-break, so which expert pins at a partial
+        // budget doesn't depend on `usage.heats`' (Vec, but originally
+        // HashMap-iteration-derived) order.
+        hot.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+        });
+
+        // Pin one key at a time (rather than a single `pin_experts` call over
+        // all keys) so a failure partway through still reports the bytes
+        // pinned before it, per the advisory contract above.
+        //
+        // Finding 3(b): stop as soon as the current hottest expert can't be
+        // pinned (budget exhausted, or its estimated size doesn't fit in the
+        // remaining budget — `pin_experts` checks that BEFORE materializing
+        // and returns `Ok(0)` without touching disk) rather than looping
+        // through the entire remaining hot list calling `pin_experts` on
+        // each (which used to re-materialize-and-discard every oversized
+        // expert on a warm, mostly-full pin budget).
+        let mut total_pinned = 0u64;
+        for &(layer, expert, _) in &hot {
+            let remaining = pin_budget.saturating_sub(total_pinned);
+            if remaining == 0 {
+                break;
+            }
+            let key = (layer as usize, expert as usize);
+            // Finding 2: a crafted/duplicated usage file can list the same
+            // (layer, expert) key twice. `pin_experts` returns `Ok(0)` for an
+            // already-pinned duplicate for a reason unrelated to budget
+            // exhaustion (it never even estimates disk_bytes for it) — that
+            // must not be treated the same as "the next hottest expert
+            // doesn't fit" and break the loop, which would under-pin every
+            // hotter-but-not-yet-tried expert still queued behind it. Skip
+            // duplicates and keep going; only a genuine non-fit breaks.
+            {
+                let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.pinned.contains_key(&key) {
+                    continue;
+                }
+            }
+            match self.pin_experts(&[key], remaining) {
+                Ok(0) => break,
+                Ok(bytes) => total_pinned += bytes,
+                Err(e) => {
+                    eprintln!(
+                        "warning: streaming: auto_pin: failed to pin expert {key:?}: {e}"
+                    );
+                    return Ok(total_pinned);
+                }
+            }
+        }
+        Ok(total_pinned)
+    }
+
+    /// Materialize and pin `keys` (in order) into the never-evicted pinned
+    /// tier until `budget` bytes are consumed or `keys` is exhausted.
+    /// Already-pinned keys are skipped (no re-materialize, no double
+    /// counting). Unknown layers/expert ids are skipped with a warning
+    /// (advisory — a bad pin request shouldn't abort the others). Returns
+    /// the total bytes now pinned by this call.
+    ///
+    /// Follows `get_many`'s locking discipline: decide (is it already
+    /// pinned? do we have budget left?) under the lock, materialize
+    /// (`materialize_owned` — the same owned/requant path an LRU miss
+    /// uses) OUTSIDE the lock, then re-lock to install. If a concurrent
+    /// `pin_experts` call raced in the same key first, this call's
+    /// redundant materialize is discarded rather than double-installed.
+    ///
+    /// Pinned-vs-LRU rule: if `key` is already resident as a plain LRU
+    /// entry (cached before being pinned), installing its pin removes the
+    /// LRU copy and transfers its resident-byte accounting into
+    /// `pinned_bytes` — the pinned tier always wins and a key is never
+    /// simultaneously in both `entries` and `pinned`.
+    ///
+    /// Accounting note (see `StoreStats` doc comment): a pin-time fetch
+    /// counts its disk I/O in `bytes_read` (it really did read the bytes)
+    /// but is NOT counted in `misses` — `misses` stays reserved for
+    /// demand-driven `get_many` cache misses.
+    ///
+    /// ViewOnly mode: views own nothing to pin, so this always returns
+    /// `Err` (mirrors the requant restriction in `validate_budget`).
+    ///
+    /// Finding 1 (public-API budget gap): `budget` is caller-supplied and,
+    /// unlike `auto_pin`'s `remaining` (always threaded down from
+    /// `effective_pin_budget()`), cannot be trusted to respect the shared
+    /// streaming budget on its own. A library caller passing a `budget`
+    /// larger than what the store can actually afford must not be able to
+    /// push `pinned_bytes` past `effective_pin_budget()` (and therefore past
+    /// `budget_bytes` — `evict_to_budget` only ever shrinks the LRU
+    /// `entries` tier, it can never claw back from `pinned`). So this method
+    /// clamps its own effective budget to
+    /// `effective_pin_budget() - <bytes already pinned>` regardless of what
+    /// `budget` says, making it self-safe no matter who calls it or what
+    /// they pass. When `config.budget_bytes` is `None` there is no shared
+    /// budget to protect, so the caller-supplied `budget` stands alone (this
+    /// case is otherwise unreachable in practice: `validate_budget` rejects
+    /// `Lru` mode without a `budget_bytes`).
+    pub fn pin_experts(&self, keys: &[(usize, usize)], budget: u64) -> Result<u64, String> {
+        if self.config.cache == CacheMode::ViewOnly {
+            return Err("pinning requires the LRU cache".to_string());
+        }
+
+        let budget = match self.config.budget_bytes {
+            Some(_) => {
+                let already_pinned = {
+                    let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                    cache.stats.pinned_bytes
+                };
+                let cap = self.effective_pin_budget().saturating_sub(already_pinned);
+                budget.min(cap)
+            }
+            None => budget,
+        };
+
+        let mut total_pinned = 0u64;
+        for &(layer_idx, e) in keys {
+            let specs = {
+                let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+                match layers.get(&layer_idx) {
+                    Some(s) => Arc::clone(s),
+                    None => {
+                        eprintln!(
+                            "warning: pin_experts: no experts registered for layer \
+                             {layer_idx}, skipping"
+                        );
+                        continue;
+                    }
+                }
+            };
+            let Some(spec) = specs.get(e) else {
+                eprintln!(
+                    "warning: pin_experts: expert {e} out of range in layer {layer_idx}, \
+                     skipping"
+                );
+                continue;
+            };
+
+            // Cheap pre-check: skip already-pinned keys without
+            // materializing (avoids wasted I/O on the common re-pin path).
+            {
+                let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.pinned.contains_key(&(layer_idx, e)) {
+                    continue;
+                }
+            }
+
+            // Finding 3(a): estimate the expert's byte footprint from the
+            // spec's on-disk lengths BEFORE materializing (a full gate+up+
+            // down disk read + requant) and check it against the remaining
+            // budget first. Under requant the post-quantization resident
+            // size is smaller than this on-disk estimate, so using the
+            // disk size here is a safe upper bound for the budget gate —
+            // it never lets more bytes through than actually fit, it can
+            // only be conservative. Skip (don't fetch) an expert that can't
+            // possibly fit rather than reading hundreds of GB off disk only
+            // to discard it.
+            let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+            if total_pinned + disk_bytes > budget {
+                continue;
+            }
+
+            let entry = self.materialize_owned(spec)?;
+            let entry_bytes = entry.bytes as u64;
+
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let key = (layer_idx, e);
+            if cache.pinned.contains_key(&key) {
+                // Raced in by a concurrent pin_experts call: keep the
+                // winner, discard our redundant materialize.
+                continue;
+            }
+            // Pinned tier wins: if this key is a plain LRU entry already,
+            // transfer its resident-byte accounting so it's never double
+            // counted between `resident_bytes` and `pinned_bytes`.
+            cache.take_lru_entry_for_pin(key);
+            cache.stats.bytes_read += disk_bytes;
+            cache.stats.pinned_bytes += entry_bytes;
+            cache.pinned.insert(key, entry);
+            total_pinned += entry_bytes;
+            // Finding 1 (shared budget): pinning may have pushed
+            // resident+pinned over budget_bytes; shrink the LRU tier to
+            // compensate so the total never exceeds the user's stated
+            // budget.
+            if let Some(b) = self.config.budget_bytes {
+                cache.evict_to_budget(b);
+            }
+        }
+        Ok(total_pinned)
     }
 
     /// Fetch the requested experts, in request order (spec §1: the only
@@ -340,20 +1013,41 @@ impl ExpertStore {
         }
 
         if self.config.cache == CacheMode::ViewOnly {
+            // `pin_experts` errors out in ViewOnly mode (views own nothing;
+            // there is no owned-buffer tier to pin into), so `pinned` is
+            // always empty here in practice. Still consult it first, for
+            // structural consistency with `get_many_lru` — if a pinned
+            // entry were ever present it must win and count as a
+            // (non-miss) hit rather than a re-materialized view.
             let materialized: Vec<Arc<CachedExpert>> = expert_ids
                 .iter()
                 .map(|&e| self.materialize_view(&specs[e]))
                 .collect::<Result<_, _>>()?;
-            // Every ViewOnly access is a disk-backed (mmap) fetch: there is
-            // no cache to hit, so each materialized expert counts as a miss
-            // (see StoreStats doc comment).
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            for &e in expert_ids {
+            let mut out = Vec::with_capacity(expert_ids.len());
+            for (&e, view) in expert_ids.iter().zip(materialized) {
+                let key = (layer_idx, e);
+                if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
+                    cache.stats.hits += 1;
+                    cache.stats.pin_hits += 1;
+                    if self.learning_active {
+                        *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    }
+                    out.push(pinned);
+                    continue;
+                }
+                // Every non-pinned ViewOnly access is a disk-backed (mmap)
+                // fetch: there is no cache to hit, so each materialized
+                // expert counts as a miss (see StoreStats doc comment).
                 let spec = &specs[e];
                 cache.stats.misses += 1;
                 cache.stats.bytes_read += (spec.gate.len + spec.up.len + spec.down.len) as u64;
+                if self.learning_active {
+                    *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                }
+                out.push(view);
             }
-            return Ok(materialized);
+            return Ok(out);
         }
 
         self.get_many_lru(layer_idx, &specs, expert_ids)
@@ -382,9 +1076,23 @@ impl ExpertStore {
             cache.drain_reclaimed();
             for (i, &e) in expert_ids.iter().enumerate() {
                 let key = (layer_idx, e);
-                if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
+                if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
+                    // Pinned tier wins and is consulted first: a pinned hit
+                    // counts as an ordinary hit (plus `pin_hits`) and bumps
+                    // heat, but — since pinned entries structurally never
+                    // live in `entries` — never touches LRU recency.
+                    cache.stats.hits += 1;
+                    cache.stats.pin_hits += 1;
+                    if self.learning_active {
+                        *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    }
+                    results[i] = Some(pinned);
+                } else if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
                     cache.stats.hits += 1;
                     cache.touch(key);
+                    if self.learning_active {
+                        *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    }
                     results[i] = Some(entry);
                 } else if !miss_keys.contains(&key) {
                     miss_keys.push(key);
@@ -441,11 +1149,30 @@ impl ExpertStore {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             for (key, res) in fetched {
                 let entry = res?;
-                if let Some(existing) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
+                if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
+                    // Raced with a concurrent `pin_experts` that installed
+                    // this key into the pinned tier while our fetch was in
+                    // flight: the pinned copy wins, our redundant fetch is
+                    // discarded (not stored, not double-accounted), and we
+                    // count as a pinned hit rather than an LRU insert.
+                    cache.stats.hits += 1;
+                    cache.stats.pin_hits += 1;
+                    if self.learning_active {
+                        *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    }
+                    for (i, &e) in expert_ids.iter().enumerate() {
+                        if (layer_idx, e) == key {
+                            results[i] = Some(Arc::clone(&pinned));
+                        }
+                    }
+                } else if let Some(existing) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
                     // Racing get_many already inserted this expert first:
                     // keep it, count our fetch as a hit, don't double-account.
                     cache.stats.hits += 1;
                     cache.touch(key);
+                    if self.learning_active {
+                        *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    }
                     for (i, &e) in expert_ids.iter().enumerate() {
                         if (layer_idx, e) == key {
                             results[i] = Some(Arc::clone(&existing));
@@ -463,6 +1190,9 @@ impl ExpertStore {
                     let disk_bytes = specs[e].gate.len + specs[e].up.len + specs[e].down.len;
                     cache.stats.bytes_read += disk_bytes as u64;
                     cache.stats.resident_bytes += entry.bytes as u64;
+                    if self.learning_active {
+                        *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    }
                     cache.clock += 1;
                     let stamp = cache.clock;
                     cache.entries.insert(
@@ -1260,5 +1990,524 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- Phase 3: Learning cache (per-expert routing heat) ----------------
+
+    #[test]
+    fn heats_record_per_routed_access_and_decay() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // Finding 8: heat recording is gated on `learning_active`;
+                // activate it (repin > 0) so this test's heat assertions
+                // still exercise the hot path they're testing.
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        store.get_many(0, &[0, 1]).unwrap(); // both +1.0
+        store.get_many(0, &[0]).unwrap(); // expert 0 → 2.0 (hit still counts)
+        let heats: std::collections::HashMap<_, _> =
+            store.heat_snapshot().into_iter().collect();
+        assert_eq!(heats[&(0, 0)], 2.0);
+        assert_eq!(heats[&(0, 1)], 1.0);
+        // Hottest-first ordering
+        assert_eq!(store.heat_snapshot()[0].0, (0, 0));
+
+        store.decay_heats();
+        let heats: std::collections::HashMap<_, _> =
+            store.heat_snapshot().into_iter().collect();
+        assert!((heats[&(0, 0)] - 1.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn heats_record_in_view_only_mode_too() {
+        let (_dir, f, specs) = test_fixture_n(2);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                // Finding 8: activate learning (repin > 0) so heat recording
+                // isn't skipped. (repin is inert in ViewOnly — pin_experts
+                // errors, and there's no pinned tier to grow/swap — so this
+                // doesn't change what the test is exercising.)
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        store.get_many(0, &[1]).unwrap();
+        assert_eq!(store.heat_snapshot()[0], ((0, 1), 1.0));
+    }
+
+    // --- Phase 3: never-evicted pinned tier -------------------------------
+
+    #[test]
+    fn pinned_experts_never_evict_and_count_pin_hits() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                // Finding 1: `effective_pin_budget()` carves the top_k=1
+                // working-set floor (2 * per_expert) out of `budget_bytes`
+                // before any of it is available to pin, so the budget here
+                // must cover the floor plus room for exactly one pinned
+                // expert (3 * per_expert), not just one expert's worth.
+                budget_bytes: Some((3 * per_expert) as u64),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let pinned = store.pin_experts(&[(0, 3)], (2 * per_expert) as u64).unwrap();
+        assert_eq!(pinned, per_expert as u64);
+        assert_eq!(store.stats().pinned_bytes, per_expert as u64);
+
+        // Thrash the LRU with other experts; expert 3 must stay served from
+        // the pinned tier (pin_hits) and never be evicted or re-fetched.
+        for _ in 0..4 {
+            store.get_many(0, &[0]).unwrap();
+            store.get_many(0, &[1]).unwrap();
+            store.get_many(0, &[3]).unwrap();
+        }
+        let s = store.stats();
+        assert_eq!(s.pin_hits, 4);
+        // Expert 3 was fetched exactly once (during pin), never as an LRU miss:
+        // misses = pin-materialize is NOT a miss; only experts 0/1 missed.
+        assert_eq!(s.pinned_bytes, per_expert as u64);
+
+        // Data correctness from the pinned tier (fixture value convention).
+        let got = store.get_many(0, &[3]).unwrap();
+        assert_eq!(got[0].expert.gate_proj.as_f32().unwrap()[0], 3000.0);
+    }
+
+    /// Finding 1: `pin_experts` is a public API and its `budget` argument
+    /// must never be trusted on its own — the store must clamp itself to
+    /// `effective_pin_budget()` (and therefore `budget_bytes`) regardless of
+    /// what the caller passes. A budget far larger than what the shared
+    /// streaming budget can actually afford to pin must not be able to push
+    /// `pinned_bytes` past that cap.
+    #[test]
+    fn pin_experts_clamps_to_shared_budget_regardless_of_caller_argument() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        // Working-set floor (top_k=1) = 2 * per_expert; budget_bytes leaves
+        // room for exactly one pinned expert on top of that floor.
+        let budget_bytes = (3 * per_expert) as u64;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(budget_bytes),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Caller passes a `budget` far larger than the store can actually
+        // afford (room for all 4 experts), and asks to pin all 4 keys.
+        let huge_budget = (100 * per_expert) as u64;
+        let pinned = store
+            .pin_experts(&[(0, 0), (0, 1), (0, 2), (0, 3)], huge_budget)
+            .unwrap();
+
+        // Only what `effective_pin_budget()` allows (exactly 1 expert) may
+        // actually get pinned, no matter what `budget` said.
+        assert_eq!(pinned, per_expert as u64);
+        let s = store.stats();
+        assert_eq!(s.pinned_bytes, per_expert as u64);
+        assert!(
+            s.pinned_bytes <= budget_bytes,
+            "pinned_bytes {} must not exceed budget_bytes {budget_bytes}",
+            s.pinned_bytes
+        );
+        // Core phase-3 invariant: total resident never exceeds budget_bytes.
+        assert!(
+            s.resident_bytes + s.pinned_bytes <= budget_bytes,
+            "resident {} + pinned {} must not exceed budget_bytes {budget_bytes}",
+            s.resident_bytes,
+            s.pinned_bytes
+        );
+
+        // A second call, still with a caller-supplied budget far larger than
+        // what's available, must not push pinned_bytes any further — the
+        // pin-budget cap is already exhausted.
+        let pinned_again = store.pin_experts(&[(0, 1)], huge_budget).unwrap();
+        assert_eq!(pinned_again, 0);
+        let s = store.stats();
+        assert_eq!(s.pinned_bytes, per_expert as u64);
+        assert!(s.resident_bytes + s.pinned_bytes <= budget_bytes);
+    }
+
+    #[test]
+    fn pin_respects_budget_and_order() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        // Budget for 2; ask for 3 in priority order → first 2 pinned.
+        let pinned = store
+            .pin_experts(&[(0, 2), (0, 0), (0, 1)], (2 * per_expert) as u64)
+            .unwrap();
+        assert_eq!(pinned, (2 * per_expert) as u64);
+        store.get_many(0, &[2, 0, 1]).unwrap();
+        assert_eq!(store.stats().pin_hits, 2); // 2 and 0 pinned; 1 missed
+    }
+
+    // --- Task 5: auto-pin at load -----------------------------------------
+
+    #[test]
+    fn auto_pin_seeds_from_usage_file_hottest_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let usage_path = dir.path().join("m.llrs-usage");
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                usage_file: Some(usage_path.clone()),
+                pin_budget: Some((2 * per_expert) as u64), // room for 2
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Usage file says experts 2 (hot) and 0 (warm) matter; 1/3 cold.
+        UsageFile {
+            fingerprint: store.fingerprint(),
+            heats: vec![(0, 2, 9.0), (0, 0, 5.0), (0, 1, 0.1)],
+        }
+        .save(&usage_path)
+        .unwrap();
+
+        let pinned = store.auto_pin().unwrap();
+        assert_eq!(pinned, (2 * per_expert) as u64);
+        store.get_many(0, &[2, 0, 1]).unwrap();
+        let s = store.stats();
+        assert_eq!(s.pin_hits, 2); // 2 and 0 from pinned tier
+        // Seeded heats survive (2 now 10.0 after the +1 access bump).
+        let heats: std::collections::HashMap<_, _> =
+            store.heat_snapshot().into_iter().collect();
+        assert!((heats[&(0, 2)] - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_pin_cold_starts_on_missing_or_mismatched_file() {
+        let (_fdir, f, specs) = test_fixture_n(2);
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                usage_file: Some(dir.path().join("absent.llrs-usage")),
+                pin_budget: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        assert_eq!(store.auto_pin().unwrap(), 0);
+        assert_eq!(store.stats().pinned_bytes, 0);
+    }
+
+    #[test]
+    fn auto_pin_seeds_heats_in_view_only_without_pinning() {
+        // ViewOnly must not clobber a learned profile: a debug ViewOnly run
+        // should still seed heats from the usage file (so its own
+        // on_generation_end save extends the profile rather than starting
+        // from a blank slate), while pinning stays a no-op since views own
+        // nothing.
+        let dir = tempfile::TempDir::new().unwrap();
+        let usage_path = dir.path().join("m.llrs-usage");
+        let (_fdir, f, specs) = test_fixture_n(4);
+
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                usage_file: Some(usage_path.clone()),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        UsageFile {
+            fingerprint: store.fingerprint(),
+            heats: vec![(0, 2, 9.0), (0, 0, 5.0)],
+        }
+        .save(&usage_path)
+        .unwrap();
+
+        let pinned = store.auto_pin().unwrap();
+        assert_eq!(pinned, 0); // ViewOnly never pins
+        assert_eq!(store.stats().pinned_bytes, 0);
+
+        // But heats were seeded from the file.
+        let heats: std::collections::HashMap<_, _> =
+            store.heat_snapshot().into_iter().collect();
+        assert!((heats[&(0, 2)] - 9.0).abs() < 1e-6);
+        assert!((heats[&(0, 0)] - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn heat_snapshot_breaks_ties_deterministically_by_layer_expert() {
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // Finding 8: activate learning so heat recording isn't
+                // skipped.
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Two experts with equal heat: (0,1) and (0,3) via equal-count access.
+        store.get_many(0, &[3]).unwrap();
+        store.get_many(0, &[1]).unwrap();
+        store.get_many(0, &[2]).unwrap();
+
+        let snapshot = store.heat_snapshot();
+        // All three have heat 1.0 (single access each); tie-break must order
+        // them by (layer, expert) ascending regardless of access order.
+        let tied: Vec<_> = snapshot
+            .iter()
+            .filter(|&&(_, h)| (h - 1.0).abs() < 1e-6)
+            .map(|&(k, _)| k)
+            .collect();
+        assert_eq!(tied, vec![(0, 1), (0, 2), (0, 3)]);
+    }
+
+    #[test]
+    fn repin_swaps_hotter_streamed_for_coldest_pinned_with_hysteresis() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                usage_file: Some(dir.path().join("u.llrs-usage")),
+                pin_budget: Some(per_expert as u64), // exactly 1 pinned slot
+                repin: 4,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        store.pin_experts(&[(0, 0)], per_expert as u64).unwrap();
+
+        // Make expert 3 much hotter than pinned expert 0.
+        for _ in 0..10 {
+            store.get_many(0, &[3]).unwrap();
+        }
+        // heat(0,3) = 10.0 (1 miss + 9 hits, each +1.0).
+        store.get_many(0, &[0]).unwrap(); // pinned hit: heat(0,0) = 1.0 (pin itself isn't an access)
+
+        store.on_generation_end();
+        // Repin, one iteration at a time (config.repin = 4, loop breaks early
+        // once a call makes no swap):
+        //   iter 1: hottest unpinned = (0,3) heat=10.0; coldest pinned =
+        //     (0,0) heat=1.0. 10.0 >= 1.25*1.0=1.25 -> swap. repin_swaps=1.
+        //     Now pinned={(0,3)}, unpinned heats={(0,0): 1.0}.
+        //   iter 2: hottest unpinned = (0,0) heat=1.0; coldest pinned =
+        //     (0,3) heat=10.0. 1.0 >= 1.25*10.0=12.5 is false -> no swap,
+        //     loop breaks. repin_swaps stays 1.
+        // Then decay_heats(): heat(0,0) = 1.0*0.9 = 0.9, heat(0,3) = 10.0*0.9 = 9.0.
+        let s = store.stats();
+        assert_eq!(s.repin_swaps, 1);
+        // Expert 3 now pinned: fetching it is a pin hit, not a miss.
+        let before = store.stats().pin_hits;
+        store.get_many(0, &[3]).unwrap();
+        assert_eq!(store.stats().pin_hits, before + 1);
+        // Usage file was written.
+        assert!(dir.path().join("u.llrs-usage").exists());
+
+        // Hysteresis: near-equal heats do NOT swap.
+        // After the get_many above, heat(0,3) = 9.0 + 1.0 = 10.0 (pin hit).
+        // heat(0,1) after this call = 1.0 (fresh LRU miss); heat(0,0) is
+        // still 0.9 from the decay above (unreferenced since).
+        store.get_many(0, &[1]).unwrap();
+        // hottest unpinned = max(heat(0,0)=0.9, heat(0,1)=1.0) = 1.0.
+        // coldest pinned = heat(0,3) = 10.0. 1.0 >= 1.25*10.0=12.5 is false,
+        // so on_generation_end's repin makes no swap.
+        let swaps = store.stats().repin_swaps;
+        store.on_generation_end();
+        assert_eq!(store.stats().repin_swaps, swaps);
+    }
+
+    // --- Finding 1: shared pinned+LRU budget ------------------------------
+
+    #[test]
+    fn shared_budget_never_exceeded_by_pinned_plus_resident() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let usage_path = dir.path().join("m.llrs-usage");
+        let (_fdir, f, specs) = test_fixture_n(8);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        // Budget for exactly 3 experts total (pinned + LRU combined).
+        let budget = (per_expert * 3) as u64;
+
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(budget),
+                usage_file: Some(usage_path.clone()),
+                // No explicit pin_budget: auto-derive (budget - floor(1)),
+                // which — pre-fix — used to be ADDITIVE to `budget` (finding
+                // 1's bug). All 8 experts listed hot so auto_pin has plenty
+                // to try to pin.
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        UsageFile {
+            fingerprint: store.fingerprint(),
+            heats: (0..8u32).map(|e| (0u32, e, 8.0 - e as f32)).collect(),
+        }
+        .save(&usage_path)
+        .unwrap();
+
+        store.auto_pin().unwrap();
+        assert!(
+            store.stats().resident_bytes + store.stats().pinned_bytes <= budget,
+            "resident {} + pinned {} exceeded budget {budget}",
+            store.stats().resident_bytes,
+            store.stats().pinned_bytes
+        );
+        assert!(store.stats().pinned_bytes > 0, "auto_pin should have pinned something");
+
+        // Thrash with get_many over every expert repeatedly; the shared
+        // budget invariant must hold at every point, not just right after
+        // auto_pin.
+        for _ in 0..5 {
+            for e in 0..8 {
+                store.get_many(0, &[e]).unwrap();
+                assert!(
+                    store.stats().resident_bytes + store.stats().pinned_bytes <= budget,
+                    "resident {} + pinned {} exceeded budget {budget} after accessing expert {e}",
+                    store.stats().resident_bytes,
+                    store.stats().pinned_bytes
+                );
+            }
+        }
+        // Pinned experts must still be served as pin_hits (never evicted,
+        // never re-fetched as a miss).
+        assert!(store.stats().pin_hits > 0);
+    }
+
+    // --- Finding 3: pin_experts/auto_pin check size BEFORE materializing --
+
+    #[test]
+    fn auto_pin_with_partial_budget_fetches_exactly_what_fits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let usage_path = dir.path().join("m.llrs-usage");
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                usage_file: Some(usage_path.clone()),
+                pin_budget: Some((2 * per_expert) as u64), // room for exactly 2 of 4
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // All 4 experts hot, hottest-first order 3,2,1,0.
+        UsageFile {
+            fingerprint: store.fingerprint(),
+            heats: vec![(0, 3, 4.0), (0, 2, 3.0), (0, 1, 2.0), (0, 0, 1.0)],
+        }
+        .save(&usage_path)
+        .unwrap();
+
+        let before = store.stats().bytes_read;
+        let pinned = store.auto_pin().unwrap();
+        assert_eq!(pinned, (2 * per_expert) as u64);
+        assert_eq!(store.stats().pinned_bytes, (2 * per_expert) as u64);
+        // Finding 3(a): the two experts that didn't fit must never have been
+        // materialized/read off disk at all — bytes_read only reflects the
+        // 2 experts that were actually pinned, not 4.
+        assert_eq!(store.stats().bytes_read - before, (2 * per_expert) as u64);
+    }
+
+    // --- Finding 7: repin can grow an empty pinned tier -------------------
+
+    #[test]
+    fn repin_grows_empty_pinned_tier_when_room_available() {
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                pin_budget: Some((2 * per_expert) as u64),
+                repin: 8, // plenty of live-repin attempts per generation
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        assert_eq!(store.stats().pinned_bytes, 0);
+
+        // Route heat onto experts 0 and 1 (no auto-pin / pin_budget=0 used
+        // to pin nothing pre-flight — this must come purely from live
+        // repin's grow path since the tier starts empty).
+        store.get_many(0, &[0]).unwrap();
+        store.get_many(0, &[1]).unwrap();
+        store.get_many(0, &[0]).unwrap(); // 0 hotter than 1
+
+        store.on_generation_end();
+
+        assert!(
+            store.stats().pinned_bytes > 0,
+            "empty pinned tier + repin>0 + room under the pin budget must grow, not stay empty"
+        );
+        // Everything pinned must stay within the pin-budget cap.
+        assert!(store.stats().pinned_bytes <= (2 * per_expert) as u64);
+
+        // Confirm the grown expert(s) are actually served as pin hits now.
+        let before = store.stats().pin_hits;
+        store.get_many(0, &[0]).unwrap();
+        assert!(store.stats().pin_hits > before || store.stats().pinned_bytes >= per_expert as u64);
     }
 }

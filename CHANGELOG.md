@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - feat(streaming): opt-in --streaming mode streams MoE expert weights from disk (phase 1: CPU + GGUF; LRU cache, budget accounting, bit-identical to resident)
 - SafeTensors expert streaming (BF16, F16, F32 experts with per-expert lazy resolution; reads 2–4× larger than Q4 GGUF, GGUF quants remain recommended for streaming)
 - `--streaming-requant <FORMAT>` flag to re-quantize streamed experts on load (e.g., `q8_0` reduces cache ~4× vs BF16); output is not bit-identical to resident inference. FP8 checkpoints remain unsupported pending `DType::FP8E4M3`.
+- Learning cache: per-expert routing-heat tracking with `<model>.llrs-usage` persistence (auto-invalidates on model change). **Persistence is enabled by default when `--streaming` is used** — pass `--streaming-usage-file off` to disable.
+- `--streaming-pin-budget <SIZE>` for auto-pinning hottest experts; pinning is carved OUT of the shared `--streaming-budget` (not additive to it) — total resident (pinned + LRU) never exceeds the configured budget. Requires `--streaming-cache lru`.
+- `--streaming-repin <N>` for live expert re-ranking: up to N attempts per generation boundary, each either growing the pinned tier (while there's room under the pin budget) or swapping the coldest-pinned expert for a hotter unpinned one once it's full, adapting the pin tier to shifting access patterns after initial warmup. Requires `--streaming-cache lru`.
 
 ### Changed (Breaking)
 
