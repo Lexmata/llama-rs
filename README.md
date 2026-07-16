@@ -159,8 +159,9 @@ Flags:
   the hottest experts from the usage profile (percentage, size, or bytes;
   default: derived from `budget - floor`, kept within the total RAM cap).
   Pinned experts do not count against the LRU `budget_bytes`.
-- `--streaming-repin <N>` — live re-ranking of pinned experts every N
-  inference runs (default: 0, disabled). Allows the pin tier to adapt to
+- `--streaming-repin <N>` — live re-ranking of pinned experts: up to N
+  hottest-unpinned/coldest-pinned swaps considered at every generation
+  boundary (default: 0, disabled). Allows the pin tier to adapt to
   shifting access patterns after initial warmup.
 
 **Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
