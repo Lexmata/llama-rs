@@ -2,14 +2,16 @@
 //! docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md).
 
 mod config;
+mod prefetch;
 mod spec;
 pub(crate) mod store;
 mod usage;
 
 pub use config::{
-    available_ram_bytes, parse_budget, streaming_config_from_flags, CacheMode, RequantMode,
-    StreamingConfig,
+    available_ram_bytes, parse_budget, streaming_config_from_flags, CacheMode, PrefetchMode,
+    RequantMode, StreamingConfig,
 };
+pub(crate) use prefetch::{LoaderPool, Priority, PrefetchRequest};
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;

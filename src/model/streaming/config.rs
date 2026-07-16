@@ -17,6 +17,21 @@ pub enum RequantMode {
     Q8_0,
 }
 
+/// Background prefetch strategy for not-yet-resident experts (phase 4). The
+/// CLI flag and `streaming_config_from_flags` wiring land in a later task —
+/// this enum exists now so the pool/store plumbing can name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefetchMode {
+    /// No background prefetch (current phase-1..3 behavior).
+    #[default]
+    Off,
+    /// Prefetch is deferred until explicitly triggered (task 2+ defines the
+    /// trigger).
+    Deferred,
+    /// Speculative lookahead prefetch based on usage/heat.
+    Lookahead,
+}
+
 /// # Stability
 ///
 /// This API is experimental (spec phase 1 of 9) and may change in breaking
@@ -53,6 +68,9 @@ pub struct StreamingConfig {
     /// How many experts to re-pin per generation step based on updated
     /// usage stats. `0` = off.
     pub repin: usize,
+    /// Background prefetch strategy. `Off` (default) matches phase-1..3
+    /// behavior (no background loader pool).
+    pub prefetch: PrefetchMode,
 }
 
 impl Default for StreamingConfig {
@@ -66,6 +84,7 @@ impl Default for StreamingConfig {
             usage_file: None,
             pin_budget: None,
             repin: 0,
+            prefetch: PrefetchMode::Off,
         }
     }
 }
@@ -147,6 +166,7 @@ pub fn streaming_config_from_flags(
         usage_file,
         pin_budget,
         repin,
+        prefetch: PrefetchMode::Off,
     })
 }
 
