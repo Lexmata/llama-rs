@@ -643,6 +643,158 @@ impl MoeLayer {
         }
     }
 
+    /// Batched MoE forward for streaming prefill.
+    ///
+    /// Processes N single-token hidden states (`[hidden_dim]` each) for one
+    /// layer, fetching the UNION of selected experts across all N tokens
+    /// (deduped) instead of per-token. For the streamed bank the union is
+    /// fetched in budget-sized chunks (spec §2) so the working-set cap is
+    /// never exceeded.
+    ///
+    /// `out[i]` is byte-for-byte identical to `self.forward(hidden_states[i],
+    /// backend)`. The union/chunk only reorders FETCH, never the per-token
+    /// math: for each token we fill a per-position result slot (in selection
+    /// order) as experts arrive, then — after every slot is filled —
+    /// accumulate into the output buffer in position order, exactly as the
+    /// per-token path does (moe.rs:592-597). f32 addition is not associative,
+    /// so preserving this reduction order is what makes the outputs bit-equal
+    /// even when a token's experts span multiple chunks.
+    pub fn forward_batch(
+        &self,
+        hidden_states: &[&Tensor],
+        backend: &dyn Backend,
+    ) -> Result<Vec<Tensor>, crate::backend::BackendError> {
+        let n = hidden_states.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Route every token and clone its single-token input (identical to the
+        // per-token `forward`, which routes each token and, for a [hidden_dim]
+        // input, uses the tensor itself as `token_input`).
+        let mut indices: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut weights: Vec<Vec<f32>> = Vec::with_capacity(n);
+        let mut token_inputs: Vec<Tensor> = Vec::with_capacity(n);
+        let mut hidden_dims: Vec<usize> = Vec::with_capacity(n);
+        for &h in hidden_states {
+            let mut sel = self.router.route(h)?;
+            indices.push(sel.indices.swap_remove(0));
+            weights.push(sel.weights.swap_remove(0));
+            hidden_dims.push(*h.shape().last().unwrap_or(&0));
+            token_inputs.push((*h).clone());
+        }
+
+        // Per-token, per-selected-position result slot (in SELECTION order).
+        // Order of filling is irrelevant — these are indexed writes, not an
+        // accumulation — so chunked/parallel fetch cannot reorder the reduce.
+        let mut results: Vec<Vec<Option<Vec<f32>>>> =
+            indices.iter().map(|idx| vec![None; idx.len()]).collect();
+
+        match &self.experts {
+            ExpertBank::Resident(experts) => {
+                // No fetch/chunking: index in place, fill each slot.
+                for t in 0..n {
+                    for (position, &id) in indices[t].iter().enumerate() {
+                        let out = experts[id].forward(&token_inputs[t], backend)?;
+                        results[t][position] = Some(out.as_f32()?.to_vec());
+                    }
+                }
+            }
+            ExpertBank::Streamed { store, layer_idx, .. } => {
+                // Deduped union of selected ids across all N tokens.
+                let mut seen = std::collections::HashSet::new();
+                let mut union: Vec<usize> = Vec::new();
+                for idx in &indices {
+                    for &id in idx {
+                        if seen.insert(id) {
+                            union.push(id);
+                        }
+                    }
+                }
+
+                // Fetch the union in budget-sized chunks; never hold the whole
+                // union resident (spec §2). Each chunk's experts are applied to
+                // every token/position routing to them, then the chunk's Arcs
+                // are dropped before the next `get_many`.
+                for chunk in store.chunk_union_by_budget(*layer_idx, &union) {
+                    let fetched = store
+                        .get_many(*layer_idx, &chunk)
+                        .map_err(crate::backend::BackendError::Streaming)?;
+                    let chunk_map: std::collections::HashMap<usize, &MoeExpert> = chunk
+                        .iter()
+                        .zip(fetched.iter())
+                        .map(|(&id, cached)| (id, &cached.expert))
+                        .collect();
+
+                    for t in 0..n {
+                        for (position, &id) in indices[t].iter().enumerate() {
+                            if let Some(expert) = chunk_map.get(&id) {
+                                let out = expert.forward(&token_inputs[t], backend)?;
+                                results[t][position] = Some(out.as_f32()?.to_vec());
+                            }
+                        }
+                    }
+                    // `fetched` (and its Arcs) drop here.
+                }
+            }
+        }
+
+        // Reduce per token in position order, then add shared experts —
+        // identical math and order to the per-token path (moe.rs:592-632).
+        let mut outputs = Vec::with_capacity(n);
+        for t in 0..n {
+            let hidden_dim = hidden_dims[t];
+            let mut output_data = vec![0.0f32; hidden_dim];
+
+            for (position, &weight) in weights[t].iter().enumerate() {
+                let expert_data = results[t][position].as_ref().ok_or_else(|| {
+                    crate::backend::BackendError::OperationFailed(format!(
+                        "forward_batch: expert result missing for token {t} position {position} \
+                         (id {}); union fetch should have covered it",
+                        indices[t][position]
+                    ))
+                })?;
+                for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {
+                    *o += weight * e;
+                }
+            }
+
+            // Shared expert contributions (always resident), per token.
+            if !self.shared_experts.is_empty() {
+                let token_h = token_inputs[t].as_f32()?;
+                let gate_scale = if let Some(ref gate_w) = self.shared_expert_gate {
+                    let gw = gate_w.as_f32()?;
+                    let len = hidden_dim.min(gw.len());
+                    let dot = simd::dot_f32(&token_h[..len], &gw[..len]);
+                    1.0 / (1.0 + (-dot).exp())
+                } else {
+                    1.0
+                };
+
+                let shared_results: Vec<Vec<f32>> = self
+                    .shared_experts
+                    .par_iter()
+                    .map(|expert| {
+                        let out = expert
+                            .forward(&token_inputs[t], backend)
+                            .expect("shared expert forward failed");
+                        out.as_f32().unwrap().to_vec()
+                    })
+                    .collect();
+
+                for shared_data in &shared_results {
+                    for (o, &s) in output_data.iter_mut().zip(shared_data.iter()) {
+                        *o += gate_scale * s;
+                    }
+                }
+            }
+
+            outputs.push(Tensor::from_f32(&output_data, vec![hidden_dim])?);
+        }
+
+        Ok(outputs)
+    }
+
     /// Get number of experts
     pub fn num_experts(&self) -> usize {
         self.config.num_experts
@@ -859,6 +1011,149 @@ mod tests {
 
         let output = layer.forward(&input, &backend).unwrap();
         assert_eq!(output.shape(), &[64]);
+    }
+
+    const HIDDEN: usize = 8;
+
+    /// Deterministic resident MoE layer (4 experts, top-2, fixed router +
+    /// expert weights) so `forward` and `forward_batch` produce bit-identical
+    /// output — the equivalence oracle for Task 4.
+    fn test_moe_layer_resident() -> MoeLayer {
+        let inter = 16usize;
+        let config = MoeConfig {
+            num_experts: 4,
+            num_experts_per_token: 2,
+            expert_hidden_dim: inter,
+            num_shared_experts: 0,
+            aux_loss_coef: 0.0,
+            normalize_router_logits: true,
+            renormalize_topk: true,
+        };
+        let mut layer = MoeLayer::new(HIDDEN, config);
+
+        // Router weights: GGML shape [hidden_dim, num_experts], data laid out
+        // expert-major ([e*hidden_dim..]). Deterministic, spread so different
+        // tokens pick different top-2 experts.
+        let router_w: Vec<f32> = (0..4 * HIDDEN)
+            .map(|i| ((i as f32) * 0.37).sin())
+            .collect();
+        layer.router = MoeRouter::from_weight(
+            Tensor::from_f32(&router_w, vec![HIDDEN, 4]).unwrap(),
+            2,
+            true,
+            true,
+        );
+
+        // Distinct deterministic weights per expert.
+        let experts: Vec<MoeExpert> = (0..4)
+            .map(|e| {
+                let gate: Vec<f32> = (0..HIDDEN * inter)
+                    .map(|i| (((e * 31 + i) as f32) * 0.02).cos() * 0.1)
+                    .collect();
+                let up: Vec<f32> = (0..HIDDEN * inter)
+                    .map(|i| (((e * 17 + i) as f32) * 0.015).sin() * 0.1)
+                    .collect();
+                let down: Vec<f32> = (0..inter * HIDDEN)
+                    .map(|i| (((e * 13 + i) as f32) * 0.01).cos() * 0.1)
+                    .collect();
+                MoeExpert {
+                    gate_proj: Tensor::from_f32(&gate, vec![HIDDEN, inter]).unwrap(),
+                    up_proj: Tensor::from_f32(&up, vec![HIDDEN, inter]).unwrap(),
+                    down_proj: Tensor::from_f32(&down, vec![inter, HIDDEN]).unwrap(),
+                    use_gelu: false,
+                }
+            })
+            .collect();
+        layer.experts = ExpertBank::Resident(experts);
+        layer
+    }
+
+    #[test]
+    fn forward_batch_equals_per_token_forward() {
+        let layer = test_moe_layer_resident();
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let h: Vec<Tensor> = (0..3)
+            .map(|i| {
+                Tensor::from_f32(
+                    &(0..HIDDEN)
+                        .map(|j| ((i * 7 + j) as f32).sin())
+                        .collect::<Vec<_>>(),
+                    vec![HIDDEN],
+                )
+                .unwrap()
+            })
+            .collect();
+        let refs: Vec<&Tensor> = h.iter().collect();
+
+        let per_token: Vec<Tensor> = h.iter().map(|x| layer.forward(x, &backend).unwrap()).collect();
+        let batched = layer.forward_batch(&refs, &backend).unwrap();
+
+        assert_eq!(batched.len(), 3);
+        for (b, p) in batched.iter().zip(per_token.iter()) {
+            assert_eq!(
+                b.as_f32().unwrap(),
+                p.as_f32().unwrap(),
+                "batched must equal per-token exactly"
+            );
+        }
+    }
+
+    /// Streamed cross-chunk accumulation-order proof: an Lru store with a
+    /// budget that holds only ONE expert forces `forward_batch` to fetch the
+    /// two-expert union in two separate `get_many` chunks. Because both
+    /// experts of a token then land in different chunks, this exercises the
+    /// slot-fill-then-reduce structure that keeps the per-token reduction
+    /// order identical to `forward`. Both sides go through the SAME streamed
+    /// store, so any requant applies to both and only reduction order is under
+    /// test.
+    #[test]
+    fn forward_batch_streamed_cross_chunk_equals_per_token() {
+        use crate::model::streaming::{
+            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture();
+        let backend = crate::backend::cpu::CpuBackend::new();
+
+        // Each expert on disk = gate+up+down = 3 * (4*8 f32) = 384 bytes.
+        // Budget 400 holds one expert but not two -> union {0,1} chunks to
+        // [[0],[1]].
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(400),
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        let mut layer = test_moe_layer_fixture();
+        layer.experts = ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: specs.len(),
+        };
+
+        let h: Vec<Tensor> = [
+            [0.5f32, -1.0, 2.0, 0.25],
+            [1.5, 0.5, -0.5, 2.0],
+            [-2.0, 1.0, 0.75, -0.5],
+        ]
+        .iter()
+        .map(|v| Tensor::from_f32(v, vec![4]).unwrap())
+        .collect();
+        let refs: Vec<&Tensor> = h.iter().collect();
+
+        let per_token: Vec<Tensor> = h.iter().map(|x| layer.forward(x, &backend).unwrap()).collect();
+        let batched = layer.forward_batch(&refs, &backend).unwrap();
+
+        assert_eq!(batched.len(), 3);
+        for (b, p) in batched.iter().zip(per_token.iter()) {
+            assert_eq!(b.data(), p.data(), "streamed batched must equal per-token exactly");
+        }
     }
 
     fn test_moe_layer_fixture() -> MoeLayer {

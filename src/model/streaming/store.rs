@@ -501,6 +501,17 @@ impl ExpertStore {
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
         self.inner.get_many(layer_idx, expert_ids)
     }
+
+    /// Partition `ids` (the routed union for `layer_idx`) into groups whose
+    /// combined on-disk expert bytes each fit within the streaming
+    /// `budget_bytes`, so no single `get_many` call holds more than the
+    /// working-set budget resident at once (spec §2 — batched prefill must
+    /// never materialize the whole union). When there is no budget (ViewOnly
+    /// / unbounded), the whole union is one group. `ids` order is preserved;
+    /// a lone expert larger than the entire budget still gets its own group.
+    pub(crate) fn chunk_union_by_budget(&self, layer_idx: usize, ids: &[usize]) -> Vec<Vec<usize>> {
+        self.inner.chunk_union_by_budget(layer_idx, ids)
+    }
 }
 
 impl ExpertStoreInner {
@@ -796,6 +807,39 @@ impl ExpertStoreInner {
             cache.evict_to_budget(b);
         }
         true
+    }
+
+    /// See `ExpertStore::chunk_union_by_budget`.
+    fn chunk_union_by_budget(&self, layer_idx: usize, ids: &[usize]) -> Vec<Vec<usize>> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let Some(budget) = self.config.budget_bytes else {
+            return vec![ids.to_vec()];
+        };
+        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+        let Some(specs) = layers.get(&layer_idx) else {
+            return vec![ids.to_vec()];
+        };
+        let mut chunks: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut cur_bytes: u64 = 0;
+        for &id in ids {
+            let sz = specs
+                .get(id)
+                .map(|s| (s.gate.len + s.up.len + s.down.len) as u64)
+                .unwrap_or(0);
+            if !cur.is_empty() && cur_bytes.saturating_add(sz) > budget {
+                chunks.push(std::mem::take(&mut cur));
+                cur_bytes = 0;
+            }
+            cur.push(id);
+            cur_bytes = cur_bytes.saturating_add(sz);
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+        chunks
     }
 
     /// Shared working-set floor computation (spec §6, extracted for reuse by
