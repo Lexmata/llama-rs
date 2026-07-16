@@ -157,12 +157,20 @@ Flags:
   Auto-invalidates on model structural change.
 - `--streaming-pin-budget <SIZE>` — expert memory budget for auto-pinning
   the hottest experts from the usage profile (percentage, size, or bytes;
-  default: derived from `budget - floor`, kept within the total RAM cap).
-  Pinned experts do not count against the LRU `budget_bytes`.
+  default: `budget - floor`). Pinning is carved OUT of the shared
+  `--streaming-budget`, not additive to it: total resident memory (pinned +
+  LRU combined) never exceeds `--streaming-budget`. An explicit value larger
+  than `budget - floor` is clamped down to that ceiling rather than
+  rejected, so the LRU tier always keeps at least its working-set floor.
+  Requires `--streaming-cache lru` (an explicit non-zero pin budget under
+  `--streaming-cache off` is a config error).
 - `--streaming-repin <N>` — live re-ranking of pinned experts: up to N
-  hottest-unpinned/coldest-pinned swaps considered at every generation
-  boundary (default: 0, disabled). Allows the pin tier to adapt to
-  shifting access patterns after initial warmup.
+  attempts per generation boundary (default: 0, disabled), each either
+  growing the pinned tier (pinning a hot unpinned expert directly, while
+  there's still room under the pin budget) or swapping the coldest-pinned
+  expert for a hotter unpinned one once the tier is full. Allows the pin
+  tier to adapt to shifting access patterns after initial warmup. Also
+  requires `--streaming-cache lru`.
 
 **Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
 2–4× larger per read than quantized GGUF experts (e.g., Q4_K_M); GGUF
