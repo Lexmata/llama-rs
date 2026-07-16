@@ -749,11 +749,25 @@ pub fn greedy_run_with_store(
     let store = loader.expert_store();
     let model = loader.build_model().unwrap();
 
+    finish_greedy_run_with_store(store, &model, prompt, n)
+}
+
+/// Shared tail of `greedy_run_with_store`/`greedy_run_with_store_safetensors_llama`
+/// (simplify: was duplicated verbatim in both): auto-pin, greedy-decode,
+/// `on_generation_end`, snapshot stats. The two callers differ only in how
+/// the loader/model get built (GGUF `ModelLoader` vs. SafeTensors +
+/// `build_llama_model`).
+fn finish_greedy_run_with_store<M: llama_rs::model::Model + ?Sized>(
+    store: Option<std::sync::Arc<llama_rs::model::streaming::ExpertStore>>,
+    model: &M,
+    prompt: &[u32],
+    n: usize,
+) -> (Vec<u8>, llama_rs::model::streaming::StoreStats) {
     if let Some(store) = &store {
         let _ = store.auto_pin();
     }
 
-    let bytes = greedy_tokens_bytes_from_model(&model, prompt, n);
+    let bytes = greedy_tokens_bytes_from_model(model, prompt, n);
 
     if let Some(store) = &store {
         store.on_generation_end();
@@ -786,18 +800,7 @@ pub fn greedy_run_with_store_safetensors_llama(
         loader.expert_store();
     let model = build_llama_model(&loader).unwrap();
 
-    if let Some(store) = &store {
-        let _ = store.auto_pin();
-    }
-
-    let bytes = greedy_tokens_bytes_from_model(&model, prompt, n);
-
-    if let Some(store) = &store {
-        store.on_generation_end();
-    }
-
-    let stats = store.map(|s| s.stats()).unwrap_or_default();
-    (bytes, stats)
+    finish_greedy_run_with_store(store, &model, prompt, n)
 }
 
 // ---------------------------------------------------------------------

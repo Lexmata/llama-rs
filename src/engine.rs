@@ -380,6 +380,23 @@ pub struct Engine {
     expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
 }
 
+/// Auto-pin hottest experts from the usage file, now that the store's
+/// layers are registered and the budget floor has been validated. Advisory
+/// — `auto_pin` never fails load; it only warns. Shared by the GGUF/MLA and
+/// SafeTensors load paths in `Engine::load`, which used to duplicate this
+/// block verbatim (simplify).
+fn auto_pin_store(store: &Option<Arc<crate::model::streaming::ExpertStore>>) {
+    if let Some(store) = store {
+        let pinned = store.auto_pin().unwrap_or_else(|e| {
+            eprintln!("warning: streaming: auto_pin failed: {e}");
+            0
+        });
+        if pinned > 0 {
+            eprintln!("Streaming: auto-pinned {pinned} bytes from usage file");
+        }
+    }
+}
+
 impl Engine {
     /// Load a model and create an inference engine.
     ///
@@ -500,17 +517,8 @@ impl Engine {
 
         // Auto-pin hottest experts from the usage file, now that the store's
         // layers are registered and the budget floor has been validated
-        // (inside `build_model`/`build_deepseek_model` above). Advisory —
-        // `auto_pin` never fails load; it only warns.
-        if let Some(store) = &expert_store {
-            let pinned = store.auto_pin().unwrap_or_else(|e| {
-                eprintln!("warning: streaming: auto_pin failed: {e}");
-                0
-            });
-            if pinned > 0 {
-                eprintln!("Streaming: auto-pinned {pinned} bytes from usage file");
-            }
-        }
+        // (inside `build_model`/`build_deepseek_model` above).
+        auto_pin_store(&expert_store);
 
         // Detect chat template
         let chat_template = ChatTemplate::detect(&gguf);
@@ -690,16 +698,7 @@ impl Engine {
         // Auto-pin hottest experts from the usage file, now that the store's
         // layers are registered and the budget floor has been validated
         // above (or inside `build_deepseek_model` for MLA architectures).
-        // Advisory — `auto_pin` never fails load; it only warns.
-        if let Some(store) = &expert_store {
-            let pinned = store.auto_pin().unwrap_or_else(|e| {
-                eprintln!("warning: streaming: auto_pin failed: {e}");
-                0
-            });
-            if pinned > 0 {
-                eprintln!("Streaming: auto-pinned {pinned} bytes from usage file");
-            }
-        }
+        auto_pin_store(&expert_store);
 
         // Detect chat template from tokenizer_config.json, then fall back
         // to model-type heuristic.
