@@ -14,6 +14,9 @@ use crate::tensor::{DType, Tensor, TensorStorage};
 use super::config::{CacheMode, RequantMode, StreamingConfig};
 use super::spec::{ExpertSpec, TensorSpec};
 
+/// Decay factor for expert routing heat over time (phase 3: learning cache).
+pub(crate) const HEAT_DECAY: f32 = 0.9;
+
 /// Set once the first tensor is skipped by `--streaming-requant` (dtype not
 /// BF16/F16, or numel not 32-aligned) so the fallback warning prints at most
 /// once per process rather than once per skipped tensor.
@@ -172,6 +175,9 @@ struct CacheState {
     /// stay counted in `resident_bytes` until the last external Arc drops.
     evicted_pending: Vec<Arc<CachedExpert>>,
     stats: StoreStats,
+    /// Per-expert routing heat: (layer_idx, expert_id) -> accumulated heat.
+    /// Bumped +1.0 on every routed access (hits, misses, ViewOnly fetches).
+    heats: HashMap<(usize, usize), f32>,
 }
 
 impl CacheState {
@@ -273,6 +279,25 @@ impl ExpertStore {
         cache.stats
     }
 
+    /// Snapshot of expert routing heat, sorted hottest-first. Heat accumulates
+    /// +1.0 per routed access (hits, misses, ViewOnly fetches) and decays
+    /// via `decay_heats()` (phase 3: learning cache).
+    pub fn heat_snapshot(&self) -> Vec<((usize, usize), f32)> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut heats: Vec<_> = cache.heats.iter().map(|(k, v)| (*k, *v)).collect();
+        heats.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        heats
+    }
+
+    /// Multiply all expert heats by `HEAT_DECAY` and prune entries below `1e-3`.
+    pub fn decay_heats(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        for heat in cache.heats.values_mut() {
+            *heat *= HEAT_DECAY;
+        }
+        cache.heats.retain(|_, heat| *heat >= 1e-3);
+    }
+
     /// Spec §6: fail fast at load if the budget can't hold the largest
     /// single-layer working set. Floor = top_k × largest expert × 2
     /// (headroom absorbs the in-flight-reference transient).
@@ -352,6 +377,8 @@ impl ExpertStore {
                 let spec = &specs[e];
                 cache.stats.misses += 1;
                 cache.stats.bytes_read += (spec.gate.len + spec.up.len + spec.down.len) as u64;
+                let key = (layer_idx, e);
+                *cache.heats.entry(key).or_insert(0.0) += 1.0;
             }
             return Ok(materialized);
         }
@@ -385,6 +412,7 @@ impl ExpertStore {
                 if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
                     cache.stats.hits += 1;
                     cache.touch(key);
+                    *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     results[i] = Some(entry);
                 } else if !miss_keys.contains(&key) {
                     miss_keys.push(key);
@@ -446,6 +474,7 @@ impl ExpertStore {
                     // keep it, count our fetch as a hit, don't double-account.
                     cache.stats.hits += 1;
                     cache.touch(key);
+                    *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     for (i, &e) in expert_ids.iter().enumerate() {
                         if (layer_idx, e) == key {
                             results[i] = Some(Arc::clone(&existing));
@@ -463,6 +492,7 @@ impl ExpertStore {
                     let disk_bytes = specs[e].gate.len + specs[e].up.len + specs[e].down.len;
                     cache.stats.bytes_read += disk_bytes as u64;
                     cache.stats.resident_bytes += entry.bytes as u64;
+                    *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     cache.clock += 1;
                     let stamp = cache.clock;
                     cache.entries.insert(
@@ -1260,5 +1290,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- Phase 3: Learning cache (per-expert routing heat) ----------------
+
+    #[test]
+    fn heats_record_per_routed_access_and_decay() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        store.get_many(0, &[0, 1]).unwrap(); // both +1.0
+        store.get_many(0, &[0]).unwrap(); // expert 0 → 2.0 (hit still counts)
+        let heats: std::collections::HashMap<_, _> =
+            store.heat_snapshot().into_iter().collect();
+        assert_eq!(heats[&(0, 0)], 2.0);
+        assert_eq!(heats[&(0, 1)], 1.0);
+        // Hottest-first ordering
+        assert_eq!(store.heat_snapshot()[0].0, (0, 0));
+
+        store.decay_heats();
+        let heats: std::collections::HashMap<_, _> =
+            store.heat_snapshot().into_iter().collect();
+        assert!((heats[&(0, 0)] - 1.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn heats_record_in_view_only_mode_too() {
+        let (_dir, f, specs) = test_fixture_n(2);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        store.get_many(0, &[1]).unwrap();
+        assert_eq!(store.heat_snapshot()[0], ((0, 1), 1.0));
     }
 }
