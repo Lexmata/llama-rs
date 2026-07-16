@@ -103,6 +103,7 @@ pub fn streaming_config_from_flags(
     usage_file: Option<&str>,
     pin_budget: Option<&str>,
     repin: usize,
+    prefetch: &str,
     available_ram: u64,
 ) -> Result<StreamingConfig, String> {
     let cache_mode = match cache {
@@ -157,6 +158,16 @@ pub fn streaming_config_from_flags(
             "pinning/repin require the LRU cache (drop --streaming-cache off)".to_string(),
         );
     }
+    let prefetch_mode = match prefetch {
+        "off" => PrefetchMode::Off,
+        "deferred" => PrefetchMode::Deferred,
+        "lookahead" => PrefetchMode::Lookahead,
+        other => {
+            return Err(format!(
+                "invalid --streaming-prefetch value: {other:?} (expected \"off\", \"deferred\", or \"lookahead\")"
+            ));
+        }
+    };
     Ok(StreamingConfig {
         enabled: streaming,
         budget_bytes,
@@ -166,7 +177,7 @@ pub fn streaming_config_from_flags(
         usage_file,
         pin_budget,
         repin,
-        prefetch: PrefetchMode::Off,
+        prefetch: prefetch_mode,
     })
 }
 
@@ -295,6 +306,7 @@ mod tests {
             None,
             None,
             0,
+            "off",
             1000,
         )
         .unwrap();
@@ -303,19 +315,19 @@ mod tests {
         assert_eq!(c.io_threads, 4);
         assert_eq!(c.cache, CacheMode::ViewOnly);
         let d =
-            streaming_config_from_flags(false, None, 8, "lru", None, None, None, 0, 1000)
+            streaming_config_from_flags(false, None, 8, "lru", None, None, None, 0, "off", 1000)
                 .unwrap();
         assert!(!d.enabled);
         assert_eq!(d.budget_bytes, None);
         assert!(
-            streaming_config_from_flags(true, None, 8, "bogus", None, None, None, 0, 1000)
+            streaming_config_from_flags(true, None, 8, "bogus", None, None, None, 0, "off", 1000)
                 .is_err()
         );
     }
 
     #[test]
     fn default_budget_resolves_to_half_available_ram() {
-        let c = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, 1000)
+        let c = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, "off", 1000)
             .unwrap();
         assert_eq!(c.budget_bytes, Some(500));
     }
@@ -331,6 +343,7 @@ mod tests {
             None,
             None,
             0,
+            "off",
             1000,
         )
         .unwrap();
@@ -344,10 +357,11 @@ mod tests {
             None,
             None,
             0,
+            "off",
             1000
         )
         .is_err());
-        let d = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, 1000)
+        let d = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, "off", 1000)
             .unwrap();
         assert_eq!(d.requant, None);
     }
@@ -363,6 +377,7 @@ mod tests {
             Some("/tmp/x.usage"),
             Some("1G"),
             4,
+            "off",
             1000,
         )
         .unwrap();
@@ -382,6 +397,7 @@ mod tests {
             Some("off"),
             None,
             0,
+            "off",
             1000,
         )
         .unwrap();
@@ -402,19 +418,20 @@ mod tests {
             None,
             Some("24G"),
             0,
+            "off",
             1000,
         )
         .unwrap_err();
         assert!(err.contains("pinning/repin"), "err was: {err}");
 
-        let err = streaming_config_from_flags(true, None, 8, "off", None, None, None, 8, 1000)
+        let err = streaming_config_from_flags(true, None, 8, "off", None, None, None, 8, "off", 1000)
             .unwrap_err();
         assert!(err.contains("pinning/repin"), "err was: {err}");
 
         // An explicit pin_budget of exactly 0 is equivalent to "pinning
         // disabled" and must NOT be rejected.
         assert!(
-            streaming_config_from_flags(true, None, 8, "off", None, None, Some("0"), 0, 1000)
+            streaming_config_from_flags(true, None, 8, "off", None, None, Some("0"), 0, "off", 1000)
                 .is_ok()
         );
     }
@@ -425,10 +442,26 @@ mod tests {
         // must stay a silent no-op — only EXPLICIT pin_budget/repin intent
         // is rejected. persistence-on-by-default under ViewOnly should
         // still just record+persist heats without pinning.
-        let c = streaming_config_from_flags(true, None, 8, "off", None, None, None, 0, 1000)
+        let c = streaming_config_from_flags(true, None, 8, "off", None, None, None, 0, "off", 1000)
             .unwrap();
         assert_eq!(c.pin_budget, None);
         assert_eq!(c.cache, CacheMode::ViewOnly);
+    }
+
+    #[test]
+    fn prefetch_flag_parses() {
+        let c = streaming_config_from_flags(
+            true, None, 8, "lru", None, None, None, 0, "lookahead", 1000,
+        )
+        .unwrap();
+        assert_eq!(c.prefetch, PrefetchMode::Lookahead);
+        let d = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, "off", 1000)
+            .unwrap();
+        assert_eq!(d.prefetch, PrefetchMode::Off);
+        assert!(streaming_config_from_flags(
+            true, None, 8, "lru", None, None, None, 0, "bogus", 1000
+        )
+        .is_err());
     }
 
     #[test]
