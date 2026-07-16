@@ -548,14 +548,17 @@ impl ExpertStore {
     /// usage file from a different checkpoint/config is being ignored.
     ///
     /// Advisory throughout: `ViewOnly` mode or an effective pin budget of 0
-    /// is a silent no-op (`Ok(0)`); any internal error while pinning (e.g. a
+    /// is a silent no-op for PINNING (`Ok(0)`, no bytes ever pinned since
+    /// views own nothing) — but heat seeding below still runs in ViewOnly,
+    /// since seeding is mode-independent and only pinning requires the LRU
+    /// tier. This keeps a debug ViewOnly run additive to a learned profile
+    /// (it extends the heats and its own `on_generation_end` save carries
+    /// them forward) instead of clobbering a multi-run LRU-learned profile
+    /// with single-run data. Any internal error while pinning (e.g. a
     /// corrupt on-disk expert spec) is warned and folded into `Ok(bytes
     /// pinned so far)` rather than propagated — a failed auto-pin must never
     /// abort model load.
     pub fn auto_pin(&self) -> Result<u64, String> {
-        if self.config.cache == CacheMode::ViewOnly {
-            return Ok(0);
-        }
         let Some(path) = self.config.usage_file.as_ref() else {
             return Ok(0);
         };
@@ -577,7 +580,8 @@ impl ExpertStore {
 
         // Seed heats from the loaded file (all entries, not just the ones
         // that end up pinned below) so decay/repin picks up where the prior
-        // run left off.
+        // run left off. Mode-independent: even ViewOnly seeds heats so its
+        // `on_generation_end` save extends rather than clobbers the profile.
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             for &(layer, expert, heat) in &usage.heats {
@@ -585,6 +589,11 @@ impl ExpertStore {
                     .heats
                     .insert((layer as usize, expert as usize), heat);
             }
+        }
+
+        // Pinning requires the LRU tier — ViewOnly views own nothing to pin.
+        if self.config.cache == CacheMode::ViewOnly {
+            return Ok(0);
         }
 
         // Effective pin budget: explicit config wins; otherwise auto-derive
@@ -1912,6 +1921,46 @@ mod tests {
         store.register_layer(0, specs);
         assert_eq!(store.auto_pin().unwrap(), 0);
         assert_eq!(store.stats().pinned_bytes, 0);
+    }
+
+    #[test]
+    fn auto_pin_seeds_heats_in_view_only_without_pinning() {
+        // ViewOnly must not clobber a learned profile: a debug ViewOnly run
+        // should still seed heats from the usage file (so its own
+        // on_generation_end save extends the profile rather than starting
+        // from a blank slate), while pinning stays a no-op since views own
+        // nothing.
+        let dir = tempfile::TempDir::new().unwrap();
+        let usage_path = dir.path().join("m.llrs-usage");
+        let (_fdir, f, specs) = test_fixture_n(4);
+
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                usage_file: Some(usage_path.clone()),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        UsageFile {
+            fingerprint: store.fingerprint(),
+            heats: vec![(0, 2, 9.0), (0, 0, 5.0)],
+        }
+        .save(&usage_path)
+        .unwrap();
+
+        let pinned = store.auto_pin().unwrap();
+        assert_eq!(pinned, 0); // ViewOnly never pins
+        assert_eq!(store.stats().pinned_bytes, 0);
+
+        // But heats were seeded from the file.
+        let heats: std::collections::HashMap<_, _> =
+            store.heat_snapshot().into_iter().collect();
+        assert!((heats[&(0, 2)] - 9.0).abs() < 1e-6);
+        assert!((heats[&(0, 0)] - 5.0).abs() < 1e-6);
     }
 
     #[test]
