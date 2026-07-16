@@ -1786,7 +1786,15 @@ impl TransformerLayer {
     /// disk. The batched attention/FFN split only pays off when experts are
     /// streamed (union-fetch amortizes disk I/O); resident MoE takes the
     /// per-token path.
+    ///
+    /// The batched path (`forward_attention` + `forward_ffn_batch`) implements
+    /// ONLY the serial-residual composition of `forward`; it does not reproduce
+    /// the parallel-residual branch. Returning `false` for a parallel-residual
+    /// layer keeps such a layer on the safe default per-token `forward` path.
     pub fn is_streamed_moe(&self) -> bool {
+        if self.use_parallel_residual {
+            return false;
+        }
         match &self.ffn_layer {
             FfnLayer::Moe(m) => m.experts.is_streamed(),
             FfnLayer::DeepSeekMoe(m) => m.routed_experts.is_streamed(),

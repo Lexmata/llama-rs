@@ -56,7 +56,7 @@ pub use hf_config::{HfConfig, RopeScalingConfig};
 pub use kv_quantized::{KVCacheFormat, QuantizedKVCache};
 pub use kv_turboquant::TurboQuantKVCache;
 pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
-pub use llama::LlamaModel;
+pub use llama::{BATCHED_PREFILL_LAYER_COUNT, LlamaModel};
 pub use loader::{ModelLoader, ModelSource, build_llama_model, load_llama_model};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};

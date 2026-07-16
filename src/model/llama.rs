@@ -19,6 +19,17 @@ use super::error::{ModelError, ModelResult};
 use super::layers::{Linear, NormLayer, TransformerLayer};
 use super::{Architecture, InferenceContext, Model};
 
+/// Diagnostic counter: number of times the batched streamed-MoE prefill branch
+/// in [`LlamaModel::forward`] was taken (incremented once per streamed-MoE
+/// layer during a multi-token prefill). Used by the streaming test oracles to
+/// prove the batched path actually engages for streamed multi-token prefill and
+/// stays dormant for single-token decode / resident models. A single relaxed
+/// atomic add per streamed layer during an already-expensive union-fetch is
+/// negligible.
+#[doc(hidden)]
+pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// LLaMA model implementation
 pub struct LlamaModel {
     /// Model configuration
@@ -489,34 +500,104 @@ impl Model for LlamaModel {
         let total_pl_dim = n_epl * n_layers;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            for (token_offset, hidden) in hiddens.iter_mut().enumerate() {
-                let current_pos = ctx.position + token_offset;
-                let recurrent_state = ctx
-                    .recurrent_state
-                    .as_mut()
-                    .and_then(|rs| rs.states[layer_idx].as_mut());
-
-                // Extract per-layer input slice for this token + layer
-                let pl_slice = plie_inputs.as_ref().map(|all| {
-                    let token_base = token_offset * total_pl_dim;
-                    let layer_base = token_base + layer_idx * n_epl;
-                    &all[layer_base..layer_base + n_epl]
-                });
+            if hiddens.len() > 1 && layer.is_streamed_moe() {
+                // BATCHED-PREFILL branch: multi-token prefill of a streamed-MoE
+                // layer. Run attention per token (genuinely sequential — it
+                // mutates the KV cache at `current_pos` and later tokens read
+                // earlier tokens' KV), collecting each token's post-attention
+                // residual state, then run ONE `forward_ffn_batch` for the whole
+                // layer (union-fetch / chunked expert bank) instead of a
+                // per-token MoE fetch. Byte-identical to the per-token path:
+                // (a) attention order per token is preserved, so each token sees
+                // the exact same KV-cache state; (b) the FFN half never touches
+                // the KV cache and depends only on that token's own
+                // post-attention state; (c) `forward_ffn_batch` is proven
+                // byte-identical to per-token `forward` (Task 6). `is_streamed_moe`
+                // is false for recurrent (Identity-FFN) and parallel-residual
+                // layers, so those never reach here.
+                #[cfg(any(test, debug_assertions))]
+                BATCHED_PREFILL_LAYER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                 let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
                 let skip_kv = kv_slot != layer_idx;
-                *hidden = layer.forward(
-                    hidden,
-                    &mut ctx.kv_cache.k_cache[kv_slot],
-                    &mut ctx.kv_cache.v_cache[kv_slot],
-                    current_pos,
-                    self.config.rope_config.freq_base,
-                    self.config.rope_config.freq_scale,
-                    backend,
-                    recurrent_state,
-                    pl_slice,
-                    skip_kv,
-                )?;
+
+                // Collect owned post-attention states in token order.
+                let mut post_attn: Vec<Tensor> = Vec::with_capacity(hiddens.len());
+                for (token_offset, hidden) in hiddens.iter().enumerate() {
+                    let current_pos = ctx.position + token_offset;
+                    let recurrent_state = ctx
+                        .recurrent_state
+                        .as_mut()
+                        .and_then(|rs| rs.states[layer_idx].as_mut());
+                    // A streamed-MoE layer is never recurrent (its attention is
+                    // FullAttention and its FFN is a streamed MoE), so it must
+                    // never carry recurrent state into the batched path.
+                    debug_assert!(
+                        recurrent_state.is_none(),
+                        "streamed-MoE layer must not be recurrent"
+                    );
+                    let h = layer.forward_attention(
+                        hidden,
+                        &mut ctx.kv_cache.k_cache[kv_slot],
+                        &mut ctx.kv_cache.v_cache[kv_slot],
+                        current_pos,
+                        self.config.rope_config.freq_base,
+                        self.config.rope_config.freq_scale,
+                        backend,
+                        recurrent_state,
+                        skip_kv,
+                    )?;
+                    post_attn.push(h);
+                }
+
+                // Per-token PLIE slices (same computation as the default path).
+                let pl_slices: Vec<Option<&[f32]>> = (0..hiddens.len())
+                    .map(|token_offset| {
+                        plie_inputs.as_ref().map(|all| {
+                            let token_base = token_offset * total_pl_dim;
+                            let layer_base = token_base + layer_idx * n_epl;
+                            &all[layer_base..layer_base + n_epl]
+                        })
+                    })
+                    .collect();
+
+                // ONE batched FFN call across all tokens' post-attention states.
+                let post_attn_refs: Vec<&Tensor> = post_attn.iter().collect();
+                let outs = layer.forward_ffn_batch(&post_attn_refs, &pl_slices, backend)?;
+
+                for (i, out) in outs.into_iter().enumerate() {
+                    hiddens[i] = out;
+                }
+            } else {
+                for (token_offset, hidden) in hiddens.iter_mut().enumerate() {
+                    let current_pos = ctx.position + token_offset;
+                    let recurrent_state = ctx
+                        .recurrent_state
+                        .as_mut()
+                        .and_then(|rs| rs.states[layer_idx].as_mut());
+
+                    // Extract per-layer input slice for this token + layer
+                    let pl_slice = plie_inputs.as_ref().map(|all| {
+                        let token_base = token_offset * total_pl_dim;
+                        let layer_base = token_base + layer_idx * n_epl;
+                        &all[layer_base..layer_base + n_epl]
+                    });
+
+                    let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
+                    let skip_kv = kv_slot != layer_idx;
+                    *hidden = layer.forward(
+                        hidden,
+                        &mut ctx.kv_cache.k_cache[kv_slot],
+                        &mut ctx.kv_cache.v_cache[kv_slot],
+                        current_pos,
+                        self.config.rope_config.freq_base,
+                        self.config.rope_config.freq_scale,
+                        backend,
+                        recurrent_state,
+                        pl_slice,
+                        skip_kv,
+                    )?;
+                }
             }
 
             if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
