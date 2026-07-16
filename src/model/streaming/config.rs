@@ -40,9 +40,15 @@ pub struct StreamingConfig {
     /// after resolving the model path, since this struct alone doesn't know
     /// it.
     pub usage_file: Option<std::path::PathBuf>,
-    /// RAM budget for pinning "hot" experts predicted from the usage file.
-    /// `None` = auto-derive at the engine level; `Some(0)` = pinning
-    /// disabled.
+    /// Cap on how much of the shared `budget_bytes` streaming budget may be
+    /// occupied by the never-evicted pinned tier — pinning is carved OUT of
+    /// the streaming budget, NOT additive to it: total resident (pinned +
+    /// LRU) never exceeds `budget_bytes` (see
+    /// `ExpertStore::effective_pin_budget`/`evict_to_budget`). `None` =
+    /// auto-derive as `budget_bytes - working_set_floor`; `Some(0)` =
+    /// pinning disabled. An explicit value larger than `budget_bytes -
+    /// working_set_floor` is clamped down to that ceiling (can't starve the
+    /// LRU tier below its working-set floor) rather than rejected.
     pub pin_budget: Option<u64>,
     /// How many experts to re-pin per generation step based on updated
     /// usage stats. `0` = off.
@@ -116,6 +122,22 @@ pub fn streaming_config_from_flags(
         Some(b) => Some(parse_budget(b, available_ram)?),
         None => None,
     };
+    // Finding 6: pinning/repin require the LRU cache — `ExpertStore` already
+    // errors on an explicit `pin_experts` call in ViewOnly mode, but
+    // `auto_pin`/`repin_one` silently no-op instead, so
+    // `--streaming-cache off --streaming-pin-budget 24G --streaming-repin 8`
+    // looked like it should hold experts resident but did nothing. Reject
+    // that combination up front, at config-build time, rather than let it
+    // silently do nothing at runtime. Only EXPLICIT intent triggers this —
+    // the auto-derived (unset) `pin_budget` under ViewOnly must stay a silent
+    // no-op, since persistence-on-by-default under ViewOnly should still
+    // just record+persist heats without pinning (see `auto_pin`'s doc
+    // comment).
+    if cache_mode == CacheMode::ViewOnly && (pin_budget.is_some_and(|b| b > 0) || repin > 0) {
+        return Err(
+            "pinning/repin require the LRU cache (drop --streaming-cache off)".to_string(),
+        );
+    }
     Ok(StreamingConfig {
         enabled: streaming,
         budget_bytes,
@@ -345,6 +367,48 @@ mod tests {
         .unwrap();
         assert_eq!(off.usage_file, None);
         assert_eq!(off.pin_budget, None);
+    }
+
+    #[test]
+    fn viewonly_rejects_explicit_pin_budget_or_repin() {
+        // Finding 6: `--streaming-cache off` with an explicit pin/repin
+        // intent must be a config-time error, not a silent no-op.
+        let err = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "off",
+            None,
+            None,
+            Some("24G"),
+            0,
+            1000,
+        )
+        .unwrap_err();
+        assert!(err.contains("pinning/repin"), "err was: {err}");
+
+        let err = streaming_config_from_flags(true, None, 8, "off", None, None, None, 8, 1000)
+            .unwrap_err();
+        assert!(err.contains("pinning/repin"), "err was: {err}");
+
+        // An explicit pin_budget of exactly 0 is equivalent to "pinning
+        // disabled" and must NOT be rejected.
+        assert!(
+            streaming_config_from_flags(true, None, 8, "off", None, None, Some("0"), 0, 1000)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn viewonly_auto_derived_pin_budget_is_not_rejected() {
+        // Finding 6 note: the auto-derived (unset) pin_budget under ViewOnly
+        // must stay a silent no-op — only EXPLICIT pin_budget/repin intent
+        // is rejected. persistence-on-by-default under ViewOnly should
+        // still just record+persist heats without pinning.
+        let c = streaming_config_from_flags(true, None, 8, "off", None, None, None, 0, 1000)
+            .unwrap();
+        assert_eq!(c.pin_budget, None);
+        assert_eq!(c.cache, CacheMode::ViewOnly);
     }
 
     #[test]
