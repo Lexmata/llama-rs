@@ -33,10 +33,25 @@ fn warm_start_pins_hot_experts_and_stays_bit_identical() {
     assert!(cold_stats.misses > 0);
 
     // Run 2: warm — auto-pin from the file with a generous pin budget.
+    //
+    // Budget-model note (finding 1): pinning is now carved OUT of the
+    // shared `budget_bytes` ceiling rather than additive to it, so the
+    // pinned tier and the LRU tier compete for the SAME budget. The cold
+    // run above deliberately uses the tightest possible budget (exactly the
+    // working-set floor, with `pin_budget: Some(0)` so nothing is pinned) —
+    // reusing that same floor-tight budget here, with pinning turned on,
+    // would leave zero slack for the live per-token working set once any
+    // bytes are pinned, and the resulting extra LRU thrashing would make
+    // "warm misses less than cold" false for reasons that have nothing to
+    // do with pinning being effective. Give the warm run real headroom
+    // above the floor so the pinned tier and the LRU tier can both fit
+    // simultaneously — this is exactly the scenario `--streaming-pin-budget`
+    // is for (carving pin room out of a budget the user has sized to
+    // accommodate it), not the pathological tight-floor case.
     let warm_cfg = StreamingConfig {
         enabled: true,
         cache: CacheMode::Lru,
-        budget_bytes: Some(common::floor_budget()),
+        budget_bytes: Some(common::floor_budget() * 3),
         usage_file: Some(usage.clone()),
         pin_budget: Some(1 << 20),
         repin: 0,
@@ -80,11 +95,13 @@ fn warm_start_pins_hot_experts_and_stays_bit_identical_safetensors() {
     assert!(usage.exists(), "run 1 must persist the usage file");
     assert!(cold_stats.misses > 0);
 
-    // Run 2: warm — auto-pin from the file with a generous pin budget.
+    // Run 2: warm — auto-pin from the file with a generous pin budget. See
+    // the GGUF test above for why this needs headroom above the floor now
+    // that pinning shares the budget with the LRU tier (finding 1).
     let warm_cfg = StreamingConfig {
         enabled: true,
         cache: CacheMode::Lru,
-        budget_bytes: Some(common::qwen3_moe_floor_budget()),
+        budget_bytes: Some(common::qwen3_moe_floor_budget() * 3),
         usage_file: Some(usage.clone()),
         pin_budget: Some(1 << 20),
         repin: 0,
