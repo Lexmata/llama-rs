@@ -822,6 +822,20 @@ impl ExpertStore {
                 break;
             }
             let key = (layer as usize, expert as usize);
+            // Finding 2: a crafted/duplicated usage file can list the same
+            // (layer, expert) key twice. `pin_experts` returns `Ok(0)` for an
+            // already-pinned duplicate for a reason unrelated to budget
+            // exhaustion (it never even estimates disk_bytes for it) — that
+            // must not be treated the same as "the next hottest expert
+            // doesn't fit" and break the loop, which would under-pin every
+            // hotter-but-not-yet-tried expert still queued behind it. Skip
+            // duplicates and keep going; only a genuine non-fit breaks.
+            {
+                let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.pinned.contains_key(&key) {
+                    continue;
+                }
+            }
             match self.pin_experts(&[key], remaining) {
                 Ok(0) => break,
                 Ok(bytes) => total_pinned += bytes,
@@ -863,10 +877,38 @@ impl ExpertStore {
     ///
     /// ViewOnly mode: views own nothing to pin, so this always returns
     /// `Err` (mirrors the requant restriction in `validate_budget`).
+    ///
+    /// Finding 1 (public-API budget gap): `budget` is caller-supplied and,
+    /// unlike `auto_pin`'s `remaining` (always threaded down from
+    /// `effective_pin_budget()`), cannot be trusted to respect the shared
+    /// streaming budget on its own. A library caller passing a `budget`
+    /// larger than what the store can actually afford must not be able to
+    /// push `pinned_bytes` past `effective_pin_budget()` (and therefore past
+    /// `budget_bytes` — `evict_to_budget` only ever shrinks the LRU
+    /// `entries` tier, it can never claw back from `pinned`). So this method
+    /// clamps its own effective budget to
+    /// `effective_pin_budget() - <bytes already pinned>` regardless of what
+    /// `budget` says, making it self-safe no matter who calls it or what
+    /// they pass. When `config.budget_bytes` is `None` there is no shared
+    /// budget to protect, so the caller-supplied `budget` stands alone (this
+    /// case is otherwise unreachable in practice: `validate_budget` rejects
+    /// `Lru` mode without a `budget_bytes`).
     pub fn pin_experts(&self, keys: &[(usize, usize)], budget: u64) -> Result<u64, String> {
         if self.config.cache == CacheMode::ViewOnly {
             return Err("pinning requires the LRU cache".to_string());
         }
+
+        let budget = match self.config.budget_bytes {
+            Some(_) => {
+                let already_pinned = {
+                    let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                    cache.stats.pinned_bytes
+                };
+                let cap = self.effective_pin_budget().saturating_sub(already_pinned);
+                budget.min(cap)
+            }
+            None => budget,
+        };
 
         let mut total_pinned = 0u64;
         for &(layer_idx, e) in keys {
@@ -2017,7 +2059,12 @@ mod tests {
             StreamingConfig {
                 enabled: true,
                 cache: CacheMode::Lru,
-                budget_bytes: Some(per_expert as u64), // LRU fits exactly 1
+                // Finding 1: `effective_pin_budget()` carves the top_k=1
+                // working-set floor (2 * per_expert) out of `budget_bytes`
+                // before any of it is available to pin, so the budget here
+                // must cover the floor plus room for exactly one pinned
+                // expert (3 * per_expert), not just one expert's worth.
+                budget_bytes: Some((3 * per_expert) as u64),
                 ..Default::default()
             },
         );
@@ -2043,6 +2090,65 @@ mod tests {
         // Data correctness from the pinned tier (fixture value convention).
         let got = store.get_many(0, &[3]).unwrap();
         assert_eq!(got[0].expert.gate_proj.as_f32().unwrap()[0], 3000.0);
+    }
+
+    /// Finding 1: `pin_experts` is a public API and its `budget` argument
+    /// must never be trusted on its own — the store must clamp itself to
+    /// `effective_pin_budget()` (and therefore `budget_bytes`) regardless of
+    /// what the caller passes. A budget far larger than what the shared
+    /// streaming budget can actually afford to pin must not be able to push
+    /// `pinned_bytes` past that cap.
+    #[test]
+    fn pin_experts_clamps_to_shared_budget_regardless_of_caller_argument() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        // Working-set floor (top_k=1) = 2 * per_expert; budget_bytes leaves
+        // room for exactly one pinned expert on top of that floor.
+        let budget_bytes = (3 * per_expert) as u64;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(budget_bytes),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Caller passes a `budget` far larger than the store can actually
+        // afford (room for all 4 experts), and asks to pin all 4 keys.
+        let huge_budget = (100 * per_expert) as u64;
+        let pinned = store
+            .pin_experts(&[(0, 0), (0, 1), (0, 2), (0, 3)], huge_budget)
+            .unwrap();
+
+        // Only what `effective_pin_budget()` allows (exactly 1 expert) may
+        // actually get pinned, no matter what `budget` said.
+        assert_eq!(pinned, per_expert as u64);
+        let s = store.stats();
+        assert_eq!(s.pinned_bytes, per_expert as u64);
+        assert!(
+            s.pinned_bytes <= budget_bytes,
+            "pinned_bytes {} must not exceed budget_bytes {budget_bytes}",
+            s.pinned_bytes
+        );
+        // Core phase-3 invariant: total resident never exceeds budget_bytes.
+        assert!(
+            s.resident_bytes + s.pinned_bytes <= budget_bytes,
+            "resident {} + pinned {} must not exceed budget_bytes {budget_bytes}",
+            s.resident_bytes,
+            s.pinned_bytes
+        );
+
+        // A second call, still with a caller-supplied budget far larger than
+        // what's available, must not push pinned_bytes any further — the
+        // pin-budget cap is already exhausted.
+        let pinned_again = store.pin_experts(&[(0, 1)], huge_budget).unwrap();
+        assert_eq!(pinned_again, 0);
+        let s = store.stats();
+        assert_eq!(s.pinned_bytes, per_expert as u64);
+        assert!(s.resident_bytes + s.pinned_bytes <= budget_bytes);
     }
 
     #[test]
