@@ -3,7 +3,7 @@
 //! infrastructure — not wired into `ExpertStore` yet (see phase-4 task
 //! sequencing).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -31,7 +31,13 @@ pub(crate) struct PrefetchRequest {
 struct PoolState {
     demand: VecDeque<(usize, usize)>,
     speculative: VecDeque<PrefetchRequest>,
-    queued: HashSet<(usize, usize)>,
+    /// Priority of every key currently queued OR in flight (a worker has
+    /// popped it and is running `run(layer, expert)` for it). A key stays
+    /// in this map for the full lifetime of the request — from `submit`
+    /// until the callback returns — so a concurrent `submit` for the same
+    /// `(layer, expert)` always sees it and can dedup or upgrade instead of
+    /// enqueuing a duplicate fetch.
+    queued: HashMap<(usize, usize), Priority>,
     epoch: u64,
     shutdown: bool,
 }
@@ -63,7 +69,7 @@ impl LoaderPool {
         let state = Arc::new(Mutex::new(PoolState {
             demand: VecDeque::new(),
             speculative: VecDeque::new(),
-            queued: HashSet::new(),
+            queued: HashMap::new(),
             epoch: 0,
             shutdown: false,
         }));
@@ -102,14 +108,20 @@ impl LoaderPool {
                 guard = cond.wait(guard).unwrap_or_else(|p| p.into_inner());
             }
 
+            // NOTE: the popped key is deliberately left in `guard.queued` here
+            // (unless it's a stale speculative being dropped without running) —
+            // it must stay present for the full duration of `run` below so a
+            // concurrent `submit` for the same `(layer, expert)` dedups against
+            // in-flight work instead of enqueuing a duplicate fetch. It is
+            // removed only after the callback returns, further down.
             let job = if let Some(key) = guard.demand.pop_front() {
-                guard.queued.remove(&key);
                 Some(key)
             } else if let Some(req) = guard.speculative.pop_front() {
                 let key = (req.layer, req.expert);
-                guard.queued.remove(&key);
                 if req.epoch < guard.epoch {
-                    // Stale speculative request — drop without running.
+                    // Stale speculative request — drop without running, and
+                    // remove it from `queued` now since nothing will run it.
+                    guard.queued.remove(&key);
                     None
                 } else {
                     Some(key)
@@ -120,27 +132,66 @@ impl LoaderPool {
             drop(guard);
 
             if let Some((layer, expert)) = job {
-                let run = Arc::clone(&run);
                 let _ = catch_unwind(AssertUnwindSafe(|| run(layer, expert)));
+
+                let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.queued.remove(&(layer, expert));
+                drop(guard);
             }
         }
     }
 
     /// Enqueue a prefetch request. Deduplicated against requests currently
     /// queued (whether demand or speculative) or in flight for the same
-    /// `(layer, expert)` — a duplicate submission is a no-op.
+    /// `(layer, expert)` — a duplicate submission is a no-op, EXCEPT that a
+    /// `Demand` submission for a key currently queued (not yet popped by a
+    /// worker) as `Speculative` is a priority upgrade: it is moved from the
+    /// speculative queue onto the demand queue so it runs ahead of other
+    /// speculative work and is immune to epoch-based cancellation. A
+    /// `Demand` submission for a key that is already in flight (a worker has
+    /// popped it and is running the callback) is a true no-op — the fetch is
+    /// already happening and can't be reordered or un-cancelled after the
+    /// fact.
     pub fn submit(&self, req: PrefetchRequest) {
         let key = (req.layer, req.expert);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !guard.queued.insert(key) {
-            return;
+
+        let mut should_notify = false;
+        match guard.queued.get(&key).copied() {
+            None => {
+                // Brand-new key: enqueue as requested.
+                guard.queued.insert(key, req.priority);
+                match req.priority {
+                    Priority::Demand => guard.demand.push_back(key),
+                    Priority::Speculative => guard.speculative.push_back(req),
+                }
+                should_notify = true;
+            }
+            Some(Priority::Speculative) if req.priority == Priority::Demand => {
+                // Priority upgrade — but only possible if the request is
+                // still sitting in the speculative queue. If it isn't, a
+                // worker has already popped it and is running (or about to
+                // run) it; that's a true no-op, nothing left to upgrade.
+                if let Some(pos) =
+                    guard.speculative.iter().position(|r| (r.layer, r.expert) == key)
+                {
+                    guard.speculative.remove(pos);
+                    guard.demand.push_back(key);
+                    guard.queued.insert(key, Priority::Demand);
+                    should_notify = true;
+                }
+            }
+            Some(_) => {
+                // True duplicate: already queued/in-flight as Demand (any
+                // resubmission is a no-op), or already queued/in-flight as
+                // Speculative and resubmitted as Speculative again.
+            }
         }
-        match req.priority {
-            Priority::Demand => guard.demand.push_back(key),
-            Priority::Speculative => guard.speculative.push_back(req),
-        }
+
         drop(guard);
-        self.cond.notify_one();
+        if should_notify {
+            self.cond.notify_one();
+        }
     }
 
     /// Advance the pool's epoch. Speculative requests still queued whose
@@ -203,6 +254,65 @@ mod tests {
         }
         // dedup: (0,1) recorded at most once
         assert_eq!(recorded.iter().filter(|&&k| k == (0, 1)).count(), 1);
+    }
+
+    #[test]
+    fn pool_upgrades_speculative_to_demand_on_resubmit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let order = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let o2 = Arc::clone(&order);
+
+        // Gate the first job the single worker picks up so we can submit the
+        // rest of the batch (speculative filler + the demand upgrade) while
+        // the worker is still blocked waiting on the barrier, guaranteeing
+        // deterministic queue contents regardless of scheduling.
+        let gate = Arc::new(Barrier::new(2));
+        let g2 = Arc::clone(&gate);
+        let gated_once = Arc::new(AtomicBool::new(false));
+        let gated_once2 = Arc::clone(&gated_once);
+
+        let pool = LoaderPool::new(1, move |layer, expert| {
+            if !gated_once2.swap(true, Ordering::SeqCst) {
+                g2.wait();
+            }
+            o2.lock().unwrap().push((layer, expert));
+        });
+
+        // Submit a throwaway speculative request first: the lone worker
+        // will pop and block on it (via the gate), holding the queue open
+        // for the rest of this test's setup.
+        pool.submit(PrefetchRequest { layer: 9, expert: 9, epoch: 0, priority: Priority::Speculative });
+
+        // Submit (0,5) as Speculative at epoch 0, then filler (0,9) Speculative,
+        // then resubmit (0,5) as Demand — this must upgrade it: move it ahead
+        // of (0,9) onto the demand queue and make it immune to epoch cancellation.
+        pool.submit(PrefetchRequest { layer: 0, expert: 5, epoch: 0, priority: Priority::Speculative });
+        pool.submit(PrefetchRequest { layer: 0, expert: 9, epoch: 0, priority: Priority::Speculative });
+        pool.submit(PrefetchRequest { layer: 0, expert: 5, epoch: 0, priority: Priority::Demand });
+
+        // Bump the epoch so any epoch-0 speculative still queued would be
+        // cancelled. (0,5) must survive this because it was upgraded to Demand.
+        pool.bump_epoch();
+
+        // Release the gated worker so it drains the queue.
+        gate.wait();
+
+        drop(pool); // joins workers, draining the rest of the queue
+        let recorded = order.lock().unwrap().clone();
+
+        assert!(
+            recorded.contains(&(0, 5)),
+            "demand-upgraded (0,5) must run despite epoch bump; recorded = {recorded:?}"
+        );
+        let pos_5 = recorded.iter().position(|&k| k == (0, 5)).unwrap();
+        if let Some(pos_9) = recorded.iter().position(|&k| k == (0, 9)) {
+            assert!(
+                pos_5 < pos_9,
+                "upgraded demand (0,5) must run before speculative (0,9); recorded = {recorded:?}"
+            );
+        }
     }
 
     #[test]
