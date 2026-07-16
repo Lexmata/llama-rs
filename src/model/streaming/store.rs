@@ -135,6 +135,13 @@ pub struct CachedExpert {
 /// directly from the mmap — there is no cache to hit, so ViewOnly counts
 /// every access as a `miss` (and its bytes into `bytes_read`); `hits` stays
 /// 0 for the lifetime of a ViewOnly store.
+///
+/// Pinned tier note: `pin_experts` materializes through the same owned
+/// path as an LRU miss (requant applies) and its real disk I/O is counted
+/// in `bytes_read`, but it is deliberately NOT counted in `misses` — a pin
+/// is a caller-directed prefetch, not a demand-driven cache miss, so
+/// `hits + misses` stays exactly equal to the number of `get_many`-driven
+/// expert accesses (see `get_many_parallel_stress_holds_invariants`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StoreStats {
     pub hits: u64,
@@ -142,6 +149,14 @@ pub struct StoreStats {
     pub bytes_read: u64,
     pub evictions: u64,
     pub resident_bytes: u64,
+    /// Bytes currently held in the never-evicted pinned tier
+    /// (`CacheState.pinned`). Tracked separately from `resident_bytes`,
+    /// which only accounts the evictable LRU `entries` map.
+    pub pinned_bytes: u64,
+    /// Subset of `hits` served from the pinned tier rather than the LRU
+    /// `entries` map. A pinned hit still bumps `hits` and heat, but never
+    /// touches LRU recency (there is no LRU entry to touch).
+    pub pin_hits: u64,
 }
 
 /// A resident cache entry plus its recency stamp. The stamp is a plain
@@ -178,6 +193,13 @@ struct CacheState {
     /// Per-expert routing heat: (layer_idx, expert_id) -> accumulated heat.
     /// Bumped +1.0 on every routed access (hits, misses, ViewOnly fetches).
     heats: HashMap<(usize, usize), f32>,
+    /// Never-evicted pinned tier: a separate map from `entries` so
+    /// `evict_to_budget` (which only scans `entries`) structurally can
+    /// never touch a pinned expert. A key present here is never also
+    /// present in `entries` — `ExpertStore::pin_experts` removes any
+    /// existing LRU entry for a key when installing its pin (see that
+    /// method's doc comment for the accounting-transfer rule).
+    pinned: HashMap<(usize, usize), Arc<CachedExpert>>,
 }
 
 impl CacheState {
@@ -338,6 +360,125 @@ impl ExpertStore {
         Ok(())
     }
 
+    /// Materialize and pin `keys` (in order) into the never-evicted pinned
+    /// tier until `budget` bytes are consumed or `keys` is exhausted.
+    /// Already-pinned keys are skipped (no re-materialize, no double
+    /// counting). Unknown layers/expert ids are skipped with a warning
+    /// (advisory — a bad pin request shouldn't abort the others). Returns
+    /// the total bytes now pinned by this call.
+    ///
+    /// Follows `get_many`'s locking discipline: decide (is it already
+    /// pinned? do we have budget left?) under the lock, materialize
+    /// (`materialize_owned` — the same owned/requant path an LRU miss
+    /// uses) OUTSIDE the lock, then re-lock to install. If a concurrent
+    /// `pin_experts` call raced in the same key first, this call's
+    /// redundant materialize is discarded rather than double-installed.
+    ///
+    /// Pinned-vs-LRU rule: if `key` is already resident as a plain LRU
+    /// entry (cached before being pinned), installing its pin removes the
+    /// LRU copy and transfers its resident-byte accounting into
+    /// `pinned_bytes` — the pinned tier always wins and a key is never
+    /// simultaneously in both `entries` and `pinned`.
+    ///
+    /// Accounting note (see `StoreStats` doc comment): a pin-time fetch
+    /// counts its disk I/O in `bytes_read` (it really did read the bytes)
+    /// but is NOT counted in `misses` — `misses` stays reserved for
+    /// demand-driven `get_many` cache misses.
+    ///
+    /// ViewOnly mode: views own nothing to pin, so this always returns
+    /// `Err` (mirrors the requant restriction in `validate_budget`).
+    pub fn pin_experts(&self, keys: &[(usize, usize)], budget: u64) -> Result<u64, String> {
+        if self.config.cache == CacheMode::ViewOnly {
+            return Err("pinning requires the LRU cache".to_string());
+        }
+
+        let mut total_pinned = 0u64;
+        for &(layer_idx, e) in keys {
+            let specs = {
+                let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+                match layers.get(&layer_idx) {
+                    Some(s) => Arc::clone(s),
+                    None => {
+                        eprintln!(
+                            "warning: pin_experts: no experts registered for layer \
+                             {layer_idx}, skipping"
+                        );
+                        continue;
+                    }
+                }
+            };
+            let Some(spec) = specs.get(e) else {
+                eprintln!(
+                    "warning: pin_experts: expert {e} out of range in layer {layer_idx}, \
+                     skipping"
+                );
+                continue;
+            };
+
+            // Cheap pre-check: skip already-pinned keys without
+            // materializing (avoids wasted I/O on the common re-pin path).
+            {
+                let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.pinned.contains_key(&(layer_idx, e)) {
+                    continue;
+                }
+            }
+
+            let entry = self.materialize_owned(spec)?;
+            let entry_bytes = entry.bytes as u64;
+            if total_pinned + entry_bytes > budget {
+                // Budget exhausted: stop honoring the requested priority
+                // order rather than skipping ahead to a smaller later key.
+                break;
+            }
+            let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let key = (layer_idx, e);
+            if cache.pinned.contains_key(&key) {
+                // Raced in by a concurrent pin_experts call: keep the
+                // winner, discard our redundant materialize.
+                continue;
+            }
+            // Pinned tier wins: if this key is a plain LRU entry already,
+            // remove it and transfer its resident-byte accounting so it's
+            // never double counted between `resident_bytes` and
+            // `pinned_bytes`.
+            if let Some(existing) = cache.entries.remove(&key) {
+                if Arc::strong_count(&existing.expert) == 1 {
+                    debug_assert!(
+                        cache.stats.resident_bytes >= existing.expert.bytes as u64,
+                        "resident_bytes underflow transferring an LRU entry to the pinned tier"
+                    );
+                    cache.stats.resident_bytes =
+                        cache.stats.resident_bytes.saturating_sub(existing.expert.bytes as u64);
+                } else {
+                    cache.evicted_pending.push(existing.expert);
+                }
+            }
+            cache.stats.bytes_read += disk_bytes;
+            cache.stats.pinned_bytes += entry_bytes;
+            cache.pinned.insert(key, entry);
+            total_pinned += entry_bytes;
+        }
+        Ok(total_pinned)
+    }
+
+    /// Remove `key` from the pinned tier, if present. The dropped entry's
+    /// last `Arc` reference simply falls out of scope here — any in-flight
+    /// callers holding their own clone keep valid data (same lifetime
+    /// contract as an LRU eviction), and the expert streams again on next
+    /// use. Returns whether `key` was actually pinned.
+    pub fn unpin(&self, key: (usize, usize)) -> bool {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = cache.pinned.remove(&key) {
+            cache.stats.pinned_bytes = cache.stats.pinned_bytes.saturating_sub(entry.bytes as u64);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Fetch the requested experts, in request order (spec §1: the only
     /// API the forward pass uses).
     ///
@@ -365,22 +506,37 @@ impl ExpertStore {
         }
 
         if self.config.cache == CacheMode::ViewOnly {
+            // `pin_experts` errors out in ViewOnly mode (views own nothing;
+            // there is no owned-buffer tier to pin into), so `pinned` is
+            // always empty here in practice. Still consult it first, for
+            // structural consistency with `get_many_lru` — if a pinned
+            // entry were ever present it must win and count as a
+            // (non-miss) hit rather than a re-materialized view.
             let materialized: Vec<Arc<CachedExpert>> = expert_ids
                 .iter()
                 .map(|&e| self.materialize_view(&specs[e]))
                 .collect::<Result<_, _>>()?;
-            // Every ViewOnly access is a disk-backed (mmap) fetch: there is
-            // no cache to hit, so each materialized expert counts as a miss
-            // (see StoreStats doc comment).
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            for &e in expert_ids {
+            let mut out = Vec::with_capacity(expert_ids.len());
+            for (&e, view) in expert_ids.iter().zip(materialized) {
+                let key = (layer_idx, e);
+                if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
+                    cache.stats.hits += 1;
+                    cache.stats.pin_hits += 1;
+                    *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    out.push(pinned);
+                    continue;
+                }
+                // Every non-pinned ViewOnly access is a disk-backed (mmap)
+                // fetch: there is no cache to hit, so each materialized
+                // expert counts as a miss (see StoreStats doc comment).
                 let spec = &specs[e];
                 cache.stats.misses += 1;
                 cache.stats.bytes_read += (spec.gate.len + spec.up.len + spec.down.len) as u64;
-                let key = (layer_idx, e);
                 *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                out.push(view);
             }
-            return Ok(materialized);
+            return Ok(out);
         }
 
         self.get_many_lru(layer_idx, &specs, expert_ids)
@@ -409,7 +565,16 @@ impl ExpertStore {
             cache.drain_reclaimed();
             for (i, &e) in expert_ids.iter().enumerate() {
                 let key = (layer_idx, e);
-                if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
+                if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
+                    // Pinned tier wins and is consulted first: a pinned hit
+                    // counts as an ordinary hit (plus `pin_hits`) and bumps
+                    // heat, but — since pinned entries structurally never
+                    // live in `entries` — never touches LRU recency.
+                    cache.stats.hits += 1;
+                    cache.stats.pin_hits += 1;
+                    *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    results[i] = Some(pinned);
+                } else if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
                     cache.stats.hits += 1;
                     cache.touch(key);
                     *cache.heats.entry(key).or_insert(0.0) += 1.0;
@@ -469,7 +634,21 @@ impl ExpertStore {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             for (key, res) in fetched {
                 let entry = res?;
-                if let Some(existing) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
+                if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
+                    // Raced with a concurrent `pin_experts` that installed
+                    // this key into the pinned tier while our fetch was in
+                    // flight: the pinned copy wins, our redundant fetch is
+                    // discarded (not stored, not double-accounted), and we
+                    // count as a pinned hit rather than an LRU insert.
+                    cache.stats.hits += 1;
+                    cache.stats.pin_hits += 1;
+                    *cache.heats.entry(key).or_insert(0.0) += 1.0;
+                    for (i, &e) in expert_ids.iter().enumerate() {
+                        if (layer_idx, e) == key {
+                            results[i] = Some(Arc::clone(&pinned));
+                        }
+                    }
+                } else if let Some(existing) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
                     // Racing get_many already inserted this expert first:
                     // keep it, count our fetch as a hit, don't double-account.
                     cache.stats.hits += 1;
@@ -1337,5 +1516,67 @@ mod tests {
         store.register_layer(0, specs);
         store.get_many(0, &[1]).unwrap();
         assert_eq!(store.heat_snapshot()[0], ((0, 1), 1.0));
+    }
+
+    // --- Phase 3: never-evicted pinned tier -------------------------------
+
+    #[test]
+    fn pinned_experts_never_evict_and_count_pin_hits() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(per_expert as u64), // LRU fits exactly 1
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let pinned = store.pin_experts(&[(0, 3)], (2 * per_expert) as u64).unwrap();
+        assert_eq!(pinned, per_expert as u64);
+        assert_eq!(store.stats().pinned_bytes, per_expert as u64);
+
+        // Thrash the LRU with other experts; expert 3 must stay served from
+        // the pinned tier (pin_hits) and never be evicted or re-fetched.
+        for _ in 0..4 {
+            store.get_many(0, &[0]).unwrap();
+            store.get_many(0, &[1]).unwrap();
+            store.get_many(0, &[3]).unwrap();
+        }
+        let s = store.stats();
+        assert_eq!(s.pin_hits, 4);
+        // Expert 3 was fetched exactly once (during pin), never as an LRU miss:
+        // misses = pin-materialize is NOT a miss; only experts 0/1 missed.
+        assert_eq!(s.pinned_bytes, per_expert as u64);
+
+        // Data correctness from the pinned tier (fixture value convention).
+        let got = store.get_many(0, &[3]).unwrap();
+        assert_eq!(got[0].expert.gate_proj.as_f32().unwrap()[0], 3000.0);
+    }
+
+    #[test]
+    fn pin_respects_budget_and_order() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        // Budget for 2; ask for 3 in priority order → first 2 pinned.
+        let pinned = store
+            .pin_experts(&[(0, 2), (0, 0), (0, 1)], (2 * per_expert) as u64)
+            .unwrap();
+        assert_eq!(pinned, (2 * per_expert) as u64);
+        store.get_many(0, &[2, 0, 1]).unwrap();
+        assert_eq!(store.stats().pin_hits, 2); // 2 and 0 pinned; 1 missed
     }
 }
