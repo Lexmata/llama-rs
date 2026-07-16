@@ -140,9 +140,17 @@ impl UsageFile {
         // Validate heat entries (12 bytes each: layer u32 + expert u32 + heat f32)
         const HEAT_ENTRY_SIZE: usize = 12;
         let heat_bytes_needed = entry_count.checked_mul(HEAT_ENTRY_SIZE)?;
+        // Finding 4: `heat_bytes_needed + 4` (the +4 is for the trailing
+        // CRC32) can itself overflow for a crafted `entry_count` where the
+        // `checked_mul` above succeeds but is within 4 of `usize::MAX` —
+        // debug-panics, or in release wraps and bypasses this guard
+        // entirely, letting `Vec::with_capacity(entry_count)` below hit a
+        // capacity-overflow panic instead. `checked_add` turns that into an
+        // ordinary `None` (reject, no panic) like every other malformed-file
+        // case here.
+        let heat_bytes_needed_plus_crc = heat_bytes_needed.checked_add(4)?;
         let remaining = data.len().checked_sub(pos)?;
-        if remaining < heat_bytes_needed + 4 {
-            // +4 for CRC32
+        if remaining < heat_bytes_needed_plus_crc {
             return None;
         }
 
@@ -154,6 +162,16 @@ impl UsageFile {
         // in range — a crafted/corrupted file could still smuggle in a bogus
         // key with an arbitrarily large heat that would otherwise become a
         // permanent, unprunable "hottest unpinned" expert.
+        // Finding 9: build a layer -> expert_count lookup once, O(1) per
+        // entry below, instead of a linear `.any()` scan over the
+        // fingerprint per heat entry (was O(entries * layers), which on a
+        // model with hundreds of layers and tens of thousands of stored
+        // heats made every `load()` call quadratic-ish).
+        let expert_count_by_layer: std::collections::HashMap<u32, u32> = expected_fingerprint
+            .iter()
+            .map(|&(layer, expert_count)| (layer, expert_count))
+            .collect();
+
         let mut heats = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
             let layer = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
@@ -168,9 +186,9 @@ impl UsageFile {
             }
             // Drop entries whose (layer, expert) key is out of range for the
             // expected fingerprint.
-            let in_range = expected_fingerprint
-                .iter()
-                .any(|&(fp_layer, fp_expert_count)| fp_layer == layer && expert < fp_expert_count);
+            let in_range = expert_count_by_layer
+                .get(&layer)
+                .is_some_and(|&fp_expert_count| expert < fp_expert_count);
             if !in_range {
                 continue;
             }
@@ -303,6 +321,30 @@ mod tests {
 
         // load must return None, never panic
         assert!(UsageFile::load(&path, &[]).is_none());
+    }
+
+    #[test]
+    fn usage_file_rejects_second_overflow_boundary_entry_count() {
+        // Finding 4: entry_count = 1537228672809129301 makes
+        // `entry_count.checked_mul(12)` succeed (== 18446744073709551612,
+        // just under u64::MAX) but `+ 4` overflow u64::MAX by exactly 1.
+        // The old code computed `heat_bytes_needed + 4` unchecked, which
+        // debug-panics (or release-wraps and bypasses the size guard,
+        // reaching `Vec::with_capacity(huge)` and panicking there instead).
+        // `load` must return `None`, never panic.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("m.llrs-usage");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"LRSU");
+        buf.extend_from_slice(&(1u32).to_le_bytes());
+        buf.extend_from_slice(&(0u32).to_le_bytes()); // fp_count = 0
+        buf.extend_from_slice(&1537228672809129301u64.to_le_bytes()); // entry_count
+        buf.extend_from_slice(&(0u32).to_le_bytes()); // dummy CRC
+        std::fs::write(&path, &buf).unwrap();
+
+        let result = std::panic::catch_unwind(|| UsageFile::load(&path, &[]));
+        assert!(result.is_ok(), "load must not panic on the +4 overflow boundary");
+        assert!(result.unwrap().is_none());
     }
 
     #[test]
