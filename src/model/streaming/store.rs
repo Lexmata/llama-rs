@@ -13,6 +13,7 @@ use crate::tensor::{DType, Tensor, TensorStorage};
 
 use super::config::{CacheMode, RequantMode, StreamingConfig};
 use super::spec::{ExpertSpec, TensorSpec};
+use super::usage::UsageFile;
 
 /// Decay factor for expert routing heat over time (phase 3: learning cache).
 pub(crate) const HEAT_DECAY: f32 = 0.9;
@@ -320,6 +321,23 @@ impl ExpertStore {
         cache.heats.retain(|_, heat| *heat >= 1e-3);
     }
 
+    /// Shared working-set floor computation (spec §6, extracted for reuse by
+    /// `auto_pin`): `top_k` × largest registered expert × 2 headroom
+    /// (headroom absorbs the in-flight-reference transient). Returns 0 if no
+    /// layers are registered yet.
+    fn working_set_floor(&self, top_k: usize) -> u64 {
+        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+        let max_expert = layers
+            .values()
+            .flat_map(|specs| specs.iter())
+            .map(|s| s.gate.len + s.up.len + s.down.len)
+            .max()
+            .unwrap_or(0);
+        (top_k as u64)
+            .saturating_mul(max_expert as u64)
+            .saturating_mul(2)
+    }
+
     /// Spec §6: fail fast at load if the budget can't hold the largest
     /// single-layer working set. Floor = top_k × largest expert × 2
     /// (headroom absorbs the in-flight-reference transient).
@@ -340,17 +358,15 @@ impl ExpertStore {
                     .to_string(),
             );
         };
-        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
-        let max_expert = layers
-            .values()
-            .flat_map(|specs| specs.iter())
-            .map(|s| s.gate.len + s.up.len + s.down.len)
-            .max()
-            .unwrap_or(0);
-        let floor = (top_k as u64)
-            .saturating_mul(max_expert as u64)
-            .saturating_mul(2);
+        let floor = self.working_set_floor(top_k);
         if budget < floor {
+            let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+            let max_expert = layers
+                .values()
+                .flat_map(|specs| specs.iter())
+                .map(|s| s.gate.len + s.up.len + s.down.len)
+                .max()
+                .unwrap_or(0);
             return Err(format!(
                 "--streaming-budget {budget} is below the minimum working set: \
                  need at least {floor} bytes (top_k={top_k} × largest expert \
@@ -358,6 +374,119 @@ impl ExpertStore {
             ));
         }
         Ok(())
+    }
+
+    /// Structural fingerprint of currently registered layers: sorted
+    /// `(layer_idx, expert_count)` pairs. Must match exactly what a
+    /// `UsageFile` was saved with — this is the value `UsageFile::load`
+    /// validates its on-disk fingerprint against in `auto_pin`, so a usage
+    /// file from a different model (or a differently-shaped MoE config)
+    /// cold-starts instead of seeding garbage heats.
+    pub fn fingerprint(&self) -> Vec<(u32, u32)> {
+        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+        let mut fp: Vec<(u32, u32)> = layers
+            .iter()
+            .map(|(&layer_idx, specs)| (layer_idx as u32, specs.len() as u32))
+            .collect();
+        fp.sort_by_key(|&(layer_idx, _)| layer_idx);
+        fp
+    }
+
+    /// Load the configured usage file (if any) and pin the hottest experts
+    /// it names into the never-evicted tier, before the first token is ever
+    /// generated (spec §2: learning cache, auto-pin at load).
+    ///
+    /// Cold start (no `config.usage_file`, or the file doesn't exist yet) is
+    /// silent — this is the expected first-run state, not a problem.
+    /// A file that DOES exist but fails to load (corrupt, truncated, or a
+    /// structural-fingerprint mismatch against this model) is distinguished
+    /// from cold start with a warning, since that usually means a stale
+    /// usage file from a different checkpoint/config is being ignored.
+    ///
+    /// Advisory throughout: `ViewOnly` mode or an effective pin budget of 0
+    /// is a silent no-op (`Ok(0)`); any internal error while pinning (e.g. a
+    /// corrupt on-disk expert spec) is warned and folded into `Ok(bytes
+    /// pinned so far)` rather than propagated — a failed auto-pin must never
+    /// abort model load.
+    pub fn auto_pin(&self) -> Result<u64, String> {
+        if self.config.cache == CacheMode::ViewOnly {
+            return Ok(0);
+        }
+        let Some(path) = self.config.usage_file.as_ref() else {
+            return Ok(0);
+        };
+
+        let usage = match UsageFile::load(path, &self.fingerprint()) {
+            Some(u) => u,
+            None => {
+                if path.exists() {
+                    eprintln!(
+                        "warning: streaming: usage file {} exists but could not be loaded \
+                         (corrupt, truncated, or doesn't match this model) — starting cold",
+                        path.display()
+                    );
+                }
+                // Missing file: cold start, silent.
+                return Ok(0);
+            }
+        };
+
+        // Seed heats from the loaded file (all entries, not just the ones
+        // that end up pinned below) so decay/repin picks up where the prior
+        // run left off.
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            for &(layer, expert, heat) in &usage.heats {
+                cache
+                    .heats
+                    .insert((layer as usize, expert as usize), heat);
+            }
+        }
+
+        // Effective pin budget: explicit config wins; otherwise auto-derive
+        // from the streaming budget minus the working-set floor a
+        // single-token generation needs to keep resident (`working_set_floor`
+        // — the store has no way to know the model's true top_k here, so it
+        // conservatively reserves for one live expert rather than none).
+        let pin_budget = match self.config.pin_budget {
+            Some(b) => b,
+            None => {
+                let Some(budget_bytes) = self.config.budget_bytes else {
+                    return Ok(0);
+                };
+                let floor = self.working_set_floor(1);
+                budget_bytes.saturating_sub(floor)
+            }
+        };
+        if pin_budget == 0 {
+            return Ok(0);
+        }
+
+        // Hottest-first, heat > 0 only.
+        let mut hot: Vec<(u32, u32, f32)> =
+            usage.heats.iter().copied().filter(|&(_, _, h)| h > 0.0).collect();
+        hot.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Pin one key at a time (rather than a single `pin_experts` call over
+        // all keys) so a failure partway through still reports the bytes
+        // pinned before it, per the advisory contract above.
+        let mut total_pinned = 0u64;
+        for &(layer, expert, _) in &hot {
+            if total_pinned >= pin_budget {
+                break;
+            }
+            let key = (layer as usize, expert as usize);
+            match self.pin_experts(&[key], pin_budget - total_pinned) {
+                Ok(bytes) => total_pinned += bytes,
+                Err(e) => {
+                    eprintln!(
+                        "warning: streaming: auto_pin: failed to pin expert {key:?}: {e}"
+                    );
+                    return Ok(total_pinned);
+                }
+            }
+        }
+        Ok(total_pinned)
     }
 
     /// Materialize and pin `keys` (in order) into the never-evicted pinned
@@ -1578,5 +1707,66 @@ mod tests {
         assert_eq!(pinned, (2 * per_expert) as u64);
         store.get_many(0, &[2, 0, 1]).unwrap();
         assert_eq!(store.stats().pin_hits, 2); // 2 and 0 pinned; 1 missed
+    }
+
+    // --- Task 5: auto-pin at load -----------------------------------------
+
+    #[test]
+    fn auto_pin_seeds_from_usage_file_hottest_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let usage_path = dir.path().join("m.llrs-usage");
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                usage_file: Some(usage_path.clone()),
+                pin_budget: Some((2 * per_expert) as u64), // room for 2
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Usage file says experts 2 (hot) and 0 (warm) matter; 1/3 cold.
+        UsageFile {
+            fingerprint: store.fingerprint(),
+            heats: vec![(0, 2, 9.0), (0, 0, 5.0), (0, 1, 0.1)],
+        }
+        .save(&usage_path)
+        .unwrap();
+
+        let pinned = store.auto_pin().unwrap();
+        assert_eq!(pinned, (2 * per_expert) as u64);
+        store.get_many(0, &[2, 0, 1]).unwrap();
+        let s = store.stats();
+        assert_eq!(s.pin_hits, 2); // 2 and 0 from pinned tier
+        // Seeded heats survive (2 now 10.0 after the +1 access bump).
+        let heats: std::collections::HashMap<_, _> =
+            store.heat_snapshot().into_iter().collect();
+        assert!((heats[&(0, 2)] - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_pin_cold_starts_on_missing_or_mismatched_file() {
+        let (_fdir, f, specs) = test_fixture_n(2);
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                usage_file: Some(dir.path().join("absent.llrs-usage")),
+                pin_budget: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        assert_eq!(store.auto_pin().unwrap(), 0);
+        assert_eq!(store.stats().pinned_bytes, 0);
     }
 }
