@@ -203,6 +203,14 @@ impl LoaderPool {
         guard.epoch += 1;
         guard.epoch
     }
+
+    /// The pool's current epoch, read under the lock. New speculative
+    /// submissions stamp themselves with this so a later `bump_epoch` can
+    /// cancel them; demand submissions ignore epoch entirely.
+    pub(crate) fn current_epoch(&self) -> u64 {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.epoch
+    }
 }
 
 impl Drop for LoaderPool {
