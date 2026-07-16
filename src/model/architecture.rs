@@ -135,6 +135,9 @@ pub enum Architecture {
     Ernie45Moe,
     HunyuanMoe,
     HunyuanDense,
+    /// Tencent Hy3 (Hunyuan 3): 295B/21B-active MoE, no public GGUF yet —
+    /// the "hy3" arch string below is provisional pending one existing.
+    Hy3,
     SmolLM3,
     OpenAIMoe,
     LFM2,
@@ -279,6 +282,7 @@ impl Architecture {
             "ernie4_5-moe" => Self::Ernie45Moe,
             "hunyuan-moe" => Self::HunyuanMoe,
             "hunyuan-dense" => Self::HunyuanDense,
+            "hy3" => Self::Hy3,
             "smollm3" => Self::SmolLM3,
             "gpt-oss" => Self::OpenAIMoe,
             "lfm2" => Self::LFM2,
@@ -420,6 +424,7 @@ impl Architecture {
             Self::Ernie45Moe => "ernie4_5-moe",
             Self::HunyuanMoe => "hunyuan-moe",
             Self::HunyuanDense => "hunyuan-dense",
+            Self::Hy3 => "hy3",
             Self::SmolLM3 => "smollm3",
             Self::OpenAIMoe => "gpt-oss",
             Self::LFM2 => "lfm2",
@@ -548,6 +553,9 @@ impl Architecture {
                 | Self::Gemma4
                 | Self::Cohere2
                 | Self::Olmo2
+                | Self::HunyuanDense
+                | Self::HunyuanMoe
+                | Self::Hy3
         )
     }
 
@@ -767,5 +775,18 @@ mod tests {
         assert!(!arch.is_moe());
         assert!(!arch.has_combined_qkv());
         assert!(!arch.has_no_gate_ffn());
+    }
+
+    #[test]
+    fn hunyuan_variants_use_qk_norm() {
+        assert!(Architecture::HunyuanDense.uses_qk_norm());
+        assert!(Architecture::HunyuanMoe.uses_qk_norm());
+    }
+
+    #[test]
+    fn hy3_uses_qk_norm_and_round_trips_gguf_string() {
+        assert!(Architecture::Hy3.uses_qk_norm());
+        assert_eq!(Architecture::from_gguf_str("hy3"), Architecture::Hy3);
+        assert_eq!(Architecture::Hy3.as_str(), "hy3");
     }
 }

@@ -1113,6 +1113,11 @@ impl GpuOnlyInference {
                 }
                 FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
                 FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
+                FfnLayer::DeepSeekMoe(_) => {
+                    return Err(BackendError::OperationFailed(
+                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the CUDA GPU backend; use the CPU backend for this model".into(),
+                    ));
+                }
                 FfnLayer::Identity => unreachable!(),
             }
 
@@ -1226,6 +1231,11 @@ impl GpuOnlyInference {
             }
             FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
             FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
+            FfnLayer::DeepSeekMoe(_) => {
+                return Err(BackendError::OperationFailed(
+                    "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the CUDA GPU backend; use the CPU backend for this model".into(),
+                ));
+            }
             FfnLayer::Identity => unreachable!(),
         }
 
