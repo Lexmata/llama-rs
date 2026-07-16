@@ -34,6 +34,19 @@ pub struct StreamingConfig {
     /// Opt-in cache requantization (`--streaming-requant`). `None` (default)
     /// caches tensors at their source dtype.
     pub requant: Option<RequantMode>,
+    /// Path to the on-disk expert-usage learning cache. `None` disables
+    /// persistence. The CLI derives a default (`<model>.llrs-usage`, or
+    /// `llrs-usage` inside the model directory for directory-based models)
+    /// after resolving the model path, since this struct alone doesn't know
+    /// it.
+    pub usage_file: Option<std::path::PathBuf>,
+    /// RAM budget for pinning "hot" experts predicted from the usage file.
+    /// `None` = auto-derive at the engine level; `Some(0)` = pinning
+    /// disabled.
+    pub pin_budget: Option<u64>,
+    /// How many experts to re-pin per generation step based on updated
+    /// usage stats. `0` = off.
+    pub repin: usize,
 }
 
 impl Default for StreamingConfig {
@@ -44,6 +57,9 @@ impl Default for StreamingConfig {
             io_threads: 8,
             cache: CacheMode::Lru,
             requant: None,
+            usage_file: None,
+            pin_budget: None,
+            repin: 0,
         }
     }
 }
@@ -59,6 +75,9 @@ pub fn streaming_config_from_flags(
     io_threads: usize,
     cache: &str,
     requant: Option<&str>,
+    usage_file: Option<&str>,
+    pin_budget: Option<&str>,
+    repin: usize,
     available_ram: u64,
 ) -> Result<StreamingConfig, String> {
     let cache_mode = match cache {
@@ -84,12 +103,28 @@ pub fn streaming_config_from_flags(
         None if streaming => Some(available_ram / 2),
         None => None,
     };
+    // "off" explicitly disables persistence; any other value is a path;
+    // `None` (flag omitted) also resolves to `None` at this level — the CLI
+    // derives the model-relative default afterward, since this function
+    // doesn't know the model path.
+    let usage_file = match usage_file {
+        Some("off") => None,
+        Some(path) => Some(std::path::PathBuf::from(path)),
+        None => None,
+    };
+    let pin_budget = match pin_budget {
+        Some(b) => Some(parse_budget(b, available_ram)?),
+        None => None,
+    };
     Ok(StreamingConfig {
         enabled: streaming,
         budget_bytes,
         io_threads,
         cache: cache_mode,
         requant: requant_mode,
+        usage_file,
+        pin_budget,
+        repin,
     })
 }
 
@@ -209,30 +244,107 @@ mod tests {
 
     #[test]
     fn flags_to_config() {
-        let c = streaming_config_from_flags(true, Some("10%"), 4, "off", None, 1000).unwrap();
+        let c = streaming_config_from_flags(
+            true,
+            Some("10%"),
+            4,
+            "off",
+            None,
+            None,
+            None,
+            0,
+            1000,
+        )
+        .unwrap();
         assert!(c.enabled);
         assert_eq!(c.budget_bytes, Some(100));
         assert_eq!(c.io_threads, 4);
         assert_eq!(c.cache, CacheMode::ViewOnly);
-        let d = streaming_config_from_flags(false, None, 8, "lru", None, 1000).unwrap();
+        let d =
+            streaming_config_from_flags(false, None, 8, "lru", None, None, None, 0, 1000)
+                .unwrap();
         assert!(!d.enabled);
         assert_eq!(d.budget_bytes, None);
-        assert!(streaming_config_from_flags(true, None, 8, "bogus", None, 1000).is_err());
+        assert!(
+            streaming_config_from_flags(true, None, 8, "bogus", None, None, None, 0, 1000)
+                .is_err()
+        );
     }
 
     #[test]
     fn default_budget_resolves_to_half_available_ram() {
-        let c = streaming_config_from_flags(true, None, 8, "lru", None, 1000).unwrap();
+        let c = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, 1000)
+            .unwrap();
         assert_eq!(c.budget_bytes, Some(500));
     }
 
     #[test]
     fn requant_flag_parses() {
-        let c = streaming_config_from_flags(true, None, 8, "lru", Some("q8_0"), 1000).unwrap();
+        let c = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            Some("q8_0"),
+            None,
+            None,
+            0,
+            1000,
+        )
+        .unwrap();
         assert_eq!(c.requant, Some(RequantMode::Q8_0));
-        assert!(streaming_config_from_flags(true, None, 8, "lru", Some("q4_k"), 1000).is_err());
-        let d = streaming_config_from_flags(true, None, 8, "lru", None, 1000).unwrap();
+        assert!(streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            Some("q4_k"),
+            None,
+            None,
+            0,
+            1000
+        )
+        .is_err());
+        let d = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, 1000)
+            .unwrap();
         assert_eq!(d.requant, None);
+    }
+
+    #[test]
+    fn phase3_flags_parse() {
+        let c = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            Some("/tmp/x.usage"),
+            Some("1G"),
+            4,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(
+            c.usage_file,
+            Some(std::path::PathBuf::from("/tmp/x.usage"))
+        );
+        assert_eq!(c.pin_budget, Some(1 << 30));
+        assert_eq!(c.repin, 4);
+
+        let off = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            Some("off"),
+            None,
+            0,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(off.usage_file, None);
+        assert_eq!(off.pin_budget, None);
     }
 
     #[test]

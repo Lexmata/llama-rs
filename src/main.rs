@@ -121,6 +121,22 @@ enum Commands {
         /// Only "q8_0" is supported; requires --streaming-cache lru (default: off).
         #[arg(long, value_name = "MODE")]
         streaming_requant: Option<String>,
+
+        /// Path to the expert-usage learning cache, or "off" to disable
+        /// persistence. Default: `<model>.llrs-usage` next to the model.
+        #[arg(long, value_name = "PATH|off")]
+        streaming_usage_file: Option<String>,
+
+        /// RAM budget for pinning "hot" experts predicted from the usage
+        /// file: "50%", "24G", "512M", or bytes. Default: streaming budget
+        /// minus working-set headroom when a usage file exists.
+        #[arg(long, value_name = "SIZE")]
+        streaming_pin_budget: Option<String>,
+
+        /// Re-pin this many experts per generation step based on updated
+        /// usage stats (default: 0, off).
+        #[arg(long, default_value_t = 0)]
+        streaming_repin: usize,
     },
 
     /// Interactive chat mode (local model or remote server)
@@ -726,6 +742,9 @@ fn main() {
             streaming_io_threads,
             streaming_cache,
             streaming_requant,
+            streaming_usage_file,
+            streaming_pin_budget,
+            streaming_repin,
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
@@ -739,15 +758,46 @@ fn main() {
             config.tokenizer_path = tokenizer;
             config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
+            let model_path = resolve_model_path(&model, &cfg);
             match llama_rs::model::streaming::streaming_config_from_flags(
                 streaming,
                 streaming_budget.as_deref(),
                 streaming_io_threads,
                 &streaming_cache,
                 streaming_requant.as_deref(),
+                streaming_usage_file.as_deref(),
+                streaming_pin_budget.as_deref(),
+                streaming_repin,
                 llama_rs::model::streaming::available_ram_bytes(),
             ) {
-                Ok(streaming_cfg) => config.streaming = Some(streaming_cfg),
+                Ok(mut streaming_cfg) => {
+                    // The config builder doesn't know the model path, so the
+                    // default usage-file location (derived from it) is
+                    // filled in here — but only when the flag wasn't
+                    // explicitly "off".
+                    if streaming_cfg.enabled
+                        && streaming_cfg.usage_file.is_none()
+                        && streaming_usage_file.as_deref() != Some("off")
+                    {
+                        let model_path_buf = std::path::Path::new(&model_path);
+                        streaming_cfg.usage_file = Some(if model_path_buf.is_dir() {
+                            model_path_buf.join("llrs-usage")
+                        } else {
+                            let stem = model_path_buf
+                                .file_stem()
+                                .map(std::ffi::OsStr::to_os_string)
+                                .unwrap_or_else(|| model_path_buf.as_os_str().to_os_string());
+                            let mut file_name = stem;
+                            file_name.push(".llrs-usage");
+                            model_path_buf
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map(|p| p.join(&file_name))
+                                .unwrap_or_else(|| std::path::PathBuf::from(&file_name))
+                        });
+                    }
+                    config.streaming = Some(streaming_cfg);
+                }
                 Err(e) => {
                     eprintln!("Error: {}", e);
                     std::process::exit(1);
@@ -764,9 +814,7 @@ fn main() {
                     config.use_gpu = true;
                 }
             }
-            if let Err(e) =
-                run_inference(&resolve_model_path(&model, &cfg), prompt.as_deref(), config)
-            {
+            if let Err(e) = run_inference(&model_path, prompt.as_deref(), config) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
