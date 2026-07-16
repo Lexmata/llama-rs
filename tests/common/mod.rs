@@ -2,7 +2,7 @@
 //! Qwen3-MoE-shaped GGUF small enough to load and generate from in
 //! milliseconds, plus a greedy-decode helper with no sampling.
 
-use llama_rs::gguf::{GgmlType, GgufBuilder, MetadataValue, TensorToWrite};
+use llama_rs::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
 
 /// Fixture shape (kept in sync with `write_tiny_moe_gguf`). Exposed so
 /// `floor_budget` can replicate `ExpertStore::validate_budget`'s formula
@@ -78,6 +78,19 @@ pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
         .metadata(
             format!("{arch}.expert_feed_forward_length"),
             MetadataValue::Uint32(EXPERT_FFN as u32),
+        )
+        // Minimal vocab so `Tokenizer::from_gguf` (and thus `Engine::load`)
+        // can build a tokenizer from this fixture directly, mirroring
+        // `write_tiny_moe_gguf_for_engine_test` in `src/engine.rs`'s own
+        // test module. Harmless for callers that only use the loader path
+        // and never construct a `Tokenizer`.
+        .metadata(
+            "tokenizer.ggml.tokens",
+            MetadataValue::Array(MetadataArray {
+                values: (0..VOCAB)
+                    .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                    .collect(),
+            }),
         );
 
     // Global tensors.
