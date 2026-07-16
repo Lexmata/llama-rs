@@ -18,6 +18,12 @@ use super::usage::UsageFile;
 /// Decay factor for expert routing heat over time (phase 3: learning cache).
 pub(crate) const HEAT_DECAY: f32 = 0.9;
 
+/// Live-repin hysteresis (spec §2): a non-pinned expert only displaces the
+/// coldest pinned expert once its heat exceeds the pinned expert's heat by
+/// this factor. Prevents thrashing swaps between two experts with nearly
+/// equal heat.
+pub(crate) const REPIN_HYSTERESIS: f32 = 1.25;
+
 /// Set once the first tensor is skipped by `--streaming-requant` (dtype not
 /// BF16/F16, or numel not 32-aligned) so the fallback warning prints at most
 /// once per process rather than once per skipped tensor.
@@ -158,6 +164,9 @@ pub struct StoreStats {
     /// `entries` map. A pinned hit still bumps `hits` and heat, but never
     /// touches LRU recency (there is no LRU entry to touch).
     pub pin_hits: u64,
+    /// Number of live-repin swaps performed by `on_generation_end`
+    /// (unpin coldest-pinned, pin hottest-unpinned). See `REPIN_HYSTERESIS`.
+    pub repin_swaps: u64,
 }
 
 /// A resident cache entry plus its recency stamp. The stamp is a plain
@@ -319,6 +328,141 @@ impl ExpertStore {
             *heat *= HEAT_DECAY;
         }
         cache.heats.retain(|_, heat| *heat >= 1e-3);
+    }
+
+    /// Generation-boundary hook (spec §2: learning cache). Runs, in order:
+    /// (1) up to `config.repin` live-repin swaps (see `repin_one`), so this
+    /// generation's heat is compared at full weight before decay; (2)
+    /// `decay_heats()`; (3) if `config.usage_file` is set, a snapshot of the
+    /// (post-decay) heats plus this store's fingerprint is written via
+    /// `UsageFile::save`.
+    ///
+    /// Advisory throughout: a failed usage-file save is warned, never
+    /// propagated — this hook must never abort the generation loop it's
+    /// called from. Cheap when repin and the usage file are both off (one
+    /// lock for decay, no-ops otherwise).
+    pub fn on_generation_end(&self) {
+        for _ in 0..self.config.repin {
+            if !self.repin_one() {
+                break;
+            }
+        }
+
+        self.decay_heats();
+
+        if let Some(path) = self.config.usage_file.as_ref() {
+            let heats = self
+                .heat_snapshot()
+                .into_iter()
+                .map(|((layer, expert), heat)| (layer as u32, expert as u32, heat))
+                .collect();
+            let usage = UsageFile {
+                fingerprint: self.fingerprint(),
+                heats,
+            };
+            if let Err(e) = usage.save(path) {
+                eprintln!(
+                    "warning: streaming: failed to save usage file {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// One live-repin attempt (spec §2): find the hottest non-pinned expert
+    /// and the coldest pinned expert under a single lock acquisition; if the
+    /// hottest-unpinned's heat is at least `REPIN_HYSTERESIS` times the
+    /// coldest-pinned's heat, swap them. Returns whether a swap happened
+    /// (`on_generation_end` uses this to stop early once no swap occurs,
+    /// since the decision can't newly succeed without a state change).
+    ///
+    /// Locking discipline mirrors `pin_experts`/`get_many`: the decision is
+    /// made under one lock, the new pin is materialized OUTSIDE the lock
+    /// (real disk I/O), then the store re-locks to install — re-verifying
+    /// the coldest-pinned key is still pinned and the hottest-unpinned key
+    /// is still at least `REPIN_HYSTERESIS`x hotter under the (possibly
+    /// changed) current heats, skipping the swap if either no longer holds.
+    fn repin_one(&self) -> bool {
+        let decision = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let hottest_unpinned = cache
+                .heats
+                .iter()
+                .filter(|(k, _)| !cache.pinned.contains_key(k))
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(&k, &h)| (k, h));
+            let coldest_pinned = cache
+                .pinned
+                .keys()
+                .map(|&k| (k, cache.heats.get(&k).copied().unwrap_or(0.0)))
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            match (hottest_unpinned, coldest_pinned) {
+                (Some((hot_key, hot_heat)), Some((cold_key, cold_heat)))
+                    if hot_heat >= REPIN_HYSTERESIS * cold_heat =>
+                {
+                    Some((hot_key, cold_key))
+                }
+                _ => None,
+            }
+        };
+        let Some((hot_key, cold_key)) = decision else {
+            return false;
+        };
+
+        // Materialize the new pin outside the lock (real disk I/O).
+        let (layer_idx, e) = hot_key;
+        let specs = {
+            let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+            match layers.get(&layer_idx) {
+                Some(s) => Arc::clone(s),
+                None => return false,
+            }
+        };
+        let Some(spec) = specs.get(e) else {
+            return false;
+        };
+        let entry = match self.materialize_owned(spec) {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("warning: streaming: repin: failed to materialize {hot_key:?}: {err}");
+                return false;
+            }
+        };
+        let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+
+        // Re-lock, re-verify the decision still holds, then install.
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if !cache.pinned.contains_key(&cold_key) || cache.pinned.contains_key(&hot_key) {
+            return false;
+        }
+        let hot_heat = cache.heats.get(&hot_key).copied().unwrap_or(0.0);
+        let cold_heat = cache.heats.get(&cold_key).copied().unwrap_or(0.0);
+        if !(hot_heat >= REPIN_HYSTERESIS * cold_heat) {
+            return false;
+        }
+
+        if let Some(cold_entry) = cache.pinned.remove(&cold_key) {
+            cache.stats.pinned_bytes =
+                cache.stats.pinned_bytes.saturating_sub(cold_entry.bytes as u64);
+        }
+        // Pinned tier wins: if `hot_key` happened to be resident as a plain
+        // LRU entry, transfer its accounting the same way `pin_experts` does
+        // rather than double-counting it between `resident_bytes` and
+        // `pinned_bytes`.
+        if let Some(existing) = cache.entries.remove(&hot_key) {
+            if Arc::strong_count(&existing.expert) == 1 {
+                cache.stats.resident_bytes =
+                    cache.stats.resident_bytes.saturating_sub(existing.expert.bytes as u64);
+            } else {
+                cache.evicted_pending.push(existing.expert);
+            }
+        }
+        let entry_bytes = entry.bytes as u64;
+        cache.stats.bytes_read += disk_bytes;
+        cache.stats.pinned_bytes += entry_bytes;
+        cache.pinned.insert(hot_key, entry);
+        cache.stats.repin_swaps += 1;
+        true
     }
 
     /// Shared working-set floor computation (spec §6, extracted for reuse by
@@ -1768,5 +1912,64 @@ mod tests {
         store.register_layer(0, specs);
         assert_eq!(store.auto_pin().unwrap(), 0);
         assert_eq!(store.stats().pinned_bytes, 0);
+    }
+
+    #[test]
+    fn repin_swaps_hotter_streamed_for_coldest_pinned_with_hysteresis() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                usage_file: Some(dir.path().join("u.llrs-usage")),
+                pin_budget: Some(per_expert as u64), // exactly 1 pinned slot
+                repin: 4,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        store.pin_experts(&[(0, 0)], per_expert as u64).unwrap();
+
+        // Make expert 3 much hotter than pinned expert 0.
+        for _ in 0..10 {
+            store.get_many(0, &[3]).unwrap();
+        }
+        // heat(0,3) = 10.0 (1 miss + 9 hits, each +1.0).
+        store.get_many(0, &[0]).unwrap(); // pinned hit: heat(0,0) = 1.0 (pin itself isn't an access)
+
+        store.on_generation_end();
+        // Repin, one iteration at a time (config.repin = 4, loop breaks early
+        // once a call makes no swap):
+        //   iter 1: hottest unpinned = (0,3) heat=10.0; coldest pinned =
+        //     (0,0) heat=1.0. 10.0 >= 1.25*1.0=1.25 -> swap. repin_swaps=1.
+        //     Now pinned={(0,3)}, unpinned heats={(0,0): 1.0}.
+        //   iter 2: hottest unpinned = (0,0) heat=1.0; coldest pinned =
+        //     (0,3) heat=10.0. 1.0 >= 1.25*10.0=12.5 is false -> no swap,
+        //     loop breaks. repin_swaps stays 1.
+        // Then decay_heats(): heat(0,0) = 1.0*0.9 = 0.9, heat(0,3) = 10.0*0.9 = 9.0.
+        let s = store.stats();
+        assert_eq!(s.repin_swaps, 1);
+        // Expert 3 now pinned: fetching it is a pin hit, not a miss.
+        let before = store.stats().pin_hits;
+        store.get_many(0, &[3]).unwrap();
+        assert_eq!(store.stats().pin_hits, before + 1);
+        // Usage file was written.
+        assert!(dir.path().join("u.llrs-usage").exists());
+
+        // Hysteresis: near-equal heats do NOT swap.
+        // After the get_many above, heat(0,3) = 9.0 + 1.0 = 10.0 (pin hit).
+        // heat(0,1) after this call = 1.0 (fresh LRU miss); heat(0,0) is
+        // still 0.9 from the decay above (unreferenced since).
+        store.get_many(0, &[1]).unwrap();
+        // hottest unpinned = max(heat(0,0)=0.9, heat(0,1)=1.0) = 1.0.
+        // coldest pinned = heat(0,3) = 10.0. 1.0 >= 1.25*10.0=12.5 is false,
+        // so on_generation_end's repin makes no swap.
+        let swaps = store.stats().repin_swaps;
+        store.on_generation_end();
+        assert_eq!(store.stats().repin_swaps, swaps);
     }
 }

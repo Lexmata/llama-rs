@@ -1271,6 +1271,9 @@ fn run_inference(
     if use_mtp {
         let text = engine.generate(raw_prompt, n_predict)?;
         println!("{}", text);
+        if let Some(store) = engine.expert_store() {
+            store.on_generation_end();
+        }
         return Ok(());
     }
 
@@ -1288,6 +1291,7 @@ fn run_inference(
         eprintln!("GPU dispatch: {hits} hits, {fallbacks} cpu fallbacks");
     }
     if let Some(store) = engine.expert_store() {
+        store.on_generation_end();
         let stats = store.stats();
         // eprintln (not tracing): the CLI installs no subscriber, and
         // the perf report reads these counters.
@@ -1386,6 +1390,9 @@ fn run_chat(
             let text = token_result?;
             print!("{}", text);
             io::stdout().flush()?;
+        }
+        if let Some(store) = chat.engine().expert_store() {
+            store.on_generation_end();
         }
 
         println!();
