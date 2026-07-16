@@ -317,7 +317,12 @@ impl ExpertStore {
     pub fn heat_snapshot(&self) -> Vec<((usize, usize), f32)> {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let mut heats: Vec<_> = cache.heats.iter().map(|(k, v)| (*k, *v)).collect();
-        heats.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Stable total order: heat descending, then (layer, expert) ascending
+        // as a deterministic tie-break — otherwise HashMap iteration order
+        // decides which expert wins a tie, which is nondeterministic across
+        // runs (and even across identical inputs on different hash-seeded
+        // processes).
+        heats.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         heats
     }
 
@@ -618,7 +623,14 @@ impl ExpertStore {
         // Hottest-first, heat > 0 only.
         let mut hot: Vec<(u32, u32, f32)> =
             usage.heats.iter().copied().filter(|&(_, _, h)| h > 0.0).collect();
-        hot.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        // Stable total order: heat descending, then (layer, expert) ascending
+        // as a deterministic tie-break, so which expert pins at a partial
+        // budget doesn't depend on `usage.heats`' (Vec, but originally
+        // HashMap-iteration-derived) order.
+        hot.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+        });
 
         // Pin one key at a time (rather than a single `pin_experts` call over
         // all keys) so a failure partway through still reports the bytes
@@ -1961,6 +1973,36 @@ mod tests {
             store.heat_snapshot().into_iter().collect();
         assert!((heats[&(0, 2)] - 9.0).abs() < 1e-6);
         assert!((heats[&(0, 0)] - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn heat_snapshot_breaks_ties_deterministically_by_layer_expert() {
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Two experts with equal heat: (0,1) and (0,3) via equal-count access.
+        store.get_many(0, &[3]).unwrap();
+        store.get_many(0, &[1]).unwrap();
+        store.get_many(0, &[2]).unwrap();
+
+        let snapshot = store.heat_snapshot();
+        // All three have heat 1.0 (single access each); tie-break must order
+        // them by (layer, expert) ascending regardless of access order.
+        let tied: Vec<_> = snapshot
+            .iter()
+            .filter(|&&(_, h)| (h - 1.0).abs() < 1e-6)
+            .map(|&(k, _)| k)
+            .collect();
+        assert_eq!(tied, vec![(0, 1), (0, 2), (0, 3)]);
     }
 
     #[test]
