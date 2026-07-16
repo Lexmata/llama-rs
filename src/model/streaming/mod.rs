@@ -4,6 +4,7 @@
 mod config;
 mod spec;
 pub(crate) mod store;
+mod usage;
 
 pub use config::{
     available_ram_bytes, parse_budget, streaming_config_from_flags, CacheMode, RequantMode,
@@ -11,6 +12,7 @@ pub use config::{
 };
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, WeightSource};
+pub use usage::UsageFile;
 
 /// Resolve the three expert tensors for a MoE layer as lazy `TensorSpec`s,
 /// slice them per-expert, and register the layer with the `ExpertStore`.
