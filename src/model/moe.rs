@@ -439,6 +439,11 @@ impl ExpertBank {
         self.len() == 0
     }
 
+    /// Whether this bank streams experts from disk (vs. resident in RAM).
+    pub fn is_streamed(&self) -> bool {
+        matches!(self, ExpertBank::Streamed { .. })
+    }
+
     pub fn as_resident(&self) -> Option<&Vec<MoeExpert>> {
         match self {
             Self::Resident(v) => Some(v),

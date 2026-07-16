@@ -1520,6 +1520,280 @@ impl TransformerLayer {
         }
     }
 
+    /// Attention half of the serial-residual `forward`, for the batched
+    /// streaming-MoE prefill path.
+    ///
+    /// Runs the `freq_base` override, `attn_norm`, the attention match (all
+    /// four variants), the optional `post_attn_norm`, and the attention
+    /// residual, returning the post-attention residual state `h` (i.e.
+    /// everything `forward` does UP TO `ffn_norm`).
+    ///
+    /// # Duplication note
+    /// This DUPLICATES `forward`'s steps 1-3 verbatim rather than refactoring
+    /// `forward` to call it. `forward` stays byte-for-byte unchanged so every
+    /// existing resident/decode caller is unaffected; the byte-identity test
+    /// (`forward_attention_then_ffn_batch_equals_forward_single_token`)
+    /// guarantees this half matches. Intentional — correctness over DRY.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_attention(
+        &self,
+        x: &Tensor,
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+        pos: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        backend: &dyn Backend,
+        recurrent_state: Option<&mut super::deltanet::RecurrentLayerState>,
+        skip_kv: bool,
+    ) -> ModelResult<Tensor> {
+        let hidden_size = x.shape().last().copied().unwrap_or(0);
+
+        let freq_base = if self.rope_freq_base_override > 0.0 {
+            self.rope_freq_base_override
+        } else {
+            freq_base
+        };
+
+        let mut norm_out = Tensor::zeros(x.shape().to_vec(), DType::F32);
+        self.attn_norm.forward(x, &mut norm_out, backend)?;
+
+        let attn_out = match &self.attn_layer {
+            AttentionLayer::FullAttention(attn) => attn.forward(
+                &norm_out, k_cache, v_cache, pos, freq_base, freq_scale, backend, skip_kv,
+            )?,
+            AttentionLayer::DeltaNet(dn) => {
+                let state = recurrent_state.ok_or_else(|| {
+                    ModelError::ConfigError("DeltaNet layer requires recurrent state".into())
+                })?;
+                match state {
+                    super::deltanet::RecurrentLayerState::DeltaNet(ds) => {
+                        dn.forward(&norm_out, ds, backend)?
+                    }
+                    _ => {
+                        return Err(ModelError::ConfigError(
+                            "Expected DeltaNet state for DeltaNet layer".into(),
+                        ));
+                    }
+                }
+            }
+            AttentionLayer::Mamba(mb) => {
+                let state = recurrent_state.ok_or_else(|| {
+                    ModelError::ConfigError("Mamba layer requires recurrent state".into())
+                })?;
+                match state {
+                    super::deltanet::RecurrentLayerState::Mamba(ms) => {
+                        mb.forward(&norm_out, ms, backend)?
+                    }
+                    _ => {
+                        return Err(ModelError::ConfigError(
+                            "Expected Mamba state for Mamba layer".into(),
+                        ));
+                    }
+                }
+            }
+            AttentionLayer::Mamba2(mb) => {
+                let state = recurrent_state.ok_or_else(|| {
+                    ModelError::ConfigError("Mamba2 layer requires recurrent state".into())
+                })?;
+                match state {
+                    super::deltanet::RecurrentLayerState::Mamba2(ms) => {
+                        mb.forward(&norm_out, ms, backend)?
+                    }
+                    _ => {
+                        return Err(ModelError::ConfigError(
+                            "Expected Mamba2 state for Mamba2 layer".into(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        let x_data = x.as_f32()?;
+        let x_start = if x.ndim() == 2 {
+            (x.shape()[0] - 1) * hidden_size
+        } else {
+            0
+        };
+
+        // h = x + (post_attn_normed) attn_out (serial-residual path). The
+        // Identity/parallel-residual branches of `forward` are not part of the
+        // batched streamed-MoE path, so this half only reproduces the serial
+        // residual (the same one streamed MoE uses).
+        let mut h = attn_out;
+
+        if let Some(ref pan) = self.post_attn_norm {
+            let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
+            pan.forward(&h, &mut normed, backend)?;
+            h = normed;
+        }
+
+        {
+            let h_data = h.as_f32_mut()?;
+            let x_slice = &x_data[x_start..x_start + hidden_size];
+            for (a, &xv) in h_data.iter_mut().zip(x_slice.iter()) {
+                *a += xv;
+            }
+        }
+
+        Ok(h)
+    }
+
+    /// FFN half of the serial-residual `forward`, batched across N tokens'
+    /// post-attention residual states.
+    ///
+    /// For each token: `ffn_norm`, the FFN, optional `post_ffn_norm`, the FFN
+    /// residual, PLIE (Gemma 4), and `layer_output_scale`. For a MoE FFN this
+    /// runs ONE `forward_batch` across all N tokens (union-fetch / chunked for
+    /// the streamed bank) instead of N per-token `forward` calls; the batched
+    /// path is proven byte-identical to per-token `forward`, so each output
+    /// matches `forward`'s FFN half exactly.
+    ///
+    /// `per_layer_inputs[i]` is the PLIE signal for token `i` (may be `None`).
+    ///
+    /// # Duplication note
+    /// Steps 4-8 of `forward` are DUPLICATED here (per token) rather than
+    /// refactoring `forward`. `forward` stays byte-for-byte unchanged; the
+    /// byte-identity test guarantees the FFN half matches. Intentional.
+    ///
+    /// # FFN-variant handling
+    /// - `Moe` / `DeepSeekMoe`: single batched `forward_batch`.
+    /// - `Dense` / `NoGate`: per-token loop replicating `forward`'s step-5
+    ///   dense path (no batched kernel exists; correctness preserved).
+    /// - `Identity`: unreachable via the batched caller (Identity is a distinct
+    ///   early-return branch in `forward` with no `ffn_norm`/FFN); returns a
+    ///   `ConfigError` rather than silently producing a wrong result.
+    pub fn forward_ffn_batch(
+        &self,
+        post_attn: &[&Tensor],
+        per_layer_inputs: &[Option<&[f32]>],
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<Tensor>> {
+        let n = post_attn.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if per_layer_inputs.len() != n {
+            return Err(ModelError::ConfigError(format!(
+                "forward_ffn_batch: per_layer_inputs len {} != post_attn len {n}",
+                per_layer_inputs.len()
+            )));
+        }
+
+        // Step 4 (per token): ffn_norm_out_i = ffn_norm(post_attn[i]).
+        let mut ffn_norm_outs: Vec<Tensor> = Vec::with_capacity(n);
+        for &h in post_attn {
+            let hidden_size = h.shape().last().copied().unwrap_or(0);
+            let mut ffn_norm_out = Tensor::zeros(vec![hidden_size], DType::F32);
+            self.ffn_norm.forward(h, &mut ffn_norm_out, backend)?;
+            ffn_norm_outs.push(ffn_norm_out);
+        }
+
+        // Step 5: the FFN. For MoE, ONE batched forward across all tokens.
+        let mut ffn_outs: Vec<Tensor> = match &self.ffn_layer {
+            FfnLayer::Moe(moe) => {
+                let refs: Vec<&Tensor> = ffn_norm_outs.iter().collect();
+                moe.forward_batch(&refs, backend).map_err(ModelError::Backend)?
+            }
+            FfnLayer::DeepSeekMoe(moe) => {
+                let refs: Vec<&Tensor> = ffn_norm_outs.iter().collect();
+                moe.forward_batch(&refs, backend)?
+            }
+            FfnLayer::Dense(ffn) => {
+                let mut outs = Vec::with_capacity(n);
+                for fno in &ffn_norm_outs {
+                    let hidden_size = fno.shape().last().copied().unwrap_or(0);
+                    let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
+                    ffn.forward(fno, &mut out, backend)?;
+                    outs.push(out);
+                }
+                outs
+            }
+            FfnLayer::NoGate(ffn) => {
+                let mut outs = Vec::with_capacity(n);
+                for fno in &ffn_norm_outs {
+                    let hidden_size = fno.shape().last().copied().unwrap_or(0);
+                    let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
+                    ffn.forward(fno, &mut out, backend)?;
+                    outs.push(out);
+                }
+                outs
+            }
+            FfnLayer::Identity => {
+                return Err(ModelError::ConfigError(
+                    "forward_ffn_batch called on an Identity FFN layer (pure-SSM); \
+                     the batched path is only for MoE/dense FFN layers"
+                        .into(),
+                ));
+            }
+        };
+
+        // Steps 6-8 (per token): post_ffn_norm, ffn residual, PLIE, scale.
+        let mut results: Vec<Tensor> = Vec::with_capacity(n);
+        for i in 0..n {
+            let h = post_attn[i];
+            let hidden_size = h.shape().last().copied().unwrap_or(0);
+            let mut ffn_out = std::mem::replace(&mut ffn_outs[i], Tensor::zeros(vec![0], DType::F32));
+
+            if let Some(ref norm) = self.post_ffn_norm {
+                let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
+                norm.forward(&ffn_out, &mut normed, backend)?;
+                ffn_out = normed;
+            }
+
+            // In-place residual: ffn_out += h (same iteration order as forward).
+            {
+                let ffn_data = ffn_out.as_f32_mut()?;
+                let h_data = h.as_f32()?;
+                for (f, &hv) in ffn_data.iter_mut().zip(h_data.iter()) {
+                    *f += hv;
+                }
+            }
+
+            // Gemma 4 PLIE.
+            if let (Some(inp_gate), Some(proj), Some(post_norm), Some(pl_input)) = (
+                &self.plie_inp_gate,
+                &self.plie_proj,
+                &self.plie_post_norm,
+                per_layer_inputs[i],
+            ) {
+                Self::apply_plie(
+                    &mut ffn_out,
+                    inp_gate,
+                    proj,
+                    post_norm,
+                    pl_input,
+                    hidden_size,
+                    backend,
+                )?;
+            }
+
+            // Gemma 4: per-layer output scaling.
+            if let Some(scale) = self.layer_output_scale {
+                let data = ffn_out.as_f32_mut()?;
+                for v in data.iter_mut() {
+                    *v *= scale;
+                }
+            }
+
+            results.push(ffn_out);
+        }
+
+        Ok(results)
+    }
+
+    /// Whether this layer's FFN is a MoE whose expert bank is streamed from
+    /// disk. The batched attention/FFN split only pays off when experts are
+    /// streamed (union-fetch amortizes disk I/O); resident MoE takes the
+    /// per-token path.
+    pub fn is_streamed_moe(&self) -> bool {
+        match &self.ffn_layer {
+            FfnLayer::Moe(m) => m.experts.is_streamed(),
+            FfnLayer::DeepSeekMoe(m) => m.routed_experts.is_streamed(),
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => false,
+        }
+    }
+
     /// Apply the PLIE (Per-Layer Input Embedding) block.
     ///
     /// This is the Gemma 4 per-layer gating mechanism:
@@ -2032,5 +2306,156 @@ mod tests {
             .unwrap();
 
         assert_eq!(out.shape(), &[4]);
+    }
+
+    /// Build a deterministic serial-residual MoE `TransformerLayer` (generic
+    /// `FfnLayer::Moe`, resident bank, FullAttention) for the attention/FFN
+    /// split byte-identity oracle. hidden=8, num_heads=2, head_dim=4, 4
+    /// experts top-2.
+    fn split_test_moe_layer() -> TransformerLayer {
+        use crate::model::moe::{ExpertBank, MoeConfig, MoeExpert, MoeLayer, MoeRouter};
+
+        const HIDDEN: usize = 8;
+        let inter = 16usize;
+        let config = MoeConfig {
+            num_experts: 4,
+            num_experts_per_token: 2,
+            expert_hidden_dim: inter,
+            num_shared_experts: 0,
+            aux_loss_coef: 0.0,
+            normalize_router_logits: true,
+            renormalize_topk: true,
+        };
+        let mut moe = MoeLayer::new(HIDDEN, config);
+        let router_w: Vec<f32> = (0..4 * HIDDEN).map(|i| ((i as f32) * 0.37).sin()).collect();
+        moe.router = MoeRouter::from_weight(
+            Tensor::from_f32(&router_w, vec![HIDDEN, 4]).unwrap(),
+            2,
+            true,
+            true,
+        );
+        let experts: Vec<MoeExpert> = (0..4)
+            .map(|e| {
+                let gate: Vec<f32> = (0..HIDDEN * inter)
+                    .map(|i| (((e * 31 + i) as f32) * 0.02).cos() * 0.1)
+                    .collect();
+                let up: Vec<f32> = (0..HIDDEN * inter)
+                    .map(|i| (((e * 17 + i) as f32) * 0.015).sin() * 0.1)
+                    .collect();
+                let down: Vec<f32> = (0..inter * HIDDEN)
+                    .map(|i| (((e * 13 + i) as f32) * 0.01).cos() * 0.1)
+                    .collect();
+                MoeExpert {
+                    gate_proj: Tensor::from_f32(&gate, vec![HIDDEN, inter]).unwrap(),
+                    up_proj: Tensor::from_f32(&up, vec![HIDDEN, inter]).unwrap(),
+                    down_proj: Tensor::from_f32(&down, vec![inter, HIDDEN]).unwrap(),
+                    use_gelu: false,
+                }
+            })
+            .collect();
+        moe.experts = ExpertBank::Resident(experts);
+
+        // Non-trivial deterministic attention weights so the attention
+        // residual actually contributes to the post-attention state.
+        let head_dim = 4usize;
+        let num_heads = 2usize;
+        let num_kv_heads = 2usize;
+        let make_w = |seed: usize, rows: usize, cols: usize| {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| (((seed * 7 + i) as f32) * 0.05).sin() * 0.3)
+                .collect();
+            Linear::new(Tensor::from_f32(&data, vec![rows, cols]).unwrap(), None).unwrap()
+        };
+        let attn = Attention::new(
+            make_w(1, HIDDEN, num_heads * head_dim),
+            make_w(2, HIDDEN, num_kv_heads * head_dim),
+            make_w(3, HIDDEN, num_kv_heads * head_dim),
+            make_w(4, num_heads * head_dim, HIDDEN),
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        );
+
+        let attn_norm = NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&[1.0; HIDDEN], vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        );
+        let ffn_norm = NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&[1.0; HIDDEN], vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        );
+
+        TransformerLayer {
+            attn_norm,
+            attn_layer: AttentionLayer::FullAttention(attn),
+            post_attn_norm: None,
+            ffn_norm,
+            ffn_layer: FfnLayer::Moe(moe),
+            post_ffn_norm: None,
+            layer_idx: 0,
+            use_parallel_residual: false,
+            rope_freq_base_override: 0.0,
+            plie_inp_gate: None,
+            plie_proj: None,
+            plie_post_norm: None,
+            layer_output_scale: None,
+        }
+    }
+
+    #[test]
+    fn forward_attention_then_ffn_batch_equals_forward_single_token() {
+        const HIDDEN: usize = 8;
+        let layer = split_test_moe_layer();
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let x = Tensor::from_f32(
+            &(0..HIDDEN).map(|j| ((j as f32) * 0.3).sin()).collect::<Vec<_>>(),
+            vec![HIDDEN],
+        )
+        .unwrap();
+
+        // Reference path: monolithic forward with its own fresh caches.
+        let mut k_cache_ref = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let mut v_cache_ref = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let expected = layer
+            .forward(
+                &x,
+                &mut k_cache_ref,
+                &mut v_cache_ref,
+                0,
+                10000.0,
+                1.0,
+                &backend,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+
+        // Composed path: forward_attention + forward_ffn_batch with an
+        // IDENTICAL set of fresh caches seeded the same way (zeros), so
+        // attention sees the same state.
+        let mut k_cache_split = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let mut v_cache_split = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let post_attn = layer
+            .forward_attention(
+                &x,
+                &mut k_cache_split,
+                &mut v_cache_split,
+                0,
+                10000.0,
+                1.0,
+                &backend,
+                None,
+                false,
+            )
+            .unwrap();
+        let batched = layer
+            .forward_ffn_batch(&[&post_attn], &[None], &backend)
+            .unwrap();
+
+        assert_eq!(batched.len(), 1);
+        assert_eq!(
+            batched[0].as_f32().unwrap(),
+            expected.as_f32().unwrap(),
+            "compose(forward_attention, forward_ffn_batch) must equal forward byte-for-byte"
+        );
     }
 }
