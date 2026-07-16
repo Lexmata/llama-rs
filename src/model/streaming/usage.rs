@@ -108,6 +108,14 @@ impl UsageFile {
         let fp_count = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
         pos += 4;
 
+        // Validate fingerprint entries (8 bytes each: layer_idx u32 + expert_count u32)
+        const FP_ENTRY_SIZE: usize = 8;
+        let fp_bytes_needed = fp_count.checked_mul(FP_ENTRY_SIZE)?;
+        let remaining = data.len().checked_sub(pos)?;
+        if remaining < fp_bytes_needed {
+            return None;
+        }
+
         let mut fingerprint = Vec::with_capacity(fp_count);
         for _ in 0..fp_count {
             let layer_idx =
@@ -125,8 +133,18 @@ impl UsageFile {
         }
 
         // Entry count u64
-        let entry_count = u64::from_le_bytes(data.get(pos..pos + 8)?.try_into().ok()?) as usize;
+        let entry_count_u64 = u64::from_le_bytes(data.get(pos..pos + 8)?.try_into().ok()?);
         pos += 8;
+        let entry_count = usize::try_from(entry_count_u64).ok()?;
+
+        // Validate heat entries (12 bytes each: layer u32 + expert u32 + heat f32)
+        const HEAT_ENTRY_SIZE: usize = 12;
+        let heat_bytes_needed = entry_count.checked_mul(HEAT_ENTRY_SIZE)?;
+        let remaining = data.len().checked_sub(pos)?;
+        if remaining < heat_bytes_needed + 4 {
+            // +4 for CRC32
+            return None;
+        }
 
         // Entries [(layer u32, expert u32, heat f32)...]
         let mut heats = Vec::with_capacity(entry_count);
@@ -137,7 +155,10 @@ impl UsageFile {
             pos += 4;
             let heat = f32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
             pos += 4;
-            heats.push((layer, expert, heat));
+            // Drop non-finite entries (NaN, Inf)
+            if heat.is_finite() {
+                heats.push((layer, expert, heat));
+            }
         }
 
         // CRC32 check
@@ -154,20 +175,36 @@ impl UsageFile {
     }
 }
 
+/// Build the CRC-32 lookup table once and cache it.
+fn crc32_table() -> &'static [u32; 256] {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        const POLY: u32 = 0xEDB88320;
+        for i in 0..256 {
+            let mut crc = i as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ POLY
+                } else {
+                    crc >> 1
+                };
+            }
+            table[i] = crc;
+        }
+        table
+    })
+}
+
 /// CRC-32 (IEEE) table-driven implementation.
 fn crc32(data: &[u8]) -> u32 {
-    // Standard IEEE CRC-32 polynomial
+    let table = crc32_table();
     let mut crc = 0xFFFFFFFF;
 
     for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB88320
-            } else {
-                crc >> 1
-            };
-        }
+        let index = ((crc ^ (*byte as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ table[index];
     }
 
     crc ^ 0xFFFFFFFF
@@ -217,5 +254,54 @@ mod tests {
         assert!(UsageFile::load(&path, &fp).is_none());
         // Missing file → None
         assert!(UsageFile::load(&dir.path().join("nope"), &fp).is_none());
+    }
+
+    #[test]
+    fn usage_file_rejects_overflow_crafted_entry_count() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("m.llrs-usage");
+        // Craft a malicious file: magic + version + zero fp_count + entry_count=u64::MAX
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"LRSU");
+        buf.extend_from_slice(&(1u32).to_le_bytes());
+        buf.extend_from_slice(&(0u32).to_le_bytes()); // fp_count = 0
+        buf.extend_from_slice(&u64::MAX.to_le_bytes()); // entry_count = u64::MAX
+        buf.extend_from_slice(&(0u32).to_le_bytes()); // dummy CRC
+        std::fs::write(&path, &buf).unwrap();
+
+        // load must return None, never panic
+        assert!(UsageFile::load(&path, &[]).is_none());
+    }
+
+    #[test]
+    fn usage_file_rejects_overflow_crafted_fingerprint_count() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("m.llrs-usage");
+        // Craft a malicious file: magic + version + fp_count=u32::MAX but no fingerprint bytes
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"LRSU");
+        buf.extend_from_slice(&(1u32).to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // fp_count = u32::MAX
+        buf.extend_from_slice(&(0u32).to_le_bytes()); // dummy CRC
+        std::fs::write(&path, &buf).unwrap();
+
+        // load must return None, never panic
+        assert!(UsageFile::load(&path, &[]).is_none());
+    }
+
+    #[test]
+    fn usage_file_filters_non_finite_heats() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("m.llrs-usage");
+        let fp = vec![(0u32, 4u32)];
+        let uf = UsageFile {
+            fingerprint: fp.clone(),
+            heats: vec![(0, 1, 1.5), (0, 2, f32::NAN), (0, 3, f32::INFINITY)],
+        };
+        uf.save(&path).unwrap();
+
+        let loaded = UsageFile::load(&path, &fp).unwrap();
+        // Only the finite heat entry should be loaded
+        assert_eq!(loaded.heats, vec![(0, 1, 1.5)]);
     }
 }
