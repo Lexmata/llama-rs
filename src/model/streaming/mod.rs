@@ -11,7 +11,7 @@ pub use config::{
     StreamingConfig,
 };
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
-pub use store::{CachedExpert, ExpertStore, WeightSource};
+pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;
 
 /// Resolve the three expert tensors for a MoE layer as lazy `TensorSpec`s,
