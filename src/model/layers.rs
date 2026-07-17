@@ -2858,6 +2858,13 @@ mod tests {
             },
             FfnLayer::DeepSeekMoe(m) => {
                 if m.routed_experts.is_streamed() {
+                    // The returned `TempDir` is intentionally dropped here:
+                    // `is_streamed_moe` only pattern-matches the variant and
+                    // never fetches an expert, so no file I/O touches the temp
+                    // GGUF. Do NOT copy this `.0` pattern into a test that
+                    // actually materializes experts — that would read a deleted
+                    // file. Keep the `TempDir` bound (like `streamed_deepseek_ffn`
+                    // returns it) for any fetch-driving reuse.
                     streamed_deepseek_ffn().0
                 } else {
                     unreachable!("table test uses only streamed DeepSeekMoe")

@@ -909,4 +909,127 @@ mod tests {
             }
         }
     }
+
+    /// M2: RESIDENT ground-truth oracle for DeepSeek's STREAMED
+    /// `forward_batch` materialization.
+    ///
+    /// The existing `forward_batch_streamed_cross_chunk_equals_per_token`
+    /// compares streamed-batched against streamed-per-token through the SAME
+    /// store — so any requant/materialization quirk cancels on both sides and
+    /// is never checked against ground truth. This test instead compares
+    /// DeepSeek `forward_batch` on a STREAMED routed bank against the identical
+    /// layer built RESIDENT, where the resident `MoeExpert`s are constructed
+    /// from the SAME fixture bytes the streamed store serves (`test_fixture` is
+    /// F32 with requant off, so the streamed store's `materialize_owned` copy is
+    /// byte-identical to the resident tensors). A production DeepSeek streamed
+    /// model takes the batched branch, so this gives that batched
+    /// materialization a real ground-truth check: if streamed materialization
+    /// ever returned wrong bytes, streamed `forward_batch` would diverge from
+    /// the resident result.
+    ///
+    /// `budget = 400` B (< 2 experts) forces the streamed union to fetch in
+    /// separate `get_many` chunks, exercising the cross-chunk materialize path.
+    #[test]
+    fn forward_batch_streamed_equals_resident_ground_truth() {
+        use crate::model::streaming::{
+            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture();
+        let backend = CpuBackend::default();
+        let hidden = 4usize;
+
+        // Resident experts built from the fixture's raw (F32) bytes — the exact
+        // bytes the streamed store's `materialize_owned` will copy out, so the
+        // two banks are ground-truth-identical unless materialization corrupts
+        // them.
+        let resident: Vec<MoeExpert> = specs
+            .iter()
+            .map(|s| MoeExpert {
+                gate_proj: {
+                    let b = f.tensor_slice(s.gate.shard, s.gate.offset, s.gate.len).unwrap();
+                    Tensor::new(b.to_vec(), s.gate.shape.clone(), s.gate.dtype).unwrap()
+                },
+                up_proj: {
+                    let b = f.tensor_slice(s.up.shard, s.up.offset, s.up.len).unwrap();
+                    Tensor::new(b.to_vec(), s.up.shape.clone(), s.up.dtype).unwrap()
+                },
+                down_proj: {
+                    let b = f.tensor_slice(s.down.shard, s.down.offset, s.down.len).unwrap();
+                    Tensor::new(b.to_vec(), s.down.shape.clone(), s.down.dtype).unwrap()
+                },
+                use_gelu: false,
+            })
+            .collect();
+
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(400), // < 2 experts ⇒ chunked union fetch
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        let router_w: Vec<f32> = (0..2 * hidden).map(|i| (i as f32) * 0.1).collect();
+        let make_cfg = || DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: false,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let make_layer = |bank: ExpertBank| {
+            DeepSeekMoeLayer::new(
+                make_cfg(),
+                hidden,
+                2,
+                2,
+                Tensor::from_f32(&router_w, vec![2, hidden]).unwrap(),
+                None,
+                bank,
+                vec![],
+            )
+            .unwrap()
+        };
+
+        let layer_resident = make_layer(ExpertBank::Resident(resident));
+        let layer_streamed = make_layer(ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: specs.len(),
+        });
+
+        let h: Vec<Tensor> = [
+            [0.5f32, -1.0, 2.0, 0.25],
+            [1.5, 0.5, -0.5, 2.0],
+            [-2.0, 1.0, 0.75, -0.5],
+        ]
+        .iter()
+        .map(|v| Tensor::from_f32(v, vec![4]).unwrap())
+        .collect();
+        let refs: Vec<&Tensor> = h.iter().collect();
+
+        let out_resident = layer_resident.forward_batch(&refs, &backend).unwrap();
+        let out_streamed = layer_streamed.forward_batch(&refs, &backend).unwrap();
+
+        assert_eq!(out_resident.len(), 3);
+        assert_eq!(out_streamed.len(), 3);
+        for (t, (r, s)) in out_resident.iter().zip(out_streamed.iter()).enumerate() {
+            // Ground truth: streamed batched materialization must reproduce the
+            // resident result byte-for-byte.
+            assert_eq!(
+                r.data(),
+                s.data(),
+                "token {t}: streamed forward_batch must equal resident ground truth exactly"
+            );
+        }
+    }
 }

@@ -354,23 +354,105 @@ mod tests {
         }
     }
 
+    /// C1: discriminates EPOCH cancellation from shutdown-discard. The prior
+    /// version flooded 50 epoch-0 specs, bumped, then `drop`ped the pool and
+    /// asserted `ran.len() < 50` — but `worker_loop` checks `shutdown` BEFORE
+    /// popping, so `drop` discards the whole queue regardless of epoch. That
+    /// test passed even with the `req.epoch < state.epoch` staleness check
+    /// deleted (zero real coverage of epoch cancellation).
+    ///
+    /// This version never relies on `drop` for draining. A single worker is
+    /// gated behind a `Barrier` (same pattern as
+    /// `pool_upgrades_speculative_to_demand_on_resubmit`) so the queue is fully
+    /// populated before any draining begins. We submit STALE epoch-0 specs for
+    /// ids `0..K` FIRST, `bump_epoch()` (pool epoch → 1), then FRESH epoch-1
+    /// specs for ids `K..2K`. Because the speculative queue is FIFO
+    /// (`push_back`/`pop_front`) and there is exactly one worker, every stale id
+    /// is popped BEFORE any fresh id. So once all fresh ids have run, every
+    /// stale id has already been popped — and if the staleness check works,
+    /// dropped without running. We bounded-spin until all fresh ids appear, THEN
+    /// assert no stale id was recorded. Deleting the `req.epoch < state.epoch`
+    /// drop makes the stale ids run and appear → this assertion fails.
     #[test]
     fn pool_drops_stale_speculative_after_epoch_bump() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        const K: usize = 8;
+
         let ran = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
         let r2 = Arc::clone(&ran);
+
+        // Gate the FIRST job the lone worker pops so we can populate the rest of
+        // the queue (stale ids, epoch bump, fresh ids) while the worker is
+        // blocked on the barrier — guaranteeing deterministic queue contents.
+        let gate = Arc::new(Barrier::new(2));
+        let g2 = Arc::clone(&gate);
+        let gated_once = Arc::new(AtomicBool::new(false));
+        let gated_once2 = Arc::clone(&gated_once);
+
         let pool = LoaderPool::new(1, move |l, e| {
+            if !gated_once2.swap(true, Ordering::SeqCst) {
+                g2.wait();
+            }
+            // Small per-job sleep is only a scheduling aid; correctness rests on
+            // the FIFO order + barrier, not on timing.
             std::thread::sleep(std::time::Duration::from_millis(1));
             r2.lock().unwrap().push((l, e));
         });
-        // Flood speculative at epoch 0, then bump to epoch 1: epoch-0 specs still
-        // queued must be dropped, not run.
-        for e in 0..50 {
+
+        // Throwaway job (distinct key, outside both ranges): the lone worker
+        // pops it and blocks on the gate, holding the queue open for setup.
+        pool.submit(PrefetchRequest { layer: 9, expert: 999, epoch: 0, priority: Priority::Speculative });
+
+        // STALE speculative for ids 0..K stamped epoch 0 (submitted FIRST, so
+        // FIFO puts them ahead of the fresh ids).
+        for e in 0..K {
             pool.submit(PrefetchRequest { layer: 0, expert: e, epoch: 0, priority: Priority::Speculative });
         }
-        let _new_epoch = pool.bump_epoch(); // = 1
-        drop(pool);
-        // Not all 50 ran (many dropped as stale); this asserts cancellation happened.
-        assert!(ran.lock().unwrap().len() < 50, "stale speculative must be dropped");
+        // Bump the pool epoch to 1: every still-queued epoch-0 spec is now stale.
+        let new_epoch = pool.bump_epoch();
+        assert_eq!(new_epoch, 1);
+        // FRESH speculative for ids K..2K stamped epoch 1 (== pool epoch, NOT
+        // stale) — these must run.
+        for e in K..2 * K {
+            pool.submit(PrefetchRequest { layer: 0, expert: e, epoch: 1, priority: Priority::Speculative });
+        }
+
+        // Release the worker; it drains the FIFO: throwaway, then all stale ids
+        // (popped, epoch 0 < 1 → dropped), then all fresh ids (run).
+        gate.wait();
+
+        // Bounded-spin until every FRESH id has run. Once they all have, every
+        // stale id (ahead of them in FIFO) has necessarily been popped already.
+        let fresh: std::collections::HashSet<(usize, usize)> =
+            (K..2 * K).map(|e| (0, e)).collect();
+        let mut waited = 0;
+        loop {
+            let have: std::collections::HashSet<(usize, usize)> =
+                ran.lock().unwrap().iter().copied().collect();
+            if fresh.is_subset(&have) || waited >= 5000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+
+        let recorded: std::collections::HashSet<(usize, usize)> =
+            ran.lock().unwrap().iter().copied().collect();
+        // All fresh ids ran (sanity: the queue actually drained).
+        assert!(
+            fresh.is_subset(&recorded),
+            "all fresh (epoch-1) specs must run; recorded = {recorded:?}"
+        );
+        // THE discriminator: no stale (epoch-0) id was run — each was popped and
+        // dropped by the `req.epoch < state.epoch` check, never executed.
+        for e in 0..K {
+            assert!(
+                !recorded.contains(&(0, e)),
+                "stale epoch-0 spec (0,{e}) must be dropped, not run; recorded = {recorded:?}"
+            );
+        }
+        drop(pool); // joins workers
     }
 }
