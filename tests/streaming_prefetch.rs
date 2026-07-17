@@ -426,3 +426,45 @@ fn safetensors_prefetch_and_batch_union_bit_identical_all_modes() {
 // test, which asserts a Lookahead run's `heat_snapshot()` equals an Off run's
 // under a learning-active config. Not duplicated here.
 
+// NOTE on DeepSeek-MoE (`FfnLayer::DeepSeekMoe`) model-level e2e coverage —
+// deliberately absent, and why:
+//
+// Every model-level bit-identity fixture in this file (and its SafeTensors
+// twin) builds a GENERIC `FfnLayer::Moe` (Qwen3-MoE / `qwen3moe` GGUF, or a
+// Qwen3-MoE SafeTensors shape). None exercises the DeepSeek-MoE batched-prefill
+// path end-to-end. That gap is NOT closable with a tests-only fixture, because
+// the two ways a `DeepSeekMoeLayer` reaches a running model are mutually
+// exclusive with the batched-prefill seam:
+//
+//   1. HunyuanMoe / Hy3 GGUF — these ARE non-MLA archs that build a plain
+//      `LlamaModel` whose FFN is `FfnLayer::DeepSeekMoe` with `FullAttention`
+//      (so they WOULD satisfy `TransformerLayer::qualifies_for_batched_prefill`
+//      on the attention/residual side). BUT their loader path
+//      (`loader.rs::load_hunyuan_moe_layer`) builds `ExpertBank::Resident`
+//      UNCONDITIONALLY — it never consults `source.expert_store()` nor calls
+//      `register_streamed_layer` (only the generic `load_moe_layer` does). A
+//      resident routed bank makes `qualifies_for_batched_prefill` return false
+//      (`m.routed_experts.is_streamed()` is false), so the layer takes the
+//      per-token path and `DeepSeekMoeLayer::forward_batch` is never invoked at
+//      model level. Wiring streaming into the Hunyuan loader is a PRODUCT-code
+//      change, out of scope here.
+//
+//   2. DeepSeek-V2/V3 (MLA) — this is the ONLY path that streams DeepSeek
+//      experts, but `uses_mla()` archs route to a separate `DeepSeekModel`
+//      (`engine.rs` -> `deepseek::build_deepseek_model`), NOT `LlamaModel`. The
+//      `qualifies_for_batched_prefill` + `forward_attention` + `forward_ffn_batch`
+//      seam lives ONLY in `src/model/llama.rs`; `DeepSeekModel`'s forward has no
+//      batched-prefill branch and its latent attention is not `FullAttention`,
+//      so `forward_batch` is unreachable there too.
+//
+// Consequently DeepSeek's `forward_batch` is covered at the UNIT level only,
+// which is where its bit-identity-critical logic actually lives:
+//   * `deepseek_moe.rs::forward_batch_streamed_three_term_reduce_is_position_order`
+//     (>=3-term position-order reduce across >=3 chunks, streamed),
+//   * `deepseek_moe.rs::forward_batch_streamed_equals_resident_ground_truth`
+//     (streamed materialization vs resident ground truth), and
+//   * `deepseek_moe.rs::forward_batch_streamed_cross_chunk_equals_per_token` /
+//     `forward_batch_equals_per_token_forward` (streamed & resident vs per-token).
+// A model-level e2e for this FFN variant awaits either streaming being wired
+// into the Hunyuan/Hy3 loader path, or a batched-prefill seam in `DeepSeekModel`.
+
