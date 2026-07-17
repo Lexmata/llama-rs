@@ -49,18 +49,30 @@ impl<'a> GpuExpertUploader<'a> {
 impl DeviceUploader for GpuExpertUploader<'_> {
     type Handle = ExpertVramNames;
 
+    /// Transactional: on any failure, removes whatever scratch slots this
+    /// call already uploaded before returning `Err`, leaving the store
+    /// exactly as it was before the call (no partially-uploaded expert left
+    /// resident+untracked, no `total_bytes` drift on retry).
     fn upload(
         &mut self,
         key: (usize, usize),
         expert: &CachedExpert,
     ) -> Result<ExpertVramNames, String> {
         let names = Self::names(key);
-        upload_expert_weight_to_store(self.store, &names.gate, &expert.expert.gate_proj)
-            .map_err(|e| format!("vram upload gate {key:?}: {e}"))?;
-        upload_expert_weight_to_store(self.store, &names.up, &expert.expert.up_proj)
-            .map_err(|e| format!("vram upload up {key:?}: {e}"))?;
-        upload_expert_weight_to_store(self.store, &names.down, &expert.expert.down_proj)
-            .map_err(|e| format!("vram upload down {key:?}: {e}"))?;
+        if let Err(e) = upload_expert_weight_to_store(self.store, &names.gate, &expert.expert.gate_proj)
+        {
+            return Err(format!("vram upload gate {key:?}: {e}"));
+        }
+        if let Err(e) = upload_expert_weight_to_store(self.store, &names.up, &expert.expert.up_proj) {
+            self.store.remove(&names.gate);
+            return Err(format!("vram upload up {key:?}: {e}"));
+        }
+        if let Err(e) = upload_expert_weight_to_store(self.store, &names.down, &expert.expert.down_proj)
+        {
+            self.store.remove(&names.gate);
+            self.store.remove(&names.up);
+            return Err(format!("vram upload down {key:?}: {e}"));
+        }
         Ok(names)
     }
 

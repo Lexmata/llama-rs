@@ -451,8 +451,8 @@ impl DeepSeekGpuInference {
                         let cached = store
                             .get_many(layer_idx, &idx)
                             .map_err(|e| BackendError::OperationFailed(format!("stream get_many: {e}")))?;
-                        for ((&_e, &we), c) in idx.iter().zip(w.iter()).zip(cached.iter()) {
-                            let key = (layer_idx, _e);
+                        for ((&e, &we), c) in idx.iter().zip(w.iter()).zip(cached.iter()) {
+                            let key = (layer_idx, e);
                             let handle = {
                                 let mut uploader =
                                     super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
