@@ -150,22 +150,49 @@ fn prefetch_and_batch_union_bit_identical_all_modes() {
     }
 }
 
-/// Proves batch-union actually unions fetches: a wide (16-token) prefill
-/// under a GENEROUS budget must fetch each of this fixture's experts about
-/// ONCE across the whole run, not once per (token, top-k) pair.
+/// Bounds total demand-fetch misses for a wide (16-token) prefill at
+/// `N_LAYERS * NUM_EXPERTS`, using the tightest budget the fixture's own
+/// `top_k` legally permits (`common::floor_budget()` — `ExpertStore::
+/// validate_budget` rejects anything smaller, so this is not a choice of
+/// convenience; it's the floor).
 ///
-/// Bound derivation: `write_tiny_moe_gguf` has `N_LAYERS = 2` streamed MoE
-/// layers, each with `NUM_EXPERTS = 4` routed experts (top-2). With a budget
-/// large enough to hold every expert in every layer simultaneously
-/// (`1 << 20` bytes, far above the fixture's total expert footprint), once
-/// an expert is loaded it is never evicted — so across the ENTIRE run
-/// (16-position batched prefill + 0 further decode steps, since `n == 1`)
-/// each of the `2 * 4 = 8` distinct (layer, expert) pairs can miss (be
-/// fetched from the backing store) AT MOST once. Absent batch-union, a naive
-/// per-token per-layer fetch would instead cost up to
-/// `positions * top_k * layers = 16 * 2 * 2 = 64` misses. So
-/// `stats.misses <= 8` (not merely `<= 64`) is the union-specific bound this
-/// test asserts.
+/// IMPORTANT SCOPING NOTE (post-review): this bound does NOT, by itself,
+/// discriminate real batch-union from a hypothetical per-token fallback for
+/// THIS fixture. `ExpertStore` dedups misses ACROSS separate `get_many`
+/// calls — the cache persists between calls, so a repeat request for an
+/// already-resident expert is a hit whether it came from a prior token's
+/// fetch or a prior position in the same union (see
+/// `lru_hits_misses_and_eviction` in `src/model/streaming/store.rs`). A
+/// generous, no-eviction budget (e.g. `1 << 20`) makes this vacuous for the
+/// obvious reason (nothing is ever evicted, so of course both paths land at
+/// <= 8). Switching to `common::floor_budget()` (room for exactly
+/// `top_k * 2 = 4` experts, shared across both layers) was expected to force
+/// per-token thrashing past this bound while the real union path stayed at
+/// it — but this was checked empirically (temporarily forcing the
+/// `hiddens.len() > 1 && layer.is_streamed_moe()` branch in
+/// `src/model/llama.rs` to `false` so every layer takes the per-token
+/// fallback) and **the per-token path also landed at exactly 8 misses**
+/// under this fixture's routing (see `.superpowers/sdd/task-9-report.md`,
+/// "Fix round 1", for the measured counts: 8 misses / 4 evictions / 56 hits
+/// in BOTH the real-union and forced-per-token states). `floor_budget()` is
+/// already the tightest legal budget (`validate_budget` errors below it), so
+/// there is no tighter knob available to force more eviction pressure — the
+/// reason the per-token path doesn't blow past 8 here is that this
+/// fixture's router happens to pick a fairly stable top-2 per layer across
+/// the 16 positions (only 4 evictions total, none of which needed
+/// re-fetching), not that the test setup is wrong.
+///
+/// So: this assertion is true and still a legitimate regression guard for
+/// the specific claim "total demand misses over this run stay <=
+/// `N_LAYERS * NUM_EXPERTS`" (a real budget-discipline property worth
+/// keeping), but it must NOT be read as proof that the batched-union branch
+/// specifically engaged — a disabled/bypassed batch-union path would satisfy
+/// this same bound on this fixture. The test that actually proves the
+/// batched-union branch fires is `streaming_batched_prefill.rs`'s
+/// `BATCHED_PREFILL_LAYER_COUNT`-based counter test (asserts the counter
+/// increments during prefill and stays flat during decode/resident runs) —
+/// that is the union-engagement oracle; this test is a budget-bound sanity
+/// check layered on top of it, not a substitute for it.
 #[test]
 fn batch_union_reduces_fetch_count() {
     const N_LAYERS: u64 = 2;
@@ -179,8 +206,9 @@ fn batch_union_reduces_fetch_count() {
     let cfg = StreamingConfig {
         enabled: true,
         cache: CacheMode::Lru,
-        // Generous: the whole union (all experts, all layers) fits at once.
-        budget_bytes: Some(1 << 20),
+        // Tightest legal budget (see doc comment above): `validate_budget`
+        // rejects anything smaller for this fixture's top_k.
+        budget_bytes: Some(common::floor_budget()),
         ..Default::default()
     };
     let (_out, stats) = common::greedy_run_with_store(&path, Some(cfg), &prompt, 1);
@@ -188,7 +216,8 @@ fn batch_union_reduces_fetch_count() {
     assert!(
         stats.misses <= DISTINCT_LAYER_EXPERT_PAIRS,
         "batch-union must fetch each of the {DISTINCT_LAYER_EXPERT_PAIRS} (layer, expert) \
-         pairs at most once across the whole prefill, not per-token/per-top-k (got {} misses)",
+         pairs at most once across the whole prefill even under a tight, shared budget, not \
+         thrash per-token/per-top-k (got {} misses)",
         stats.misses
     );
     assert!(
