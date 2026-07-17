@@ -137,6 +137,13 @@ enum Commands {
         /// usage stats (default: 0, off).
         #[arg(long, default_value_t = 0)]
         streaming_repin: usize,
+
+        /// Prefetch mode: off | deferred (background-fetch the routed union
+        /// during multi-token prefill; no effect on decode) | lookahead (also
+        /// speculatively fetch the next layer's predicted experts,
+        /// experimental).
+        #[arg(long, default_value = "off")]
+        streaming_prefetch: String,
     },
 
     /// Interactive chat mode (local model or remote server)
@@ -745,6 +752,7 @@ fn main() {
             streaming_usage_file,
             streaming_pin_budget,
             streaming_repin,
+            streaming_prefetch,
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
@@ -768,6 +776,7 @@ fn main() {
                 streaming_usage_file.as_deref(),
                 streaming_pin_budget.as_deref(),
                 streaming_repin,
+                &streaming_prefetch,
                 llama_rs::model::streaming::available_ram_bytes(),
             ) {
                 Ok(mut streaming_cfg) => {

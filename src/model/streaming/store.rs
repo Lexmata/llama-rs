@@ -1,6 +1,6 @@
 //! ExpertStore: budget-accounted expert cache over a retained mmap (spec §1).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -11,8 +11,9 @@ use crate::gguf::GgufFile;
 use crate::model::moe::MoeExpert;
 use crate::tensor::{DType, Tensor, TensorStorage};
 
-use super::config::{CacheMode, RequantMode, StreamingConfig};
+use super::config::{CacheMode, PrefetchMode, RequantMode, StreamingConfig};
 use super::spec::{ExpertSpec, TensorSpec};
+use super::{LoaderPool, PrefetchRequest, Priority};
 use super::usage::UsageFile;
 
 /// Decay factor for expert routing heat over time (phase 3: learning cache).
@@ -150,6 +151,7 @@ pub struct CachedExpert {
 /// `hits + misses` stays exactly equal to the number of `get_many`-driven
 /// expert accesses (see `get_many_parallel_stress_holds_invariants`).
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct StoreStats {
     pub hits: u64,
     pub misses: u64,
@@ -170,6 +172,25 @@ pub struct StoreStats {
     /// (unpin coldest-pinned, pin hottest-unpinned, once the tier is full).
     /// See `REPIN_HYSTERESIS`.
     pub repin_swaps: u64,
+    /// Experts materialized by the background prefetch pool
+    /// (`fetch_and_insert_speculative`). Like a pin, a speculative load does
+    /// real disk I/O (counted in `bytes_read`) but is NOT a demand `miss` —
+    /// it was never requested by `get_many`. `hits + misses` therefore stays
+    /// exactly the count of `get_many`-driven expert accesses.
+    pub prefetch_loads: u64,
+    /// Subset of `hits`: a demand `get_many` that found a key the prefetch
+    /// pool had already inserted (and not yet evicted). A prefetch hit still
+    /// bumps the normal `hits` counter — this is the accounting overlay that
+    /// says "that hit was seeded by prefetch", so it never changes
+    /// `hits + misses`.
+    pub prefetch_hits: u64,
+    /// Speculative background loads (`fetch_and_insert_speculative`) whose
+    /// `materialize_owned` FAILED. A speculative fetch is advisory — a bad
+    /// expert that gets re-predicted every forward would otherwise spam the
+    /// log unboundedly — so the failure is recorded here as a silent counter
+    /// rather than an `eprintln!`. The DEMAND path's real errors stay the
+    /// loud/surfaced path. Never counted in `misses` (nothing was demanded).
+    pub prefetch_failures: u64,
 }
 
 /// A resident cache entry plus its recency stamp. The stamp is a plain
@@ -213,6 +234,15 @@ struct CacheState {
     /// existing LRU entry for a key when installing its pin (see that
     /// method's doc comment for the accounting-transfer rule).
     pinned: HashMap<(usize, usize), Arc<CachedExpert>>,
+    /// Keys currently resident in `entries` that were installed by the
+    /// background prefetch pool and not yet served by a demand `get_many`.
+    /// `fetch_and_insert_speculative` adds a key on a fresh speculative
+    /// insert; the demand hit-paths in `get_many_lru` remove it (and bump
+    /// `prefetch_hits`) the first time they serve it. A key is dropped from
+    /// this set silently when its entry is evicted (the set is advisory — a
+    /// stale key that no longer maps to a live entry just never gets a hit
+    /// counted, which is harmless; it's re-added if prefetched again).
+    prefetched: HashSet<(usize, usize)>,
 }
 
 impl CacheState {
@@ -263,6 +293,10 @@ impl CacheState {
                 break;
             };
             if let Some(victim) = self.entries.remove(&victim_key) {
+                // Keep `prefetched` a strict subset of `entries`: an evicted
+                // prefetch entry that never got a demand hit is gone now, so
+                // a later re-fetch of the same key isn't mis-counted.
+                self.prefetched.remove(&victim_key);
                 self.stats.evictions += 1;
                 let victim = victim.expert;
                 if Arc::strong_count(&victim) == 1 {
@@ -288,6 +322,9 @@ impl CacheState {
     /// `pinned`/`pinned_bytes` (simplify: was duplicated inline in three
     /// places).
     fn take_lru_entry_for_pin(&mut self, key: (usize, usize)) {
+        // The pinned tier wins; drop any prefetch marker so it stays a strict
+        // subset of `entries`.
+        self.prefetched.remove(&key);
         if let Some(existing) = self.entries.remove(&key) {
             if Arc::strong_count(&existing.expert) == 1 {
                 debug_assert!(
@@ -303,8 +340,14 @@ impl CacheState {
     }
 }
 
+/// The cache-owning core of an `ExpertStore`, held behind an `Arc` so the
+/// background prefetch pool's worker closure can reach the cache/source/
+/// layers/config via a `Weak<ExpertStoreInner>` back-reference WITHOUT a
+/// reference cycle (Inner never points back at the pool). All the store's
+/// real work lives here; `ExpertStore` is a thin owner that adds the pool
+/// and delegates every public method through to this inner.
 #[derive(Debug)]
-pub struct ExpertStore {
+struct ExpertStoreInner {
     source: Arc<WeightSource>,
     config: StreamingConfig,
     /// Per-layer expert specs, registered at load time. Wrapped in an `Arc`
@@ -323,21 +366,178 @@ pub struct ExpertStore {
     learning_active: bool,
 }
 
+/// Budget-accounted expert cache over a retained mmap (spec §1).
+///
+/// Structurally an `Arc<ExpertStoreInner>` (the cache core) plus an optional
+/// background `LoaderPool`. The inner-Arc split (rather than
+/// `Arc::new_cyclic` with a `Weak<Self>`) is deliberate: `new` returns a
+/// bare `Self` by value — there is no `Arc<ExpertStore>` for a self-Weak to
+/// point at, and callers keep using the store by value — so the pool's
+/// worker closure instead holds a `Weak<ExpertStoreInner>`, upgrading it per
+/// fetch and no-oping if the store has been dropped. There is NO cycle
+/// (Inner has no handle back to the pool), so the store and its mmaps free
+/// cleanly once the pool is joined. The pool is joined automatically by
+/// `LoaderPool`'s own `Drop` when this struct drops — no manual `Drop` impl
+/// is needed, and drop order is safe because the closure only ever holds a
+/// `Weak`.
+pub struct ExpertStore {
+    inner: Arc<ExpertStoreInner>,
+    /// Present only when prefetch is enabled AND the LRU cache is in use
+    /// (`ViewOnly` owns nothing to speculatively insert). `None` = fully
+    /// inert, zero threads — phase-1..3 behavior.
+    pool: Option<LoaderPool>,
+}
+
+impl std::fmt::Debug for ExpertStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpertStore")
+            .field("inner", &self.inner)
+            .field("prefetch_pool", &self.pool.is_some())
+            .finish()
+    }
+}
+
 impl ExpertStore {
     pub fn new(source: Arc<WeightSource>, config: StreamingConfig) -> Self {
         let learning_active = config.usage_file.is_some()
             || config.repin > 0
             || config.pin_budget.is_some_and(|b| b > 0);
-        Self {
+        // Read the pool-gating config before `config` is moved into `inner`.
+        let prefetch_enabled =
+            config.prefetch != PrefetchMode::Off && config.cache == CacheMode::Lru;
+        let inner = Arc::new(ExpertStoreInner {
             source,
             config,
             layers: RwLock::new(HashMap::new()),
             cache: Mutex::new(CacheState::default()),
             learning_active,
+        });
+        let pool = if prefetch_enabled {
+            let weak = Arc::downgrade(&inner);
+            let n_workers = inner.config.io_threads.max(1);
+            Some(LoaderPool::new(n_workers, move |layer, expert| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.fetch_and_insert_speculative(layer, expert);
+                }
+            }))
+        } else {
+            None
+        };
+        Self { inner, pool }
+    }
+
+    /// Queue background loads for `expert_ids` in `layer_idx` at `priority`.
+    /// No-op if this store has no prefetch pool. Never bumps heat and never
+    /// blocks — a demand `get_many` remains the correctness path. Keys that
+    /// are already resident (LRU or pinned) are skipped so a redundant
+    /// submission doesn't re-read bytes off disk.
+    pub(crate) fn prefetch(&self, layer_idx: usize, expert_ids: &[usize], priority: Priority) {
+        let Some(pool) = self.pool.as_ref() else {
+            return;
+        };
+        let epoch = pool.current_epoch();
+        {
+            let cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
+            for &e in expert_ids {
+                let key = (layer_idx, e);
+                if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
+                    continue;
+                }
+                pool.submit(PrefetchRequest {
+                    layer: layer_idx,
+                    expert: e,
+                    epoch,
+                    priority,
+                });
+            }
         }
     }
 
+    /// This store's configured background-prefetch strategy. The forward loop
+    /// reads this to gate its (otherwise wasted) router peek: when `Off` there
+    /// is no pool and `prefetch` is a no-op, so the peek is skipped entirely.
+    pub(crate) fn prefetch_mode(&self) -> PrefetchMode {
+        self.inner.config.prefetch
+    }
+
+    /// Advance the prefetch pool's epoch, cancelling last step's still-queued
+    /// speculative loads (see `LoaderPool::bump_epoch`). No-op if there is no
+    /// pool. Called at each generation/forward boundary by the forward loop,
+    /// which discards the new epoch value — so this returns `()` rather than
+    /// the epoch (`LoaderPool::bump_epoch` keeps its `-> u64` for its own
+    /// unit tests).
+    pub(crate) fn new_generation_epoch(&self) {
+        if let Some(p) = self.pool.as_ref() {
+            p.bump_epoch();
+        }
+    }
+
+    // ---- thin delegating wrappers -------------------------------------
+    // Every method reachable from outside this file forwards to the inner;
+    // the ~30 in-file tests and all external callers therefore compile
+    // against `ExpertStore` unchanged.
+
     pub fn register_layer(&self, layer_idx: usize, specs: Vec<ExpertSpec>) {
+        self.inner.register_layer(layer_idx, specs)
+    }
+
+    pub fn stats(&self) -> StoreStats {
+        self.inner.stats()
+    }
+
+    pub fn heat_snapshot(&self) -> Vec<((usize, usize), f32)> {
+        self.inner.heat_snapshot()
+    }
+
+    pub fn decay_heats(&self) {
+        self.inner.decay_heats()
+    }
+
+    pub fn on_generation_end(&self) {
+        self.inner.on_generation_end()
+    }
+
+    pub fn validate_budget(&self, top_k: usize) -> Result<(), String> {
+        self.inner.validate_budget(top_k)
+    }
+
+    pub fn fingerprint(&self) -> Vec<(u32, u32)> {
+        self.inner.fingerprint()
+    }
+
+    pub fn auto_pin(&self) -> Result<u64, String> {
+        self.inner.auto_pin()
+    }
+
+    pub fn pin_experts(&self, keys: &[(usize, usize)], budget: u64) -> Result<u64, String> {
+        self.inner.pin_experts(keys, budget)
+    }
+
+    pub fn get_many(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.inner.get_many(layer_idx, expert_ids)
+    }
+
+    /// Partition `ids` (the routed union for `layer_idx`) into groups whose
+    /// combined on-disk expert bytes each fit within the streaming budget's
+    /// CURRENT LRU headroom — `budget_bytes - pinned_bytes`, not `budget_bytes`
+    /// — so no single `get_many` call can push the shared-budget invariant
+    /// `resident_bytes + pinned_bytes <= budget_bytes` over (spec §2 — batched
+    /// prefill must never materialize more than the working-set budget). Ids
+    /// already in the pinned tier consume no headroom and are packed for free.
+    /// When there is no budget (ViewOnly / unbounded), the whole union is one
+    /// group. `ids` order is preserved; a lone expert larger than the headroom
+    /// still gets its own group.
+    pub(crate) fn chunk_union_by_budget(&self, layer_idx: usize, ids: &[usize]) -> Vec<Vec<usize>> {
+        self.inner.chunk_union_by_budget(layer_idx, ids)
+    }
+}
+
+impl ExpertStoreInner {
+    fn register_layer(&self, layer_idx: usize, specs: Vec<ExpertSpec>) {
         self.layers
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -629,6 +829,84 @@ impl ExpertStore {
             cache.evict_to_budget(b);
         }
         true
+    }
+
+    /// See `ExpertStore::chunk_union_by_budget`.
+    fn chunk_union_by_budget(&self, layer_idx: usize, ids: &[usize]) -> Vec<Vec<usize>> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let Some(budget_bytes) = self.config.budget_bytes else {
+            return vec![ids.to_vec()];
+        };
+
+        // `budget_bytes` is a SHARED ceiling across BOTH tiers: `evict_to_budget`
+        // enforces `resident_bytes + pinned_bytes <= budget_bytes`, and the pinned
+        // tier may legitimately grow to `budget_bytes - working_set_floor(1)`
+        // (`effective_pin_budget`, the default once a usage file exists). Packing
+        // a chunk against the FULL budget would therefore let a caller that holds
+        // every returned `Arc` alive (`forward_batch`) reach a peak live footprint
+        // of `pinned_bytes + budget_bytes` ≈ 2× budget: the LRU inserts drive
+        // `resident_bytes` to ~budget, `evict_to_budget` fires but every victim is
+        // still externally referenced, so each lands in `evicted_pending` with
+        // `resident_bytes` unchanged and nothing is actually reclaimed. Pack
+        // against the LRU tier's HEADROOM instead — the pinned tier's bytes are
+        // already spoken for.
+        //
+        // Locks: this snapshot is taken BEFORE the `layers` read guard below, and
+        // `working_set_floor` takes `layers` itself — so no lock is ever nested
+        // here (and never a re-entrant `layers` read, which can deadlock against a
+        // pending writer). Call sites (`MoeLayer::forward_batch`,
+        // `DeepSeekMoeLayer::forward_batch`, the deferred prefetch seam in
+        // `Model::forward`) hold no store lock.
+        let (_floor, max_expert) = self.working_set_floor(1);
+        let (pinned_bytes, pinned_here) = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let pinned_here: std::collections::HashSet<usize> = cache
+                .pinned
+                .keys()
+                .filter(|(l, _)| *l == layer_idx)
+                .map(|(_, e)| *e)
+                .collect();
+            (cache.stats.pinned_bytes, pinned_here)
+        };
+        // Never let the headroom fall below a single expert, or we'd emit empty
+        // chunks and spin. A lone expert bigger than the headroom still gets its
+        // own chunk (same as the pre-existing over-budget-expert behavior).
+        let headroom = budget_bytes
+            .saturating_sub(pinned_bytes)
+            .max(max_expert as u64);
+
+        let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+        let Some(specs) = layers.get(&layer_idx) else {
+            return vec![ids.to_vec()];
+        };
+        let mut chunks: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut cur_bytes: u64 = 0;
+        for &id in ids {
+            // An already-pinned id costs ZERO LRU headroom: `get_many` returns the
+            // pinned `Arc` straight out of the pinned tier without ever inserting
+            // into `entries`. Counting its bytes would needlessly shrink chunks.
+            let sz = if pinned_here.contains(&id) {
+                0
+            } else {
+                specs
+                    .get(id)
+                    .map(|s| (s.gate.len + s.up.len + s.down.len) as u64)
+                    .unwrap_or(0)
+            };
+            if !cur.is_empty() && cur_bytes.saturating_add(sz) > headroom {
+                chunks.push(std::mem::take(&mut cur));
+                cur_bytes = 0;
+            }
+            cur.push(id);
+            cur_bytes = cur_bytes.saturating_add(sz);
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+        chunks
     }
 
     /// Shared working-set floor computation (spec §6, extracted for reuse by
@@ -1089,6 +1367,11 @@ impl ExpertStore {
                     results[i] = Some(pinned);
                 } else if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
                     cache.stats.hits += 1;
+                    // First demand access of a prefetched entry: overlay a
+                    // prefetch_hit (still counts as an ordinary hit above).
+                    if cache.prefetched.remove(&key) {
+                        cache.stats.prefetch_hits += 1;
+                    }
                     cache.touch(key);
                     if self.learning_active {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
@@ -1166,9 +1449,15 @@ impl ExpertStore {
                         }
                     }
                 } else if let Some(existing) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
-                    // Racing get_many already inserted this expert first:
-                    // keep it, count our fetch as a hit, don't double-account.
+                    // Racing get_many OR a background prefetch already
+                    // inserted this expert first: keep it, count our fetch as
+                    // a hit, don't double-account. If it was a prefetch
+                    // insert, overlay a prefetch_hit the same as the
+                    // classify-loop branch.
                     cache.stats.hits += 1;
+                    if cache.prefetched.remove(&key) {
+                        cache.stats.prefetch_hits += 1;
+                    }
                     cache.touch(key);
                     if self.learning_active {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
@@ -1311,6 +1600,99 @@ impl ExpertStore {
             bytes: 0,
             _source: Arc::clone(&self.source),
         }))
+    }
+
+    /// Background prefetch entry point (phase 4): materialize `(layer,
+    /// expert)` and insert it into the LRU `entries` map WITHOUT recording a
+    /// demand access. Called only from the loader pool's worker closure.
+    ///
+    /// Advisory throughout — never panics, never fails a generation:
+    /// - an unregistered layer/expert (advisory request outran registration)
+    ///   returns early;
+    /// - a key already resident (LRU) or pinned returns early under the lock
+    ///   (no double-fetch);
+    /// - the materialize happens OUTSIDE the lock (real disk I/O), mirroring
+    ///   `repin_grow`'s decision/materialize/re-verify discipline;
+    /// - if a demand fetch raced this key resident while we were fetching,
+    ///   the freshly-materialized Arc is dropped and nothing is accounted.
+    ///
+    /// On a fresh install: NO heat bump, NO `misses` bump (it was never a
+    /// demand access); DO `prefetch_loads += 1`, `bytes_read += disk_bytes`
+    /// (spec on-disk lengths, same as the demand path), `resident_bytes +=
+    /// entry.bytes`, and add the key to `prefetched` so the first demand hit
+    /// can count a `prefetch_hits`. The insert shares the SAME budget ceiling
+    /// as demand entries and is immediately subject to `evict_to_budget`, so
+    /// the shared-budget invariant `resident_bytes + pinned_bytes <=
+    /// budget_bytes` still holds.
+    fn fetch_and_insert_speculative(&self, layer_idx: usize, e: usize) {
+        // Resolve the spec (advisory: bail if the layer/expert isn't
+        // registered, e.g. a stale request that outran teardown).
+        let specs = {
+            let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
+            match layers.get(&layer_idx) {
+                Some(s) => Arc::clone(s),
+                None => return,
+            }
+        };
+        let Some(spec) = specs.get(e) else {
+            return;
+        };
+        let key = (layer_idx, e);
+
+        // Decision under the lock: skip if already resident or pinned so we
+        // never double-fetch a key demand (or a prior prefetch) already
+        // installed.
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
+                return;
+            }
+        }
+
+        // Materialize OUTSIDE the lock (real disk I/O + optional requant).
+        let entry = match self.materialize_owned(spec) {
+            Ok(entry) => entry,
+            Err(_err) => {
+                // Speculative fetch is advisory: a bad expert re-predicted every
+                // forward would spam the log unboundedly. Record the failure as
+                // a silent counter instead (the DEMAND path keeps the loud,
+                // surfaced error). Poison-recovered lock, held only for the bump.
+                let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                cache.stats.prefetch_failures += 1;
+                return;
+            }
+        };
+        let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+
+        // Re-lock, re-verify (a demand fetch or another prefetch may have
+        // raced this key resident/pinned meanwhile), then install.
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        // `drain_reclaimed` is normally only run at the top of `get_many_lru`;
+        // this path bypasses that, so without it `resident_bytes` can be
+        // inflated by entries whose last external Arc already dropped, and
+        // `evict_to_budget` below would over-evict against a stale budget
+        // reading.
+        cache.drain_reclaimed();
+        if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
+            // Raced: drop our redundant materialize, account nothing.
+            return;
+        }
+        cache.stats.prefetch_loads += 1;
+        cache.stats.bytes_read += disk_bytes;
+        cache.stats.resident_bytes += entry.bytes as u64;
+        cache.prefetched.insert(key);
+        cache.clock += 1;
+        let stamp = cache.clock;
+        cache.entries.insert(
+            key,
+            CacheEntry {
+                expert: entry,
+                last_used: stamp,
+            },
+        );
+        if let Some(budget) = self.config.budget_bytes {
+            cache.evict_to_budget(budget);
+        }
     }
 }
 
@@ -1724,6 +2106,44 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_populates_cache_without_heat_and_demand_gets_prefetch_hit() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                prefetch: crate::model::streaming::PrefetchMode::Deferred,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        store.prefetch(0, &[2, 3], crate::model::streaming::Priority::Speculative);
+        // Wait for the pool to land them (bounded spin; the pool is real threads).
+        let mut waited = 0;
+        while store.stats().prefetch_loads < 2 && waited < 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+        let s = store.stats();
+        assert_eq!(s.prefetch_loads, 2);
+        assert_eq!(s.misses, 0, "prefetch is not a demand miss");
+        // Heat NOT bumped by prefetch (learning_active is false here anyway; assert heats empty).
+        assert!(store.heat_snapshot().is_empty(), "prefetch must not record heat");
+
+        // Demand now hits the prefetched entries.
+        let got = store.get_many(0, &[2, 3]).unwrap();
+        assert_eq!(got.len(), 2);
+        let s = store.stats();
+        assert_eq!(s.prefetch_hits, 2);
+        assert_eq!(s.misses, 0, "served from prefetch, no demand miss");
+        // Data correct (fixture value convention: expert e gate[0] == e*1000).
+        assert_eq!(got[0].expert.gate_proj.as_f32().unwrap()[0], 2000.0);
+    }
+
+    #[test]
     fn safetensors_source_resolves_bytes() {
         let dir = tempfile::TempDir::new().unwrap();
         let payload: Vec<u8> = (0..24).collect();
@@ -1812,6 +2232,53 @@ mod tests {
 
         assert_eq!(*visit_order.borrow(), vec!["up", "down", "gate"]);
         assert_eq!((gate, up, down), ("gate".to_string(), "up".to_string(), "down".to_string()));
+    }
+
+    /// A speculative background load whose `materialize_owned` fails must bump
+    /// `prefetch_failures` (the silent advisory counter that replaced the old
+    /// unbounded `eprintln!`) and NOT touch `misses` — nothing was demanded.
+    /// Calls `fetch_and_insert_speculative` directly on the inner (no async
+    /// pool) so the failure is forced deterministically: the registered spec
+    /// points its projections past the end of the mmap, so `source.bytes`
+    /// returns `Err` and the materialize fails.
+    #[test]
+    fn prefetch_failures_increments_on_speculative_materialize_failure() {
+        let (_dir, f, _specs) = test_fixture();
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(4096),
+                ..Default::default()
+            },
+        );
+        // A spec whose bytes lie far past the file end — materialize_owned
+        // fails on the very first `source.bytes` call.
+        let bad = |name: &str| TensorSpec {
+            shard: 0,
+            offset: u64::MAX / 2,
+            len: 4,
+            dtype: DType::F32,
+            shape: vec![1],
+            name: name.to_string(),
+        };
+        store.register_layer(
+            0,
+            vec![ExpertSpec {
+                gate: bad("g"),
+                up: bad("u"),
+                down: bad("d"),
+                use_gelu: false,
+            }],
+        );
+
+        assert_eq!(store.stats().prefetch_failures, 0);
+        store.inner.fetch_and_insert_speculative(0, 0);
+        let stats = store.stats();
+        assert_eq!(stats.prefetch_failures, 1, "failed speculative load must bump prefetch_failures");
+        assert_eq!(stats.misses, 0, "a speculative failure is not a demand miss");
+        assert_eq!(stats.prefetch_loads, 0, "a failed load installs nothing");
     }
 
     // --- Fix 1(b) / B1: panic-free, fused BF16/F16 decode+quantize ------
@@ -2509,5 +2976,88 @@ mod tests {
         let before = store.stats().pin_hits;
         store.get_many(0, &[0]).unwrap();
         assert!(store.stats().pin_hits > before || store.stats().pinned_bytes >= per_expert as u64);
+    }
+
+    /// C1 regression: `chunk_union_by_budget` must pack against the LRU tier's
+    /// CURRENT headroom (`budget_bytes - pinned_bytes`), NOT the full budget.
+    ///
+    /// Because `MoeLayer::forward_batch` holds every chunk's `Arc` alive across
+    /// the whole union and evictions of still-referenced entries don't reclaim
+    /// `resident_bytes` (they land in `evicted_pending`), a chunker that packed
+    /// against the full budget let peak live footprint reach `pinned_bytes +
+    /// budget_bytes` ≈ 2× budget → OOM on DeepSeek V3. The invariant every
+    /// returned chunk must satisfy is therefore: sum of its NON-pinned expert
+    /// bytes ≤ `budget_bytes - pinned_bytes`.
+    ///
+    /// Discrimination (proves the test is non-vacuous vs the pre-fix chunker):
+    /// per-expert = 384 B, budget = 6×384 = 2304 B, floor(top_k=1) = 2×384 =
+    /// 768 B, so `effective_pin_budget` = 2304 − 768 = 4×384; pinning experts
+    /// 0/1/2 sets `pinned_bytes` = 3×384 = 1152 B and headroom = 1152 B (3
+    /// experts). Union = experts 0..12.
+    ///   - PRE-FIX (packs against full 2304 B, counts pinned ids too):
+    ///     chunks `[[0,1,2,3,4,5],[6,7,8,9,10,11]]`; chunk 1's non-pinned bytes
+    ///     = 6×384 = 2304 B > 1152 B → INVARIANT VIOLATED.
+    ///   - POST-FIX (packs against 1152 B headroom, pinned ids cost 0):
+    ///     chunks `[[0,1,2,3,4,5],[6,7,8],[9,10,11]]`; every chunk's non-pinned
+    ///     bytes = 3×384 = 1152 B ≤ 1152 B → invariant HOLDS. Chunk 0 carries 6
+    ///     ids but only 1152 non-pinned bytes, proving pinned ids pack for free.
+    #[test]
+    fn chunk_union_packs_against_lru_headroom_not_full_budget() {
+        let (_dir, f, specs) = test_fixture_n(12);
+        let per_expert: u64 = (specs[0].gate.len + specs[0].up.len + specs[0].down.len) as u64;
+        let budget_bytes = 6 * per_expert;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(budget_bytes),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Non-empty pinned tier: pin experts 0,1,2 (effective pin budget allows
+        // 4). Pass a huge caller budget — the store clamps to what it can afford.
+        let pinned_ids = [0usize, 1, 2];
+        let keys: Vec<(usize, usize)> = pinned_ids.iter().map(|&e| (0, e)).collect();
+        let pinned = store.pin_experts(&keys, 100 * per_expert).unwrap();
+        assert_eq!(pinned, pinned_ids.len() as u64 * per_expert);
+        let pinned_bytes = store.stats().pinned_bytes;
+        assert_eq!(pinned_bytes, pinned_ids.len() as u64 * per_expert);
+        let headroom = budget_bytes - pinned_bytes; // 1152
+
+        // Union larger than the LRU headroom, INCLUDING the pinned ids.
+        let union: Vec<usize> = (0..12).collect();
+        let chunks = store.chunk_union_by_budget(0, &union);
+
+        // The chunker must actually split (union >> headroom).
+        assert!(chunks.len() >= 2, "union larger than headroom must chunk: {chunks:?}");
+
+        // Union integrity: order-preserving, every id exactly once.
+        let flat: Vec<usize> = chunks.iter().flatten().copied().collect();
+        assert_eq!(flat, union, "chunks must preserve union order with no drops/dupes");
+
+        // CORE INVARIANT: every chunk's non-pinned bytes fit the LRU headroom.
+        let is_pinned = |id: &usize| pinned_ids.contains(id);
+        for chunk in &chunks {
+            let non_pinned_bytes: u64 =
+                chunk.iter().filter(|id| !is_pinned(id)).count() as u64 * per_expert;
+            assert!(
+                non_pinned_bytes <= headroom,
+                "chunk {chunk:?} non-pinned bytes {non_pinned_bytes} exceeds headroom \
+                 {headroom} (budget {budget_bytes} - pinned {pinned_bytes})"
+            );
+        }
+
+        // Pinned ids pack for free: some chunk carries more total bytes (id
+        // count × per_expert) than the headroom, yet stays within the invariant
+        // because its pinned ids cost nothing. (Pre-fix, pinned bytes counted,
+        // so no chunk could exceed headroom in total id-bytes this way.)
+        assert!(
+            chunks.iter().any(|c| c.len() as u64 * per_expert > headroom),
+            "expected a chunk whose pinned ids let it exceed the headroom in \
+             raw id-bytes: {chunks:?}"
+        );
     }
 }

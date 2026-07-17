@@ -28,7 +28,7 @@ use crate::backend::Backend;
 use crate::backend::cpu::simd;
 use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
 use crate::model::error::{ModelError, ModelResult};
-use crate::model::moe::{ExpertBank, MoeExpert};
+use crate::model::moe::{fill_union_expert_slots, ExpertBank, MoeExpert};
 use crate::tensor::Tensor;
 
 /// One DeepSeek-style MoE FFN layer.
@@ -299,6 +299,99 @@ impl DeepSeekMoeLayer {
             ModelError::ConfigError(format!("Tensor::from_f32 in DeepSeekMoeLayer.forward: {e}"))
         })
     }
+
+    /// Batched DeepSeek MoE forward for streaming prefill.
+    ///
+    /// Processes N single-token hidden states (`[hidden_dim]` each) for one
+    /// layer, fetching the UNION of selected routed experts across all N
+    /// tokens (deduped) instead of per-token. For the streamed bank the union
+    /// is fetched in budget-sized chunks (`ExpertStore::chunk_union_by_budget`,
+    /// the same helper `MoeLayer::forward_batch` uses) so the working-set cap
+    /// is never exceeded.
+    ///
+    /// `out[i]` is byte-for-byte identical to `self.forward(hidden_states[i],
+    /// backend)`. The union/chunk only reorders FETCH, never the per-token
+    /// math: for each token we fill a per-position result slot (in
+    /// `select_experts`'s `topk_idx` order) as experts arrive, then — after
+    /// every slot for that token is filled — accumulate into the output
+    /// buffer in position order, exactly as `forward_selected` does
+    /// (deepseek_moe.rs:278-285). f32 addition is not associative, so
+    /// preserving this reduction order is what makes the outputs bit-equal
+    /// even when a token's experts span multiple chunks. Shared experts are
+    /// then added per token with no gate (deepseek_moe.rs:290-296), also
+    /// unchanged.
+    pub(crate) fn forward_batch(
+        &self,
+        hidden_states: &[&Tensor],
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<Tensor>> {
+        let n = hidden_states.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Route every token via the identical per-token routing decision.
+        let mut topk_idx: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut topk_weight: Vec<Vec<f32>> = Vec::with_capacity(n);
+        for &x in hidden_states {
+            if x.shape() != [self.hidden_dim] {
+                return Err(ModelError::ConfigError(format!(
+                    "DeepSeekMoeLayer expects [hidden_dim={}] input, got shape {:?}",
+                    self.hidden_dim,
+                    x.shape()
+                )));
+            }
+            let (idx, weight) = self.select_experts(x.as_f32()?)?;
+            topk_idx.push(idx);
+            topk_weight.push(weight);
+        }
+
+        // Fetch + per-position slot-fill (union/chunk machinery shared with
+        // `MoeLayer::forward_batch`). The per-token reduce and the un-gated
+        // shared-expert path below stay here — they are the
+        // bit-identity-critical, caller-specific part (DeepSeek has no
+        // shared-expert gate). `fill_union_expert_slots` surfaces
+        // `get_many`/`forward` errors as `BackendError`; wrap once here.
+        let results = fill_union_expert_slots(&self.routed_experts, &topk_idx, hidden_states, backend)
+            .map_err(ModelError::Backend)?;
+
+        // Reduce per token in position order, then add shared experts —
+        // identical math and order to `forward_selected`
+        // (deepseek_moe.rs:278-296).
+        let mut outputs = Vec::with_capacity(n);
+        for t in 0..n {
+            let mut output_data = vec![0.0_f32; self.hidden_dim];
+
+            for (position, &weight) in topk_weight[t].iter().enumerate() {
+                let expert_data = results[t][position].as_ref().ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "forward_batch: expert result missing for token {t} position {position} \
+                         (id {}); union fetch should have covered it",
+                        topk_idx[t][position]
+                    ))
+                })?;
+                for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {
+                    *o += weight * e;
+                }
+            }
+
+            for shared in &self.shared_experts {
+                let shared_out = shared.forward(hidden_states[t], backend).map_err(ModelError::Backend)?;
+                let shared_data = shared_out.as_f32()?;
+                for (o, &s) in output_data.iter_mut().zip(shared_data.iter()) {
+                    *o += s;
+                }
+            }
+
+            outputs.push(Tensor::from_f32(&output_data, vec![self.hidden_dim]).map_err(|e| {
+                ModelError::ConfigError(format!(
+                    "Tensor::from_f32 in DeepSeekMoeLayer.forward_batch: {e}"
+                ))
+            })?);
+        }
+
+        Ok(outputs)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,6 +632,205 @@ mod tests {
         assert!(total > 0.0);
     }
 
+    const BHIDDEN: usize = 8;
+
+    /// Deterministic resident DeepSeek MoE layer (4 routed experts, top-2,
+    /// sigmoid+greedy V3-style routing, 2 shared experts, norm_topk_prob +
+    /// routed_scaling_factor both active) so `forward` and `forward_batch`
+    /// can be compared bit-for-bit — the equivalence oracle for Task 5.
+    fn test_deepseek_layer_resident() -> DeepSeekMoeLayer {
+        let inter = 16usize;
+        let num_experts = 4usize;
+
+        let router_w: Vec<f32> = (0..num_experts * BHIDDEN)
+            .map(|i| ((i as f32) * 0.29).sin())
+            .collect();
+        let router_weight = Tensor::from_f32(&router_w, vec![num_experts, BHIDDEN]).unwrap();
+
+        let experts: Vec<MoeExpert> = (0..num_experts)
+            .map(|e| {
+                let gate: Vec<f32> = (0..BHIDDEN * inter)
+                    .map(|i| (((e * 31 + i) as f32) * 0.02).cos() * 0.1)
+                    .collect();
+                let up: Vec<f32> = (0..BHIDDEN * inter)
+                    .map(|i| (((e * 17 + i) as f32) * 0.015).sin() * 0.1)
+                    .collect();
+                let down: Vec<f32> = (0..inter * BHIDDEN)
+                    .map(|i| (((e * 13 + i) as f32) * 0.01).cos() * 0.1)
+                    .collect();
+                MoeExpert {
+                    gate_proj: Tensor::from_f32(&gate, vec![BHIDDEN, inter]).unwrap(),
+                    up_proj: Tensor::from_f32(&up, vec![BHIDDEN, inter]).unwrap(),
+                    down_proj: Tensor::from_f32(&down, vec![inter, BHIDDEN]).unwrap(),
+                    use_gelu: false,
+                }
+            })
+            .collect();
+
+        let shared: Vec<MoeExpert> = (0..2)
+            .map(|e| {
+                let gate: Vec<f32> = (0..BHIDDEN * inter)
+                    .map(|i| (((e * 7 + i) as f32) * 0.03).sin() * 0.05)
+                    .collect();
+                let up: Vec<f32> = (0..BHIDDEN * inter)
+                    .map(|i| (((e * 11 + i) as f32) * 0.025).cos() * 0.05)
+                    .collect();
+                let down: Vec<f32> = (0..inter * BHIDDEN)
+                    .map(|i| (((e * 19 + i) as f32) * 0.018).sin() * 0.05)
+                    .collect();
+                MoeExpert {
+                    gate_proj: Tensor::from_f32(&gate, vec![BHIDDEN, inter]).unwrap(),
+                    up_proj: Tensor::from_f32(&up, vec![BHIDDEN, inter]).unwrap(),
+                    down_proj: Tensor::from_f32(&down, vec![inter, BHIDDEN]).unwrap(),
+                    use_gelu: false,
+                }
+            })
+            .collect();
+
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 2,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.5,
+            scoring_func: ScoringFunc::Sigmoid,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        DeepSeekMoeLayer::new(
+            cfg,
+            BHIDDEN,
+            num_experts,
+            2,
+            router_weight,
+            None,
+            ExpertBank::Resident(experts),
+            shared,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn forward_batch_equals_per_token_forward() {
+        let layer = test_deepseek_layer_resident();
+        let backend = CpuBackend::default();
+        let h: Vec<Tensor> = (0..3)
+            .map(|i| {
+                Tensor::from_f32(
+                    &(0..BHIDDEN)
+                        .map(|j| ((i * 7 + j) as f32).sin())
+                        .collect::<Vec<_>>(),
+                    vec![BHIDDEN],
+                )
+                .unwrap()
+            })
+            .collect();
+        let refs: Vec<&Tensor> = h.iter().collect();
+
+        let per_token: Vec<Tensor> = h
+            .iter()
+            .map(|x| layer.forward(x, &backend).unwrap())
+            .collect();
+        let batched = layer.forward_batch(&refs, &backend).unwrap();
+
+        assert_eq!(batched.len(), 3);
+        for (b, p) in batched.iter().zip(per_token.iter()) {
+            assert_eq!(
+                b.as_f32().unwrap(),
+                p.as_f32().unwrap(),
+                "batched must equal per-token exactly"
+            );
+        }
+    }
+
+    /// Streamed cross-chunk accumulation-order proof: a budget that holds
+    /// only ONE expert forces `forward_batch` to fetch the two-expert union
+    /// in two separate `get_many` chunks. With top-2 over 2 routed experts,
+    /// every token's two experts land in different chunks, exercising the
+    /// slot-fill-then-reduce structure that keeps DeepSeek's `forward_selected`
+    /// position-order reduction (deepseek_moe.rs:278-285) bit-identical.
+    #[test]
+    fn forward_batch_streamed_cross_chunk_equals_per_token() {
+        use crate::model::streaming::{
+            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture();
+        let backend = CpuBackend::default();
+
+        // Fixture is hidden=4, ffn=8, 2 experts, 384 bytes each on disk.
+        // Budget 400 holds one expert but not two -> union {0,1} chunks to
+        // [[0],[1]].
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(400),
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        let hidden = 4usize;
+        let router_w: Vec<f32> = (0..2 * hidden).map(|i| (i as f32) * 0.1).collect();
+        let router_weight = Tensor::from_f32(&router_w, vec![2, hidden]).unwrap();
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: false,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let layer = DeepSeekMoeLayer::new(
+            cfg,
+            hidden,
+            2,
+            2,
+            router_weight,
+            None,
+            ExpertBank::Streamed {
+                store,
+                layer_idx: 0,
+                num_experts: specs.len(),
+            },
+            vec![],
+        )
+        .unwrap();
+
+        let h: Vec<Tensor> = [
+            [0.5f32, -1.0, 2.0, 0.25],
+            [1.5, 0.5, -0.5, 2.0],
+            [-2.0, 1.0, 0.75, -0.5],
+        ]
+        .iter()
+        .map(|v| Tensor::from_f32(v, vec![4]).unwrap())
+        .collect();
+        let refs: Vec<&Tensor> = h.iter().collect();
+
+        let per_token: Vec<Tensor> = h
+            .iter()
+            .map(|x| layer.forward(x, &backend).unwrap())
+            .collect();
+        let batched = layer.forward_batch(&refs, &backend).unwrap();
+
+        assert_eq!(batched.len(), 3);
+        for (b, p) in batched.iter().zip(per_token.iter()) {
+            assert_eq!(
+                b.data(),
+                p.data(),
+                "streamed batched must equal per-token exactly"
+            );
+        }
+    }
+
     #[test]
     fn forward_norm_topk_prob_redistributes_weights_to_sum_one_then_scales() {
         // V3-style routing config: norm_topk_prob=true + routed_scaling_factor=2.5.
@@ -568,6 +860,129 @@ mod tests {
                     "scaling not applied: ratio={ratio}"
                 );
             }
+        }
+    }
+
+    /// M2: RESIDENT ground-truth oracle for DeepSeek's STREAMED
+    /// `forward_batch` materialization.
+    ///
+    /// The existing `forward_batch_streamed_cross_chunk_equals_per_token`
+    /// compares streamed-batched against streamed-per-token through the SAME
+    /// store — so any requant/materialization quirk cancels on both sides and
+    /// is never checked against ground truth. This test instead compares
+    /// DeepSeek `forward_batch` on a STREAMED routed bank against the identical
+    /// layer built RESIDENT, where the resident `MoeExpert`s are constructed
+    /// from the SAME fixture bytes the streamed store serves (`test_fixture` is
+    /// F32 with requant off, so the streamed store's `materialize_owned` copy is
+    /// byte-identical to the resident tensors). A production DeepSeek streamed
+    /// model takes the batched branch, so this gives that batched
+    /// materialization a real ground-truth check: if streamed materialization
+    /// ever returned wrong bytes, streamed `forward_batch` would diverge from
+    /// the resident result.
+    ///
+    /// `budget = 400` B (< 2 experts) forces the streamed union to fetch in
+    /// separate `get_many` chunks, exercising the cross-chunk materialize path.
+    #[test]
+    fn forward_batch_streamed_equals_resident_ground_truth() {
+        use crate::model::streaming::{
+            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture();
+        let backend = CpuBackend::default();
+        let hidden = 4usize;
+
+        // Resident experts built from the fixture's raw (F32) bytes — the exact
+        // bytes the streamed store's `materialize_owned` will copy out, so the
+        // two banks are ground-truth-identical unless materialization corrupts
+        // them.
+        let resident: Vec<MoeExpert> = specs
+            .iter()
+            .map(|s| MoeExpert {
+                gate_proj: {
+                    let b = f.tensor_slice(s.gate.shard, s.gate.offset, s.gate.len).unwrap();
+                    Tensor::new(b.to_vec(), s.gate.shape.clone(), s.gate.dtype).unwrap()
+                },
+                up_proj: {
+                    let b = f.tensor_slice(s.up.shard, s.up.offset, s.up.len).unwrap();
+                    Tensor::new(b.to_vec(), s.up.shape.clone(), s.up.dtype).unwrap()
+                },
+                down_proj: {
+                    let b = f.tensor_slice(s.down.shard, s.down.offset, s.down.len).unwrap();
+                    Tensor::new(b.to_vec(), s.down.shape.clone(), s.down.dtype).unwrap()
+                },
+                use_gelu: false,
+            })
+            .collect();
+
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(400), // < 2 experts ⇒ chunked union fetch
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        let router_w: Vec<f32> = (0..2 * hidden).map(|i| (i as f32) * 0.1).collect();
+        let make_cfg = || DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: false,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let make_layer = |bank: ExpertBank| {
+            DeepSeekMoeLayer::new(
+                make_cfg(),
+                hidden,
+                2,
+                2,
+                Tensor::from_f32(&router_w, vec![2, hidden]).unwrap(),
+                None,
+                bank,
+                vec![],
+            )
+            .unwrap()
+        };
+
+        let layer_resident = make_layer(ExpertBank::Resident(resident));
+        let layer_streamed = make_layer(ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: specs.len(),
+        });
+
+        let h: Vec<Tensor> = [
+            [0.5f32, -1.0, 2.0, 0.25],
+            [1.5, 0.5, -0.5, 2.0],
+            [-2.0, 1.0, 0.75, -0.5],
+        ]
+        .iter()
+        .map(|v| Tensor::from_f32(v, vec![4]).unwrap())
+        .collect();
+        let refs: Vec<&Tensor> = h.iter().collect();
+
+        let out_resident = layer_resident.forward_batch(&refs, &backend).unwrap();
+        let out_streamed = layer_streamed.forward_batch(&refs, &backend).unwrap();
+
+        assert_eq!(out_resident.len(), 3);
+        assert_eq!(out_streamed.len(), 3);
+        for (t, (r, s)) in out_resident.iter().zip(out_streamed.iter()).enumerate() {
+            // Ground truth: streamed batched materialization must reproduce the
+            // resident result byte-for-byte.
+            assert_eq!(
+                r.data(),
+                s.data(),
+                "token {t}: streamed forward_batch must equal resident ground truth exactly"
+            );
         }
     }
 }

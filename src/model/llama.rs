@@ -17,7 +17,33 @@ use super::deltanet::DeltaNetConfig;
 use super::deltanet::RecurrentConfig;
 use super::error::{ModelError, ModelResult};
 use super::layers::{Linear, NormLayer, TransformerLayer};
+use super::streaming::{PrefetchMode, Priority};
 use super::{Architecture, InferenceContext, Model};
+
+/// Diagnostic counter: number of times the batched streamed-MoE prefill branch
+/// in [`LlamaModel::forward`] was taken (incremented once per streamed-MoE
+/// layer during a multi-token prefill). Used by the streaming test oracles to
+/// prove the batched path actually engages for streamed multi-token prefill and
+/// stays dormant for single-token decode / resident models. A single relaxed
+/// atomic add per streamed layer during an already-expensive union-fetch is
+/// negligible.
+#[doc(hidden)]
+pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Diagnostic counter: number of times [`LlamaModel::forward`] invoked a
+/// background-prefetch hook — the deferred demand-prefetch at the
+/// batched-prefill seam plus the experimental cross-layer router-lookahead
+/// speculative prefetch. This counts hook INVOCATIONS, not submissions: the
+/// `ExpertStore::prefetch` a hook calls may enqueue nothing at all (empty
+/// routed union, or every id already resident/pinned). Used by the streaming
+/// test oracles to prove prefetch is actually wired into the forward loop
+/// (fires under `Deferred`/`Lookahead`, stays at 0 under `Off`) WITHOUT
+/// asserting on background-thread timing. Best-effort/advisory: a single
+/// relaxed atomic add per streamed layer, gated to test/debug builds.
+#[doc(hidden)]
+pub static PREFETCH_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// LLaMA model implementation
 pub struct LlamaModel {
@@ -488,35 +514,179 @@ impl Model for LlamaModel {
         let n_layers = self.config.num_layers;
         let total_pl_dim = n_epl * n_layers;
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            for (token_offset, hidden) in hiddens.iter_mut().enumerate() {
-                let current_pos = ctx.position + token_offset;
-                let recurrent_state = ctx
-                    .recurrent_state
-                    .as_mut()
-                    .and_then(|rs| rs.states[layer_idx].as_mut());
+        // Advance the prefetch pool's generation epoch once per forward, so
+        // last step's still-queued speculative (lookahead) loads are cancelled
+        // (see `ExpertStore::new_generation_epoch`). Bump EVERY streamed layer's
+        // store rather than assuming one shared store: today all streamed-MoE
+        // layers of a model do share a single `ExpertStore` (one per loader,
+        // cloned into each `ExpertBank::Streamed`), so the extra bumps are
+        // redundant — but nothing submits between them, and bumping one shared
+        // store N times is indistinguishable from bumping it once, so this is
+        // free and drops an unenforced invariant. No-op (and no pool) when
+        // streaming is off or `PrefetchMode::Off`.
+        for layer in &self.layers {
+            if let Some((store, _)) = layer.streamed_store() {
+                store.new_generation_epoch();
+            }
+        }
 
-                // Extract per-layer input slice for this token + layer
-                let pl_slice = plie_inputs.as_ref().map(|all| {
-                    let token_base = token_offset * total_pl_dim;
-                    let layer_base = token_base + layer_idx * n_epl;
-                    &all[layer_base..layer_base + n_epl]
-                });
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if hiddens.len() > 1 && layer.is_streamed_moe() {
+                // BATCHED-PREFILL branch: multi-token prefill of a streamed-MoE
+                // layer. Run attention per token (genuinely sequential — it
+                // mutates the KV cache at `current_pos` and later tokens read
+                // earlier tokens' KV), collecting each token's post-attention
+                // residual state, then run ONE `forward_ffn_batch` for the whole
+                // layer (union-fetch / chunked expert bank) instead of a
+                // per-token MoE fetch. Byte-identical to the per-token path:
+                // (a) attention order per token is preserved, so each token sees
+                // the exact same KV-cache state; (b) the FFN half never touches
+                // the KV cache and depends only on that token's own
+                // post-attention state; (c) `forward_ffn_batch` is proven
+                // byte-identical to per-token `forward` (Task 6). `is_streamed_moe`
+                // is false for recurrent (Identity-FFN) and parallel-residual
+                // layers, so those never reach here.
+                #[cfg(any(test, debug_assertions))]
+                BATCHED_PREFILL_LAYER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                 let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
                 let skip_kv = kv_slot != layer_idx;
-                *hidden = layer.forward(
-                    hidden,
-                    &mut ctx.kv_cache.k_cache[kv_slot],
-                    &mut ctx.kv_cache.v_cache[kv_slot],
-                    current_pos,
-                    self.config.rope_config.freq_base,
-                    self.config.rope_config.freq_scale,
-                    backend,
-                    recurrent_state,
-                    pl_slice,
-                    skip_kv,
-                )?;
+
+                // Collect owned post-attention states in token order.
+                let mut post_attn: Vec<Tensor> = Vec::with_capacity(hiddens.len());
+                for (token_offset, hidden) in hiddens.iter().enumerate() {
+                    let current_pos = ctx.position + token_offset;
+                    let recurrent_state = ctx
+                        .recurrent_state
+                        .as_mut()
+                        .and_then(|rs| rs.states[layer_idx].as_mut());
+                    // A streamed-MoE layer is never recurrent (its attention is
+                    // FullAttention and its FFN is a streamed MoE), so it must
+                    // never carry recurrent state into the batched path.
+                    debug_assert!(
+                        recurrent_state.is_none(),
+                        "streamed-MoE layer must not be recurrent"
+                    );
+                    let h = layer.forward_attention(
+                        hidden,
+                        &mut ctx.kv_cache.k_cache[kv_slot],
+                        &mut ctx.kv_cache.v_cache[kv_slot],
+                        current_pos,
+                        self.config.rope_config.freq_base,
+                        self.config.rope_config.freq_scale,
+                        backend,
+                        recurrent_state,
+                        skip_kv,
+                    )?;
+                    post_attn.push(h);
+                }
+
+                // DEFERRED prefetch (best-effort). The routed ids of a
+                // streamed-MoE layer depend on its POST-attention hidden
+                // (routing input is `ffn_norm(h)`), so the exact union is only
+                // knowable now — after `forward_attention` produced all N
+                // states, before `forward_ffn_batch` demand-fetches them. Peek
+                // this layer's router for the EXACT deduped union, split it
+                // into the same budget chunks `forward_ffn_batch`/`forward_batch`
+                // will fetch, and submit only chunks[1..] as a `Demand`
+                // prefetch: `forward_ffn_batch` fetches chunk 0 itself
+                // microseconds later, so prefetching it too would be
+                // duplicate I/O and would let the union-tail prefetch evict
+                // chunk 0's head before it's used. The pool overlaps chunks
+                // >= 1 landing while `forward_ffn_batch` computes chunk 0. The
+                // FFN's own `get_many` remains the correctness path
+                // (bit-identity unchanged); this only moves later chunks'
+                // fetch earlier. Gated on `prefetch_mode() != Off` so an
+                // `Off` store pays nothing (no peek, no pool). Only wired
+                // here (the batched-prefill branch); the decode/monolithic
+                // per-token path stays verbatim and relies on
+                // router-lookahead below instead.
+                if let Some((store, sl_idx)) = layer.streamed_store()
+                    && store.prefetch_mode() != PrefetchMode::Off
+                {
+                    let post_refs: Vec<&Tensor> = post_attn.iter().collect();
+                    if let Ok(union) = layer.peek_routed_union(&post_refs, backend) {
+                        let chunks = store.chunk_union_by_budget(sl_idx, &union);
+                        for c in chunks.iter().skip(1) {
+                            store.prefetch(sl_idx, c, Priority::Demand);
+                        }
+                        #[cfg(any(test, debug_assertions))]
+                        PREFETCH_INVOCATION_COUNT
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+
+                // Per-token PLIE slices (same computation as the default path).
+                let pl_slices: Vec<Option<&[f32]>> = (0..hiddens.len())
+                    .map(|token_offset| {
+                        plie_inputs.as_ref().map(|all| {
+                            let token_base = token_offset * total_pl_dim;
+                            let layer_base = token_base + layer_idx * n_epl;
+                            &all[layer_base..layer_base + n_epl]
+                        })
+                    })
+                    .collect();
+
+                // ONE batched FFN call across all tokens' post-attention states.
+                let post_attn_refs: Vec<&Tensor> = post_attn.iter().collect();
+                let outs = layer.forward_ffn_batch(&post_attn_refs, &pl_slices, backend)?;
+
+                for (i, out) in outs.into_iter().enumerate() {
+                    hiddens[i] = out;
+                }
+            } else {
+                for (token_offset, hidden) in hiddens.iter_mut().enumerate() {
+                    let current_pos = ctx.position + token_offset;
+                    let recurrent_state = ctx
+                        .recurrent_state
+                        .as_mut()
+                        .and_then(|rs| rs.states[layer_idx].as_mut());
+
+                    // Extract per-layer input slice for this token + layer
+                    let pl_slice = plie_inputs.as_ref().map(|all| {
+                        let token_base = token_offset * total_pl_dim;
+                        let layer_base = token_base + layer_idx * n_epl;
+                        &all[layer_base..layer_base + n_epl]
+                    });
+
+                    let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
+                    let skip_kv = kv_slot != layer_idx;
+                    *hidden = layer.forward(
+                        hidden,
+                        &mut ctx.kv_cache.k_cache[kv_slot],
+                        &mut ctx.kv_cache.v_cache[kv_slot],
+                        current_pos,
+                        self.config.rope_config.freq_base,
+                        self.config.rope_config.freq_scale,
+                        backend,
+                        recurrent_state,
+                        pl_slice,
+                        skip_kv,
+                    )?;
+                }
+            }
+
+            // ROUTER-LOOKAHEAD prefetch (experimental, best-effort). Works for
+            // BOTH prefill and decode — it's an additive statement in the OUTER
+            // layer loop, not a change to `layer.forward`. Layer L's outputs
+            // (now in `hiddens`) approximate layer L+1's post-attention input,
+            // so peek L+1's router on them and speculatively warm L+1's experts
+            // before we even reach L+1's attention. Mispredictions only warm
+            // cache; `Priority::Speculative` inserts are heat-free (Task 2), so
+            // a lookahead run's heat snapshot equals a no-lookahead run's. Gated
+            // on L+1 being a streamed MoE whose store is in `Lookahead` mode.
+            let next = layer_idx + 1;
+            if next < self.layers.len()
+                && self.layers[next].is_streamed_moe()
+                && let Some((store, sl_idx)) = self.layers[next].streamed_store()
+                && store.prefetch_mode() == PrefetchMode::Lookahead
+            {
+                let refs: Vec<&Tensor> = hiddens.iter().collect();
+                if let Ok(predicted) = self.layers[next].peek_routed_union(&refs, backend) {
+                    store.prefetch(sl_idx, &predicted, Priority::Speculative);
+                    #[cfg(any(test, debug_assertions))]
+                    PREFETCH_INVOCATION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
 
             if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
