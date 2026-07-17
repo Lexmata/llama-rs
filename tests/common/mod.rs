@@ -41,6 +41,14 @@ pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
     write_moe_gguf_with_experts(NUM_EXPERTS)
 }
 
+/// Total routed experts registered by `write_tiny_moe_gguf_8experts`. Paired
+/// with `FLOOR_BUDGET_CHUNK_CAPACITY` (4) this lets an integration test
+/// assert `NUM_EXPERTS_8 > FLOOR_BUDGET_CHUNK_CAPACITY` — i.e. this fixture's
+/// full expert set structurally cannot fit in one `chunk_union_by_budget`
+/// group under `floor_budget()` — without needing `chunk_union_by_budget`
+/// itself, which is `pub(crate)` and unreachable from `tests/`.
+pub const NUM_EXPERTS_8: usize = 8;
+
 /// Wider twin of `write_tiny_moe_gguf` with 8 routed experts (still top-2),
 /// same shape/metadata/seed convention otherwise. Used by the Deferred
 /// prefetch multi-chunk test: with 8 experts and `floor_budget()`'s LRU
@@ -54,7 +62,7 @@ pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
 /// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
 /// the GGUF path.
 pub fn write_tiny_moe_gguf_8experts() -> (tempfile::TempDir, std::path::PathBuf) {
-    write_moe_gguf_with_experts(8)
+    write_moe_gguf_with_experts(NUM_EXPERTS_8)
 }
 
 /// Shared body of `write_tiny_moe_gguf` (4 experts) and
@@ -241,6 +249,17 @@ fn moe_floor_budget(hidden: usize, expert_ffn: usize, top_k: usize, elem_bytes: 
 pub fn floor_budget() -> u64 {
     moe_floor_budget(HIDDEN, EXPERT_FFN, TOP_K, std::mem::size_of::<f32>())
 }
+
+/// Number of experts that fit in a single `ExpertStore::chunk_union_by_budget`
+/// group under `floor_budget()` (`top_k * 2`, num_experts-independent — see
+/// `floor_budget`'s doc and the `moe_floor_budget` formula above). Exposed so
+/// integration tests — which cannot reach `chunk_union_by_budget` itself, it's
+/// `pub(crate)` on `ExpertStore` and thus invisible from the `tests/` crate —
+/// can still prove, structurally, that a fixture's full expert set overflows
+/// one chunk under `floor_budget()`, rather than only asserting on downstream
+/// behavior (`prefetch_loads > 0`) that conflates "fixture forces a split"
+/// with "the Deferred path handles a split correctly".
+pub const FLOOR_BUDGET_CHUNK_CAPACITY: usize = TOP_K * 2;
 
 // ---------------------------------------------------------------------
 // SafeTensors phase-2 oracle fixture.

@@ -284,6 +284,36 @@ fn deferred_multi_chunk_lands_background_prefetch() {
     // per-layer union very likely span > 4 distinct experts -> >= 2 chunks.
     let prompt = long_gguf_prompt();
 
+    // Load-bearing precondition (post-review): the whole point of this test
+    // is that the routed union spans >= 2 budget chunks so
+    // `chunks.skip(1)` in the Deferred seam actually submits something. If a
+    // future fixture/router change shrank the union back to <= 1 chunk, the
+    // `prefetch_loads > 0` assert below would fail with the misleading
+    // message "Deferred must land at least one background prefetch" instead
+    // of pointing at the real cause (an empty tail). We can't call
+    // `ExpertStore::chunk_union_by_budget` directly to prove the actual
+    // routed union splits — it's `pub(crate)` and unreachable from an
+    // integration test in `tests/` — so instead we assert the same
+    // structural property it depends on: this fixture's full expert set
+    // (`NUM_EXPERTS_8` == 8) cannot even fit in a SINGLE chunk under
+    // `floor_budget()`'s headroom (`FLOOR_BUDGET_CHUNK_CAPACITY` == 4
+    // experts, `top_k * 2`, num_experts-independent). Since the routed union
+    // is necessarily a subset of the full expert set, "8 don't fit in 4"
+    // does not by itself prove any GIVEN run's union exceeds 4 — but it does
+    // prove the fixture is capable of forcing a split, which is the fixture
+    // precondition this test's fixture-selection comment above claims. If
+    // this ever fails, the fixture/capacity relationship broke, not the
+    // Deferred path.
+    assert!(
+        common::NUM_EXPERTS_8 > common::FLOOR_BUDGET_CHUNK_CAPACITY,
+        "test precondition: the 8-expert fixture (NUM_EXPERTS_8 = {}) must \
+         exceed floor_budget()'s single-chunk capacity (FLOOR_BUDGET_CHUNK_CAPACITY \
+         = {}) — if this fails the fixture/budget formula changed, not the \
+         Deferred path",
+        common::NUM_EXPERTS_8,
+        common::FLOOR_BUDGET_CHUNK_CAPACITY
+    );
+
     let (resident, _) = greedy_run_gguf_waiting_for_prefetch(&path, None, &prompt, 8);
 
     let cfg = StreamingConfig {

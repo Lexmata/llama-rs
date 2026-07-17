@@ -531,7 +531,15 @@ impl ResolvedExperts<'_> {
 /// `get_many`'s `String` error maps to `BackendError::Streaming`;
 /// `MoeExpert::forward`/`as_f32` already return `BackendError`. DeepSeek's
 /// caller wraps the whole result with `ModelError::Backend`, which is
-/// behavior-identical to its previous per-op `.map_err(ModelError::Backend)`.
+/// behavior-identical to its previous per-op `.map_err(ModelError::Backend)`
+/// for the expert-`forward` error path. One documented exception: an
+/// `as_f32()` failure on a routed expert's output is now surfaced as
+/// `ModelError::Backend(BackendError::Tensor(e))`, whereas the pre-extraction
+/// inline code produced `ModelError::Tensor(e)` directly (via
+/// `From<TensorError>`). Same underlying `TensorError`, still a real `Err`
+/// (never a silent zero) — just a relabeled variant — and unreachable in
+/// practice since a routed expert's output is always F32, so `as_f32` never
+/// actually fails.
 pub(crate) fn fill_union_expert_slots(
     bank: &ExpertBank,
     per_token_ids: &[Vec<usize>],
@@ -1579,6 +1587,17 @@ mod tests {
         // order than the union/chunk-arrival order ([6,5,4]) — the property a
         // chunk-order reduce would get wrong.
         assert_ne!(orders[1], orders[0], "B order must differ from A/union order");
+        // Explicit, in-test proof (post-review) that token C's order also
+        // genuinely diverges from the union/chunk-arrival order `[6, 5, 4]`
+        // (== `orders[0]`) — not just from `orders[1]` above. Without this,
+        // the >= 3-term reorder discrimination this test exists to exercise
+        // is only author-claimed for token C, not asserted.
+        assert_ne!(
+            orders[2],
+            vec![6, 5, 4],
+            "token C's position order must differ from the union/chunk-arrival \
+             order for this test to exercise >= 3-term reorder"
+        );
 
         let store = Arc::new(ExpertStore::new(
             Arc::new(WeightSource::Gguf(Arc::clone(&f))),
