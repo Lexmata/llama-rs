@@ -28,7 +28,7 @@ use crate::backend::Backend;
 use crate::backend::cpu::simd;
 use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
 use crate::model::error::{ModelError, ModelResult};
-use crate::model::moe::{ExpertBank, MoeExpert};
+use crate::model::moe::{fill_union_expert_slots, ExpertBank, MoeExpert};
 use crate::tensor::Tensor;
 
 /// One DeepSeek-style MoE FFN layer.
@@ -346,61 +346,14 @@ impl DeepSeekMoeLayer {
             topk_weight.push(weight);
         }
 
-        // Per-token, per-selected-position result slot (in topk_idx order).
-        // Order of filling is irrelevant — these are indexed writes, not an
-        // accumulation — so chunked/parallel fetch cannot reorder the reduce.
-        let mut results: Vec<Vec<Option<Vec<f32>>>> =
-            topk_idx.iter().map(|idx| vec![None; idx.len()]).collect();
-
-        match &self.routed_experts {
-            ExpertBank::Resident(experts) => {
-                // No fetch/chunking: index in place, fill each slot.
-                for t in 0..n {
-                    for (position, &id) in topk_idx[t].iter().enumerate() {
-                        let out = experts[id].forward(hidden_states[t], backend).map_err(ModelError::Backend)?;
-                        results[t][position] = Some(out.as_f32()?.to_vec());
-                    }
-                }
-            }
-            ExpertBank::Streamed { store, layer_idx, .. } => {
-                // Deduped union of selected ids across all N tokens.
-                let mut seen = std::collections::HashSet::new();
-                let mut union: Vec<usize> = Vec::new();
-                for idx in &topk_idx {
-                    for &id in idx {
-                        if seen.insert(id) {
-                            union.push(id);
-                        }
-                    }
-                }
-
-                // Fetch the union in budget-sized chunks; never hold the
-                // whole union resident. Each chunk's experts are applied to
-                // every token/position routing to them, then the chunk's
-                // Arcs are dropped before the next `get_many`.
-                for chunk in store.chunk_union_by_budget(*layer_idx, &union) {
-                    let fetched = store
-                        .get_many(*layer_idx, &chunk)
-                        .map_err(crate::backend::BackendError::Streaming)
-                        .map_err(ModelError::Backend)?;
-                    let chunk_map: std::collections::HashMap<usize, &MoeExpert> = chunk
-                        .iter()
-                        .zip(fetched.iter())
-                        .map(|(&id, cached)| (id, &cached.expert))
-                        .collect();
-
-                    for t in 0..n {
-                        for (position, &id) in topk_idx[t].iter().enumerate() {
-                            if let Some(expert) = chunk_map.get(&id) {
-                                let out = expert.forward(hidden_states[t], backend).map_err(ModelError::Backend)?;
-                                results[t][position] = Some(out.as_f32()?.to_vec());
-                            }
-                        }
-                    }
-                    // `fetched` (and its Arcs) drop here.
-                }
-            }
-        }
+        // Fetch + per-position slot-fill (union/chunk machinery shared with
+        // `MoeLayer::forward_batch`). The per-token reduce and the un-gated
+        // shared-expert path below stay here — they are the
+        // bit-identity-critical, caller-specific part (DeepSeek has no
+        // shared-expert gate). `fill_union_expert_slots` surfaces
+        // `get_many`/`forward` errors as `BackendError`; wrap once here.
+        let results = fill_union_expert_slots(&self.routed_experts, &topk_idx, hidden_states, backend)
+            .map_err(ModelError::Backend)?;
 
         // Reduce per token in position order, then add shared experts —
         // identical math and order to `forward_selected`

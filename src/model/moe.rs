@@ -508,6 +508,96 @@ impl ResolvedExperts<'_> {
     }
 }
 
+/// Fill the per-token, per-selected-position expert-output slots shared by
+/// both `MoeLayer::forward_batch` and `DeepSeekMoeLayer::forward_batch`.
+///
+/// For each token `t` and each selected routing `position`, computes
+/// `expert.forward(token_input)?.as_f32()?.to_vec()` and stores it at
+/// `slots[t][position]` (indexed `[token][position]`). Handles both bank
+/// arms:
+///   - `Resident`: index experts directly by id, no fetch.
+///   - `Streamed`: order-preserving union dedup of the routed ids →
+///     `chunk_union_by_budget` → per-chunk `get_many` → id→`&MoeExpert` map →
+///     per-token/per-position slot-fill. Each chunk's Arcs drop before the
+///     next `get_many`, so the working-set budget (spec §2) is never exceeded.
+///
+/// Fill ORDER is irrelevant — these are indexed writes, not an accumulation —
+/// so the chunked/parallel fetch cannot reorder the caller's position-order
+/// reduce. The per-token REDUCE and the shared-expert handling stay in EACH
+/// caller: that is the bit-identity-critical, caller-specific part (MoeLayer
+/// has a shared-expert `gate_scale`; DeepSeek has none). Only the fetch +
+/// slot-fill lives here.
+///
+/// `get_many`'s `String` error maps to `BackendError::Streaming`;
+/// `MoeExpert::forward`/`as_f32` already return `BackendError`. DeepSeek's
+/// caller wraps the whole result with `ModelError::Backend`, which is
+/// behavior-identical to its previous per-op `.map_err(ModelError::Backend)`.
+pub(crate) fn fill_union_expert_slots(
+    bank: &ExpertBank,
+    per_token_ids: &[Vec<usize>],
+    token_inputs: &[&Tensor],
+    backend: &dyn Backend,
+) -> Result<Vec<Vec<Option<Vec<f32>>>>, crate::backend::BackendError> {
+    let n = per_token_ids.len();
+
+    // Per-token, per-selected-position result slot (in SELECTION order).
+    // Order of filling is irrelevant — these are indexed writes, not an
+    // accumulation — so chunked/parallel fetch cannot reorder the reduce.
+    let mut slots: Vec<Vec<Option<Vec<f32>>>> =
+        per_token_ids.iter().map(|idx| vec![None; idx.len()]).collect();
+
+    match bank {
+        ExpertBank::Resident(experts) => {
+            // No fetch/chunking: index in place, fill each slot.
+            for t in 0..n {
+                for (position, &id) in per_token_ids[t].iter().enumerate() {
+                    let out = experts[id].forward(token_inputs[t], backend)?;
+                    slots[t][position] = Some(out.as_f32()?.to_vec());
+                }
+            }
+        }
+        ExpertBank::Streamed { store, layer_idx, .. } => {
+            // Deduped union of selected ids across all N tokens.
+            let mut seen = std::collections::HashSet::new();
+            let mut union: Vec<usize> = Vec::new();
+            for idx in per_token_ids {
+                for &id in idx {
+                    if seen.insert(id) {
+                        union.push(id);
+                    }
+                }
+            }
+
+            // Fetch the union in budget-sized chunks; never hold the whole
+            // union resident (spec §2). Each chunk's experts are applied to
+            // every token/position routing to them, then the chunk's Arcs
+            // are dropped before the next `get_many`.
+            for chunk in store.chunk_union_by_budget(*layer_idx, &union) {
+                let fetched = store
+                    .get_many(*layer_idx, &chunk)
+                    .map_err(crate::backend::BackendError::Streaming)?;
+                let chunk_map: std::collections::HashMap<usize, &MoeExpert> = chunk
+                    .iter()
+                    .zip(fetched.iter())
+                    .map(|(&id, cached)| (id, &cached.expert))
+                    .collect();
+
+                for t in 0..n {
+                    for (position, &id) in per_token_ids[t].iter().enumerate() {
+                        if let Some(expert) = chunk_map.get(&id) {
+                            let out = expert.forward(token_inputs[t], backend)?;
+                            slots[t][position] = Some(out.as_f32()?.to_vec());
+                        }
+                    }
+                }
+                // `fetched` (and its Arcs) drop here.
+            }
+        }
+    }
+
+    Ok(slots)
+}
+
 /// Mixture of Experts layer
 #[derive(Debug)]
 pub struct MoeLayer {
@@ -711,60 +801,12 @@ impl MoeLayer {
             token_inputs.push((*h).clone());
         }
 
-        // Per-token, per-selected-position result slot (in SELECTION order).
-        // Order of filling is irrelevant — these are indexed writes, not an
-        // accumulation — so chunked/parallel fetch cannot reorder the reduce.
-        let mut results: Vec<Vec<Option<Vec<f32>>>> =
-            indices.iter().map(|idx| vec![None; idx.len()]).collect();
-
-        match &self.experts {
-            ExpertBank::Resident(experts) => {
-                // No fetch/chunking: index in place, fill each slot.
-                for t in 0..n {
-                    for (position, &id) in indices[t].iter().enumerate() {
-                        let out = experts[id].forward(&token_inputs[t], backend)?;
-                        results[t][position] = Some(out.as_f32()?.to_vec());
-                    }
-                }
-            }
-            ExpertBank::Streamed { store, layer_idx, .. } => {
-                // Deduped union of selected ids across all N tokens.
-                let mut seen = std::collections::HashSet::new();
-                let mut union: Vec<usize> = Vec::new();
-                for idx in &indices {
-                    for &id in idx {
-                        if seen.insert(id) {
-                            union.push(id);
-                        }
-                    }
-                }
-
-                // Fetch the union in budget-sized chunks; never hold the whole
-                // union resident (spec §2). Each chunk's experts are applied to
-                // every token/position routing to them, then the chunk's Arcs
-                // are dropped before the next `get_many`.
-                for chunk in store.chunk_union_by_budget(*layer_idx, &union) {
-                    let fetched = store
-                        .get_many(*layer_idx, &chunk)
-                        .map_err(crate::backend::BackendError::Streaming)?;
-                    let chunk_map: std::collections::HashMap<usize, &MoeExpert> = chunk
-                        .iter()
-                        .zip(fetched.iter())
-                        .map(|(&id, cached)| (id, &cached.expert))
-                        .collect();
-
-                    for t in 0..n {
-                        for (position, &id) in indices[t].iter().enumerate() {
-                            if let Some(expert) = chunk_map.get(&id) {
-                                let out = expert.forward(&token_inputs[t], backend)?;
-                                results[t][position] = Some(out.as_f32()?.to_vec());
-                            }
-                        }
-                    }
-                    // `fetched` (and its Arcs) drop here.
-                }
-            }
-        }
+        // Fetch + per-position slot-fill (union/chunk machinery shared with
+        // `DeepSeekMoeLayer::forward_batch`). The per-token reduce and the
+        // shared-expert `gate_scale` path below stay here — they are the
+        // bit-identity-critical, caller-specific part.
+        let input_refs: Vec<&Tensor> = token_inputs.iter().collect();
+        let results = fill_union_expert_slots(&self.experts, &indices, &input_refs, backend)?;
 
         // Reduce per token in position order, then add shared experts —
         // identical math and order to the per-token path (moe.rs:592-632).
