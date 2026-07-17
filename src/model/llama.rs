@@ -586,21 +586,30 @@ impl Model for LlamaModel {
                 // (routing input is `ffn_norm(h)`), so the exact union is only
                 // knowable now — after `forward_attention` produced all N
                 // states, before `forward_ffn_batch` demand-fetches them. Peek
-                // this layer's router for the EXACT deduped union and submit it
-                // as a `Demand` prefetch, so the pool starts landing experts
-                // while `forward_ffn_batch` computes earlier budget chunks. The
-                // FFN's own `get_many` remains the correctness path (bit-identity
-                // unchanged); this only moves the fetch earlier. Gated on
-                // `prefetch_mode() != Off` so an `Off` store pays nothing (no
-                // peek, no pool). Only wired here (the batched-prefill branch);
-                // the decode/monolithic per-token path stays verbatim and relies
-                // on router-lookahead below instead.
+                // this layer's router for the EXACT deduped union, split it
+                // into the same budget chunks `forward_ffn_batch`/`forward_batch`
+                // will fetch, and submit only chunks[1..] as a `Demand`
+                // prefetch: `forward_ffn_batch` fetches chunk 0 itself
+                // microseconds later, so prefetching it too would be
+                // duplicate I/O and would let the union-tail prefetch evict
+                // chunk 0's head before it's used. The pool overlaps chunks
+                // >= 1 landing while `forward_ffn_batch` computes chunk 0. The
+                // FFN's own `get_many` remains the correctness path
+                // (bit-identity unchanged); this only moves later chunks'
+                // fetch earlier. Gated on `prefetch_mode() != Off` so an
+                // `Off` store pays nothing (no peek, no pool). Only wired
+                // here (the batched-prefill branch); the decode/monolithic
+                // per-token path stays verbatim and relies on
+                // router-lookahead below instead.
                 if let Some((store, sl_idx)) = layer.streamed_store()
                     && store.prefetch_mode() != PrefetchMode::Off
                 {
                     let post_refs: Vec<&Tensor> = post_attn.iter().collect();
                     if let Ok(union) = layer.peek_routed_union(&post_refs, backend) {
-                        store.prefetch(sl_idx, &union, Priority::Demand);
+                        let chunks = store.chunk_union_by_budget(sl_idx, &union);
+                        for c in chunks.iter().skip(1) {
+                            store.prefetch(sl_idx, c, Priority::Demand);
+                        }
                         #[cfg(any(test, debug_assertions))]
                         PREFETCH_INVOCATION_COUNT
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

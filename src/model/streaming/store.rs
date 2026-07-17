@@ -1652,6 +1652,12 @@ impl ExpertStoreInner {
         // Re-lock, re-verify (a demand fetch or another prefetch may have
         // raced this key resident/pinned meanwhile), then install.
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        // `drain_reclaimed` is normally only run at the top of `get_many_lru`;
+        // this path bypasses that, so without it `resident_bytes` can be
+        // inflated by entries whose last external Arc already dropped, and
+        // `evict_to_budget` below would over-evict against a stale budget
+        // reading.
+        cache.drain_reclaimed();
         if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
             // Raced: drop our redundant materialize, account nothing.
             return;

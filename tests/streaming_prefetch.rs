@@ -139,7 +139,28 @@ fn prefetch_and_batch_union_bit_identical_all_modes() {
             "prefetch mode {mode:?} must be byte-identical to resident under a long, \
              multi-position prompt (batch-union path)"
         );
-        if mode != PrefetchMode::Off {
+        // `Lookahead` always has independent work to land: its cross-layer
+        // speculative prefetch (src/model/llama.rs, the ROUTER-LOOKAHEAD
+        // block) submits the full predicted union for the NEXT layer
+        // regardless of this fixture's chunking, so it must engage the pool.
+        //
+        // `Deferred` (the batched-prefill demand-prefetch seam) is NOT
+        // asserted here: post the chunk-skip fix (I3), it submits only
+        // `chunk_union_by_budget`'s chunks[1..], deliberately never
+        // reprefetching chunk 0 (that's `forward_ffn_batch`'s own demand
+        // fetch, microseconds later — prefetching it too would be duplicate
+        // I/O and could evict chunk 0's head before use). This fixture's
+        // `floor_budget()` is `top_k * per_expert * 2 == NUM_EXPERTS *
+        // per_expert` (see `batch_union_reduces_fetch_count`'s doc comment
+        // below) — i.e. the LRU headroom always fits a whole layer's expert
+        // set in ONE chunk, so `chunks.len() == 1` and `chunks[1..]` is
+        // always empty. Zero `Deferred` prefetch loads on THIS fixture is
+        // therefore correct, not a regression: there is nothing to defer
+        // when the demand fetch already covers everything. `Deferred`
+        // engagement is instead proven where the fixture actually splits
+        // into multiple chunks: `streaming_prefetch_wiring.rs`'s invocation
+        // count (proves the seam fires) plus its own bit-identity check.
+        if mode == PrefetchMode::Lookahead {
             assert!(
                 stats.prefetch_loads > 0,
                 "mode {mode:?} should engage the pool and land at least one prefetch \
@@ -258,7 +279,13 @@ fn safetensors_prefetch_and_batch_union_bit_identical_all_modes() {
             "SafeTensors prefetch mode {mode:?} must be byte-identical to resident under \
              a long, multi-position prompt (batch-union path)"
         );
-        if mode != PrefetchMode::Off {
+        // See `prefetch_and_batch_union_bit_identical_all_modes`'s comment
+        // above: `qwen3_moe_floor_budget()` has the same
+        // `top_k * per_expert * 2 == NUM_EXPERTS * per_expert` coincidence,
+        // so `Deferred`'s chunk-skip (I3) always finds a single chunk here
+        // and legitimately lands zero prefetch loads. Only `Lookahead`'s
+        // independent cross-layer speculative prefetch is asserted.
+        if mode == PrefetchMode::Lookahead {
             assert!(
                 stats.prefetch_loads > 0,
                 "SafeTensors mode {mode:?} should engage the pool and land at least one \
