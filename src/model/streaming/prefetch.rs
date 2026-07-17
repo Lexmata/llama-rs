@@ -259,15 +259,22 @@ mod tests {
         pool.submit(PrefetchRequest { layer: 0, expert: 1, epoch: epoch0, priority: Priority::Demand });
         // `Drop` now discards any still-queued work instead of draining it
         // (M1: shutdown is prompt, not a drain point — see `worker_loop`), so
-        // wait for the demand job to actually finish before dropping the
-        // pool, rather than relying on drop-time draining to run it.
+        // wait until the demand job (0,1) has actually been recorded before
+        // dropping the pool. Waiting on "any job ran" is not sufficient: if
+        // the speculative (0,9) happens to run first, `ran` goes nonzero
+        // while (0,1) is still queued, and drop would discard it.
         let mut waited = 0;
-        while ran.load(Ordering::SeqCst) == 0 && waited < 2000 {
+        while !order
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&(0, 1))
+            && waited < 2000
+        {
             std::thread::sleep(std::time::Duration::from_millis(1));
             waited += 1;
         }
         drop(pool); // joins workers
-        let recorded = order.lock().unwrap().clone();
+        let recorded = order.lock().unwrap_or_else(|p| p.into_inner()).clone();
         // Demand (0,1) ran; ran exactly once for it (dedup); speculative may or may
         // not have run depending on timing, but (0,1) appears before any (0,9).
         assert!(recorded.contains(&(0, 1)));
