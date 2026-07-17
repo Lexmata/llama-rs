@@ -1782,30 +1782,29 @@ impl TransformerLayer {
         Ok(results)
     }
 
-    /// Whether this layer's FFN is a MoE whose expert bank is streamed from
-    /// disk AND its attention is plain `FullAttention`. The batched
-    /// attention/FFN split only pays off when experts are streamed (union-fetch
-    /// amortizes disk I/O); resident MoE takes the per-token path.
+    /// Whether this layer may take the batched-prefill path: a streamed-MoE
+    /// FFN with plain `FullAttention`, serial residual. Returns `false` for
+    /// genuinely-streamed-MoE layers that are parallel-residual or recurrent —
+    /// which is why the name is not a plain "is streamed MoE?" predicate.
     ///
     /// The batched path (`forward_attention` + `forward_ffn_batch`) implements
     /// ONLY the serial-residual composition of `forward`; it does not reproduce
-    /// the parallel-residual branch. Returning `false` for a parallel-residual
-    /// layer keeps such a layer on the safe default per-token `forward` path.
+    /// the parallel-residual branch, so parallel-residual layers stay on the
+    /// per-token path.
     ///
     /// It also requires `FullAttention` and deliberately EXCLUDES recurrent /
     /// hybrid attention (DeltaNet, Mamba, Mamba2). Qwen3-Next, for instance, is
     /// a supported arch that pairs DeltaNet attention with a streamed MoE FFN;
-    /// `forward_attention` drives its recurrent state through the batched loop
-    /// one token at a time, but the batched-prefill branch in `Model::forward`
-    /// carries `recurrent_state.is_none()` as an invariant (it feeds the split
-    /// path a single shared KV batch, not per-token recurrent state). Letting a
+    /// but the batched-prefill branch in `Model::forward` carries
+    /// `recurrent_state.is_none()` as an invariant (it feeds the split path a
+    /// single shared KV batch, not per-token recurrent state). Letting a
     /// recurrent layer take the batched path would trip that `debug_assert`
-    /// (test/debug panic) and, worse, has NO bit-identity oracle covering the
-    /// hybrid recurrent+MoE composition. We therefore keep such layers on the
+    /// and, worse, has NO bit-identity oracle covering the hybrid
+    /// recurrent+MoE composition. We therefore keep such layers on the
     /// per-token path for now — a conservative capability choice, recorded here
     /// so it is revisited (not silently dropped) once a hybrid bit-identity
     /// oracle exists.
-    pub(crate) fn is_streamed_moe(&self) -> bool {
+    pub(crate) fn qualifies_for_batched_prefill(&self) -> bool {
         if self.use_parallel_residual {
             return false;
         }
@@ -2638,10 +2637,10 @@ mod tests {
         );
     }
 
-    // ---- I1: is_streamed_moe gate coverage ------------------------------
+    // ---- I1: qualifies_for_batched_prefill gate coverage ------------------------------
 
     /// Smallest valid DeltaNet attention layer (all dims = 1, zero weights).
-    /// `is_streamed_moe` only pattern-matches the variant, so no forward pass
+    /// `qualifies_for_batched_prefill` only pattern-matches the variant, so no forward pass
     /// is exercised — the tensors just have to construct.
     fn tiny_deltanet() -> AttentionLayer {
         use crate::model::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
@@ -2791,7 +2790,7 @@ mod tests {
     /// (DeltaNet + streamed MoE) hit the batched branch and trip the
     /// `recurrent_state.is_none()` debug_assert.
     #[test]
-    fn is_streamed_moe_only_full_attention_streamed_moe_serial() {
+    fn qualifies_for_batched_prefill_only_full_attention_streamed_moe_serial() {
         // FFN builders paired with whether the FFN alone qualifies as streamed MoE.
         let (streamed_moe, _keep) = streamed_moe_ffn();
         let (streamed_ds, _keep_ds) = streamed_deepseek_ffn();
@@ -2808,7 +2807,7 @@ mod tests {
                 // FullAttention: qualifies iff the FFN is streamed MoE and serial.
                 let full = assemble_layer(tiny_full_attention(), clone_ffn(&ffn), parallel);
                 assert_eq!(
-                    full.is_streamed_moe(),
+                    full.qualifies_for_batched_prefill(),
                     ffn_qualifies && !parallel,
                     "FullAttention parallel={parallel} ffn_streamed={ffn_qualifies}"
                 );
@@ -2817,7 +2816,7 @@ mod tests {
                 for attn in [tiny_deltanet(), tiny_mamba(), tiny_mamba2()] {
                     let rec = assemble_layer(attn, clone_ffn(&ffn), parallel);
                     assert!(
-                        !rec.is_streamed_moe(),
+                        !rec.qualifies_for_batched_prefill(),
                         "recurrent attention must never take the batched path \
                          (ffn_streamed={ffn_qualifies}, parallel={parallel})"
                     );
@@ -2859,7 +2858,7 @@ mod tests {
             FfnLayer::DeepSeekMoe(m) => {
                 if m.routed_experts.is_streamed() {
                     // The returned `TempDir` is intentionally dropped here:
-                    // `is_streamed_moe` only pattern-matches the variant and
+                    // `qualifies_for_batched_prefill` only pattern-matches the variant and
                     // never fetches an expert, so no file I/O touches the temp
                     // GGUF. Do NOT copy this `.0` pattern into a test that
                     // actually materializes experts — that would read a deleted

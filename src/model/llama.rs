@@ -531,7 +531,7 @@ impl Model for LlamaModel {
         }
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            if hiddens.len() > 1 && layer.is_streamed_moe() {
+            if hiddens.len() > 1 && layer.qualifies_for_batched_prefill() {
                 // BATCHED-PREFILL branch: multi-token prefill of a streamed-MoE
                 // layer. Run attention per token (genuinely sequential — it
                 // mutates the KV cache at `current_pos` and later tokens read
@@ -543,7 +543,7 @@ impl Model for LlamaModel {
                 // the exact same KV-cache state; (b) the FFN half never touches
                 // the KV cache and depends only on that token's own
                 // post-attention state; (c) `forward_ffn_batch` is proven
-                // byte-identical to per-token `forward` (Task 6). `is_streamed_moe`
+                // byte-identical to per-token `forward` (Task 6). `qualifies_for_batched_prefill`
                 // is false for recurrent (Identity-FFN) and parallel-residual
                 // layers, so those never reach here.
                 #[cfg(any(test, debug_assertions))]
@@ -677,7 +677,7 @@ impl Model for LlamaModel {
             // on L+1 being a streamed MoE whose store is in `Lookahead` mode.
             let next = layer_idx + 1;
             if next < self.layers.len()
-                && self.layers[next].is_streamed_moe()
+                && self.layers[next].qualifies_for_batched_prefill()
                 && let Some((store, sl_idx)) = self.layers[next].streamed_store()
                 && store.prefetch_mode() == PrefetchMode::Lookahead
             {

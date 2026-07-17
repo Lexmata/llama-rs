@@ -104,7 +104,7 @@ fn greedy_run_safetensors_llama_waiting_for_prefetch(
 
 /// A long-ish prompt so prefill is genuinely multi-position — this is what
 /// exercises `Model::forward`'s batch-union path
-/// (`hiddens.len() > 1 && layer.is_streamed_moe()`), not just the unchanged
+/// (`hiddens.len() > 1 && layer.qualifies_for_batched_prefill()`), not just the unchanged
 /// single-token decode path. `write_tiny_moe_gguf`'s vocab is 48, so tokens
 /// 1..=16 are all valid ids.
 fn long_gguf_prompt() -> Vec<u32> {
@@ -196,7 +196,7 @@ fn prefetch_and_batch_union_bit_identical_all_modes() {
 /// `top_k * 2 = 4` experts, shared across both layers) was expected to force
 /// per-token thrashing past this bound while the real union path stayed at
 /// it — but this was checked empirically (temporarily forcing the
-/// `hiddens.len() > 1 && layer.is_streamed_moe()` branch in
+/// `hiddens.len() > 1 && layer.qualifies_for_batched_prefill()` branch in
 /// `src/model/llama.rs` to `false` so every layer takes the per-token
 /// fallback) and **the per-token path also landed at exactly 8 misses**
 /// under this fixture's routing (see `.superpowers/sdd/task-9-report.md`,
