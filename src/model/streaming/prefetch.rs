@@ -1,7 +1,8 @@
 //! Background loader pool: workers pull `(layer, expert)` fetch requests off
-//! a two-priority queue and run a caller-supplied callback. Pure
-//! infrastructure — not wired into `ExpertStore` yet (see phase-4 task
-//! sequencing).
+//! a two-priority queue and run a caller-supplied callback. The pool is owned
+//! by `ExpertStore` (built in `ExpertStore::new`) and exercised by the
+//! deferred/lookahead prefetch hooks in `LlamaModel::forward`, which submit
+//! demand/speculative requests as the forward loop routes each layer.
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};

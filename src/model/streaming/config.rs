@@ -17,16 +17,16 @@ pub enum RequantMode {
     Q8_0,
 }
 
-/// Background prefetch strategy for not-yet-resident experts (phase 4). The
-/// CLI flag and `streaming_config_from_flags` wiring land in a later task —
-/// this enum exists now so the pool/store plumbing can name it.
+/// Background prefetch strategy for not-yet-resident experts (phase 4),
+/// selected by `--streaming-prefetch` and wired through
+/// `streaming_config_from_flags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrefetchMode {
-    /// No background prefetch (current phase-1..3 behavior).
+    /// No background prefetch (phase-1..3 behavior).
     #[default]
     Off,
-    /// Prefetch is deferred until explicitly triggered (task 2+ defines the
-    /// trigger).
+    /// Prefetch is deferred until the forward loop's deferred seam triggers it
+    /// (submits the routed union for the next layer as demand requests).
     Deferred,
     /// Speculative lookahead prefetch based on usage/heat.
     Lookahead,
@@ -168,6 +168,18 @@ pub fn streaming_config_from_flags(
             ));
         }
     };
+    // Prefetch requires the LRU cache. Under ViewOnly (`--streaming-cache
+    // off`) the loader pool is never built, so a non-Off prefetch mode is
+    // silently inert at runtime — worse, `LlamaModel::forward`'s deferred
+    // seam still runs a `peek_routed_union` (ffn_norm + router matmul per
+    // token per layer) every prefill before calling a no-op `prefetch()`,
+    // burning hot-path compute for nothing. Reject the combination up front,
+    // mirroring the pinning/repin rejection above.
+    if cache_mode == CacheMode::ViewOnly && prefetch_mode != PrefetchMode::Off {
+        return Err(
+            "prefetch requires the LRU cache (drop --streaming-cache off)".to_string(),
+        );
+    }
     Ok(StreamingConfig {
         enabled: streaming,
         budget_bytes,
@@ -446,6 +458,30 @@ mod tests {
             .unwrap();
         assert_eq!(c.pin_budget, None);
         assert_eq!(c.cache, CacheMode::ViewOnly);
+    }
+
+    #[test]
+    fn viewonly_rejects_prefetch() {
+        // `--streaming-cache off` with a non-Off prefetch mode must be a
+        // config-time error, not a silently-inert no-op that still burns
+        // hot-path compute in the deferred seam.
+        let err = streaming_config_from_flags(
+            true, None, 8, "off", None, None, None, 0, "deferred", 1000,
+        )
+        .unwrap_err();
+        assert!(err.contains("prefetch requires the LRU cache"), "err was: {err}");
+
+        let err = streaming_config_from_flags(
+            true, None, 8, "off", None, None, None, 0, "lookahead", 1000,
+        )
+        .unwrap_err();
+        assert!(err.contains("prefetch requires the LRU cache"), "err was: {err}");
+
+        // `off` prefetch under ViewOnly stays valid.
+        assert!(
+            streaming_config_from_flags(true, None, 8, "off", None, None, None, 0, "off", 1000)
+                .is_ok()
+        );
     }
 
     #[test]

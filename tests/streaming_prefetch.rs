@@ -104,7 +104,7 @@ fn greedy_run_safetensors_llama_waiting_for_prefetch(
 
 /// A long-ish prompt so prefill is genuinely multi-position — this is what
 /// exercises `Model::forward`'s batch-union path
-/// (`hiddens.len() > 1 && layer.is_streamed_moe()`), not just the unchanged
+/// (`hiddens.len() > 1 && layer.qualifies_for_batched_prefill()`), not just the unchanged
 /// single-token decode path. `write_tiny_moe_gguf`'s vocab is 48, so tokens
 /// 1..=16 are all valid ids.
 fn long_gguf_prompt() -> Vec<u32> {
@@ -196,7 +196,7 @@ fn prefetch_and_batch_union_bit_identical_all_modes() {
 /// `top_k * 2 = 4` experts, shared across both layers) was expected to force
 /// per-token thrashing past this bound while the real union path stayed at
 /// it — but this was checked empirically (temporarily forcing the
-/// `hiddens.len() > 1 && layer.is_streamed_moe()` branch in
+/// `hiddens.len() > 1 && layer.qualifies_for_batched_prefill()` branch in
 /// `src/model/llama.rs` to `false` so every layer takes the per-token
 /// fallback) and **the per-token path also landed at exactly 8 misses**
 /// under this fixture's routing (see `.superpowers/sdd/task-9-report.md`,
@@ -220,8 +220,17 @@ fn prefetch_and_batch_union_bit_identical_all_modes() {
 /// increments during prefill and stays flat during decode/resident runs) —
 /// that is the union-engagement oracle; this test is a budget-bound sanity
 /// check layered on top of it, not a substitute for it.
+///
+/// The actual proof that the union path REDUCES (dedups) fetches and preserves
+/// per-token byte identity lives at the UNIT level — `src/model/moe.rs`'s
+/// `forward_batch_streamed_*` oracles (`..._three_term_reduce_is_position_order`,
+/// `..._equals_resident_ground_truth`) and their DeepSeek twins in
+/// `src/model/deepseek_moe.rs`. This test is deliberately renamed away from
+/// "reduces_fetch_count" (which overstated it as a union-vs-per-token
+/// discriminator) to reflect its true, narrower intent: a budget-bound sanity
+/// check on total demand misses.
 #[test]
-fn batch_union_reduces_fetch_count() {
+fn streamed_prefill_fetch_count_within_budget_bound() {
     const N_LAYERS: u64 = 2;
     const NUM_EXPERTS: u64 = 4;
     const DISTINCT_LAYER_EXPERT_PAIRS: u64 = N_LAYERS * NUM_EXPERTS; // 8
@@ -340,6 +349,27 @@ fn deferred_multi_chunk_lands_background_prefetch() {
          waited up to 2s for the pool. got prefetch_loads = {}",
         stats.prefetch_loads
     );
+
+    // OBSERVED union-span signal (post-review): the precondition above only
+    // proves the fixture is CAPABLE of a split (a constant comparison). This
+    // asserts THIS run actually fetched more distinct experts than fit in a
+    // single `floor_budget()` chunk (`FLOOR_BUDGET_CHUNK_CAPACITY` == 4) — so a
+    // prefill layer's routed union genuinely spanned >= 2 chunks, rather than
+    // the fixture merely being able to. `prefetch_loads` counts exactly the
+    // experts submitted from `chunks.skip(1)` and landed; it exceeding one
+    // chunk's capacity means the deferred tail alone carried more than a whole
+    // chunk. This ties a failure to the real cause ("the union didn't split")
+    // instead of the misleading "must land a prefetch" message above if a
+    // future fixture/router change collapsed the union back to one chunk.
+    assert!(
+        stats.prefetch_loads > common::FLOOR_BUDGET_CHUNK_CAPACITY as u64,
+        "deferred tail (chunks.skip(1)) must carry more than one chunk's worth of \
+         experts (FLOOR_BUDGET_CHUNK_CAPACITY = {}) — proving a prefill layer's routed \
+         union really spanned >= 2 budget chunks this run, not just that the fixture \
+         could; got prefetch_loads = {}",
+        common::FLOOR_BUDGET_CHUNK_CAPACITY,
+        stats.prefetch_loads
+    );
 }
 
 /// SafeTensors (Qwen3-MoE, non-MLA `build_llama_model` path) twin of
@@ -395,4 +425,46 @@ fn safetensors_prefetch_and_batch_union_bit_identical_all_modes() {
 // `streaming_prefetch_wiring.rs`'s `prefetch_wired_gated_bit_identical_and_heat_free`
 // test, which asserts a Lookahead run's `heat_snapshot()` equals an Off run's
 // under a learning-active config. Not duplicated here.
+
+// NOTE on DeepSeek-MoE (`FfnLayer::DeepSeekMoe`) model-level e2e coverage —
+// deliberately absent, and why:
+//
+// Every model-level bit-identity fixture in this file (and its SafeTensors
+// twin) builds a GENERIC `FfnLayer::Moe` (Qwen3-MoE / `qwen3moe` GGUF, or a
+// Qwen3-MoE SafeTensors shape). None exercises the DeepSeek-MoE batched-prefill
+// path end-to-end. That gap is NOT closable with a tests-only fixture, because
+// the two ways a `DeepSeekMoeLayer` reaches a running model are mutually
+// exclusive with the batched-prefill seam:
+//
+//   1. HunyuanMoe / Hy3 GGUF — these ARE non-MLA archs that build a plain
+//      `LlamaModel` whose FFN is `FfnLayer::DeepSeekMoe` with `FullAttention`
+//      (so they WOULD satisfy `TransformerLayer::qualifies_for_batched_prefill`
+//      on the attention/residual side). BUT their loader path
+//      (`loader.rs::load_hunyuan_moe_layer`) builds `ExpertBank::Resident`
+//      UNCONDITIONALLY — it never consults `source.expert_store()` nor calls
+//      `register_streamed_layer` (only the generic `load_moe_layer` does). A
+//      resident routed bank makes `qualifies_for_batched_prefill` return false
+//      (`m.routed_experts.is_streamed()` is false), so the layer takes the
+//      per-token path and `DeepSeekMoeLayer::forward_batch` is never invoked at
+//      model level. Wiring streaming into the Hunyuan loader is a PRODUCT-code
+//      change, out of scope here.
+//
+//   2. DeepSeek-V2/V3 (MLA) — this is the ONLY path that streams DeepSeek
+//      experts, but `uses_mla()` archs route to a separate `DeepSeekModel`
+//      (`engine.rs` -> `deepseek::build_deepseek_model`), NOT `LlamaModel`. The
+//      `qualifies_for_batched_prefill` + `forward_attention` + `forward_ffn_batch`
+//      seam lives ONLY in `src/model/llama.rs`; `DeepSeekModel`'s forward has no
+//      batched-prefill branch and its latent attention is not `FullAttention`,
+//      so `forward_batch` is unreachable there too.
+//
+// Consequently DeepSeek's `forward_batch` is covered at the UNIT level only,
+// which is where its bit-identity-critical logic actually lives:
+//   * `deepseek_moe.rs::forward_batch_streamed_three_term_reduce_is_position_order`
+//     (>=3-term position-order reduce across >=3 chunks, streamed),
+//   * `deepseek_moe.rs::forward_batch_streamed_equals_resident_ground_truth`
+//     (streamed materialization vs resident ground truth), and
+//   * `deepseek_moe.rs::forward_batch_streamed_cross_chunk_equals_per_token` /
+//     `forward_batch_equals_per_token_forward` (streamed & resident vs per-token).
+// A model-level e2e for this FFN variant awaits either streaming being wired
+// into the Hunyuan/Hy3 loader path, or a batched-prefill seam in `DeepSeekModel`.
 

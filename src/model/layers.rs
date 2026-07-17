@@ -1699,30 +1699,16 @@ impl TransformerLayer {
                 let refs: Vec<&Tensor> = ffn_norm_outs.iter().collect();
                 moe.forward_batch(&refs, backend)?
             }
-            FfnLayer::Dense(ffn) => {
-                let mut outs = Vec::with_capacity(n);
-                for fno in &ffn_norm_outs {
-                    let hidden_size = fno.shape().last().copied().unwrap_or(0);
-                    let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
-                    ffn.forward(fno, &mut out, backend)?;
-                    outs.push(out);
-                }
-                outs
-            }
-            FfnLayer::NoGate(ffn) => {
-                let mut outs = Vec::with_capacity(n);
-                for fno in &ffn_norm_outs {
-                    let hidden_size = fno.shape().last().copied().unwrap_or(0);
-                    let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
-                    ffn.forward(fno, &mut out, backend)?;
-                    outs.push(out);
-                }
-                outs
-            }
-            FfnLayer::Identity => {
+            // Dense/NoGate/Identity are all unreachable here: the batched
+            // caller (`Model::forward`) gates entry on
+            // `qualifies_for_batched_prefill`, which admits only streamed
+            // `Moe`/`DeepSeekMoe` layers. Surface any of them as a clear
+            // invariant violation rather than silently computing a per-token
+            // result down a path with no bit-identity oracle.
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => {
                 return Err(ModelError::ConfigError(
-                    "forward_ffn_batch called on an Identity FFN layer (pure-SSM); \
-                     the batched path is only for MoE/dense FFN layers"
+                    "Dense/NoGate/Identity FFN should not reach forward_ffn_batch; \
+                     gated to Moe/DeepSeekMoe via qualifies_for_batched_prefill"
                         .into(),
                 ));
             }
@@ -1782,30 +1768,29 @@ impl TransformerLayer {
         Ok(results)
     }
 
-    /// Whether this layer's FFN is a MoE whose expert bank is streamed from
-    /// disk AND its attention is plain `FullAttention`. The batched
-    /// attention/FFN split only pays off when experts are streamed (union-fetch
-    /// amortizes disk I/O); resident MoE takes the per-token path.
+    /// Whether this layer may take the batched-prefill path: a streamed-MoE
+    /// FFN with plain `FullAttention`, serial residual. Returns `false` for
+    /// genuinely-streamed-MoE layers that are parallel-residual or recurrent —
+    /// which is why the name is not a plain "is streamed MoE?" predicate.
     ///
     /// The batched path (`forward_attention` + `forward_ffn_batch`) implements
     /// ONLY the serial-residual composition of `forward`; it does not reproduce
-    /// the parallel-residual branch. Returning `false` for a parallel-residual
-    /// layer keeps such a layer on the safe default per-token `forward` path.
+    /// the parallel-residual branch, so parallel-residual layers stay on the
+    /// per-token path.
     ///
     /// It also requires `FullAttention` and deliberately EXCLUDES recurrent /
     /// hybrid attention (DeltaNet, Mamba, Mamba2). Qwen3-Next, for instance, is
     /// a supported arch that pairs DeltaNet attention with a streamed MoE FFN;
-    /// `forward_attention` drives its recurrent state through the batched loop
-    /// one token at a time, but the batched-prefill branch in `Model::forward`
-    /// carries `recurrent_state.is_none()` as an invariant (it feeds the split
-    /// path a single shared KV batch, not per-token recurrent state). Letting a
+    /// but the batched-prefill branch in `Model::forward` carries
+    /// `recurrent_state.is_none()` as an invariant (it feeds the split path a
+    /// single shared KV batch, not per-token recurrent state). Letting a
     /// recurrent layer take the batched path would trip that `debug_assert`
-    /// (test/debug panic) and, worse, has NO bit-identity oracle covering the
-    /// hybrid recurrent+MoE composition. We therefore keep such layers on the
+    /// and, worse, has NO bit-identity oracle covering the hybrid
+    /// recurrent+MoE composition. We therefore keep such layers on the
     /// per-token path for now — a conservative capability choice, recorded here
     /// so it is revisited (not silently dropped) once a hybrid bit-identity
     /// oracle exists.
-    pub(crate) fn is_streamed_moe(&self) -> bool {
+    pub(crate) fn qualifies_for_batched_prefill(&self) -> bool {
         if self.use_parallel_residual {
             return false;
         }
@@ -2570,6 +2555,164 @@ mod tests {
         );
     }
 
+    /// Build a "Gemma-shaped" serial-residual MoE `TransformerLayer` that
+    /// ENABLES every optional branch the bare `split_test_moe_layer` leaves off:
+    /// `post_attn_norm`, `post_ffn_norm`, the PLIE triple
+    /// (`plie_inp_gate`/`plie_proj`/`plie_post_norm`) and `layer_output_scale`.
+    /// This exercises `forward_attention`'s `post_attn_norm` branch and
+    /// `forward_ffn_batch`'s `post_ffn_norm` + PLIE + scale branches against the
+    /// monolithic `forward` — branches the bare split test never touches.
+    ///
+    /// `n_epl = 4` (< hidden = 8), so the PLIE gate down-projects to 4, is
+    /// element-wise multiplied by the per-layer input, projected back up to 8,
+    /// RMS-normed, and residual-added, then the whole layer output is scaled.
+    fn gemma_shaped_split_test_layer() -> TransformerLayer {
+        const HIDDEN: usize = 8;
+        const N_EPL: usize = 4;
+        let mut layer = split_test_moe_layer();
+
+        // Non-trivial (non-uniform) post-attention and post-FFN norm gains so
+        // these branches genuinely alter the values — a no-op norm would leave
+        // the branch technically covered but numerically invisible.
+        let pan_gains: Vec<f32> =
+            (0..HIDDEN).map(|i| 0.5 + ((i as f32) * 0.41).sin().abs()).collect();
+        let pfn_gains: Vec<f32> =
+            (0..HIDDEN).map(|i| 0.7 + ((i as f32) * 0.53).cos().abs()).collect();
+        layer.post_attn_norm = Some(NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&pan_gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        ));
+        layer.post_ffn_norm = Some(NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&pfn_gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        ));
+
+        // PLIE triple. inp_gate: [HIDDEN -> N_EPL]; proj: [N_EPL -> HIDDEN];
+        // post_norm over HIDDEN. Deterministic non-trivial weights.
+        let gate_w: Vec<f32> =
+            (0..HIDDEN * N_EPL).map(|i| (((i + 3) as f32) * 0.09).sin() * 0.4).collect();
+        let proj_w: Vec<f32> =
+            (0..N_EPL * HIDDEN).map(|i| (((i + 5) as f32) * 0.07).cos() * 0.3).collect();
+        let plie_norm_gains: Vec<f32> =
+            (0..HIDDEN).map(|i| 0.6 + ((i as f32) * 0.29).sin().abs()).collect();
+        layer.plie_inp_gate = Some(
+            Linear::new(Tensor::from_f32(&gate_w, vec![HIDDEN, N_EPL]).unwrap(), None).unwrap(),
+        );
+        layer.plie_proj = Some(
+            Linear::new(Tensor::from_f32(&proj_w, vec![N_EPL, HIDDEN]).unwrap(), None).unwrap(),
+        );
+        layer.plie_post_norm = Some(
+            RMSNorm::new(Tensor::from_f32(&plie_norm_gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        );
+
+        // Per-layer output scale (Gemma 4). Non-1.0 so the scale branch bites.
+        layer.layer_output_scale = Some(0.73);
+
+        layer
+    }
+
+    /// H1: Gemma-shaped split byte-identity oracle. Unlike the bare
+    /// `forward_attention_then_ffn_batch_equals_forward_single_token` (which
+    /// leaves `post_attn_norm`/`post_ffn_norm`/PLIE/`layer_output_scale` all
+    /// `None` — so those branches in `forward_attention`/`forward_ffn_batch` run
+    /// DUPLICATED and unverified), this drives a 3-token batch through a layer
+    /// with ALL of them enabled and a distinct per-layer input per token, and
+    /// asserts the split path is byte-for-byte identical to per-token `forward`.
+    ///
+    /// Reference: per-token `forward` (pos 0,1,2) accumulating one shared KV
+    /// cache. Split: per-token `forward_attention` (same positions) into an
+    /// IDENTICALLY-seeded fresh KV cache, then ONE `forward_ffn_batch` over all
+    /// three post-attention states + their per-layer inputs. Each token's input
+    /// at this layer is fixed data (not a prior token's output), so attention KV
+    /// writes are position-deterministic and both caches evolve identically —
+    /// making the two paths bit-equal iff the post-norm/PLIE/scale composition
+    /// matches. Three positions exercise `forward_ffn_batch`'s per-token
+    /// PLIE/scale loop across positions.
+    #[test]
+    fn gemma_shaped_split_equals_forward_per_token_across_batch() {
+        const HIDDEN: usize = 8;
+        const N_EPL: usize = 4;
+        const N_TOK: usize = 3;
+        let layer = gemma_shaped_split_test_layer();
+        let backend = crate::backend::cpu::CpuBackend::new();
+
+        // Distinct per-token hidden inputs and per-layer (PLIE) inputs.
+        let xs: Vec<Tensor> = (0..N_TOK)
+            .map(|t| {
+                let v: Vec<f32> = (0..HIDDEN)
+                    .map(|j| (((t * 13 + j) as f32) * 0.37).sin() * 0.8)
+                    .collect();
+                Tensor::from_f32(&v, vec![HIDDEN]).unwrap()
+            })
+            .collect();
+        let pl_inputs: Vec<Vec<f32>> = (0..N_TOK)
+            .map(|t| {
+                (0..N_EPL)
+                    .map(|j| (((t * 5 + j) as f32) * 0.53).cos() * 0.6)
+                    .collect()
+            })
+            .collect();
+
+        // Reference path: per-token monolithic forward, one shared KV cache
+        // (cap 8 positions), each token at its own position with its own PLIE.
+        let mut k_cache_ref = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let mut v_cache_ref = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let expected: Vec<Tensor> = (0..N_TOK)
+            .map(|t| {
+                layer
+                    .forward(
+                        &xs[t],
+                        &mut k_cache_ref,
+                        &mut v_cache_ref,
+                        t,
+                        10000.0,
+                        1.0,
+                        &backend,
+                        None,
+                        Some(&pl_inputs[t]),
+                        false,
+                    )
+                    .unwrap()
+            })
+            .collect();
+
+        // Composed path: per-token forward_attention into an IDENTICALLY-seeded
+        // fresh KV cache (mirror the bare split test's zeros seeding), then ONE
+        // batched forward_ffn_batch over all N post-attention states.
+        let mut k_cache_split = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let mut v_cache_split = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let post_attn: Vec<Tensor> = (0..N_TOK)
+            .map(|t| {
+                layer
+                    .forward_attention(
+                        &xs[t],
+                        &mut k_cache_split,
+                        &mut v_cache_split,
+                        t,
+                        10000.0,
+                        1.0,
+                        &backend,
+                        None,
+                        false,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let pa_refs: Vec<&Tensor> = post_attn.iter().collect();
+        let pl_opts: Vec<Option<&[f32]>> =
+            pl_inputs.iter().map(|p| Some(p.as_slice())).collect();
+        let batched = layer.forward_ffn_batch(&pa_refs, &pl_opts, &backend).unwrap();
+
+        assert_eq!(batched.len(), N_TOK);
+        for t in 0..N_TOK {
+            assert_eq!(
+                batched[t].data(),
+                expected[t].data(),
+                "token {t}: Gemma-shaped compose(forward_attention, forward_ffn_batch) \
+                 must equal forward byte-for-byte (post_attn_norm + post_ffn_norm + \
+                 PLIE + layer_output_scale all enabled)"
+            );
+        }
+    }
+
     /// `peek_routed_union` must route through `ffn_norm` — the same Step 4 the
     /// FFN applies — so the peeked ids are the ids `forward_ffn_batch` will
     /// actually demand-fetch.
@@ -2638,10 +2781,10 @@ mod tests {
         );
     }
 
-    // ---- I1: is_streamed_moe gate coverage ------------------------------
+    // ---- I1: qualifies_for_batched_prefill gate coverage ------------------------------
 
     /// Smallest valid DeltaNet attention layer (all dims = 1, zero weights).
-    /// `is_streamed_moe` only pattern-matches the variant, so no forward pass
+    /// `qualifies_for_batched_prefill` only pattern-matches the variant, so no forward pass
     /// is exercised — the tensors just have to construct.
     fn tiny_deltanet() -> AttentionLayer {
         use crate::model::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
@@ -2791,7 +2934,7 @@ mod tests {
     /// (DeltaNet + streamed MoE) hit the batched branch and trip the
     /// `recurrent_state.is_none()` debug_assert.
     #[test]
-    fn is_streamed_moe_only_full_attention_streamed_moe_serial() {
+    fn qualifies_for_batched_prefill_only_full_attention_streamed_moe_serial() {
         // FFN builders paired with whether the FFN alone qualifies as streamed MoE.
         let (streamed_moe, _keep) = streamed_moe_ffn();
         let (streamed_ds, _keep_ds) = streamed_deepseek_ffn();
@@ -2808,7 +2951,7 @@ mod tests {
                 // FullAttention: qualifies iff the FFN is streamed MoE and serial.
                 let full = assemble_layer(tiny_full_attention(), clone_ffn(&ffn), parallel);
                 assert_eq!(
-                    full.is_streamed_moe(),
+                    full.qualifies_for_batched_prefill(),
                     ffn_qualifies && !parallel,
                     "FullAttention parallel={parallel} ffn_streamed={ffn_qualifies}"
                 );
@@ -2817,7 +2960,7 @@ mod tests {
                 for attn in [tiny_deltanet(), tiny_mamba(), tiny_mamba2()] {
                     let rec = assemble_layer(attn, clone_ffn(&ffn), parallel);
                     assert!(
-                        !rec.is_streamed_moe(),
+                        !rec.qualifies_for_batched_prefill(),
                         "recurrent attention must never take the batched path \
                          (ffn_streamed={ffn_qualifies}, parallel={parallel})"
                     );
@@ -2859,7 +3002,7 @@ mod tests {
             FfnLayer::DeepSeekMoe(m) => {
                 if m.routed_experts.is_streamed() {
                     // The returned `TempDir` is intentionally dropped here:
-                    // `is_streamed_moe` only pattern-matches the variant and
+                    // `qualifies_for_batched_prefill` only pattern-matches the variant and
                     // never fetches an expert, so no file I/O touches the temp
                     // GGUF. Do NOT copy this `.0` pattern into a test that
                     // actually materializes experts — that would read a deleted

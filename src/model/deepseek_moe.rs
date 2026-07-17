@@ -360,20 +360,12 @@ impl DeepSeekMoeLayer {
         // (deepseek_moe.rs:278-296).
         let mut outputs = Vec::with_capacity(n);
         for t in 0..n {
-            let mut output_data = vec![0.0_f32; self.hidden_dim];
-
-            for (position, &weight) in topk_weight[t].iter().enumerate() {
-                let expert_data = results[t][position].as_ref().ok_or_else(|| {
-                    ModelError::ConfigError(format!(
-                        "forward_batch: expert result missing for token {t} position {position} \
-                         (id {}); union fetch should have covered it",
-                        topk_idx[t][position]
-                    ))
-                })?;
-                for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {
-                    *o += weight * e;
-                }
-            }
+            let mut output_data = crate::model::moe::reduce_routed_slots(
+                &results[t],
+                &topk_weight[t],
+                self.hidden_dim,
+            )
+            .map_err(ModelError::ConfigError)?;
 
             for shared in &self.shared_experts {
                 let shared_out = shared.forward(hidden_states[t], backend).map_err(ModelError::Backend)?;
@@ -827,6 +819,148 @@ mod tests {
                 b.data(),
                 p.data(),
                 "streamed batched must equal per-token exactly"
+            );
+        }
+    }
+
+    /// H2: DeepSeek ≥3-term reduction-order oracle. The DeepSeek analog of
+    /// MoE's `forward_batch_streamed_three_term_reduce_is_position_order`.
+    ///
+    /// `forward_batch`'s per-token reduce (`reduce_routed_slots`, in position /
+    /// `topk_idx` order) is structurally independent from MoE's and, until now,
+    /// was only tested top-2. A 2-term f32 sum is commutative in the bits, so a
+    /// top-2 test cannot distinguish a position-order reduce from a
+    /// chunk-arrival-order (or reversed) reduce. With `top_k = 3` streamed over
+    /// a one-expert-per-chunk budget, each token's three experts land in three
+    /// separate chunks in an ARRIVAL order (the deduped union order) that
+    /// DIFFERS from that token's `topk_idx` position order — so only a
+    /// position-order reduce reproduces per-token `forward` byte-for-byte.
+    #[test]
+    fn forward_batch_streamed_three_term_reduce_is_position_order() {
+        use crate::model::streaming::{
+            store::test_fixture_n, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+        };
+        use std::sync::Arc;
+
+        const N_EXPERTS: usize = 8;
+        let hidden = 4usize;
+
+        let (_dir, f, specs) = test_fixture_n(N_EXPERTS);
+        let backend = CpuBackend::default();
+
+        // Expert-major router weight [num_experts=8, hidden=4]: DeepSeek's
+        // `select_experts` computes logits[e] = dot(x, router_row_e). For a
+        // one-hot token in dim d, expert e scores `router_w[e*hidden + d]`.
+        // Experts 4,5,6 get positive per-dim-ranked scores; all others score
+        // -1 so the top-3 is unambiguously {4,5,6} in a per-token-specific
+        // ORDER. Softmax + greedy preserves the logit ranking, so the top-3
+        // order equals the logit order.
+        let mut router_w = vec![-1.0f32; hidden * N_EXPERTS];
+        // dim 0 (token A): e6=1.0 > e5=0.5 > e4=0.3  ⇒ order [6,5,4]
+        router_w[6 * hidden + 0] = 1.0;
+        router_w[5 * hidden + 0] = 0.5;
+        router_w[4 * hidden + 0] = 0.3;
+        // dim 1 (token B): e4=1.0 > e5=0.5 > e6=0.3  ⇒ order [4,5,6]
+        router_w[4 * hidden + 1] = 1.0;
+        router_w[5 * hidden + 1] = 0.5;
+        router_w[6 * hidden + 1] = 0.3;
+        // dim 2 (token C): e5=1.0 > e6=0.5 > e4=0.3  ⇒ order [5,6,4]
+        router_w[5 * hidden + 2] = 1.0;
+        router_w[6 * hidden + 2] = 0.5;
+        router_w[4 * hidden + 2] = 0.3;
+
+        let make_cfg = || DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: false,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        // One-hot tokens A/B/C in dims 0/1/2.
+        let h: Vec<Tensor> = (0..3)
+            .map(|d| {
+                let mut v = vec![0f32; hidden];
+                v[d] = 1.0;
+                Tensor::from_f32(&v, vec![hidden]).unwrap()
+            })
+            .collect();
+
+        // Self-guard: the fixture must actually deliver the intended distinct
+        // 3-expert position orders (so the ≥3-term reduce is genuinely
+        // order-sensitive). Route through the layer's own `select_experts`.
+        let guard_layer = DeepSeekMoeLayer::new(
+            make_cfg(),
+            hidden,
+            N_EXPERTS,
+            3,
+            Tensor::from_f32(&router_w, vec![N_EXPERTS, hidden]).unwrap(),
+            None,
+            ExpertBank::Resident((0..N_EXPERTS).map(|_| MoeExpert::new(hidden, 8)).collect()),
+            vec![],
+        )
+        .unwrap();
+        let orders: Vec<Vec<usize>> = h
+            .iter()
+            .map(|x| guard_layer.select_experts(x.as_f32().unwrap()).unwrap().0)
+            .collect();
+        assert_eq!(orders[0], vec![6, 5, 4], "token A position order");
+        assert_eq!(orders[1], vec![4, 5, 6], "token B position order");
+        assert_eq!(orders[2], vec![5, 6, 4], "token C position order");
+        // The deduped union (in token order A,B,C) is [6,5,4]; with one expert
+        // per chunk the arrival order is 6,5,4. Tokens B and C route to the
+        // same SET but in a DIFFERENT order than that arrival order — the exact
+        // property a chunk-order (or reversed) reduce would get wrong.
+        assert_ne!(orders[1], vec![6, 5, 4], "B order must differ from union/arrival order");
+        assert_ne!(orders[2], vec![6, 5, 4], "C order must differ from union/arrival order");
+
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(400), // one 384-B expert per chunk
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        let layer = DeepSeekMoeLayer::new(
+            make_cfg(),
+            hidden,
+            N_EXPERTS,
+            3,
+            Tensor::from_f32(&router_w, vec![N_EXPERTS, hidden]).unwrap(),
+            None,
+            ExpertBank::Streamed {
+                store,
+                layer_idx: 0,
+                num_experts: specs.len(),
+            },
+            vec![],
+        )
+        .unwrap();
+
+        let refs: Vec<&Tensor> = h.iter().collect();
+        let per_token: Vec<Tensor> =
+            h.iter().map(|x| layer.forward(x, &backend).unwrap()).collect();
+        let batched = layer.forward_batch(&refs, &backend).unwrap();
+
+        assert_eq!(batched.len(), 3);
+        for (t, (b, p)) in batched.iter().zip(per_token.iter()).enumerate() {
+            // Byte-identical: only a position-order reduce (matching
+            // `forward_selected`) achieves this for a 3-term sum spread across
+            // 3 chunks. A chunk-order or reversed reduce diverges in the f32
+            // low bits.
+            assert_eq!(
+                b.data(),
+                p.data(),
+                "token {t}: streamed DeepSeek batched must equal per-token exactly \
+                 (3-term position-order reduce)"
             );
         }
     }
