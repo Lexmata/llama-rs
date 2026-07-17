@@ -1783,16 +1783,33 @@ impl TransformerLayer {
     }
 
     /// Whether this layer's FFN is a MoE whose expert bank is streamed from
-    /// disk. The batched attention/FFN split only pays off when experts are
-    /// streamed (union-fetch amortizes disk I/O); resident MoE takes the
-    /// per-token path.
+    /// disk AND its attention is plain `FullAttention`. The batched
+    /// attention/FFN split only pays off when experts are streamed (union-fetch
+    /// amortizes disk I/O); resident MoE takes the per-token path.
     ///
     /// The batched path (`forward_attention` + `forward_ffn_batch`) implements
     /// ONLY the serial-residual composition of `forward`; it does not reproduce
     /// the parallel-residual branch. Returning `false` for a parallel-residual
     /// layer keeps such a layer on the safe default per-token `forward` path.
-    pub fn is_streamed_moe(&self) -> bool {
+    ///
+    /// It also requires `FullAttention` and deliberately EXCLUDES recurrent /
+    /// hybrid attention (DeltaNet, Mamba, Mamba2). Qwen3-Next, for instance, is
+    /// a supported arch that pairs DeltaNet attention with a streamed MoE FFN;
+    /// `forward_attention` drives its recurrent state through the batched loop
+    /// one token at a time, but the batched-prefill branch in `Model::forward`
+    /// carries `recurrent_state.is_none()` as an invariant (it feeds the split
+    /// path a single shared KV batch, not per-token recurrent state). Letting a
+    /// recurrent layer take the batched path would trip that `debug_assert`
+    /// (test/debug panic) and, worse, has NO bit-identity oracle covering the
+    /// hybrid recurrent+MoE composition. We therefore keep such layers on the
+    /// per-token path for now — a conservative capability choice, recorded here
+    /// so it is revisited (not silently dropped) once a hybrid bit-identity
+    /// oracle exists.
+    pub(crate) fn is_streamed_moe(&self) -> bool {
         if self.use_parallel_residual {
+            return false;
+        }
+        if !matches!(self.attn_layer, AttentionLayer::FullAttention(_)) {
             return false;
         }
         match &self.ffn_layer {
@@ -2619,6 +2636,298 @@ mod tests {
             peeked, expected,
             "peek_routed_union must route ffn_norm(post_attn), matching forward_ffn_batch"
         );
+    }
+
+    // ---- I1: is_streamed_moe gate coverage ------------------------------
+
+    /// Smallest valid DeltaNet attention layer (all dims = 1, zero weights).
+    /// `is_streamed_moe` only pattern-matches the variant, so no forward pass
+    /// is exercised — the tensors just have to construct.
+    fn tiny_deltanet() -> AttentionLayer {
+        use crate::model::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
+        let lin = || Linear::new(Tensor::zeros(vec![1, 1], DType::F32), None).unwrap();
+        AttentionLayer::DeltaNet(Box::new(DeltaNetLayer {
+            config: DeltaNetConfig {
+                d_inner: 1,
+                d_state: 1,
+                num_v_heads: 1,
+                num_k_heads: 1,
+                head_v_dim: 1,
+                head_k_dim: 1,
+                conv_kernel: 1,
+                qkv_dim: 1,
+            },
+            attn_qkv: lin(),
+            attn_gate: lin(),
+            ssm_ba: BetaAlphaProjection::Separate { beta: lin(), alpha: lin() },
+            ssm_conv1d_weight: Tensor::zeros(vec![1, 1], DType::F32),
+            ssm_a: Tensor::zeros(vec![1], DType::F32),
+            ssm_dt_bias: Tensor::zeros(vec![1], DType::F32),
+            ssm_norm: RMSNorm::new(Tensor::from_f32(&[1.0], vec![1]).unwrap(), 1e-5).unwrap(),
+            ssm_out: lin(),
+        }))
+    }
+
+    /// Smallest valid Mamba attention layer (all dims = 1, zero weights).
+    fn tiny_mamba() -> AttentionLayer {
+        use crate::model::mamba::{MambaConfig, MambaLayer};
+        let lin = || Linear::new(Tensor::zeros(vec![1, 1], DType::F32), None).unwrap();
+        AttentionLayer::Mamba(Box::new(MambaLayer {
+            ssm_in: lin(),
+            ssm_conv1d_weight: Tensor::zeros(vec![1, 1], DType::F32),
+            ssm_conv1d_bias: None,
+            ssm_x: lin(),
+            ssm_dt: lin(),
+            ssm_dt_bias: Tensor::zeros(vec![1], DType::F32),
+            ssm_a: Tensor::zeros(vec![1], DType::F32),
+            ssm_d: None,
+            ssm_norm: None,
+            ssm_out: lin(),
+            config: MambaConfig { d_inner: 1, d_state: 1, dt_rank: 1, conv_kernel: 1 },
+        }))
+    }
+
+    /// Smallest valid Mamba2 attention layer (all dims = 1, zero weights).
+    fn tiny_mamba2() -> AttentionLayer {
+        use crate::model::mamba2::{Mamba2Config, Mamba2Layer};
+        let lin = || Linear::new(Tensor::zeros(vec![1, 1], DType::F32), None).unwrap();
+        AttentionLayer::Mamba2(Box::new(Mamba2Layer {
+            ssm_in: lin(),
+            ssm_conv1d_weight: Tensor::zeros(vec![1, 1], DType::F32),
+            ssm_conv1d_bias: None,
+            ssm_dt_bias: Tensor::zeros(vec![1], DType::F32),
+            ssm_a: Tensor::zeros(vec![1], DType::F32),
+            ssm_d: None,
+            ssm_norm: RMSNorm::new(Tensor::from_f32(&[1.0], vec![1]).unwrap(), 1e-5).unwrap(),
+            ssm_out: lin(),
+            config: Mamba2Config { d_inner: 1, d_state: 1, n_heads: 1, head_dim: 1, n_groups: 1, conv_kernel: 1 },
+        }))
+    }
+
+    fn tiny_full_attention() -> AttentionLayer {
+        let w = || Linear::new(Tensor::zeros(vec![4, 4], DType::F32), None).unwrap();
+        AttentionLayer::FullAttention(Attention::new(w(), w(), w(), w(), 1, 1, 4))
+    }
+
+    /// A streamed `FfnLayer::Moe` backed by a real (registered) `ExpertStore`,
+    /// plus the tempdir keeping its GGUF alive.
+    fn streamed_moe_ffn() -> (FfnLayer, tempfile::TempDir) {
+        use crate::model::moe::{ExpertBank, MoeConfig, MoeLayer, MoeRouter};
+        use crate::model::streaming::{store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource};
+
+        let (dir, f, specs) = test_fixture();
+        let store = std::sync::Arc::new(ExpertStore::new(
+            std::sync::Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig { enabled: true, cache: CacheMode::Lru, budget_bytes: Some(1 << 20), ..Default::default() },
+        ));
+        let n = specs.len();
+        store.register_layer(0, specs);
+
+        let mut moe = MoeLayer::new(4, MoeConfig {
+            num_experts: n,
+            num_experts_per_token: 1,
+            expert_hidden_dim: 8,
+            num_shared_experts: 0,
+            aux_loss_coef: 0.0,
+            normalize_router_logits: false,
+            renormalize_topk: true,
+        });
+        moe.router = MoeRouter::from_weight(
+            Tensor::zeros(vec![4, n], DType::F32), 1, false, true,
+        );
+        moe.experts = ExpertBank::Streamed { store, layer_idx: 0, num_experts: n };
+        (FfnLayer::Moe(moe), dir)
+    }
+
+    fn resident_moe_ffn() -> FfnLayer {
+        use crate::model::moe::{ExpertBank, MoeConfig, MoeExpert, MoeLayer};
+        let mut moe = MoeLayer::new(4, MoeConfig {
+            num_experts: 2,
+            num_experts_per_token: 1,
+            expert_hidden_dim: 8,
+            num_shared_experts: 0,
+            aux_loss_coef: 0.0,
+            normalize_router_logits: false,
+            renormalize_topk: true,
+        });
+        moe.experts = ExpertBank::Resident(vec![MoeExpert::new(4, 8), MoeExpert::new(4, 8)]);
+        FfnLayer::Moe(moe)
+    }
+
+    fn dense_ffn() -> FfnLayer {
+        FfnLayer::Dense(FeedForward::new(
+            Linear::new(Tensor::zeros(vec![4, 8], DType::F32), None).unwrap(),
+            Linear::new(Tensor::zeros(vec![4, 8], DType::F32), None).unwrap(),
+            Linear::new(Tensor::zeros(vec![8, 4], DType::F32), None).unwrap(),
+        ))
+    }
+
+    fn assemble_layer(attn: AttentionLayer, ffn: FfnLayer, parallel: bool) -> TransformerLayer {
+        let rms = || NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![4]).unwrap(), 1e-5).unwrap(),
+        );
+        TransformerLayer {
+            attn_norm: rms(),
+            attn_layer: attn,
+            post_attn_norm: None,
+            ffn_norm: rms(),
+            ffn_layer: ffn,
+            post_ffn_norm: None,
+            layer_idx: 0,
+            use_parallel_residual: parallel,
+            rope_freq_base_override: 0.0,
+            plie_inp_gate: None,
+            plie_proj: None,
+            plie_post_norm: None,
+            layer_output_scale: None,
+        }
+    }
+
+    /// Table test (finding I1): the batched-prefill gate must be TRUE only for
+    /// `FullAttention` + a STREAMED MoE/DeepSeekMoe FFN + `!parallel_residual`.
+    /// Every recurrent/hybrid attention (DeltaNet, Mamba, Mamba2), every
+    /// non-streamed / non-MoE FFN, and every parallel-residual layer must fall
+    /// back to the safe per-token path. This gap previously let Qwen3-Next
+    /// (DeltaNet + streamed MoE) hit the batched branch and trip the
+    /// `recurrent_state.is_none()` debug_assert.
+    #[test]
+    fn is_streamed_moe_only_full_attention_streamed_moe_serial() {
+        // FFN builders paired with whether the FFN alone qualifies as streamed MoE.
+        let (streamed_moe, _keep) = streamed_moe_ffn();
+        let (streamed_ds, _keep_ds) = streamed_deepseek_ffn();
+        let ffns: Vec<(FfnLayer, bool)> = vec![
+            (streamed_moe, true),
+            (streamed_ds, true),
+            (resident_moe_ffn(), false),
+            (dense_ffn(), false),
+            (FfnLayer::Identity, false),
+        ];
+
+        for (ffn, ffn_qualifies) in ffns {
+            for parallel in [false, true] {
+                // FullAttention: qualifies iff the FFN is streamed MoE and serial.
+                let full = assemble_layer(tiny_full_attention(), clone_ffn(&ffn), parallel);
+                assert_eq!(
+                    full.is_streamed_moe(),
+                    ffn_qualifies && !parallel,
+                    "FullAttention parallel={parallel} ffn_streamed={ffn_qualifies}"
+                );
+
+                // Recurrent attention: ALWAYS false, regardless of FFN/residual.
+                for attn in [tiny_deltanet(), tiny_mamba(), tiny_mamba2()] {
+                    let rec = assemble_layer(attn, clone_ffn(&ffn), parallel);
+                    assert!(
+                        !rec.is_streamed_moe(),
+                        "recurrent attention must never take the batched path \
+                         (ffn_streamed={ffn_qualifies}, parallel={parallel})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rebuild a fresh `FfnLayer` mirroring `src`'s streamed-ness so the table
+    /// test can reuse a case across attention/residual combinations without
+    /// moving the original (FfnLayer isn't `Clone`; a streamed bank clones its
+    /// `Arc<ExpertStore>`, a resident/dense/identity is rebuilt equivalently).
+    fn clone_ffn(src: &FfnLayer) -> FfnLayer {
+        use crate::model::moe::{ExpertBank, MoeConfig, MoeLayer, MoeRouter};
+        match src {
+            FfnLayer::Moe(m) => match &m.experts {
+                ExpertBank::Streamed { store, layer_idx, num_experts } => {
+                    let mut moe = MoeLayer::new(4, MoeConfig {
+                        num_experts: *num_experts,
+                        num_experts_per_token: 1,
+                        expert_hidden_dim: 8,
+                        num_shared_experts: 0,
+                        aux_loss_coef: 0.0,
+                        normalize_router_logits: false,
+                        renormalize_topk: true,
+                    });
+                    moe.router = MoeRouter::from_weight(
+                        Tensor::zeros(vec![4, *num_experts], DType::F32), 1, false, true,
+                    );
+                    moe.experts = ExpertBank::Streamed {
+                        store: std::sync::Arc::clone(store),
+                        layer_idx: *layer_idx,
+                        num_experts: *num_experts,
+                    };
+                    FfnLayer::Moe(moe)
+                }
+                ExpertBank::Resident(_) => resident_moe_ffn(),
+            },
+            FfnLayer::DeepSeekMoe(m) => {
+                if m.routed_experts.is_streamed() {
+                    streamed_deepseek_ffn().0
+                } else {
+                    unreachable!("table test uses only streamed DeepSeekMoe")
+                }
+            }
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) => dense_ffn(),
+            FfnLayer::Identity => FfnLayer::Identity,
+        }
+    }
+
+    /// A streamed `FfnLayer::DeepSeekMoe` backed by a registered `ExpertStore`.
+    fn streamed_deepseek_ffn() -> (FfnLayer, tempfile::TempDir) {
+        use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
+        use crate::model::deepseek_moe::DeepSeekMoeLayer;
+        use crate::model::moe::ExpertBank;
+        use crate::model::streaming::{store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource};
+
+        let (dir, f, specs) = test_fixture();
+        let store = std::sync::Arc::new(ExpertStore::new(
+            std::sync::Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig { enabled: true, cache: CacheMode::Lru, budget_bytes: Some(1 << 20), ..Default::default() },
+        ));
+        let n = specs.len();
+        store.register_layer(0, specs);
+
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            routed_scaling_factor: 1.0,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let router_weight = Tensor::zeros(vec![n, 4], DType::F32);
+        let moe = DeepSeekMoeLayer::new(
+            cfg,
+            4,
+            n,
+            1,
+            router_weight,
+            None,
+            ExpertBank::Streamed { store, layer_idx: 0, num_experts: n },
+            vec![],
+        )
+        .unwrap();
+        (FfnLayer::DeepSeekMoe(moe), dir)
+    }
+
+    /// Direct `ExpertBank::is_streamed` unit test (finding I1): true only for
+    /// the `Streamed` variant.
+    #[test]
+    fn expert_bank_is_streamed_variant_only() {
+        use crate::model::moe::{ExpertBank, MoeExpert};
+        use crate::model::streaming::{store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource};
+
+        let resident = ExpertBank::Resident(vec![MoeExpert::new(4, 8)]);
+        assert!(!resident.is_streamed(), "resident bank is not streamed");
+
+        let (_dir, f, specs) = test_fixture();
+        let store = std::sync::Arc::new(ExpertStore::new(
+            std::sync::Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig { enabled: true, cache: CacheMode::Lru, budget_bytes: Some(1 << 20), ..Default::default() },
+        ));
+        let n = specs.len();
+        store.register_layer(0, specs);
+        let streamed = ExpertBank::Streamed { store, layer_idx: 0, num_experts: n };
+        assert!(streamed.is_streamed(), "streamed bank must report is_streamed");
     }
 
 }
