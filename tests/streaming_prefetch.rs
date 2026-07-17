@@ -220,8 +220,17 @@ fn prefetch_and_batch_union_bit_identical_all_modes() {
 /// increments during prefill and stays flat during decode/resident runs) —
 /// that is the union-engagement oracle; this test is a budget-bound sanity
 /// check layered on top of it, not a substitute for it.
+///
+/// The actual proof that the union path REDUCES (dedups) fetches and preserves
+/// per-token byte identity lives at the UNIT level — `src/model/moe.rs`'s
+/// `forward_batch_streamed_*` oracles (`..._three_term_reduce_is_position_order`,
+/// `..._equals_resident_ground_truth`) and their DeepSeek twins in
+/// `src/model/deepseek_moe.rs`. This test is deliberately renamed away from
+/// "reduces_fetch_count" (which overstated it as a union-vs-per-token
+/// discriminator) to reflect its true, narrower intent: a budget-bound sanity
+/// check on total demand misses.
 #[test]
-fn batch_union_reduces_fetch_count() {
+fn streamed_prefill_fetch_count_within_budget_bound() {
     const N_LAYERS: u64 = 2;
     const NUM_EXPERTS: u64 = 4;
     const DISTINCT_LAYER_EXPERT_PAIRS: u64 = N_LAYERS * NUM_EXPERTS; // 8
@@ -338,6 +347,27 @@ fn deferred_multi_chunk_lands_background_prefetch() {
         "Deferred must land at least one background demand prefetch once the \
          routed union splits into >= 2 budget chunks (chunks.skip(1) non-empty); \
          waited up to 2s for the pool. got prefetch_loads = {}",
+        stats.prefetch_loads
+    );
+
+    // OBSERVED union-span signal (post-review): the precondition above only
+    // proves the fixture is CAPABLE of a split (a constant comparison). This
+    // asserts THIS run actually fetched more distinct experts than fit in a
+    // single `floor_budget()` chunk (`FLOOR_BUDGET_CHUNK_CAPACITY` == 4) — so a
+    // prefill layer's routed union genuinely spanned >= 2 chunks, rather than
+    // the fixture merely being able to. `prefetch_loads` counts exactly the
+    // experts submitted from `chunks.skip(1)` and landed; it exceeding one
+    // chunk's capacity means the deferred tail alone carried more than a whole
+    // chunk. This ties a failure to the real cause ("the union didn't split")
+    // instead of the misleading "must land a prefetch" message above if a
+    // future fixture/router change collapsed the union back to one chunk.
+    assert!(
+        stats.prefetch_loads > common::FLOOR_BUDGET_CHUNK_CAPACITY as u64,
+        "deferred tail (chunks.skip(1)) must carry more than one chunk's worth of \
+         experts (FLOOR_BUDGET_CHUNK_CAPACITY = {}) — proving a prefill layer's routed \
+         union really spanned >= 2 budget chunks this run, not just that the fixture \
+         could; got prefetch_loads = {}",
+        common::FLOOR_BUDGET_CHUNK_CAPACITY,
         stats.prefetch_loads
     );
 }
