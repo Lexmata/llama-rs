@@ -6,6 +6,7 @@ mod prefetch;
 mod spec;
 pub(crate) mod store;
 mod usage;
+mod vram_cache;
 
 pub use config::{
     available_ram_bytes, parse_budget, streaming_config_from_flags, CacheMode, PrefetchMode,
@@ -15,6 +16,7 @@ pub(crate) use prefetch::{LoaderPool, Priority, PrefetchRequest};
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;
+pub use vram_cache::{DeviceUploader, VramCacheStats, VramExpertCache};
 
 /// Resolve the three expert tensors for a MoE layer as lazy `TensorSpec`s,
 /// slice them per-expert, and register the layer with the `ExpertStore`.
