@@ -144,6 +144,12 @@ enum Commands {
         /// experimental).
         #[arg(long, default_value = "off")]
         streaming_prefetch: String,
+
+        /// VRAM budget for the CUDA hybrid expert cache: "18G", "512M", or
+        /// bytes. Only used with --gpu + --streaming on a DeepSeek model.
+        /// Default: free VRAM after the resident dense core.
+        #[arg(long, value_name = "SIZE")]
+        streaming_vram_budget: Option<String>,
     },
 
     /// Interactive chat mode (local model or remote server)
@@ -753,6 +759,7 @@ fn main() {
             streaming_pin_budget,
             streaming_repin,
             streaming_prefetch,
+            streaming_vram_budget,
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
@@ -777,6 +784,7 @@ fn main() {
                 streaming_pin_budget.as_deref(),
                 streaming_repin,
                 &streaming_prefetch,
+                streaming_vram_budget.as_deref(),
                 llama_rs::model::streaming::available_ram_bytes(),
             ) {
                 Ok(mut streaming_cfg) => {
