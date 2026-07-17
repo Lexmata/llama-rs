@@ -440,7 +440,7 @@ impl ExpertBank {
     }
 
     /// Whether this bank streams experts from disk (vs. resident in RAM).
-    pub fn is_streamed(&self) -> bool {
+    pub(crate) fn is_streamed(&self) -> bool {
         matches!(self, ExpertBank::Streamed { .. })
     }
 

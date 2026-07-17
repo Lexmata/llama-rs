@@ -151,6 +151,7 @@ pub struct CachedExpert {
 /// `hits + misses` stays exactly equal to the number of `get_many`-driven
 /// expert accesses (see `get_many_parallel_stress_holds_invariants`).
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct StoreStats {
     pub hits: u64,
     pub misses: u64,
@@ -183,6 +184,13 @@ pub struct StoreStats {
     /// says "that hit was seeded by prefetch", so it never changes
     /// `hits + misses`.
     pub prefetch_hits: u64,
+    /// Speculative background loads (`fetch_and_insert_speculative`) whose
+    /// `materialize_owned` FAILED. A speculative fetch is advisory — a bad
+    /// expert that gets re-predicted every forward would otherwise spam the
+    /// log unboundedly — so the failure is recorded here as a silent counter
+    /// rather than an `eprintln!`. The DEMAND path's real errors stay the
+    /// loud/surfaced path. Never counted in `misses` (nothing was demanded).
+    pub prefetch_failures: u64,
 }
 
 /// A resident cache entry plus its recency stamp. The stamp is a plain
@@ -453,11 +461,15 @@ impl ExpertStore {
     }
 
     /// Advance the prefetch pool's epoch, cancelling last step's still-queued
-    /// speculative loads (see `LoaderPool::bump_epoch`). Returns the new
-    /// epoch, or 0 if there is no pool. Called at each generation/forward
-    /// boundary by the forward loop.
-    pub(crate) fn new_generation_epoch(&self) -> u64 {
-        self.pool.as_ref().map(|p| p.bump_epoch()).unwrap_or(0)
+    /// speculative loads (see `LoaderPool::bump_epoch`). No-op if there is no
+    /// pool. Called at each generation/forward boundary by the forward loop,
+    /// which discards the new epoch value — so this returns `()` rather than
+    /// the epoch (`LoaderPool::bump_epoch` keeps its `-> u64` for its own
+    /// unit tests).
+    pub(crate) fn new_generation_epoch(&self) {
+        if let Some(p) = self.pool.as_ref() {
+            p.bump_epoch();
+        }
     }
 
     // ---- thin delegating wrappers -------------------------------------
@@ -1640,10 +1652,13 @@ impl ExpertStoreInner {
         // Materialize OUTSIDE the lock (real disk I/O + optional requant).
         let entry = match self.materialize_owned(spec) {
             Ok(entry) => entry,
-            Err(err) => {
-                eprintln!(
-                    "warning: streaming: prefetch: failed to materialize {key:?}: {err}"
-                );
+            Err(_err) => {
+                // Speculative fetch is advisory: a bad expert re-predicted every
+                // forward would spam the log unboundedly. Record the failure as
+                // a silent counter instead (the DEMAND path keeps the loud,
+                // surfaced error). Poison-recovered lock, held only for the bump.
+                let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                cache.stats.prefetch_failures += 1;
                 return;
             }
         };
@@ -2217,6 +2232,53 @@ mod tests {
 
         assert_eq!(*visit_order.borrow(), vec!["up", "down", "gate"]);
         assert_eq!((gate, up, down), ("gate".to_string(), "up".to_string(), "down".to_string()));
+    }
+
+    /// A speculative background load whose `materialize_owned` fails must bump
+    /// `prefetch_failures` (the silent advisory counter that replaced the old
+    /// unbounded `eprintln!`) and NOT touch `misses` — nothing was demanded.
+    /// Calls `fetch_and_insert_speculative` directly on the inner (no async
+    /// pool) so the failure is forced deterministically: the registered spec
+    /// points its projections past the end of the mmap, so `source.bytes`
+    /// returns `Err` and the materialize fails.
+    #[test]
+    fn prefetch_failures_increments_on_speculative_materialize_failure() {
+        let (_dir, f, _specs) = test_fixture();
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(4096),
+                ..Default::default()
+            },
+        );
+        // A spec whose bytes lie far past the file end — materialize_owned
+        // fails on the very first `source.bytes` call.
+        let bad = |name: &str| TensorSpec {
+            shard: 0,
+            offset: u64::MAX / 2,
+            len: 4,
+            dtype: DType::F32,
+            shape: vec![1],
+            name: name.to_string(),
+        };
+        store.register_layer(
+            0,
+            vec![ExpertSpec {
+                gate: bad("g"),
+                up: bad("u"),
+                down: bad("d"),
+                use_gelu: false,
+            }],
+        );
+
+        assert_eq!(store.stats().prefetch_failures, 0);
+        store.inner.fetch_and_insert_speculative(0, 0);
+        let stats = store.stats();
+        assert_eq!(stats.prefetch_failures, 1, "failed speculative load must bump prefetch_failures");
+        assert_eq!(stats.misses, 0, "a speculative failure is not a demand miss");
+        assert_eq!(stats.prefetch_loads, 0, "a failed load installs nothing");
     }
 
     // --- Fix 1(b) / B1: panic-free, fused BF16/F16 decode+quantize ------

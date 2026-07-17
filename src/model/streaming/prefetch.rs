@@ -62,7 +62,7 @@ impl LoaderPool {
     /// from multiple threads. A panic inside `run` is caught and ignored —
     /// prefetch work is advisory, so a single bad fetch must not take down
     /// a worker thread or the process.
-    pub fn new<F>(n_workers: usize, run: F) -> Self
+    pub(crate) fn new<F>(n_workers: usize, run: F) -> Self
     where
         F: Fn(usize, usize) + Send + Sync + 'static,
     {
@@ -160,7 +160,7 @@ impl LoaderPool {
     /// popped it and is running the callback) is a true no-op — the fetch is
     /// already happening and can't be reordered or un-cancelled after the
     /// fact.
-    pub fn submit(&self, req: PrefetchRequest) {
+    pub(crate) fn submit(&self, req: PrefetchRequest) {
         let key = (req.layer, req.expert);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
 
@@ -206,7 +206,7 @@ impl LoaderPool {
     /// `epoch` is less than the new value are dropped by workers before
     /// running (cheap cancellation of a stale batch). Returns the new
     /// epoch.
-    pub fn bump_epoch(&self) -> u64 {
+    pub(crate) fn bump_epoch(&self) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.epoch += 1;
         guard.epoch
