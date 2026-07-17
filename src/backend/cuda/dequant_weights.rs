@@ -292,15 +292,20 @@ pub fn upload_deepseek_weights(
                 up_linear(&mut up, &ffn.w_down)?;
             }
             crate::model::deepseek::DeepSeekFfn::Moe(moe) => {
-                let routed = moe.routed_experts.as_resident().expect(
-                    "CUDA DeepSeek MoE weight upload requires resident experts \
-                     (streaming not yet supported on this path)",
-                );
-                for e in routed {
-                    up(&e.gate_proj)?;
-                    up(&e.up_proj)?;
-                    up(&e.down_proj)?;
+                // Streaming (spec §3): routed experts are streamed into the
+                // VRAM expert cache on demand during the forward pass, NOT
+                // pre-uploaded here. A `Streamed` bank returns `None`; skip
+                // its pre-upload. A `Resident` bank (streaming off) keeps the
+                // existing eager pre-upload — unchanged.
+                if let Some(routed) = moe.routed_experts.as_resident() {
+                    for e in routed {
+                        up(&e.gate_proj)?;
+                        up(&e.up_proj)?;
+                        up(&e.down_proj)?;
+                    }
                 }
+                // Shared experts are part of the dense core — always resident
+                // (they run on every token; streaming buys nothing there).
                 for e in &moe.shared_experts {
                     up(&e.gate_proj)?;
                     up(&e.up_proj)?;
