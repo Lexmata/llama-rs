@@ -852,12 +852,10 @@ impl MoeLayer {
                     .shared_experts
                     .par_iter()
                     .map(|expert| {
-                        let out = expert
-                            .forward(&token_inputs[t], backend)
-                            .expect("shared expert forward failed");
-                        out.as_f32().unwrap().to_vec()
+                        let out = expert.forward(&token_inputs[t], backend)?;
+                        Ok(out.as_f32()?.to_vec())
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, crate::backend::BackendError>>()?;
 
                 for shared_data in &shared_results {
                     for (o, &s) in output_data.iter_mut().zip(shared_data.iter()) {
