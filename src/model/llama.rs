@@ -26,8 +26,11 @@ use super::{Architecture, InferenceContext, Model};
 /// prove the batched path actually engages for streamed multi-token prefill and
 /// stays dormant for single-token decode / resident models. A single relaxed
 /// atomic add per streamed layer during an already-expensive union-fetch is
-/// negligible.
+/// negligible. Test-only: defined (and incremented) only under
+/// `cfg(any(test, debug_assertions))`, so release builds carry no dead
+/// public symbol.
 #[doc(hidden)]
+#[cfg(any(test, debug_assertions))]
 pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -41,7 +44,11 @@ pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
 /// (fires under `Deferred`/`Lookahead`, stays at 0 under `Off`) WITHOUT
 /// asserting on background-thread timing. Best-effort/advisory: a single
 /// relaxed atomic add per streamed layer, gated to test/debug builds.
+/// Test-only: defined (and incremented) only under
+/// `cfg(any(test, debug_assertions))`, so release builds carry no dead
+/// public symbol.
 #[doc(hidden)]
+#[cfg(any(test, debug_assertions))]
 pub static PREFETCH_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
