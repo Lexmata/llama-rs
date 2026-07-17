@@ -360,20 +360,12 @@ impl DeepSeekMoeLayer {
         // (deepseek_moe.rs:278-296).
         let mut outputs = Vec::with_capacity(n);
         for t in 0..n {
-            let mut output_data = vec![0.0_f32; self.hidden_dim];
-
-            for (position, &weight) in topk_weight[t].iter().enumerate() {
-                let expert_data = results[t][position].as_ref().ok_or_else(|| {
-                    ModelError::ConfigError(format!(
-                        "forward_batch: expert result missing for token {t} position {position} \
-                         (id {}); union fetch should have covered it",
-                        topk_idx[t][position]
-                    ))
-                })?;
-                for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {
-                    *o += weight * e;
-                }
-            }
+            let mut output_data = crate::model::moe::reduce_routed_slots(
+                &results[t],
+                &topk_weight[t],
+                self.hidden_dim,
+            )
+            .map_err(ModelError::ConfigError)?;
 
             for shared in &self.shared_experts {
                 let shared_out = shared.forward(hidden_states[t], backend).map_err(ModelError::Backend)?;

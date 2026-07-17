@@ -606,6 +606,38 @@ pub(crate) fn fill_union_expert_slots(
     Ok(slots)
 }
 
+/// Weighted-sum reduce of one token's routed-expert output slots, in
+/// selection/position order. Shared by `MoeLayer::forward_batch` and
+/// `DeepSeekMoeLayer::forward_batch` — the accumulation ORDER and float ops
+/// are bit-identity-critical, so both callers route through this. Each caller
+/// adds its OWN shared-expert contribution AFTER (MoeLayer applies a
+/// `gate_scale`; DeepSeek is un-gated) and maps the returned `String` error to
+/// its own error type.
+///
+/// Iterates `weights` in position order and indexes `slots[position]`; a
+/// `None` slot means the union fetch failed to cover a routed id (unreachable
+/// in practice — the union spans every routed id) and yields an `Err`, never a
+/// silent zero.
+pub(crate) fn reduce_routed_slots(
+    slots: &[Option<Vec<f32>>],
+    weights: &[f32],
+    hidden_dim: usize,
+) -> Result<Vec<f32>, String> {
+    let mut output_data = vec![0.0f32; hidden_dim];
+    for (position, &weight) in weights.iter().enumerate() {
+        let expert_data = slots[position].as_ref().ok_or_else(|| {
+            format!(
+                "forward_batch: expert result missing for position {position}; \
+                 union fetch should have covered it"
+            )
+        })?;
+        for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {
+            *o += weight * e;
+        }
+    }
+    Ok(output_data)
+}
+
 /// Mixture of Experts layer
 #[derive(Debug)]
 pub struct MoeLayer {
@@ -821,20 +853,8 @@ impl MoeLayer {
         let mut outputs = Vec::with_capacity(n);
         for t in 0..n {
             let hidden_dim = hidden_dims[t];
-            let mut output_data = vec![0.0f32; hidden_dim];
-
-            for (position, &weight) in weights[t].iter().enumerate() {
-                let expert_data = results[t][position].as_ref().ok_or_else(|| {
-                    crate::backend::BackendError::OperationFailed(format!(
-                        "forward_batch: expert result missing for token {t} position {position} \
-                         (id {}); union fetch should have covered it",
-                        indices[t][position]
-                    ))
-                })?;
-                for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {
-                    *o += weight * e;
-                }
-            }
+            let mut output_data = reduce_routed_slots(&results[t], &weights[t], hidden_dim)
+                .map_err(crate::backend::BackendError::OperationFailed)?;
 
             // Shared expert contributions (always resident), per token.
             if !self.shared_experts.is_empty() {
