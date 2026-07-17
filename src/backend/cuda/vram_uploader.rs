@@ -13,3 +13,60 @@ pub struct ExpertVramNames {
     pub up: String,
     pub down: String,
 }
+
+use crate::model::streaming::{CachedExpert, DeviceUploader};
+
+use super::dequant_weights::{upload_expert_weight_to_store, GpuWeightStore};
+
+/// Real CUDA uploader. Borrows the fused-path `GpuWeightStore` and uploads a
+/// streamed expert's three projections into it under scratch names, so the
+/// existing `swiglu_ffn`/`linear_gpu` name-keyed matmul resolves them exactly
+/// like any resident weight. `free` removes those scratch slots (dropping the
+/// `CudaSlice`s frees VRAM). Constructed fresh per fetch from a `&mut`
+/// borrow of the store — it holds no lifetime in the cache itself.
+pub struct GpuExpertUploader<'a> {
+    store: &'a mut GpuWeightStore,
+}
+
+impl<'a> GpuExpertUploader<'a> {
+    pub fn new(store: &'a mut GpuWeightStore) -> Self {
+        Self { store }
+    }
+
+    /// Deterministic scratch names for `(layer, expert)`. Distinct from any
+    /// GGUF tensor name (the `__stream.` prefix never collides with resident
+    /// `blk.*`/`output*` names).
+    fn names(key: (usize, usize)) -> ExpertVramNames {
+        let (l, e) = key;
+        ExpertVramNames {
+            gate: format!("__stream.{l}.{e}.gate"),
+            up: format!("__stream.{l}.{e}.up"),
+            down: format!("__stream.{l}.{e}.down"),
+        }
+    }
+}
+
+impl DeviceUploader for GpuExpertUploader<'_> {
+    type Handle = ExpertVramNames;
+
+    fn upload(
+        &mut self,
+        key: (usize, usize),
+        expert: &CachedExpert,
+    ) -> Result<ExpertVramNames, String> {
+        let names = Self::names(key);
+        upload_expert_weight_to_store(self.store, &names.gate, &expert.expert.gate_proj)
+            .map_err(|e| format!("vram upload gate {key:?}: {e}"))?;
+        upload_expert_weight_to_store(self.store, &names.up, &expert.expert.up_proj)
+            .map_err(|e| format!("vram upload up {key:?}: {e}"))?;
+        upload_expert_weight_to_store(self.store, &names.down, &expert.expert.down_proj)
+            .map_err(|e| format!("vram upload down {key:?}: {e}"))?;
+        Ok(names)
+    }
+
+    fn free(&mut self, handle: &ExpertVramNames) {
+        self.store.remove(&handle.gate);
+        self.store.remove(&handle.up);
+        self.store.remove(&handle.down);
+    }
+}

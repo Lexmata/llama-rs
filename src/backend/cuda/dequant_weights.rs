@@ -186,6 +186,18 @@ impl GpuWeightStore {
         self.weights.contains_key(name) || self.quantized_weights.contains_key(name)
     }
 
+    /// Remove a previously-uploaded weight (f32 or quantized) and decrement
+    /// the VRAM accounting. Used by `GpuExpertUploader::free` to reclaim a
+    /// streamed expert's scratch slots on VRAM cache eviction. No-op if the
+    /// name isn't present.
+    pub fn remove(&mut self, name: &str) {
+        if let Some(w) = self.weights.remove(name) {
+            self.total_bytes = self.total_bytes.saturating_sub(w.numel * 4);
+        } else if let Some(w) = self.quantized_weights.remove(name) {
+            self.total_bytes = self.total_bytes.saturating_sub(w.data.len());
+        }
+    }
+
     /// Get total VRAM usage in bytes
     pub fn vram_usage(&self) -> usize {
         self.total_bytes

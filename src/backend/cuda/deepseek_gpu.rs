@@ -198,6 +198,20 @@ impl DeepSeekGpuInference {
                 self.pos, self.max_seq
             )));
         }
+
+        if let Some(store) = self.expert_store.as_ref() {
+            // Designate the hottest experts (spec §3 heat-pin sub-tier). Take
+            // a bounded top slice — heat_snapshot is already sorted
+            // hottest-first — so the mark cost stays O(k), not O(all experts).
+            let hot: Vec<(usize, usize)> = store
+                .heat_snapshot()
+                .into_iter()
+                .take(256)
+                .map(|(key, _heat)| key)
+                .collect();
+            self.vram_cache.mark_hot(&hot);
+        }
+
         let cfg = self.cfg.clone();
         let hidden_size = cfg.hidden_size;
         let heads = cfg.num_heads;
@@ -429,15 +443,38 @@ impl DeepSeekGpuInference {
                         .map_err(|e| BackendError::OperationFailed(format!("zero: {e}")))?;
 
                     let e_inter = cfg.expert_intermediate_size;
-                    for (&e, &we) in idx.iter().zip(w.iter()) {
-                        self.swiglu_ffn(
-                            &format!("{p}.ffn_gate_exps.{e}.weight"),
-                            &format!("{p}.ffn_up_exps.{e}.weight"),
-                            &format!("{p}.ffn_down_exps.{e}.weight"),
-                            e_inter,
-                            hidden_size,
-                        )?;
-                        self.scale_add(we, hidden_size)?;
+                    if let Some(store) = self.expert_store.clone() {
+                        // Streamed path (spec §3): source each selected
+                        // expert's bytes from the RAM store (NVMe → page
+                        // cache → RAM), upload-on-miss into the VRAM cache,
+                        // resolve swiglu from the cached VRAM handle.
+                        let cached = store
+                            .get_many(layer_idx, &idx)
+                            .map_err(|e| BackendError::OperationFailed(format!("stream get_many: {e}")))?;
+                        for ((&_e, &we), c) in idx.iter().zip(w.iter()).zip(cached.iter()) {
+                            let key = (layer_idx, _e);
+                            let handle = {
+                                let mut uploader =
+                                    super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+                                self.vram_cache
+                                    .get_or_upload(key, c.as_ref(), &mut uploader)
+                                    .map_err(|e| BackendError::OperationFailed(format!("vram cache: {e}")))?
+                            };
+                            self.swiglu_ffn(&handle.gate, &handle.up, &handle.down, e_inter, hidden_size)?;
+                            self.scale_add(we, hidden_size)?;
+                        }
+                    } else {
+                        // Resident path (streaming off) — unchanged.
+                        for (&e, &we) in idx.iter().zip(w.iter()) {
+                            self.swiglu_ffn(
+                                &format!("{p}.ffn_gate_exps.{e}.weight"),
+                                &format!("{p}.ffn_up_exps.{e}.weight"),
+                                &format!("{p}.ffn_down_exps.{e}.weight"),
+                                e_inter,
+                                hidden_size,
+                            )?;
+                            self.scale_add(we, hidden_size)?;
+                        }
                     }
                     if cfg.deepseek_moe.n_shared_experts > 0 {
                         let shexp_inter = cfg.deepseek_moe.n_shared_experts * e_inter;
