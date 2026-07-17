@@ -1699,30 +1699,16 @@ impl TransformerLayer {
                 let refs: Vec<&Tensor> = ffn_norm_outs.iter().collect();
                 moe.forward_batch(&refs, backend)?
             }
-            FfnLayer::Dense(ffn) => {
-                let mut outs = Vec::with_capacity(n);
-                for fno in &ffn_norm_outs {
-                    let hidden_size = fno.shape().last().copied().unwrap_or(0);
-                    let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
-                    ffn.forward(fno, &mut out, backend)?;
-                    outs.push(out);
-                }
-                outs
-            }
-            FfnLayer::NoGate(ffn) => {
-                let mut outs = Vec::with_capacity(n);
-                for fno in &ffn_norm_outs {
-                    let hidden_size = fno.shape().last().copied().unwrap_or(0);
-                    let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
-                    ffn.forward(fno, &mut out, backend)?;
-                    outs.push(out);
-                }
-                outs
-            }
-            FfnLayer::Identity => {
+            // Dense/NoGate/Identity are all unreachable here: the batched
+            // caller (`Model::forward`) gates entry on
+            // `qualifies_for_batched_prefill`, which admits only streamed
+            // `Moe`/`DeepSeekMoe` layers. Surface any of them as a clear
+            // invariant violation rather than silently computing a per-token
+            // result down a path with no bit-identity oracle.
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => {
                 return Err(ModelError::ConfigError(
-                    "forward_ffn_batch called on an Identity FFN layer (pure-SSM); \
-                     the batched path is only for MoE/dense FFN layers"
+                    "Dense/NoGate/Identity FFN should not reach forward_ffn_batch; \
+                     gated to Moe/DeepSeekMoe via qualifies_for_batched_prefill"
                         .into(),
                 ));
             }
