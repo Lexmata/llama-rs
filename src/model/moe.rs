@@ -679,7 +679,7 @@ impl MoeLayer {
     /// per-token path does (moe.rs:592-597). f32 addition is not associative,
     /// so preserving this reduction order is what makes the outputs bit-equal
     /// even when a token's experts span multiple chunks.
-    pub fn forward_batch(
+    pub(crate) fn forward_batch(
         &self,
         hidden_states: &[&Tensor],
         backend: &dyn Backend,
@@ -696,7 +696,14 @@ impl MoeLayer {
         let mut weights: Vec<Vec<f32>> = Vec::with_capacity(n);
         let mut token_inputs: Vec<Tensor> = Vec::with_capacity(n);
         let mut hidden_dims: Vec<usize> = Vec::with_capacity(n);
+        let expected_hidden_dim = self.router.weight.shape()[0];
         for &h in hidden_states {
+            if h.shape() != [expected_hidden_dim] {
+                return Err(crate::backend::BackendError::ShapeMismatch {
+                    expected: vec![expected_hidden_dim],
+                    got: h.shape().to_vec(),
+                });
+            }
             let mut sel = self.router.route(h)?;
             indices.push(sel.indices.swap_remove(0));
             weights.push(sel.weights.swap_remove(0));

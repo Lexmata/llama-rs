@@ -15,6 +15,7 @@ use llama_rs::model::{BATCHED_PREFILL_LAYER_COUNT, Model, ModelLoader};
 mod common;
 
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "diagnostic counters are debug-only")]
 fn batched_prefill_branch_taken_for_streamed_moe_only() {
     let (dir, gguf_path) = common::write_tiny_moe_gguf(); // 2 layers, both streamed MoE
     let _keep = dir;

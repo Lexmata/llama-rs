@@ -95,15 +95,23 @@ impl LoaderPool {
         loop {
             let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
             loop {
-                if !guard.demand.is_empty() || !guard.speculative.is_empty() {
-                    break;
-                }
-                // Only stop once shutdown is requested AND there is no
-                // remaining queued work — a pending demand/speculative
-                // request submitted just before `Drop` must still be
-                // drained, not silently discarded.
+                // Shut down promptly, discarding any remaining queued work.
+                // Prefetch is advisory and `run` closes over a `Weak` back
+                // into the owning `ExpertStore` (see `ExpertStore::new`):
+                // `ExpertStore`'s field order drops its own strong
+                // `Arc<ExpertStoreInner>` BEFORE this pool (`inner` is
+                // declared first, `pool` second, and Rust drops fields in
+                // declaration order), so by the time `Drop for LoaderPool`
+                // sets `shutdown` and joins here, `weak.upgrade()` inside
+                // `run` is already returning `None` for any request we'd
+                // pop. Draining at that point would just burn time running
+                // no-op callbacks instead of joining promptly, so we break
+                // immediately instead of trying to finish the queue.
                 if guard.shutdown {
                     return;
+                }
+                if !guard.demand.is_empty() || !guard.speculative.is_empty() {
+                    break;
                 }
                 guard = cond.wait(guard).unwrap_or_else(|p| p.into_inner());
             }
@@ -249,8 +257,15 @@ mod tests {
         pool.submit(PrefetchRequest { layer: 0, expert: 1, epoch: epoch0, priority: Priority::Demand });
         // Dedup: a duplicate demand for (0,1) must not run twice.
         pool.submit(PrefetchRequest { layer: 0, expert: 1, epoch: epoch0, priority: Priority::Demand });
-        // Cancel the speculative one by bumping the epoch before it runs (best-effort:
-        // the test asserts the pool CAN drop stale specs, using a large batch below).
+        // `Drop` now discards any still-queued work instead of draining it
+        // (M1: shutdown is prompt, not a drain point — see `worker_loop`), so
+        // wait for the demand job to actually finish before dropping the
+        // pool, rather than relying on drop-time draining to run it.
+        let mut waited = 0;
+        while ran.load(Ordering::SeqCst) == 0 && waited < 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
         drop(pool); // joins workers
         let recorded = order.lock().unwrap().clone();
         // Demand (0,1) ran; ran exactly once for it (dedup); speculative may or may
@@ -307,7 +322,16 @@ mod tests {
         // Release the gated worker so it drains the queue.
         gate.wait();
 
-        drop(pool); // joins workers, draining the rest of the queue
+        // `Drop` now discards any still-queued work instead of draining it
+        // (M1: shutdown is prompt, not a drain point — see `worker_loop`), so
+        // wait for the upgraded (0,5) demand job to actually finish before
+        // dropping the pool, rather than relying on drop-time draining.
+        let mut waited = 0;
+        while !order.lock().unwrap().contains(&(0, 5)) && waited < 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+        drop(pool); // joins workers
         let recorded = order.lock().unwrap().clone();
 
         assert!(

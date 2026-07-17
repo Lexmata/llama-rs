@@ -1535,7 +1535,7 @@ impl TransformerLayer {
     /// (`forward_attention_then_ffn_batch_equals_forward_single_token`)
     /// guarantees this half matches. Intentional — correctness over DRY.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_attention(
+    pub(crate) fn forward_attention(
         &self,
         x: &Tensor,
         k_cache: &mut Tensor,
@@ -1663,7 +1663,7 @@ impl TransformerLayer {
     /// - `Identity`: unreachable via the batched caller (Identity is a distinct
     ///   early-return branch in `forward` with no `ffn_norm`/FFN); returns a
     ///   `ConfigError` rather than silently producing a wrong result.
-    pub fn forward_ffn_batch(
+    pub(crate) fn forward_ffn_batch(
         &self,
         post_attn: &[&Tensor],
         per_layer_inputs: &[Option<&[f32]>],
@@ -1824,7 +1824,7 @@ impl TransformerLayer {
     /// resident/dense/non-MoE FFN. The forward loop uses this to reach the
     /// store for its best-effort prefetch hooks (mode gate + submissions) and
     /// for the per-forward generation-epoch bump.
-    pub fn streamed_store(
+    pub(crate) fn streamed_store(
         &self,
     ) -> Option<(std::sync::Arc<super::streaming::ExpertStore>, usize)> {
         match &self.ffn_layer {
@@ -1859,7 +1859,7 @@ impl TransformerLayer {
     /// actually works in. The routing is a tiny matmul; the redundant re-route
     /// inside `forward_batch` is acceptable (see the design resolution in the
     /// Task 8 report). This performs NO fetch and mutates nothing.
-    pub fn peek_routed_union(
+    pub(crate) fn peek_routed_union(
         &self,
         hiddens: &[&Tensor],
         backend: &dyn Backend,

@@ -320,7 +320,7 @@ impl DeepSeekMoeLayer {
     /// even when a token's experts span multiple chunks. Shared experts are
     /// then added per token with no gate (deepseek_moe.rs:290-296), also
     /// unchanged.
-    pub fn forward_batch(
+    pub(crate) fn forward_batch(
         &self,
         hidden_states: &[&Tensor],
         backend: &dyn Backend,

@@ -138,9 +138,10 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         streaming_repin: usize,
 
-        /// Prefetch mode: off | deferred (background-fetch this layer's misses)
-        /// | lookahead (also speculatively fetch the next layer's predicted
-        /// experts, experimental).
+        /// Prefetch mode: off | deferred (background-fetch the routed union
+        /// during multi-token prefill; no effect on decode) | lookahead (also
+        /// speculatively fetch the next layer's predicted experts,
+        /// experimental).
         #[arg(long, default_value = "off")]
         streaming_prefetch: String,
     },

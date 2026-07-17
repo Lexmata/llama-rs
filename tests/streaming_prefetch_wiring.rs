@@ -58,6 +58,7 @@ fn lru_cfg_learning(prefetch: PrefetchMode) -> StreamingConfig {
 }
 
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "diagnostic counters are debug-only")]
 fn prefetch_wired_gated_bit_identical_and_heat_free() {
     let (dir, gguf_path) = common::write_tiny_moe_gguf(); // 2 layers, both streamed MoE
     let _keep = dir;
