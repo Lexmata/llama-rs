@@ -38,6 +38,35 @@ fn gen_vals(n: usize, seed: u32) -> Vec<f32> {
 /// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
 /// the GGUF path.
 pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+    write_moe_gguf_with_experts(NUM_EXPERTS)
+}
+
+/// Wider twin of `write_tiny_moe_gguf` with 8 routed experts (still top-2),
+/// same shape/metadata/seed convention otherwise. Used by the Deferred
+/// prefetch multi-chunk test: with 8 experts and `floor_budget()`'s LRU
+/// headroom of `top_k * 2 == 4` experts, a multi-token prefill whose routed
+/// UNION exceeds 4 experts splits into >= 2 budget chunks, so the deferred
+/// seam's `chunk_union_by_budget(...).skip(1)` submissions are non-empty and
+/// a background demand prefetch actually lands (`prefetch_loads > 0`). The
+/// existing 4-expert fixture can't: its union (<= 4) always fits ONE chunk,
+/// so `chunks.skip(1)` is empty and Deferred defers nothing.
+///
+/// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
+/// the GGUF path.
+pub fn write_tiny_moe_gguf_8experts() -> (tempfile::TempDir, std::path::PathBuf) {
+    write_moe_gguf_with_experts(8)
+}
+
+/// Shared body of `write_tiny_moe_gguf` (4 experts) and
+/// `write_tiny_moe_gguf_8experts` (8 experts): identical 2-layer, hidden=32,
+/// 4-head, top-2, F32 Qwen3-MoE shape, differing only in `num_experts` (the
+/// router width `ffn_gate_inp` and the fused expert tensors' expert axis).
+/// `write_tiny_moe_gguf`'s byte output is unchanged: it forwards
+/// `NUM_EXPERTS` (== 4) here, and every tensor's shape/seed is a function of
+/// `num_experts` that reduces to the pre-refactor literals at 4.
+fn write_moe_gguf_with_experts(
+    num_experts: usize,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("tiny_moe.gguf");
 
@@ -69,7 +98,7 @@ pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
         )
         .metadata(
             format!("{arch}.expert_count"),
-            MetadataValue::Uint32(NUM_EXPERTS as u32),
+            MetadataValue::Uint32(num_experts as u32),
         )
         .metadata(
             format!("{arch}.expert_used_count"),
@@ -153,39 +182,39 @@ pub fn write_tiny_moe_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
         ));
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.ffn_gate_inp.weight"),
-            vec![HIDDEN as u64, NUM_EXPERTS as u64],
+            vec![HIDDEN as u64, num_experts as u64],
             GgmlType::F32,
-            f32_bytes(&gen_vals(HIDDEN * NUM_EXPERTS, seed + 5)),
+            f32_bytes(&gen_vals(HIDDEN * num_experts, seed + 5)),
         ));
 
         // Fused batched expert tensors: expert-major contiguous layout
         // (byte math must match `TensorSpec::expert_slice` /
         // `extract_expert_tensor`).
-        let gate_vals: Vec<f32> = (0..NUM_EXPERTS)
+        let gate_vals: Vec<f32> = (0..num_experts)
             .flat_map(|e| gen_vals(HIDDEN * EXPERT_FFN, seed + 10 + e as u32))
             .collect();
-        let up_vals: Vec<f32> = (0..NUM_EXPERTS)
+        let up_vals: Vec<f32> = (0..num_experts)
             .flat_map(|e| gen_vals(HIDDEN * EXPERT_FFN, seed + 20 + e as u32))
             .collect();
-        let down_vals: Vec<f32> = (0..NUM_EXPERTS)
+        let down_vals: Vec<f32> = (0..num_experts)
             .flat_map(|e| gen_vals(EXPERT_FFN * HIDDEN, seed + 30 + e as u32))
             .collect();
 
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.ffn_gate_exps.weight"),
-            vec![HIDDEN as u64, EXPERT_FFN as u64, NUM_EXPERTS as u64],
+            vec![HIDDEN as u64, EXPERT_FFN as u64, num_experts as u64],
             GgmlType::F32,
             f32_bytes(&gate_vals),
         ));
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.ffn_up_exps.weight"),
-            vec![HIDDEN as u64, EXPERT_FFN as u64, NUM_EXPERTS as u64],
+            vec![HIDDEN as u64, EXPERT_FFN as u64, num_experts as u64],
             GgmlType::F32,
             f32_bytes(&up_vals),
         ));
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.ffn_down_exps.weight"),
-            vec![EXPERT_FFN as u64, HIDDEN as u64, NUM_EXPERTS as u64],
+            vec![EXPERT_FFN as u64, HIDDEN as u64, num_experts as u64],
             GgmlType::F32,
             f32_bytes(&down_vals),
         ));

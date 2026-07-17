@@ -157,9 +157,15 @@ fn prefetch_and_batch_union_bit_identical_all_modes() {
         // always empty. Zero `Deferred` prefetch loads on THIS fixture is
         // therefore correct, not a regression: there is nothing to defer
         // when the demand fetch already covers everything. `Deferred`
-        // engagement is instead proven where the fixture actually splits
-        // into multiple chunks: `streaming_prefetch_wiring.rs`'s invocation
-        // count (proves the seam fires) plus its own bit-identity check.
+        // engagement (that the seam actually SUBMITS a background load which
+        // LANDS) is instead proven by `deferred_multi_chunk_lands_background_prefetch`
+        // below, which uses the 8-expert fixture so a multi-token union
+        // exceeds the LRU headroom and splits into >= 2 chunks — making
+        // `chunks.skip(1)` non-empty and forcing a real `prefetch_loads > 0`.
+        // (`streaming_prefetch_wiring.rs`'s invocation counter only proves the
+        // seam is REACHED under this same single-chunk floor_budget; it does
+        // NOT prove a deferred load lands, since its `chunks.skip(1)` is empty
+        // too — that gap is what the 8-expert test closes.)
         if mode == PrefetchMode::Lookahead {
             assert!(
                 stats.prefetch_loads > 0,
@@ -244,6 +250,65 @@ fn batch_union_reduces_fetch_count() {
     assert!(
         stats.misses > 0,
         "sanity: streaming must have actually engaged (got 0 misses)"
+    );
+}
+
+/// Deferred-engagement oracle: proves the `PrefetchMode::Deferred` submission
+/// seam in `src/model/llama.rs`'s batched-prefill branch (`chunk_union_by_budget
+/// (..).iter().skip(1) -> store.prefetch(.., Priority::Demand)`) actually
+/// ISSUES a background demand prefetch that LANDS — not merely that the seam is
+/// reached.
+///
+/// Why the existing model-level tests can't show this: their 4-expert fixture
+/// under `floor_budget()` has an LRU headroom of exactly `top_k * 2 == 4`
+/// experts (`floor_budget == top_k * per_expert * 2 == NUM_EXPERTS *
+/// per_expert`), so a layer's routed union (<= 4 experts) always fits ONE
+/// chunk; `chunks.skip(1)` is empty and Deferred defers nothing. This test
+/// swaps in the 8-expert fixture (`write_tiny_moe_gguf_8experts`) whose
+/// `floor_budget()` headroom is unchanged (num_experts-independent) at 4
+/// experts — so a >=2-token prefill whose per-layer UNION spans >4 distinct
+/// experts splits into >= 2 chunks, `chunks.skip(1)` is non-empty, and the
+/// deferred pool submission materializes at least one expert in the background
+/// (`prefetch_loads > 0`).
+///
+/// Asserts BOTH: (a) byte-identity vs a resident (non-streaming) reference run
+/// of the same prompt (Deferred must not perturb the numeric result); and (b)
+/// `prefetch_loads > 0` after the standard bounded background-wait. If (b) is
+/// genuinely 0 after the wait that is a real regression (the deferred tail-chunk
+/// prefetch never landed), not a flake to be weakened away.
+#[test]
+fn deferred_multi_chunk_lands_background_prefetch() {
+    let (dir, path) = common::write_tiny_moe_gguf_8experts();
+    let _keep = &dir;
+    // Multi-position prefill: 16 tokens routing top-2 over 8 experts makes the
+    // per-layer union very likely span > 4 distinct experts -> >= 2 chunks.
+    let prompt = long_gguf_prompt();
+
+    let (resident, _) = greedy_run_gguf_waiting_for_prefetch(&path, None, &prompt, 8);
+
+    let cfg = StreamingConfig {
+        enabled: true,
+        cache: CacheMode::Lru,
+        // Tightest legal budget for this fixture's top_k (== 4-expert
+        // headroom); num_experts-independent, so the 8-expert union overflows
+        // it and forces a chunk split.
+        budget_bytes: Some(common::floor_budget()),
+        prefetch: PrefetchMode::Deferred,
+        ..Default::default()
+    };
+    let (out, stats) = greedy_run_gguf_waiting_for_prefetch(&path, Some(cfg), &prompt, 8);
+
+    assert_eq!(
+        resident, out,
+        "Deferred prefetch must be byte-identical to resident on the 8-expert \
+         (multi-chunk union) fixture"
+    );
+    assert!(
+        stats.prefetch_loads > 0,
+        "Deferred must land at least one background demand prefetch once the \
+         routed union splits into >= 2 budget chunks (chunks.skip(1) non-empty); \
+         waited up to 2s for the pool. got prefetch_loads = {}",
+        stats.prefetch_loads
     );
 }
 
