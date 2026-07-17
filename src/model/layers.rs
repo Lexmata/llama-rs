@@ -1821,20 +1821,51 @@ impl TransformerLayer {
     /// order-preserving deduped union of routed expert ids across all of them.
     /// Empty for a non-MoE FFN.
     ///
+    /// `hiddens` are POST-ATTENTION residual states — the same tensor space
+    /// `forward_ffn_batch` takes. The MoE router does NOT see those raw states:
+    /// `forward_ffn_batch` first computes `ffn_norm(h)` (its Step 4) and routes
+    /// THAT. So this peek mirrors Step 4 exactly — allocate an `[hidden_size]`
+    /// F32 output, run `self.ffn_norm.forward`, and route the normalized
+    /// tensor. Skipping the norm would only coincide with the FFN's routing
+    /// when the norm gain is uniform (a positive rescale preserves top-k
+    /// ranking); with the learned per-channel gains every real model carries,
+    /// `W·x` and `W·(g ⊙ x)/rms` are different linear functionals and the
+    /// peeked top-k genuinely diverges — mispredicted ids would then be
+    /// submitted at `Demand` (epoch-immune, queue-jumping) and evict entries
+    /// the FFN actually needs.
+    ///
     /// Reused for both prefetch hooks: the deferred seam peeks THIS layer's
     /// post-attention states (exact ids the FFN is about to demand-fetch), and
-    /// the lookahead hook peeks layer L+1's router on layer L's outputs (an
-    /// approximation of L+1's post-attention input). The routing is a tiny
-    /// matmul; the redundant re-route inside `forward_batch` is acceptable
-    /// (see the design resolution in the Task 8 report). This performs NO
-    /// fetch and mutates nothing.
-    pub fn peek_routed_union(&self, hiddens: &[&Tensor]) -> ModelResult<Vec<usize>> {
+    /// the lookahead hook peeks layer L+1's router (through L+1's OWN
+    /// `ffn_norm`) on layer L's outputs — still an approximation of L+1's
+    /// post-attention input, but at least evaluated in the space L+1's router
+    /// actually works in. The routing is a tiny matmul; the redundant re-route
+    /// inside `forward_batch` is acceptable (see the design resolution in the
+    /// Task 8 report). This performs NO fetch and mutates nothing.
+    pub fn peek_routed_union(
+        &self,
+        hiddens: &[&Tensor],
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<usize>> {
+        // Non-MoE FFNs have no router to peek — skip the norm work entirely.
+        match &self.ffn_layer {
+            FfnLayer::Moe(_) | FfnLayer::DeepSeekMoe(_) => {}
+            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => {
+                return Ok(Vec::new());
+            }
+        }
+
         let mut seen = std::collections::HashSet::new();
         let mut union: Vec<usize> = Vec::new();
-        match &self.ffn_layer {
-            FfnLayer::Moe(m) => {
-                for &h in hiddens {
-                    let sel = m.router.route(h).map_err(ModelError::Backend)?;
+        for &h in hiddens {
+            // Mirror `forward_ffn_batch` Step 4 exactly.
+            let hidden_size = h.shape().last().copied().unwrap_or(0);
+            let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
+            self.ffn_norm.forward(h, &mut normed, backend)?;
+
+            match &self.ffn_layer {
+                FfnLayer::Moe(m) => {
+                    let sel = m.router.route(&normed).map_err(ModelError::Backend)?;
                     for idx in &sel.indices {
                         for &id in idx {
                             if seen.insert(id) {
@@ -1843,18 +1874,16 @@ impl TransformerLayer {
                         }
                     }
                 }
-            }
-            FfnLayer::DeepSeekMoe(m) => {
-                for &h in hiddens {
-                    let (idx, _weights) = m.select_experts(h.as_f32()?)?;
+                FfnLayer::DeepSeekMoe(m) => {
+                    let (idx, _weights) = m.select_experts(normed.as_f32()?)?;
                     for id in idx {
                         if seen.insert(id) {
                             union.push(id);
                         }
                     }
                 }
+                FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => unreachable!(),
             }
-            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => {}
         }
         Ok(union)
     }
@@ -2523,4 +2552,73 @@ mod tests {
             "compose(forward_attention, forward_ffn_batch) must equal forward byte-for-byte"
         );
     }
+
+    /// `peek_routed_union` must route through `ffn_norm` — the same Step 4 the
+    /// FFN applies — so the peeked ids are the ids `forward_ffn_batch` will
+    /// actually demand-fetch.
+    ///
+    /// The gains here are deliberately NON-UNIFORM. With a uniform gain the
+    /// norm is just a positive rescale (`x -> x/rms`), which preserves top-k
+    /// ranking, so an un-normalized peek would coincide with the FFN's routing
+    /// and the test would be vacuous. The `assert_ne!` below pins that
+    /// non-vacuity: it asserts the un-normalized route genuinely disagrees, so
+    /// this test fails against a peek that skips `ffn_norm`.
+    #[test]
+    fn peek_routed_union_routes_through_ffn_norm_with_nonuniform_gains() {
+        const HIDDEN: usize = 8;
+        let mut layer = split_test_moe_layer();
+        // Varied per-channel gains (the fixture's default is all-ones).
+        let gains: Vec<f32> = vec![8.11, 4.57, 2.82, 7.02, 7.98, 8.55, 3.02, 0.59];
+        layer.ffn_norm = NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        );
+
+        let backend = crate::backend::cpu::CpuBackend::new();
+        // These gains + this input make the two routings select DIFFERENT
+        // expert SETS (not merely a different order): the ffn_norm'd route
+        // picks {3, 0}, the raw route picks {3, 1}.
+        let post_attn = Tensor::from_f32(
+            &(0..HIDDEN).map(|j| ((j as f32 + 7.0) * 0.7).cos() * 0.9).collect::<Vec<_>>(),
+            vec![HIDDEN],
+        )
+        .unwrap();
+
+        // What the FFN actually routes: router.route(ffn_norm(post_attn)).
+        let mut normed = Tensor::zeros(vec![HIDDEN], DType::F32);
+        layer.ffn_norm.forward(&post_attn, &mut normed, &backend).unwrap();
+        let moe = match &layer.ffn_layer {
+            FfnLayer::Moe(m) => m,
+            _ => unreachable!("split_test_moe_layer builds FfnLayer::Moe"),
+        };
+        let dedup = |sel: &crate::model::moe::ExpertSelection| {
+            let mut seen = std::collections::HashSet::new();
+            let mut ids = Vec::new();
+            for idx in &sel.indices {
+                for &id in idx {
+                    if seen.insert(id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids
+        };
+        let expected = dedup(&moe.router.route(&normed).unwrap());
+
+        // Non-vacuity guard: the pre-fix peek (raw post-attn, no ffn_norm) must
+        // disagree with what the FFN routes. If this ever holds, pick gains
+        // that do diverge — otherwise the assert below proves nothing.
+        let unnormalized = dedup(&moe.router.route(&post_attn).unwrap());
+        assert_ne!(
+            unnormalized, expected,
+            "test is vacuous: chosen gains do not change the routed top-k, so an \
+             un-normalized peek would pass by coincidence"
+        );
+
+        let peeked = layer.peek_routed_union(&[&post_attn], &backend).unwrap();
+        assert_eq!(
+            peeked, expected,
+            "peek_routed_union must route ffn_norm(post_attn), matching forward_ffn_batch"
+        );
+    }
+
 }

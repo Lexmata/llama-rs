@@ -19,6 +19,13 @@
 //!
 //! (The full cross-mode `prefetch_hits > 0` / `prefetch_loads > 0` stats oracle
 //! is deferred to Task 9; this task proves the wiring, not the pool's landing.)
+//!
+//! Requires a DEBUG-profile test run: `PREFETCH_INVOCATION_COUNT` is only
+//! incremented under `cfg(any(test, debug_assertions))`, and an integration
+//! test compiles the lib WITHOUT `cfg(test)` — so under `cargo test --release`
+//! the counter stays 0 and the invocation-counting assertions fail. Same
+//! constraint as Task 7's `BATCHED_PREFILL_LAYER_COUNT`. Run with plain
+//! `cargo test --test streaming_prefetch_wiring`.
 
 use std::sync::atomic::Ordering;
 

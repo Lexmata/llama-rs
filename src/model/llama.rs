@@ -31,10 +31,12 @@ use super::{Architecture, InferenceContext, Model};
 pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Diagnostic counter: number of times a background-prefetch hook in
-/// [`LlamaModel::forward`] issued a `store.prefetch(...)` submission — the
-/// deferred demand-prefetch at the batched-prefill seam plus the experimental
-/// cross-layer router-lookahead speculative prefetch. Used by the streaming
+/// Diagnostic counter: number of times [`LlamaModel::forward`] invoked a
+/// background-prefetch hook — the deferred demand-prefetch at the
+/// batched-prefill seam plus the experimental cross-layer router-lookahead
+/// speculative prefetch. This counts hook INVOCATIONS, not submissions: the
+/// `ExpertStore::prefetch` a hook calls may enqueue nothing at all (empty
+/// routed union, or every id already resident/pinned). Used by the streaming
 /// test oracles to prove prefetch is actually wired into the forward loop
 /// (fires under `Deferred`/`Lookahead`, stays at 0 under `Off`) WITHOUT
 /// asserting on background-thread timing. Best-effort/advisory: a single
@@ -514,15 +516,17 @@ impl Model for LlamaModel {
 
         // Advance the prefetch pool's generation epoch once per forward, so
         // last step's still-queued speculative (lookahead) loads are cancelled
-        // (see `ExpertStore::new_generation_epoch`). All streamed-MoE layers
-        // share ONE `ExpertStore` (registered per layer_idx), so bumping the
-        // first streamed layer's store bumps it for every layer — dedup by
-        // stopping at the first. No-op (and no pool) when streaming is off or
-        // `PrefetchMode::Off`.
+        // (see `ExpertStore::new_generation_epoch`). Bump EVERY streamed layer's
+        // store rather than assuming one shared store: today all streamed-MoE
+        // layers of a model do share a single `ExpertStore` (one per loader,
+        // cloned into each `ExpertBank::Streamed`), so the extra bumps are
+        // redundant — but nothing submits between them, and bumping one shared
+        // store N times is indistinguishable from bumping it once, so this is
+        // free and drops an unenforced invariant. No-op (and no pool) when
+        // streaming is off or `PrefetchMode::Off`.
         for layer in &self.layers {
             if let Some((store, _)) = layer.streamed_store() {
                 store.new_generation_epoch();
-                break;
             }
         }
 
@@ -595,7 +599,7 @@ impl Model for LlamaModel {
                     && store.prefetch_mode() != PrefetchMode::Off
                 {
                     let post_refs: Vec<&Tensor> = post_attn.iter().collect();
-                    if let Ok(union) = layer.peek_routed_union(&post_refs) {
+                    if let Ok(union) = layer.peek_routed_union(&post_refs, backend) {
                         store.prefetch(sl_idx, &union, Priority::Demand);
                         #[cfg(any(test, debug_assertions))]
                         PREFETCH_INVOCATION_COUNT
@@ -669,7 +673,7 @@ impl Model for LlamaModel {
                 && store.prefetch_mode() == PrefetchMode::Lookahead
             {
                 let refs: Vec<&Tensor> = hiddens.iter().collect();
-                if let Ok(predicted) = self.layers[next].peek_routed_union(&refs) {
+                if let Ok(predicted) = self.layers[next].peek_routed_union(&refs, backend) {
                     store.prefetch(sl_idx, &predicted, Priority::Speculative);
                     #[cfg(any(test, debug_assertions))]
                     PREFETCH_INVOCATION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
