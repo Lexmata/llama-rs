@@ -18,10 +18,12 @@ use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig};
 
 use crate::backend::{BackendError, BackendResult, GpuInference};
 use crate::model::deepseek::{DeepSeekFfn, DeepSeekModel};
+use crate::model::streaming::{ExpertStore, VramExpertCache};
 
 use super::dequant_weights::{GpuWeightStore, upload_deepseek_weights};
 use super::gpu_only::{add_gpu, linear_gpu, mul_gpu, norm_gpu, silu_gpu};
 use super::kernels::CudaKernels;
+use super::vram_uploader::ExpertVramNames;
 
 struct LayerMeta {
     has_q_lora: bool,
@@ -37,6 +39,12 @@ pub struct DeepSeekGpuInference {
     stream: Arc<CudaStream>,
     kernels: CudaKernels,
     weights: GpuWeightStore,
+    /// Present only under `--streaming` + CUDA on the DeepSeek path: the RAM
+    /// expert store (NVMe → page cache → RAM tier). `None` = experts are
+    /// pre-uploaded resident (unchanged non-streaming behavior).
+    expert_store: Option<Arc<ExpertStore>>,
+    /// VRAM expert cache (spec §3). Inert when `expert_store` is `None`.
+    vram_cache: VramExpertCache<ExpertVramNames>,
     max_seq: usize,
     pos: usize,
 
@@ -70,7 +78,12 @@ pub struct DeepSeekGpuInference {
 }
 
 impl DeepSeekGpuInference {
-    pub fn from_model(model: DeepSeekModel, max_seq: usize) -> BackendResult<Self> {
+    pub fn from_model(
+        model: DeepSeekModel,
+        max_seq: usize,
+        expert_store: Option<Arc<ExpertStore>>,
+        vram_budget: Option<u64>,
+    ) -> BackendResult<Self> {
         let ctx = cudarc::driver::CudaContext::new(0)
             .map_err(|e| BackendError::InitializationFailed(format!("CUDA init: {e}")))?;
         let stream = ctx.default_stream();
@@ -125,12 +138,25 @@ impl DeepSeekGpuInference {
         let shexp_inter = cfg.deepseek_moe.n_shared_experts.max(1) * expert_inter;
         let ffn_inter = dense_inter.max(shexp_inter);
 
+        // Default VRAM budget when the flag is absent: a conservative fixed
+        // cap (12 GiB — comfortably under a 24 GB 4090's free VRAM after the
+        // resident dense core + KV + workspace). A precise free-VRAM query is
+        // added in Task 6 once the capability probe confirms cudarc's exact
+        // memory-info API. An explicit `--streaming-vram-budget` always wins.
+        const DEFAULT_VRAM_BUDGET: u64 = 12 * 1024 * 1024 * 1024;
+        let vram_budget_bytes = vram_budget.unwrap_or(DEFAULT_VRAM_BUDGET);
+        // Pin sub-tier gets up to a quarter of the VRAM budget for hot experts.
+        let vram_pin_budget = vram_budget_bytes / 4;
+        let vram_cache = VramExpertCache::new(vram_budget_bytes, vram_pin_budget);
+
         let this = Self {
             cfg: cfg.clone(),
             layer_meta,
             stream: Arc::clone(&stream),
             kernels,
             weights,
+            expert_store,
+            vram_cache,
             max_seq,
             pos: 0,
             k_caches,

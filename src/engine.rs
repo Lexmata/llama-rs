@@ -496,7 +496,7 @@ impl Engine {
             )
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config)
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else {
             let concrete_model = loader.build_model()?;
 
@@ -673,7 +673,7 @@ impl Engine {
             // itself (it's a free function, bypassed by `ModelLoader::build_model`'s
             // wrapper) -- do not duplicate that check here.
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config)
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else {
             let concrete_model = build_llama_model(&loader)?;
             // `build_llama_model` is the same free function `ModelLoader::build_model`
@@ -1188,6 +1188,7 @@ impl Engine {
         model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
+        expert_store: Option<&Arc<crate::model::streaming::ExpertStore>>,
     ) -> (Arc<dyn Backend>, Box<dyn Model>) {
         if !engine_config.use_gpu {
             return (
@@ -1203,9 +1204,17 @@ impl Engine {
             };
             let architecture = model.architecture();
             let model_config = model.config().clone();
+            let vram_budget = engine_config
+                .streaming
+                .as_ref()
+                .filter(|s| s.enabled)
+                .and_then(|s| s.vram_budget);
+            let store = expert_store.map(Arc::clone);
             match crate::backend::cuda::deepseek_gpu::DeepSeekGpuInference::from_model(
                 model,
                 gpu_seq_len,
+                store,
+                vram_budget,
             ) {
                 Ok(gpu) => {
                     if engine_config.use_mtp {
@@ -1232,6 +1241,7 @@ impl Engine {
         {
             eprintln!("GPU requested but the cuda feature is not enabled; using CPU");
             let _ = config;
+            let _ = expert_store;
             (
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(model),
