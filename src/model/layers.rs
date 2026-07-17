@@ -2555,6 +2555,164 @@ mod tests {
         );
     }
 
+    /// Build a "Gemma-shaped" serial-residual MoE `TransformerLayer` that
+    /// ENABLES every optional branch the bare `split_test_moe_layer` leaves off:
+    /// `post_attn_norm`, `post_ffn_norm`, the PLIE triple
+    /// (`plie_inp_gate`/`plie_proj`/`plie_post_norm`) and `layer_output_scale`.
+    /// This exercises `forward_attention`'s `post_attn_norm` branch and
+    /// `forward_ffn_batch`'s `post_ffn_norm` + PLIE + scale branches against the
+    /// monolithic `forward` — branches the bare split test never touches.
+    ///
+    /// `n_epl = 4` (< hidden = 8), so the PLIE gate down-projects to 4, is
+    /// element-wise multiplied by the per-layer input, projected back up to 8,
+    /// RMS-normed, and residual-added, then the whole layer output is scaled.
+    fn gemma_shaped_split_test_layer() -> TransformerLayer {
+        const HIDDEN: usize = 8;
+        const N_EPL: usize = 4;
+        let mut layer = split_test_moe_layer();
+
+        // Non-trivial (non-uniform) post-attention and post-FFN norm gains so
+        // these branches genuinely alter the values — a no-op norm would leave
+        // the branch technically covered but numerically invisible.
+        let pan_gains: Vec<f32> =
+            (0..HIDDEN).map(|i| 0.5 + ((i as f32) * 0.41).sin().abs()).collect();
+        let pfn_gains: Vec<f32> =
+            (0..HIDDEN).map(|i| 0.7 + ((i as f32) * 0.53).cos().abs()).collect();
+        layer.post_attn_norm = Some(NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&pan_gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        ));
+        layer.post_ffn_norm = Some(NormLayer::RMS(
+            RMSNorm::new(Tensor::from_f32(&pfn_gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        ));
+
+        // PLIE triple. inp_gate: [HIDDEN -> N_EPL]; proj: [N_EPL -> HIDDEN];
+        // post_norm over HIDDEN. Deterministic non-trivial weights.
+        let gate_w: Vec<f32> =
+            (0..HIDDEN * N_EPL).map(|i| (((i + 3) as f32) * 0.09).sin() * 0.4).collect();
+        let proj_w: Vec<f32> =
+            (0..N_EPL * HIDDEN).map(|i| (((i + 5) as f32) * 0.07).cos() * 0.3).collect();
+        let plie_norm_gains: Vec<f32> =
+            (0..HIDDEN).map(|i| 0.6 + ((i as f32) * 0.29).sin().abs()).collect();
+        layer.plie_inp_gate = Some(
+            Linear::new(Tensor::from_f32(&gate_w, vec![HIDDEN, N_EPL]).unwrap(), None).unwrap(),
+        );
+        layer.plie_proj = Some(
+            Linear::new(Tensor::from_f32(&proj_w, vec![N_EPL, HIDDEN]).unwrap(), None).unwrap(),
+        );
+        layer.plie_post_norm = Some(
+            RMSNorm::new(Tensor::from_f32(&plie_norm_gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+        );
+
+        // Per-layer output scale (Gemma 4). Non-1.0 so the scale branch bites.
+        layer.layer_output_scale = Some(0.73);
+
+        layer
+    }
+
+    /// H1: Gemma-shaped split byte-identity oracle. Unlike the bare
+    /// `forward_attention_then_ffn_batch_equals_forward_single_token` (which
+    /// leaves `post_attn_norm`/`post_ffn_norm`/PLIE/`layer_output_scale` all
+    /// `None` — so those branches in `forward_attention`/`forward_ffn_batch` run
+    /// DUPLICATED and unverified), this drives a 3-token batch through a layer
+    /// with ALL of them enabled and a distinct per-layer input per token, and
+    /// asserts the split path is byte-for-byte identical to per-token `forward`.
+    ///
+    /// Reference: per-token `forward` (pos 0,1,2) accumulating one shared KV
+    /// cache. Split: per-token `forward_attention` (same positions) into an
+    /// IDENTICALLY-seeded fresh KV cache, then ONE `forward_ffn_batch` over all
+    /// three post-attention states + their per-layer inputs. Each token's input
+    /// at this layer is fixed data (not a prior token's output), so attention KV
+    /// writes are position-deterministic and both caches evolve identically —
+    /// making the two paths bit-equal iff the post-norm/PLIE/scale composition
+    /// matches. Three positions exercise `forward_ffn_batch`'s per-token
+    /// PLIE/scale loop across positions.
+    #[test]
+    fn gemma_shaped_split_equals_forward_per_token_across_batch() {
+        const HIDDEN: usize = 8;
+        const N_EPL: usize = 4;
+        const N_TOK: usize = 3;
+        let layer = gemma_shaped_split_test_layer();
+        let backend = crate::backend::cpu::CpuBackend::new();
+
+        // Distinct per-token hidden inputs and per-layer (PLIE) inputs.
+        let xs: Vec<Tensor> = (0..N_TOK)
+            .map(|t| {
+                let v: Vec<f32> = (0..HIDDEN)
+                    .map(|j| (((t * 13 + j) as f32) * 0.37).sin() * 0.8)
+                    .collect();
+                Tensor::from_f32(&v, vec![HIDDEN]).unwrap()
+            })
+            .collect();
+        let pl_inputs: Vec<Vec<f32>> = (0..N_TOK)
+            .map(|t| {
+                (0..N_EPL)
+                    .map(|j| (((t * 5 + j) as f32) * 0.53).cos() * 0.6)
+                    .collect()
+            })
+            .collect();
+
+        // Reference path: per-token monolithic forward, one shared KV cache
+        // (cap 8 positions), each token at its own position with its own PLIE.
+        let mut k_cache_ref = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let mut v_cache_ref = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let expected: Vec<Tensor> = (0..N_TOK)
+            .map(|t| {
+                layer
+                    .forward(
+                        &xs[t],
+                        &mut k_cache_ref,
+                        &mut v_cache_ref,
+                        t,
+                        10000.0,
+                        1.0,
+                        &backend,
+                        None,
+                        Some(&pl_inputs[t]),
+                        false,
+                    )
+                    .unwrap()
+            })
+            .collect();
+
+        // Composed path: per-token forward_attention into an IDENTICALLY-seeded
+        // fresh KV cache (mirror the bare split test's zeros seeding), then ONE
+        // batched forward_ffn_batch over all N post-attention states.
+        let mut k_cache_split = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let mut v_cache_split = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let post_attn: Vec<Tensor> = (0..N_TOK)
+            .map(|t| {
+                layer
+                    .forward_attention(
+                        &xs[t],
+                        &mut k_cache_split,
+                        &mut v_cache_split,
+                        t,
+                        10000.0,
+                        1.0,
+                        &backend,
+                        None,
+                        false,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let pa_refs: Vec<&Tensor> = post_attn.iter().collect();
+        let pl_opts: Vec<Option<&[f32]>> =
+            pl_inputs.iter().map(|p| Some(p.as_slice())).collect();
+        let batched = layer.forward_ffn_batch(&pa_refs, &pl_opts, &backend).unwrap();
+
+        assert_eq!(batched.len(), N_TOK);
+        for t in 0..N_TOK {
+            assert_eq!(
+                batched[t].data(),
+                expected[t].data(),
+                "token {t}: Gemma-shaped compose(forward_attention, forward_ffn_batch) \
+                 must equal forward byte-for-byte (post_attn_norm + post_ffn_norm + \
+                 PLIE + layer_output_scale all enabled)"
+            );
+        }
+    }
+
     /// `peek_routed_union` must route through `ffn_norm` — the same Step 4 the
     /// FFN applies — so the peeked ids are the ids `forward_ffn_batch` will
     /// actually demand-fetch.
