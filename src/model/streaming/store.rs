@@ -510,12 +510,15 @@ impl ExpertStore {
     }
 
     /// Partition `ids` (the routed union for `layer_idx`) into groups whose
-    /// combined on-disk expert bytes each fit within the streaming
-    /// `budget_bytes`, so no single `get_many` call holds more than the
-    /// working-set budget resident at once (spec §2 — batched prefill must
-    /// never materialize the whole union). When there is no budget (ViewOnly
-    /// / unbounded), the whole union is one group. `ids` order is preserved;
-    /// a lone expert larger than the entire budget still gets its own group.
+    /// combined on-disk expert bytes each fit within the streaming budget's
+    /// CURRENT LRU headroom — `budget_bytes - pinned_bytes`, not `budget_bytes`
+    /// — so no single `get_many` call can push the shared-budget invariant
+    /// `resident_bytes + pinned_bytes <= budget_bytes` over (spec §2 — batched
+    /// prefill must never materialize more than the working-set budget). Ids
+    /// already in the pinned tier consume no headroom and are packed for free.
+    /// When there is no budget (ViewOnly / unbounded), the whole union is one
+    /// group. `ids` order is preserved; a lone expert larger than the headroom
+    /// still gets its own group.
     pub(crate) fn chunk_union_by_budget(&self, layer_idx: usize, ids: &[usize]) -> Vec<Vec<usize>> {
         self.inner.chunk_union_by_budget(layer_idx, ids)
     }
@@ -821,9 +824,47 @@ impl ExpertStoreInner {
         if ids.is_empty() {
             return Vec::new();
         }
-        let Some(budget) = self.config.budget_bytes else {
+        let Some(budget_bytes) = self.config.budget_bytes else {
             return vec![ids.to_vec()];
         };
+
+        // `budget_bytes` is a SHARED ceiling across BOTH tiers: `evict_to_budget`
+        // enforces `resident_bytes + pinned_bytes <= budget_bytes`, and the pinned
+        // tier may legitimately grow to `budget_bytes - working_set_floor(1)`
+        // (`effective_pin_budget`, the default once a usage file exists). Packing
+        // a chunk against the FULL budget would therefore let a caller that holds
+        // every returned `Arc` alive (`forward_batch`) reach a peak live footprint
+        // of `pinned_bytes + budget_bytes` ≈ 2× budget: the LRU inserts drive
+        // `resident_bytes` to ~budget, `evict_to_budget` fires but every victim is
+        // still externally referenced, so each lands in `evicted_pending` with
+        // `resident_bytes` unchanged and nothing is actually reclaimed. Pack
+        // against the LRU tier's HEADROOM instead — the pinned tier's bytes are
+        // already spoken for.
+        //
+        // Locks: this snapshot is taken BEFORE the `layers` read guard below, and
+        // `working_set_floor` takes `layers` itself — so no lock is ever nested
+        // here (and never a re-entrant `layers` read, which can deadlock against a
+        // pending writer). Call sites (`MoeLayer::forward_batch`,
+        // `DeepSeekMoeLayer::forward_batch`, the deferred prefetch seam in
+        // `Model::forward`) hold no store lock.
+        let (_floor, max_expert) = self.working_set_floor(1);
+        let (pinned_bytes, pinned_here) = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let pinned_here: std::collections::HashSet<usize> = cache
+                .pinned
+                .keys()
+                .filter(|(l, _)| *l == layer_idx)
+                .map(|(_, e)| *e)
+                .collect();
+            (cache.stats.pinned_bytes, pinned_here)
+        };
+        // Never let the headroom fall below a single expert, or we'd emit empty
+        // chunks and spin. A lone expert bigger than the headroom still gets its
+        // own chunk (same as the pre-existing over-budget-expert behavior).
+        let headroom = budget_bytes
+            .saturating_sub(pinned_bytes)
+            .max(max_expert as u64);
+
         let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
         let Some(specs) = layers.get(&layer_idx) else {
             return vec![ids.to_vec()];
@@ -832,11 +873,18 @@ impl ExpertStoreInner {
         let mut cur: Vec<usize> = Vec::new();
         let mut cur_bytes: u64 = 0;
         for &id in ids {
-            let sz = specs
-                .get(id)
-                .map(|s| (s.gate.len + s.up.len + s.down.len) as u64)
-                .unwrap_or(0);
-            if !cur.is_empty() && cur_bytes.saturating_add(sz) > budget {
+            // An already-pinned id costs ZERO LRU headroom: `get_many` returns the
+            // pinned `Arc` straight out of the pinned tier without ever inserting
+            // into `entries`. Counting its bytes would needlessly shrink chunks.
+            let sz = if pinned_here.contains(&id) {
+                0
+            } else {
+                specs
+                    .get(id)
+                    .map(|s| (s.gate.len + s.up.len + s.down.len) as u64)
+                    .unwrap_or(0)
+            };
+            if !cur.is_empty() && cur_bytes.saturating_add(sz) > headroom {
                 chunks.push(std::mem::take(&mut cur));
                 cur_bytes = 0;
             }
@@ -2860,5 +2908,88 @@ mod tests {
         let before = store.stats().pin_hits;
         store.get_many(0, &[0]).unwrap();
         assert!(store.stats().pin_hits > before || store.stats().pinned_bytes >= per_expert as u64);
+    }
+
+    /// C1 regression: `chunk_union_by_budget` must pack against the LRU tier's
+    /// CURRENT headroom (`budget_bytes - pinned_bytes`), NOT the full budget.
+    ///
+    /// Because `MoeLayer::forward_batch` holds every chunk's `Arc` alive across
+    /// the whole union and evictions of still-referenced entries don't reclaim
+    /// `resident_bytes` (they land in `evicted_pending`), a chunker that packed
+    /// against the full budget let peak live footprint reach `pinned_bytes +
+    /// budget_bytes` ≈ 2× budget → OOM on DeepSeek V3. The invariant every
+    /// returned chunk must satisfy is therefore: sum of its NON-pinned expert
+    /// bytes ≤ `budget_bytes - pinned_bytes`.
+    ///
+    /// Discrimination (proves the test is non-vacuous vs the pre-fix chunker):
+    /// per-expert = 384 B, budget = 6×384 = 2304 B, floor(top_k=1) = 2×384 =
+    /// 768 B, so `effective_pin_budget` = 2304 − 768 = 4×384; pinning experts
+    /// 0/1/2 sets `pinned_bytes` = 3×384 = 1152 B and headroom = 1152 B (3
+    /// experts). Union = experts 0..12.
+    ///   - PRE-FIX (packs against full 2304 B, counts pinned ids too):
+    ///     chunks `[[0,1,2,3,4,5],[6,7,8,9,10,11]]`; chunk 1's non-pinned bytes
+    ///     = 6×384 = 2304 B > 1152 B → INVARIANT VIOLATED.
+    ///   - POST-FIX (packs against 1152 B headroom, pinned ids cost 0):
+    ///     chunks `[[0,1,2,3,4,5],[6,7,8],[9,10,11]]`; every chunk's non-pinned
+    ///     bytes = 3×384 = 1152 B ≤ 1152 B → invariant HOLDS. Chunk 0 carries 6
+    ///     ids but only 1152 non-pinned bytes, proving pinned ids pack for free.
+    #[test]
+    fn chunk_union_packs_against_lru_headroom_not_full_budget() {
+        let (_dir, f, specs) = test_fixture_n(12);
+        let per_expert: u64 = (specs[0].gate.len + specs[0].up.len + specs[0].down.len) as u64;
+        let budget_bytes = 6 * per_expert;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(budget_bytes),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Non-empty pinned tier: pin experts 0,1,2 (effective pin budget allows
+        // 4). Pass a huge caller budget — the store clamps to what it can afford.
+        let pinned_ids = [0usize, 1, 2];
+        let keys: Vec<(usize, usize)> = pinned_ids.iter().map(|&e| (0, e)).collect();
+        let pinned = store.pin_experts(&keys, 100 * per_expert).unwrap();
+        assert_eq!(pinned, pinned_ids.len() as u64 * per_expert);
+        let pinned_bytes = store.stats().pinned_bytes;
+        assert_eq!(pinned_bytes, pinned_ids.len() as u64 * per_expert);
+        let headroom = budget_bytes - pinned_bytes; // 1152
+
+        // Union larger than the LRU headroom, INCLUDING the pinned ids.
+        let union: Vec<usize> = (0..12).collect();
+        let chunks = store.chunk_union_by_budget(0, &union);
+
+        // The chunker must actually split (union >> headroom).
+        assert!(chunks.len() >= 2, "union larger than headroom must chunk: {chunks:?}");
+
+        // Union integrity: order-preserving, every id exactly once.
+        let flat: Vec<usize> = chunks.iter().flatten().copied().collect();
+        assert_eq!(flat, union, "chunks must preserve union order with no drops/dupes");
+
+        // CORE INVARIANT: every chunk's non-pinned bytes fit the LRU headroom.
+        let is_pinned = |id: &usize| pinned_ids.contains(id);
+        for chunk in &chunks {
+            let non_pinned_bytes: u64 =
+                chunk.iter().filter(|id| !is_pinned(id)).count() as u64 * per_expert;
+            assert!(
+                non_pinned_bytes <= headroom,
+                "chunk {chunk:?} non-pinned bytes {non_pinned_bytes} exceeds headroom \
+                 {headroom} (budget {budget_bytes} - pinned {pinned_bytes})"
+            );
+        }
+
+        // Pinned ids pack for free: some chunk carries more total bytes (id
+        // count × per_expert) than the headroom, yet stays within the invariant
+        // because its pinned ids cost nothing. (Pre-fix, pinned bytes counted,
+        // so no chunk could exceed headroom in total id-bytes this way.)
+        assert!(
+            chunks.iter().any(|c| c.len() as u64 * per_expert > headroom),
+            "expected a chunk whose pinned ids let it exceed the headroom in \
+             raw id-bytes: {chunks:?}"
+        );
     }
 }
