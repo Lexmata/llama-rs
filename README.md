@@ -171,6 +171,20 @@ Flags:
   expert for a hotter unpinned one once the tier is full. Allows the pin
   tier to adapt to shifting access patterns after initial warmup. Also
   requires `--streaming-cache lru`.
+- `--streaming-prefetch <off|deferred|lookahead>` — background prefetch of
+  streamed experts via a loader-thread pool inside the expert cache
+  (default: `off`, no pool threads spawned, zero overhead). `deferred`
+  applies during multi-token prefill of a streamed-MoE model: right after
+  attention, the layer's exact expert set is submitted to the pool so
+  later budget-chunks are fetched while earlier chunks are still computing;
+  single-token decode is unaffected and keeps the unchanged per-token path.
+  `lookahead` (**experimental**) additionally peeks layer L+1's router on
+  layer L's output — an approximation of L+1's real input — and
+  speculatively fetches the predicted experts, benefiting decode as well as
+  prefill; mispredictions only warm the cache and never affect routing
+  heat, and speculative loads are cancelled when a new generation step
+  starts. Because the prediction is approximate, gains are
+  workload-dependent, hence experimental and off by default.
 
 **Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
 2–4× larger per read than quantized GGUF experts (e.g., Q4_K_M); GGUF
@@ -197,6 +211,25 @@ reducing cache misses and improving throughput at the cost of memory.
 The usage file is per-model (auto-invalidates on structural fingerprint
 change) and safe to delete anytime — the cache adapts to the current state.
 Live `--streaming-repin` allows re-ranking to adapt as access patterns shift.
+
+**Async prefetch and batch-union prefill:** two independent optimizations
+for streamed MoE models. Async prefetch (`--streaming-prefetch`) overlaps
+disk I/O with compute by fetching upcoming experts on background loader
+threads instead of blocking the forward pass on each fetch; a two-priority
+queue lets on-demand fetches preempt speculative ones, and stale
+speculative loads are cancelled by epoch when a new generation step
+begins. Separately, multi-token prefill for a streamed-MoE model collapses
+per-token expert fetches into a single per-layer union of unique experts,
+fetched in budget-sized chunks — under a budget too small to hold the
+full union, this measurably reduces fetch count (5 union fetches vs. 8
+per-token fetches in the project's own test fixture). Batch-union engages
+only for streamed MoE layers on multi-token prefill; resident models and
+all single-token decode take the byte-for-byte unchanged path. Both
+optimizations are advisory: streamed output remains byte-identical to
+resident output in every prefetch mode and with batch-union active, across
+GGUF and SafeTensors (`tests/streaming_prefetch.rs`,
+`tests/streaming_bit_identity.rs`, `tests/streaming_safetensors.rs`) — a
+failed or cancelled prefetch never affects output, only timing.
 
 ### Model Information
 
