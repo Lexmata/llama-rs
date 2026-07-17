@@ -1176,6 +1176,167 @@ mod tests {
         }
     }
 
+    /// Proves batch-union issues fewer `ExpertStore` fetches than per-token
+    /// streaming over the SAME inputs (Task 9b). The model-level attempt at
+    /// this (`tests/streaming_prefetch.rs::batch_union_reduces_fetch_count`)
+    /// could not discriminate: the tiny GGUF fixture has a stable top-2 per
+    /// layer across all positions, so every token routes to the same
+    /// experts and there's nothing for a per-token path to thrash on. Here
+    /// we control routing directly: 4 tokens, top-2 = {shared expert 0,
+    /// token-specific expert}, over an 8-expert fixture (`test_fixture_n(8)`,
+    /// hidden=4/ffn=8/F32 -> 384 disk bytes/expert) with `budget_bytes:
+    /// Some(400)` (holds exactly ONE resident expert).
+    ///
+    /// Per-token path: each `forward` call fetches its token's 2-expert
+    /// selection in one `get_many`. Since only 1 expert fits resident,
+    /// expert 0 (shared by every token) is evicted after each token and
+    /// re-fetched (a miss) by the next token's call: 4 tokens x 2 ids = 8
+    /// misses total.
+    ///
+    /// Union path: `forward_batch` computes the deduped union {0,1,2,3,4}
+    /// (5 ids) up front and fetches it in budget-sized chunks (one expert
+    /// per chunk here). Each id appears exactly once in the union, so it is
+    /// fetched exactly once — applied to every token that routes to it while
+    /// resident, then dropped before the next chunk: 5 misses total.
+    ///
+    /// 5 < 8: union strictly reduces fetch count under budget pressure that
+    /// forces the per-token path to re-fetch a shared expert repeatedly.
+    #[test]
+    fn forward_batch_streamed_union_reduces_fetch_count_vs_per_token() {
+        use crate::model::streaming::{
+            store::test_fixture_n, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+        };
+        use std::sync::Arc;
+
+        const N_EXPERTS: usize = 8;
+        const N_TOKENS: usize = 4;
+
+        let (_dir, f, specs) = test_fixture_n(N_EXPERTS);
+        let backend = crate::backend::cpu::CpuBackend::new();
+
+        let config = MoeConfig {
+            num_experts: N_EXPERTS,
+            num_experts_per_token: 2,
+            expert_hidden_dim: 8,
+            num_shared_experts: 0,
+            aux_loss_coef: 0.0,
+            normalize_router_logits: false,
+            renormalize_topk: true,
+        };
+
+        // Router weights (expert-major, [hidden=4, num_experts=8]): expert 0
+        // scores 100 against ANY one-hot token (shared "always top-2"
+        // expert); expert (i+1) scores 1000 against token i only, 0 against
+        // the rest (token-specific expert). Experts 5..7 are never routed.
+        // Top-2 per token i is therefore unambiguously {i+1, 0}.
+        let hidden = 4usize;
+        let mut router_w = vec![0f32; hidden * N_EXPERTS];
+        for d in 0..hidden {
+            router_w[0 * hidden + d] = 10.0; // expert 0: shared
+        }
+        for i in 0..N_TOKENS {
+            router_w[(i + 1) * hidden + i] = 100.0; // expert i+1: token-i-only
+        }
+        let router = MoeRouter::from_weight(
+            Tensor::from_f32(&router_w, vec![hidden, N_EXPERTS]).unwrap(),
+            2,
+            false,
+            true,
+        );
+
+        // Token i's hidden state: one-hot in dimension i, value 10.
+        let h: Vec<Tensor> = (0..N_TOKENS)
+            .map(|i| {
+                let mut v = vec![0f32; hidden];
+                v[i] = 10.0;
+                Tensor::from_f32(&v, vec![hidden]).unwrap()
+            })
+            .collect();
+
+        // Non-vacuity guard: routing must actually be diverse (this is the
+        // property the GGUF-fixture attempt lacked). Assert the per-token
+        // routed id sets are NOT all identical.
+        let routed_sets: Vec<std::collections::BTreeSet<usize>> = h
+            .iter()
+            .map(|x| {
+                let sel = router.route(x).unwrap();
+                sel.indices[0].iter().copied().collect()
+            })
+            .collect();
+        assert!(
+            routed_sets.windows(2).any(|w| w[0] != w[1]),
+            "routing must be diverse across tokens, got {routed_sets:?}"
+        );
+        // And each set really is {0, i+1}, confirming the intended overlap
+        // (shared expert 0) plus per-token uniqueness (expert i+1).
+        for (i, set) in routed_sets.iter().enumerate() {
+            let expected: std::collections::BTreeSet<usize> = [0, i + 1].into_iter().collect();
+            assert_eq!(*set, expected, "token {i} routed set");
+        }
+
+        let build_layer = |store: Arc<ExpertStore>| {
+            let mut layer = MoeLayer::new(hidden, config.clone());
+            layer.router = MoeRouter::from_weight(
+                Tensor::from_f32(&router_w, vec![hidden, N_EXPERTS]).unwrap(),
+                2,
+                false,
+                true,
+            );
+            layer.experts = ExpertBank::Streamed {
+                store,
+                layer_idx: 0,
+                num_experts: N_EXPERTS,
+            };
+            layer
+        };
+
+        // Measurement A: per-token, fresh store.
+        let store_a = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(400),
+                ..Default::default()
+            },
+        ));
+        store_a.register_layer(0, specs.clone());
+        let layer_a = build_layer(Arc::clone(&store_a));
+        let per_token: Vec<Tensor> = h.iter().map(|x| layer_a.forward(x, &backend).unwrap()).collect();
+        let misses_per_token = store_a.stats().misses;
+
+        // Measurement B: union, fresh store (identical config, new counters).
+        let store_b = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(400),
+                ..Default::default()
+            },
+        ));
+        store_b.register_layer(0, specs.clone());
+        let layer_b = build_layer(Arc::clone(&store_b));
+        let refs: Vec<&Tensor> = h.iter().collect();
+        let batched = layer_b.forward_batch(&refs, &backend).unwrap();
+        let misses_union = store_b.stats().misses;
+
+        // Guard the comparison's own validity: outputs must be byte-identical
+        // (already proven elsewhere as the cross-chunk oracle) — if they
+        // diverged, a fetch-count comparison between the two paths would be
+        // meaningless.
+        assert_eq!(batched.len(), N_TOKENS);
+        for (b, p) in batched.iter().zip(per_token.iter()) {
+            assert_eq!(b.data(), p.data(), "union output must equal per-token exactly");
+        }
+
+        assert!(
+            misses_union < misses_per_token,
+            "expected union to issue strictly fewer fetches than per-token; \
+             misses_per_token={misses_per_token} misses_union={misses_union}"
+        );
+    }
+
     fn test_moe_layer_fixture() -> MoeLayer {
         let config = MoeConfig {
             num_experts: 2,
