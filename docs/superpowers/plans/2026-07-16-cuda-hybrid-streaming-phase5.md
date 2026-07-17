@@ -1154,6 +1154,31 @@ If the probe shows pinned-host alloc / async H2D are not reachable in cudarc 0.1
 
 No code change beyond the doc note. Part A stands as the shipping path.
 
+**Capability probe result (2026-07-17, cudarc 0.19.7, `cuda-12050`+`f16`):** all
+three primitives are present and ergonomic in `driver::safe`:
+(a) `CudaContext::new_stream()` → non-default `Arc<CudaStream>`;
+(b) `CudaContext::alloc_pinned::<T>()` → `PinnedHostSlice<T>` with safe
+`as_mut_slice`/`as_slice` accessors that self-synchronize on the slot's own
+last-use event; (c) `CudaStream::clone_htod`/`memcpy_htod` always dispatch
+`memcpy_htod_async` on the calling stream, and every `CudaSlice` carries its
+own `read`/`write` `CudaEvent`s that `device_ptr`/`device_ptr_mut`/
+`LaunchArgs::arg` automatically check and `stream.wait()` on for cross-stream
+accesses once the context has entered multi-stream mode (`new_stream()`
+flips this on permanently, context-wide). **Decision: Step 2A** — the
+compute stream's next kernel launch reading a scratch expert slice
+automatically waits for the copy stream's upload with no manual
+`event.record`/`stream.wait` bookkeeping, which is why this was judged
+correct-by-construction rather than hand-rolled. Implemented as
+`StagingRing` in `src/backend/cuda/vram_uploader.rs` (3 slots × 128 MiB) plus
+`upload_expert_weight_via_ring` in `src/backend/cuda/dequant_weights.rs`,
+wired into `GpuExpertUploader::with_ring` and
+`DeepSeekGpuInference::from_model` (`src/backend/cuda/deepseek_gpu.rs`).
+Scope is narrowed to the quantized `CudaSlice<u8>` upload path (the common
+case for real GGUF MoE experts, and a same-element-type copy needing no
+host-side dequant step); f32 experts, unsupported quant types, and
+oversized tensors (> one ring slot) fall back to the synchronous Task 5
+path unchanged, which remains correct and complete on its own.
+
 - [ ] **Step 3: Verify CUDA compile**
 
 Run: `cargo check --features cuda`

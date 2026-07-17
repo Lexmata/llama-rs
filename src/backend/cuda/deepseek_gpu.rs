@@ -23,7 +23,7 @@ use crate::model::streaming::{ExpertStore, VramExpertCache};
 use super::dequant_weights::{GpuWeightStore, upload_deepseek_weights};
 use super::gpu_only::{add_gpu, linear_gpu, mul_gpu, norm_gpu, silu_gpu};
 use super::kernels::CudaKernels;
-use super::vram_uploader::ExpertVramNames;
+use super::vram_uploader::{ExpertVramNames, StagingRing};
 
 struct LayerMeta {
     has_q_lora: bool,
@@ -45,6 +45,12 @@ pub struct DeepSeekGpuInference {
     expert_store: Option<Arc<ExpertStore>>,
     /// VRAM expert cache (spec §3). Inert when `expert_store` is `None`.
     vram_cache: VramExpertCache<ExpertVramNames>,
+    /// Async staging ring (Task 6): overlaps VRAM expert uploads with GPU
+    /// compute via a dedicated copy stream. `Some` only when `expert_store`
+    /// is `Some` (streaming enabled) — inert (and unallocated) otherwise.
+    /// Falls back to the synchronous upload path transparently on any
+    /// per-tensor ineligibility (see `vram_uploader.rs` module doc).
+    upload_ring: Option<StagingRing>,
     max_seq: usize,
     pos: usize,
 
@@ -149,6 +155,28 @@ impl DeepSeekGpuInference {
         let vram_pin_budget = vram_budget_bytes / 4;
         let vram_cache = VramExpertCache::new(vram_budget_bytes, vram_pin_budget);
 
+        // Async staging ring (Task 6): only when streaming is enabled — 3
+        // slots x 128 MiB (384 MiB constant footprint, independent of the
+        // VRAM cache's own budget). A ring construction failure (e.g. pinned
+        // host memory exhausted) is non-fatal: streaming still works, just
+        // synchronously (Task 5's correctness path), so this only logs and
+        // falls back rather than propagating an error.
+        let upload_ring = if expert_store.is_some() {
+            const RING_SLOTS: usize = 3;
+            const RING_SLOT_BYTES: usize = 128 * 1024 * 1024;
+            match StagingRing::new(&ctx, RING_SLOTS, RING_SLOT_BYTES) {
+                Ok(ring) => Some(ring),
+                Err(e) => {
+                    eprintln!(
+                        "Async VRAM upload ring unavailable ({e}); falling back to synchronous expert uploads"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let this = Self {
             cfg: cfg.clone(),
             layer_meta,
@@ -157,6 +185,7 @@ impl DeepSeekGpuInference {
             weights,
             expert_store,
             vram_cache,
+            upload_ring,
             max_seq,
             pos: 0,
             k_caches,
@@ -454,8 +483,15 @@ impl DeepSeekGpuInference {
                         for ((&e, &we), c) in idx.iter().zip(w.iter()).zip(cached.iter()) {
                             let key = (layer_idx, e);
                             let handle = {
-                                let mut uploader =
-                                    super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+                                let mut uploader = match self.upload_ring.as_mut() {
+                                    Some(ring) => super::vram_uploader::GpuExpertUploader::with_ring(
+                                        &mut self.weights,
+                                        ring,
+                                    ),
+                                    None => super::vram_uploader::GpuExpertUploader::new(
+                                        &mut self.weights,
+                                    ),
+                                };
                                 self.vram_cache
                                     .get_or_upload(key, c.as_ref(), &mut uploader)
                                     .map_err(|e| BackendError::OperationFailed(format!("vram cache: {e}")))?
