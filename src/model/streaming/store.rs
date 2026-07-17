@@ -716,7 +716,7 @@ impl ExpertStoreInner {
         let Some(spec) = specs.get(e) else {
             return false;
         };
-        let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+        let disk_bytes = spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
 
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -785,7 +785,7 @@ impl ExpertStoreInner {
                 return false;
             }
         };
-        let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+        let disk_bytes = spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
 
         // Re-lock, re-verify the decision still holds, then install.
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -893,7 +893,7 @@ impl ExpertStoreInner {
             } else {
                 specs
                     .get(id)
-                    .map(|s| (s.gate.len + s.up.len + s.down.len) as u64)
+                    .map(|s| s.gate.len.saturating_add(s.up.len).saturating_add(s.down.len) as u64)
                     .unwrap_or(0)
             };
             if !cur.is_empty() && cur_bytes.saturating_add(sz) > headroom {
@@ -1230,7 +1230,7 @@ impl ExpertStoreInner {
             // only be conservative. Skip (don't fetch) an expert that can't
             // possibly fit rather than reading hundreds of GB off disk only
             // to discard it.
-            let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+            let disk_bytes = spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
             if total_pinned + disk_bytes > budget {
                 continue;
             }
@@ -1319,7 +1319,7 @@ impl ExpertStoreInner {
                 // expert counts as a miss (see StoreStats doc comment).
                 let spec = &specs[e];
                 cache.stats.misses += 1;
-                cache.stats.bytes_read += (spec.gate.len + spec.up.len + spec.down.len) as u64;
+                cache.stats.bytes_read += spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
                 if self.learning_active {
                     *cache.heats.entry(key).or_insert(0.0) += 1.0;
                 }
@@ -1476,7 +1476,7 @@ impl ExpertStoreInner {
                     // on-disk lengths here; `resident_bytes`/eviction still
                     // track the (possibly quantized) `entry.bytes`.
                     let (_, e) = key;
-                    let disk_bytes = specs[e].gate.len + specs[e].up.len + specs[e].down.len;
+                    let disk_bytes = specs[e].gate.len.saturating_add(specs[e].up.len).saturating_add(specs[e].down.len);
                     cache.stats.bytes_read += disk_bytes as u64;
                     cache.stats.resident_bytes += entry.bytes as u64;
                     if self.learning_active {
@@ -1662,7 +1662,7 @@ impl ExpertStoreInner {
                 return;
             }
         };
-        let disk_bytes = (spec.gate.len + spec.up.len + spec.down.len) as u64;
+        let disk_bytes = spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
 
         // Re-lock, re-verify (a demand fetch or another prefetch may have
         // raced this key resident/pinned meanwhile), then install.
