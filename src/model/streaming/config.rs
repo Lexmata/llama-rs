@@ -72,9 +72,11 @@ pub struct StreamingConfig {
     /// behavior (no background loader pool).
     pub prefetch: PrefetchMode,
     /// VRAM cap for the CUDA hybrid expert cache (`--streaming-vram-budget`),
-    /// in bytes. `None` = let the DeepSeek GPU path use its default (free
-    /// VRAM after the resident dense core). Ignored entirely on non-CUDA
-    /// builds and on the CPU streaming path.
+    /// in bytes. `None` = let the DeepSeek GPU path use its default, a fixed
+    /// 12 GiB cap (device-aware free-VRAM sizing is not yet implemented; on
+    /// GPUs with <24 GB VRAM this default can over-commit — pass an explicit
+    /// value on smaller cards). Ignored entirely on non-CUDA builds and on
+    /// the CPU streaming path.
     pub vram_budget: Option<u64>,
 }
 

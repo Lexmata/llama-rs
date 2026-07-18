@@ -149,6 +149,14 @@ impl DeepSeekGpuInference {
         // resident dense core + KV + workspace). A precise free-VRAM query is
         // added in Task 6 once the capability probe confirms cudarc's exact
         // memory-info API. An explicit `--streaming-vram-budget` always wins.
+        //
+        // WARNING: this is a fixed cap, not device-aware. On CUDA GPUs with
+        // <24 GB VRAM, 12 GiB (plus the `vram_budget / 4` pinned sub-tier
+        // below, which the degradation path does NOT reclaim once entries
+        // are pinned — see `VramExpertCache::mark_hot`) can over-commit the
+        // card alongside the resident dense core + KV + workspace. Users on
+        // smaller cards should pass an explicit `--streaming-vram-budget`
+        // rather than relying on this default.
         const DEFAULT_VRAM_BUDGET: u64 = 12 * 1024 * 1024 * 1024;
         let vram_budget_bytes = vram_budget.unwrap_or(DEFAULT_VRAM_BUDGET);
         // Pin sub-tier gets up to a quarter of the VRAM budget for hot experts.
