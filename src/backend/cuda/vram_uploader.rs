@@ -149,12 +149,6 @@ impl StagingRing {
         self.slot_bytes
     }
 
-    /// The dedicated copy stream uploads run on, distinct from the compute
-    /// (default) stream.
-    pub fn copy_stream(&self) -> &Arc<CudaStream> {
-        &self.copy_stream
-    }
-
     /// Copies `bytes` (must fit in one slot) into the next pinned staging
     /// slot and launches an async H2D on the copy stream, returning the
     /// resulting device buffer. Round-robins across `slots`.

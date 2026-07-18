@@ -57,7 +57,7 @@ pub(crate) mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
 #[cfg(feature = "cuda")]
-pub mod vram_uploader;
+pub(crate) mod vram_uploader;
 
 use crate::backend::{Backend, BackendError, BackendResult};
 use crate::tensor::{DType, Tensor};

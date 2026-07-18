@@ -16,9 +16,14 @@ pub(crate) use prefetch::{LoaderPool, Priority, PrefetchRequest};
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;
-pub use vram_cache::{
-    upload_projections_transactional, DeviceUploader, ProjectionSink, VramCacheStats,
-    VramExpertCache,
+pub use vram_cache::VramCacheStats;
+// Only consumed by the CUDA backend (`backend::cuda::{deepseek_gpu,
+// vram_uploader}`); the underlying items are still exercised directly by
+// `vram_cache`'s own `#[cfg(test)]` unit tests (incl. the CPU-testable
+// `mark_hot` test) via `super::*`, which does not go through this re-export.
+#[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
+pub(crate) use vram_cache::{
+    upload_projections_transactional, DeviceUploader, ProjectionSink, VramExpertCache,
 };
 
 /// Resolve the three expert tensors for a MoE layer as lazy `TensorSpec`s,
