@@ -65,7 +65,9 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 
-use crate::model::streaming::{CachedExpert, DeviceUploader};
+use crate::model::streaming::{
+    upload_projections_transactional, CachedExpert, DeviceUploader, ProjectionSink,
+};
 
 use super::dequant_weights::{
     upload_expert_weight_to_store, upload_expert_weight_via_ring, GpuWeightStore,
@@ -269,31 +271,48 @@ impl<'a> GpuExpertUploader<'a> {
     }
 }
 
+/// `GpuExpertUploader`'s `ProjectionSink` impl: `put` is exactly the old
+/// `upload_one` (ring-or-synchronous upload of one tensor under one scratch
+/// name); `remove` deletes the scratch slot from the store. This is the same
+/// device-side behavior the pre-extraction inline code had — only the
+/// gate→up→down rollback *sequencing* moved into the shared
+/// `upload_projections_transactional` helper (unit-tested on the CPU in
+/// `model::streaming::vram_cache`), not the upload/remove mechanics
+/// themselves.
+impl ProjectionSink<crate::tensor::Tensor> for GpuExpertUploader<'_> {
+    fn put(&mut self, name: &str, tensor: &crate::tensor::Tensor) -> Result<(), String> {
+        self.upload_one(name, tensor)
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.store.remove(name);
+    }
+}
+
 impl DeviceUploader for GpuExpertUploader<'_> {
     type Handle = ExpertVramNames;
 
     /// Transactional: on any failure, removes whatever scratch slots this
     /// call already uploaded before returning `Err`, leaving the store
     /// exactly as it was before the call (no partially-uploaded expert left
-    /// resident+untracked, no `total_bytes` drift on retry).
+    /// resident+untracked, no `total_bytes` drift on retry). The rollback
+    /// *sequencing* is `upload_projections_transactional` (device-agnostic,
+    /// CPU-unit-tested); this method only supplies the real names/tensors
+    /// and re-wraps the error with the `(layer, expert)` key, matching the
+    /// pre-extraction error text.
     fn upload(
         &mut self,
         key: (usize, usize),
         expert: &CachedExpert,
     ) -> Result<ExpertVramNames, String> {
         let names = Self::names(key);
-        if let Err(e) = self.upload_one(&names.gate, &expert.expert.gate_proj) {
-            return Err(format!("vram upload gate {key:?}: {e}"));
-        }
-        if let Err(e) = self.upload_one(&names.up, &expert.expert.up_proj) {
-            self.store.remove(&names.gate);
-            return Err(format!("vram upload up {key:?}: {e}"));
-        }
-        if let Err(e) = self.upload_one(&names.down, &expert.expert.down_proj) {
-            self.store.remove(&names.gate);
-            self.store.remove(&names.up);
-            return Err(format!("vram upload down {key:?}: {e}"));
-        }
+        upload_projections_transactional(
+            self,
+            (&names.gate, &expert.expert.gate_proj),
+            (&names.up, &expert.expert.up_proj),
+            (&names.down, &expert.expert.down_proj),
+        )
+        .map_err(|e| format!("vram upload {e} {key:?}"))?;
         Ok(names)
     }
 

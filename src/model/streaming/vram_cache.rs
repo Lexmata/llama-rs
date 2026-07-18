@@ -205,6 +205,56 @@ impl<H: Clone> VramExpertCache<H> {
     }
 }
 
+/// Device-agnostic seam for "upload one named projection" / "remove a
+/// previously-uploaded named projection", so the gate→up→down transactional
+/// rollback sequencing in [`upload_projections_transactional`] can be
+/// unit-tested on the CPU with a mock. The real CUDA sink
+/// (`backend::cuda::vram_uploader::GpuExpertUploader`) can't be driven to
+/// fail on one specific projection deterministically, so this trait is the
+/// only way to exercise the rollback logic without a GPU.
+///
+/// Generic over the payload type `P` (the real sink's `P` is `crate::tensor::
+/// Tensor`; the CPU mock test uses a payload-free `()`), so this module keeps
+/// zero dependency on any backend-specific tensor or handle type.
+pub trait ProjectionSink<P: ?Sized> {
+    /// Upload `name` with `payload`. `Err` means nothing was left resident
+    /// under `name`.
+    fn put(&mut self, name: &str, payload: &P) -> Result<(), String>;
+    /// Remove a previously-`put` name. `upload_projections_transactional`
+    /// only ever calls this for names it knows `put` already succeeded on,
+    /// but implementations should still make it a no-op on an unknown name
+    /// (mirrors `GpuWeightStore::remove`) so it stays safe to call generally.
+    fn remove(&mut self, name: &str);
+}
+
+/// Upload `gate`/`up`/`down` (each a `(name, payload)` pair) via `sink`, in
+/// that order. On any failure, removes (via `sink.remove`) whatever
+/// projections this call already `put` before returning `Err`, so the sink
+/// is left exactly as it was before the call — the transactional guarantee
+/// `GpuExpertUploader`'s `DeviceUploader::upload` documents (no
+/// partially-uploaded expert left resident+untracked, no `total_bytes` drift
+/// on retry).
+pub fn upload_projections_transactional<S: ProjectionSink<P>, P: ?Sized>(
+    sink: &mut S,
+    gate: (&str, &P),
+    up: (&str, &P),
+    down: (&str, &P),
+) -> Result<(), String> {
+    if let Err(e) = sink.put(gate.0, gate.1) {
+        return Err(format!("gate: {e}"));
+    }
+    if let Err(e) = sink.put(up.0, up.1) {
+        sink.remove(gate.0);
+        return Err(format!("up: {e}"));
+    }
+    if let Err(e) = sink.put(down.0, down.1) {
+        sink.remove(gate.0);
+        sink.remove(up.0);
+        return Err(format!("down: {e}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +452,111 @@ mod tests {
         // handle for retried upload is the 3rd successful upload issued
         // (handles: 0->e0, 1->e1, 2->e2-retry).
         assert_eq!(h, 2);
+    }
+
+    /// Mock `ProjectionSink`: tracks which names are currently "live" (put
+    /// but not yet removed), and can be told to fail its Nth `put` call
+    /// (1-indexed: 1 = gate, 2 = up, 3 = down, 0/other = never fails).
+    #[derive(Default)]
+    struct MockSink {
+        live: HashSet<String>,
+        put_calls: usize,
+        fail_on_call: usize,
+    }
+
+    impl ProjectionSink<()> for MockSink {
+        fn put(&mut self, name: &str, _payload: &()) -> Result<(), String> {
+            self.put_calls += 1;
+            if self.put_calls == self.fail_on_call {
+                return Err(format!("injected failure on put #{}", self.put_calls));
+            }
+            self.live.insert(name.to_string());
+            Ok(())
+        }
+        fn remove(&mut self, name: &str) {
+            self.live.remove(name);
+        }
+    }
+
+    #[test]
+    fn transactional_upload_full_success_leaves_all_three_live() {
+        let mut sink = MockSink::default();
+        upload_projections_transactional(&mut sink, ("gate", &()), ("up", &()), ("down", &()))
+            .unwrap();
+        assert_eq!(
+            sink.live,
+            HashSet::from(["gate".to_string(), "up".to_string(), "down".to_string()]),
+            "happy path: all three projections left resident"
+        );
+    }
+
+    #[test]
+    fn transactional_upload_gate_failure_leaves_nothing_live() {
+        let mut sink = MockSink {
+            fail_on_call: 1, // fail the gate put
+            ..Default::default()
+        };
+        let err = upload_projections_transactional(
+            &mut sink,
+            ("gate", &()),
+            ("up", &()),
+            ("down", &()),
+        )
+        .unwrap_err();
+        assert!(err.contains("gate"), "error should identify the failing stage: {err}");
+        assert!(
+            sink.live.is_empty(),
+            "a gate-only failure must leave nothing live (nothing ever succeeded): {:?}",
+            sink.live
+        );
+    }
+
+    #[test]
+    fn transactional_upload_up_failure_rolls_back_gate() {
+        let mut sink = MockSink {
+            fail_on_call: 2, // gate succeeds, up fails
+            ..Default::default()
+        };
+        let err = upload_projections_transactional(
+            &mut sink,
+            ("gate", &()),
+            ("up", &()),
+            ("down", &()),
+        )
+        .unwrap_err();
+        assert!(err.contains("up"), "error should identify the failing stage: {err}");
+        assert!(
+            !sink.live.contains("gate"),
+            "an up-projection failure must roll back the already-uploaded gate: {:?}",
+            sink.live
+        );
+        assert!(
+            !sink.live.contains("up"),
+            "the failed up-projection itself must not be left live: {:?}",
+            sink.live
+        );
+        assert!(sink.live.is_empty(), "store must be left exactly as before the call");
+    }
+
+    #[test]
+    fn transactional_upload_down_failure_rolls_back_gate_and_up() {
+        let mut sink = MockSink {
+            fail_on_call: 3, // gate + up succeed, down fails
+            ..Default::default()
+        };
+        let err = upload_projections_transactional(
+            &mut sink,
+            ("gate", &()),
+            ("up", &()),
+            ("down", &()),
+        )
+        .unwrap_err();
+        assert!(err.contains("down"), "error should identify the failing stage: {err}");
+        assert!(
+            sink.live.is_empty(),
+            "a down-projection failure must roll back both gate and up, \
+             leaving the store exactly as before the call: {:?}",
+            sink.live
+        );
     }
 }
