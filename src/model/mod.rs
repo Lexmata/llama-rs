@@ -453,6 +453,18 @@ pub trait Model: Send + Sync {
     fn max_seq_len(&self) -> usize {
         self.config().max_seq_len
     }
+
+    /// VRAM expert-cache counters (spec §3) for streamed GPU MoE backends.
+    /// Default `None`; `backend::GpuModelWrapper` overrides this by
+    /// delegating to the wrapped `GpuInference::vram_cache_stats`, which in
+    /// turn is only non-`None` for the CUDA DeepSeek fused path
+    /// (`backend::cuda::deepseek_gpu::DeepSeekGpuInference`). Exposed so
+    /// integration tests (and future diagnostics) can confirm a streamed
+    /// run actually exercised the VRAM cache rather than silently falling
+    /// back to a resident path.
+    fn vram_cache_stats(&self) -> Option<streaming::VramCacheStats> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -463,7 +463,7 @@ fn streamed_gpu_matches_resident_gpu() {
     .generate(prompt, 16)
     .unwrap();
 
-    let streamed = llama_rs::Engine::load(llama_rs::EngineConfig {
+    let streamed_engine = llama_rs::Engine::load(llama_rs::EngineConfig {
         model_path: path,
         temperature: 0.0,
         max_tokens: 16,
@@ -479,15 +479,31 @@ fn streamed_gpu_matches_resident_gpu() {
         }),
         ..Default::default()
     })
-    .unwrap()
-    .generate(prompt, 16)
     .unwrap();
+    let streamed = streamed_engine.generate(prompt, 16).unwrap();
 
     eprintln!("resident: {resident:?}");
     eprintln!("streamed: {streamed:?}");
     assert_eq!(
         resident, streamed,
         "streamed-GPU output must match resident-GPU output"
+    );
+
+    // Guard against a silent fallback to the resident path: if streaming had
+    // quietly not engaged, `resident == streamed` would hold vacuously (both
+    // runs would be resident). Require the VRAM cache to show real traffic —
+    // at least one miss+upload — so the equality above actually exercised
+    // the streamed code path.
+    let stats = streamed_engine
+        .vram_cache_stats()
+        .expect("streamed engine must be the CUDA DeepSeek fused path and report VRAM cache stats");
+    assert!(
+        stats.uploads > 0,
+        "streamed run uploaded 0 experts to VRAM — streaming likely fell back to resident: {stats:?}"
+    );
+    assert!(
+        stats.misses > 0,
+        "streamed run recorded 0 VRAM cache misses — streaming likely fell back to resident: {stats:?}"
     );
 }
 
@@ -528,4 +544,17 @@ fn vram_eviction_under_tight_budget() {
         .expect("generation must not crash under eviction pressure");
     eprintln!("generated: {out:?}");
     assert!(!out.trim().is_empty(), "expected non-empty completion");
+
+    // The non-empty output above would also pass with a budget loose enough
+    // that zero evictions ever happened (i.e. the "tight budget" didn't
+    // actually bind). Require the VRAM cache to show real eviction pressure,
+    // so this test discriminates a working LRU tier from a no-op one.
+    let stats = engine
+        .vram_cache_stats()
+        .expect("engine must be the CUDA DeepSeek fused path and report VRAM cache stats");
+    eprintln!("vram cache stats: {stats:?}");
+    assert!(
+        stats.evictions > 0,
+        "expected the 512 MiB budget to force at least one VRAM eviction: {stats:?}"
+    );
 }

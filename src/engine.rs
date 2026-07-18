@@ -1215,6 +1215,18 @@ impl Engine {
         &self.backend
     }
 
+    /// VRAM expert-cache counters (spec §3) if this engine is running the
+    /// CUDA DeepSeek fused streaming path (`GpuModelWrapper<DeepSeekGpuInference>`);
+    /// `None` for every other model/backend combination. Delegates through
+    /// `Model::vram_cache_stats` (default `None`, overridden by
+    /// `GpuModelWrapper`), so no downcasting is needed here. Lets callers —
+    /// notably the GPU integration tests — confirm a streamed run actually
+    /// exercised the VRAM cache (uploads/evictions > 0) rather than silently
+    /// falling back to a resident path.
+    pub fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        self.model.vram_cache_stats()
+    }
+
     /// Whether to add a BOS token when encoding prompts.
     pub fn add_bos(&self) -> bool {
         self.add_bos

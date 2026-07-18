@@ -220,6 +220,15 @@ impl DeepSeekGpuInference {
         Ok(this)
     }
 
+    /// VRAM expert cache counters (spec §3), for callers that want to
+    /// confirm the streamed GPU path actually uploaded/evicted experts
+    /// (rather than silently running some other path). Always reflects the
+    /// cache's current state, even when streaming is disabled (in which
+    /// case it stays all-zero since `get_or_upload` is never called).
+    pub fn vram_cache_stats(&self) -> crate::model::streaming::VramCacheStats {
+        self.vram_cache.stats()
+    }
+
     fn process_token(&mut self, token_id: u32, need_logits: bool) -> BackendResult<Vec<f32>> {
         if self.pos >= self.max_seq {
             return Err(BackendError::OperationFailed(format!(
@@ -652,5 +661,9 @@ impl GpuInference for DeepSeekGpuInference {
 
     fn position(&self) -> usize {
         self.pos
+    }
+
+    fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        Some(self.vram_cache_stats())
     }
 }
