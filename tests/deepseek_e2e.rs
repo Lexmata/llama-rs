@@ -431,3 +431,101 @@ fn test_deepseek_gguf_cpu_gpu_parity() {
     let gpu = run(true);
     assert_eq!(cpu, gpu, "CPU and GPU greedy decodes diverged");
 }
+
+/// Streamed-GPU output must equal resident-GPU output for the same DeepSeek
+/// V2-Lite model and prompt. Correctness bar is streamed-GPU == resident-GPU
+/// (NOT GPU == CPU; GPU is not bit-identical to CPU, per the parity tests
+/// above). Greedy decode (temperature 0.0) is deterministic, so identical
+/// output strings imply matching per-step logits/argmax across the two GPU
+/// weight-residency paths (experts pre-uploaded vs. streamed with a
+/// generous VRAM budget that avoids eviction). RUN ON THE 4090.
+#[cfg(feature = "cuda")]
+#[test]
+fn streamed_gpu_matches_resident_gpu() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = model_path() else {
+        return;
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let prompt = "The capital of France is";
+
+    let resident = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path.clone(),
+        temperature: 0.0,
+        max_tokens: 16,
+        max_context_len: Some(256),
+        use_gpu: true,
+        streaming: None,
+        ..Default::default()
+    })
+    .unwrap()
+    .generate(prompt, 16)
+    .unwrap();
+
+    let streamed = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: 16,
+        max_context_len: Some(256),
+        use_gpu: true,
+        streaming: Some(llama_rs::model::streaming::StreamingConfig {
+            enabled: true,
+            budget_bytes: Some(8 * GIB),
+            // Generous: no eviction, so this isolates the
+            // weight-residency-path difference only.
+            vram_budget: Some(20 * GIB),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap()
+    .generate(prompt, 16)
+    .unwrap();
+
+    eprintln!("resident: {resident:?}");
+    eprintln!("streamed: {streamed:?}");
+    assert_eq!(
+        resident, streamed,
+        "streamed-GPU output must match resident-GPU output"
+    );
+}
+
+/// Under a pathologically tight `vram_budget`, the VRAM LRU cache must evict
+/// and re-upload experts every layer (spec §3 VRAM tier) without crashing,
+/// and still produce a coherent, non-empty completion (spec §6 graceful
+/// degradation under real memory pressure). RUN ON THE 4090.
+#[cfg(feature = "cuda")]
+#[test]
+fn vram_eviction_under_tight_budget() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = model_path() else {
+        return;
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: 32,
+        max_context_len: Some(256),
+        use_gpu: true,
+        streaming: Some(llama_rs::model::streaming::StreamingConfig {
+            enabled: true,
+            budget_bytes: Some(8 * GIB),
+            // Tight enough to force eviction + re-upload every layer.
+            vram_budget: Some(512 * MIB),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .expect("engine load under tight VRAM budget must not crash");
+
+    let out = engine
+        .generate("Explain gravity in one sentence:", 32)
+        .expect("generation must not crash under eviction pressure");
+    eprintln!("generated: {out:?}");
+    assert!(!out.trim().is_empty(), "expected non-empty completion");
+}
