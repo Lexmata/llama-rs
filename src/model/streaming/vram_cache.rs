@@ -53,6 +53,12 @@ struct VramEntry<H> {
 /// Budget-accounted VRAM expert cache (spec §3). Total footprint
 /// (`resident_bytes + pinned_bytes`) never exceeds `budget_bytes`, matching
 /// the shared-budget invariant `ExpertStore` enforces in `evict_to_budget`.
+///
+/// Only reachable outside this module's own tests via the CUDA backend (see
+/// `mod.rs`'s `#[cfg(feature = "cuda")]` re-export), so a non-CUDA, non-test
+/// build has no external caller — `allow(dead_code)` below is expected, not
+/// a smell.
+#[allow(dead_code)]
 pub struct VramExpertCache<H> {
     budget_bytes: u64,
     pin_budget_bytes: u64,
@@ -66,6 +72,7 @@ pub struct VramExpertCache<H> {
     stats: VramCacheStats,
 }
 
+#[allow(dead_code)]
 impl<H: Clone> VramExpertCache<H> {
     pub fn new(budget_bytes: u64, pin_budget_bytes: u64) -> Self {
         Self {
@@ -200,6 +207,17 @@ impl<H: Clone> VramExpertCache<H> {
     /// routed into the never-evicted pinned tier when it fits under
     /// `pin_budget_bytes`. Idempotent; call once per generation boundary with
     /// a fresh `ExpertStore::heat_snapshot()`-derived list.
+    ///
+    /// Sticky-pin semantics: this call *replaces* `self.hot` wholesale, so it
+    /// only changes which keys route to the pinned tier on a FUTURE miss.
+    /// It does NOT retroactively demote any key already resident in
+    /// `self.pinned` — an entry pinned by an earlier `mark_hot` call stays
+    /// pinned (and therefore un-evictable) for the process lifetime even
+    /// after it drops out of the hot set here. A key that leaves the hot set
+    /// and later misses again (e.g. after an explicit evict) is routed to
+    /// the LRU tier, since it is no longer in `self.hot` — but an
+    /// already-pinned key is never demoted back to LRU by this function. A
+    /// future wave may add explicit demotion for cold pinned entries.
     pub fn mark_hot(&mut self, keys: &[(usize, usize)]) {
         self.hot = keys.iter().copied().collect();
     }
@@ -216,6 +234,7 @@ impl<H: Clone> VramExpertCache<H> {
 /// Generic over the payload type `P` (the real sink's `P` is `crate::tensor::
 /// Tensor`; the CPU mock test uses a payload-free `()`), so this module keeps
 /// zero dependency on any backend-specific tensor or handle type.
+#[allow(dead_code)]
 pub trait ProjectionSink<P: ?Sized> {
     /// Upload `name` with `payload`. `Err` means nothing was left resident
     /// under `name`.
@@ -234,6 +253,7 @@ pub trait ProjectionSink<P: ?Sized> {
 /// `GpuExpertUploader`'s `DeviceUploader::upload` documents (no
 /// partially-uploaded expert left resident+untracked, no `total_bytes` drift
 /// on retry).
+#[allow(dead_code)]
 pub fn upload_projections_transactional<S: ProjectionSink<P>, P: ?Sized>(
     sink: &mut S,
     gate: (&str, &P),
@@ -428,6 +448,43 @@ mod tests {
         assert_eq!(h, h_again, "same live handle on the second access");
         assert_eq!(cache.stats().uploads, 1, "no re-upload of a resident expert");
         assert_eq!(cache.stats().hits, 1);
+    }
+
+    #[test]
+    fn mark_hot_replace_routes_future_miss_of_dropped_key_to_lru() {
+        // Guards the replace-not-union semantics documented on `mark_hot`:
+        // a key present in an EARLIER `mark_hot` call but absent from a
+        // LATER one must route a fresh miss to the LRU tier, not pinned.
+        let experts = real_experts(2);
+        let per = experts[0].bytes as u64;
+        let mut cache: VramExpertCache<u64> = VramExpertCache::new(per * 4, per * 2);
+        let mut up = MockUploader::default();
+
+        // First designation includes both keys as hot.
+        cache.mark_hot(&[(0, 0), (0, 1)]);
+        // Second designation DROPS (0, 1) from the hot set.
+        cache.mark_hot(&[(0, 0)]);
+
+        // A fresh miss on the now-cold key (0, 1) must NOT be pinned.
+        cache.get_or_upload((0, 1), &experts[1], &mut up).unwrap();
+        assert_eq!(
+            cache.stats().pinned_bytes,
+            0,
+            "key dropped from hot set by the later mark_hot must route to LRU on miss"
+        );
+        assert_eq!(
+            cache.stats().resident_bytes,
+            per,
+            "the now-cold key's upload must land in the evictable LRU tier"
+        );
+
+        // The still-hot key (0, 0) is pinned as expected on its own miss.
+        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        assert_eq!(
+            cache.stats().pinned_bytes,
+            per,
+            "the key retained across both mark_hot calls still pins on miss"
+        );
     }
 
     #[test]
