@@ -11,9 +11,16 @@
 //! - (a) non-default stream: `CudaContext::new_stream()` →
 //!   `Arc<CudaStream>` (`driver/safe/core.rs`).
 //! - (b) pinned host allocation: `CudaContext::alloc_pinned::<T>()` →
-//!   `PinnedHostSlice<T>`, with safe `as_mut_slice`/`as_slice` accessors that
-//!   internally synchronize on the slot's own last-use event before handing
-//!   out the reference (so slot reuse cannot race a still-in-flight copy).
+//!   `PinnedHostSlice<T>`. Its safe `as_mut_slice`/`as_slice` accessors
+//!   synchronize on the slot's own internal event, and its `HostSlice` impl
+//!   properly `stream.wait()`s/records that event when the `PinnedHostSlice`
+//!   itself is handed to a stream op — but `StagingRing::upload_bytes` (below)
+//!   converts a slot to a plain `&[u8]` before calling `clone_htod`, which
+//!   instead goes through cudarc's blanket `impl HostSlice for [T]` (a
+//!   no-op `stream_synced_slice`). That path does **not** guard host-side
+//!   slot reuse, so `StagingRing` carries its own explicit per-slot
+//!   `CudaEvent` (`slot_events`) for that hazard — see the `StagingRing`
+//!   doc comment.
 //! - (c) async H2D + cross-stream sync: `CudaStream::memcpy_htod`/
 //!   `clone_htod` always issue `memcpy_htod_async` under the hood on the
 //!   calling stream, and — critically — every `CudaSlice` carries its own
@@ -25,10 +32,11 @@
 //!   (`CudaContext::new_stream()` flips this on for the whole context,
 //!   permanently). This means the compute stream's next kernel launch that
 //!   reads a scratch expert slice uploaded via the copy stream automatically
-//!   waits for that upload to complete — **no manual `event.record`/
-//!   `stream.wait` bookkeeping is needed in this module**; it is handled by
-//!   cudarc itself, which is the load-bearing reason this was judged
-//!   correct-by-construction rather than hand-rolled.
+//!   waits for that upload to complete — no manual bookkeeping is needed for
+//!   this *device-side* compute-vs-copy ordering; it is handled by cudarc
+//!   itself. The *host-side* staging-slot reuse hazard in (b) above is a
+//!   separate concern that cudarc does not cover for this call path, and is
+//!   handled explicitly by `StagingRing::slot_events`.
 //!
 //! Decision: **Step 2A** (async staging ring), implemented below as
 //! [`StagingRing`] and `upload_expert_weight_via_ring` (in
@@ -55,7 +63,7 @@ pub struct ExpertVramNames {
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, PinnedHostSlice};
+use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 
 use crate::model::streaming::{CachedExpert, DeviceUploader};
 
@@ -70,15 +78,27 @@ use super::dequant_weights::{
 /// the cache size — pinning tens of GB on a shared 64 GB desktop is
 /// unswappable and starves the system.
 ///
-/// Slot reuse is round-robin; `PinnedHostSlice::as_mut_slice` synchronizes on
-/// the slot's own last-recorded event before returning a writable reference,
-/// so a slot cannot be overwritten while its previous async H2D is still in
-/// flight — this hazard is handled by cudarc's per-slice event, not by any
-/// bookkeeping in this struct.
+/// Slot reuse is round-robin. **This hazard is NOT handled by cudarc
+/// automatically for this call path**: `upload_bytes` passes `&host_view[..]`
+/// (a plain `&[u8]`) to `clone_htod`, which goes through cudarc's
+/// `impl HostSlice for [T]`, whose `stream_synced_slice` returns
+/// `SyncOnDrop::Sync(None)` — a no-op. `PinnedHostSlice`'s own internal
+/// reuse-guard event is only recorded/synchronized by its `as_mut_slice`/
+/// `as_slice` *when driven through its own record-on-copy helpers*, which
+/// this ring does not use; as written the pinned slot's guard event is never
+/// armed. So each slot's guard against reuse is instead an explicit
+/// `CudaEvent` owned by this struct: recorded on the copy stream right after
+/// each slot's async H2D is enqueued, and `synchronize()`'d (blocking the
+/// host) immediately before that slot is next written. On a slot's first-ever
+/// use its event is unrecorded, so `synchronize()` on it returns immediately.
 pub struct StagingRing {
     copy_stream: Arc<CudaStream>,
     /// Fixed number of pinned-host slots, each `slot_bytes` large.
     slots: Vec<PinnedHostSlice<u8>>,
+    /// One reuse-guard event per slot (`slot_events[i]` guards `slots[i]`).
+    /// Recorded on `copy_stream` after slot `i`'s H2D is enqueued; must be
+    /// `synchronize()`'d before slot `i`'s host buffer is next overwritten.
+    slot_events: Vec<CudaEvent>,
     slot_bytes: usize,
     next: usize,
 }
@@ -94,6 +114,7 @@ impl StagingRing {
     pub fn new(ctx: &Arc<CudaContext>, num_slots: usize, slot_bytes: usize) -> Result<Self, String> {
         let copy_stream = ctx.new_stream().map_err(|e| format!("copy stream: {e}"))?;
         let mut slots = Vec::with_capacity(num_slots);
+        let mut slot_events = Vec::with_capacity(num_slots);
         for _ in 0..num_slots {
             // Safety: the buffer is written in full (up to the copied byte
             // count) before any device read touches it — `upload_bytes`
@@ -101,10 +122,19 @@ impl StagingRing {
             let slot = unsafe { ctx.alloc_pinned::<u8>(slot_bytes) }
                 .map_err(|e| format!("pinned host alloc ({slot_bytes} bytes): {e}"))?;
             slots.push(slot);
+            // CU_EVENT_BLOCKING_SYNC so `synchronize()` actually blocks the
+            // host thread (per cudarc's own doc on `CudaEvent::synchronize`,
+            // an event created without this flag makes `synchronize()` a
+            // no-op that does not wait for the recorded work).
+            let event = ctx
+                .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))
+                .map_err(|e| format!("staging-slot reuse event: {e}"))?;
+            slot_events.push(event);
         }
         Ok(Self {
             copy_stream,
             slots,
+            slot_events,
             slot_bytes,
             next: 0,
         })
@@ -125,11 +155,19 @@ impl StagingRing {
 
     /// Copies `bytes` (must fit in one slot) into the next pinned staging
     /// slot and launches an async H2D on the copy stream, returning the
-    /// resulting device buffer. Round-robins across `slots`; blocks (via the
-    /// slot's own blocking-sync event, inside `as_mut_slice`) only long
-    /// enough to ensure the slot's *previous* copy has completed before this
-    /// call overwrites it — with `num_slots > 1` this still overlaps with
-    /// compute on the other slots.
+    /// resulting device buffer. Round-robins across `slots`.
+    ///
+    /// Slot reuse is guarded explicitly (see the struct doc): before the
+    /// host write, block on slot `idx`'s reuse event so we never overwrite a
+    /// pinned buffer whose previous async H2D is still in flight; after
+    /// enqueuing this call's H2D, record that same event on the copy stream
+    /// so the *next* reuse of slot `idx` waits on it. `clone_htod` takes a
+    /// plain `&[u8]`, which routes through cudarc's blanket `HostSlice`
+    /// impl for slices — that impl's `stream_synced_slice` is a no-op, so
+    /// `PinnedHostSlice`'s own internal event bookkeeping is never engaged
+    /// on this path; hence the manual event below is load-bearing, not
+    /// redundant. With `num_slots > 1` the synchronize below still overlaps
+    /// with compute/copies on the other slots.
     pub fn upload_bytes(&mut self, bytes: &[u8]) -> Result<CudaSlice<u8>, String> {
         if bytes.len() > self.slot_bytes {
             return Err(format!(
@@ -140,19 +178,42 @@ impl StagingRing {
         }
         let idx = self.next;
         self.next = (self.next + 1) % self.slots.len();
+
+        // Block the host until slot `idx`'s previous async H2D (if any) has
+        // completed — unrecorded (first use) or already-complete events
+        // return immediately.
+        self.slot_events[idx]
+            .synchronize()
+            .map_err(|e| format!("staging-slot reuse sync (slot {idx}): {e}"))?;
+
         let slot = &mut self.slots[idx];
         {
+            // `PinnedHostSlice::as_mut_slice` also synchronizes on the
+            // slot's own internal event, but that event is never recorded
+            // anywhere on this call path (we never hand the `PinnedHostSlice`
+            // itself to `HostSlice`-consuming APIs), so it is permanently
+            // unrecorded and this call is an unconditional no-op — the real
+            // guard is `self.slot_events[idx].synchronize()` above.
             let host = slot
                 .as_mut_slice()
-                .map_err(|e| format!("pinned slot sync (slot {idx}): {e}"))?;
+                .map_err(|e| format!("pinned slot view (slot {idx}): {e}"))?;
             host[..bytes.len()].copy_from_slice(bytes);
         }
         let host_view = slot
             .as_slice()
             .map_err(|e| format!("pinned slot view (slot {idx}): {e}"))?;
-        self.copy_stream
+        let device_slice = self
+            .copy_stream
             .clone_htod(&host_view[..bytes.len()])
-            .map_err(|e| format!("async H2D (slot {idx}): {e}"))
+            .map_err(|e| format!("async H2D (slot {idx}): {e}"))?;
+
+        // Arm slot `idx`'s reuse guard: the next call that picks this slot
+        // must wait for this H2D before overwriting the host buffer.
+        self.slot_events[idx]
+            .record(&self.copy_stream)
+            .map_err(|e| format!("staging-slot event record (slot {idx}): {e}"))?;
+
+        Ok(device_slice)
     }
 }
 
