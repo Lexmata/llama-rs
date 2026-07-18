@@ -397,6 +397,14 @@ fn auto_pin_store(store: &Option<Arc<crate::model::streaming::ExpertStore>>) {
     }
 }
 
+/// Whether the build can actually run streaming on the GPU. Streaming's CUDA
+/// hybrid tier (spec §3) is only wired for CUDA builds; other GPU backends
+/// (Metal/DX12/Vulkan) still require resident experts, so `--gpu --streaming`
+/// on those must remain an explicit error rather than silently pre-uploading.
+fn gpu_streaming_supported() -> bool {
+    cfg!(feature = "cuda")
+}
+
 impl Engine {
     /// Load a model and create an inference engine.
     ///
@@ -414,9 +422,12 @@ impl Engine {
         if config.use_gpu
             && let Some(streaming_cfg) = config.streaming.as_ref()
             && streaming_cfg.enabled
+            && !gpu_streaming_supported()
         {
             return Err(EngineError::Other(
-                "streaming is CPU-only in phase 1; drop --streaming or the GPU flag".into(),
+                "GPU streaming requires the `cuda` feature; drop --streaming, \
+                 drop the GPU flag, or rebuild with --features cuda"
+                    .into(),
             ));
         }
 
@@ -1952,14 +1963,20 @@ impl<'a> Iterator for ChatStream<'a> {
 mod tests {
     use super::*;
 
-    /// Streaming is CPU-only in phase 1. `--streaming --gpu` previously
-    /// panicked deep in the load path (a `.expect` in the CUDA DeepSeek
-    /// dequant path, or a mid-generation panic on the generic GPU path)
-    /// instead of failing fast with a config error. This check must run
-    /// before any model file I/O, so a bogus `model_path` is enough to
-    /// prove it fires first.
+    /// GPU streaming requires the `cuda` feature (phase 5). On non-CUDA
+    /// builds, `--streaming --gpu` previously panicked deep in the load path
+    /// (a `.expect` in the CUDA DeepSeek dequant path, or a mid-generation
+    /// panic on the generic GPU path) instead of failing fast with a config
+    /// error. This check must run before any model file I/O, so a bogus
+    /// `model_path` is enough to prove it fires first. Under `--features
+    /// cuda` this combination is now permitted (see phase5_guard_tests), so
+    /// this test only asserts the rejection on the default (no-cuda) build.
     #[test]
     fn streaming_with_gpu_fails_fast_as_config_error() {
+        if cfg!(feature = "cuda") {
+            return;
+        }
+
         let config = EngineConfig {
             model_path: "/nonexistent/path/does-not-exist.gguf".into(),
             use_gpu: true,
@@ -1974,8 +1991,8 @@ mod tests {
         match err {
             EngineError::Other(msg) => {
                 assert!(
-                    msg.contains("CPU-only"),
-                    "expected a CPU-only explanation, got: {msg}"
+                    msg.contains("requires the `cuda` feature"),
+                    "expected a cuda-feature explanation, got: {msg}"
                 );
             }
             other => panic!("expected EngineError::Other, got: {other:?}"),
@@ -2230,5 +2247,15 @@ mod tests {
         };
         let engine = Engine::load(config).expect("tiny MoE safetensors fixture must load");
         assert!(engine.expert_store().is_some());
+    }
+}
+
+#[cfg(test)]
+mod phase5_guard_tests {
+    use super::gpu_streaming_supported;
+
+    #[test]
+    fn gpu_streaming_supported_matches_cuda_feature() {
+        assert_eq!(gpu_streaming_supported(), cfg!(feature = "cuda"));
     }
 }
