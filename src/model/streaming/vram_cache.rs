@@ -137,7 +137,7 @@ impl<H: Clone> VramExpertCache<H> {
                 VramEntry { handle: handle.clone(), bytes, last_used: self.clock },
             );
         }
-        self.evict_to_budget(uploader);
+        self.evict_to_budget(uploader, Some(key));
         Ok(handle)
     }
 
@@ -145,11 +145,28 @@ impl<H: Clone> VramExpertCache<H> {
     /// `resident_bytes + pinned_bytes <= budget_bytes`. Pinned entries are
     /// never scanned, so they are structurally un-evictable (same guarantee
     /// as `store::CacheState::evict_to_budget`).
-    fn evict_to_budget<U: DeviceUploader<Handle = H>>(&mut self, uploader: &mut U) {
+    ///
+    /// `protect` is the key just inserted by the current `get_or_upload` call:
+    /// it is never chosen as a victim, so the fresh upload is always returned
+    /// resident. Without this, an expert whose `bytes > budget_bytes` would be
+    /// its own sole LRU victim — freed immediately, leaving `get_or_upload` to
+    /// return a handle pointing at freed device memory (a dangling handle that
+    /// fails the caller's `swiglu_ffn` lookup every token). The consequence is
+    /// that a single oversized expert temporarily exceeds `budget_bytes` for
+    /// the duration of its own use — which is correct, you must hold it
+    /// resident to compute with it. The next call's `evict_to_budget` (with a
+    /// different `protect`) can evict it normally once it is no longer the
+    /// just-inserted entry.
+    fn evict_to_budget<U: DeviceUploader<Handle = H>>(
+        &mut self,
+        uploader: &mut U,
+        protect: Option<(usize, usize)>,
+    ) {
         while self.stats.resident_bytes + self.stats.pinned_bytes > self.budget_bytes {
             let Some(victim_key) = self
                 .entries
                 .iter()
+                .filter(|(k, _)| Some(**k) != protect)
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| *k)
             else {
@@ -171,6 +188,9 @@ impl<H: Clone> VramExpertCache<H> {
         for (_, entry) in self.entries.drain() {
             uploader.free(&entry.handle);
             self.stats.frees += 1;
+            // A drained LRU entry is an eviction too; keep `evictions` in step
+            // with `frees` (matching `evict_to_budget`, which bumps both).
+            self.stats.evictions += 1;
         }
         self.stats.resident_bytes = 0;
     }
@@ -327,6 +347,37 @@ mod tests {
         cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
         assert_eq!(cache.stats().pinned_bytes, 0, "did not fit pin budget");
         assert_eq!(cache.stats().resident_bytes, per, "went to LRU instead");
+    }
+
+    #[test]
+    fn oversized_expert_is_not_self_evicted() {
+        // Finding 3: a single expert larger than the whole budget must NOT be
+        // its own eviction victim. Pre-fix, `get_or_upload` inserted the entry,
+        // `evict_to_budget` picked it as the sole LRU victim, freed it, then
+        // returned a handle pointing at freed device memory (dangling).
+        let experts = real_experts(1);
+        let per = experts[0].bytes as u64;
+        assert!(per > 1);
+        // Budget is smaller than one expert.
+        let mut cache: VramExpertCache<u64> = VramExpertCache::new(per - 1, 0);
+        let mut up = MockUploader::default();
+
+        let h = cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        // The just-uploaded expert must still be live (not freed): the returned
+        // handle is usable, even though it temporarily exceeds `budget_bytes`.
+        assert!(
+            !up.freed.contains(&h),
+            "the just-inserted oversized expert must not be self-evicted"
+        );
+        assert!(up.live.contains(&h), "returned handle must point at live memory");
+        assert_eq!(cache.stats().evictions, 0, "nothing else to evict");
+
+        // It is a resident hit on the next access — same handle, no re-upload,
+        // not a dangling re-fetch.
+        let h_again = cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        assert_eq!(h, h_again, "same live handle on the second access");
+        assert_eq!(cache.stats().uploads, 1, "no re-upload of a resident expert");
+        assert_eq!(cache.stats().hits, 1);
     }
 
     #[test]
