@@ -310,10 +310,7 @@ pub fn upload_expert_weight_via_ring(
 /// Large 2D weight matrices with supported quantization are kept compressed;
 /// everything else (norms, biases, unsupported quant types) is dequantized to f32.
 fn upload_weight(store: &mut GpuWeightStore, name: &str, tensor: &Tensor) -> BackendResult<()> {
-    let dtype = tensor.dtype();
-    let is_2d = tensor.shape().len() >= 2;
-
-    if is_2d && dtype.is_quantized() && has_quantized_kernel(dtype) {
+    if is_quantized_kernel_eligible(tensor) {
         store.upload_quantized(name, tensor)
     } else {
         store.upload(name, tensor)
