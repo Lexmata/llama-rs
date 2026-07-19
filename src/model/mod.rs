@@ -17,6 +17,7 @@ pub mod deepseek_moe;
 pub mod deltanet;
 pub mod embeddings;
 mod error;
+pub mod glm;
 pub mod hf_config;
 mod kv_quantized;
 pub mod kv_turboquant;
@@ -53,6 +54,7 @@ pub use embeddings::{
     cosine_similarity, dot_product, euclidean_distance, find_nearest,
 };
 pub use error::{ModelError, ModelResult};
+pub use glm::build_glm_model;
 pub use hf_config::{HfConfig, RopeScalingConfig};
 pub use kv_quantized::{KVCacheFormat, QuantizedKVCache};
 pub use kv_turboquant::TurboQuantKVCache;
