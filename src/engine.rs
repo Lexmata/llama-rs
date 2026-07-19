@@ -22,8 +22,8 @@ use std::sync::Arc;
 use crate::backend::Backend;
 use crate::gguf::GgufFile;
 use crate::model::{
-    EmbeddingConfig, EmbeddingExtractor, InferenceContext, Model, ModelConfig, ModelLoader,
-    ModelSource, build_llama_model,
+    Architecture, EmbeddingConfig, EmbeddingExtractor, InferenceContext, Model, ModelConfig,
+    ModelLoader, ModelSource, build_llama_model,
 };
 use crate::safetensors::SafeTensorsLoader;
 use crate::sampling::{Sampler, SamplerConfig};
@@ -562,6 +562,9 @@ impl Engine {
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(bert_model),
             )
+        } else if arch == Architecture::GlmMoeDsa {
+            let ds_model = crate::model::glm::build_glm_model(&loader)?;
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -737,7 +740,16 @@ impl Engine {
         // MLA architectures (DeepSeek V2/V3, Kimi K2) have their own model
         // type with a compressed-shape KV cache; everything else goes
         // through the LLaMA-shaped builder.
-        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture.uses_mla() {
+        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture
+            == Architecture::GlmMoeDsa
+        {
+            // `build_glm_model` delegates to `build_deepseek_model`, which
+            // validates the streaming budget floor itself (it's a free
+            // function, bypassed by `ModelLoader::build_model`'s wrapper) --
+            // do not duplicate that check here.
+            let ds_model = crate::model::glm::build_glm_model(&loader)?;
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+        } else if architecture.uses_mla() {
             // `build_deepseek_model` validates the streaming budget floor
             // itself (it's a free function, bypassed by `ModelLoader::build_model`'s
             // wrapper) -- do not duplicate that check here.

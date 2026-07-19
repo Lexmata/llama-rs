@@ -870,6 +870,13 @@ impl HfConfig {
             // array; otherwise synthesize as the first `index_skip_topk_offset`
             // layers Full, then a repeating [Full, Shared x (freq-1)] cycle.
             let layer_types: Vec<IndexerType> = if let Some(types) = &self.indexer_types {
+                if types.len() != config.num_layers {
+                    return Err(ModelError::ConfigError(format!(
+                        "indexer_types length ({}) does not match num_hidden_layers ({})",
+                        types.len(),
+                        config.num_layers
+                    )));
+                }
                 types
                     .iter()
                     .map(|t| match t.as_str() {
@@ -1886,6 +1893,36 @@ mod tests {
         let dsa = c.dsa.as_ref().unwrap();
         use crate::model::IndexerType::{Full, Shared};
         assert_eq!(dsa.layer_types, vec![Full, Shared, Full]);
+    }
+
+    /// GLM-5.2 with an explicit `indexer_types` array whose length doesn't
+    /// match `num_hidden_layers` must hard-error rather than silently
+    /// producing a wrong-length `layer_types` that misindexes per-layer.
+    #[test]
+    fn test_glm52_dsa_config_indexer_types_length_mismatch_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "indexer_types": ["full", "shared"]
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("indexer_types"),
+            "error must mention indexer_types, got: {err}"
+        );
     }
 
     /// GLM-5.2 config missing the load-bearing MoE keys must hard-error
