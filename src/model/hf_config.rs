@@ -1866,7 +1866,10 @@ mod tests {
         assert!((c.deepseek_moe.routed_scaling_factor - 2.5).abs() < 1e-6);
 
         // DSA "lightning indexer".
-        let dsa = c.dsa.as_ref().expect("dsa config must be populated for GLM-5.2");
+        let dsa = c
+            .dsa
+            .as_ref()
+            .expect("dsa config must be populated for GLM-5.2");
         assert_eq!(dsa.index_n_heads, 32);
         assert_eq!(dsa.index_head_dim, 128);
         assert_eq!(dsa.index_topk, 2048);

@@ -745,35 +745,34 @@ impl Engine {
         // wrapper), so the per-arm dispatch below does not duplicate that check.
         // GLM currently delegates to `build_deepseek_model`; its dedicated arm
         // is the seam where the DSA forward path diverges (milestone 6b).
-        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture
-            == Architecture::GlmMoeDsa
-        {
-            let ds_model = crate::model::glm::build_glm_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
-        } else if architecture.uses_mla() {
-            let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
-        } else {
-            reject_non_mla_gpu_streaming(&config)?;
-            let concrete_model = build_llama_model(&loader)?;
-            // `build_llama_model` is the same free function `ModelLoader::build_model`
-            // delegates to for GGUF, but its budget-floor check lives in that
-            // wrapper, not in the free function -- so the SafeTensors path (which
-            // calls the free function directly) must validate it here itself.
-            if let Some(store) = &expert_store {
-                store
-                    .validate_budget(model_config.num_experts_per_token)
-                    .map_err(crate::model::ModelError::ConfigError)?;
-            }
-            if config.use_gpu {
-                Self::select_gpu_model(concrete_model, &model_config, &config)
+        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) =
+            if architecture == Architecture::GlmMoeDsa {
+                let ds_model = crate::model::glm::build_glm_model(&loader)?;
+                Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+            } else if architecture.uses_mla() {
+                let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
+                Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
             } else {
-                (
-                    Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    Box::new(concrete_model),
-                )
-            }
-        };
+                reject_non_mla_gpu_streaming(&config)?;
+                let concrete_model = build_llama_model(&loader)?;
+                // `build_llama_model` is the same free function `ModelLoader::build_model`
+                // delegates to for GGUF, but its budget-floor check lives in that
+                // wrapper, not in the free function -- so the SafeTensors path (which
+                // calls the free function directly) must validate it here itself.
+                if let Some(store) = &expert_store {
+                    store
+                        .validate_budget(model_config.num_experts_per_token)
+                        .map_err(crate::model::ModelError::ConfigError)?;
+                }
+                if config.use_gpu {
+                    Self::select_gpu_model(concrete_model, &model_config, &config)
+                } else {
+                    (
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(concrete_model),
+                    )
+                }
+            };
 
         // Auto-pin hottest experts from the usage file, now that the store's
         // layers are registered and the budget floor has been validated

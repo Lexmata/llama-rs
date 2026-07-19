@@ -7,7 +7,7 @@
 //! pass is served by the existing `DeepSeekModel`/`build_deepseek_model`
 //! machinery without any GLM-specific tensor plumbing.
 
-use crate::model::deepseek::{build_deepseek_model, DeepSeekModel};
+use crate::model::deepseek::{DeepSeekModel, build_deepseek_model};
 use crate::model::{Architecture, ModelError, ModelResult, ModelSource};
 
 /// Build a [`DeepSeekModel`] from a GLM-5.2 (`GlmMoeDsa`) source.
