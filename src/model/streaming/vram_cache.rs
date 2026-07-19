@@ -17,8 +17,11 @@ pub trait DeviceUploader {
     /// CUDA impl: the scratch weight names the matmul resolves against).
     type Handle;
     /// Upload one routed expert's three projections to the device.
-    fn upload(&mut self, key: (usize, usize), expert: &CachedExpert)
-        -> Result<Self::Handle, String>;
+    fn upload(
+        &mut self,
+        key: (usize, usize),
+        expert: &CachedExpert,
+    ) -> Result<Self::Handle, String>;
     /// Free a previously-uploaded expert's device memory.
     fn free(&mut self, handle: &Self::Handle);
 }
@@ -135,13 +138,21 @@ impl<H: Clone> VramExpertCache<H> {
             self.stats.pinned_bytes += bytes;
             self.pinned.insert(
                 key,
-                VramEntry { handle: handle.clone(), bytes, last_used: self.clock },
+                VramEntry {
+                    handle: handle.clone(),
+                    bytes,
+                    last_used: self.clock,
+                },
             );
         } else {
             self.stats.resident_bytes += bytes;
             self.entries.insert(
                 key,
-                VramEntry { handle: handle.clone(), bytes, last_used: self.clock },
+                VramEntry {
+                    handle: handle.clone(),
+                    bytes,
+                    last_used: self.clock,
+                },
             );
         }
         self.evict_to_budget(uploader, Some(key));
@@ -180,8 +191,7 @@ impl<H: Clone> VramExpertCache<H> {
                 break;
             };
             if let Some(victim) = self.entries.remove(&victim_key) {
-                self.stats.resident_bytes =
-                    self.stats.resident_bytes.saturating_sub(victim.bytes);
+                self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(victim.bytes);
                 self.stats.evictions += 1;
                 self.stats.frees += 1;
                 uploader.free(&victim.handle);
@@ -295,11 +305,7 @@ mod tests {
 
     impl DeviceUploader for MockUploader {
         type Handle = u64;
-        fn upload(
-            &mut self,
-            key: (usize, usize),
-            _expert: &CachedExpert,
-        ) -> Result<u64, String> {
+        fn upload(&mut self, key: (usize, usize), _expert: &CachedExpert) -> Result<u64, String> {
             if self.fail_next {
                 self.fail_next = false;
                 return Err("mock upload failure".into());
@@ -439,14 +445,21 @@ mod tests {
             !up.freed.contains(&h),
             "the just-inserted oversized expert must not be self-evicted"
         );
-        assert!(up.live.contains(&h), "returned handle must point at live memory");
+        assert!(
+            up.live.contains(&h),
+            "returned handle must point at live memory"
+        );
         assert_eq!(cache.stats().evictions, 0, "nothing else to evict");
 
         // It is a resident hit on the next access — same handle, no re-upload,
         // not a dangling re-fetch.
         let h_again = cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
         assert_eq!(h, h_again, "same live handle on the second access");
-        assert_eq!(cache.stats().uploads, 1, "no re-upload of a resident expert");
+        assert_eq!(
+            cache.stats().uploads,
+            1,
+            "no re-upload of a resident expert"
+        );
         assert_eq!(cache.stats().hits, 1);
     }
 
@@ -553,14 +566,13 @@ mod tests {
             fail_on_call: 1, // fail the gate put
             ..Default::default()
         };
-        let err = upload_projections_transactional(
-            &mut sink,
-            ("gate", &()),
-            ("up", &()),
-            ("down", &()),
-        )
-        .unwrap_err();
-        assert!(err.contains("gate"), "error should identify the failing stage: {err}");
+        let err =
+            upload_projections_transactional(&mut sink, ("gate", &()), ("up", &()), ("down", &()))
+                .unwrap_err();
+        assert!(
+            err.contains("gate"),
+            "error should identify the failing stage: {err}"
+        );
         assert!(
             sink.live.is_empty(),
             "a gate-only failure must leave nothing live (nothing ever succeeded): {:?}",
@@ -574,14 +586,13 @@ mod tests {
             fail_on_call: 2, // gate succeeds, up fails
             ..Default::default()
         };
-        let err = upload_projections_transactional(
-            &mut sink,
-            ("gate", &()),
-            ("up", &()),
-            ("down", &()),
-        )
-        .unwrap_err();
-        assert!(err.contains("up"), "error should identify the failing stage: {err}");
+        let err =
+            upload_projections_transactional(&mut sink, ("gate", &()), ("up", &()), ("down", &()))
+                .unwrap_err();
+        assert!(
+            err.contains("up"),
+            "error should identify the failing stage: {err}"
+        );
         assert!(
             !sink.live.contains("gate"),
             "an up-projection failure must roll back the already-uploaded gate: {:?}",
@@ -592,7 +603,10 @@ mod tests {
             "the failed up-projection itself must not be left live: {:?}",
             sink.live
         );
-        assert!(sink.live.is_empty(), "store must be left exactly as before the call");
+        assert!(
+            sink.live.is_empty(),
+            "store must be left exactly as before the call"
+        );
     }
 
     #[test]
@@ -601,14 +615,13 @@ mod tests {
             fail_on_call: 3, // gate + up succeed, down fails
             ..Default::default()
         };
-        let err = upload_projections_transactional(
-            &mut sink,
-            ("gate", &()),
-            ("up", &()),
-            ("down", &()),
-        )
-        .unwrap_err();
-        assert!(err.contains("down"), "error should identify the failing stage: {err}");
+        let err =
+            upload_projections_transactional(&mut sink, ("gate", &()), ("up", &()), ("down", &()))
+                .unwrap_err();
+        assert!(
+            err.contains("down"),
+            "error should identify the failing stage: {err}"
+        );
         assert!(
             sink.live.is_empty(),
             "a down-projection failure must roll back both gate and up, \

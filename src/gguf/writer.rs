@@ -659,7 +659,12 @@ mod tests {
             GgufBuilder::new()
                 .version(3)
                 .architecture("llama")
-                .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![0u8; 16]))
+                .tensor(TensorToWrite::new(
+                    "a.weight",
+                    vec![4],
+                    GgmlType::F32,
+                    vec![0u8; 16],
+                ))
         };
 
         let p1 = dir.join("plain.gguf");
@@ -680,8 +685,18 @@ mod tests {
         let builder = GgufBuilder::new()
             .version(3)
             .architecture("llama")
-            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![1u8; 16]))
-            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, vec![2u8; 16]));
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![4],
+                GgmlType::F32,
+                vec![1u8; 16],
+            ))
+            .tensor(TensorToWrite::new(
+                "b.weight",
+                vec![4],
+                GgmlType::F32,
+                vec![2u8; 16],
+            ));
 
         let out = dir.join("model.gguf");
         builder.write_to_file_split(&out, Some(16)).unwrap();
@@ -690,7 +705,10 @@ mod tests {
         let shard2 = dir.join("model-00002-of-00002.gguf");
         assert!(shard1.exists(), "shard 1 should exist");
         assert!(shard2.exists(), "shard 2 should exist");
-        assert!(!out.exists(), "unsplit filename should not be written when split occurs");
+        assert!(
+            !out.exists(),
+            "unsplit filename should not be written when split occurs"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -707,17 +725,36 @@ mod tests {
         let builder = GgufBuilder::new()
             .version(3)
             .architecture("llama")
-            .tensor(TensorToWrite::new("big.weight", vec![8], GgmlType::F32, vec![7u8; 32]))
-            .tensor(TensorToWrite::new("small.weight", vec![4], GgmlType::F32, vec![9u8; 16]));
+            .tensor(TensorToWrite::new(
+                "big.weight",
+                vec![8],
+                GgmlType::F32,
+                vec![7u8; 32],
+            ))
+            .tensor(TensorToWrite::new(
+                "small.weight",
+                vec![4],
+                GgmlType::F32,
+                vec![9u8; 16],
+            ));
 
         let out = dir.join("model.gguf");
         builder.write_to_file_split(&out, Some(16)).unwrap();
 
         let shard1 = dir.join("model-00001-of-00002.gguf");
         let shard2 = dir.join("model-00002-of-00002.gguf");
-        assert!(shard1.exists(), "oversized tensor should still get its own shard");
-        assert!(shard2.exists(), "remaining tensor should get the second shard");
-        assert!(!out.exists(), "unsplit filename should not be written when split occurs");
+        assert!(
+            shard1.exists(),
+            "oversized tensor should still get its own shard"
+        );
+        assert!(
+            shard2.exists(),
+            "remaining tensor should get the second shard"
+        );
+        assert!(
+            !out.exists(),
+            "unsplit filename should not be written when split occurs"
+        );
 
         // Round-trip through GgufFile to confirm both tensors are intact.
         let gguf = super::super::GgufFile::open(&dir).unwrap();
@@ -745,7 +782,11 @@ mod tests {
 
         let gguf = super::super::GgufFile::open(&out).unwrap();
         assert_eq!(gguf.data.tensors.len(), 0);
-        assert_eq!(gguf.data.get_u16("split.count"), None, "no split metadata expected");
+        assert_eq!(
+            gguf.data.get_u16("split.count"),
+            None,
+            "no split metadata expected"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -765,11 +806,24 @@ mod tests {
         let builder = GgufBuilder::new()
             .version(3)
             .architecture("llama")
-            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![1u8; 16]))
-            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, vec![2u8; 16]));
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![4],
+                GgmlType::F32,
+                vec![1u8; 16],
+            ))
+            .tensor(TensorToWrite::new(
+                "b.weight",
+                vec![4],
+                GgmlType::F32,
+                vec![2u8; 16],
+            ));
 
         let out = dir.join("model").join("..");
-        assert!(out.file_stem().is_none(), "test setup must produce a stem-less path");
+        assert!(
+            out.file_stem().is_none(),
+            "test setup must produce a stem-less path"
+        );
 
         let err = builder.write_to_file_split(&out, Some(16)).unwrap_err();
         assert!(matches!(err, GgufError::InvalidData(msg) if msg.contains("file stem")));

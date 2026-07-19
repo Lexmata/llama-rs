@@ -32,10 +32,83 @@ struct LayerMeta {
     softmax_scale: f32,
 }
 
+/// Static GPU weight-tensor names for one layer, precomputed once in
+/// [`DeepSeekGpuInference::from_model`] so the per-token hot path
+/// (`process_token`) indexes strings instead of rebuilding them via `format!`
+/// every token (AGENTS.md: hot paths avoid allocations). The per-expert name
+/// vectors are populated only for MoE layers (empty otherwise) and are used by
+/// the resident, non-streaming expert path.
+struct LayerWeightNames {
+    attn_norm: String,
+    attn_q: String,
+    attn_q_a: String,
+    attn_q_a_norm: String,
+    attn_q_b: String,
+    attn_kv_a_mqa: String,
+    attn_kv_a_norm: String,
+    attn_kv_b: String,
+    attn_output: String,
+    ffn_norm: String,
+    ffn_gate: String,
+    ffn_up: String,
+    ffn_down: String,
+    ffn_gate_shexp: String,
+    ffn_up_shexp: String,
+    ffn_down_shexp: String,
+    expert_gate: Vec<String>,
+    expert_up: Vec<String>,
+    expert_down: Vec<String>,
+}
+
+impl LayerWeightNames {
+    fn new(layer_idx: usize, is_moe: bool, num_experts: usize) -> Self {
+        let p = format!("blk.{layer_idx}");
+        let (expert_gate, expert_up, expert_down) = if is_moe {
+            (
+                (0..num_experts)
+                    .map(|e| format!("{p}.ffn_gate_exps.{e}.weight"))
+                    .collect(),
+                (0..num_experts)
+                    .map(|e| format!("{p}.ffn_up_exps.{e}.weight"))
+                    .collect(),
+                (0..num_experts)
+                    .map(|e| format!("{p}.ffn_down_exps.{e}.weight"))
+                    .collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        Self {
+            attn_norm: format!("{p}.attn_norm.weight"),
+            attn_q: format!("{p}.attn_q.weight"),
+            attn_q_a: format!("{p}.attn_q_a.weight"),
+            attn_q_a_norm: format!("{p}.attn_q_a_norm.weight"),
+            attn_q_b: format!("{p}.attn_q_b.weight"),
+            attn_kv_a_mqa: format!("{p}.attn_kv_a_mqa.weight"),
+            attn_kv_a_norm: format!("{p}.attn_kv_a_norm.weight"),
+            attn_kv_b: format!("{p}.attn_kv_b.weight"),
+            attn_output: format!("{p}.attn_output.weight"),
+            ffn_norm: format!("{p}.ffn_norm.weight"),
+            ffn_gate: format!("{p}.ffn_gate.weight"),
+            ffn_up: format!("{p}.ffn_up.weight"),
+            ffn_down: format!("{p}.ffn_down.weight"),
+            ffn_gate_shexp: format!("{p}.ffn_gate_shexp.weight"),
+            ffn_up_shexp: format!("{p}.ffn_up_shexp.weight"),
+            ffn_down_shexp: format!("{p}.ffn_down_shexp.weight"),
+            expert_gate,
+            expert_up,
+            expert_down,
+        }
+    }
+}
+
 pub struct DeepSeekGpuInference {
     model: DeepSeekModel,
     cfg: crate::model::ModelConfig,
     layer_meta: Vec<LayerMeta>,
+    /// Static per-layer GPU weight names, precomputed once (see
+    /// [`LayerWeightNames`]) so `process_token` allocates no name strings.
+    layer_names: Vec<LayerWeightNames>,
     stream: Arc<CudaStream>,
     kernels: CudaKernels,
     weights: GpuWeightStore,
@@ -138,6 +211,14 @@ impl DeepSeekGpuInference {
             })
             .collect();
 
+        // Precompute the static per-layer weight-tensor names once so the
+        // per-token hot path never rebuilds them via `format!`.
+        let layer_names: Vec<LayerWeightNames> = layer_meta
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, m)| LayerWeightNames::new(layer_idx, m.is_moe, cfg.num_experts))
+            .collect();
+
         let expert_inter = cfg.expert_intermediate_size.max(1);
         let dense_inter = cfg.intermediate_size.max(expert_inter);
         // Shared experts are stored fused: n_shared * expert_inter wide.
@@ -188,6 +269,7 @@ impl DeepSeekGpuInference {
         let this = Self {
             cfg: cfg.clone(),
             layer_meta,
+            layer_names,
             stream: Arc::clone(&stream),
             kernels,
             weights,
@@ -258,15 +340,23 @@ impl DeepSeekGpuInference {
             self.vram_cache.mark_hot(&hot);
         }
 
-        let cfg = self.cfg.clone();
-        let hidden_size = cfg.hidden_size;
-        let heads = cfg.num_heads;
-        let qk_head = cfg.mla.qk_head_dim();
-        let qk_nope = cfg.mla.qk_nope_head_dim;
-        let qk_rope = cfg.mla.qk_rope_head_dim;
-        let v_head = cfg.mla.v_head_dim;
-        let kv_lora = cfg.mla.kv_lora_rank;
-        let norm_eps = cfg.norm_eps;
+        // Read the scalar config fields we need into `Copy` locals instead of
+        // cloning the whole `ModelConfig` every token (AGENTS.md: hot paths
+        // avoid allocations). All fields below are `Copy`, so no borrow of
+        // `self` is held past this point.
+        let hidden_size = self.cfg.hidden_size;
+        let heads = self.cfg.num_heads;
+        let qk_head = self.cfg.mla.qk_head_dim();
+        let qk_nope = self.cfg.mla.qk_nope_head_dim;
+        let qk_rope = self.cfg.mla.qk_rope_head_dim;
+        let v_head = self.cfg.mla.v_head_dim;
+        let kv_lora = self.cfg.mla.kv_lora_rank;
+        let norm_eps = self.cfg.norm_eps;
+        let q_lora_rank = self.cfg.mla.q_lora_rank.unwrap_or(0);
+        let intermediate_size = self.cfg.intermediate_size;
+        let expert_intermediate_size = self.cfg.expert_intermediate_size;
+        let n_shared_experts = self.cfg.deepseek_moe.n_shared_experts;
+        let num_layers = self.cfg.num_layers;
         let position = self.pos;
 
         // Embedding lookup on CPU (row copy), upload once.
@@ -278,9 +368,7 @@ impl DeepSeekGpuInference {
             .memcpy_htod(emb.as_f32()?, &mut self.hidden)
             .map_err(|e| BackendError::OperationFailed(format!("embed upload: {e}")))?;
 
-        let num_layers = cfg.num_layers;
         for layer_idx in 0..num_layers {
-            let p = format!("blk.{layer_idx}");
             let meta_q_lora = self.layer_meta[layer_idx].has_q_lora;
             let meta_is_moe = self.layer_meta[layer_idx].is_moe;
             let meta_mscale = self.layer_meta[layer_idx].cos_sin_mscale;
@@ -293,7 +381,7 @@ impl DeepSeekGpuInference {
                 &self.stream,
                 hidden_size,
                 norm_eps,
-                &format!("{p}.attn_norm.weight"),
+                &self.layer_names[layer_idx].attn_norm,
                 "__no_bias__",
                 &self.hidden,
                 &mut self.h_norm,
@@ -304,7 +392,7 @@ impl DeepSeekGpuInference {
                     &self.kernels,
                     &self.weights,
                     &self.stream,
-                    &format!("{p}.attn_q.weight"),
+                    &self.layer_names[layer_idx].attn_q,
                     None,
                     &self.h_norm,
                     &mut self.q_buf,
@@ -314,7 +402,7 @@ impl DeepSeekGpuInference {
                     &self.kernels,
                     &self.weights,
                     &self.stream,
-                    &format!("{p}.attn_q_a.weight"),
+                    &self.layer_names[layer_idx].attn_q_a,
                     None,
                     &self.h_norm,
                     &mut self.qa_buf,
@@ -323,9 +411,9 @@ impl DeepSeekGpuInference {
                     &self.kernels,
                     &self.weights,
                     &self.stream,
-                    cfg.mla.q_lora_rank.unwrap_or(0),
+                    q_lora_rank,
                     norm_eps,
-                    &format!("{p}.attn_q_a_norm.weight"),
+                    &self.layer_names[layer_idx].attn_q_a_norm,
                     "__no_bias__",
                     &self.qa_buf,
                     &mut self.qa_norm_buf,
@@ -334,7 +422,7 @@ impl DeepSeekGpuInference {
                     &self.kernels,
                     &self.weights,
                     &self.stream,
-                    &format!("{p}.attn_q_b.weight"),
+                    &self.layer_names[layer_idx].attn_q_b,
                     None,
                     &self.qa_norm_buf,
                     &mut self.q_buf,
@@ -345,7 +433,7 @@ impl DeepSeekGpuInference {
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &format!("{p}.attn_kv_a_mqa.weight"),
+                &self.layer_names[layer_idx].attn_kv_a_mqa,
                 None,
                 &self.h_norm,
                 &mut self.kva_buf,
@@ -360,7 +448,7 @@ impl DeepSeekGpuInference {
                 &self.stream,
                 kv_lora,
                 norm_eps,
-                &format!("{p}.attn_kv_a_norm.weight"),
+                &self.layer_names[layer_idx].attn_kv_a_norm,
                 "__no_bias__",
                 &self.ckv_buf,
                 &mut self.ckv_norm_buf,
@@ -369,7 +457,7 @@ impl DeepSeekGpuInference {
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &format!("{p}.attn_kv_b.weight"),
+                &self.layer_names[layer_idx].attn_kv_b,
                 None,
                 &self.ckv_norm_buf,
                 &mut self.kvb_buf,
@@ -426,7 +514,7 @@ impl DeepSeekGpuInference {
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &format!("{p}.attn_output.weight"),
+                &self.layer_names[layer_idx].attn_output,
                 None,
                 &self.attn_out,
                 &mut self.proj_buf,
@@ -448,7 +536,7 @@ impl DeepSeekGpuInference {
                 &self.stream,
                 hidden_size,
                 norm_eps,
-                &format!("{p}.ffn_norm.weight"),
+                &self.layer_names[layer_idx].ffn_norm,
                 "__no_bias__",
                 &self.hidden,
                 &mut self.h_norm,
@@ -456,12 +544,19 @@ impl DeepSeekGpuInference {
 
             if !meta_is_moe {
                 {
-                    self.swiglu_ffn(
-                        &format!("{p}.ffn_gate.weight"),
-                        &format!("{p}.ffn_up.weight"),
-                        &format!("{p}.ffn_down.weight"),
-                        cfg.intermediate_size,
-                        hidden_size,
+                    swiglu_ffn(
+                        &self.kernels,
+                        &self.weights,
+                        &self.stream,
+                        &self.h_norm,
+                        &mut self.ffn_gate,
+                        &mut self.ffn_up,
+                        &mut self.ffn_act,
+                        &mut self.ffn_down,
+                        &self.layer_names[layer_idx].ffn_gate,
+                        &self.layer_names[layer_idx].ffn_up,
+                        &self.layer_names[layer_idx].ffn_down,
+                        intermediate_size,
                     )?;
                     self.stream
                         .memcpy_dtod(&self.ffn_down, &mut self.ffn_accum)
@@ -488,55 +583,86 @@ impl DeepSeekGpuInference {
                         .memset_zeros(&mut self.ffn_accum)
                         .map_err(|e| BackendError::OperationFailed(format!("zero: {e}")))?;
 
-                    let e_inter = cfg.expert_intermediate_size;
+                    let e_inter = expert_intermediate_size;
                     if let Some(store) = self.expert_store.clone() {
                         // Streamed path (spec §3): source each selected
                         // expert's bytes from the RAM store (NVMe → page
                         // cache → RAM), upload-on-miss into the VRAM cache,
                         // resolve swiglu from the cached VRAM handle.
-                        let cached = store
-                            .get_many(layer_idx, &idx)
-                            .map_err(|e| BackendError::OperationFailed(format!("stream get_many: {e}")))?;
+                        let cached = store.get_many(layer_idx, &idx).map_err(|e| {
+                            BackendError::OperationFailed(format!("stream get_many: {e}"))
+                        })?;
                         for ((&e, &we), c) in idx.iter().zip(w.iter()).zip(cached.iter()) {
                             let key = (layer_idx, e);
                             let handle = {
                                 let mut uploader = match self.upload_ring.as_mut() {
-                                    Some(ring) => super::vram_uploader::GpuExpertUploader::with_ring(
-                                        &mut self.weights,
-                                        ring,
-                                    ),
+                                    Some(ring) => {
+                                        super::vram_uploader::GpuExpertUploader::with_ring(
+                                            &mut self.weights,
+                                            ring,
+                                        )
+                                    }
                                     None => super::vram_uploader::GpuExpertUploader::new(
                                         &mut self.weights,
                                     ),
                                 };
                                 self.vram_cache
                                     .get_or_upload(key, c.as_ref(), &mut uploader)
-                                    .map_err(|e| BackendError::OperationFailed(format!("vram cache: {e}")))?
+                                    .map_err(|e| {
+                                        BackendError::OperationFailed(format!("vram cache: {e}"))
+                                    })?
                             };
-                            self.swiglu_ffn(&handle.gate, &handle.up, &handle.down, e_inter, hidden_size)?;
+                            swiglu_ffn(
+                                &self.kernels,
+                                &self.weights,
+                                &self.stream,
+                                &self.h_norm,
+                                &mut self.ffn_gate,
+                                &mut self.ffn_up,
+                                &mut self.ffn_act,
+                                &mut self.ffn_down,
+                                &handle.gate,
+                                &handle.up,
+                                &handle.down,
+                                e_inter,
+                            )?;
                             self.scale_add(we, hidden_size)?;
                         }
                     } else {
                         // Resident path (streaming off) — unchanged.
                         for (&e, &we) in idx.iter().zip(w.iter()) {
-                            self.swiglu_ffn(
-                                &format!("{p}.ffn_gate_exps.{e}.weight"),
-                                &format!("{p}.ffn_up_exps.{e}.weight"),
-                                &format!("{p}.ffn_down_exps.{e}.weight"),
+                            swiglu_ffn(
+                                &self.kernels,
+                                &self.weights,
+                                &self.stream,
+                                &self.h_norm,
+                                &mut self.ffn_gate,
+                                &mut self.ffn_up,
+                                &mut self.ffn_act,
+                                &mut self.ffn_down,
+                                &self.layer_names[layer_idx].expert_gate[e],
+                                &self.layer_names[layer_idx].expert_up[e],
+                                &self.layer_names[layer_idx].expert_down[e],
                                 e_inter,
-                                hidden_size,
                             )?;
                             self.scale_add(we, hidden_size)?;
                         }
                     }
-                    if cfg.deepseek_moe.n_shared_experts > 0 {
-                        let shexp_inter = cfg.deepseek_moe.n_shared_experts * e_inter;
-                        self.swiglu_ffn(
-                            &format!("{p}.ffn_gate_shexp.weight"),
-                            &format!("{p}.ffn_up_shexp.weight"),
-                            &format!("{p}.ffn_down_shexp.weight"),
+                    if n_shared_experts > 0 {
+                        let shexp_inter = n_shared_experts * e_inter;
+                        swiglu_ffn(
+                            &self.kernels,
+                            &self.weights,
+                            &self.stream,
+                            &self.h_norm,
+                            &mut self.ffn_gate,
+                            &mut self.ffn_up,
+                            &mut self.ffn_act,
+                            &mut self.ffn_down,
+                            &self.layer_names[layer_idx].ffn_gate_shexp,
+                            &self.layer_names[layer_idx].ffn_up_shexp,
+                            &self.layer_names[layer_idx].ffn_down_shexp,
                             shexp_inter,
-                            hidden_size,
                         )?;
                         self.scale_add(1.0, hidden_size)?;
                     }
@@ -584,56 +710,6 @@ impl DeepSeekGpuInference {
             .map_err(|e| BackendError::OperationFailed(format!("logits dl: {e}")))
     }
 
-    /// gate/up/silu/mul/down into `ffn_down`, using `ffn_gate/ffn_up/ffn_act`
-    /// scratch (sized for the largest intermediate; kernels are launched at
-    /// the actual `inter` size).
-    fn swiglu_ffn(
-        &mut self,
-        gate_name: &str,
-        up_name: &str,
-        down_name: &str,
-        inter: usize,
-        _hidden: usize,
-    ) -> BackendResult<()> {
-        linear_gpu(
-            &self.kernels,
-            &self.weights,
-            &self.stream,
-            gate_name,
-            None,
-            &self.h_norm,
-            &mut self.ffn_gate,
-        )?;
-        linear_gpu(
-            &self.kernels,
-            &self.weights,
-            &self.stream,
-            up_name,
-            None,
-            &self.h_norm,
-            &mut self.ffn_up,
-        )?;
-        silu_gpu(&self.kernels, &self.stream, inter, &mut self.ffn_gate)?;
-        mul_gpu(
-            &self.kernels,
-            &self.stream,
-            inter,
-            &self.ffn_gate,
-            &self.ffn_up,
-            &mut self.ffn_act,
-        )?;
-        linear_gpu(
-            &self.kernels,
-            &self.weights,
-            &self.stream,
-            down_name,
-            None,
-            &self.ffn_act,
-            &mut self.ffn_down,
-        )?;
-        Ok(())
-    }
-
     /// ffn_accum += w * ffn_down
     fn scale_add(&mut self, w: f32, n: usize) -> BackendResult<()> {
         let config = LaunchConfig {
@@ -652,6 +728,36 @@ impl DeepSeekGpuInference {
         )
         .map_err(|e| BackendError::OperationFailed(format!("scale_add: {e}")))
     }
+}
+
+/// gate/up/silu/mul/down into `ffn_down`, using the `ffn_gate/ffn_up/ffn_act`
+/// scratch buffers (sized for the largest intermediate; kernels launch at the
+/// actual `inter` size).
+///
+/// Free function taking the individual buffers (rather than `&mut self`) so the
+/// caller can pass a weight name borrowed from `self.layer_names` alongside the
+/// disjoint `&mut` scratch-buffer borrows without borrowing all of `self`.
+#[allow(clippy::too_many_arguments)]
+fn swiglu_ffn(
+    kernels: &CudaKernels,
+    weights: &GpuWeightStore,
+    stream: &Arc<CudaStream>,
+    h_norm: &CudaSlice<f32>,
+    ffn_gate: &mut CudaSlice<f32>,
+    ffn_up: &mut CudaSlice<f32>,
+    ffn_act: &mut CudaSlice<f32>,
+    ffn_down: &mut CudaSlice<f32>,
+    gate_name: &str,
+    up_name: &str,
+    down_name: &str,
+    inter: usize,
+) -> BackendResult<()> {
+    linear_gpu(kernels, weights, stream, gate_name, None, h_norm, ffn_gate)?;
+    linear_gpu(kernels, weights, stream, up_name, None, h_norm, ffn_up)?;
+    silu_gpu(kernels, stream, inter, ffn_gate)?;
+    mul_gpu(kernels, stream, inter, ffn_gate, ffn_up, ffn_act)?;
+    linear_gpu(kernels, weights, stream, down_name, None, ffn_act, ffn_down)?;
+    Ok(())
 }
 
 impl GpuInference for DeepSeekGpuInference {

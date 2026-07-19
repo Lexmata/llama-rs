@@ -872,11 +872,10 @@ impl Dx12GpuInference {
 
         for (sel_idx, &expert_idx) in top_indices.iter().enumerate() {
             let weight = routing_weights[sel_idx];
-            let expert = &moe
-                .experts
-                .as_resident()
-                .expect("DX12 MoE path requires resident experts (streaming not yet supported)")
-                [expert_idx];
+            let expert =
+                &moe.experts.as_resident().expect(
+                    "DX12 MoE path requires resident experts (streaming not yet supported)",
+                )[expert_idx];
 
             let gate_name = format!("{}.ffn_experts.{}.gate.weight", prefix, expert_idx);
             let up_name = format!("{}.ffn_experts.{}.up.weight", prefix, expert_idx);

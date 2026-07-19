@@ -9,10 +9,10 @@ mod usage;
 mod vram_cache;
 
 pub use config::{
-    available_ram_bytes, parse_budget, streaming_config_from_flags, CacheMode, PrefetchMode,
-    RequantMode, StreamingConfig,
+    CacheMode, PrefetchMode, RequantMode, StreamingConfig, available_ram_bytes, parse_budget,
+    streaming_config_from_flags,
 };
-pub(crate) use prefetch::{LoaderPool, Priority, PrefetchRequest};
+pub(crate) use prefetch::{LoaderPool, PrefetchRequest, Priority};
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;
@@ -23,7 +23,7 @@ pub use vram_cache::VramCacheStats;
 // `mark_hot` test) via `super::*`, which does not go through this re-export.
 #[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
 pub(crate) use vram_cache::{
-    upload_projections_transactional, DeviceUploader, ProjectionSink, VramExpertCache,
+    DeviceUploader, ProjectionSink, VramExpertCache, upload_projections_transactional,
 };
 
 /// Resolve the three expert tensors for a MoE layer as lazy `TensorSpec`s,
@@ -131,12 +131,14 @@ pub(crate) fn register_streamed_layer(
             let per_expert: Result<Vec<ExpertSpec>, String> = (0..num_experts)
                 .map(|e| {
                     let get = |proj: ExpertProj, label: &str| {
-                        source.try_per_expert_spec(layer_idx, e, proj).ok_or_else(|| {
-                            format!(
-                                "streaming enabled but no fused or per-expert spec for \
+                        source
+                            .try_per_expert_spec(layer_idx, e, proj)
+                            .ok_or_else(|| {
+                                format!(
+                                    "streaming enabled but no fused or per-expert spec for \
                                  layer {layer_idx} expert {e} ({label})"
-                            )
-                        })
+                                )
+                            })
                     };
                     Ok(ExpertSpec {
                         gate: get(ExpertProj::Gate, "gate")?,
@@ -228,10 +230,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             bank,
-            crate::model::moe::ExpertBank::Streamed {
-                num_experts: 2,
-                ..
-            }
+            crate::model::moe::ExpertBank::Streamed { num_experts: 2, .. }
         ));
         // The store actually serves the registered experts.
         let got = store.get_many(0, &[0, 1]).unwrap();

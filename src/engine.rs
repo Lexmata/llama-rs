@@ -2058,7 +2058,9 @@ mod tests {
             ..Default::default()
         };
 
-        let err = Engine::load(config).err().expect("streaming + gpu must be rejected");
+        let err = Engine::load(config)
+            .err()
+            .expect("streaming + gpu must be rejected");
         match err {
             EngineError::Other(msg) => {
                 assert!(
@@ -2085,7 +2087,9 @@ mod tests {
             ..Default::default()
         };
 
-        let err = Engine::load(config).err().expect("bogus model path must still fail");
+        let err = Engine::load(config)
+            .err()
+            .expect("bogus model path must still fail");
         if let EngineError::Other(msg) = &err {
             assert!(
                 !msg.contains("CPU-only"),
@@ -2324,13 +2328,17 @@ mod tests {
 #[cfg(test)]
 mod phase5_guard_tests {
     use super::{
-        gpu_streaming_supported, reject_non_mla_gpu_streaming, validate_gpu_streaming, EngineConfig,
-        EngineError,
+        EngineConfig, EngineError, gpu_streaming_supported, reject_non_mla_gpu_streaming,
+        validate_gpu_streaming,
     };
     use crate::model::streaming::{CacheMode, StreamingConfig};
 
     fn streaming(cache: CacheMode) -> StreamingConfig {
-        StreamingConfig { enabled: true, cache, ..Default::default() }
+        StreamingConfig {
+            enabled: true,
+            cache,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2349,7 +2357,10 @@ mod phase5_guard_tests {
         assert!(validate_gpu_streaming(false, Some(&s), true).is_ok());
         assert!(validate_gpu_streaming(false, Some(&s), false).is_ok());
         // Streaming struct present but disabled.
-        let disabled = StreamingConfig { enabled: false, ..Default::default() };
+        let disabled = StreamingConfig {
+            enabled: false,
+            ..Default::default()
+        };
         assert!(validate_gpu_streaming(true, Some(&disabled), false).is_ok());
     }
 
@@ -2409,7 +2420,11 @@ mod phase5_guard_tests {
     #[test]
     fn non_mla_gpu_without_streaming_is_allowed() {
         // GPU but no streaming: the resident MoE GPU path is fine.
-        let gpu_only = EngineConfig { use_gpu: true, streaming: None, ..Default::default() };
+        let gpu_only = EngineConfig {
+            use_gpu: true,
+            streaming: None,
+            ..Default::default()
+        };
         assert!(reject_non_mla_gpu_streaming(&gpu_only).is_ok());
         // Streaming on CPU (no GPU): the CPU streaming path is fine.
         let cpu_stream = EngineConfig {

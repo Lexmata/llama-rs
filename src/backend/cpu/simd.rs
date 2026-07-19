@@ -26,6 +26,18 @@ pub fn has_avx2() -> bool {
     is_x86_feature_detected!("avx2")
 }
 
+/// Check if both AVX2 and FMA are available at runtime.
+///
+/// Kernels annotated `#[target_feature(enable = "avx2", enable = "fma")]` require
+/// *both* features present. AVX2 alone is insufficient: invoking an FMA-enabled
+/// target-feature function on a CPU without FMA is undefined behaviour. Dispatch
+/// sites that call such kernels must gate on this predicate (not `has_avx2()`),
+/// falling back to scalar when FMA is absent.
+#[cfg(target_arch = "x86_64")]
+fn has_avx2_fma() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
 /// Check if AVX-512F is available at runtime
 #[cfg(target_arch = "x86_64")]
 pub fn has_avx512() -> bool {
@@ -83,19 +95,24 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx512() {
+            // SAFETY: has_avx512() confirmed AVX-512F support above before this
+            // #[target_feature(enable = "avx512f")] call.
             return unsafe { dot_f32_avx512(a, b) };
         }
-        if has_avx2() {
+        if has_avx2_fma() {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support above before this
+            // #[target_feature(enable = "avx2,fma")] call.
             return unsafe { dot_f32_avx2(a, b) };
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         return unsafe { dot_f32_neon(a, b) };
     }
 
-    // Scalar fallback
+    // Scalar fallback (also taken on x86_64 lacking AVX2/FMA)
     dot_f32_scalar(a, b)
 }
 
@@ -223,15 +240,23 @@ pub fn fma_f32(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2() {
+        if has_avx2_fma() {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support above before this
+            // #[target_feature(enable = "avx2,fma")] call.
             unsafe {
                 fma_f32_avx2(a, b, c, out);
+            }
+        } else {
+            // No plain-AVX2 variant exists; fall back to scalar when FMA is absent.
+            for i in 0..a.len() {
+                out[i] = a[i] * b[i] + c[i];
             }
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe {
             fma_f32_neon(a, b, c, out);
         }
@@ -292,6 +317,8 @@ pub fn scale_f32(a: &[f32], scalar: f32, out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
+            // SAFETY: has_avx2() confirmed AVX2 support above before this
+            // #[target_feature(enable = "avx2")] call.
             unsafe {
                 scale_f32_avx2(a, scalar, out);
             }
@@ -300,6 +327,7 @@ pub fn scale_f32(a: &[f32], scalar: f32, out: &mut [f32]) {
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe {
             scale_f32_neon(a, scalar, out);
         }
@@ -359,20 +387,30 @@ pub fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx512() {
+            // SAFETY: has_avx512() confirmed AVX-512F support above before this
+            // #[target_feature(enable = "avx512f")] call.
             unsafe {
                 axpy_f32_avx512(alpha, x, y);
             }
             return;
         }
-        if has_avx2() {
+        if has_avx2_fma() {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support above before this
+            // #[target_feature(enable = "avx2,fma")] call.
             unsafe {
                 axpy_f32_avx2(alpha, x, y);
+            }
+        } else {
+            // No plain-AVX2 variant exists; fall back to scalar when FMA is absent.
+            for i in 0..x.len() {
+                y[i] += alpha * x[i];
             }
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe {
             axpy_f32_neon(alpha, x, y);
         }
@@ -449,6 +487,8 @@ pub fn sum_f32(a: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
+            // SAFETY: has_avx2() confirmed AVX2 support above before this
+            // #[target_feature(enable = "avx2")] call.
             return unsafe { sum_f32_avx2(a) };
         }
         a.iter().sum()
@@ -456,6 +496,7 @@ pub fn sum_f32(a: &[f32]) -> f32 {
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         return unsafe { sum_f32_neon(a) };
     }
 
@@ -511,6 +552,8 @@ pub fn max_f32(a: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
+            // SAFETY: has_avx2() confirmed AVX2 support above before this
+            // #[target_feature(enable = "avx2")] call.
             return unsafe { max_f32_avx2(a) };
         }
         a.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
@@ -518,6 +561,7 @@ pub fn max_f32(a: &[f32]) -> f32 {
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         return unsafe { max_f32_neon(a) };
     }
 
@@ -599,15 +643,24 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2() {
+        if has_avx2_fma() {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support above before this
+            // #[target_feature(enable = "avx2,fma")] call.
             unsafe {
                 silu_mul_inplace_avx2(gate, up);
+            }
+        } else {
+            // No plain-AVX2 variant exists; fall back to scalar when FMA is absent.
+            for i in 0..gate.len() {
+                let x = gate[i];
+                gate[i] = x / (1.0 + (-x).exp()) * up[i];
             }
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe {
             silu_mul_inplace_neon(gate, up);
         }
@@ -686,6 +739,8 @@ pub fn softmax_inplace(x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
+            // SAFETY: has_avx2() confirmed AVX2 support above before this
+            // #[target_feature(enable = "avx2")] call.
             unsafe {
                 softmax_inplace_avx2(x, max_val);
             }
@@ -694,6 +749,7 @@ pub fn softmax_inplace(x: &mut [f32]) {
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe {
             softmax_inplace_neon(x, max_val);
         }
@@ -783,14 +839,18 @@ unsafe fn softmax_inplace_neon(x: &mut [f32], max_val: f32) {
 pub fn sum_of_squares(x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2() {
+        if has_avx2_fma() {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support above before this
+            // #[target_feature(enable = "avx2,fma")] call.
             return unsafe { sum_of_squares_avx2(x) };
         }
+        // Falls through to scalar when FMA is absent (no plain-AVX2 variant).
         x.iter().map(|&v| v * v).sum()
     }
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         return unsafe { sum_of_squares_neon(x) };
     }
 
@@ -854,6 +914,8 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
+            // SAFETY: has_avx2() confirmed AVX2 support above before this
+            // #[target_feature(enable = "avx2")] call.
             unsafe {
                 rms_norm_avx2(x, weight, inv_rms, out);
             }
@@ -862,6 +924,7 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe {
             rms_norm_neon(x, weight, inv_rms, out);
         }
@@ -1176,11 +1239,14 @@ pub fn dot_with_sign_bits_fast(values: &[f32], bits: &[u64], count: usize) -> f3
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
+            // SAFETY: has_avx2() confirmed AVX2 support above before this
+            // #[target_feature(enable = "avx2")] call.
             return unsafe { dot_sign_bits_avx2(values, bits, count) };
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         return unsafe { dot_sign_bits_neon(values, bits, count) };
     }
     #[allow(unreachable_code)]

@@ -147,6 +147,17 @@ pub fn export_attn_onnx(
         }
     };
 
+    // The exported ONNX graph emits Q/K/V as bias-free `Gemm` nodes. Models with
+    // attention biases (e.g. Qwen2/2.5) would silently compile to a wrong graph,
+    // so refuse them explicitly rather than dropping the biases.
+    if attn.wq.bias.is_some() || attn.wk.bias.is_some() || attn.wv.bias.is_some() {
+        return Err(BackendError::Unsupported(
+            "Hailo compiler does not support attention Q/K/V biases (e.g. Qwen2/2.5); \
+             biased models cannot be exported to HEF"
+                .into(),
+        ));
+    }
+
     let cpu = CpuBackend::new();
     let hidden_size = config.hidden_size;
     let num_heads = config.num_heads;
@@ -380,12 +391,13 @@ div_node = helper.make_node("Div", ["input", "rms"], ["normed_div"])
 norm_mul = helper.make_node("Mul", ["normed_div", "norm_weight"], ["normed"])
 gate_node = helper.make_node("Gemm", ["normed", "gate"], ["gate_out"], transB=1)
 up_node = helper.make_node("Gemm", ["normed", "up"], ["up_out"], transB=1)
-silu_node = helper.make_node("SiLU", ["gate_out"], ["silu_out"])
+sigmoid_node = helper.make_node("Sigmoid", ["gate_out"], ["sig_out"])
+silu_node = helper.make_node("Mul", ["gate_out", "sig_out"], ["silu_out"])
 mul_node = helper.make_node("Mul", ["silu_out", "up_out"], ["act_out"])
 down_node = helper.make_node("Gemm", ["act_out", "down"], ["output"], transB=1)
 
 graph = helper.make_graph(
-    [mul_in, rms_mean, add_eps, sqrt_node, div_node, norm_mul, gate_node, up_node, silu_node, mul_node, down_node],
+    [mul_in, rms_mean, add_eps, sqrt_node, div_node, norm_mul, gate_node, up_node, sigmoid_node, silu_node, mul_node, down_node],
     "ffn",
     [input],
     [output],
@@ -405,7 +417,22 @@ onnx.save(model, "{}")
             onnx_path.display()
         )
     } else {
-        let act_op = if use_gelu { "Gelu" } else { "SiLU" };
+        // SiLU is not a standard ONNX op, so decompose it to Sigmoid + Mul.
+        // Gelu only exists from opset 20, so emit it with an explicit opset-20
+        // import on the model rather than relying on the default import.
+        let (act_defs, act_names, model_line): (&str, &str, &str) = if use_gelu {
+            (
+                "act_node = helper.make_node(\"Gelu\", [\"up_out\"], [\"act_out\"])",
+                "act_node",
+                "model = helper.make_model(graph, opset_imports=[helper.make_opsetid(\"\", 20)])",
+            )
+        } else {
+            (
+                "sigmoid_node = helper.make_node(\"Sigmoid\", [\"up_out\"], [\"sig_out\"])\nact_node = helper.make_node(\"Mul\", [\"up_out\", \"sig_out\"], [\"act_out\"])",
+                "sigmoid_node, act_node",
+                "model = helper.make_model(graph)",
+            )
+        };
         format!(
             r#"
 import numpy as np
@@ -435,18 +462,18 @@ sqrt_node = helper.make_node("Sqrt", ["rms_add"], ["rms"])
 div_node = helper.make_node("Div", ["input", "rms"], ["normed_div"])
 norm_mul = helper.make_node("Mul", ["normed_div", "norm_weight"], ["normed"])
 up_node = helper.make_node("Gemm", ["normed", "up"], ["up_out"], transB=1)
-act_node = helper.make_node("{}", ["up_out"], ["act_out"])
+{}
 down_node = helper.make_node("Gemm", ["act_out", "down"], ["output"], transB=1)
 
 graph = helper.make_graph(
-    [mul_in, rms_mean, add_eps, sqrt_node, div_node, norm_mul, up_node, act_node, down_node],
+    [mul_in, rms_mean, add_eps, sqrt_node, div_node, norm_mul, up_node, {}, down_node],
     "ffn",
     [input],
     [output],
     initializer=[norm_init, up_init, down_init, eps_init]
 )
 
-model = helper.make_model(graph)
+{}
 onnx.save(model, "{}")
 "#,
             hidden_size,
@@ -455,7 +482,9 @@ onnx.save(model, "{}")
             prefix.with_extension("norm.npy").display(),
             prefix.with_extension("up.npy").display(),
             prefix.with_extension("down.npy").display(),
-            act_op,
+            act_defs,
+            act_names,
+            model_line,
             onnx_path.display()
         )
     };

@@ -72,9 +72,7 @@ pub fn write_tiny_moe_gguf_8experts() -> (tempfile::TempDir, std::path::PathBuf)
 /// `write_tiny_moe_gguf`'s byte output is unchanged: it forwards
 /// `NUM_EXPERTS` (== 4) here, and every tensor's shape/seed is a function of
 /// `num_experts` that reduces to the pre-refactor literals at 4.
-fn write_moe_gguf_with_experts(
-    num_experts: usize,
-) -> (tempfile::TempDir, std::path::PathBuf) {
+fn write_moe_gguf_with_experts(num_experts: usize) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("tiny_moe.gguf");
 
@@ -407,7 +405,10 @@ fn push_attn_entries(
                 format!("{p}.self_attn.kv_b_proj.weight"),
                 vec![n_heads * (qk_nope + v_head), kv_lora],
                 "F32",
-                st_f32_bytes(&st_gen_vals(n_heads * (qk_nope + v_head) * kv_lora, seed + 3)),
+                st_f32_bytes(&st_gen_vals(
+                    n_heads * (qk_nope + v_head) * kv_lora,
+                    seed + 3,
+                )),
             ));
             // Output projection: [out, in] = [hidden, heads*v_head].
             entries.push((
@@ -837,7 +838,7 @@ pub fn greedy_run_with_store_safetensors_llama(
     prompt: &[u32],
     n: usize,
 ) -> (Vec<u8>, llama_rs::model::streaming::StoreStats) {
-    use llama_rs::model::{build_llama_model, ModelSource};
+    use llama_rs::model::{ModelSource, build_llama_model};
     use llama_rs::safetensors::SafeTensorsLoader;
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();

@@ -45,9 +45,9 @@ impl GgufFile {
             });
         }
 
-        let split_no = opened_data.get_u16("split.no").ok_or_else(|| {
-            GgufError::InvalidData("split.count present without split.no".into())
-        })?;
+        let split_no = opened_data
+            .get_u16("split.no")
+            .ok_or_else(|| GgufError::InvalidData("split.count present without split.no".into()))?;
         let split_name = split::parse_split_name(&resolved).ok_or_else(|| {
             GgufError::InvalidData(format!(
                 "{} has split.count metadata but its name doesn't match the \
@@ -272,7 +272,14 @@ mod tests {
     use crate::gguf::writer::{GgufBuilder, TensorToWrite};
     use tempfile::TempDir;
 
-    fn write_single_shard(dir: &std::path::Path, name: &str, no: u32, count: u32, tensor_name: &str, bytes: &[u8]) {
+    fn write_single_shard(
+        dir: &std::path::Path,
+        name: &str,
+        no: u32,
+        count: u32,
+        tensor_name: &str,
+        bytes: &[u8],
+    ) {
         let mut b = GgufBuilder::new().version(3).architecture("llama");
         if no == 1 {
             b = b.metadata("split.tensors.count", MetadataValue::Int32(2));
@@ -280,7 +287,12 @@ mod tests {
         b = b
             .metadata("split.no", MetadataValue::Uint16(no as u16))
             .metadata("split.count", MetadataValue::Uint16(count as u16))
-            .tensor(TensorToWrite::new(tensor_name, vec![4], GgmlType::F32, bytes.to_vec()));
+            .tensor(TensorToWrite::new(
+                tensor_name,
+                vec![4],
+                GgmlType::F32,
+                bytes.to_vec(),
+            ));
         b.write_to_file(dir.join(name)).unwrap();
     }
 
@@ -289,8 +301,22 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let a = vec![1.0f32, 2.0, 3.0, 4.0];
         let b = vec![5.0f32, 6.0, 7.0, 8.0];
-        write_single_shard(dir.path(), "model-00001-of-00002.gguf", 1, 2, "a.weight", bytemuck::cast_slice(&a));
-        write_single_shard(dir.path(), "model-00002-of-00002.gguf", 2, 2, "b.weight", bytemuck::cast_slice(&b));
+        write_single_shard(
+            dir.path(),
+            "model-00001-of-00002.gguf",
+            1,
+            2,
+            "a.weight",
+            bytemuck::cast_slice(&a),
+        );
+        write_single_shard(
+            dir.path(),
+            "model-00002-of-00002.gguf",
+            2,
+            2,
+            "b.weight",
+            bytemuck::cast_slice(&b),
+        );
 
         // Opening the *second* shard directly must still discover shard 1
         // and merge both.
@@ -308,8 +334,22 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let a = vec![1.0f32, 2.0, 3.0, 4.0];
         let b = vec![5.0f32, 6.0, 7.0, 8.0];
-        write_single_shard(dir.path(), "model-00001-of-00002.gguf", 1, 2, "a.weight", bytemuck::cast_slice(&a));
-        write_single_shard(dir.path(), "model-00002-of-00002.gguf", 2, 2, "b.weight", bytemuck::cast_slice(&b));
+        write_single_shard(
+            dir.path(),
+            "model-00001-of-00002.gguf",
+            1,
+            2,
+            "a.weight",
+            bytemuck::cast_slice(&a),
+        );
+        write_single_shard(
+            dir.path(),
+            "model-00002-of-00002.gguf",
+            2,
+            2,
+            "b.weight",
+            bytemuck::cast_slice(&b),
+        );
 
         let gguf = GgufFile::open(dir.path()).unwrap();
         assert_eq!(gguf.data.tensors.len(), 2);
@@ -319,7 +359,14 @@ mod tests {
     fn test_open_missing_sibling_shard_errors() {
         let dir = TempDir::new().unwrap();
         let a = vec![1.0f32, 2.0, 3.0, 4.0];
-        write_single_shard(dir.path(), "model-00001-of-00002.gguf", 1, 2, "a.weight", bytemuck::cast_slice(&a));
+        write_single_shard(
+            dir.path(),
+            "model-00001-of-00002.gguf",
+            1,
+            2,
+            "a.weight",
+            bytemuck::cast_slice(&a),
+        );
         // shard 2 deliberately not written
 
         let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
@@ -330,7 +377,12 @@ mod tests {
     fn test_open_non_split_file_unaffected() {
         let dir = TempDir::new().unwrap();
         let mut b = GgufBuilder::new().version(3).architecture("llama");
-        b = b.tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![0u8; 16]));
+        b = b.tensor(TensorToWrite::new(
+            "a.weight",
+            vec![4],
+            GgmlType::F32,
+            vec![0u8; 16],
+        ));
         let path = dir.path().join("model.gguf");
         b.write_to_file(&path).unwrap();
 
@@ -349,9 +401,15 @@ mod tests {
         let mut b = GgufBuilder::new().version(3).architecture("llama");
         b = b
             .metadata("split.no", MetadataValue::Uint16(1))
-            .metadata("split.count", MetadataValue::Uint16(3))  // Mismatch: filename says 2, metadata says 3
-            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&data).to_vec()));
-        b.write_to_file(dir.path().join("model-00001-of-00002.gguf")).unwrap();
+            .metadata("split.count", MetadataValue::Uint16(3)) // Mismatch: filename says 2, metadata says 3
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&data).to_vec(),
+            ));
+        b.write_to_file(dir.path().join("model-00001-of-00002.gguf"))
+            .unwrap();
 
         let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
         assert!(matches!(err, GgufError::InvalidData(_)));
@@ -366,19 +424,35 @@ mod tests {
         // `resolve_entry_path` can't disambiguate and must error, naming
         // both files.
         let mut b1 = GgufBuilder::new().version(3).architecture("llama");
-        b1 = b1.tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, vec![0u8; 16]));
+        b1 = b1.tensor(TensorToWrite::new(
+            "a.weight",
+            vec![4],
+            GgmlType::F32,
+            vec![0u8; 16],
+        ));
         b1.write_to_file(dir.path().join("model-one.gguf")).unwrap();
 
         let mut b2 = GgufBuilder::new().version(3).architecture("llama");
-        b2 = b2.tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, vec![0u8; 16]));
+        b2 = b2.tensor(TensorToWrite::new(
+            "b.weight",
+            vec![4],
+            GgmlType::F32,
+            vec![0u8; 16],
+        ));
         b2.write_to_file(dir.path().join("model-two.gguf")).unwrap();
 
         let err = GgufFile::open(dir.path()).unwrap_err();
         let GgufError::InvalidData(msg) = &err else {
             panic!("expected InvalidData, got {err:?}");
         };
-        assert!(msg.contains("model-one.gguf"), "message should name model-one.gguf: {msg}");
-        assert!(msg.contains("model-two.gguf"), "message should name model-two.gguf: {msg}");
+        assert!(
+            msg.contains("model-one.gguf"),
+            "message should name model-one.gguf: {msg}"
+        );
+        assert!(
+            msg.contains("model-two.gguf"),
+            "message should name model-two.gguf: {msg}"
+        );
     }
 
     #[test]
@@ -394,15 +468,27 @@ mod tests {
             .metadata("split.tensors.count", MetadataValue::Int32(5))
             .metadata("split.no", MetadataValue::Uint16(1))
             .metadata("split.count", MetadataValue::Uint16(2))
-            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&a).to_vec()));
-        b1.write_to_file(dir.path().join("model-00001-of-00002.gguf")).unwrap();
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&a).to_vec(),
+            ));
+        b1.write_to_file(dir.path().join("model-00001-of-00002.gguf"))
+            .unwrap();
 
         let mut b2 = GgufBuilder::new().version(3).architecture("llama");
         b2 = b2
             .metadata("split.no", MetadataValue::Uint16(2))
             .metadata("split.count", MetadataValue::Uint16(2))
-            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&b).to_vec()));
-        b2.write_to_file(dir.path().join("model-00002-of-00002.gguf")).unwrap();
+            .tensor(TensorToWrite::new(
+                "b.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&b).to_vec(),
+            ));
+        b2.write_to_file(dir.path().join("model-00002-of-00002.gguf"))
+            .unwrap();
 
         let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
         assert!(matches!(err, GgufError::InvalidData(_)));
@@ -420,8 +506,14 @@ mod tests {
             .metadata("split.tensors.count", MetadataValue::Int32(3))
             .metadata("split.no", MetadataValue::Uint16(1))
             .metadata("split.count", MetadataValue::Uint16(3))
-            .tensor(TensorToWrite::new("a.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&a).to_vec()));
-        b1.write_to_file(dir.path().join("model-00001-of-00003.gguf")).unwrap();
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&a).to_vec(),
+            ));
+        b1.write_to_file(dir.path().join("model-00001-of-00003.gguf"))
+            .unwrap();
 
         // Middle shard is a stray/corrupted file: its filename matches the
         // convention for slot 2 of 3, but its own metadata claims to be
@@ -430,15 +522,27 @@ mod tests {
         b2 = b2
             .metadata("split.no", MetadataValue::Uint16(5))
             .metadata("split.count", MetadataValue::Uint16(9))
-            .tensor(TensorToWrite::new("b.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&b).to_vec()));
-        b2.write_to_file(dir.path().join("model-00002-of-00003.gguf")).unwrap();
+            .tensor(TensorToWrite::new(
+                "b.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&b).to_vec(),
+            ));
+        b2.write_to_file(dir.path().join("model-00002-of-00003.gguf"))
+            .unwrap();
 
         let mut b3 = GgufBuilder::new().version(3).architecture("llama");
         b3 = b3
             .metadata("split.no", MetadataValue::Uint16(3))
             .metadata("split.count", MetadataValue::Uint16(3))
-            .tensor(TensorToWrite::new("c.weight", vec![4], GgmlType::F32, bytemuck::cast_slice(&c).to_vec()));
-        b3.write_to_file(dir.path().join("model-00003-of-00003.gguf")).unwrap();
+            .tensor(TensorToWrite::new(
+                "c.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&c).to_vec(),
+            ));
+        b3.write_to_file(dir.path().join("model-00003-of-00003.gguf"))
+            .unwrap();
 
         let err = GgufFile::open(dir.path().join("model-00001-of-00003.gguf")).unwrap_err();
         assert!(matches!(err, GgufError::InvalidData(_)));
@@ -505,7 +609,10 @@ mod tests {
             f.tensor_data("blk.0.ffn_gate_exps.weight").unwrap()
         );
         // Out-of-bounds reads return None, never panic.
-        assert!(f.tensor_slice(spec.shard, spec.offset, usize::MAX).is_none());
+        assert!(
+            f.tensor_slice(spec.shard, spec.offset, usize::MAX)
+                .is_none()
+        );
         assert!(f.tensor_slice(99, 0, 4).is_none());
     }
 }

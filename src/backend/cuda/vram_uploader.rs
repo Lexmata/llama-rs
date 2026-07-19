@@ -66,11 +66,11 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 
 use crate::model::streaming::{
-    upload_projections_transactional, CachedExpert, DeviceUploader, ProjectionSink,
+    CachedExpert, DeviceUploader, ProjectionSink, upload_projections_transactional,
 };
 
 use super::dequant_weights::{
-    upload_expert_weight_to_store, upload_expert_weight_via_ring, GpuWeightStore,
+    GpuWeightStore, upload_expert_weight_to_store, upload_expert_weight_via_ring,
 };
 
 /// A bounded ring of pinned-host staging buffers feeding a dedicated copy
@@ -113,7 +113,11 @@ impl StagingRing {
     /// lifetime, which is what makes the compute stream's later kernel
     /// launches automatically wait on this ring's uploads (see the module
     /// doc note above).
-    pub fn new(ctx: &Arc<CudaContext>, num_slots: usize, slot_bytes: usize) -> Result<Self, String> {
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        num_slots: usize,
+        slot_bytes: usize,
+    ) -> Result<Self, String> {
         let copy_stream = ctx.new_stream().map_err(|e| format!("copy stream: {e}"))?;
         let mut slots = Vec::with_capacity(num_slots);
         let mut slot_events = Vec::with_capacity(num_slots);
@@ -129,7 +133,9 @@ impl StagingRing {
             // an event created without this flag makes `synchronize()` a
             // no-op that does not wait for the recorded work).
             let event = ctx
-                .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))
+                .new_event(Some(
+                    cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC,
+                ))
                 .map_err(|e| format!("staging-slot reuse event: {e}"))?;
             slot_events.push(event);
         }
@@ -260,7 +266,9 @@ impl<'a> GpuExpertUploader<'a> {
         match self.ring.as_deref_mut() {
             Some(ring) => upload_expert_weight_via_ring(self.store, ring, name, tensor)
                 .map_err(|e| e.to_string()),
-            None => upload_expert_weight_to_store(self.store, name, tensor).map_err(|e| e.to_string()),
+            None => {
+                upload_expert_weight_to_store(self.store, name, tensor).map_err(|e| e.to_string())
+            }
         }
     }
 }

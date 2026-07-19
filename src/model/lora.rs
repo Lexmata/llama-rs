@@ -100,8 +100,11 @@ pub struct LoraAdapter {
 impl LoraAdapter {
     /// Create a new LoRA adapter
     pub fn new(in_features: usize, out_features: usize, rank: usize, scaling: f32) -> Self {
-        // Initialize A with small random values, B with zeros
-        // This ensures the adapter starts as a no-op
+        // Both A and B are zero-initialized. Since B = 0, the low-rank update
+        // A @ B is zero, so the adapter is a no-op at load time. This crate loads
+        // pretrained adapter weights (which overwrite these tensors), so zeroed A
+        // is fine; a trainable-from-scratch adapter would instead need A seeded
+        // with small random values (out of scope here).
         let lora_a = Tensor::zeros(vec![rank, in_features], DType::F32);
         let lora_b = Tensor::zeros(vec![out_features, rank], DType::F32);
 
@@ -270,19 +273,47 @@ impl LoraAdapters {
                         file.tensor_data(&tensor_info.name),
                         file.tensor_data(&b_name),
                     ) {
-                        // Convert to F32 tensors
-                        // For now, assume F32 format. A full implementation would handle
-                        // different dtypes based on tensor_info.dtype
+                        // Convert raw tensor bytes to F32 based on the stored dtype.
+                        // GGUF LoRA adapters are usually F32, but F16/BF16 adapters
+                        // exist and must be converted rather than blindly reinterpreted
+                        // as F32 (which would yield garbage). Unsupported dtypes are a
+                        // hard error rather than a silent skip.
                         let a_shape: Vec<usize> =
                             tensor_info.dims.iter().map(|&d| d as usize).collect();
                         let b_shape: Vec<usize> = b_info.dims.iter().map(|&d| d as usize).collect();
 
-                        if let (Ok(a_floats), Ok(b_floats)) = (
-                            bytemuck::try_cast_slice::<u8, f32>(a_data),
-                            bytemuck::try_cast_slice::<u8, f32>(b_data),
-                        ) && let (Ok(a_tensor), Ok(b_tensor)) = (
-                            Tensor::from_f32(a_floats, a_shape),
-                            Tensor::from_f32(b_floats, b_shape),
+                        let to_f32 = |data: &[u8],
+                                      dtype: crate::gguf::GgmlType,
+                                      name: &str|
+                         -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+                            use crate::gguf::GgmlType;
+                            match dtype {
+                                GgmlType::F32 => bytemuck::try_cast_slice::<u8, f32>(data)
+                                    .map(<[f32]>::to_vec)
+                                    .map_err(|e| {
+                                        format!("LoRA adapter tensor '{name}' F32 cast failed: {e}")
+                                            .into()
+                                    }),
+                                GgmlType::F16 => {
+                                    Ok(crate::safetensors::reader::f16_to_f32(data))
+                                }
+                                GgmlType::BF16 => {
+                                    Ok(crate::safetensors::reader::bf16_to_f32(data))
+                                }
+                                other => Err(format!(
+                                    "LoRA adapter tensor '{name}' dtype {other:?} not supported; \
+                                     only F32, F16, BF16"
+                                )
+                                .into()),
+                            }
+                        };
+
+                        let a_floats = to_f32(a_data, tensor_info.dtype, &tensor_info.name)?;
+                        let b_floats = to_f32(b_data, b_info.dtype, &b_name)?;
+
+                        if let (Ok(a_tensor), Ok(b_tensor)) = (
+                            Tensor::from_f32(&a_floats, a_shape),
+                            Tensor::from_f32(&b_floats, b_shape),
                         ) {
                             let adapter =
                                 LoraAdapter::from_tensors(a_tensor, b_tensor, config.scaling());

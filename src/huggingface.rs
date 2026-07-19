@@ -35,6 +35,28 @@ pub enum HfError {
 
     #[error("No GGUF files found in repository")]
     NoGgufFiles,
+
+    #[error(
+        "Downloaded file size mismatch for {filename}: expected {expected} bytes, got {actual} bytes"
+    )]
+    SizeMismatch {
+        filename: String,
+        expected: u64,
+        actual: u64,
+    },
+}
+
+/// Compare the number of bytes actually written against the expected size.
+///
+/// `expected` is `None` when the size is unknown (e.g. the response carried no
+/// `Content-Length` header), in which case the check is skipped and `Ok(())`
+/// is returned. On a mismatch the `(expected, actual)` pair is returned so the
+/// caller can build a precise error.
+fn check_download_size(expected: Option<u64>, actual: u64) -> Result<(), (u64, u64)> {
+    match expected {
+        Some(expected) if expected != actual => Err((expected, actual)),
+        _ => Ok(()),
+    }
 }
 
 pub type HfResult<T> = Result<T, HfError>;
@@ -367,34 +389,63 @@ impl HfClient {
 
         // Download to temporary file first
         let temp_path = cached_path.with_extension("tmp");
-        let mut file = File::create(&temp_path)?;
 
-        let mut downloaded: u64 = 0;
-        let mut buffer = [0u8; 8192];
+        // Stream the body into the temp file, verify the byte count against the
+        // expected size (Content-Length), and only then promote it into the
+        // cache. Any failure inside this block leaves `temp_path` on disk; the
+        // cleanup below removes it so a partial/truncated download never gets
+        // renamed into the cache.
+        let download_result = (|| -> HfResult<()> {
+            let mut file = File::create(&temp_path)?;
 
-        use std::io::Read;
-        let mut reader = response;
+            let mut downloaded: u64 = 0;
+            let mut buffer = [0u8; 8192];
 
-        loop {
-            let bytes_read = reader.read(&mut buffer)?;
-            if bytes_read == 0 {
-                break;
+            use std::io::Read;
+            let mut reader = response;
+
+            loop {
+                let bytes_read = reader.read(&mut buffer)?;
+                if bytes_read == 0 {
+                    break;
+                }
+
+                file.write_all(&buffer[..bytes_read])?;
+                downloaded += bytes_read as u64;
+
+                if let Some(ref pb) = progress_bar {
+                    pb.set_position(downloaded);
+                }
             }
 
-            file.write_all(&buffer[..bytes_read])?;
-            downloaded += bytes_read as u64;
+            file.flush()?;
 
-            if let Some(ref pb) = progress_bar {
-                pb.set_position(downloaded);
+            // Verify the downloaded byte count. When Content-Length is absent
+            // the check is skipped (we simply cannot verify), but a present
+            // header that disagrees with the bytes written is a hard error.
+            if let Err((expected, actual)) = check_download_size(total_size, downloaded) {
+                return Err(HfError::SizeMismatch {
+                    filename: filename.to_string(),
+                    expected,
+                    actual,
+                });
             }
-        }
+
+            // Rename temp file to final path only after size verification.
+            drop(file);
+            fs::rename(&temp_path, &cached_path)?;
+            Ok(())
+        })();
 
         if let Some(pb) = progress_bar {
             pb.finish_with_message("Download complete");
         }
 
-        // Rename temp file to final path
-        fs::rename(&temp_path, &cached_path)?;
+        if let Err(e) = download_result {
+            // Ensure no partial temp file is left behind on any error path.
+            let _ = fs::remove_file(&temp_path);
+            return Err(e);
+        }
 
         if show_progress {
             println!("Saved to: {}", cached_path.display());
@@ -533,6 +584,31 @@ mod tests {
         );
 
         assert!(HfClient::parse_repo_id("invalid").is_err());
+    }
+
+    #[test]
+    fn test_check_download_size_matches() {
+        // Exact match passes.
+        assert!(check_download_size(Some(1024), 1024).is_ok());
+    }
+
+    #[test]
+    fn test_check_download_size_absent_header_skips() {
+        // No Content-Length -> cannot verify, must not error.
+        assert!(check_download_size(None, 0).is_ok());
+        assert!(check_download_size(None, 999_999).is_ok());
+    }
+
+    #[test]
+    fn test_check_download_size_truncated() {
+        // Fewer bytes than expected (truncated stream) is a mismatch.
+        assert_eq!(check_download_size(Some(2048), 1024), Err((2048, 1024)));
+    }
+
+    #[test]
+    fn test_check_download_size_overrun() {
+        // More bytes than expected is also a mismatch.
+        assert_eq!(check_download_size(Some(1024), 2048), Err((1024, 2048)));
     }
 
     #[test]

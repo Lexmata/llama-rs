@@ -47,11 +47,14 @@ pub fn add(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
 fn add_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if super::simd::has_avx2() {
+        // SAFETY: has_avx2() confirmed AVX2 support above before this
+        // #[target_feature(enable = "avx2")] call.
         unsafe { add_f32_avx2(a, b, out) };
     }
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { add_f32_neon(a, b, out) };
         return;
     }
@@ -141,11 +144,14 @@ pub fn mul(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
 fn mul_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if super::simd::has_avx2() {
+        // SAFETY: has_avx2() confirmed AVX2 support above before this
+        // #[target_feature(enable = "avx2")] call.
         unsafe { mul_f32_avx2(a, b, out) };
     }
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { mul_f32_neon(a, b, out) };
         return;
     }
@@ -231,11 +237,14 @@ pub fn scale(a: &Tensor, scalar: f32, out: &mut Tensor) -> BackendResult<()> {
 fn scale_f32_simd(a: &[f32], scalar: f32, out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if super::simd::has_avx2() {
+        // SAFETY: has_avx2() confirmed AVX2 support above before this
+        // #[target_feature(enable = "avx2")] call.
         unsafe { scale_f32_avx2(a, scalar, out) };
     }
 
     #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { scale_f32_neon(a, scalar, out) };
         return;
     }

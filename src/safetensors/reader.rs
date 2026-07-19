@@ -365,7 +365,9 @@ impl ShardedSafeTensors {
     /// mirroring `GgufFile::tensor_slice`.
     pub fn tensor_slice(&self, shard: usize, offset: u64, len: usize) -> Option<&[u8]> {
         let file = self.shards.get(shard)?;
-        let start = usize::try_from(offset).ok()?.checked_add(file.data_offset)?;
+        let start = usize::try_from(offset)
+            .ok()?
+            .checked_add(file.data_offset)?;
         let end = start.checked_add(len)?;
         if end > file.mmap.len() {
             return None;
@@ -498,7 +500,9 @@ mod tests {
     fn test_bf16_to_f32_tolerates_misaligned_slice() {
         // 34-byte buffer; &buf[1..33] is 32 bytes (16 bf16 values) starting
         // at an odd offset relative to the allocation.
-        let vals: Vec<half::bf16> = (0..17).map(|i| half::bf16::from_f32(i as f32 * 0.5)).collect();
+        let vals: Vec<half::bf16> = (0..17)
+            .map(|i| half::bf16::from_f32(i as f32 * 0.5))
+            .collect();
         let mut buf = Vec::with_capacity(34);
         buf.push(0xAAu8); // pad byte to force misalignment
         for v in &vals {
@@ -508,7 +512,10 @@ mod tests {
 
         let misaligned = &buf[1..33]; // 16 values, odd start offset
         let out = std::panic::catch_unwind(|| bf16_to_f32(misaligned));
-        assert!(out.is_ok(), "bf16_to_f32 must not panic on misaligned input");
+        assert!(
+            out.is_ok(),
+            "bf16_to_f32 must not panic on misaligned input"
+        );
         let out = out.unwrap();
         assert_eq!(out.len(), 16);
         for (i, &f) in out.iter().enumerate() {
@@ -519,7 +526,9 @@ mod tests {
     /// A4: same alignment tolerance for `f16_to_f32`.
     #[test]
     fn test_f16_to_f32_tolerates_misaligned_slice() {
-        let vals: Vec<half::f16> = (0..17).map(|i| half::f16::from_f32(i as f32 * 0.25)).collect();
+        let vals: Vec<half::f16> = (0..17)
+            .map(|i| half::f16::from_f32(i as f32 * 0.25))
+            .collect();
         let mut buf = Vec::with_capacity(34);
         buf.push(0xAAu8);
         for v in &vals {
@@ -728,7 +737,12 @@ mod tests {
         write_test_safetensors(
             dir.path(),
             &[
-                ("w2d", vec![3, 4], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+                (
+                    "w2d",
+                    vec![3, 4],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes.clone(),
+                ),
                 ("w1d", vec![4], SafeTensorsDtype::F32, f32_bytes.clone()),
             ],
         );
@@ -747,7 +761,10 @@ mod tests {
         // 1D not transposed
         assert_eq!(st.tensor_spec("w1d").unwrap().shape, vec![4]);
         // bounds-checked, never panics
-        assert!(st.tensor_slice(spec.shard, spec.offset, usize::MAX).is_none());
+        assert!(
+            st.tensor_slice(spec.shard, spec.offset, usize::MAX)
+                .is_none()
+        );
         assert!(st.tensor_slice(99, 0, 4).is_none());
         // unknown name / unsupported dtype -> None
         assert!(st.tensor_spec("nope").is_none());

@@ -33,6 +33,9 @@ pub enum ModelError {
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
+    #[error("Unsupported capability: {0}")]
+    UnsupportedCapability(String),
+
     #[error("Context length exceeded: {current} > {max}")]
     ContextLengthExceeded { current: usize, max: usize },
 

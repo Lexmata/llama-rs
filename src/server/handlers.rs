@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream::{self, Stream};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
 
 #[cfg(feature = "rag")]
 use axum::extract::Path;
@@ -155,6 +155,75 @@ async fn acquire_inference_slot(
     Ok((permit, guard))
 }
 
+/// Owned analogue of [`QueueGuard`] that holds an `Arc<AppState>` instead of
+/// borrowing it. Required by the streaming chat path, where the queue slot must
+/// outlive the handler and travel into the `'static` SSE stream. On drop it
+/// releases both the queue-depth and active-request counters, mirroring
+/// `QueueGuard`'s post-`promote` accounting.
+pub struct OwnedQueueGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for OwnedQueueGuard {
+    fn drop(&mut self) {
+        // Drop can't be async; use try_lock, matching QueueGuard::drop.
+        if let Ok(mut depth) = self.state.request_queue.queue_depth.try_lock()
+            && *depth > 0
+        {
+            *depth -= 1;
+        }
+        if let Ok(mut act) = self.state.request_queue.active.try_lock()
+            && *act > 0
+        {
+            *act -= 1;
+        }
+    }
+}
+
+/// Owned counterpart to [`acquire_inference_slot`]: acquires a queue slot and
+/// the inference semaphore, returning an owned permit and an [`OwnedQueueGuard`]
+/// so both can be moved into a `'static` SSE stream that finishes generating
+/// after the handler has returned.
+async fn acquire_inference_slot_owned(
+    state: Arc<AppState>,
+) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), Response> {
+    // Enqueue (bounded by max_queue_depth).
+    {
+        let mut depth = state.request_queue.queue_depth.lock().await;
+        if *depth >= state.request_queue.max_queue_depth {
+            let error = ErrorResponse::new(
+                "Server overloaded: request queue is full",
+                "rate_limit_exceeded",
+            );
+            return Err((StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response());
+        }
+        *depth += 1;
+    }
+
+    // Wait for a semaphore permit (FIFO by tokio Semaphore fairness).
+    let permit = match state.inference_semaphore.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            // Undo the queue-depth increment we just made.
+            if let Ok(mut depth) = state.request_queue.queue_depth.try_lock()
+                && *depth > 0
+            {
+                *depth -= 1;
+            }
+            let error = ErrorResponse::new("Server shutting down", "server_error");
+            return Err((StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response());
+        }
+    };
+
+    // Promote to active.
+    {
+        let mut active = state.request_queue.active.lock().await;
+        *active += 1;
+    }
+
+    Ok((permit, OwnedQueueGuard { state }))
+}
+
 // =============================================================================
 // Health & Models
 // =============================================================================
@@ -208,6 +277,19 @@ pub async fn embeddings(
         Err(r) => return r,
     };
 
+    // Validate encoding_format up front: "float" (default) returns raw arrays,
+    // "base64" returns little-endian f32 bytes as base64; anything else is a 400.
+    match request.encoding_format.as_str() {
+        "float" | "base64" => {}
+        other => {
+            let error = ErrorResponse::new(
+                format!("Unknown encoding_format: {}", other),
+                "invalid_request_error",
+            );
+            return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+        }
+    }
+
     let texts = match request.input {
         EmbeddingInput::Single(ref s) => vec![s.as_str()],
         EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
@@ -254,16 +336,76 @@ pub async fn embeddings(
         }
     }
 
-    Json(EmbeddingResponse {
-        object: "list".to_string(),
-        data: results,
-        model: model_name.clone(),
-        usage: EmbeddingUsage {
-            prompt_tokens: total_prompt_tokens,
-            total_tokens: total_prompt_tokens,
-        },
-    })
-    .into_response()
+    if request.encoding_format == "base64" {
+        // base64 format: the `embedding` field becomes a base64 string of the
+        // little-endian f32 bytes instead of a JSON number array. Built as a
+        // serde_json::Value since EmbeddingData::embedding is typed Vec<f32>.
+        let data: Vec<serde_json::Value> = results
+            .into_iter()
+            .map(|d| {
+                serde_json::json!({
+                    "object": d.object,
+                    "embedding": encode_f32_base64(&d.embedding),
+                    "index": d.index,
+                })
+            })
+            .collect();
+
+        Json(serde_json::json!({
+            "object": "list",
+            "data": data,
+            "model": model_name.clone(),
+            "usage": {
+                "prompt_tokens": total_prompt_tokens,
+                "total_tokens": total_prompt_tokens,
+            },
+        }))
+        .into_response()
+    } else {
+        Json(EmbeddingResponse {
+            object: "list".to_string(),
+            data: results,
+            model: model_name.clone(),
+            usage: EmbeddingUsage {
+                prompt_tokens: total_prompt_tokens,
+                total_tokens: total_prompt_tokens,
+            },
+        })
+        .into_response()
+    }
+}
+
+/// Encode f32 values as little-endian bytes, then standard (padded) base64.
+/// Matches OpenAI's `encoding_format: "base64"` embedding representation. The
+/// repo has no base64 dependency, so this is a small self-contained encoder.
+fn encode_f32_base64(values: &[f32]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 // =============================================================================
@@ -274,6 +416,17 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Response {
+    // Real per-token streaming lives on its own path: it acquires an *owned*
+    // queue slot and drives generation inside a blocking task, emitting SSE
+    // deltas as each token is produced (rather than generating to completion
+    // first). See `stream_chat_completion`.
+    if request.stream {
+        return match stream_chat_completion(state, request).await {
+            Ok(resp) => resp,
+            Err(resp) => resp,
+        };
+    }
+
     let (_permit, _guard) = match acquire_inference_slot(&state).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -311,7 +464,7 @@ pub async fn chat_completions(
     )
     .await
     {
-        Ok((response_text, prompt_tokens, completion_tokens)) => {
+        Ok((response_text, prompt_tokens, completion_tokens, gen_finish)) => {
             let (message, finish_reason) = if has_tools {
                 match parse_tool_calls(&response_text, forced_function.as_deref()) {
                     Some(tool_calls) => (
@@ -330,7 +483,7 @@ pub async fn chat_completions(
                             tool_calls: None,
                             tool_call_id: None,
                         },
-                        "stop".to_string(),
+                        gen_finish.clone(),
                     ),
                 }
             } else {
@@ -341,39 +494,29 @@ pub async fn chat_completions(
                         tool_calls: None,
                         tool_call_id: None,
                     },
-                    "stop".to_string(),
+                    gen_finish.clone(),
                 )
             };
 
-            if request.stream {
-                let stream = create_chat_stream(
-                    request_id,
-                    model_name.clone(),
-                    created,
-                    response_text,
+            // Streaming (`request.stream == true`) is handled earlier by
+            // `stream_chat_completion`; this path is the non-streaming JSON body.
+            let response = ChatCompletionResponse {
+                id: request_id,
+                object: "chat.completion".to_string(),
+                created,
+                model: model_name.clone(),
+                choices: vec![ChatCompletionChoice {
+                    index: 0,
+                    message,
+                    finish_reason,
+                }],
+                usage: Usage {
                     prompt_tokens,
                     completion_tokens,
-                );
-                Sse::new(stream).into_response()
-            } else {
-                let response = ChatCompletionResponse {
-                    id: request_id,
-                    object: "chat.completion".to_string(),
-                    created,
-                    model: model_name.clone(),
-                    choices: vec![ChatCompletionChoice {
-                        index: 0,
-                        message,
-                        finish_reason,
-                    }],
-                    usage: Usage {
-                        prompt_tokens,
-                        completion_tokens,
-                        total_tokens: prompt_tokens + completion_tokens,
-                    },
-                };
-                Json(response).into_response()
-            }
+                    total_tokens: prompt_tokens + completion_tokens,
+                },
+            };
+            Json(response).into_response()
         }
         Err(e) => {
             let error = ErrorResponse::new(e.to_string(), "server_error");
@@ -390,6 +533,18 @@ pub async fn completions(
     State(state): State<Arc<AppState>>,
     Json(request): Json<CompletionRequest>,
 ) -> Response {
+    // Streaming is not wired for /v1/completions: the chat SSE helper emits
+    // `chat.completion.chunk` objects, which are the wrong schema for a text
+    // completion. Rather than silently downgrade `stream:true` to a non-SSE
+    // body, reject it explicitly so clients don't wait forever for SSE frames.
+    if request.stream {
+        let error = ErrorResponse::new(
+            "Streaming is not supported on /v1/completions; set \"stream\": false",
+            "invalid_request_error",
+        );
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+
     let (_permit, _guard) = match acquire_inference_slot(&state).await {
         Ok(v) => v,
         Err(r) => return r,
@@ -415,7 +570,7 @@ pub async fn completions(
     )
     .await
     {
-        Ok((response_text, prompt_tokens, completion_tokens)) => {
+        Ok((response_text, prompt_tokens, completion_tokens, finish_reason)) => {
             let response = CompletionResponse {
                 id: request_id,
                 object: "text_completion".to_string(),
@@ -424,7 +579,7 @@ pub async fn completions(
                 choices: vec![CompletionChoice {
                     text: response_text,
                     index: 0,
-                    finish_reason: "stop".to_string(),
+                    finish_reason,
                 }],
                 usage: Usage {
                     prompt_tokens,
@@ -698,9 +853,9 @@ async fn generate_response(
     prompt: &str,
     max_tokens: usize,
     sampler_config: SamplerConfig,
-    _stop_sequences: Option<&[String]>,
+    stop_sequences: Option<&[String]>,
     use_json_grammar: bool,
-) -> Result<(String, usize, usize), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
     let model = state.model.read().await;
     let tokenizer = state.tokenizer.read().await;
     let config = state.config.read().await;
@@ -730,18 +885,37 @@ async fn generate_response(
     let prompt_len = prompt_tokens.len();
     let mut all_tokens = prompt_tokens.clone();
 
-    // Prefill
+    // Prefill: run a single batched forward pass over every prompt token except
+    // the last one so the KV cache advances correctly. Errors are propagated
+    // (previously each token was forwarded individually with `let _ =`, which
+    // swallowed errors and could mis-advance the cache).
     if prompt_tokens.len() > 1 {
-        for (i, &token) in prompt_tokens[..prompt_tokens.len() - 1].iter().enumerate() {
-            if i < config.max_seq_len {
-                let _ = model.forward(&[token], &mut ctx);
-            }
+        let prefill_len = (prompt_tokens.len() - 1).min(config.max_seq_len);
+        if prefill_len > 0 {
+            model.forward(&prompt_tokens[..prefill_len], &mut ctx)?;
         }
     }
 
     let stop_patterns = chat_template.stop_patterns();
+    let user_stops: &[String] = stop_sequences.unwrap_or(&[]);
+
+    // Earliest index at which any stop sequence (chat-template pattern or
+    // caller-supplied `stop`) occurs in `text`, if any.
+    let earliest_stop = |text: &str| -> Option<usize> {
+        stop_patterns
+            .iter()
+            .map(|p| &**p)
+            .chain(user_stops.iter().map(|s| s.as_str()))
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| text.find(p))
+            .min()
+    };
+
     let mut response_text = String::new();
     let mut completion_tokens = 0;
+    // Defaults to "length": if the loop exhausts `max_tokens` without hitting
+    // EOS or a stop sequence, the response was truncated by the token budget.
+    let mut finish_reason = "length";
 
     for _ in 0..max_tokens {
         let last_token = *all_tokens
@@ -750,76 +924,46 @@ async fn generate_response(
 
         let logits = model.forward(&[last_token], &mut ctx)?;
 
-        // Apply grammar constraint if active
-        if let Some(ref gs) = grammar_sampler {
+        // Apply grammar constraint if active, otherwise sample directly.
+        let next_token = if let Some(ref gs) = grammar_sampler {
             let mut logit_data = logits.as_f32()?.to_vec();
             gs.apply_mask(&mut logit_data);
-            // Sample from masked logits via the tensor
             let masked_logits =
                 crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-            let next_token = sampler.sample(&masked_logits, &all_tokens);
-
-            if next_token == tokenizer.special_tokens.eos_token_id {
-                break;
-            }
-
-            if let Ok(text) = tokenizer.decode(&[next_token]) {
-                if let Some(ref mut gs) = grammar_sampler {
-                    gs.record_token(&text);
-                }
-                let combined = format!("{}{}", response_text, text);
-                let should_stop = stop_patterns.iter().any(|p| combined.contains(p));
-                if should_stop {
-                    for pattern in stop_patterns {
-                        if let Some(idx) = combined.find(pattern) {
-                            response_text = combined[..idx].to_string();
-                            return Ok((
-                                response_text.trim().to_string(),
-                                prompt_len,
-                                completion_tokens,
-                            ));
-                        }
-                    }
-                    break;
-                }
-                response_text.push_str(&text);
-            }
-
-            all_tokens.push(next_token);
-            completion_tokens += 1;
-
-            if grammar_sampler.as_ref().is_some_and(|gs| gs.is_complete()) {
-                break;
-            }
+            sampler.sample(&masked_logits, &all_tokens)
         } else {
-            let next_token = sampler.sample(&logits, &all_tokens);
+            sampler.sample(&logits, &all_tokens)
+        };
 
-            if next_token == tokenizer.special_tokens.eos_token_id {
-                break;
+        if next_token == tokenizer.special_tokens.eos_token_id {
+            finish_reason = "stop";
+            break;
+        }
+
+        if let Ok(text) = tokenizer.decode(&[next_token]) {
+            if let Some(ref mut gs) = grammar_sampler {
+                gs.record_token(&text);
             }
-
-            if let Ok(text) = tokenizer.decode(&[next_token]) {
-                let combined = format!("{}{}", response_text, text);
-                let should_stop = stop_patterns.iter().any(|p| combined.contains(p));
-                if should_stop {
-                    for pattern in stop_patterns {
-                        if let Some(idx) = combined.find(pattern) {
-                            response_text = combined[..idx].to_string();
-                            return Ok((
-                                response_text.trim().to_string(),
-                                prompt_len,
-                                completion_tokens,
-                            ));
-                        }
-                    }
-                    break;
-                }
-                response_text.push_str(&text);
+            let combined = format!("{}{}", response_text, text);
+            if let Some(idx) = earliest_stop(&combined) {
+                response_text = combined[..idx].to_string();
+                return Ok((
+                    response_text.trim().to_string(),
+                    prompt_len,
+                    completion_tokens,
+                    "stop".to_string(),
+                ));
             }
+            response_text.push_str(&text);
+        }
 
-            all_tokens.push(next_token);
-            completion_tokens += 1;
+        all_tokens.push(next_token);
+        completion_tokens += 1;
+
+        if grammar_sampler.as_ref().is_some_and(|gs| gs.is_complete()) {
+            finish_reason = "stop";
+            break;
         }
     }
 
@@ -827,80 +971,530 @@ async fn generate_response(
         response_text.trim().to_string(),
         prompt_len,
         completion_tokens,
+        finish_reason.to_string(),
     ))
 }
 
-/// Create streaming response for chat completions with usage in the final chunk
-fn create_chat_stream(
-    request_id: String,
-    model: String,
-    created: u64,
-    response_text: String,
+// =============================================================================
+// Real per-token chat streaming
+// =============================================================================
+
+/// A finished streaming turn's terminal metadata, sent from the generation
+/// worker to the stream after the last content delta.
+struct StreamFinal {
+    finish_reason: String,
+    tool_calls: Option<Vec<ToolCall>>,
     prompt_tokens: usize,
     completion_tokens: usize,
-) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
-    let chunks = vec![
-        // Role chunk
-        ChatCompletionChunk {
-            id: request_id.clone(),
-            object: "chat.completion.chunk".to_string(),
-            created,
-            model: model.clone(),
-            choices: vec![ChatCompletionChunkChoice {
-                index: 0,
-                delta: ChatCompletionDelta {
-                    role: Some(Role::Assistant),
-                    content: None,
-                    tool_calls: None,
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        },
-        // Content chunk
-        ChatCompletionChunk {
-            id: request_id.clone(),
-            object: "chat.completion.chunk".to_string(),
-            created,
-            model: model.clone(),
-            choices: vec![ChatCompletionChunkChoice {
-                index: 0,
-                delta: ChatCompletionDelta {
-                    role: None,
-                    content: Some(response_text),
-                    tool_calls: None,
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        },
-        // Final chunk with finish reason and usage
-        ChatCompletionChunk {
-            id: request_id,
-            object: "chat.completion.chunk".to_string(),
-            created,
-            model,
-            choices: vec![ChatCompletionChunkChoice {
-                index: 0,
-                delta: ChatCompletionDelta {
-                    role: None,
-                    content: None,
-                    tool_calls: None,
-                },
-                finish_reason: Some("stop".to_string()),
-            }],
-            usage: Some(Usage {
-                prompt_tokens,
-                completion_tokens,
-                total_tokens: prompt_tokens + completion_tokens,
-            }),
-        },
-    ];
+}
 
-    stream::iter(chunks.into_iter().map(|chunk| {
-        let data = serde_json::to_string(&chunk).unwrap_or_default();
-        Ok(Event::default().data(data))
-    }))
+/// Message passed over the channel from the blocking generation worker to the
+/// async SSE stream.
+enum StreamMsg {
+    /// One content delta (a chunk of decoded text) as it is produced.
+    Delta(String),
+    /// Terminal metadata: finish reason, any post-hoc tool calls, and usage.
+    Final(StreamFinal),
+}
+
+/// Build one `chat.completion.chunk` SSE event.
+fn chunk_event(
+    id: &str,
+    model: &str,
+    created: u64,
+    delta: ChatCompletionDelta,
+    finish_reason: Option<String>,
+    usage: Option<Usage>,
+) -> Event {
+    let has_choice = delta.role.is_some()
+        || delta.content.is_some()
+        || delta.tool_calls.is_some()
+        || finish_reason.is_some();
+    let chunk = ChatCompletionChunk {
+        id: id.to_string(),
+        object: "chat.completion.chunk".to_string(),
+        created,
+        model: model.to_string(),
+        // A usage-only terminal chunk carries an empty `choices` array.
+        choices: if has_choice {
+            vec![ChatCompletionChunkChoice {
+                index: 0,
+                delta,
+                finish_reason,
+            }]
+        } else {
+            Vec::new()
+        },
+        usage,
+    };
+    let data = serde_json::to_string(&chunk).unwrap_or_default();
+    Event::default().data(data)
+}
+
+/// Decide how much of the not-yet-flushed buffer is safe to emit now given the
+/// active stop sequences.
+///
+/// Returns `(emit_end, full_stop)`:
+/// - if `full_stop` is `Some(idx)`, a stop sequence completed at byte `idx`;
+///   emit `buf[..idx]` and end generation.
+/// - otherwise emit `buf[..emit_end]` and retain `buf[emit_end..]`, which is the
+///   longest suffix that could still become the start of a stop sequence on the
+///   next token. `emit_end` is always a UTF-8 char boundary.
+///
+/// This buffering is what makes streaming stop-sequence handling correct: unlike
+/// the non-stream path (which can retro-actively truncate its accumulated
+/// string), an emitted delta cannot be recalled, so any suffix that might be a
+/// partial stop match must be held back until it is disambiguated.
+fn stop_boundary(buf: &str, stops: &[&str]) -> (usize, Option<usize>) {
+    // Earliest full stop-sequence occurrence, if any.
+    let mut full: Option<usize> = None;
+    for p in stops {
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(i) = buf.find(p) {
+            full = Some(full.map_or(i, |e| e.min(i)));
+        }
+    }
+    if let Some(i) = full {
+        return (i, Some(i));
+    }
+
+    // Longest suffix of `buf` that is a proper prefix of some stop pattern.
+    let mut hold = 0usize;
+    for p in stops {
+        if p.is_empty() {
+            continue;
+        }
+        // A full match was already excluded above, so only prefixes shorter
+        // than the whole pattern matter here.
+        let max_k = (p.len() - 1).min(buf.len());
+        let mut k = max_k;
+        while k > 0 {
+            let split = buf.len() - k;
+            if buf.is_char_boundary(split) && buf.as_bytes()[split..] == p.as_bytes()[..k] {
+                hold = hold.max(k);
+                break;
+            }
+            k -= 1;
+        }
+    }
+    (buf.len() - hold, None)
+}
+
+/// Real per-token streaming chat completion.
+///
+/// Lifetime/threading: `Engine::generate_streaming` yields `GenerationStream<'_>`
+/// borrowing the engine, and it re-applies its own chat template + lacks the
+/// server's tool grammar and user stop sequences — so it is unsuitable here.
+/// Instead we mirror `generate_response`'s decode loop inside a
+/// `spawn_blocking` task, streaming each decoded token over a bounded
+/// `mpsc` channel. The model/tokenizer/backend are cloned out of the
+/// `RwLock`s as `Arc`s (all `Send + Sync`), so no lock guard crosses into the
+/// blocking thread and a concurrent hot-swap cannot invalidate an in-flight
+/// generation. The owned semaphore permit + queue guard travel inside the SSE
+/// stream state and are released when the stream ends (or is dropped on client
+/// disconnect, which also unblocks the worker via a failed `blocking_send`).
+async fn stream_chat_completion(
+    state: Arc<AppState>,
+    request: ChatCompletionRequest,
+) -> Result<Response, Response> {
+    let (permit, guard) = acquire_inference_slot_owned(state.clone()).await?;
+
+    let created = now_secs();
+    let request_id = format!("chatcmpl-{}", created);
+
+    // Clone everything the worker needs out of the shared state up front so no
+    // lock guard has to cross into the blocking thread.
+    let prompt = {
+        let chat_template = state.chat_template.read().await;
+        format_chat_messages(&request.messages, &chat_template, request.tools.as_deref())
+    };
+    let stops: Vec<String> = {
+        let chat_template = state.chat_template.read().await;
+        let mut v: Vec<String> = chat_template
+            .stop_patterns()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if let Some(user) = request.stop.as_ref() {
+            v.extend(user.iter().cloned());
+        }
+        v
+    };
+
+    let model = state.model.read().await.clone();
+    let tokenizer = state.tokenizer.read().await.clone();
+    let backend = state.backend.read().await.clone();
+    let model_name = state.model_name.read().await.clone();
+    let (vocab_size, max_seq_len) = {
+        let config = state.config.read().await;
+        (config.vocab_size, config.max_seq_len)
+    };
+
+    let sampler_config = SamplerConfig {
+        temperature: request.temperature,
+        top_p: request.top_p,
+        frequency_penalty: request.frequency_penalty,
+        presence_penalty: request.presence_penalty,
+        ..Default::default()
+    };
+
+    let has_tools = request.tools.is_some();
+    let forced_function = match &request.tool_choice {
+        Some(ToolChoice::Specific { function, .. }) => Some(function.name.clone()),
+        _ => None,
+    };
+    let max_tokens = request.max_tokens;
+    let include_usage = request
+        .stream_options
+        .as_ref()
+        .map(|o| o.include_usage)
+        .unwrap_or(false);
+
+    // Bounded channel applies backpressure: the worker's `blocking_send` parks
+    // when the client is slow, so generation cannot outrun consumption.
+    let (tx, rx) = mpsc::channel::<StreamMsg>(32);
+
+    tokio::task::spawn_blocking(move || {
+        let mut ctx = model.create_context(backend);
+        let mut sampler = Sampler::new(sampler_config, vocab_size);
+
+        // Optional JSON grammar for tool calling (mirrors `generate_response`).
+        let mut grammar: Option<GrammarSampler> = if has_tools {
+            let vocab: Vec<String> = (0..vocab_size as u32)
+                .map(|id| tokenizer.get_token(id).unwrap_or("").to_string())
+                .collect();
+            Some(GrammarSampler::new(
+                Grammar::Json(crate::sampling::grammar::JsonGrammar {
+                    allow_any: true,
+                    ..Default::default()
+                }),
+                vocab,
+            ))
+        } else {
+            None
+        };
+
+        let prompt_tokens = tokenizer.encode(&prompt, true).unwrap_or_default();
+        let prompt_len = prompt_tokens.len();
+        let mut all_tokens = prompt_tokens.clone();
+
+        // Prefill every prompt token except the last so the KV cache advances.
+        if prompt_tokens.len() > 1 {
+            let prefill_len = (prompt_tokens.len() - 1).min(max_seq_len);
+            if prefill_len > 0
+                && model
+                    .forward(&prompt_tokens[..prefill_len], &mut ctx)
+                    .is_err()
+            {
+                let _ = tx.blocking_send(StreamMsg::Final(StreamFinal {
+                    finish_reason: "stop".to_string(),
+                    tool_calls: None,
+                    prompt_tokens: prompt_len,
+                    completion_tokens: 0,
+                }));
+                return;
+            }
+        }
+
+        let stop_refs: Vec<&str> = stops.iter().map(|s| s.as_str()).collect();
+        let eos = tokenizer.special_tokens.eos_token_id;
+        let bos = tokenizer.special_tokens.bos_token_id;
+
+        let mut pending_bytes: Vec<u8> = Vec::new();
+        // Text generated but not yet flushed: it may be the start of a stop seq.
+        let mut leftover = String::new();
+        // Full generated text, used to resolve tool calls post-generation.
+        let mut full_text = String::new();
+        let mut completion_tokens = 0usize;
+        let mut finish_reason = "length";
+        let mut first_emit = true;
+
+        // Send a content delta, returning false if the client has gone away.
+        let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: String| -> bool {
+            let out = if first_emit {
+                first_emit = false;
+                text.trim_start().to_string()
+            } else {
+                text
+            };
+            if out.is_empty() {
+                return true;
+            }
+            tx.blocking_send(StreamMsg::Delta(out)).is_ok()
+        };
+
+        for _ in 0..max_tokens {
+            let last = *all_tokens.last().unwrap_or(&bos);
+            let logits = match model.forward(&[last], &mut ctx) {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::error!("streaming forward pass failed: {}", e);
+                    finish_reason = "stop";
+                    break;
+                }
+            };
+
+            // Sample, applying the grammar mask when tool calling is active.
+            let next_token = if let Some(ref gs) = grammar {
+                match logits.as_f32() {
+                    Ok(ld) => {
+                        let mut logit_data = ld.to_vec();
+                        gs.apply_mask(&mut logit_data);
+                        match crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
+                        {
+                            Ok(masked) => sampler.sample(&masked, &all_tokens),
+                            Err(_) => sampler.sample(&logits, &all_tokens),
+                        }
+                    }
+                    Err(_) => sampler.sample(&logits, &all_tokens),
+                }
+            } else {
+                sampler.sample(&logits, &all_tokens)
+            };
+
+            if next_token == eos {
+                finish_reason = "stop";
+                break;
+            }
+
+            let piece = tokenizer
+                .decode_token_streaming(next_token, &mut pending_bytes)
+                .unwrap_or_default();
+
+            all_tokens.push(next_token);
+            completion_tokens += 1;
+
+            if !piece.is_empty() {
+                if let Some(ref mut gs) = grammar {
+                    gs.record_token(&piece);
+                }
+                full_text.push_str(&piece);
+
+                // Tool-call turns accumulate silently; the JSON is parsed and
+                // surfaced as `tool_calls` in the final chunk (below) rather
+                // than streamed as content deltas.
+                if !has_tools {
+                    let mut buf = std::mem::take(&mut leftover);
+                    buf.push_str(&piece);
+                    let (emit_end, full_stop) = stop_boundary(&buf, &stop_refs);
+                    if emit_end > 0 && !emit(&tx, buf[..emit_end].to_string()) {
+                        return; // client disconnected
+                    }
+                    if full_stop.is_some() {
+                        finish_reason = "stop";
+                        leftover.clear();
+                        break;
+                    }
+                    leftover = buf[emit_end..].to_string();
+                }
+            }
+
+            if grammar.as_ref().is_some_and(|gs| gs.is_complete()) {
+                finish_reason = "stop";
+                break;
+            }
+        }
+
+        // Flush any held-back tail that never became a stop sequence.
+        if !has_tools && !leftover.is_empty() && !emit(&tx, leftover.clone()) {
+            return;
+        }
+
+        // Resolve the terminal metadata.
+        let (tool_calls, final_reason) = if has_tools {
+            match parse_tool_calls(&full_text, forced_function.as_deref()) {
+                Some(tc) => (Some(tc), "tool_calls".to_string()),
+                None => {
+                    // No tool call was produced: emit the accumulated text as a
+                    // single content delta so the client still sees the reply.
+                    let content = full_text.trim().to_string();
+                    if !content.is_empty() && !emit(&tx, content) {
+                        return;
+                    }
+                    (None, finish_reason.to_string())
+                }
+            }
+        } else {
+            (None, finish_reason.to_string())
+        };
+
+        let _ = tx.blocking_send(StreamMsg::Final(StreamFinal {
+            finish_reason: final_reason,
+            tool_calls,
+            prompt_tokens: prompt_len,
+            completion_tokens,
+        }));
+    });
+
+    let stream = build_sse_stream(
+        request_id,
+        model_name,
+        created,
+        include_usage,
+        rx,
+        permit,
+        guard,
+    );
+    Ok(Sse::new(stream).into_response())
+}
+
+/// SSE emission phases.
+enum SseStage {
+    /// Leading `role: assistant` delta.
+    Role,
+    /// Content deltas and the terminal finish/usage chunk(s).
+    Body,
+    /// Emit the closing `[DONE]` sentinel.
+    Sentinel,
+    /// Stream exhausted; yield `None` (dropping the permit + queue guard).
+    Ended,
+}
+
+/// State threaded through the SSE `unfold`. Owns the semaphore permit and queue
+/// guard so the inference slot is held for exactly the lifetime of the stream.
+struct SseState {
+    stage: SseStage,
+    rx: mpsc::Receiver<StreamMsg>,
+    id: String,
+    model: String,
+    created: u64,
+    include_usage: bool,
+    // Any terminal usage chunk queued after the finish chunk.
+    pending_usage: Option<Event>,
+    _permit: OwnedSemaphorePermit,
+    _guard: OwnedQueueGuard,
+}
+
+/// Build the OpenAI-compatible SSE stream: a leading role chunk, per-token
+/// content deltas, a terminal finish chunk (with `tool_calls`/usage), an
+/// optional usage-only chunk when `stream_options.include_usage` is set, and
+/// the closing `[DONE]` sentinel.
+#[allow(clippy::too_many_arguments)]
+fn build_sse_stream(
+    id: String,
+    model: String,
+    created: u64,
+    include_usage: bool,
+    rx: mpsc::Receiver<StreamMsg>,
+    permit: OwnedSemaphorePermit,
+    guard: OwnedQueueGuard,
+) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    let init = SseState {
+        stage: SseStage::Role,
+        rx,
+        id,
+        model,
+        created,
+        include_usage,
+        pending_usage: None,
+        _permit: permit,
+        _guard: guard,
+    };
+
+    stream::unfold(init, |mut st| async move {
+        match st.stage {
+            SseStage::Role => {
+                st.stage = SseStage::Body;
+                let ev = chunk_event(
+                    &st.id,
+                    &st.model,
+                    st.created,
+                    ChatCompletionDelta {
+                        role: Some(Role::Assistant),
+                        content: None,
+                        tool_calls: None,
+                    },
+                    None,
+                    None,
+                );
+                Some((Ok(ev), st))
+            }
+            SseStage::Body => {
+                // Drain a queued usage-only chunk first, if any: it is the last
+                // frame before the sentinel.
+                if let Some(ev) = st.pending_usage.take() {
+                    st.stage = SseStage::Sentinel;
+                    return Some((Ok(ev), st));
+                }
+                match st.rx.recv().await {
+                    Some(StreamMsg::Delta(text)) => {
+                        let ev = chunk_event(
+                            &st.id,
+                            &st.model,
+                            st.created,
+                            ChatCompletionDelta {
+                                role: None,
+                                content: Some(text),
+                                tool_calls: None,
+                            },
+                            None,
+                            None,
+                        );
+                        Some((Ok(ev), st))
+                    }
+                    Some(StreamMsg::Final(f)) => {
+                        let usage = Usage {
+                            prompt_tokens: f.prompt_tokens,
+                            completion_tokens: f.completion_tokens,
+                            total_tokens: f.prompt_tokens + f.completion_tokens,
+                        };
+                        // OpenAI semantics: with `include_usage`, the finish
+                        // chunk carries `usage: null` and a separate final chunk
+                        // (empty `choices`) carries usage. Without it we keep
+                        // prior behavior: usage rides the finish chunk.
+                        let finish_usage = if st.include_usage {
+                            st.pending_usage = Some(chunk_event(
+                                &st.id,
+                                &st.model,
+                                st.created,
+                                ChatCompletionDelta {
+                                    role: None,
+                                    content: None,
+                                    tool_calls: None,
+                                },
+                                None,
+                                Some(usage),
+                            ));
+                            None
+                        } else {
+                            st.stage = SseStage::Sentinel;
+                            Some(usage)
+                        };
+                        // tool_calls are only resolvable once the whole JSON
+                        // body is generated, so they ride the final chunk here
+                        // rather than being streamed incrementally.
+                        let ev = chunk_event(
+                            &st.id,
+                            &st.model,
+                            st.created,
+                            ChatCompletionDelta {
+                                role: None,
+                                content: None,
+                                tool_calls: f.tool_calls,
+                            },
+                            Some(f.finish_reason),
+                            finish_usage,
+                        );
+                        Some((Ok(ev), st))
+                    }
+                    None => {
+                        // Worker dropped the sender without a Final message
+                        // (e.g. an early return / client disconnect). Emit the
+                        // sentinel and end.
+                        st.stage = SseStage::Ended;
+                        Some((Ok(Event::default().data("[DONE]")), st))
+                    }
+                }
+            }
+            SseStage::Sentinel => {
+                st.stage = SseStage::Ended;
+                Some((Ok(Event::default().data("[DONE]")), st))
+            }
+            SseStage::Ended => None,
+        }
+    })
 }
 
 // =============================================================================
@@ -958,6 +1552,27 @@ pub async fn retrieve(
         && let Some(ref vs_config) = config.vector_search_configuration
     {
         retrieval_config.max_results = vs_config.number_of_results;
+
+        // Map overrideSearchType onto the retrieval config's search strategy.
+        // The engine supports semantic/vector and hybrid; anything else
+        // (including keyword-only, which has no backing variant) is rejected.
+        if let Some(ref st) = vs_config.override_search_type {
+            match st.to_ascii_lowercase().as_str() {
+                "semantic" | "vector" => {
+                    retrieval_config.search_type = crate::rag::SearchType::Semantic;
+                }
+                "hybrid" => {
+                    retrieval_config.search_type = crate::rag::SearchType::Hybrid;
+                }
+                other => {
+                    let error = ErrorResponse::new(
+                        format!("Unsupported overrideSearchType: {}", other),
+                        "invalid_request_error",
+                    );
+                    return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+                }
+            }
+        }
 
         if let Some(ref filter) = vs_config.filter {
             retrieval_config.filter = convert_filter(filter);
@@ -1110,7 +1725,7 @@ pub async fn retrieve_and_generate(
     )
     .await
     {
-        Ok((text, _, _)) => text,
+        Ok((text, _, _, _)) => text,
         Err(e) => {
             let error = ErrorResponse::new(format!("Generation failed: {}", e), "generation_error");
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
@@ -1377,4 +1992,510 @@ fn current_timestamp() -> String {
         .unwrap_or_default()
         .as_secs();
     format!("{}Z", now)
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::post;
+    use tower::ServiceExt; // for `oneshot`
+
+    // -------------------------------------------------------------------------
+    // Pure helper tests (no model, no async runtime required)
+    // -------------------------------------------------------------------------
+
+    /// `encode_f32_base64` must serialize each f32 as little-endian bytes and
+    /// then standard padded base64 — the exact byte layout OpenAI clients decode
+    /// when `encoding_format: "base64"`. Reference strings were produced from
+    /// Python's `base64.b64encode(struct.pack('<f', ...))`, so this fails if the
+    /// encoder's endianness, padding, or alphabet ever regresses.
+    #[test]
+    fn encode_f32_base64_matches_little_endian_reference() {
+        // 1.0f32 -> [0,0,128,63], 2.0f32 -> [0,0,0,64]
+        assert_eq!(encode_f32_base64(&[1.0, 2.0]), "AACAPwAAAEA=");
+        // 0.0f32 -> [0,0,0,0]
+        assert_eq!(encode_f32_base64(&[0.0]), "AAAAAA==");
+        // -1.5, 3.25, 0.0
+        assert_eq!(encode_f32_base64(&[-1.5, 3.25, 0.0]), "AADAvwAAUEAAAAAA");
+        // Empty input -> empty string.
+        assert_eq!(encode_f32_base64(&[]), "");
+    }
+
+    /// A single f32 base64-round-trips to exactly its 4 little-endian bytes.
+    #[test]
+    fn encode_f32_base64_single_value_exact_bytes() {
+        // 3.5f32 little-endian is [0x00, 0x00, 0x60, 0x40].
+        let s = encode_f32_base64(&[3.5]);
+        // Decode by hand from the known alphabet to confirm we get those bytes.
+        let bytes = decode_base64_for_test(&s);
+        assert_eq!(bytes, 3.5f32.to_le_bytes());
+    }
+
+    /// Minimal base64 decoder used only to prove the encoder is not vacuous.
+    fn decode_base64_for_test(s: &str) -> Vec<u8> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let idx = |c: u8| ALPHABET.iter().position(|&a| a == c).unwrap() as u32;
+        let mut out = Vec::new();
+        let chars: Vec<u8> = s.bytes().collect();
+        for chunk in chars.chunks(4) {
+            let pad = chunk.iter().filter(|&&c| c == b'=').count();
+            let n = (idx(chunk[0]) << 18)
+                | (idx(chunk[1]) << 12)
+                | (if chunk[2] == b'=' { 0 } else { idx(chunk[2]) } << 6)
+                | (if chunk[3] == b'=' { 0 } else { idx(chunk[3]) });
+            out.push((n >> 16) as u8);
+            if pad < 2 {
+                out.push((n >> 8) as u8);
+            }
+            if pad < 1 {
+                out.push(n as u8);
+            }
+        }
+        out
+    }
+
+    /// `stop_boundary` must report the earliest byte at which a full stop
+    /// sequence completes so the caller emits only the text before it.
+    #[test]
+    fn stop_boundary_reports_earliest_full_match() {
+        let (emit_end, full_stop) = stop_boundary("hello<end>world", &["<end>"]);
+        assert_eq!(full_stop, Some(5));
+        assert_eq!(emit_end, 5);
+        // With two candidates, the earliest wins.
+        let (emit_end, full_stop) = stop_boundary("aXbYc", &["Y", "X"]);
+        assert_eq!(full_stop, Some(1)); // "X" at index 1 is earlier than "Y" at 3
+        assert_eq!(emit_end, 1);
+    }
+
+    /// A trailing partial prefix of a stop sequence must be held back (not
+    /// emitted yet) because the next token could complete the stop sequence.
+    #[test]
+    fn stop_boundary_holds_back_partial_suffix() {
+        // "<e" is a proper prefix of "<end>" — hold those 2 bytes.
+        let (emit_end, full_stop) = stop_boundary("hello<e", &["<end>"]);
+        assert_eq!(full_stop, None);
+        assert_eq!(emit_end, "hello".len()); // 5 -> holds "<e"
+        // The held-back tail is exactly the partial-match suffix.
+        assert_eq!(&"hello<e"[emit_end..], "<e");
+    }
+
+    /// No stop sequence and no partial suffix means the whole buffer is safe to
+    /// emit immediately.
+    #[test]
+    fn stop_boundary_emits_all_when_no_match() {
+        let (emit_end, full_stop) = stop_boundary("just some text", &["<end>"]);
+        assert_eq!(full_stop, None);
+        assert_eq!(emit_end, "just some text".len());
+        // Empty stop patterns never truncate.
+        let (emit_end, full_stop) = stop_boundary("abc", &[""]);
+        assert_eq!(full_stop, None);
+        assert_eq!(emit_end, 3);
+    }
+
+    // -------------------------------------------------------------------------
+    // Route-level tests against a real (tiny) in-memory model
+    // -------------------------------------------------------------------------
+
+    /// Write a minimal but genuinely loadable dense LLaMA GGUF (1 layer,
+    /// hidden=8, vocab=12) with enough tokenizer metadata for
+    /// `Tokenizer::from_gguf`. `eos_id` lets a test pick an EOS token the model
+    /// will or won't emit, so generation length is controllable.
+    ///
+    /// `dominant` optionally forces a deterministic argmax: the LM-head
+    /// (`output.weight`, ggml layout `[hidden, vocab]`, so each vocab row is a
+    /// contiguous `hidden`-length block) row for `(token, weight)` is filled
+    /// with `weight` while every other row stays a small constant. Choosing a
+    /// `weight` whose sign matches the sign of the normed hidden's component sum
+    /// makes that token's logit the unambiguous maximum, by a margin far larger
+    /// than floating-point reduction noise — eliminating the tied-argmax
+    /// nondeterminism a uniform LM head would produce.
+    fn write_tiny_dense_gguf(
+        eos_id: u32,
+        dominant: Option<(usize, f32)>,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_dense.gguf");
+
+        let hidden = 8usize;
+        let heads = 2usize;
+        let head_dim = hidden / heads;
+        let inter = 16usize;
+        let vocab = 12usize;
+
+        let const_bytes = |n: usize, value: f32| -> Vec<u8> {
+            vec![value; n]
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect()
+        };
+
+        // LM head: uniform 0.01 unless a dominant token is requested, in which
+        // case that token's contiguous `hidden`-length row gets `weight`.
+        let output_weight_bytes = {
+            let mut vals = vec![0.01f32; hidden * vocab];
+            if let Some((tok, weight)) = dominant {
+                for h in 0..hidden {
+                    vals[tok * hidden + h] = weight;
+                }
+            }
+            vals.iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+
+        // Vocabulary: index 0 decodes to "A" (used by the stop-sequence test),
+        // 1 = <s>, 2 = </s>, then single ASCII letters.
+        let token_strings = [
+            "A", "<s>", "</s>", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+        ];
+        assert_eq!(token_strings.len(), vocab);
+        let tokens = MetadataValue::Array(MetadataArray {
+            values: token_strings
+                .iter()
+                .map(|s| MetadataValue::String(s.to_string()))
+                .collect(),
+        });
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .metadata(
+                "llama.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .metadata("llama.block_count", MetadataValue::Uint32(1))
+            .metadata(
+                "llama.attention.head_count",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .metadata(
+                "llama.attention.head_count_kv",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .metadata(
+                "llama.feed_forward_length",
+                MetadataValue::Uint32(inter as u32),
+            )
+            .metadata(
+                "tokenizer.ggml.model",
+                MetadataValue::String("llama".into()),
+            )
+            .metadata("tokenizer.ggml.tokens", tokens)
+            .metadata("tokenizer.ggml.bos_token_id", MetadataValue::Uint32(1))
+            .metadata("tokenizer.ggml.eos_token_id", MetadataValue::Uint32(eos_id));
+
+        b = b
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                GgmlType::F32,
+                const_bytes(hidden * vocab, 0.01),
+            ))
+            .tensor(TensorToWrite::new(
+                "output_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "output.weight",
+                vec![hidden as u64, vocab as u64],
+                GgmlType::F32,
+                output_weight_bytes,
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_q.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_k.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_v.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_output.weight",
+                vec![(heads * head_dim) as u64, hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_gate.weight",
+                vec![hidden as u64, inter as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_up.weight",
+                vec![hidden as u64, inter as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_down.weight",
+                vec![inter as u64, hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ));
+
+        b.write_to_file(&path).unwrap();
+        (dir, path)
+    }
+
+    /// Build a fully-populated `AppState` from a tiny on-disk GGUF. Returns the
+    /// `TempDir` so the caller keeps the backing file alive for the mmap.
+    fn build_state(
+        eos_id: u32,
+        dominant: Option<(usize, f32)>,
+    ) -> (Arc<AppState>, tempfile::TempDir) {
+        use crate::gguf::GgufFile;
+        use crate::model::ModelLoader;
+
+        let (dir, path) = write_tiny_dense_gguf(eos_id, dominant);
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        let chat_template = ChatTemplate::detect(&gguf);
+
+        let loader = ModelLoader::load(&path).unwrap();
+        let model_config = loader.config().clone();
+        let model = loader.build_model().unwrap();
+
+        let state = Arc::new(AppState {
+            model: RwLock::new(Arc::new(model)),
+            tokenizer: RwLock::new(Arc::new(tokenizer)),
+            config: RwLock::new(model_config),
+            model_name: RwLock::new("tiny-test".to_string()),
+            model_path: RwLock::new(path.to_string_lossy().to_string()),
+            chat_template: RwLock::new(chat_template),
+            backend: RwLock::new(Arc::new(crate::backend::cpu::CpuBackend::new())),
+            inference_semaphore: Arc::new(Semaphore::new(1)),
+            request_queue: RequestQueue::new(8, 1),
+        });
+        (state, dir)
+    }
+
+    fn openai_router(state: Arc<AppState>) -> Router {
+        Router::new()
+            .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/completions", post(completions))
+            .route("/v1/embeddings", post(embeddings))
+            .with_state(state)
+    }
+
+    fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn body_string(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    /// `/v1/completions` with `stream: true` is rejected up front (400) because
+    /// the SSE frame schema is chat-shaped and would never satisfy a text
+    /// completion client. The check happens before any model work.
+    #[tokio::test]
+    async fn completions_rejects_streaming_with_400() {
+        let (state, _dir) = build_state(2, None);
+        let app = openai_router(state);
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/completions",
+                serde_json::json!({ "prompt": "A", "stream": true }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    /// An unknown `encoding_format` on `/v1/embeddings` is a 400 before the
+    /// model is ever consulted; only "float" and "base64" are accepted.
+    #[tokio::test]
+    async fn embeddings_rejects_unknown_encoding_format_with_400() {
+        let (state, _dir) = build_state(2, None);
+        let app = openai_router(state);
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/embeddings",
+                serde_json::json!({ "input": "hi", "encoding_format": "protobuf" }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("protobuf"),
+            "error should name the bad format"
+        );
+    }
+
+    /// A streaming chat completion emits real SSE: a leading role chunk, at
+    /// least one `chat.completion.chunk` object carrying a `finish_reason`, and
+    /// the terminal `[DONE]` sentinel. The `[DONE]` frame and finish chunk are
+    /// always emitted regardless of what the tiny model samples, so this asserts
+    /// the streaming wire protocol, not token content.
+    #[tokio::test]
+    async fn chat_completions_streams_sse_chunks_and_done() {
+        let (state, _dir) = build_state(2, None);
+        let app = openai_router(state);
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "messages": [{ "role": "user", "content": "A" }],
+                    "stream": true,
+                    "max_tokens": 4
+                }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            ct.starts_with("text/event-stream"),
+            "expected SSE content-type, got {ct}"
+        );
+
+        let body = body_string(resp).await;
+        // At least the role chunk + finish chunk are chat.completion.chunk frames.
+        let chunk_frames = body.matches("chat.completion.chunk").count();
+        assert!(
+            chunk_frames >= 2,
+            "expected multiple chunk frames, got {chunk_frames}:\n{body}"
+        );
+        assert!(
+            body.contains("\"finish_reason\""),
+            "finish chunk must carry a finish_reason:\n{body}"
+        );
+        assert!(
+            body.contains("[DONE]"),
+            "stream must terminate with [DONE]:\n{body}"
+        );
+        // The role delta is sent first.
+        assert!(
+            body.contains("\"role\":\"assistant\""),
+            "stream must open with an assistant role delta:\n{body}"
+        );
+    }
+
+    /// Non-streaming generation that never emits EOS or a stop sequence reports
+    /// `finish_reason: "length"` when it exhausts `max_tokens`. Determinism is
+    /// guaranteed two ways: `eos_id = 999` is outside the 12-token vocab so EOS
+    /// can never be sampled, and the LM head makes token 3 ("b") the dominant
+    /// argmax so the model emits a fixed "bbb" rather than a tied/random token.
+    /// The token budget is therefore the only possible terminator.
+    #[tokio::test]
+    async fn completions_reports_length_when_max_tokens_exhausted() {
+        let (state, _dir) = build_state(999, Some((3, 4.0)));
+        let app = openai_router(state);
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/completions",
+                serde_json::json!({ "prompt": "A", "stream": false, "max_tokens": 3 }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(
+            body["choices"][0]["finish_reason"], "length",
+            "budget exhaustion must map to length:\n{body}"
+        );
+        // The dominant-token LM head makes generation deterministic.
+        assert_eq!(body["choices"][0]["text"], "bbb");
+    }
+
+    /// A caller-supplied `stop` sequence terminates non-streaming generation
+    /// with `finish_reason: "stop"` and truncates at the stop. The LM head makes
+    /// token 3 ("b") the dominant argmax, so the model deterministically emits
+    /// "b" on the first generated token; `stop: ["b"]` then triggers immediately
+    /// and truncates to the empty string before it. `eos_id = 999` (out of
+    /// vocab) rules out an EOS-driven "stop" so only the stop sequence can fire.
+    #[tokio::test]
+    async fn completions_honors_stop_sequence_with_stop_reason() {
+        let (state, _dir) = build_state(999, Some((3, 4.0)));
+        let app = openai_router(state);
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/completions",
+                serde_json::json!({
+                    "prompt": "A",
+                    "stream": false,
+                    "max_tokens": 8,
+                    "stop": ["b"]
+                }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(
+            body["choices"][0]["finish_reason"], "stop",
+            "a matched stop sequence must map to stop:\n{body}"
+        );
+        // Text before the stop match is emitted; the stop token itself is cut.
+        assert!(
+            !body["choices"][0]["text"].as_str().unwrap().contains("b"),
+            "generated text must be truncated before the stop sequence:\n{body}"
+        );
+    }
 }

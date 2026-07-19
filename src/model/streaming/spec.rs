@@ -54,9 +54,9 @@ impl TensorSpec {
                 self.name
             ));
         }
-        let expert_numel = ne0.checked_mul(ne1).ok_or_else(|| {
-            format!("tensor dimension overflow for {}", self.name)
-        })?;
+        let expert_numel = ne0
+            .checked_mul(ne1)
+            .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?;
         let bytes_per_expert = if self.dtype.is_quantized() {
             let bs = self.dtype.block_size();
             if !expert_numel.is_multiple_of(bs) {
@@ -151,9 +151,9 @@ impl TensorSpec {
         // Pin the stamped [in_dim, out_dim] shape to the actual per-expert
         // byte length so a crafted GGUF can't decorrelate shape metadata
         // from the real data layout.
-        let numel = in_dim.checked_mul(out_dim).ok_or_else(|| {
-            format!("tensor dimension overflow for {}", self.name)
-        })?;
+        let numel = in_dim
+            .checked_mul(out_dim)
+            .ok_or_else(|| format!("tensor dimension overflow for {}", self.name))?;
         if self.dtype.is_quantized() {
             let bs = self.dtype.block_size();
             if !numel.is_multiple_of(bs) {
@@ -326,8 +326,14 @@ mod tests {
             name: "blk.0.ffn_gate_exps.weight".into(),
         };
         let result = std::panic::catch_unwind(|| spec.expert_slice(0));
-        assert!(result.is_ok(), "expert_slice must not panic on overflow-prone dims");
-        assert!(result.unwrap().is_err(), "expert_slice must return Err on overflow");
+        assert!(
+            result.is_ok(),
+            "expert_slice must not panic on overflow-prone dims"
+        );
+        assert!(
+            result.unwrap().is_err(),
+            "expert_slice must return Err on overflow"
+        );
     }
 
     /// If the declared per-expert shape doesn't match the byte length the

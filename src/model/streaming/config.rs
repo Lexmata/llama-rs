@@ -163,9 +163,7 @@ pub fn streaming_config_from_flags(
     // just record+persist heats without pinning (see `auto_pin`'s doc
     // comment).
     if cache_mode == CacheMode::ViewOnly && (pin_budget.is_some_and(|b| b > 0) || repin > 0) {
-        return Err(
-            "pinning/repin require the LRU cache (drop --streaming-cache off)".to_string(),
-        );
+        return Err("pinning/repin require the LRU cache (drop --streaming-cache off)".to_string());
     }
     let prefetch_mode = match prefetch {
         "off" => PrefetchMode::Off,
@@ -185,9 +183,7 @@ pub fn streaming_config_from_flags(
     // burning hot-path compute for nothing. Reject the combination up front,
     // mirroring the pinning/repin rejection above.
     if cache_mode == CacheMode::ViewOnly && prefetch_mode != PrefetchMode::Off {
-        return Err(
-            "prefetch requires the LRU cache (drop --streaming-cache off)".to_string(),
-        );
+        return Err("prefetch requires the LRU cache (drop --streaming-cache off)".to_string());
     }
     let vram_budget = match vram_budget {
         Some(b) => Some(parse_budget(b, available_ram)?),
@@ -229,7 +225,7 @@ pub fn available_ram_bytes() -> u64 {
         Some(bytes) => bytes,
         None => {
             eprintln!(
-                "warning: could not determine available RAM (/proc/meminfo unreadable); \
+                "warning: /proc/meminfo present but unparseable (no MemAvailable/MemTotal); \
                  assuming 4 GiB — set --streaming-budget explicitly"
             );
             FALLBACK
@@ -347,10 +343,12 @@ mod tests {
         .unwrap();
         assert!(!d.enabled);
         assert_eq!(d.budget_bytes, None);
-        assert!(streaming_config_from_flags(
-            true, None, 8, "bogus", None, None, None, 0, "off", None, 1000
-        )
-        .is_err());
+        assert!(
+            streaming_config_from_flags(
+                true, None, 8, "bogus", None, None, None, 0, "off", None, 1000
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -379,20 +377,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.requant, Some(RequantMode::Q8_0));
-        assert!(streaming_config_from_flags(
-            true,
-            None,
-            8,
-            "lru",
-            Some("q4_k"),
-            None,
-            None,
-            0,
-            "off",
-            None,
-            1000
-        )
-        .is_err());
+        assert!(
+            streaming_config_from_flags(
+                true,
+                None,
+                8,
+                "lru",
+                Some("q4_k"),
+                None,
+                None,
+                0,
+                "off",
+                None,
+                1000
+            )
+            .is_err()
+        );
         let d = streaming_config_from_flags(
             true, None, 8, "lru", None, None, None, 0, "off", None, 1000,
         )
@@ -416,10 +416,7 @@ mod tests {
             1000,
         )
         .unwrap();
-        assert_eq!(
-            c.usage_file,
-            Some(std::path::PathBuf::from("/tmp/x.usage"))
-        );
+        assert_eq!(c.usage_file, Some(std::path::PathBuf::from("/tmp/x.usage")));
         assert_eq!(c.pin_budget, Some(1 << 30));
         assert_eq!(c.repin, 4);
 
@@ -469,10 +466,22 @@ mod tests {
 
         // An explicit pin_budget of exactly 0 is equivalent to "pinning
         // disabled" and must NOT be rejected.
-        assert!(streaming_config_from_flags(
-            true, None, 8, "off", None, None, Some("0"), 0, "off", None, 1000
-        )
-        .is_ok());
+        assert!(
+            streaming_config_from_flags(
+                true,
+                None,
+                8,
+                "off",
+                None,
+                None,
+                Some("0"),
+                0,
+                "off",
+                None,
+                1000
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -498,25 +507,53 @@ mod tests {
             true, None, 8, "off", None, None, None, 0, "deferred", None, 1000,
         )
         .unwrap_err();
-        assert!(err.contains("prefetch requires the LRU cache"), "err was: {err}");
+        assert!(
+            err.contains("prefetch requires the LRU cache"),
+            "err was: {err}"
+        );
 
         let err = streaming_config_from_flags(
-            true, None, 8, "off", None, None, None, 0, "lookahead", None, 1000,
+            true,
+            None,
+            8,
+            "off",
+            None,
+            None,
+            None,
+            0,
+            "lookahead",
+            None,
+            1000,
         )
         .unwrap_err();
-        assert!(err.contains("prefetch requires the LRU cache"), "err was: {err}");
+        assert!(
+            err.contains("prefetch requires the LRU cache"),
+            "err was: {err}"
+        );
 
         // `off` prefetch under ViewOnly stays valid.
-        assert!(streaming_config_from_flags(
-            true, None, 8, "off", None, None, None, 0, "off", None, 1000
-        )
-        .is_ok());
+        assert!(
+            streaming_config_from_flags(
+                true, None, 8, "off", None, None, None, 0, "off", None, 1000
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn prefetch_flag_parses() {
         let c = streaming_config_from_flags(
-            true, None, 8, "lru", None, None, None, 0, "lookahead", None, 1000,
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            None,
+            None,
+            0,
+            "lookahead",
+            None,
+            1000,
         )
         .unwrap();
         assert_eq!(c.prefetch, PrefetchMode::Lookahead);
@@ -525,17 +562,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.prefetch, PrefetchMode::Off);
-        assert!(streaming_config_from_flags(
-            true, None, 8, "lru", None, None, None, 0, "bogus", None, 1000
-        )
-        .is_err());
+        assert!(
+            streaming_config_from_flags(
+                true, None, 8, "lru", None, None, None, 0, "bogus", None, 1000
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn vram_budget_flag_parses() {
         // Present: parsed as a byte budget (G/M/bytes/percent via parse_budget).
         let c = streaming_config_from_flags(
-            true, None, 8, "lru", None, None, None, 0, "off", Some("18G"), 1000,
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            None,
+            None,
+            0,
+            "off",
+            Some("18G"),
+            1000,
         )
         .unwrap();
         assert_eq!(c.vram_budget, Some(18 * 1024 * 1024 * 1024));
@@ -548,10 +597,22 @@ mod tests {
         assert_eq!(d.vram_budget, None);
 
         // Bad value is a startup error, not a silent default.
-        assert!(streaming_config_from_flags(
-            true, None, 8, "lru", None, None, None, 0, "off", Some("nonsense%%"), 1000
-        )
-        .is_err());
+        assert!(
+            streaming_config_from_flags(
+                true,
+                None,
+                8,
+                "lru",
+                None,
+                None,
+                None,
+                0,
+                "off",
+                Some("nonsense%%"),
+                1000
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -561,11 +622,9 @@ mod tests {
 
     #[test]
     fn meminfo_prefers_mem_available() {
-        let contents = "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\nMemFree:         100 kB\n";
-        assert_eq!(
-            available_ram_from_meminfo(contents),
-            Some(8192000 * 1024)
-        );
+        let contents =
+            "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\nMemFree:         100 kB\n";
+        assert_eq!(available_ram_from_meminfo(contents), Some(8192000 * 1024));
     }
 
     #[test]
@@ -580,6 +639,9 @@ mod tests {
     #[test]
     fn meminfo_garbage_returns_none() {
         assert_eq!(available_ram_from_meminfo(""), None);
-        assert_eq!(available_ram_from_meminfo("not meminfo at all\ngarbage\n"), None);
+        assert_eq!(
+            available_ram_from_meminfo("not meminfo at all\ngarbage\n"),
+            None
+        );
     }
 }

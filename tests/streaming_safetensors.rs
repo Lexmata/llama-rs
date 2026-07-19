@@ -3,8 +3,8 @@
 
 mod common;
 
-use llama_rs::model::streaming::{CacheMode, StreamingConfig};
 use llama_rs::model::ModelSource;
+use llama_rs::model::streaming::{CacheMode, StreamingConfig};
 use llama_rs::safetensors::SafeTensorsLoader;
 
 #[test]
@@ -60,7 +60,10 @@ fn safetensors_streaming_engages_and_records_misses() {
     let _ = common::greedy_tokens_bytes_from_model(&model, &[1, 2, 3], 8);
 
     let stats = store.stats();
-    assert!(stats.misses > 0, "expected cache misses under SafeTensors streaming");
+    assert!(
+        stats.misses > 0,
+        "expected cache misses under SafeTensors streaming"
+    );
     assert!(stats.evictions > 0, "tiny budget should force evictions");
 }
 
@@ -146,10 +149,7 @@ fn qwen3_moe_forced_dense_layer0_loads_and_generates() {
         !loader.config().is_moe_layer(0),
         "layer 0 must take the dense path (mlp_only_layers: [0])"
     );
-    assert!(
-        loader.config().is_moe_layer(1),
-        "layer 1 must stay MoE"
-    );
+    assert!(loader.config().is_moe_layer(1), "layer 1 must stay MoE");
 
     let model = llama_rs::model::build_llama_model(&loader)
         .expect("forced-dense layer 0 must load — dense mlp.*_proj name mapping must fire");

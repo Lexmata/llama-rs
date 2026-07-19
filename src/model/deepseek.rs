@@ -592,6 +592,23 @@ impl Model for DeepSeekModel {
         Ok(logits)
     }
 
+    /// Real hidden-state embedding: run the full stack and return the last
+    /// token's post-`output_norm` vector (length `hidden_size`), sharing the
+    /// layer loop with [`Self::forward_with_mla_cache`].
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.mla_cache.as_mut().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DeepSeekModel requires an InferenceContext with an MLA cache \
+                 (create it via DeepSeekModel::create_context)"
+                    .into(),
+            )
+        })?;
+        let hidden = self.final_hidden_with_mla_cache(tokens, cache, backend.as_ref())?;
+        ctx.position = cache.seq_len;
+        Ok(hidden)
+    }
+
     fn config(&self) -> &ModelConfig {
         &self.config
     }
@@ -610,6 +627,21 @@ impl DeepSeekModel {
     /// extending `cache.seq_len` after each token. Returns the logits for
     /// the *last* token (matches the pattern used by `LlamaModel::forward`).
     pub fn forward_with_mla_cache(
+        &self,
+        tokens: &[u32],
+        cache: &mut MlaKvCache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        let hidden_normed = self.final_hidden_with_mla_cache(tokens, cache, backend)?;
+        self.compute_logits(&hidden_normed, backend)
+    }
+
+    /// Feed `tokens` through the full stack and return the *last* token's
+    /// final hidden state AFTER `output_norm` (the pre-LM-head embedding of
+    /// length `hidden_size`). Extends `cache.seq_len` as a side effect, exactly
+    /// like [`Self::forward_with_mla_cache`], which layers `compute_logits` on
+    /// top of this.
+    fn final_hidden_with_mla_cache(
         &self,
         tokens: &[u32],
         cache: &mut MlaKvCache,
@@ -643,7 +675,7 @@ impl DeepSeekModel {
             .forward(&last_hidden, &mut hidden_normed, backend)
             .map_err(ModelError::Backend)?;
 
-        self.compute_logits(&hidden_normed, backend)
+        Ok(hidden_normed)
     }
 }
 
@@ -1046,8 +1078,8 @@ fn build_deepseek_layer(
 mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
-    use crate::model::config::{DeepSeekMoeConfig, MlaConfig, ScoringFunc, TopkMethod};
     use crate::model::ModelSource;
+    use crate::model::config::{DeepSeekMoeConfig, MlaConfig, ScoringFunc, TopkMethod};
     use crate::model::moe::MoeExpert;
     use crate::model::rope_yarn::YarnParams;
 
@@ -1601,12 +1633,18 @@ mod tests {
         let hidden = config.hidden_size;
         let e_inter = config.expert_intermediate_size;
         let n_exp = config.num_experts;
-        assert_eq!(n_exp, 2, "test assumes the tiny_deepseek_model() 2-expert config");
+        assert_eq!(
+            n_exp, 2,
+            "test assumes the tiny_deepseek_model() 2-expert config"
+        );
 
         // Original: [n_exp=2, e_inter, hidden] (numel = 2 * e_inter * hidden).
         // Replacement: [4, hidden, e_inter/2] — neither axis is 2, numel is
         // unchanged (4 * hidden * (e_inter/2) == 2 * e_inter * hidden).
-        assert!(e_inter % 2 == 0, "test assumes an even expert_intermediate_size");
+        assert!(
+            e_inter % 2 == 0,
+            "test assumes an even expert_intermediate_size"
+        );
         let bogus = const_tensor(vec![4, hidden, e_inter / 2], 0.02);
         source
             .tensors
@@ -1711,7 +1749,10 @@ mod tests {
                 "deepseek2.feed_forward_length",
                 MetadataValue::Uint32(inter as u32),
             )
-            .metadata("deepseek2.expert_count", MetadataValue::Uint32(n_exp as u32))
+            .metadata(
+                "deepseek2.expert_count",
+                MetadataValue::Uint32(n_exp as u32),
+            )
             // top_k == n_exp so every forward pass visits BOTH experts,
             // strengthening the bit-identity oracle below: a single-expert
             // top_k=1 forward could tie-break onto expert 0 every time
@@ -1730,10 +1771,7 @@ mod tests {
                 "deepseek2.attention.layer_norm_rms_epsilon",
                 MetadataValue::Float32(1e-6),
             )
-            .metadata(
-                "deepseek2.context_length",
-                MetadataValue::Uint32(8),
-            );
+            .metadata("deepseek2.context_length", MetadataValue::Uint32(8));
 
         b = b
             .tensor(TensorToWrite::new(
@@ -1903,7 +1941,10 @@ mod tests {
         let _keep = dir;
 
         let (out_resident, resident_streamed) = load_and_forward(&path, None);
-        assert!(!resident_streamed, "resident load must not use a streamed bank");
+        assert!(
+            !resident_streamed,
+            "resident load must not use a streamed bank"
+        );
 
         let (out_streamed, streamed_streamed) = load_and_forward(
             &path,

@@ -427,6 +427,42 @@ pub trait Model: Send + Sync {
     /// Logits tensor of shape [batch_size, vocab_size] or [batch_size, seq_len, vocab_size]
     fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor>;
 
+    /// Extract the model's final hidden state — the post-final-norm,
+    /// pre-LM-head vector for the LAST token. This is the true embedding of
+    /// length `hidden_size` (contrast with [`Model::forward`], which returns
+    /// vocab-sized logits from *after* the LM head).
+    ///
+    /// The default implementation returns
+    /// [`ModelError::UnsupportedCapability`] so models that do not expose a
+    /// final-norm site keep the current honest behavior. Models with a
+    /// final-norm tail (LLaMA-family, DeepSeek) override this. Only the final
+    /// layer's hidden state is exposed through this hook — per-layer capture
+    /// is not available.
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let _ = (tokens, ctx);
+        Err(ModelError::UnsupportedCapability(
+            "hidden-state extraction not supported for this model".into(),
+        ))
+    }
+
+    /// Run only the first `num_layers` transformer blocks, then the final norm
+    /// and LM head, returning vocab-sized logits (an "early-exit" forward used
+    /// as a fast, approximate draft for self-speculative decoding).
+    ///
+    /// The default implementation ignores `num_layers` and falls back to the
+    /// full [`Model::forward`] pass, preserving correctness for models that
+    /// cannot truncate their layer stack. `LlamaModel` overrides this to run a
+    /// genuine early exit.
+    fn forward_partial(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        num_layers: usize,
+    ) -> ModelResult<Tensor> {
+        let _ = num_layers;
+        self.forward(tokens, ctx)
+    }
+
     /// Get model configuration
     fn config(&self) -> &ModelConfig;
 

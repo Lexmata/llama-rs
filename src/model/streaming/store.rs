@@ -13,8 +13,8 @@ use crate::tensor::{DType, Tensor, TensorStorage};
 
 use super::config::{CacheMode, PrefetchMode, RequantMode, StreamingConfig};
 use super::spec::{ExpertSpec, TensorSpec};
-use super::{LoaderPool, PrefetchRequest, Priority};
 use super::usage::UsageFile;
+use super::{LoaderPool, PrefetchRequest, Priority};
 
 /// Decay factor for expert routing heat over time (phase 3: learning cache).
 pub(crate) const HEAT_DECAY: f32 = 0.9;
@@ -82,7 +82,7 @@ fn fetch_ordered<T>(
 /// sizes the old two-pass approach's peak transient allocation was ~470MB
 /// larger than this fused version's.
 fn requant_bf16_to_q8_0(raw: &[u8], is_f16: bool) -> Option<Vec<u8>> {
-    use crate::tensor::quant::{quantize_q8_0, BlockQ8_0};
+    use crate::tensor::quant::{BlockQ8_0, quantize_q8_0};
 
     const BLOCK_ELEMS: usize = 32;
     const BLOCK_BYTES: usize = BLOCK_ELEMS * 2; // BF16/F16 are 2 bytes/element
@@ -256,7 +256,8 @@ impl CacheState {
                     self.stats.resident_bytes >= e.bytes as u64,
                     "resident_bytes underflow: eviction/reclaim accounting bug"
                 );
-                self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(e.bytes as u64);
+                self.stats.resident_bytes =
+                    self.stats.resident_bytes.saturating_sub(e.bytes as u64);
                 false
             } else {
                 true
@@ -304,8 +305,10 @@ impl CacheState {
                         self.stats.resident_bytes >= victim.bytes as u64,
                         "resident_bytes underflow: eviction/reclaim accounting bug"
                     );
-                    self.stats.resident_bytes =
-                        self.stats.resident_bytes.saturating_sub(victim.bytes as u64);
+                    self.stats.resident_bytes = self
+                        .stats
+                        .resident_bytes
+                        .saturating_sub(victim.bytes as u64);
                 } else {
                     self.evicted_pending.push(victim);
                 }
@@ -331,8 +334,10 @@ impl CacheState {
                     self.stats.resident_bytes >= existing.expert.bytes as u64,
                     "resident_bytes underflow transferring an LRU entry to the pinned tier"
                 );
-                self.stats.resident_bytes =
-                    self.stats.resident_bytes.saturating_sub(existing.expert.bytes as u64);
+                self.stats.resident_bytes = self
+                    .stats
+                    .resident_bytes
+                    .saturating_sub(existing.expert.bytes as u64);
             } else {
                 self.evicted_pending.push(existing.expert);
             }
@@ -716,7 +721,11 @@ impl ExpertStoreInner {
         let Some(spec) = specs.get(e) else {
             return false;
         };
-        let disk_bytes = spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
+        let disk_bytes = spec
+            .gate
+            .len
+            .saturating_add(spec.up.len)
+            .saturating_add(spec.down.len) as u64;
 
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -785,7 +794,11 @@ impl ExpertStoreInner {
                 return false;
             }
         };
-        let disk_bytes = spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
+        let disk_bytes = spec
+            .gate
+            .len
+            .saturating_add(spec.up.len)
+            .saturating_add(spec.down.len) as u64;
 
         // Re-lock, re-verify the decision still holds, then install.
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -813,8 +826,10 @@ impl ExpertStoreInner {
         }
 
         if let Some(cold_entry) = cache.pinned.remove(&cold_key) {
-            cache.stats.pinned_bytes =
-                cache.stats.pinned_bytes.saturating_sub(cold_entry.bytes as u64);
+            cache.stats.pinned_bytes = cache
+                .stats
+                .pinned_bytes
+                .saturating_sub(cold_entry.bytes as u64);
         }
         // Pinned tier wins: if `hot_key` happened to be resident as a plain
         // LRU entry, transfer its accounting the same way `pin_experts` does
@@ -893,7 +908,12 @@ impl ExpertStoreInner {
             } else {
                 specs
                     .get(id)
-                    .map(|s| s.gate.len.saturating_add(s.up.len).saturating_add(s.down.len) as u64)
+                    .map(|s| {
+                        s.gate
+                            .len
+                            .saturating_add(s.up.len)
+                            .saturating_add(s.down.len) as u64
+                    })
                     .unwrap_or(0)
             };
             if !cur.is_empty() && cur_bytes.saturating_add(sz) > headroom {
@@ -958,9 +978,7 @@ impl ExpertStoreInner {
     pub fn validate_budget(&self, top_k: usize) -> Result<(), String> {
         if self.config.cache == CacheMode::ViewOnly {
             if self.config.requant.is_some() {
-                return Err(
-                    "requant requires the LRU cache (--streaming-cache lru)".to_string(),
-                );
+                return Err("requant requires the LRU cache (--streaming-cache lru)".to_string());
             }
             return Ok(());
         }
@@ -1047,9 +1065,7 @@ impl ExpertStoreInner {
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             for &(layer, expert, heat) in &usage.heats {
-                cache
-                    .heats
-                    .insert((layer as usize, expert as usize), heat);
+                cache.heats.insert((layer as usize, expert as usize), heat);
             }
         }
 
@@ -1118,9 +1134,7 @@ impl ExpertStoreInner {
                 Ok(0) => break,
                 Ok(bytes) => total_pinned += bytes,
                 Err(e) => {
-                    eprintln!(
-                        "warning: streaming: auto_pin: failed to pin expert {key:?}: {e}"
-                    );
+                    eprintln!("warning: streaming: auto_pin: failed to pin expert {key:?}: {e}");
                     return Ok(total_pinned);
                 }
             }
@@ -1230,7 +1244,11 @@ impl ExpertStoreInner {
             // only be conservative. Skip (don't fetch) an expert that can't
             // possibly fit rather than reading hundreds of GB off disk only
             // to discard it.
-            let disk_bytes = spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
+            let disk_bytes = spec
+                .gate
+                .len
+                .saturating_add(spec.up.len)
+                .saturating_add(spec.down.len) as u64;
             if total_pinned + disk_bytes > budget {
                 continue;
             }
@@ -1319,7 +1337,11 @@ impl ExpertStoreInner {
                 // expert counts as a miss (see StoreStats doc comment).
                 let spec = &specs[e];
                 cache.stats.misses += 1;
-                cache.stats.bytes_read += spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
+                cache.stats.bytes_read += spec
+                    .gate
+                    .len
+                    .saturating_add(spec.up.len)
+                    .saturating_add(spec.down.len) as u64;
                 if self.learning_active {
                     *cache.heats.entry(key).or_insert(0.0) += 1.0;
                 }
@@ -1365,7 +1387,8 @@ impl ExpertStoreInner {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     results[i] = Some(pinned);
-                } else if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
+                } else if let Some(entry) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert))
+                {
                     cache.stats.hits += 1;
                     // First demand access of a prefetched entry: overlay a
                     // prefetch_hit (still counts as an ordinary hit above).
@@ -1448,7 +1471,9 @@ impl ExpertStoreInner {
                             results[i] = Some(Arc::clone(&pinned));
                         }
                     }
-                } else if let Some(existing) = cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert)) {
+                } else if let Some(existing) =
+                    cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert))
+                {
                     // Racing get_many OR a background prefetch already
                     // inserted this expert first: keep it, count our fetch as
                     // a hit, don't double-account. If it was a prefetch
@@ -1476,7 +1501,11 @@ impl ExpertStoreInner {
                     // on-disk lengths here; `resident_bytes`/eviction still
                     // track the (possibly quantized) `entry.bytes`.
                     let (_, e) = key;
-                    let disk_bytes = specs[e].gate.len.saturating_add(specs[e].up.len).saturating_add(specs[e].down.len);
+                    let disk_bytes = specs[e]
+                        .gate
+                        .len
+                        .saturating_add(specs[e].up.len)
+                        .saturating_add(specs[e].down.len);
                     cache.stats.bytes_read += disk_bytes as u64;
                     cache.stats.resident_bytes += entry.bytes as u64;
                     if self.learning_active {
@@ -1662,7 +1691,11 @@ impl ExpertStoreInner {
                 return;
             }
         };
-        let disk_bytes = spec.gate.len.saturating_add(spec.up.len).saturating_add(spec.down.len) as u64;
+        let disk_bytes = spec
+            .gate
+            .len
+            .saturating_add(spec.up.len)
+            .saturating_add(spec.down.len) as u64;
 
         // Re-lock, re-verify (a demand fetch or another prefetch may have
         // raced this key resident/pinned meanwhile), then install.
@@ -1780,8 +1813,8 @@ pub(crate) fn safetensors_test_fixture() -> (
     Arc<crate::safetensors::ShardedSafeTensors>,
     Vec<super::spec::ExpertSpec>,
 ) {
-    use crate::safetensors::reader::write_test_safetensors;
     use crate::safetensors::SafeTensorsDtype;
+    use crate::safetensors::reader::write_test_safetensors;
 
     let dir = tempfile::TempDir::new().unwrap();
     let n_exp = 2usize;
@@ -1994,7 +2027,10 @@ mod tests {
         };
         // top_k=2 -> floor = 2 * per_expert * 2.
         let err = mk(1024).validate_budget(2).unwrap_err();
-        assert!(err.contains(&format!("{}", 2 * per_expert * 2)), "err was: {err}");
+        assert!(
+            err.contains(&format!("{}", 2 * per_expert * 2)),
+            "err was: {err}"
+        );
         assert!(mk((2 * per_expert * 2) as u64).validate_budget(2).is_ok());
     }
 
@@ -2035,7 +2071,10 @@ mod tests {
         store.register_layer(0, specs);
         let err = store.validate_budget(2).unwrap_err();
         assert!(err.contains("requires a budget"), "err was: {err}");
-        assert!(err.contains("ViewOnly") || err.contains("'off'"), "err was: {err}");
+        assert!(
+            err.contains("ViewOnly") || err.contains("'off'"),
+            "err was: {err}"
+        );
     }
 
     #[test]
@@ -2131,7 +2170,10 @@ mod tests {
         assert_eq!(s.prefetch_loads, 2);
         assert_eq!(s.misses, 0, "prefetch is not a demand miss");
         // Heat NOT bumped by prefetch (learning_active is false here anyway; assert heats empty).
-        assert!(store.heat_snapshot().is_empty(), "prefetch must not record heat");
+        assert!(
+            store.heat_snapshot().is_empty(),
+            "prefetch must not record heat"
+        );
 
         // Demand now hits the prefetched entries.
         let got = store.get_many(0, &[2, 3]).unwrap();
@@ -2149,7 +2191,12 @@ mod tests {
         let payload: Vec<u8> = (0..24).collect();
         crate::safetensors::reader::write_test_safetensors(
             dir.path(),
-            &[("w", vec![3, 4], crate::safetensors::SafeTensorsDtype::BF16, payload.clone())],
+            &[(
+                "w",
+                vec![3, 4],
+                crate::safetensors::SafeTensorsDtype::BF16,
+                payload.clone(),
+            )],
         );
         let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
         let spec = st.tensor_spec("w").unwrap();
@@ -2231,7 +2278,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(*visit_order.borrow(), vec!["up", "down", "gate"]);
-        assert_eq!((gate, up, down), ("gate".to_string(), "up".to_string(), "down".to_string()));
+        assert_eq!(
+            (gate, up, down),
+            ("gate".to_string(), "up".to_string(), "down".to_string())
+        );
     }
 
     /// A speculative background load whose `materialize_owned` fails must bump
@@ -2276,8 +2326,14 @@ mod tests {
         assert_eq!(store.stats().prefetch_failures, 0);
         store.inner.fetch_and_insert_speculative(0, 0);
         let stats = store.stats();
-        assert_eq!(stats.prefetch_failures, 1, "failed speculative load must bump prefetch_failures");
-        assert_eq!(stats.misses, 0, "a speculative failure is not a demand miss");
+        assert_eq!(
+            stats.prefetch_failures, 1,
+            "failed speculative load must bump prefetch_failures"
+        );
+        assert_eq!(
+            stats.misses, 0,
+            "a speculative failure is not a demand miss"
+        );
         assert_eq!(stats.prefetch_loads, 0, "a failed load installs nothing");
     }
 
@@ -2307,7 +2363,7 @@ mod tests {
 
     #[test]
     fn requant_bf16_to_q8_0_decodes_misaligned_slice_without_panicking() {
-        use crate::tensor::quant::{dequantize_q8_0_blocks, quantize_q8_0, BlockQ8_0};
+        use crate::tensor::quant::{BlockQ8_0, dequantize_q8_0_blocks, quantize_q8_0};
 
         // 32 bf16-encoded integers (exactly one Q8_0 block), prefixed with
         // one pad byte so the tensor data starts at an odd offset within
@@ -2323,8 +2379,13 @@ mod tests {
         let misaligned = &buf[1..65]; // 32 * 2 = 64 bytes, odd start offset
 
         let result = std::panic::catch_unwind(|| requant_bf16_to_q8_0(misaligned, false));
-        assert!(result.is_ok(), "requant_bf16_to_q8_0 must not panic on misaligned input");
-        let out = result.unwrap().expect("well-formed 64-byte input must decode");
+        assert!(
+            result.is_ok(),
+            "requant_bf16_to_q8_0 must not panic on misaligned input"
+        );
+        let out = result
+            .unwrap()
+            .expect("well-formed 64-byte input must decode");
 
         let blocks: &[BlockQ8_0] = bytemuck::cast_slice(&out);
         assert_eq!(blocks.len(), 1);
@@ -2383,9 +2444,9 @@ mod tests {
 
     #[test]
     fn requant_q8_0_roundtrip_matches_original_within_tolerance() {
-        use crate::safetensors::reader::write_test_safetensors;
         use crate::safetensors::SafeTensorsDtype;
-        use crate::tensor::quant::{dequantize_q8_0_blocks, BlockQ8_0};
+        use crate::safetensors::reader::write_test_safetensors;
+        use crate::tensor::quant::{BlockQ8_0, dequantize_q8_0_blocks};
 
         // 128 elements (4 Q8_0 blocks), each an integer 0..128 — bf16 can
         // represent every integer in this range exactly (8 significant
@@ -2404,9 +2465,24 @@ mod tests {
         write_test_safetensors(
             dir.path(),
             &[
-                ("e0.gate", vec![4, 32], SafeTensorsDtype::BF16, bf16_bytes.clone()),
-                ("e0.up", vec![4, 32], SafeTensorsDtype::BF16, bf16_bytes.clone()),
-                ("e0.down", vec![32, 4], SafeTensorsDtype::BF16, bf16_bytes.clone()),
+                (
+                    "e0.gate",
+                    vec![4, 32],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes.clone(),
+                ),
+                (
+                    "e0.up",
+                    vec![4, 32],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes.clone(),
+                ),
+                (
+                    "e0.down",
+                    vec![32, 4],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes.clone(),
+                ),
             ],
         );
         let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
@@ -2481,16 +2557,14 @@ mod tests {
 
         store.get_many(0, &[0, 1]).unwrap(); // both +1.0
         store.get_many(0, &[0]).unwrap(); // expert 0 → 2.0 (hit still counts)
-        let heats: std::collections::HashMap<_, _> =
-            store.heat_snapshot().into_iter().collect();
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
         assert_eq!(heats[&(0, 0)], 2.0);
         assert_eq!(heats[&(0, 1)], 1.0);
         // Hottest-first ordering
         assert_eq!(store.heat_snapshot()[0].0, (0, 0));
 
         store.decay_heats();
-        let heats: std::collections::HashMap<_, _> =
-            store.heat_snapshot().into_iter().collect();
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
         assert!((heats[&(0, 0)] - 1.8).abs() < 1e-6);
     }
 
@@ -2537,7 +2611,9 @@ mod tests {
         );
         store.register_layer(0, specs);
 
-        let pinned = store.pin_experts(&[(0, 3)], (2 * per_expert) as u64).unwrap();
+        let pinned = store
+            .pin_experts(&[(0, 3)], (2 * per_expert) as u64)
+            .unwrap();
         assert_eq!(pinned, per_expert as u64);
         assert_eq!(store.stats().pinned_bytes, per_expert as u64);
 
@@ -2677,8 +2753,7 @@ mod tests {
         let s = store.stats();
         assert_eq!(s.pin_hits, 2); // 2 and 0 from pinned tier
         // Seeded heats survive (2 now 10.0 after the +1 access bump).
-        let heats: std::collections::HashMap<_, _> =
-            store.heat_snapshot().into_iter().collect();
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
         assert!((heats[&(0, 2)] - 10.0).abs() < 1e-6);
     }
 
@@ -2736,8 +2811,7 @@ mod tests {
         assert_eq!(store.stats().pinned_bytes, 0);
 
         // But heats were seeded from the file.
-        let heats: std::collections::HashMap<_, _> =
-            store.heat_snapshot().into_iter().collect();
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
         assert!((heats[&(0, 2)] - 9.0).abs() < 1e-6);
         assert!((heats[&(0, 0)] - 5.0).abs() < 1e-6);
     }
@@ -2875,7 +2949,10 @@ mod tests {
             store.stats().resident_bytes,
             store.stats().pinned_bytes
         );
-        assert!(store.stats().pinned_bytes > 0, "auto_pin should have pinned something");
+        assert!(
+            store.stats().pinned_bytes > 0,
+            "auto_pin should have pinned something"
+        );
 
         // Thrash with get_many over every expert repeatedly; the shared
         // budget invariant must hold at every point, not just right after
@@ -3032,11 +3109,17 @@ mod tests {
         let chunks = store.chunk_union_by_budget(0, &union);
 
         // The chunker must actually split (union >> headroom).
-        assert!(chunks.len() >= 2, "union larger than headroom must chunk: {chunks:?}");
+        assert!(
+            chunks.len() >= 2,
+            "union larger than headroom must chunk: {chunks:?}"
+        );
 
         // Union integrity: order-preserving, every id exactly once.
         let flat: Vec<usize> = chunks.iter().flatten().copied().collect();
-        assert_eq!(flat, union, "chunks must preserve union order with no drops/dupes");
+        assert_eq!(
+            flat, union,
+            "chunks must preserve union order with no drops/dupes"
+        );
 
         // CORE INVARIANT: every chunk's non-pinned bytes fit the LRU headroom.
         let is_pinned = |id: &usize| pinned_ids.contains(id);
@@ -3055,7 +3138,9 @@ mod tests {
         // because its pinned ids cost nothing. (Pre-fix, pinned bytes counted,
         // so no chunk could exceed headroom in total id-bytes this way.)
         assert!(
-            chunks.iter().any(|c| c.len() as u64 * per_expert > headroom),
+            chunks
+                .iter()
+                .any(|c| c.len() as u64 * per_expert > headroom),
             "expected a chunk whose pinned ids let it exceed the headroom in \
              raw id-bytes: {chunks:?}"
         );

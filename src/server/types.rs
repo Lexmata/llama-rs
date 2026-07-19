@@ -100,6 +100,20 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<ToolDefinition>>,
     #[serde(default)]
     pub tool_choice: Option<ToolChoice>,
+    /// Streaming options (OpenAI `stream_options`). Only meaningful when
+    /// `stream` is true.
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+}
+
+/// OpenAI `stream_options` object.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct StreamOptions {
+    /// When true, emit a terminal chunk carrying token `usage` (with an empty
+    /// `choices` array) just before the `[DONE]` sentinel.
+    #[serde(default)]
+    pub include_usage: bool,
 }
 
 fn default_max_tokens() -> usize {
