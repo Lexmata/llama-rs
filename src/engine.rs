@@ -737,22 +737,20 @@ impl Engine {
         );
 
         // Build model using the shared format-independent builder.
-        // MLA architectures (DeepSeek V2/V3, Kimi K2) have their own model
-        // type with a compressed-shape KV cache; everything else goes
-        // through the LLaMA-shaped builder.
+        // MLA architectures (DeepSeek V2/V3, Kimi K2, GLM-5.2) have their own
+        // model type with a compressed-shape KV cache; everything else goes
+        // through the LLaMA-shaped builder. The free-function builders
+        // (`build_deepseek_model`/`build_glm_model`) validate the streaming
+        // budget floor themselves (they bypass `ModelLoader::build_model`'s
+        // wrapper), so the per-arm dispatch below does not duplicate that check.
+        // GLM currently delegates to `build_deepseek_model`; its dedicated arm
+        // is the seam where the DSA forward path diverges (milestone 6b).
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture
             == Architecture::GlmMoeDsa
         {
-            // `build_glm_model` delegates to `build_deepseek_model`, which
-            // validates the streaming budget floor itself (it's a free
-            // function, bypassed by `ModelLoader::build_model`'s wrapper) --
-            // do not duplicate that check here.
             let ds_model = crate::model::glm::build_glm_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else if architecture.uses_mla() {
-            // `build_deepseek_model` validates the streaming budget floor
-            // itself (it's a free function, bypassed by `ModelLoader::build_model`'s
-            // wrapper) -- do not duplicate that check here.
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else {
