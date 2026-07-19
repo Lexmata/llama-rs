@@ -658,6 +658,36 @@ pub struct DeepSeekMoeConfig {
     pub topk_group: usize,
 }
 
+/// DSA "lightning indexer" layer variant (GLM-5.2). `Full` layers compute
+/// the full indexer projection; `Shared` layers reuse a shared indexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum IndexerType {
+    Full,
+    Shared,
+}
+
+/// DeepSeek Sparse Attention (DSA) "lightning indexer" configuration
+/// (GLM-5.2). Parsed but unused until the DSA forward path is wired up.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct DsaConfig {
+    /// Number of indexer attention heads.
+    pub index_n_heads: usize,
+    /// Per-head dimension for the indexer projection.
+    pub index_head_dim: usize,
+    /// Number of tokens selected by the indexer's top-k.
+    pub index_topk: usize,
+    /// Frequency (in layers) at which top-k indexing is applied.
+    pub index_topk_freq: usize,
+    /// Number of leading layers to skip before top-k indexing kicks in.
+    pub index_skip_topk_offset: usize,
+    /// Whether the indexer's RoPE uses interleaved (GPT-NeoX style) layout.
+    pub rope_interleave: bool,
+    /// Per-layer indexer variant (`Full` vs `Shared`).
+    pub layer_types: Vec<IndexerType>,
+}
+
 /// Activation function types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ActivationType {
@@ -684,6 +714,32 @@ mod tests {
         assert_eq!(config.vocab_size, 32000);
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_layers, 32);
+    }
+
+    #[test]
+    fn test_dsa_config_layer_types() {
+        let dsa = DsaConfig {
+            index_n_heads: 32,
+            index_head_dim: 128,
+            index_topk: 2048,
+            index_topk_freq: 4,
+            index_skip_topk_offset: 3,
+            rope_interleave: true,
+            layer_types: vec![
+                IndexerType::Full,
+                IndexerType::Shared,
+                IndexerType::Shared,
+                IndexerType::Shared,
+            ],
+        };
+        assert_eq!(dsa.layer_types[0], IndexerType::Full);
+        assert_eq!(
+            dsa.layer_types
+                .iter()
+                .filter(|t| **t == IndexerType::Full)
+                .count(),
+            1
+        );
     }
 
     #[test]
