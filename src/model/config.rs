@@ -199,6 +199,9 @@ pub struct ModelConfig {
     /// meaningful when `num_experts > 0` AND `n_shared_experts > 0` OR
     /// `scoring_func != Softmax` OR `first_k_dense_replace > 0`.
     pub deepseek_moe: DeepSeekMoeConfig,
+    /// DeepSeek Sparse Attention "lightning indexer" parameters (GLM-5.2).
+    /// `None` for architectures without a DSA indexer.
+    pub dsa: Option<DsaConfig>,
 }
 
 impl Default for ModelConfig {
@@ -244,6 +247,7 @@ impl Default for ModelConfig {
             kv_source_layer: None,
             mla: MlaConfig::default(),
             deepseek_moe: DeepSeekMoeConfig::default(),
+            dsa: None,
         }
     }
 }
@@ -338,6 +342,7 @@ impl ModelConfig {
             kv_source_layer: None,
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
+            dsa: None,
         }
     }
 
@@ -411,6 +416,7 @@ impl ModelConfig {
             kv_source_layer: None,
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
+            dsa: None,
         }
     }
 
@@ -660,8 +666,7 @@ pub struct DeepSeekMoeConfig {
 
 /// DSA "lightning indexer" layer variant (GLM-5.2). `Full` layers compute
 /// the full indexer projection; `Shared` layers reuse a shared indexer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexerType {
     Full,
     Shared,
@@ -669,8 +674,7 @@ pub enum IndexerType {
 
 /// DeepSeek Sparse Attention (DSA) "lightning indexer" configuration
 /// (GLM-5.2). Parsed but unused until the DSA forward path is wired up.
-#[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DsaConfig {
     /// Number of indexer attention heads.
     pub index_n_heads: usize,

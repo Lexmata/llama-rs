@@ -40,8 +40,9 @@ pub use cache::{
     CachedPrefix, PrefixId, PrefixSharing, PromptCache, PromptCacheConfig, PromptCacheStats,
 };
 pub use config::{
-    ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, MlaConfig,
-    ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod,
+    ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, DsaConfig,
+    IndexerType, MlaConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc,
+    TopkMethod,
 };
 pub use deltanet::{
     DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,

@@ -555,6 +555,7 @@ impl ModelLoader {
             kv_source_layer: None,
             mla,
             deepseek_moe,
+            dsa: None,
             num_nextn_predict_layers: 0,
         };
 
