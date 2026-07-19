@@ -117,6 +117,156 @@ llama-rs run model.gguf -p "Once upon a time" -n 100 --temperature 0.8 --top-k 4
 llama-rs run model.gguf -p "1+1=" -n 5 --temperature 0
 ```
 
+### Weight streaming (experimental)
+
+For MoE models bigger than available RAM, `llama-rs run` can stream routed
+expert weights from disk on demand instead of loading every expert up
+front. Dense/shared weights, attention, and non-MoE layers are always
+resident; only routed experts are fetched lazily through a budget-accounted
+cache. Supports GGUF (all quantization formats) and SafeTensors (BF16, F16, F32
+experts with per-expert lazy resolution) on CPU.
+
+```bash
+llama-rs run big-moe-model.gguf -p "Hello" -n 50 \
+  --streaming \
+  --streaming-budget 24G \
+  --streaming-io-threads 8 \
+  --streaming-cache lru
+```
+
+Flags:
+
+- `--streaming` — opt-in; off by default. **When enabled, expert weights
+  stream from disk and usage profiles are persisted by default**
+  (see `--streaming-usage-file` to disable). The default (no flags) behaves
+  identically to a normal load.
+- `--streaming-budget <SIZE>` — RAM cap for the expert cache: a percentage
+  (`"50%"`), a size (`"24G"`, `"512M"`), or a raw byte count. Defaults to
+  50% of available RAM (read from `/proc/meminfo` on Linux) if omitted.
+- `--streaming-io-threads <N>` — number of loader threads used for
+  streaming fetches (default 8).
+- `--streaming-vram-budget <SIZE>` — VRAM cap for the CUDA hybrid expert
+  cache (`18G`, `512M`, or a raw byte count). Only used with `--gpu
+  --streaming` on a DeepSeek model built with `--features cuda`. Defaults to
+  a conservative fixed 12 GiB if unset.
+- `--streaming-cache <lru|off>` — `lru` (default) keeps a budget-accounted
+  LRU cache of fetched experts; `off` is a zero-copy, no-cache debug mode
+  that re-reads every expert from disk on every access.
+- `--streaming-requant <FORMAT>` — optionally re-quantize streamed experts
+  on load (e.g., `q8_0`). Reduces memory footprint (~4× for BF16→Q8_0) but
+  produces output that is not bit-identical to resident inference.
+- `--streaming-usage-file <PATH|off>` — path to read/write the per-model
+  usage profile (default: `<model>.llrs-usage` in the model's directory);
+  `off` disables persistence (useful for ephemeral inference or testing).
+  Auto-invalidates on model structural change.
+- `--streaming-pin-budget <SIZE>` — expert memory budget for auto-pinning
+  the hottest experts from the usage profile (percentage, size, or bytes;
+  default: `budget - floor`). Pinning is carved OUT of the shared
+  `--streaming-budget`, not additive to it: total resident memory (pinned +
+  LRU combined) never exceeds `--streaming-budget`. An explicit value larger
+  than `budget - floor` is clamped down to that ceiling rather than
+  rejected, so the LRU tier always keeps at least its working-set floor.
+  Requires `--streaming-cache lru` (an explicit non-zero pin budget under
+  `--streaming-cache off` is a config error).
+- `--streaming-repin <N>` — live re-ranking of pinned experts: up to N
+  attempts per generation boundary (default: 0, disabled), each either
+  growing the pinned tier (pinning a hot unpinned expert directly, while
+  there's still room under the pin budget) or swapping the coldest-pinned
+  expert for a hotter unpinned one once the tier is full. Allows the pin
+  tier to adapt to shifting access patterns after initial warmup. Also
+  requires `--streaming-cache lru`.
+- `--streaming-prefetch <off|deferred|lookahead>` — background prefetch of
+  streamed experts via a loader-thread pool inside the expert cache
+  (default: `off`, no pool threads spawned, zero overhead). `deferred`
+  applies during multi-token prefill of a streamed-MoE model: right after
+  attention, the layer's exact expert set is submitted to the pool so
+  later budget-chunks are fetched while earlier chunks are still computing;
+  single-token decode is unaffected and keeps the unchanged per-token path.
+  `lookahead` (**experimental**) additionally peeks layer L+1's router on
+  layer L's output — an approximation of L+1's real input — and
+  speculatively fetches the predicted experts, benefiting decode as well as
+  prefill; mispredictions only warm the cache and never affect routing
+  heat, and speculative loads are cancelled when a new generation step
+  starts. Because the prediction is approximate, gains are
+  workload-dependent, hence experimental and off by default.
+
+**Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
+2–4× larger per read than quantized GGUF experts (e.g., Q4_K_M); GGUF
+quantized formats remain the recommended choice for streaming workloads
+when model quality permits. SafeTensors MoE streaming currently applies to
+DeepSeek/MLA-family checkpoints (per-expert HF tensor layout); other
+SafeTensors MoE architectures are not yet covered. See
+[docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md](docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md)
+for the full design and current phase status.
+
+Honest cold-performance caveat: streaming trades RAM for disk I/O. The
+first pass over a model's experts (and any cache eviction under a tight
+budget) pays real read latency per token that a fully resident model does
+not, so decode throughput is markedly slower than non-streaming inference
+on the same hardware — this trades speed for the ability to run models
+that otherwise wouldn't fit in RAM at all.
+
+**Learning cache (warmth optimization):** With `--streaming` enabled,
+the cache layer automatically tracks per-expert routing heat across
+inference runs and persists a usage profile (`<model>.llrs-usage`) next to
+the model. This enables learning-cache optimization: hot experts can be
+pre-pinned to RAM on subsequent runs via `--streaming-pin-budget`,
+reducing cache misses and improving throughput at the cost of memory.
+The usage file is per-model (auto-invalidates on structural fingerprint
+change) and safe to delete anytime — the cache adapts to the current state.
+Live `--streaming-repin` allows re-ranking to adapt as access patterns shift.
+
+**Async prefetch and batch-union prefill:** two independent optimizations
+for streamed MoE models. Async prefetch (`--streaming-prefetch`) overlaps
+disk I/O with compute by fetching upcoming experts on background loader
+threads instead of blocking the forward pass on each fetch; a two-priority
+queue lets on-demand fetches preempt speculative ones, and stale
+speculative loads are cancelled by epoch when a new generation step
+begins. Separately, multi-token prefill for a streamed-MoE model collapses
+per-token expert fetches into a single per-layer union of unique experts,
+fetched in budget-sized chunks — under a budget too small to hold the
+full union, this measurably reduces fetch count (5 union fetches vs. 8
+per-token fetches in the project's own test fixture). Batch-union engages
+only for streamed MoE layers on multi-token prefill; resident models and
+all single-token decode take the byte-for-byte unchanged path. Both
+optimizations are advisory: streamed output remains byte-identical to
+resident output in every prefetch mode and with batch-union active, across
+GGUF and SafeTensors (`tests/streaming_prefetch.rs`,
+`tests/streaming_bit_identity.rs`, `tests/streaming_safetensors.rs`) — a
+failed or cancelled prefetch never affects output, only timing.
+
+#### CUDA hybrid tier (DeepSeek path)
+
+With `--gpu --streaming` on a DeepSeek-family model (built with
+`--features cuda`), routed experts stream through a memory hierarchy instead
+of being pre-uploaded to VRAM:
+
+```
+NVMe → OS page cache → ExpertStore (RAM) → VRAM expert cache → compute
+```
+
+- The **dense core** (norms, attention/MLA, router, shared experts) stays
+  resident in VRAM, exactly as in non-streaming GPU inference.
+- Routed experts are fetched per token from the RAM `ExpertStore` and
+  uploaded on demand into a budget-accounted **VRAM expert cache** (LRU tier
+  + heat-pinned hot sub-tier, capped by `--streaming-vram-budget`). VRAM
+  hits skip disk and the RAM→VRAM copy entirely.
+- Uploads overlap GPU compute via a pinned-host staging ring and a
+  dedicated copy stream: 3 slots × 128 MiB, a constant ~384 MiB footprint
+  independent of the VRAM cache's own budget. The cache itself stays
+  pageable — pinning tens of GB of expert weights on a shared desktop GPU
+  box would make that memory unswappable. If the staging ring can't be
+  constructed (e.g. pinned host memory exhausted), uploads fall back to a
+  synchronous path with no loss of correctness, just without the overlap.
+- If a VRAM upload fails under memory pressure, the cache evicts and
+  retries, falling back to the RAM tier rather than crashing.
+
+**Scope:** the CUDA hybrid tier is specified and validated on the
+**DeepSeek path only**. GPU inference is **not bit-identical to CPU**
+(unchanged); the correctness bar for streaming is streamed-GPU ==
+resident-GPU output on the same model and tokens, with the CPU path
+remaining the determinism oracle.
+
 ### Model Information
 
 ```bash

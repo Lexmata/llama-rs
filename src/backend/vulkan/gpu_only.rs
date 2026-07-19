@@ -263,7 +263,12 @@ impl VulkanGpuInference {
         let expert_intermediate = layers
             .iter()
             .find_map(|l| l.moe())
-            .and_then(|m| m.experts.first().map(|e| e.gate_proj.shape()[1]))
+            .and_then(|m| {
+                m.experts
+                    .as_resident()
+                    .and_then(|v| v.first())
+                    .map(|e| e.gate_proj.shape()[1])
+            })
             .unwrap_or(model_config.intermediate_size);
 
         let config = InferenceConfig {
@@ -597,6 +602,11 @@ impl VulkanGpuInference {
                 FfnLayer::Dense(_) => self.dense_ffn_forward(layer_idx)?,
                 FfnLayer::NoGate(ffn) => self.nogate_ffn_forward(layer_idx, ffn.use_gelu)?,
                 FfnLayer::Moe(_) => self.moe_forward(layer_idx)?,
+                FfnLayer::DeepSeekMoe(_) => {
+                    return Err(BackendError::OperationFailed(
+                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the Vulkan GPU backend; use the CPU backend for this model".into(),
+                    ));
+                }
             }
 
             // hidden = residual + attn_out (ffn_down) + ffn_out (hidden_norm)
@@ -645,6 +655,11 @@ impl VulkanGpuInference {
                 FfnLayer::Dense(_) => self.dense_ffn_forward(layer_idx)?,
                 FfnLayer::NoGate(ffn) => self.nogate_ffn_forward(layer_idx, ffn.use_gelu)?,
                 FfnLayer::Moe(_) => self.moe_forward(layer_idx)?,
+                FfnLayer::DeepSeekMoe(_) => {
+                    return Err(BackendError::OperationFailed(
+                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the Vulkan GPU backend; use the CPU backend for this model".into(),
+                    ));
+                }
             }
 
             // Post-FFN normalization (Gemma2): normalize FFN output before residual
@@ -926,7 +941,10 @@ impl VulkanGpuInference {
         // Compute selected experts
         for (sel_idx, &expert_idx) in top_indices.iter().enumerate() {
             let weight = routing_weights[sel_idx];
-            let expert = &moe.experts[expert_idx];
+            let expert =
+                &moe.experts.as_resident().expect(
+                    "Vulkan MoE path requires resident experts (streaming not yet supported)",
+                )[expert_idx];
 
             // Upload expert weights to scratch store entries
             let gate_name = format!("{}.moe_scratch.gate", prefix);
@@ -1481,6 +1499,11 @@ fn upload_layer_weights(
             if let Some(ref gate) = moe.shared_expert_gate {
                 store.upload_f32(ctx, &format!("blk.{}.ffn_gate_shexp_gate", i), gate)?;
             }
+        }
+        FfnLayer::DeepSeekMoe(_) => {
+            return Err(BackendError::OperationFailed(
+                "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the Vulkan GPU backend; use the CPU backend for this model".into(),
+            ));
         }
     }
 

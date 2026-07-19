@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- feat(streaming): opt-in --streaming mode streams MoE expert weights from disk (phase 1: CPU + GGUF; LRU cache, budget accounting, bit-identical to resident)
+- SafeTensors expert streaming (BF16, F16, F32 experts with per-expert lazy resolution; reads 2–4× larger than Q4 GGUF, GGUF quants remain recommended for streaming)
+- `--streaming-requant <FORMAT>` flag to re-quantize streamed experts on load (e.g., `q8_0` reduces cache ~4× vs BF16); output is not bit-identical to resident inference. FP8 checkpoints remain unsupported pending `DType::FP8E4M3`.
+- Learning cache: per-expert routing-heat tracking with `<model>.llrs-usage` persistence (auto-invalidates on model change). **Persistence is enabled by default when `--streaming` is used** — pass `--streaming-usage-file off` to disable.
+- `--streaming-pin-budget <SIZE>` for auto-pinning hottest experts; pinning is carved OUT of the shared `--streaming-budget` (not additive to it) — total resident (pinned + LRU) never exceeds the configured budget. Requires `--streaming-cache lru`.
+- `--streaming-repin <N>` for live expert re-ranking: up to N attempts per generation boundary, each either growing the pinned tier (while there's room under the pin budget) or swapping the coldest-pinned expert for a hotter unpinned one once it's full, adapting the pin tier to shifting access patterns after initial warmup. Requires `--streaming-cache lru`.
+- Async prefetch loader pool for the streamed expert cache: background loader threads with a two-priority queue (on-demand fetches preempt speculative ones) and epoch-based cancellation of stale speculative loads when a new generation step begins.
+- `--streaming-prefetch <off|deferred|lookahead>` flag (default `off`, no pool threads spawned). `deferred` submits a streamed-MoE layer's exact expert set to the pool right after attention during multi-token prefill, overlapping later chunk fetches with earlier chunk compute; single-token decode is unaffected. `lookahead` (**experimental**) additionally peeks layer L+1's router on layer L's output and speculatively prefetches the predicted experts, benefiting decode as well as prefill; mispredictions only warm the cache and never affect routing heat or output.
+- Batch-union prefill: multi-token prefill for a streamed-MoE model now fetches one per-layer union of unique experts in budget-sized chunks instead of walking `positions × top_k` per-token fetches; engages only for streamed MoE layers on multi-token prefill, resident models and single-token decode are unchanged. Output remains bit-identical to resident inference in every prefetch mode and with batch-union active, across GGUF and SafeTensors.
+- CUDA hybrid expert streaming (phase 5): with `--gpu --streaming` on a DeepSeek model (built `--features cuda`), routed experts stream NVMe → OS page cache → RAM `ExpertStore` → a budget-accounted VRAM expert cache (LRU + heat-pinned hot sub-tier, capped by `--streaming-vram-budget`) instead of being pre-uploaded onto the GPU. Uploads overlap GPU compute via a pinned-host staging ring and dedicated copy stream (3 slots × 128 MiB, constant ~384 MiB footprint; the cache itself stays pageable), with graceful fall-back to a synchronous upload path if the staging ring can't be constructed, and eviction-and-retry into the RAM tier if a VRAM upload fails under memory pressure. DeepSeek-path only; the dense core (norms, attention/MLA, router, shared experts) stays resident; streaming-off GPU inference and non-CUDA builds are unchanged. GPU is not bit-identical to CPU (unchanged) — the correctness bar for streaming is streamed-GPU == resident-GPU output.
+- `--streaming-vram-budget <SIZE>` flag: VRAM cap for the CUDA hybrid expert cache (`18G`, `512M`, or a raw byte count); only used with `--gpu --streaming` on a DeepSeek model built `--features cuda`. Defaults to a conservative fixed 12 GiB if unset.
+
+### Changed (Breaking)
+
+- `MoeLayer.experts` and `DeepSeekMoeLayer::{new, routed_experts}` now use `ExpertBank` instead of `Vec<MoeExpert>`, so the streaming cache can back expert storage. Migration: wrap existing constructions in `ExpertBank::Resident(...)`, and read experts back out via `.as_resident()`.
+- `BackendError` gained a `Streaming(String)` variant and is now `#[non_exhaustive]`. Exhaustive matches on `BackendError` outside this crate need a wildcard (`_`) arm.
+- Next release must be `0.21.0` (SemVer major-equivalent bump per the 0.x breaking-change convention above).
+
 ## [0.20.0] - 2026-07-12
 
 ### Added

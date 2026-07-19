@@ -258,11 +258,17 @@ impl SpeculativeDecoder {
         Ok(output_tokens)
     }
 
-    /// Generate tokens using self-speculative decoding.
+    /// Generate tokens using self-speculative decoding with early-exit drafts.
     ///
-    /// Uses the same model for both draft and verify. The draft phase runs only
-    /// the first `draft_layers` layers (early exit), then the verify phase runs
-    /// the full model on proposed tokens.
+    /// Uses the same model for both draft and verify. The draft phase runs an
+    /// early-exit forward via [`Model::forward_partial`] — only the first
+    /// `draft_layers` transformer blocks (then the LM head) — to propose tokens
+    /// cheaply. Verification then runs the FULL model over the same positions,
+    /// so correctness is preserved regardless of how divergent the truncated
+    /// draft logits are: divergence only lowers the acceptance rate, never the
+    /// output distribution. Models whose [`Model::forward_partial`] falls back
+    /// to the full forward (the trait default) degrade gracefully to
+    /// draft == target (~100% acceptance, no speedup).
     ///
     /// This avoids needing a separate draft model, at the cost of slightly lower
     /// acceptance rates compared to a purpose-trained draft model.
@@ -285,14 +291,12 @@ impl SpeculativeDecoder {
         let effective_draft_layers = draft_layers.min(total_layers);
 
         while generated < max_tokens {
-            // Step 1: Draft phase - run forward with early exit hint
-            // Since the Model trait doesn't support partial-layer forward directly,
-            // we use the full forward pass but with lower temperature for the draft
-            // (in a production implementation, this would use a layer-limited forward).
-            // The key insight: even with full forward, self-speculative still benefits
-            // from batched verification of K tokens.
-            let _ = effective_draft_layers; // will be used when partial forward is supported
-
+            // Step 1: Draft phase — early-exit forward over the first
+            // `effective_draft_layers` transformer blocks. The draft advances
+            // `ctx` (position + KV cache for the run layers); Step 2 rolls the
+            // position back and re-runs the full model over the same positions,
+            // overwriting the draft's partial KV writes, so the truncated draft
+            // never corrupts verification.
             let mut draft_tokens = Vec::with_capacity(self.config.num_speculative);
             let mut draft_probs = Vec::with_capacity(self.config.num_speculative);
 
@@ -310,7 +314,7 @@ impl SpeculativeDecoder {
                     .copied()
                     .unwrap_or_else(|| *output_tokens.last().unwrap_or(&0));
 
-                let logits = model.forward(&[last_token], ctx)?;
+                let logits = model.forward_partial(&[last_token], ctx, effective_draft_layers)?;
                 let probs = softmax_logits(&logits)?;
                 let token = draft_sampler.sample(&logits, &output_tokens);
 

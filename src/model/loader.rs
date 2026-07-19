@@ -4,13 +4,18 @@
 //! and construct model instances.
 
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::tensor::{DType, Tensor};
 
 use super::Architecture;
 use super::bert::{BertLayer, BertModel};
-use super::config::{ActivationType, ModelConfig, RopeConfig, RopeScalingType, RopeType};
+use super::config::{
+    ActivationType, DeepSeekMoeConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType,
+    ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
+};
+use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
 use super::error::{ModelError, ModelResult};
 use super::layers::{
@@ -20,7 +25,8 @@ use super::layers::{
 use super::llama::LlamaModel;
 use super::mamba::{MambaConfig, MambaLayer};
 use super::mamba2::{Mamba2Config, Mamba2Layer};
-use super::moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter};
+use super::moe::{ExpertBank, MoeConfig, MoeExpert, MoeLayer, MoeRouter};
+use super::streaming::{ExpertStore, StreamingConfig, TensorSpec, WeightSource};
 
 /// Trait for model weight sources (GGUF, ONNX, SafeTensors).
 ///
@@ -42,16 +48,53 @@ pub trait ModelSource {
 
     /// Try to load a tensor (None if not found).
     fn try_load_tensor(&self, name: &str) -> Option<Tensor>;
+
+    /// Streaming configuration for this source. Defaults to a disabled
+    /// static config; formats that don't support streaming never need to
+    /// override this.
+    fn streaming_config(&self) -> &StreamingConfig {
+        static DISABLED: LazyLock<StreamingConfig> = LazyLock::new(StreamingConfig::default);
+        &DISABLED
+    }
+
+    /// The expert store backing this source, if streaming was enabled via
+    /// `ModelLoader::set_streaming`. Defaults to `None`.
+    fn expert_store(&self) -> Option<Arc<ExpertStore>> {
+        None
+    }
+
+    /// Try to resolve a lazy `TensorSpec` for `name` without materializing
+    /// the tensor. Defaults to `None`; only sources with a retained mmap
+    /// (currently GGUF) can implement this.
+    fn try_tensor_spec(&self, _name: &str) -> Option<TensorSpec> {
+        None
+    }
+
+    /// Per-expert lazy handle for sources that store experts as separate
+    /// tensors (SafeTensors/HF layout) instead of fused 3D blobs (GGUF).
+    /// Default: not supported.
+    fn try_per_expert_spec(
+        &self,
+        _layer_idx: usize,
+        _expert_idx: usize,
+        _proj: crate::model::streaming::ExpertProj,
+    ) -> Option<TensorSpec> {
+        None
+    }
 }
 
 /// Model loader for GGUF files
 pub struct ModelLoader {
     /// Loaded GGUF file
-    gguf: GgufFile,
+    gguf: Arc<GgufFile>,
     /// Detected architecture
     architecture: Architecture,
     /// Parsed model configuration
     config: ModelConfig,
+    /// Expert-weight streaming configuration (disabled by default).
+    streaming: StreamingConfig,
+    /// Expert store constructed by `set_streaming`, if streaming is enabled.
+    expert_store: Option<Arc<ExpertStore>>,
 }
 
 impl ModelLoader {
@@ -75,10 +118,28 @@ impl ModelLoader {
         let config = Self::parse_config(&gguf, &architecture)?;
 
         Ok(Self {
-            gguf,
+            gguf: Arc::new(gguf),
             architecture,
             config,
+            streaming: StreamingConfig::default(),
+            expert_store: None,
         })
+    }
+
+    /// Enable expert-weight streaming for this load. Must be called before
+    /// `build_model`/`build_bert_model` — those consume `self` and the
+    /// expert store is only wired into `load_moe_layer` at build time.
+    ///
+    /// When `config.enabled`, this constructs an `Arc<ExpertStore>` over the
+    /// already-retained `Arc<GgufFile>` (no re-open, no extra mmap).
+    pub fn set_streaming(&mut self, config: StreamingConfig) {
+        if config.enabled {
+            let source = Arc::new(WeightSource::Gguf(Arc::clone(&self.gguf)));
+            self.expert_store = Some(Arc::new(ExpertStore::new(source, config.clone())));
+        } else {
+            self.expert_store = None;
+        }
+        self.streaming = config;
     }
 
     /// Parse model configuration from GGUF metadata
@@ -164,8 +225,19 @@ impl ModelLoader {
             .unwrap_or(1e-5);
 
         // Parse RoPE configuration
-        let freq_base = get_f32_or(&format!("{}.rope.freq_base", arch), 10000.0);
+        let mut freq_base = get_f32_or(&format!("{}.rope.freq_base", arch), 10000.0);
         let freq_scale = get_f32_or(&format!("{}.rope.scale_linear", arch), 1.0);
+
+        // Hunyuan NTK-alpha RoPE rescale (v1 dense/MoE only — Hy3 uses plain RoPE).
+        if matches!(
+            architecture,
+            Architecture::HunyuanDense | Architecture::HunyuanMoe
+        ) {
+            let alpha = get_f32_or(&format!("{}.rope.scaling.alpha", arch), 1.0);
+            if alpha != 1.0 {
+                freq_base = hunyuan_ntk_alpha_freq_base(freq_base, alpha, head_dim);
+            }
+        }
 
         // Determine RoPE type based on architecture
         // NeoX-style RoPE pairs (x[i], x[i+d/2]) — most modern architectures.
@@ -267,6 +339,14 @@ impl ModelLoader {
             yarn_mscale_all_dim: yarn_mscale,
         };
 
+        // A1: `{arch}.expert_weights_norm` is read once and routed to
+        // whichever field actually consumes it below — the MLA branch
+        // (deepseek_moe.norm_topk_prob, absent-key default false) and the
+        // non-MLA branch (moe_renormalize_topk, absent-key default is
+        // per-family, mirroring hf_config.rs's HF-side rule) are mutually
+        // exclusive per architecture, so one read suffices.
+        let expert_weights_norm_raw = gguf.data.get_bool(&format!("{}.expert_weights_norm", arch));
+
         // DeepSeek family (MLA + DeepSeek MoE) metadata. Keys pinned by
         // inspecting mradermacher/DeepSeek-V2-Lite-GGUF: qk_nope is
         // key_length minus the rope dimension count; expert_weights_scale is
@@ -299,10 +379,9 @@ impl ModelLoader {
                 qk_rope_head_dim: qk_rope,
                 v_head_dim: value_length_mla,
             };
-            let norm_topk = gguf
-                .data
-                .get_bool(&format!("{}.expert_weights_norm", arch))
-                .unwrap_or(false);
+            // MLA/DeepSeek-family absent-key default is false (V2 semantics
+            // — raw softmax weights, no renormalization).
+            let norm_topk = expert_weights_norm_raw.unwrap_or(false);
             // expert_gating_func: 2 = sigmoid (V3 family, pinned from a real
             // GigaChat3 V3 GGUF), absent/other = softmax (V2). V3's sigmoid
             // always pairs with noaux_tc selection (the exp_probs_b bias).
@@ -425,6 +504,31 @@ impl ModelLoader {
             num_experts,
             num_experts_per_token,
             expert_intermediate_size,
+            // A1: for MLA architectures this field is inert (the MLA
+            // branch's actual renormalize flag lives in
+            // deepseek_moe.norm_topk_prob above) — stamp `true` as a
+            // harmless placeholder rather than re-deriving a value nothing
+            // reads. For non-MLA MoE, the absent-key default is per-family:
+            // HF's Qwen2MoeConfig class defaults norm_topk_prob to False;
+            // every other MoE family (Qwen3-MoE, etc.) defaults to True —
+            // see hf_config.rs's mirror of this rule. C4: promote to an
+            // Architecture method if a third family disagrees.
+            moe_renormalize_topk: if architecture.uses_mla() {
+                true
+            } else {
+                expert_weights_norm_raw.unwrap_or(!matches!(architecture, Architecture::Qwen2Moe))
+            },
+            // TODO: mlp_only_layers / decoder_sparse_step are not yet read
+            // from GGUF metadata — HF's `to_model_config` (hf_config.rs)
+            // reads them from config.json for the same architectures, but
+            // the equivalent GGUF metadata key names for these (if any
+            // llama.cpp-style converter even emits them) haven't been
+            // pinned by inspection. Every non-MLA MoE GGUF layer is
+            // unconditionally MoE until this is filled in — do NOT invent
+            // key names without inspecting a real GGUF file first (clean
+            // room policy).
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             key_length,
             value_length,
             ssm_d_inner: get_u32(&format!("{}.ssm.inner_size", arch)).unwrap_or(0) as usize,
@@ -565,6 +669,69 @@ impl ModelLoader {
             }
         }
 
+        // Hunyuan CLA: cross-layer KV sharing (v1 dense/MoE only).
+        if matches!(
+            architecture,
+            Architecture::HunyuanDense | Architecture::HunyuanMoe
+        ) {
+            let cla_share_factor =
+                get_u32(&format!("{}.attention.cla_share_factor", arch)).unwrap_or(1) as usize;
+            if cla_share_factor > 1 {
+                config.kv_source_layer = Some(ModelConfig::build_cla_kv_source_mapping(
+                    config.num_layers,
+                    cla_share_factor,
+                ));
+            }
+        }
+
+        // Hunyuan-v1-MoE: softmax-gated MoE with 1 shared + N routed
+        // experts, no bias, no expert grouping. Reuses DeepSeekMoeLayer's
+        // gating math rather than a third MoE implementation.
+        if matches!(architecture, Architecture::HunyuanMoe) {
+            config.deepseek_moe = DeepSeekMoeConfig {
+                n_shared_experts: get_u32(&format!("{}.expert_shared_count", arch)).unwrap_or(0)
+                    as usize,
+                first_k_dense_replace: get_u32(&format!("{}.leading_dense_block_count", arch))
+                    .unwrap_or(0) as usize,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 1.0,
+                scoring_func: ScoringFunc::Softmax,
+                topk_method: TopkMethod::Greedy,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            };
+        }
+
+        // Hy3: sigmoid-gated MoE with an aux-loss-free expert-routing bias
+        // (NoauxTc), 1 shared + N routed experts, no expert grouping.
+        // Hardcoded here (unlike hf_config.rs's Hy3 MoE-wiring block, which
+        // derives scoring_func/topk_method from moe_router_use_sigmoid/
+        // moe_router_enable_expert_bias) because GGUF metadata has no
+        // boolean-equivalent keys yet to derive from — if a future Hy3
+        // GGUF exposes such keys, update this block to read them the same
+        // way hf_config.rs does, to keep the two loading paths consistent.
+        if matches!(architecture, Architecture::Hy3) {
+            config.deepseek_moe = DeepSeekMoeConfig {
+                n_shared_experts: get_u32(&format!("{}.expert_shared_count", arch)).unwrap_or(0)
+                    as usize,
+                first_k_dense_replace: get_u32(&format!("{}.leading_dense_block_count", arch))
+                    .unwrap_or(0) as usize,
+                moe_layer_freq: 1,
+                // Hy3's routed_scaling_factor (2.826) has no known GGUF
+                // metadata key convention yet (no public Hy3 GGUF exists to
+                // confirm one against) — hardcoded like Hunyuan-v1-MoE's
+                // block above hardcodes its own scaling factor. Replace
+                // with a real metadata-key read once a GGUF exists.
+                routed_scaling_factor: 2.826,
+                scoring_func: ScoringFunc::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            };
+        }
+
         Ok(config)
     }
 
@@ -589,7 +756,13 @@ impl ModelLoader {
     /// via the [`ModelSource`] trait, so that SafeTensors and other loaders can
     /// reuse the same layer assembly logic.
     pub fn build_model(self) -> ModelResult<LlamaModel> {
-        build_llama_model(&self)
+        let model = build_llama_model(&self)?;
+        if let Some(store) = &self.expert_store {
+            store
+                .validate_budget(self.config.num_experts_per_token)
+                .map_err(ModelError::ConfigError)?;
+        }
+        Ok(model)
     }
 
     /// Build a BERT encoder-only model from loaded weights
@@ -859,6 +1032,18 @@ impl ModelSource for ModelLoader {
     fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
         self.gguf_try_load_tensor(name)
     }
+
+    fn streaming_config(&self) -> &StreamingConfig {
+        &self.streaming
+    }
+
+    fn expert_store(&self) -> Option<Arc<ExpertStore>> {
+        self.expert_store.clone()
+    }
+
+    fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
+        self.gguf.tensor_spec(name)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,8 +1245,15 @@ fn load_transformer_layer(
     };
 
     // Load FFN: MoE, dense, or dummy for pure Mamba without FFN
-    let ffn_layer = if config.is_moe() {
-        load_moe_layer(source, layer_idx)?
+    let ffn_layer = if config.is_moe_layer(layer_idx) {
+        if matches!(
+            source.architecture(),
+            Architecture::HunyuanMoe | Architecture::Hy3
+        ) {
+            load_hunyuan_moe_layer(source, layer_idx)?
+        } else {
+            load_moe_layer(source, layer_idx)?
+        }
     } else if is_mamba
         && source
             .try_load_tensor(&format!("{}.ffn_up.weight", prefix))
@@ -1328,6 +1520,11 @@ fn load_full_attention(
     // Qwen3Next/Qwen35Moe use [nope | rope] layout; all others use [rope | nope]
     if matches!(arch, Architecture::Qwen3Next | Architecture::Qwen35Moe) {
         attention.set_rope_partial_at_end(true);
+    }
+
+    // Hunyuan applies per-head QK-norm AFTER RoPE (Qwen3-style is before).
+    if matches!(arch, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
+        attention.set_qk_norm_after_rope(true);
     }
 
     // MRoPE sections (Qwen 3.6)
@@ -1813,30 +2010,90 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
         router_weight,
         config.num_experts_per_token,
         false, // Qwen3 MoE uses softmax, not log-softmax normalization
+        config.moe_renormalize_topk,
     );
 
-    // Load batched expert weights and split into individual experts
+    // Load batched expert weights and split into individual experts, or —
+    // when streaming is enabled and the fused tensors resolve to lazy
+    // specs — register them with the ExpertStore instead of copying.
     // GGUF stores these as 3D tensors: [n_expert, ffn_dim, hidden_dim] or similar
-    let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
-    let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
-    let down_exps = source.load_tensor(&format!("{}.ffn_down_exps.weight", prefix))?;
+    let store = source.expert_store();
+    let streaming = source.streaming_config().enabled && store.is_some();
 
-    let mut experts = Vec::with_capacity(num_experts);
-    for e in 0..num_experts {
-        let mut gate_proj = extract_expert_tensor(&gate_exps, e)?;
-        let mut up_proj = extract_expert_tensor(&up_exps, e)?;
-        let mut down_proj = extract_expert_tensor(&down_exps, e)?;
+    // A2: load-time expert-count agreement check, BEFORE any extraction is
+    // attempted. `extract_expert_tensor` derives its own per-call expert
+    // count from the fused tensor's own shape[2] rather than trusting the
+    // caller's iteration bound, so a fused tensor whose encoded count
+    // disagrees with `config.num_experts` must be caught here — checking
+    // only `experts.len() == num_experts` post-loop is tautological (the
+    // loop always iterates exactly `0..num_experts`, so it always produces
+    // `num_experts` entries regardless of what the fused tensor actually
+    // encodes) and silently truncates/drops experts, or mis-slices a
+    // legacy expert-axis-first file whose router and config happen to
+    // agree. Placing this before the loop also ensures a too-small fused
+    // tensor surfaces this rich diagnostic instead of `extract_expert_tensor`'s
+    // raw "out of bounds" error.
+    let router_experts = router.num_experts();
 
-        gate_proj.set_name(format!("blk.{}.ffn_gate.{}.weight", layer_idx, e));
-        up_proj.set_name(format!("blk.{}.ffn_up.{}.weight", layer_idx, e));
-        down_proj.set_name(format!("blk.{}.ffn_down.{}.weight", layer_idx, e));
+    let experts = if streaming {
+        let store = store.unwrap();
+        super::streaming::register_streamed_layer(
+            source,
+            store,
+            layer_idx,
+            &prefix,
+            num_experts,
+            config.uses_gelu,
+            super::streaming::FusedLayoutConvention::NeOrderOnly,
+            |s, e| s.expert_slice(e),
+        )?
+    } else {
+        let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
+        let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
+        let down_exps = source.load_tensor(&format!("{}.ffn_down_exps.weight", prefix))?;
 
-        experts.push(MoeExpert {
-            gate_proj,
-            up_proj,
-            down_proj,
-            use_gelu: config.uses_gelu,
-        });
+        if let Some(mismatch) = super::moe::check_fused_expert_count(gate_exps.shape(), num_experts)
+        {
+            let mut msg = format!(
+                "MoE layer {layer_idx}: expert count mismatch — router declares {router_experts} experts, fused tensor encodes {} experts, config declares {num_experts} (all three must agree)",
+                mismatch.encoded
+            );
+            if mismatch.legacy_axis_first_hint {
+                msg.push_str(super::moe::LEGACY_AXIS_FIRST_HINT);
+            }
+            return Err(ModelError::ConfigError(msg));
+        }
+
+        let mut experts = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            let mut gate_proj = extract_expert_tensor(&gate_exps, e)?;
+            let mut up_proj = extract_expert_tensor(&up_exps, e)?;
+            let mut down_proj = extract_expert_tensor(&down_exps, e)?;
+
+            gate_proj.set_name(format!("blk.{}.ffn_gate.{}.weight", layer_idx, e));
+            up_proj.set_name(format!("blk.{}.ffn_up.{}.weight", layer_idx, e));
+            down_proj.set_name(format!("blk.{}.ffn_down.{}.weight", layer_idx, e));
+
+            experts.push(MoeExpert {
+                gate_proj,
+                up_proj,
+                down_proj,
+                use_gelu: config.uses_gelu,
+            });
+        }
+        ExpertBank::Resident(experts)
+    };
+
+    // S1: the fused-tensor-vs-config leg is validated above (pre-loop, for
+    // the non-streaming path) and inside `register_streamed_layer`'s FUSED
+    // branch (for the streaming path); the only remaining independent count
+    // to check post-hoc is the router's, since a fused tensor with no
+    // count-vs-config mismatch could still be paired with a router built
+    // from a differently-shaped weight.
+    if router_experts != num_experts {
+        return Err(ModelError::ConfigError(format!(
+            "MoE layer {layer_idx}: expert count mismatch — router declares {router_experts} experts, config declares {num_experts} (all three must agree)"
+        )));
     }
 
     // Load shared experts if present (Qwen3Next)
@@ -1858,31 +2115,10 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     }
 
     // Load shared expert gate weight if present (Qwen3Next).
-    // This tensor may be BF16 — convert to F32 for inference.
+    // This tensor may be BF16/F16 — convert to F32 for inference.
     let shared_expert_gate = source
         .try_load_tensor(&format!("{}.ffn_gate_inp_shexp.weight", prefix))
-        .map(|t| {
-            if t.dtype() == DType::F32 {
-                t
-            } else {
-                let raw = t.data();
-                let f32_vals: Vec<f32> = match t.dtype() {
-                    DType::BF16 => raw
-                        .chunks_exact(2)
-                        .map(|c| {
-                            let bits = u16::from_le_bytes([c[0], c[1]]);
-                            f32::from_bits((bits as u32) << 16)
-                        })
-                        .collect(),
-                    _ => {
-                        tracing::warn!("Unsupported dtype for shared expert gate, zeroing");
-                        vec![0.0f32; t.numel()]
-                    }
-                };
-                let shape = t.shape().to_vec();
-                Tensor::from_f32(&f32_vals, shape).unwrap()
-            }
-        });
+        .map(shared_expert_gate_to_f32);
     if shared_expert_gate.is_some() {
         tracing::debug!("Layer {}: loaded shared expert gate", layer_idx);
     }
@@ -1895,8 +2131,17 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
         num_shared_experts: num_shared,
         aux_loss_coef: 0.0,
         normalize_router_logits: false,
+        renormalize_topk: config.moe_renormalize_topk,
     };
 
+    // `MoeLayer::new` builds its own zeroed `router`/`experts` from
+    // `moe_config` (including `renormalize_topk`) — both get immediately
+    // overwritten below with the real router/experts already loaded above.
+    // That's not dead work, though: `moe_config` (and the `MoeLayer::config`
+    // field it becomes) is the only place `num_experts_per_token`,
+    // `expert_hidden_dim`, and `num_shared_experts` end up, and
+    // `MoeLayer::forward` reads `self.config` directly for those at
+    // inference time.
     let mut moe_layer = MoeLayer::new(hidden_dim, moe_config);
     moe_layer.router = router;
     moe_layer.experts = experts;
@@ -1906,11 +2151,138 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     Ok(FfnLayer::Moe(moe_layer))
 }
 
+/// Convert a shared-expert gate weight tensor to F32, dequantizing BF16/F16
+/// in place if needed (F32 passes through unchanged). Unsupported dtypes are
+/// zeroed with a warning rather than failing the whole load.
+fn shared_expert_gate_to_f32(t: Tensor) -> Tensor {
+    use crate::safetensors::reader::{bf16_to_f32, f16_to_f32};
+
+    if t.dtype() == DType::F32 {
+        return t;
+    }
+    let raw = t.data();
+    let f32_vals: Vec<f32> = match t.dtype() {
+        DType::BF16 => bf16_to_f32(raw),
+        DType::F16 => f16_to_f32(raw),
+        _ => {
+            tracing::warn!("Unsupported dtype for shared expert gate, zeroing");
+            vec![0.0f32; t.numel()]
+        }
+    };
+    let shape = t.shape().to_vec();
+    Tensor::from_f32(&f32_vals, shape).unwrap()
+}
+
+/// Load a Hunyuan-family (v1-MoE and Hy3) MoE FFN layer: 1 shared expert +
+/// N routed experts, reusing `DeepSeekMoeLayer` for the gating math.
+/// Hunyuan-v1-MoE uses softmax/greedy/no-bias; Hy3 uses sigmoid/noaux_tc/
+/// bias — both are expressed via `config.deepseek_moe`, and the
+/// expert-routing bias tensor (present only for Hy3) is try-loaded
+/// unconditionally since `DeepSeekMoeLayer::new` itself enforces it's
+/// required only when the config's topk_method needs it.
+fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<FfnLayer> {
+    let prefix = format!("blk.{}", layer_idx);
+    let config = source.config();
+    let num_experts = config.num_experts;
+    let hidden_dim = config.hidden_size;
+
+    // GGUF reports ffn_gate_inp.weight dims as [hidden_dim, num_experts]
+    // (ne0 = hidden, ne1 = num_experts), but the underlying flat data is
+    // already expert-major (row e occupies data[e*hidden_dim..(e+1)*hidden_dim]) —
+    // the same layout `MoeRouter::from_weight` relies on elsewhere in this
+    // file. `DeepSeekMoeLayer` expects the HF row-major convention
+    // `[num_experts, hidden_dim]`, so just relabel the shape; no data
+    // permutation is needed since the bytes are already in that order.
+    let router_weight = source
+        .load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?
+        .reshape(vec![num_experts, hidden_dim])
+        .map_err(|e| {
+            ModelError::ConfigError(format!("failed to reshape router weight: {:?}", e))
+        })?;
+
+    let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
+    let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
+    let down_exps = source.load_tensor(&format!("{}.ffn_down_exps.weight", prefix))?;
+
+    let mut routed_experts = Vec::with_capacity(num_experts);
+    for e in 0..num_experts {
+        let mut gate_proj = extract_expert_tensor(&gate_exps, e)?;
+        let mut up_proj = extract_expert_tensor(&up_exps, e)?;
+        let mut down_proj = extract_expert_tensor(&down_exps, e)?;
+
+        gate_proj.set_name(format!("blk.{}.ffn_gate.{}.weight", layer_idx, e));
+        up_proj.set_name(format!("blk.{}.ffn_up.{}.weight", layer_idx, e));
+        down_proj.set_name(format!("blk.{}.ffn_down.{}.weight", layer_idx, e));
+
+        routed_experts.push(MoeExpert {
+            gate_proj,
+            up_proj,
+            down_proj,
+            use_gelu: config.uses_gelu,
+        });
+    }
+
+    let mut shared_experts = Vec::new();
+    if let (Some(mut gate_shexp), Some(mut up_shexp), Some(mut down_shexp)) = (
+        source.try_load_tensor(&format!("{}.ffn_gate_shexp.weight", prefix)),
+        source.try_load_tensor(&format!("{}.ffn_up_shexp.weight", prefix)),
+        source.try_load_tensor(&format!("{}.ffn_down_shexp.weight", prefix)),
+    ) {
+        gate_shexp.set_name(format!("blk.{}.ffn_gate_shexp.0.weight", layer_idx));
+        up_shexp.set_name(format!("blk.{}.ffn_up_shexp.0.weight", layer_idx));
+        down_shexp.set_name(format!("blk.{}.ffn_down_shexp.0.weight", layer_idx));
+        shared_experts.push(MoeExpert {
+            gate_proj: gate_shexp,
+            up_proj: up_shexp,
+            down_proj: down_shexp,
+            use_gelu: config.uses_gelu,
+        });
+    }
+
+    // Expert-routing bias: present for Hy3 (NoauxTc), absent for
+    // Hunyuan-v1-MoE (Greedy). Try-load unconditionally — DeepSeekMoeLayer::new
+    // itself validates that NoauxTc requires this tensor, so no architecture
+    // check is needed here.
+    let expert_routing_bias = source.try_load_tensor(&format!("{}.ffn_expert_bias", prefix));
+
+    let moe = DeepSeekMoeLayer::new(
+        config.deepseek_moe.clone(),
+        hidden_dim,
+        num_experts,
+        config.num_experts_per_token,
+        router_weight,
+        expert_routing_bias,
+        ExpertBank::Resident(routed_experts),
+        shared_experts,
+    )
+    .map_err(|e| {
+        ModelError::ConfigError(format!(
+            "layer {layer_idx} (tried tensor '{prefix}.ffn_expert_bias' for expert-routing bias): {e}"
+        ))
+    })?;
+
+    Ok(FfnLayer::DeepSeekMoe(moe))
+}
+
 /// Extract a single expert's weight tensor from a batched 3D expert tensor.
 ///
-/// Batched expert weights are stored as `[ne0, ne1, n_expert]` where the
-/// expert dimension is outermost (slowest). Each expert's 2D weight has
-/// shape `[ne0, ne1]` preserving column-major convention.
+/// Two producer conventions coexist for this fused tensor, both expert-major
+/// in raw byte layout (each expert's block is contiguous, in expert-index
+/// order) but disagreeing on where the shape vector places the experts axis:
+///  * GGUF: `[ne0, ne1, n_expert]` — the expert dim is `ne[2]`, GGML's
+///    slowest-varying axis (last in the shape vec).
+///  * SafeTensors' `load_batched_expert_tensor` now normalizes its fused
+///    tensor to the same GGML-style `[ne0, ne1, n_expert]` shape at the
+///    fusion site (bytes are already expert-major, unchanged) — so both
+///    producers agree on a single convention: the expert axis is always
+///    `shape[2]`, and the expert count is derived from the tensor's own
+///    shape rather than trusted from the caller.
+///
+/// This single-convention assumption is scoped to *this* (non-streaming,
+/// resident-expert) load path only. The streaming path's
+/// `TensorSpec::expert_slice_major` (streaming/spec.rs) deliberately still
+/// tolerates both the `[n_experts, out, in]` and GGUF `[in, out, n_experts]`
+/// shape conventions — do not assume that one converged too.
 fn extract_expert_tensor(batched: &Tensor, expert_idx: usize) -> ModelResult<Tensor> {
     let shape = batched.shape();
     if shape.len() != 3 {
@@ -1933,36 +2305,35 @@ fn extract_expert_tensor(batched: &Tensor, expert_idx: usize) -> ModelResult<Ten
 
     let per_expert_shape = vec![ne0, ne1];
 
-    if batched.dtype().is_quantized() {
-        let block_size = batched.dtype().block_size();
-        let block_bytes = batched.dtype().block_bytes();
+    // Slice raw bytes directly and preserve the source dtype (mirrors
+    // DeepSeek's `split_experts`, which never dequantizes BF16/F16 experts
+    // at load — matmul kernels consume half-precision weights directly).
+    // `block_size`/`block_bytes` are well-defined (1 element / dtype's
+    // element size) for F32/F16/BF16 too, so this one path correctly
+    // handles plain floating-point experts (the common non-MLA MoE
+    // SafeTensors case) and legacy/K-quant block formats (GGUF) alike —
+    // unlike the old `as_f32()`-only fallback, which rejected any non-F32,
+    // non-block-quantized dtype (e.g. BF16) with `InvalidDType`.
+    let block_size = batched.dtype().block_size();
+    let block_bytes = batched.dtype().block_bytes();
 
-        if !expert_numel.is_multiple_of(block_size) {
-            return Err(ModelError::ConfigError(format!(
-                "Expert tensor elements ({}) not aligned to block size ({})",
-                expert_numel, block_size
-            )));
-        }
-
-        let blocks_per_expert = expert_numel / block_size;
-        let bytes_per_expert = blocks_per_expert * block_bytes;
-        let byte_offset = expert_idx * bytes_per_expert;
-
-        let raw_data = batched.data();
-        let expert_bytes = &raw_data[byte_offset..byte_offset + bytes_per_expert];
-
-        let mut tensor = Tensor::new(expert_bytes.to_vec(), per_expert_shape, batched.dtype())?;
-        tensor.set_name(format!("expert.{}", expert_idx));
-        Ok(tensor)
-    } else {
-        let f32_data = batched.as_f32()?;
-        let offset = expert_idx * expert_numel;
-        let expert_slice = &f32_data[offset..offset + expert_numel];
-
-        let mut tensor = Tensor::from_f32(expert_slice, per_expert_shape)?;
-        tensor.set_name(format!("expert.{}", expert_idx));
-        Ok(tensor)
+    if !expert_numel.is_multiple_of(block_size) {
+        return Err(ModelError::ConfigError(format!(
+            "Expert tensor elements ({}) not aligned to block size ({})",
+            expert_numel, block_size
+        )));
     }
+
+    let blocks_per_expert = expert_numel / block_size;
+    let bytes_per_expert = blocks_per_expert * block_bytes;
+    let byte_offset = expert_idx * bytes_per_expert;
+
+    let raw_data = batched.data();
+    let expert_bytes = &raw_data[byte_offset..byte_offset + bytes_per_expert];
+
+    let mut tensor = Tensor::new(expert_bytes.to_vec(), per_expert_shape, batched.dtype())?;
+    tensor.set_name(format!("expert.{}", expert_idx));
+    Ok(tensor)
 }
 
 /// Gemma's HuggingFace implementation uses `(1 + weight)` in RMS norm, but
@@ -2055,6 +2426,320 @@ mod tests {
         }
     }
 
+    /// `extract_expert_tensor` derives its own expert count from `shape[2]`
+    /// rather than trusting a caller-supplied count — restores pre-regression
+    /// acceptance of a fused tensor whose encoded expert count (`shape[2]`)
+    /// exceeds whatever count the caller happens to iterate over (e.g. a
+    /// fixture tensor with more experts than a config declares). Only
+    /// `expert_idx` bounds are checked.
+    #[test]
+    fn test_extract_expert_tensor_accepts_shape2_exceeding_caller_count() {
+        // ne0=4, ne1=8, encoded num_experts=6.
+        let batched = Tensor::zeros(vec![4, 8, 6], DType::F32);
+
+        let t = extract_expert_tensor(&batched, 5).unwrap();
+        assert_eq!(t.shape(), &[4, 8]);
+
+        // Still bounds-checks against the tensor's own encoded count.
+        let err = extract_expert_tensor(&batched, 6).unwrap_err();
+        assert!(err.to_string().contains("out of bounds"));
+    }
+
+    /// C3: router declares a different expert count than `config.num_experts`
+    /// (e.g. config=4 vs fused/router=8). Must be a load-time `ConfigError`
+    /// naming all three counts, not a silent load that panics later when the
+    /// router selects an out-of-range expert index into a 4-expert bank.
+    #[test]
+    fn test_load_moe_layer_router_config_mismatch_errors_at_load() {
+        let hidden = 2usize;
+        let expert_ffn = 3usize;
+        let config_num_experts = 4usize;
+        let router_num_experts = 8usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, router_num_experts], DType::F32),
+        );
+        // Fused tensors: ne-order [in, out, n_experts]; encoded count (8)
+        // agrees with the router, but NOT with config.num_experts (4).
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![hidden, expert_ffn, router_num_experts], DType::F32),
+            );
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts: config_num_experts,
+            num_experts_per_token: 2,
+            expert_intermediate_size: expert_ffn,
+            ..Default::default()
+        };
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let err = load_moe_layer(&src, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("8"), "expected router count in message: {msg}");
+        assert!(msg.contains('4'), "expected config count in message: {msg}");
+        assert!(
+            !msg.contains("expert-axis-first"),
+            "no legacy-layout hint expected here (fused shape[0] != expected count): {msg}"
+        );
+    }
+
+    /// C4: legacy-layout diagnostic. A fused tensor still shaped
+    /// expert-axis-first (`[n_experts, in, out]`) gets mis-sliced by
+    /// `extract_expert_tensor`'s single ne-order convention (which always
+    /// reads `shape[2]` as the expert axis) — when that produces a count
+    /// mismatch AND the tensor's `shape[0]` equals the expected expert
+    /// count (the tell-tale sign of the legacy layout), the error should
+    /// name that specific cause.
+    #[test]
+    fn test_load_moe_layer_legacy_expert_axis_first_gets_diagnostic_hint() {
+        let hidden = 3usize;
+        let config_num_experts = 4usize;
+        let router_num_experts = 8usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, router_num_experts], DType::F32),
+        );
+        // Legacy expert-axis-first layout: real shape is
+        // [n_experts=4, in, out=8]. Our single-convention code reads
+        // shape[2]=8 as the expert count (agreeing with the router's wrong
+        // count of 8) while shape[0]=4 is actually the true expert count.
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(
+                    vec![config_num_experts, hidden, router_num_experts],
+                    DType::F32,
+                ),
+            );
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts: config_num_experts,
+            num_experts_per_token: 2,
+            expert_intermediate_size: hidden,
+            ..Default::default()
+        };
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let err = load_moe_layer(&src, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("expert-axis-first"),
+            "expected legacy-layout hint: {msg}"
+        );
+    }
+
+    /// A2: fused tensor encodes MORE experts than config declares, while
+    /// router and config agree (the "silent truncation" case: the old
+    /// tautological `loaded_experts != num_experts` check could never catch
+    /// this, since the extraction loop is bounded by `config.num_experts`
+    /// and therefore always produces exactly that many entries).
+    #[test]
+    fn test_load_moe_layer_fused_shape2_exceeds_config_errors_at_load() {
+        let hidden = 2usize;
+        let expert_ffn = 3usize;
+        let config_num_experts = 4usize;
+        let fused_num_experts = 8usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, config_num_experts], DType::F32),
+        );
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![hidden, expert_ffn, fused_num_experts], DType::F32),
+            );
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts: config_num_experts,
+            num_experts_per_token: 2,
+            expert_intermediate_size: expert_ffn,
+            ..Default::default()
+        };
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let err = load_moe_layer(&src, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains('8'), "expected fused count in message: {msg}");
+        assert!(msg.contains('4'), "expected config count in message: {msg}");
+    }
+
+    /// A2: a self-consistent legacy expert-axis-first file ([n, in, out])
+    /// where router and config both agree on `n` still gets caught, because
+    /// the pre-loop check reads the fused tensor's own shape[2] (= out,
+    /// which here is NOT n) rather than trusting the loop's iteration
+    /// count.
+    #[test]
+    fn test_load_moe_layer_self_consistent_legacy_layout_errors_at_load() {
+        let hidden = 3usize;
+        let n_experts = 4usize;
+        let legacy_out = 6usize; // deliberately != n_experts
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, n_experts], DType::F32),
+        );
+        // Legacy expert-axis-first layout: real shape [n_experts, hidden, out].
+        // Router and config both agree on n_experts; only the fused
+        // tensor's own shape[2] (= legacy_out) disagrees.
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![n_experts, hidden, legacy_out], DType::F32),
+            );
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts: n_experts,
+            num_experts_per_token: 2,
+            expert_intermediate_size: hidden,
+            ..Default::default()
+        };
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let err = load_moe_layer(&src, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("expert-axis-first"),
+            "expected legacy-layout hint: {msg}"
+        );
+    }
+
+    /// A2: fused tensor encodes FEWER experts than config declares — must
+    /// route through the rich three-count diagnostic, not
+    /// `extract_expert_tensor`'s raw "out of bounds" error (which used to
+    /// fire first because the count check ran after the extraction loop).
+    #[test]
+    fn test_load_moe_layer_fused_shape2_below_config_gets_rich_error_not_raw_bounds() {
+        let hidden = 2usize;
+        let expert_ffn = 3usize;
+        let config_num_experts = 8usize;
+        let fused_num_experts = 4usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, config_num_experts], DType::F32),
+        );
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![hidden, expert_ffn, fused_num_experts], DType::F32),
+            );
+        }
+
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts: config_num_experts,
+            num_experts_per_token: 2,
+            expert_intermediate_size: expert_ffn,
+            ..Default::default()
+        };
+        let src = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let err = load_moe_layer(&src, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("out of bounds"),
+            "expected the rich mismatch diagnostic, not the raw bounds error: {msg}"
+        );
+        assert!(msg.contains('4'), "expected fused count in message: {msg}");
+        assert!(msg.contains('8'), "expected config count in message: {msg}");
+    }
+
+    /// A2: F16 shared-expert gate tensors must dequantize to F32 with
+    /// correct values, not silently zero (previously only BF16 was handled;
+    /// F16 fell through to the "unsupported dtype, zeroing" arm).
+    #[test]
+    fn test_shared_expert_gate_to_f32_handles_f16() {
+        let vals = [0.5f32, -1.25, 2.0, 0.0];
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        let t = Tensor::new(bytes, vec![4], DType::F16).unwrap();
+
+        let out = shared_expert_gate_to_f32(t);
+        assert_eq!(out.dtype(), DType::F32);
+        let data = out.as_f32().unwrap();
+        for (got, want) in data.iter().zip(vals.iter()) {
+            assert!((got - want).abs() < 1e-3, "got {got}, want {want}");
+        }
+    }
+
+    /// A2 regression guard: BF16 conversion must keep working (F16 arm was
+    /// added alongside it, must not disturb this path).
+    #[test]
+    fn test_shared_expert_gate_to_f32_handles_bf16() {
+        let vals = [0.5f32, -1.25, 2.0, 0.0];
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let t = Tensor::new(bytes, vec![4], DType::BF16).unwrap();
+
+        let out = shared_expert_gate_to_f32(t);
+        let data = out.as_f32().unwrap();
+        for (got, want) in data.iter().zip(vals.iter()) {
+            assert!((got - want).abs() < 1e-2, "got {got}, want {want}");
+        }
+    }
+
     /// Gemma 4 global (full-attention) layers set `attention_k_eq_v`: the value
     /// projection is tied to the key projection, so the GGUF omits `attn_v.weight`
     /// entirely. The loader must alias V to K for those layers instead of failing
@@ -2123,11 +2808,593 @@ mod tests {
     }
 
     #[test]
+    fn test_load_full_attention_sets_qk_norm_after_rope_for_hunyuan() {
+        let hidden = 64usize;
+        let num_heads = 4usize;
+        let kv_heads = 4usize;
+        let head_dim = 16usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.attn_q.weight".to_string(),
+            Tensor::zeros(vec![hidden, num_heads * head_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.attn_k.weight".to_string(),
+            Tensor::zeros(vec![hidden, kv_heads * head_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.attn_v.weight".to_string(),
+            Tensor::zeros(vec![hidden, kv_heads * head_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.attn_output.weight".to_string(),
+            Tensor::zeros(vec![num_heads * head_dim, hidden], DType::F32),
+        );
+
+        let mut config = ModelConfig::default();
+        config.num_heads = num_heads;
+        config.num_kv_heads = kv_heads;
+        config.head_dim = head_dim;
+        config.key_length = head_dim;
+        config.value_length = head_dim;
+        config.hidden_size = hidden;
+
+        let source = MockSource {
+            tensors,
+            config,
+            arch: Architecture::HunyuanDense,
+        };
+
+        let attn = load_full_attention(
+            &source,
+            0,
+            source.tensors.get("blk.0.attn_q.weight").unwrap().clone(),
+        )
+        .unwrap();
+
+        assert!(
+            attn.qk_norm_after_rope,
+            "HunyuanDense must set qk_norm_after_rope"
+        );
+    }
+
+    #[test]
+    fn test_load_hunyuan_moe_layer_builds_deepseek_moe_ffn() {
+        let hidden = 8usize;
+        let num_experts = 2usize;
+        let expert_ffn_dim = 4usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_gate_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_up_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_down_exps.weight".to_string(),
+            Tensor::zeros(vec![expert_ffn_dim, hidden, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_gate_shexp.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_up_shexp.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_down_shexp.weight".to_string(),
+            Tensor::zeros(vec![expert_ffn_dim, hidden], DType::F32),
+        );
+
+        let mut config = ModelConfig::default();
+        config.hidden_size = hidden;
+        config.num_experts = num_experts;
+        config.num_experts_per_token = 1;
+        config.expert_intermediate_size = expert_ffn_dim;
+        config.deepseek_moe = DeepSeekMoeConfig {
+            n_shared_experts: 1,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        let source = MockSource {
+            tensors,
+            config,
+            arch: Architecture::HunyuanMoe,
+        };
+
+        let ffn_layer = load_hunyuan_moe_layer(&source, 0).unwrap();
+        match ffn_layer {
+            FfnLayer::DeepSeekMoe(_) => {}
+            other => panic!("expected FfnLayer::DeepSeekMoe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_load_hunyuan_moe_layer_loads_optional_expert_bias() {
+        let hidden = 8usize;
+        let num_experts = 2usize;
+        let expert_ffn_dim = 4usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_gate_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_up_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_down_exps.weight".to_string(),
+            Tensor::zeros(vec![expert_ffn_dim, hidden, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_gate_shexp.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_up_shexp.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_down_shexp.weight".to_string(),
+            Tensor::zeros(vec![expert_ffn_dim, hidden], DType::F32),
+        );
+        tensors.insert(
+            "blk.0.ffn_expert_bias".to_string(),
+            Tensor::zeros(vec![num_experts], DType::F32),
+        );
+
+        let mut config = ModelConfig::default();
+        config.hidden_size = hidden;
+        config.num_experts = num_experts;
+        config.num_experts_per_token = 1;
+        config.expert_intermediate_size = expert_ffn_dim;
+        config.deepseek_moe = DeepSeekMoeConfig {
+            n_shared_experts: 1,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 2.826,
+            scoring_func: ScoringFunc::Sigmoid,
+            topk_method: TopkMethod::NoauxTc,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        let source = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Hy3,
+        };
+
+        let ffn_layer = load_hunyuan_moe_layer(&source, 0).unwrap();
+        let FfnLayer::DeepSeekMoe(moe) = ffn_layer else {
+            panic!("expected FfnLayer::DeepSeekMoe");
+        };
+        assert!(
+            moe.expert_routing_bias.is_some(),
+            "Hy3-shaped MockSource must produce Some(expert_routing_bias)"
+        );
+    }
+
+    #[test]
+    fn test_load_hunyuan_moe_layer_missing_bias_error_names_layer_and_tensor() {
+        let hidden = 8usize;
+        let num_experts = 2usize;
+        let expert_ffn_dim = 4usize;
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.3.ffn_gate_inp.weight".to_string(),
+            Tensor::zeros(vec![hidden, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.3.ffn_gate_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.3.ffn_up_exps.weight".to_string(),
+            Tensor::zeros(vec![hidden, expert_ffn_dim, num_experts], DType::F32),
+        );
+        tensors.insert(
+            "blk.3.ffn_down_exps.weight".to_string(),
+            Tensor::zeros(vec![expert_ffn_dim, hidden, num_experts], DType::F32),
+        );
+        // Deliberately no ffn_expert_bias tensor, and no shared expert tensors either.
+
+        let mut config = ModelConfig::default();
+        config.hidden_size = hidden;
+        config.num_experts = num_experts;
+        config.num_experts_per_token = 1;
+        config.expert_intermediate_size = expert_ffn_dim;
+        config.deepseek_moe = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 2.826,
+            scoring_func: ScoringFunc::Sigmoid,
+            topk_method: TopkMethod::NoauxTc,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+
+        let source = MockSource {
+            tensors,
+            config,
+            arch: Architecture::Hy3,
+        };
+
+        let err = load_hunyuan_moe_layer(&source, 3).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("layer 3"),
+            "error should name the layer index, got: {msg}"
+        );
+        assert!(
+            msg.contains("blk.3.ffn_expert_bias"),
+            "error should name the exact tensor key that was tried, got: {msg}"
+        );
+    }
+
+    #[test]
     fn test_architecture_detection() {
         assert!(Architecture::Llama.is_llama_like());
         assert!(Architecture::Mistral.is_llama_like());
         assert!(Architecture::GPT2.is_llama_like());
         assert!(!Architecture::Bert.is_llama_like());
         assert!(!Architecture::Mamba.is_llama_like());
+    }
+
+    /// Writes a tiny dense (non-MoE) llama-shaped GGUF: 1 layer, hidden=8,
+    /// 2 heads, plain (non-fused) `ffn_gate`/`ffn_up`/`ffn_down`, F32
+    /// throughout, `expert_count` absent (defaults to 0 in `parse_config`).
+    fn write_tiny_dense_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_dense.gguf");
+
+        let hidden = 8usize;
+        let heads = 2usize;
+        let head_dim = hidden / heads;
+        let inter = 16usize;
+        let vocab = 12usize;
+
+        let const_bytes = |n: usize, value: f32| -> Vec<u8> {
+            vec![value; n]
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect()
+        };
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .metadata(
+                "llama.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .metadata("llama.block_count", MetadataValue::Uint32(1))
+            .metadata(
+                "llama.attention.head_count",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .metadata(
+                "llama.attention.head_count_kv",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .metadata(
+                "llama.feed_forward_length",
+                MetadataValue::Uint32(inter as u32),
+            );
+
+        b = b
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                GgmlType::F32,
+                const_bytes(hidden * vocab, 0.01),
+            ))
+            .tensor(TensorToWrite::new(
+                "output_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "output.weight",
+                vec![hidden as u64, vocab as u64],
+                GgmlType::F32,
+                const_bytes(hidden * vocab, 0.01),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_q.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_k.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_v.weight",
+                vec![hidden as u64, (heads * head_dim) as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.attn_output.weight",
+                vec![(heads * head_dim) as u64, hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden * heads * head_dim, 0.02),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden, 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_gate.weight",
+                vec![hidden as u64, inter as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_up.weight",
+                vec![hidden as u64, inter as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_down.weight",
+                vec![inter as u64, hidden as u64],
+                GgmlType::F32,
+                const_bytes(hidden * inter, 0.03),
+            ));
+
+        b.write_to_file(&path).unwrap();
+        (dir, path)
+    }
+
+    /// Streaming is opt-in per format/model shape: enabling it via
+    /// `set_streaming` on a dense (non-MoE) model must be inert. There are
+    /// no fused expert tensors to register, so `load_moe_layer` is never
+    /// entered (`config.is_moe()` is false when `expert_count` is absent),
+    /// and `build_model` must succeed exactly as it would without streaming.
+    #[test]
+    fn test_streaming_enabled_is_inert_for_dense_model() {
+        let (dir, path) = write_tiny_dense_gguf();
+        let _keep = dir;
+
+        let mut loader = ModelLoader::load(&path).unwrap();
+        assert_eq!(
+            loader.config().num_experts,
+            0,
+            "fixture must be dense (no expert_count metadata)"
+        );
+
+        loader.set_streaming(StreamingConfig {
+            enabled: true,
+            cache: crate::model::streaming::CacheMode::ViewOnly,
+            ..Default::default()
+        });
+        let store = loader
+            .expert_store
+            .clone()
+            .expect("set_streaming(enabled) always constructs a store");
+
+        let model = loader.build_model();
+        assert!(
+            model.is_ok(),
+            "dense model build must succeed with streaming enabled: {:?}",
+            model.err()
+        );
+
+        // No MoE layer was ever loaded, so nothing was registered with the
+        // store and no fetch ever happened — stats stay entirely at zero.
+        let stats = store.stats();
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 0);
+        assert_eq!(stats.bytes_read, 0);
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.resident_bytes, 0);
+    }
+
+    /// A1: GGUF non-MLA MoE path must read `{arch}.expert_weights_norm` the
+    /// same way the MLA branch already does (loader.rs:359-362), rather than
+    /// hardcoding `moe_renormalize_topk: true`. When the key is present and
+    /// false, config must come out false.
+    #[test]
+    fn test_gguf_expert_weights_norm_false_disables_renormalize() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen2moe")
+            .metadata("qwen2moe.vocab_size", MetadataValue::Uint32(8))
+            .metadata("qwen2moe.embedding_length", MetadataValue::Uint32(8))
+            .metadata("qwen2moe.block_count", MetadataValue::Uint32(1))
+            .metadata("qwen2moe.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("qwen2moe.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("qwen2moe.feed_forward_length", MetadataValue::Uint32(16))
+            .metadata("qwen2moe.expert_count", MetadataValue::Uint32(4))
+            .metadata("qwen2moe.expert_used_count", MetadataValue::Uint32(2))
+            .metadata("qwen2moe.expert_weights_norm", MetadataValue::Bool(false));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen2moe.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen2Moe).unwrap();
+        assert!(!config.moe_renormalize_topk);
+    }
+
+    /// A1: absent `expert_weights_norm` must default per-family, matching
+    /// the HF-side rule (hf_config.rs) rather than a single hardcoded
+    /// default for every non-MLA MoE architecture. HF's `Qwen2MoeConfig`
+    /// class defaults `norm_topk_prob` to `False`.
+    #[test]
+    fn test_gguf_qwen2moe_expert_weights_norm_absent_defaults_false() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen2moe")
+            .metadata("qwen2moe.vocab_size", MetadataValue::Uint32(8))
+            .metadata("qwen2moe.embedding_length", MetadataValue::Uint32(8))
+            .metadata("qwen2moe.block_count", MetadataValue::Uint32(1))
+            .metadata("qwen2moe.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("qwen2moe.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("qwen2moe.feed_forward_length", MetadataValue::Uint32(16))
+            .metadata("qwen2moe.expert_count", MetadataValue::Uint32(4))
+            .metadata("qwen2moe.expert_used_count", MetadataValue::Uint32(2));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen2moe.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen2Moe).unwrap();
+        assert!(!config.moe_renormalize_topk);
+    }
+
+    /// A1: HF's `Qwen3MoeConfig` class (and every other non-MLA MoE
+    /// architecture) defaults `norm_topk_prob` to `True` when absent.
+    #[test]
+    fn test_gguf_qwen3moe_expert_weights_norm_absent_defaults_true() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen3moe")
+            .metadata("qwen3moe.vocab_size", MetadataValue::Uint32(8))
+            .metadata("qwen3moe.embedding_length", MetadataValue::Uint32(8))
+            .metadata("qwen3moe.block_count", MetadataValue::Uint32(1))
+            .metadata("qwen3moe.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("qwen3moe.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("qwen3moe.feed_forward_length", MetadataValue::Uint32(16))
+            .metadata("qwen3moe.expert_count", MetadataValue::Uint32(4))
+            .metadata("qwen3moe.expert_used_count", MetadataValue::Uint32(2));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen3moe.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen3Moe).unwrap();
+        assert!(config.moe_renormalize_topk);
+    }
+
+    /// A1: an explicit `expert_weights_norm` key always wins over the
+    /// per-family default, in both directions.
+    #[test]
+    fn test_gguf_expert_weights_norm_explicit_key_wins_both_ways() {
+        use crate::gguf::GgufBuilder;
+
+        let build = |arch_name: &str, value: bool| {
+            let mut b = GgufBuilder::new()
+                .version(3)
+                .architecture(arch_name)
+                .metadata(format!("{arch_name}.vocab_size"), MetadataValue::Uint32(8))
+                .metadata(
+                    format!("{arch_name}.embedding_length"),
+                    MetadataValue::Uint32(8),
+                )
+                .metadata(format!("{arch_name}.block_count"), MetadataValue::Uint32(1))
+                .metadata(
+                    format!("{arch_name}.attention.head_count"),
+                    MetadataValue::Uint32(2),
+                )
+                .metadata(
+                    format!("{arch_name}.attention.head_count_kv"),
+                    MetadataValue::Uint32(2),
+                )
+                .metadata(
+                    format!("{arch_name}.feed_forward_length"),
+                    MetadataValue::Uint32(16),
+                )
+                .metadata(
+                    format!("{arch_name}.expert_count"),
+                    MetadataValue::Uint32(4),
+                )
+                .metadata(
+                    format!("{arch_name}.expert_used_count"),
+                    MetadataValue::Uint32(2),
+                )
+                .metadata(
+                    format!("{arch_name}.expert_weights_norm"),
+                    MetadataValue::Bool(value),
+                );
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join(format!("{arch_name}.gguf"));
+            b = b.tensor(crate::gguf::TensorToWrite::new(
+                "token_embd.weight",
+                vec![8, 8],
+                crate::gguf::GgmlType::F32,
+                vec![0u8; 8 * 8 * 4],
+            ));
+            b.write_to_file(&path).unwrap();
+            (dir, path)
+        };
+
+        // Qwen2-MoE (default false) with explicit true.
+        let (_dir1, path) = build("qwen2moe", true);
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen2Moe).unwrap();
+        assert!(config.moe_renormalize_topk);
+
+        // Qwen3-MoE (default true) with explicit false.
+        let (_dir2, path) = build("qwen3moe", false);
+        let gguf = GgufFile::open(&path).unwrap();
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen3Moe).unwrap();
+        assert!(!config.moe_renormalize_topk);
     }
 }

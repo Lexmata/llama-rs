@@ -17,7 +17,40 @@ use super::deltanet::DeltaNetConfig;
 use super::deltanet::RecurrentConfig;
 use super::error::{ModelError, ModelResult};
 use super::layers::{Linear, NormLayer, TransformerLayer};
+use super::streaming::{PrefetchMode, Priority};
 use super::{Architecture, InferenceContext, Model};
+
+/// Diagnostic counter: number of times the batched streamed-MoE prefill branch
+/// in [`LlamaModel::forward`] was taken (incremented once per streamed-MoE
+/// layer during a multi-token prefill). Used by the streaming test oracles to
+/// prove the batched path actually engages for streamed multi-token prefill and
+/// stays dormant for single-token decode / resident models. A single relaxed
+/// atomic add per streamed layer during an already-expensive union-fetch is
+/// negligible. Test-only: defined (and incremented) only under
+/// `cfg(any(test, debug_assertions))`, so release builds carry no dead
+/// public symbol.
+#[doc(hidden)]
+#[cfg(any(test, debug_assertions))]
+pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Diagnostic counter: number of times [`LlamaModel::forward`] invoked a
+/// background-prefetch hook — the deferred demand-prefetch at the
+/// batched-prefill seam plus the experimental cross-layer router-lookahead
+/// speculative prefetch. This counts hook INVOCATIONS, not submissions: the
+/// `ExpertStore::prefetch` a hook calls may enqueue nothing at all (empty
+/// routed union, or every id already resident/pinned). Used by the streaming
+/// test oracles to prove prefetch is actually wired into the forward loop
+/// (fires under `Deferred`/`Lookahead`, stays at 0 under `Off`) WITHOUT
+/// asserting on background-thread timing. Best-effort/advisory: a single
+/// relaxed atomic add per streamed layer, gated to test/debug builds.
+/// Test-only: defined (and incremented) only under
+/// `cfg(any(test, debug_assertions))`, so release builds carry no dead
+/// public symbol.
+#[doc(hidden)]
+#[cfg(any(test, debug_assertions))]
+pub static PREFETCH_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// LLaMA model implementation
 pub struct LlamaModel {
@@ -399,11 +432,20 @@ impl LlamaModel {
         .map_err(|e| e.into())
     }
 
-    /// Compute logits from hidden state
-    fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
-        // Apply final normalization
+    /// Apply the final RMS/layer normalization to a hidden state, producing
+    /// the post-final-norm, pre-LM-head vector. This is the true embedding
+    /// (see [`Model::hidden_states`]); [`Self::compute_logits`] projects it
+    /// through the LM head to obtain logits, so both share this step.
+    fn apply_final_norm(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
         let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
         self.norm.forward(hidden, &mut normed, backend)?;
+        Ok(normed)
+    }
+
+    /// Compute logits from hidden state
+    fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
+        // Apply final normalization (shared with hidden-state extraction).
+        let normed = self.apply_final_norm(hidden, backend)?;
 
         // Project to vocabulary
         let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
@@ -420,15 +462,19 @@ impl LlamaModel {
 
         Ok(logits)
     }
-}
 
-impl Model for LlamaModel {
-    fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
-        self.create_context(backend)
-    }
-
-    /// Forward pass. Supports LLaMA 1/2/3, Gemma2 (final logit softcapping when `final_logit_softcap` > 0).
-    fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+    /// Run the token embeddings through the transformer stack, returning the
+    /// per-token hidden states AFTER the transformer blocks (pre final-norm /
+    /// LM head). When `max_layers` is `Some(n)`, only the first `n` blocks run
+    /// (an early exit used by self-speculative drafting); `None` runs the full
+    /// stack. Shared by [`Model::forward`], [`Model::hidden_states`], and
+    /// [`Model::forward_partial`] so all three drive the identical layer loop.
+    fn run_layers(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        max_layers: Option<usize>,
+    ) -> ModelResult<Vec<Tensor>> {
         let backend = ctx.backend.as_ref();
         let num_tokens = tokens.len();
 
@@ -488,35 +534,185 @@ impl Model for LlamaModel {
         let n_layers = self.config.num_layers;
         let total_pl_dim = n_epl * n_layers;
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            for (token_offset, hidden) in hiddens.iter_mut().enumerate() {
-                let current_pos = ctx.position + token_offset;
-                let recurrent_state = ctx
-                    .recurrent_state
-                    .as_mut()
-                    .and_then(|rs| rs.states[layer_idx].as_mut());
+        // Number of transformer blocks to actually execute. `None` => full
+        // stack; `Some(n)` => early exit after the first `n` blocks (draft).
+        let layers_to_run = max_layers
+            .map(|n| n.min(self.layers.len()))
+            .unwrap_or(self.layers.len());
 
-                // Extract per-layer input slice for this token + layer
-                let pl_slice = plie_inputs.as_ref().map(|all| {
-                    let token_base = token_offset * total_pl_dim;
-                    let layer_base = token_base + layer_idx * n_epl;
-                    &all[layer_base..layer_base + n_epl]
-                });
+        // Advance the prefetch pool's generation epoch once per forward, so
+        // last step's still-queued speculative (lookahead) loads are cancelled
+        // (see `ExpertStore::new_generation_epoch`). Bump EVERY streamed layer's
+        // store rather than assuming one shared store: today all streamed-MoE
+        // layers of a model do share a single `ExpertStore` (one per loader,
+        // cloned into each `ExpertBank::Streamed`), so the extra bumps are
+        // redundant — but nothing submits between them, and bumping one shared
+        // store N times is indistinguishable from bumping it once, so this is
+        // free and drops an unenforced invariant. No-op (and no pool) when
+        // streaming is off or `PrefetchMode::Off`.
+        for layer in &self.layers {
+            if let Some((store, _)) = layer.streamed_store() {
+                store.new_generation_epoch();
+            }
+        }
+
+        for (layer_idx, layer) in self.layers.iter().enumerate().take(layers_to_run) {
+            if hiddens.len() > 1 && layer.qualifies_for_batched_prefill() {
+                // BATCHED-PREFILL branch: multi-token prefill of a streamed-MoE
+                // layer. Run attention per token (genuinely sequential — it
+                // mutates the KV cache at `current_pos` and later tokens read
+                // earlier tokens' KV), collecting each token's post-attention
+                // residual state, then run ONE `forward_ffn_batch` for the whole
+                // layer (union-fetch / chunked expert bank) instead of a
+                // per-token MoE fetch. Byte-identical to the per-token path:
+                // (a) attention order per token is preserved, so each token sees
+                // the exact same KV-cache state; (b) the FFN half never touches
+                // the KV cache and depends only on that token's own
+                // post-attention state; (c) `forward_ffn_batch` is proven
+                // byte-identical to per-token `forward` (Task 6). `qualifies_for_batched_prefill`
+                // is false for recurrent (Identity-FFN) and parallel-residual
+                // layers, so those never reach here.
+                #[cfg(any(test, debug_assertions))]
+                BATCHED_PREFILL_LAYER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                 let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
                 let skip_kv = kv_slot != layer_idx;
-                *hidden = layer.forward(
-                    hidden,
-                    &mut ctx.kv_cache.k_cache[kv_slot],
-                    &mut ctx.kv_cache.v_cache[kv_slot],
-                    current_pos,
-                    self.config.rope_config.freq_base,
-                    self.config.rope_config.freq_scale,
-                    backend,
-                    recurrent_state,
-                    pl_slice,
-                    skip_kv,
-                )?;
+
+                // Collect owned post-attention states in token order.
+                let mut post_attn: Vec<Tensor> = Vec::with_capacity(hiddens.len());
+                for (token_offset, hidden) in hiddens.iter().enumerate() {
+                    let current_pos = ctx.position + token_offset;
+                    let recurrent_state = ctx
+                        .recurrent_state
+                        .as_mut()
+                        .and_then(|rs| rs.states[layer_idx].as_mut());
+                    // A streamed-MoE layer is never recurrent (its attention is
+                    // FullAttention and its FFN is a streamed MoE), so it must
+                    // never carry recurrent state into the batched path.
+                    debug_assert!(
+                        recurrent_state.is_none(),
+                        "streamed-MoE layer must not be recurrent"
+                    );
+                    let h = layer.forward_attention(
+                        hidden,
+                        &mut ctx.kv_cache.k_cache[kv_slot],
+                        &mut ctx.kv_cache.v_cache[kv_slot],
+                        current_pos,
+                        self.config.rope_config.freq_base,
+                        self.config.rope_config.freq_scale,
+                        backend,
+                        recurrent_state,
+                        skip_kv,
+                    )?;
+                    post_attn.push(h);
+                }
+
+                // DEFERRED prefetch (best-effort). The routed ids of a
+                // streamed-MoE layer depend on its POST-attention hidden
+                // (routing input is `ffn_norm(h)`), so the exact union is only
+                // knowable now — after `forward_attention` produced all N
+                // states, before `forward_ffn_batch` demand-fetches them. Peek
+                // this layer's router for the EXACT deduped union, split it
+                // into the same budget chunks `forward_ffn_batch`/`forward_batch`
+                // will fetch, and submit only chunks[1..] as a `Demand`
+                // prefetch: `forward_ffn_batch` fetches chunk 0 itself
+                // microseconds later, so prefetching it too would be
+                // duplicate I/O and would let the union-tail prefetch evict
+                // chunk 0's head before it's used. The pool overlaps chunks
+                // >= 1 landing while `forward_ffn_batch` computes chunk 0. The
+                // FFN's own `get_many` remains the correctness path
+                // (bit-identity unchanged); this only moves later chunks'
+                // fetch earlier. Gated on `prefetch_mode() != Off` so an
+                // `Off` store pays nothing (no peek, no pool). Only wired
+                // here (the batched-prefill branch); the decode/monolithic
+                // per-token path stays verbatim and relies on
+                // router-lookahead below instead.
+                if let Some((store, sl_idx)) = layer.streamed_store()
+                    && store.prefetch_mode() != PrefetchMode::Off
+                {
+                    let post_refs: Vec<&Tensor> = post_attn.iter().collect();
+                    if let Ok(union) = layer.peek_routed_union(&post_refs, backend) {
+                        let chunks = store.chunk_union_by_budget(sl_idx, &union);
+                        for c in chunks.iter().skip(1) {
+                            store.prefetch(sl_idx, c, Priority::Demand);
+                        }
+                        #[cfg(any(test, debug_assertions))]
+                        PREFETCH_INVOCATION_COUNT
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+
+                // Per-token PLIE slices (same computation as the default path).
+                let pl_slices: Vec<Option<&[f32]>> = (0..hiddens.len())
+                    .map(|token_offset| {
+                        plie_inputs.as_ref().map(|all| {
+                            let token_base = token_offset * total_pl_dim;
+                            let layer_base = token_base + layer_idx * n_epl;
+                            &all[layer_base..layer_base + n_epl]
+                        })
+                    })
+                    .collect();
+
+                // ONE batched FFN call across all tokens' post-attention states.
+                let post_attn_refs: Vec<&Tensor> = post_attn.iter().collect();
+                let outs = layer.forward_ffn_batch(&post_attn_refs, &pl_slices, backend)?;
+
+                for (i, out) in outs.into_iter().enumerate() {
+                    hiddens[i] = out;
+                }
+            } else {
+                for (token_offset, hidden) in hiddens.iter_mut().enumerate() {
+                    let current_pos = ctx.position + token_offset;
+                    let recurrent_state = ctx
+                        .recurrent_state
+                        .as_mut()
+                        .and_then(|rs| rs.states[layer_idx].as_mut());
+
+                    // Extract per-layer input slice for this token + layer
+                    let pl_slice = plie_inputs.as_ref().map(|all| {
+                        let token_base = token_offset * total_pl_dim;
+                        let layer_base = token_base + layer_idx * n_epl;
+                        &all[layer_base..layer_base + n_epl]
+                    });
+
+                    let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
+                    let skip_kv = kv_slot != layer_idx;
+                    *hidden = layer.forward(
+                        hidden,
+                        &mut ctx.kv_cache.k_cache[kv_slot],
+                        &mut ctx.kv_cache.v_cache[kv_slot],
+                        current_pos,
+                        self.config.rope_config.freq_base,
+                        self.config.rope_config.freq_scale,
+                        backend,
+                        recurrent_state,
+                        pl_slice,
+                        skip_kv,
+                    )?;
+                }
+            }
+
+            // ROUTER-LOOKAHEAD prefetch (experimental, best-effort). Works for
+            // BOTH prefill and decode — it's an additive statement in the OUTER
+            // layer loop, not a change to `layer.forward`. Layer L's outputs
+            // (now in `hiddens`) approximate layer L+1's post-attention input,
+            // so peek L+1's router on them and speculatively warm L+1's experts
+            // before we even reach L+1's attention. Mispredictions only warm
+            // cache; `Priority::Speculative` inserts are heat-free (Task 2), so
+            // a lookahead run's heat snapshot equals a no-lookahead run's. Gated
+            // on L+1 being a streamed MoE whose store is in `Lookahead` mode.
+            let next = layer_idx + 1;
+            if next < layers_to_run
+                && self.layers[next].qualifies_for_batched_prefill()
+                && let Some((store, sl_idx)) = self.layers[next].streamed_store()
+                && store.prefetch_mode() == PrefetchMode::Lookahead
+            {
+                let refs: Vec<&Tensor> = hiddens.iter().collect();
+                if let Ok(predicted) = self.layers[next].peek_routed_union(&refs, backend) {
+                    store.prefetch(sl_idx, &predicted, Priority::Speculative);
+                    #[cfg(any(test, debug_assertions))]
+                    PREFETCH_INVOCATION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
 
             if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
@@ -537,7 +733,47 @@ impl Model for LlamaModel {
         ctx.position = new_pos;
         ctx.kv_cache.seq_len = new_pos;
 
-        // Compute logits from the last token's hidden state
+        Ok(hiddens)
+    }
+}
+
+impl Model for LlamaModel {
+    fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
+        self.create_context(backend)
+    }
+
+    /// Forward pass. Supports LLaMA 1/2/3, Gemma2 (final logit softcapping when `final_logit_softcap` > 0).
+    fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let hiddens = self.run_layers(tokens, ctx, None)?;
+        let backend = ctx.backend.as_ref();
+        // Compute logits from the last token's hidden state.
+        self.compute_logits(hiddens.last().unwrap(), backend)
+    }
+
+    /// Real hidden-state embedding: run the full transformer stack, then apply
+    /// the final norm to the last token's hidden state (the pre-LM-head
+    /// vector). Length is `hidden_size`, not `vocab_size`.
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let hiddens = self.run_layers(tokens, ctx, None)?;
+        let backend = ctx.backend.as_ref();
+        self.apply_final_norm(hiddens.last().unwrap(), backend)
+    }
+
+    /// Early-exit draft forward: run only the first `num_layers` transformer
+    /// blocks, then the shared final-norm + LM-head tail on the truncated
+    /// hidden state, yielding vocab-sized logits. Used by self-speculative
+    /// decoding to produce a fast, approximate draft; correctness is preserved
+    /// by full-model verification, so divergent early-exit logits are
+    /// acceptable. `num_layers >= self.layers.len()` is equivalent to a full
+    /// `forward`.
+    fn forward_partial(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        num_layers: usize,
+    ) -> ModelResult<Tensor> {
+        let hiddens = self.run_layers(tokens, ctx, Some(num_layers))?;
+        let backend = ctx.backend.as_ref();
         self.compute_logits(hiddens.last().unwrap(), backend)
     }
 
@@ -553,6 +789,8 @@ impl Model for LlamaModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::cpu::CpuBackend;
+    use crate::model::layers::{Attention, AttentionLayer, FeedForward, FfnLayer, RMSNorm};
 
     #[test]
     fn test_llama_config() {
@@ -561,5 +799,129 @@ mod tests {
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_layers, 32);
         assert_eq!(config.num_heads, 32);
+    }
+
+    /// Build a tiny but real 2-layer LLaMA model (hidden=4, vocab=8). Attention
+    /// and FFN weights are zero (identity residual — no NaN/softmax edge
+    /// cases); the LM head is non-zero so logits are meaningful. Enough to
+    /// drive the real layer loop for the early-exit smoke test.
+    fn tiny_llama() -> LlamaModel {
+        let hidden = 4usize;
+        let vocab = 8usize;
+        let inter = 8usize;
+        let num_layers = 2usize;
+
+        let config = ModelConfig {
+            vocab_size: vocab,
+            hidden_size: hidden,
+            intermediate_size: inter,
+            num_layers,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: hidden,
+            key_length: hidden,
+            value_length: hidden,
+            max_seq_len: 16,
+            ..Default::default()
+        };
+
+        let zeros_lin =
+            |r: usize, c: usize| Linear::new(Tensor::zeros(vec![r, c], DType::F32), None).unwrap();
+        let rms = || {
+            NormLayer::RMS(
+                RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![hidden]).unwrap(), 1e-5).unwrap(),
+            )
+        };
+
+        let mut layers = Vec::new();
+        for idx in 0..num_layers {
+            let attn = AttentionLayer::FullAttention(Attention::new(
+                zeros_lin(hidden, hidden),
+                zeros_lin(hidden, hidden),
+                zeros_lin(hidden, hidden),
+                zeros_lin(hidden, hidden),
+                1,
+                1,
+                hidden,
+            ));
+            let ffn = FfnLayer::Dense(FeedForward::new(
+                zeros_lin(hidden, inter),
+                zeros_lin(hidden, inter),
+                zeros_lin(inter, hidden),
+            ));
+            layers.push(TransformerLayer {
+                attn_norm: rms(),
+                attn_layer: attn,
+                post_attn_norm: None,
+                ffn_norm: rms(),
+                ffn_layer: ffn,
+                post_ffn_norm: None,
+                layer_idx: idx,
+                use_parallel_residual: false,
+                rope_freq_base_override: 0.0,
+                plie_inp_gate: None,
+                plie_proj: None,
+                plie_post_norm: None,
+                layer_output_scale: None,
+            });
+        }
+
+        // Non-zero token embeddings (ramp) and LM head so logits are non-trivial.
+        let embd: Vec<f32> = (0..vocab * hidden).map(|i| (i as f32) * 0.01).collect();
+        let token_embedding = Tensor::from_f32(&embd, vec![vocab, hidden]).unwrap();
+        let head: Vec<f32> = (0..hidden * vocab)
+            .map(|i| (i as f32) * 0.02 - 0.1)
+            .collect();
+        let output =
+            Linear::new(Tensor::from_f32(&head, vec![hidden, vocab]).unwrap(), None).unwrap();
+
+        LlamaModel::new(
+            config,
+            token_embedding,
+            layers,
+            rms(),
+            output,
+            Architecture::Llama,
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_forward_partial_returns_vocab_logits() {
+        let model = tiny_llama();
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+
+        // Early-exit draft over the first layer only (n < full).
+        let mut ctx = model.create_context(Arc::clone(&backend));
+        let draft = model.forward_partial(&[1u32, 2, 3], &mut ctx, 1).unwrap();
+        assert_eq!(
+            draft.as_f32().unwrap().len(),
+            model.config.vocab_size,
+            "forward_partial must return vocab-sized logits"
+        );
+
+        // Full forward for comparison — same vocab-sized shape.
+        let mut ctx2 = model.create_context(Arc::clone(&backend));
+        let full = model.forward(&[1u32, 2, 3], &mut ctx2).unwrap();
+        assert_eq!(full.as_f32().unwrap().len(), model.config.vocab_size);
+    }
+
+    #[test]
+    fn test_hidden_states_returns_hidden_sized_vector() {
+        let model = tiny_llama();
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+        let mut ctx = model.create_context(Arc::clone(&backend));
+
+        let hidden = model.hidden_states(&[1u32, 2, 3], &mut ctx).unwrap();
+        assert_eq!(
+            hidden.as_f32().unwrap().len(),
+            model.config.hidden_size,
+            "hidden_states must return a hidden_size vector, not vocab logits"
+        );
+        assert_ne!(model.config.hidden_size, model.config.vocab_size);
     }
 }

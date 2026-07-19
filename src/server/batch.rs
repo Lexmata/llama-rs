@@ -1,7 +1,9 @@
-//! Continuous batching for efficient multi-request processing
+//! Per-sequence scheduling/bookkeeping scaffold for multi-request generation
 //!
-//! This module provides a batch scheduler that manages multiple concurrent
-//! generation requests, batching tokens together for efficient processing.
+//! This module tracks per-sequence token state (tokens, positions, stop
+//! conditions) for concurrent generation requests. It is NOT currently wired
+//! into the server request path: it holds no model, runs no forward pass, and
+//! performs no actual batched inference — it is bookkeeping scaffolding only.
 
 use std::collections::HashMap;
 use std::sync::Arc;

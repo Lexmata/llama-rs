@@ -502,6 +502,7 @@ impl Config {
             hailo_config: None,
             kv_cache_type: parse_kv_cache_type(&self.model.kv_cache_type),
             use_mtp: false,
+            streaming: None,
         }
     }
 

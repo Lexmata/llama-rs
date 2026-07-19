@@ -31,6 +31,7 @@ pub mod moe;
 pub mod paged;
 pub mod rope_yarn;
 pub mod speculative;
+pub mod streaming;
 pub mod turboquant;
 
 pub use architecture::Architecture;
@@ -56,6 +57,8 @@ pub use kv_quantized::{KVCacheFormat, QuantizedKVCache};
 pub use kv_turboquant::TurboQuantKVCache;
 pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 pub use llama::LlamaModel;
+#[cfg(any(test, debug_assertions))]
+pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
 pub use loader::{ModelLoader, ModelSource, build_llama_model, load_llama_model};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};
@@ -424,6 +427,42 @@ pub trait Model: Send + Sync {
     /// Logits tensor of shape [batch_size, vocab_size] or [batch_size, seq_len, vocab_size]
     fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor>;
 
+    /// Extract the model's final hidden state — the post-final-norm,
+    /// pre-LM-head vector for the LAST token. This is the true embedding of
+    /// length `hidden_size` (contrast with [`Model::forward`], which returns
+    /// vocab-sized logits from *after* the LM head).
+    ///
+    /// The default implementation returns
+    /// [`ModelError::UnsupportedCapability`] so models that do not expose a
+    /// final-norm site keep the current honest behavior. Models with a
+    /// final-norm tail (LLaMA-family, DeepSeek) override this. Only the final
+    /// layer's hidden state is exposed through this hook — per-layer capture
+    /// is not available.
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let _ = (tokens, ctx);
+        Err(ModelError::UnsupportedCapability(
+            "hidden-state extraction not supported for this model".into(),
+        ))
+    }
+
+    /// Run only the first `num_layers` transformer blocks, then the final norm
+    /// and LM head, returning vocab-sized logits (an "early-exit" forward used
+    /// as a fast, approximate draft for self-speculative decoding).
+    ///
+    /// The default implementation ignores `num_layers` and falls back to the
+    /// full [`Model::forward`] pass, preserving correctness for models that
+    /// cannot truncate their layer stack. `LlamaModel` overrides this to run a
+    /// genuine early exit.
+    fn forward_partial(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        num_layers: usize,
+    ) -> ModelResult<Tensor> {
+        let _ = num_layers;
+        self.forward(tokens, ctx)
+    }
+
     /// Get model configuration
     fn config(&self) -> &ModelConfig;
 
@@ -449,6 +488,18 @@ pub trait Model: Send + Sync {
     /// Get maximum sequence length
     fn max_seq_len(&self) -> usize {
         self.config().max_seq_len
+    }
+
+    /// VRAM expert-cache counters (spec §3) for streamed GPU MoE backends.
+    /// Default `None`; `backend::GpuModelWrapper` overrides this by
+    /// delegating to the wrapped `GpuInference::vram_cache_stats`, which in
+    /// turn is only non-`None` for the CUDA DeepSeek fused path
+    /// (`backend::cuda::deepseek_gpu::DeepSeekGpuInference`). Exposed so
+    /// integration tests (and future diagnostics) can confirm a streamed
+    /// run actually exercised the VRAM cache rather than silently falling
+    /// back to a resident path.
+    fn vram_cache_stats(&self) -> Option<streaming::VramCacheStats> {
+        None
     }
 }
 

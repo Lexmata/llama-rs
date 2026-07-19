@@ -1,8 +1,12 @@
-//! Batched inference engine for continuous batching
+//! Round-robin per-sequence inference scheduler
 //!
-//! Provides `BatchedEngine` that processes multiple generation requests
-//! concurrently using continuous batching. Each iteration processes one
-//! token per active sequence, maximizing GPU utilization.
+//! Provides `BatchedEngine`, which manages multiple generation requests by
+//! advancing one sequence per iteration in round-robin order; each sequence
+//! keeps its own KV cache.
+//!
+//! NOTE: this is not true batched execution — sequences are processed
+//! sequentially, not stacked into a single forward — so it does not improve
+//! GPU utilization over serial serving.
 
 #![cfg(feature = "server")]
 
@@ -110,7 +114,12 @@ enum BatchCommand {
 // BatchedEngine
 // ============================================================================
 
-/// Batched inference engine using continuous batching
+/// Round-robin per-sequence inference scheduler.
+///
+/// Advances one sequence per iteration (round-robin), each with its own KV
+/// cache. NOTE: this is not true batched execution — sequences are processed
+/// sequentially, not stacked into a single forward — so it does not improve
+/// GPU utilization over serial serving.
 pub struct BatchedEngine {
     config: BatchedEngineConfig,
     /// Channel to submit new requests

@@ -142,6 +142,19 @@ pub struct ModelConfig {
     pub num_experts_per_token: usize,
     /// Expert FFN intermediate dimension (may differ from dense intermediate_size)
     pub expert_intermediate_size: usize,
+    /// Whether to renormalize the router's selected top-k weights to sum to
+    /// 1.0 (HF `norm_topk_prob`). Only meaningful for non-MLA MoE (the
+    /// DeepSeek-style router has its own `DeepSeekMoeConfig::norm_topk_prob`
+    /// handling). Default `true` matches GGUF's existing behavior.
+    pub moe_renormalize_topk: bool,
+    /// Layer indices forced to use the dense FFN path even though the model
+    /// is MoE overall (HF `mlp_only_layers`).
+    pub mlp_only_layers: Vec<usize>,
+    /// Stride at which layers use MoE FFN instead of dense (HF
+    /// `decoder_sparse_step`); layer `idx` is MoE when
+    /// `(idx + 1) % decoder_sparse_step == 0`. `1` (default) means every
+    /// layer is MoE, matching GGUF's unconditional behavior.
+    pub decoder_sparse_step: usize,
     /// DeepSeek V3 multi-token-prediction heads appended after the main
     /// layers (0 = none). Weights live at layer index `num_layers`.
     pub num_nextn_predict_layers: usize,
@@ -209,6 +222,9 @@ impl Default for ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            moe_renormalize_topk: true,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
@@ -241,6 +257,30 @@ impl ModelConfig {
     /// Check if this is an MoE model
     pub fn is_moe(&self) -> bool {
         self.num_experts > 0
+    }
+
+    /// Whether transformer layer `idx` uses the MoE FFN path (vs. dense).
+    ///
+    /// Combines HF `mlp_only_layers` (explicit dense override) and
+    /// `decoder_sparse_step` (MoE stride: layer `idx` is MoE when
+    /// `(idx + 1) % decoder_sparse_step == 0`, matching Qwen2/Qwen3-MoE
+    /// config semantics). Defaults (`mlp_only_layers` empty,
+    /// `decoder_sparse_step == 1`) make every layer MoE when `is_moe()`,
+    /// preserving GGUF's unconditional per-layer MoE behavior.
+    ///
+    /// Not used by DeepSeek: that family gates per-layer MoE separately, via
+    /// `first_k_dense_replace`/`moe_layer_freq` computed inline where its FFN
+    /// is built (`deepseek.rs`'s `is_moe` local, near
+    /// `moe_cfg.first_k_dense_replace`) rather than through this method.
+    pub fn is_moe_layer(&self, idx: usize) -> bool {
+        if !self.is_moe() {
+            return false;
+        }
+        if self.mlp_only_layers.contains(&idx) {
+            return false;
+        }
+        let step = self.decoder_sparse_step.max(1);
+        (idx + 1).is_multiple_of(step)
     }
 
     /// Create config for LLaMA 7B
@@ -276,6 +316,9 @@ impl ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            moe_renormalize_topk: true,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
@@ -346,6 +389,9 @@ impl ModelConfig {
             num_experts: 0,
             num_experts_per_token: 0,
             expert_intermediate_size: 0,
+            moe_renormalize_topk: true,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: 1,
             num_nextn_predict_layers: 0,
             key_length: 128,
             value_length: 128,
@@ -506,6 +552,29 @@ impl ModelConfig {
             })
             .collect()
     }
+
+    /// Build the CLA (cross-layer attention) KV-source mapping: every
+    /// `cla_share_factor`-th layer (starting at 0) owns its own KV cache
+    /// slot; the layers in between reuse the most recent owning layer's
+    /// slot instead of projecting new K/V. `cla_share_factor <= 1` means no
+    /// sharing (identity mapping).
+    pub fn build_cla_kv_source_mapping(num_layers: usize, cla_share_factor: usize) -> Vec<usize> {
+        if cla_share_factor <= 1 {
+            return (0..num_layers).collect();
+        }
+        (0..num_layers)
+            .map(|i| i - (i % cla_share_factor))
+            .collect()
+    }
+}
+
+/// Hunyuan's "dynamic" RoPE scaling is NTK-alpha rescaling of the RoPE base,
+/// NOT YaRN despite the shared config field names (`beta_fast`/`beta_slow`/
+/// `mscale` are present in Hunyuan's config.json but unused by its
+/// `HunYuanDynamicNTKAlphaRotaryEmbedding` — confirmed against the actual
+/// modeling source). `alpha == 1.0` is a no-op.
+pub(crate) fn hunyuan_ntk_alpha_freq_base(base: f32, alpha: f32, head_dim: usize) -> f32 {
+    base * alpha.powf(head_dim as f32 / (head_dim as f32 - 2.0))
 }
 
 /// MoE expert-scoring function. Softmax = DeepSeek V2 / standard MoE,
@@ -738,5 +807,44 @@ mod tests {
         assert_eq!(mapping[9], 4); // Global -> last global (4)
         assert_eq!(mapping[10], 3); // SWA -> 3
         assert_eq!(mapping[11], 3); // SWA -> 3
+    }
+
+    #[test]
+    fn cla_kv_source_mapping_factor_two() {
+        // 6 layers, share_factor=2: layer 0 owns, layer 1 shares layer 0;
+        // layer 2 owns, layer 3 shares layer 2; layer 4 owns, layer 5 shares layer 4.
+        let mapping = ModelConfig::build_cla_kv_source_mapping(6, 2);
+        assert_eq!(mapping, vec![0, 0, 2, 2, 4, 4]);
+    }
+
+    #[test]
+    fn cla_kv_source_mapping_factor_one_is_identity() {
+        // share_factor=1 means every layer owns its own KV (no sharing).
+        let mapping = ModelConfig::build_cla_kv_source_mapping(4, 1);
+        assert_eq!(mapping, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn cla_kv_source_mapping_factor_equals_num_layers() {
+        // Only layer 0 owns; all others share it.
+        let mapping = ModelConfig::build_cla_kv_source_mapping(5, 5);
+        assert_eq!(mapping, vec![0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn hunyuan_ntk_alpha_rescale_matches_dynamic_ntk_formula() {
+        // Hunyuan-7B: rope_theta=10000, alpha=1000, head_dim=128.
+        // base = base * alpha^(dim / (dim - 2))
+        let rescaled = hunyuan_ntk_alpha_freq_base(10000.0, 1000.0, 128);
+        let expected = 10000.0_f32 * 1000.0_f32.powf(128.0 / 126.0);
+        assert!(
+            (rescaled - expected).abs() < 1.0,
+            "got {rescaled}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn hunyuan_ntk_alpha_rescale_is_noop_at_alpha_one() {
+        assert_eq!(hunyuan_ntk_alpha_freq_base(10000.0, 1.0, 128), 10000.0);
     }
 }

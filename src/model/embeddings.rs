@@ -1,11 +1,27 @@
 //! Embedding extraction API
 //!
-//! This module provides functionality to extract embeddings from models,
-//! useful for:
-//! - Semantic similarity/search
-//! - Retrieval-Augmented Generation (RAG)
-//! - Clustering and classification
-//! - Vector databases
+//! This module provides real hidden-state embedding extraction for causal-LM
+//! (`dyn Model`) models, plus pooling, normalization, and vector-similarity
+//! helpers (cosine, Euclidean, dot-product, nearest-neighbor).
+//!
+//! [`EmbeddingExtractor`] produces true embeddings via
+//! [`Model::hidden_states`], which returns the pre-LM-head, post-final-norm
+//! hidden state (of length `hidden_size`) rather than the vocab-sized logits
+//! that [`Model::forward`] emits. Tokens are fed through the model causally and
+//! each token's final hidden state is collected, then reduced by the configured
+//! [`PoolingStrategy`].
+//!
+//! Only the **final** transformer layer's hidden state is exposed through
+//! [`Model::hidden_states`]; per-layer capture is not available, so
+//! [`EmbeddingConfig::layer`] is honored only for the default value (`-1` =
+//! final layer) and is otherwise ignored. Models that do not implement
+//! [`Model::hidden_states`] (its default impl) surface an explicit
+//! [`crate::model::ModelError::UnsupportedCapability`] error, propagated here as
+//! [`EmbeddingError::Model`], rather than returning meaningless vectors.
+//!
+//! For dedicated bidirectional embedding models see
+//! [`crate::model::bert::BertModel::encode`]. The similarity/pooling helpers
+//! below remain useful for any externally-provided embedding vectors.
 
 use crate::model::{InferenceContext, Model, ModelConfig};
 use crate::tokenizer::Tokenizer;
@@ -13,7 +29,11 @@ use crate::tokenizer::Tokenizer;
 /// Embedding extraction configuration
 #[derive(Debug, Clone)]
 pub struct EmbeddingConfig {
-    /// Which layer to extract embeddings from (-1 = last layer)
+    /// Which layer to extract embeddings from (-1 = last layer).
+    ///
+    /// Only the final layer (`-1`) is currently supported: [`Model::hidden_states`]
+    /// exposes no per-layer capture hook, so any other value is ignored and the
+    /// final layer is used.
     pub layer: i32,
     /// Pooling strategy for sequence embeddings
     pub pooling: PoolingStrategy,
@@ -146,29 +166,39 @@ impl EmbeddingExtractor {
         }
     }
 
-    /// Get embeddings for each token
+    /// Get hidden-state embeddings for each token.
+    ///
+    /// Feeds `tokens` through `model` one at a time, resetting `ctx` first so
+    /// the pass starts at position 0. After each token, the model's final
+    /// hidden state (post-final-norm, pre-LM-head — the true embedding of
+    /// length `hidden_size`) is captured via [`Model::hidden_states`]. Because
+    /// tokens are fed causally, token *i*'s vector attends to tokens `0..=i`,
+    /// giving genuine per-token contextual embeddings that the caller then
+    /// pools.
+    ///
+    /// Only the final layer is captured (`config.layer` other than `-1` is not
+    /// honored — the trait exposes no per-layer hook). Models without a
+    /// [`Model::hidden_states`] override return
+    /// [`crate::model::ModelError::UnsupportedCapability`], surfaced here as
+    /// [`EmbeddingError::Model`].
     fn get_token_embeddings(
         &self,
         model: &dyn Model,
         ctx: &mut InferenceContext,
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
-        let mut embeddings = Vec::with_capacity(tokens.len());
-
-        // Process tokens one at a time and capture hidden states
-        for token in tokens {
-            let logits = model.forward(&[*token], ctx)?;
-
-            // For now, use logits as a proxy for hidden state
-            // A full implementation would capture the actual hidden states
-            // from the model's internal layers
-            let logits_data = logits.as_f32()?;
-
-            // Create embedding from the beginning of logits (approximation)
-            let dim = self.hidden_dim.min(logits_data.len());
-            embeddings.push(logits_data[..dim].to_vec());
+        if tokens.is_empty() {
+            return Err(EmbeddingError::EmptyInput);
         }
 
+        // Fresh causal pass from position 0.
+        ctx.reset();
+
+        let mut embeddings = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            let hidden = model.hidden_states(&[token], ctx)?;
+            embeddings.push(hidden.as_f32()?.to_vec());
+        }
         Ok(embeddings)
     }
 
@@ -369,6 +399,93 @@ mod tests {
 
         let norm: f32 = normalized.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_embeddings_are_hidden_states_not_logits() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::{Architecture, InferenceContext, Model, ModelConfig, ModelResult};
+        use crate::tensor::Tensor;
+        use std::sync::Arc;
+
+        // Tiny model where hidden_size (4) != vocab_size (8) so a hidden-state
+        // vector is unambiguously distinguishable from a logits vector by
+        // length alone.
+        struct MockModel {
+            config: ModelConfig,
+        }
+
+        impl Model for MockModel {
+            fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+                // vocab_size-length logits, all distinct from the hidden state.
+                Ok(Tensor::from_f32(&vec![0.5f32; 8], vec![8]).unwrap())
+            }
+
+            fn hidden_states(
+                &self,
+                _tokens: &[u32],
+                _ctx: &mut InferenceContext,
+            ) -> ModelResult<Tensor> {
+                // hidden_size-length real embedding.
+                Ok(Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![4]).unwrap())
+            }
+
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+
+            fn architecture(&self) -> Architecture {
+                Architecture::Llama
+            }
+        }
+
+        let config = ModelConfig {
+            vocab_size: 8,
+            hidden_size: 4,
+            num_layers: 1,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 4,
+            max_seq_len: 16,
+            ..Default::default()
+        };
+        let model = MockModel {
+            config: config.clone(),
+        };
+
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let mut ctx = InferenceContext::new(&config, backend);
+
+        let extractor = EmbeddingExtractor::new(
+            EmbeddingConfig {
+                pooling: PoolingStrategy::Last,
+                normalize: false,
+                ..Default::default()
+            },
+            &config,
+        );
+
+        let tokens = [1u32, 2, 3];
+        let per_token = extractor
+            .get_token_embeddings(&model, &mut ctx, &tokens)
+            .expect("hidden-state extraction should succeed");
+
+        // Each vector is a hidden state: length == hidden_dim, not vocab_size.
+        assert_eq!(per_token.len(), tokens.len());
+        for v in &per_token {
+            assert_eq!(v.len(), config.hidden_size);
+            assert_ne!(v.len(), config.vocab_size);
+        }
+
+        // Pooled embedding is hidden_size, and differs from the logits vector
+        // (both in length and in value).
+        let pooled = extractor.pool_embeddings(&per_token, tokens.len());
+        assert_eq!(pooled.len(), config.hidden_size);
+
+        let logits = model.forward(&tokens, &mut ctx).unwrap();
+        let logits = logits.as_f32().unwrap();
+        assert_ne!(pooled.len(), logits.len());
+        assert_eq!(pooled, vec![1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]

@@ -100,75 +100,41 @@ impl GpuWeightStore {
     /// to the kernel-expected layout `[blocks_per_col, n_cols, block_bytes]` for coalesced
     /// memory access in the matmul kernels.
     pub fn upload_quantized(&mut self, name: &str, tensor: &Tensor) -> BackendResult<()> {
-        let dtype = tensor.dtype();
-        let shape = tensor.shape().to_vec();
-        let numel = tensor.numel();
-        let key = name.to_string();
-
-        if !dtype.is_quantized() {
-            return Err(BackendError::OperationFailed(format!(
-                "upload_quantized called on non-quantized tensor {} ({:?})",
-                key, dtype
-            )));
-        }
-
-        let raw_bytes = tensor.data();
-        let block_size = dtype.block_size();
-        let block_bytes = dtype.block_bytes();
-
-        // For a 2D weight tensor with shape [k, n] (GGUF: first dim varies fastest):
-        // - k = shape[0] (input dimension, innermost)
-        // - n = shape[1] (output dimension, outermost)
-        // - Each column has k/block_size blocks
-        // GGUF stores: all blocks for col 0, then col 1, etc.
-        // Kernel expects: block[row_block][col] i.e. all cols for row_block 0, etc.
-        let k = shape[0];
-        let n = if shape.len() >= 2 { shape[1] } else { 1 };
-        let blocks_per_col = k / block_size;
-
-        let total_blocks = blocks_per_col * n;
-        let total_raw_bytes = total_blocks * block_bytes;
-
-        if raw_bytes.len() < total_raw_bytes {
-            return Err(BackendError::OperationFailed(format!(
-                "Tensor {} has {} bytes but expected {} ({} blocks × {} bytes)",
-                key,
-                raw_bytes.len(),
-                total_raw_bytes,
-                total_blocks,
-                block_bytes
-            )));
-        }
-
-        // Transpose blocks from [n, blocks_per_col, block_bytes]
-        // to [blocks_per_col, n, block_bytes]
-        let mut transposed = vec![0u8; total_raw_bytes];
-        for col in 0..n {
-            for j in 0..blocks_per_col {
-                let src_offset = (col * blocks_per_col + j) * block_bytes;
-                let dst_offset = (j * n + col) * block_bytes;
-                transposed[dst_offset..dst_offset + block_bytes]
-                    .copy_from_slice(&raw_bytes[src_offset..src_offset + block_bytes]);
-            }
-        }
+        let (transposed, shape, dtype, numel) = transpose_quantized_bytes(name, tensor)?;
 
         let gpu_data = self
             .stream
             .clone_htod(&transposed)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
 
-        self.total_bytes += total_raw_bytes;
+        self.insert_quantized_slice(name, gpu_data, shape, dtype, numel);
+        Ok(())
+    }
+
+    /// Insert an already-uploaded quantized `CudaSlice<u8>` under `name`,
+    /// updating VRAM accounting. Used by both [`Self::upload_quantized`]
+    /// (synchronous `clone_htod` on this store's stream) and the async
+    /// staging-ring path (`upload_expert_weight_via_ring`), which uploads
+    /// via a dedicated copy stream and hands back the resulting device
+    /// buffer here.
+    pub fn insert_quantized_slice(
+        &mut self,
+        name: &str,
+        data: CudaSlice<u8>,
+        shape: Vec<usize>,
+        dtype: DType,
+        numel: usize,
+    ) {
+        self.total_bytes += data.len();
         self.quantized_weights.insert(
-            key,
+            name.to_string(),
             QuantizedGpuWeight {
-                data: gpu_data,
+                data,
                 shape,
                 dtype,
                 numel,
             },
         );
-
-        Ok(())
     }
 
     /// Get an f32 weight by name
@@ -184,6 +150,18 @@ impl GpuWeightStore {
     /// Check if a weight exists (either f32 or quantized)
     pub fn contains(&self, name: &str) -> bool {
         self.weights.contains_key(name) || self.quantized_weights.contains_key(name)
+    }
+
+    /// Remove a previously-uploaded weight (f32 or quantized) and decrement
+    /// the VRAM accounting. Used by `GpuExpertUploader::free` to reclaim a
+    /// streamed expert's scratch slots on VRAM cache eviction. No-op if the
+    /// name isn't present.
+    pub fn remove(&mut self, name: &str) {
+        if let Some(w) = self.weights.remove(name) {
+            self.total_bytes = self.total_bytes.saturating_sub(w.numel * 4);
+        } else if let Some(w) = self.quantized_weights.remove(name) {
+            self.total_bytes = self.total_bytes.saturating_sub(w.data.len());
+        }
     }
 
     /// Get total VRAM usage in bytes
@@ -215,15 +193,124 @@ fn has_quantized_kernel(dtype: DType) -> bool {
     )
 }
 
+/// Whether `tensor` takes the quantized upload path in [`upload_weight`]
+/// (2D + a quantization type with a GPU matmul kernel). Exposed so the async
+/// staging-ring path (`upload_expert_weight_via_ring`) can decide, without
+/// duplicating `upload_weight`'s branch, whether a tensor is eligible for the
+/// ring (only the quantized `CudaSlice<u8>` path is ring-eligible; f32
+/// experts always take the synchronous fallback).
+fn is_quantized_kernel_eligible(tensor: &Tensor) -> bool {
+    let dtype = tensor.dtype();
+    tensor.shape().len() >= 2 && dtype.is_quantized() && has_quantized_kernel(dtype)
+}
+
+/// Re-lay out a quantized tensor's raw GGUF bytes into the kernel-expected
+/// `[blocks_per_col, n_cols, block_bytes]` layout. Shared by
+/// [`GpuWeightStore::upload_quantized`] (synchronous `clone_htod`) and
+/// `upload_expert_weight_via_ring` (async staging-ring `clone_htod` on the
+/// copy stream) — both need the identical transposed byte buffer, just
+/// copied to the device via a different stream.
+///
+/// Returns `(transposed_bytes, shape, dtype, numel)`.
+fn transpose_quantized_bytes(
+    name: &str,
+    tensor: &Tensor,
+) -> BackendResult<(Vec<u8>, Vec<usize>, DType, usize)> {
+    let dtype = tensor.dtype();
+    let shape = tensor.shape().to_vec();
+    let numel = tensor.numel();
+
+    if !dtype.is_quantized() {
+        return Err(BackendError::OperationFailed(format!(
+            "upload_quantized called on non-quantized tensor {} ({:?})",
+            name, dtype
+        )));
+    }
+
+    let raw_bytes = tensor.data();
+    let block_size = dtype.block_size();
+    let block_bytes = dtype.block_bytes();
+
+    // For a 2D weight tensor with shape [k, n] (GGUF: first dim varies fastest):
+    // - k = shape[0] (input dimension, innermost)
+    // - n = shape[1] (output dimension, outermost)
+    // - Each column has k/block_size blocks
+    // GGUF stores: all blocks for col 0, then col 1, etc.
+    // Kernel expects: block[row_block][col] i.e. all cols for row_block 0, etc.
+    let k = shape[0];
+    let n = if shape.len() >= 2 { shape[1] } else { 1 };
+    let blocks_per_col = k / block_size;
+
+    let total_blocks = blocks_per_col * n;
+    let total_raw_bytes = total_blocks * block_bytes;
+
+    if raw_bytes.len() < total_raw_bytes {
+        return Err(BackendError::OperationFailed(format!(
+            "Tensor {} has {} bytes but expected {} ({} blocks × {} bytes)",
+            name,
+            raw_bytes.len(),
+            total_raw_bytes,
+            total_blocks,
+            block_bytes
+        )));
+    }
+
+    // Transpose blocks from [n, blocks_per_col, block_bytes]
+    // to [blocks_per_col, n, block_bytes]
+    let mut transposed = vec![0u8; total_raw_bytes];
+    for col in 0..n {
+        for j in 0..blocks_per_col {
+            let src_offset = (col * blocks_per_col + j) * block_bytes;
+            let dst_offset = (j * n + col) * block_bytes;
+            transposed[dst_offset..dst_offset + block_bytes]
+                .copy_from_slice(&raw_bytes[src_offset..src_offset + block_bytes]);
+        }
+    }
+
+    Ok((transposed, shape, dtype, numel))
+}
+
+/// Upload a single expert weight via the async staging ring when eligible;
+/// otherwise fall back to the synchronous [`upload_weight`] path (spec §3:
+/// the ring is an optimization, never a correctness requirement).
+///
+/// Ring-eligible: a 2D quantized tensor with a GPU matmul kernel (the common
+/// case for real GGUF MoE experts) whose transposed byte size fits in one
+/// ring slot. Everything else (f32 experts, unsupported quant types,
+/// oversized tensors) uploads synchronously via `store`'s own stream,
+/// exactly as in Task 5.
+pub fn upload_expert_weight_via_ring(
+    store: &mut GpuWeightStore,
+    ring: &mut super::vram_uploader::StagingRing,
+    name: &str,
+    tensor: &Tensor,
+) -> BackendResult<()> {
+    if !is_quantized_kernel_eligible(tensor) {
+        return upload_weight(store, name, tensor);
+    }
+
+    let (transposed, shape, dtype, numel) = transpose_quantized_bytes(name, tensor)?;
+
+    if transposed.len() > ring.slot_bytes() {
+        // Oversized for the ring's fixed-size slots: synchronous fallback,
+        // correctness preserved.
+        return store.upload_quantized(name, tensor);
+    }
+
+    let gpu_data = ring
+        .upload_bytes(&transposed)
+        .map_err(BackendError::AllocationFailed)?;
+
+    store.insert_quantized_slice(name, gpu_data, shape, dtype, numel);
+    Ok(())
+}
+
 /// Upload a weight tensor to GPU, choosing quantized or f32 path automatically.
 ///
 /// Large 2D weight matrices with supported quantization are kept compressed;
 /// everything else (norms, biases, unsupported quant types) is dequantized to f32.
 fn upload_weight(store: &mut GpuWeightStore, name: &str, tensor: &Tensor) -> BackendResult<()> {
-    let dtype = tensor.dtype();
-    let is_2d = tensor.shape().len() >= 2;
-
-    if is_2d && dtype.is_quantized() && has_quantized_kernel(dtype) {
+    if is_quantized_kernel_eligible(tensor) {
         store.upload_quantized(name, tensor)
     } else {
         store.upload(name, tensor)
@@ -292,11 +379,20 @@ pub fn upload_deepseek_weights(
                 up_linear(&mut up, &ffn.w_down)?;
             }
             crate::model::deepseek::DeepSeekFfn::Moe(moe) => {
-                for e in &moe.routed_experts {
-                    up(&e.gate_proj)?;
-                    up(&e.up_proj)?;
-                    up(&e.down_proj)?;
+                // Streaming (spec §3): routed experts are streamed into the
+                // VRAM expert cache on demand during the forward pass, NOT
+                // pre-uploaded here. A `Streamed` bank returns `None`; skip
+                // its pre-upload. A `Resident` bank (streaming off) keeps the
+                // existing eager pre-upload — unchanged.
+                if let Some(routed) = moe.routed_experts.as_resident() {
+                    for e in routed {
+                        up(&e.gate_proj)?;
+                        up(&e.up_proj)?;
+                        up(&e.down_proj)?;
+                    }
                 }
+                // Shared experts are part of the dense core — always resident
+                // (they run on every token; streaming buys nothing there).
                 for e in &moe.shared_experts {
                     up(&e.gate_proj)?;
                     up(&e.up_proj)?;

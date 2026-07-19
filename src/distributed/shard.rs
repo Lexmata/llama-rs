@@ -248,6 +248,10 @@ impl ShardService for ShardServer {
                 RopeType::Normal
             },
             mrope_sections: None,
+            // YaRN fields are irrelevant for a distributed shard (RopeScalingType::None);
+            // take their defaults so this construction stays in sync with RopeConfig's
+            // fields without hardcoding the YaRN values here.
+            ..RopeConfig::default()
         };
 
         let model_config = ModelConfig {

@@ -51,9 +51,10 @@ pub fn min_pairwise_cosine(vectors: &[Vec<f32>]) -> f32 {
 
 /// Embed each text and run the convergence check against `threshold`.
 ///
-/// On embedder failure, returns `EmbedderError`. The orchestrator
-/// treats this as "round did not converge" and proceeds to the next
-/// round, logging a warning.
+/// On embedder failure, returns `EmbedderError`. This is fatal: the
+/// orchestrator surfaces it as `CouncilFailed::EmbedderFailed` and
+/// aborts the deliberation (propagated as `CouncilError::EmbedderFailed`)
+/// rather than skipping the round or proceeding.
 pub fn check<E: Embedder + ?Sized>(
     embedder: &E,
     texts: &[&str],

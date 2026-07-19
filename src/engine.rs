@@ -117,6 +117,13 @@ pub struct EngineConfig {
     /// model ships an MTP head. Greedy (temperature 0) only — the MTP loop
     /// guarantees token-identical output to plain greedy decoding.
     pub use_mtp: bool,
+
+    /// Opt-in expert weight streaming (phase 1: CPU + GGUF). When `Some`,
+    /// routed MoE experts are fetched from disk on demand through an
+    /// `ExpertStore` instead of being fully resident. Not part of the TOML
+    /// config surface — set from CLI flags only.
+    #[serde(skip)]
+    pub streaming: Option<crate::model::streaming::StreamingConfig>,
 }
 
 impl Default for EngineConfig {
@@ -136,6 +143,7 @@ impl Default for EngineConfig {
             hailo_config: None,
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
+            streaming: None,
         }
     }
 }
@@ -369,6 +377,95 @@ pub struct Engine {
     chat_template: ChatTemplate,
     add_bos: bool,
     engine_config: EngineConfig,
+    expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+}
+
+/// Auto-pin hottest experts from the usage file, now that the store's
+/// layers are registered and the budget floor has been validated. Advisory
+/// — `auto_pin` never fails load; it only warns. Shared by the GGUF/MLA and
+/// SafeTensors load paths in `Engine::load`, which used to duplicate this
+/// block verbatim (simplify).
+fn auto_pin_store(store: &Option<Arc<crate::model::streaming::ExpertStore>>) {
+    if let Some(store) = store {
+        let pinned = store.auto_pin().unwrap_or_else(|e| {
+            eprintln!("warning: streaming: auto_pin failed: {e}");
+            0
+        });
+        if pinned > 0 {
+            eprintln!("Streaming: auto-pinned {pinned} bytes from usage file");
+        }
+    }
+}
+
+/// Whether the build can actually run streaming on the GPU. Streaming's CUDA
+/// hybrid tier (spec §3) is only wired for CUDA builds; other GPU backends
+/// (Metal/DX12/Vulkan) still require resident experts, so `--gpu --streaming`
+/// on those must remain an explicit error rather than silently pre-uploading.
+fn gpu_streaming_supported() -> bool {
+    cfg!(feature = "cuda")
+}
+
+/// Validate the `--gpu --streaming` combination at load, independent of build
+/// features so it is unit-testable on a CPU-only box. `cuda_build` is whether
+/// the CUDA hybrid tier is compiled in (the real caller passes
+/// `gpu_streaming_supported()`).
+///
+/// Two rejections, both arch-agnostic (they run before the model is opened):
+/// 1. Non-CUDA build: GPU streaming's hybrid tier only exists under `cuda`
+///    (Metal/DX12/Vulkan still require resident experts), so reject.
+/// 2. CUDA build + `--streaming-cache off` (`ViewOnly`): the VRAM LRU cache
+///    accounts every entry by its device byte size, but ViewOnly (mmap
+///    zero-copy) experts own no device buffer and account as 0 bytes, so the
+///    budget never evicts and VRAM grows unbounded. GPU streaming therefore
+///    requires the real LRU cache. The CPU streaming path does not touch the
+///    VRAM cache, so this is gated on `use_gpu` only (mirroring how ViewOnly
+///    already rejects pinning/prefetch in `streaming_config_from_flags`).
+fn validate_gpu_streaming(
+    use_gpu: bool,
+    streaming: Option<&crate::model::streaming::StreamingConfig>,
+    cuda_build: bool,
+) -> Result<(), EngineError> {
+    let Some(streaming) = streaming.filter(|s| s.enabled) else {
+        return Ok(());
+    };
+    if !use_gpu {
+        return Ok(());
+    }
+    if !cuda_build {
+        return Err(EngineError::Other(
+            "GPU streaming requires the `cuda` feature; drop --streaming, \
+             drop the GPU flag, or rebuild with --features cuda"
+                .into(),
+        ));
+    }
+    if streaming.cache == crate::model::streaming::CacheMode::ViewOnly {
+        return Err(EngineError::Other(
+            "GPU streaming requires the LRU cache; drop --streaming-cache off \
+             (ViewOnly mmap experts own no device buffer, so the VRAM budget \
+             cannot evict them and would grow unbounded)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject `--gpu --streaming` on a non-MLA architecture. GPU streaming's
+/// hybrid tier is only wired for the DeepSeek/MLA route
+/// (`DeepSeekGpuInference`). A non-MLA MoE model (Mixtral, Qwen2-MoE, generic
+/// Llama-family MoE) dispatches to `select_gpu_model` -> `GpuOnlyInference`,
+/// which requires resident experts and would fail per-token once streaming
+/// hands it an `ExpertBank::Streamed`. Called at the non-MLA GPU dispatch
+/// sites (arch is only known after the loader parses the model, so this can't
+/// live in the arch-agnostic top guard).
+fn reject_non_mla_gpu_streaming(config: &EngineConfig) -> Result<(), EngineError> {
+    if config.use_gpu && config.streaming.as_ref().is_some_and(|s| s.enabled) {
+        return Err(EngineError::Other(
+            "GPU streaming is only supported for DeepSeek/MLA-family models; \
+             drop --streaming or the GPU flag for this architecture, or use CPU"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 impl Engine {
@@ -384,6 +481,12 @@ impl Engine {
         if config.model_path.is_empty() {
             return Err(EngineError::Other("model_path is required".into()));
         }
+
+        validate_gpu_streaming(
+            config.use_gpu,
+            config.streaming.as_ref(),
+            gpu_streaming_supported(),
+        )?;
 
         let path = std::path::Path::new(&config.model_path);
 
@@ -428,7 +531,19 @@ impl Engine {
 
         // Load model weights
         tracing::info!("Loading model weights...");
-        let loader = ModelLoader::load(&config.model_path)?;
+        let mut loader = ModelLoader::load(&config.model_path)?;
+        if let Some(streaming_cfg) = config.streaming.clone()
+            && streaming_cfg.enabled
+        {
+            tracing::info!(
+                "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
+                streaming_cfg.budget_bytes,
+                streaming_cfg.io_threads,
+                streaming_cfg.cache,
+            );
+            loader.set_streaming(streaming_cfg);
+        }
+        let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
         tracing::info!(
             "Model: {} layers, {} heads, {} hidden dim, {} ctx",
@@ -449,8 +564,9 @@ impl Engine {
             )
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config)
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else {
+            reject_non_mla_gpu_streaming(&config)?;
             let concrete_model = loader.build_model()?;
 
             // When CUDA is available we try to create a GpuModelWrapper first.
@@ -467,6 +583,11 @@ impl Engine {
                 )
             }
         };
+
+        // Auto-pin hottest experts from the usage file, now that the store's
+        // layers are registered and the budget floor has been validated
+        // (inside `build_model`/`build_deepseek_model` above).
+        auto_pin_store(&expert_store);
 
         // Detect chat template
         let chat_template = ChatTemplate::detect(&gguf);
@@ -502,6 +623,7 @@ impl Engine {
             chat_template,
             add_bos,
             engine_config: config,
+            expert_store,
         })
     }
 
@@ -573,6 +695,17 @@ impl Engine {
         // Load model weights from SafeTensors
         tracing::info!("Loading model weights...");
         let mut loader = SafeTensorsLoader::load(path)?;
+        if let Some(streaming_cfg) = config.streaming.clone()
+            && streaming_cfg.enabled
+        {
+            tracing::info!(
+                "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
+                streaming_cfg.budget_bytes,
+                streaming_cfg.io_threads,
+                streaming_cfg.cache,
+            );
+            loader.set_streaming(streaming_cfg);
+        }
 
         // Clamp context length if configured
         if let Some(cap) = config.max_context_len
@@ -587,6 +720,7 @@ impl Engine {
             loader.config_mut().max_seq_len = cap;
         }
 
+        let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
         let architecture = loader.architecture();
 
@@ -604,10 +738,23 @@ impl Engine {
         // type with a compressed-shape KV cache; everything else goes
         // through the LLaMA-shaped builder.
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture.uses_mla() {
+            // `build_deepseek_model` validates the streaming budget floor
+            // itself (it's a free function, bypassed by `ModelLoader::build_model`'s
+            // wrapper) -- do not duplicate that check here.
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config)
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else {
+            reject_non_mla_gpu_streaming(&config)?;
             let concrete_model = build_llama_model(&loader)?;
+            // `build_llama_model` is the same free function `ModelLoader::build_model`
+            // delegates to for GGUF, but its budget-floor check lives in that
+            // wrapper, not in the free function -- so the SafeTensors path (which
+            // calls the free function directly) must validate it here itself.
+            if let Some(store) = &expert_store {
+                store
+                    .validate_budget(model_config.num_experts_per_token)
+                    .map_err(crate::model::ModelError::ConfigError)?;
+            }
             if config.use_gpu {
                 Self::select_gpu_model(concrete_model, &model_config, &config)
             } else {
@@ -617,6 +764,11 @@ impl Engine {
                 )
             }
         };
+
+        // Auto-pin hottest experts from the usage file, now that the store's
+        // layers are registered and the budget floor has been validated
+        // above (or inside `build_deepseek_model` for MLA architectures).
+        auto_pin_store(&expert_store);
 
         // Detect chat template from tokenizer_config.json, then fall back
         // to model-type heuristic.
@@ -659,6 +811,7 @@ impl Engine {
             chat_template,
             add_bos,
             engine_config: config,
+            expert_store,
         })
     }
 
@@ -754,6 +907,7 @@ impl Engine {
             chat_template,
             add_bos,
             engine_config: config,
+            expert_store: None,
         })
     }
 
@@ -1061,9 +1215,33 @@ impl Engine {
         &self.backend
     }
 
+    /// VRAM expert-cache counters (spec §3) if this engine is running the
+    /// CUDA DeepSeek fused streaming path (`GpuModelWrapper<DeepSeekGpuInference>`);
+    /// `None` for every other model/backend combination. Delegates through
+    /// `Model::vram_cache_stats` (default `None`, overridden by
+    /// `GpuModelWrapper`), so no downcasting is needed here. Lets callers —
+    /// notably the GPU integration tests — confirm a streamed run actually
+    /// exercised the VRAM cache (uploads/evictions > 0) rather than silently
+    /// falling back to a resident path.
+    pub fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        self.model.vram_cache_stats()
+    }
+
     /// Whether to add a BOS token when encoding prompts.
     pub fn add_bos(&self) -> bool {
         self.add_bos
+    }
+
+    /// The streaming expert cache, if `--streaming` (or `EngineConfig::streaming`)
+    /// was enabled for this load. `None` only for non-streaming loads.
+    ///
+    /// Note: this is `Some` whenever streaming was requested, even for a
+    /// dense (non-MoE) architecture — the store is constructed eagerly in
+    /// `ModelLoader::set_streaming` before the architecture's layers are
+    /// built, so it can't yet know whether any layer will register experts.
+    /// A dense model's store simply never has anything registered in it.
+    pub fn expert_store(&self) -> Option<&Arc<crate::model::streaming::ExpertStore>> {
+        self.expert_store.as_ref()
     }
 
     /// Generate text from a prompt.
@@ -1092,6 +1270,7 @@ impl Engine {
         model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
+        expert_store: Option<&Arc<crate::model::streaming::ExpertStore>>,
     ) -> (Arc<dyn Backend>, Box<dyn Model>) {
         if !engine_config.use_gpu {
             return (
@@ -1107,9 +1286,17 @@ impl Engine {
             };
             let architecture = model.architecture();
             let model_config = model.config().clone();
+            let vram_budget = engine_config
+                .streaming
+                .as_ref()
+                .filter(|s| s.enabled)
+                .and_then(|s| s.vram_budget);
+            let store = expert_store.map(Arc::clone);
             match crate::backend::cuda::deepseek_gpu::DeepSeekGpuInference::from_model(
                 model,
                 gpu_seq_len,
+                store,
+                vram_budget,
             ) {
                 Ok(gpu) => {
                     if engine_config.use_mtp {
@@ -1136,6 +1323,7 @@ impl Engine {
         {
             eprintln!("GPU requested but the cuda feature is not enabled; using CPU");
             let _ = config;
+            let _ = expert_store;
             (
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(model),
@@ -1839,5 +2027,411 @@ impl<'a> Iterator for ChatStream<'a> {
                 Some(Err(EngineError::Tokenizer(e)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GPU streaming requires the `cuda` feature (phase 5). On non-CUDA
+    /// builds, `--streaming --gpu` previously panicked deep in the load path
+    /// (a `.expect` in the CUDA DeepSeek dequant path, or a mid-generation
+    /// panic on the generic GPU path) instead of failing fast with a config
+    /// error. This check must run before any model file I/O, so a bogus
+    /// `model_path` is enough to prove it fires first. Under `--features
+    /// cuda` this combination is now permitted (see phase5_guard_tests), so
+    /// this test only asserts the rejection on the default (no-cuda) build.
+    #[test]
+    fn streaming_with_gpu_fails_fast_as_config_error() {
+        if cfg!(feature = "cuda") {
+            return;
+        }
+
+        let config = EngineConfig {
+            model_path: "/nonexistent/path/does-not-exist.gguf".into(),
+            use_gpu: true,
+            streaming: Some(crate::model::streaming::StreamingConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let err = Engine::load(config)
+            .err()
+            .expect("streaming + gpu must be rejected");
+        match err {
+            EngineError::Other(msg) => {
+                assert!(
+                    msg.contains("requires the `cuda` feature"),
+                    "expected a cuda-feature explanation, got: {msg}"
+                );
+            }
+            other => panic!("expected EngineError::Other, got: {other:?}"),
+        }
+    }
+
+    /// Streaming without GPU, or GPU without streaming, must not trip the
+    /// new check (they should fail later, on the missing model file, not
+    /// on the streaming/GPU guard).
+    #[test]
+    fn streaming_without_gpu_is_not_rejected_by_the_gpu_guard() {
+        let config = EngineConfig {
+            model_path: "/nonexistent/path/does-not-exist.gguf".into(),
+            use_gpu: false,
+            streaming: Some(crate::model::streaming::StreamingConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let err = Engine::load(config)
+            .err()
+            .expect("bogus model path must still fail");
+        if let EngineError::Other(msg) = &err {
+            assert!(
+                !msg.contains("CPU-only"),
+                "the gpu guard should not fire when use_gpu is false"
+            );
+        }
+    }
+
+    /// Writes the smallest possible loadable Qwen3-MoE-shaped GGUF: 1 layer,
+    /// hidden=8, 2 heads, 2 routed experts (top-1), F32 throughout. Only
+    /// used to prove the non-streaming load path never populates
+    /// `expert_store()`, so it deliberately skips anything not required for
+    /// `Engine::load_gguf` to succeed.
+    fn write_tiny_moe_gguf_for_engine_test() -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
+
+        const HIDDEN: usize = 8;
+        const N_HEADS: usize = 2;
+        const N_LAYERS: usize = 1;
+        const VOCAB: usize = 16;
+        const NUM_EXPERTS: usize = 2;
+        const TOP_K: usize = 1;
+        const EXPERT_FFN: usize = 8;
+
+        fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+            vals.iter().flat_map(|f| f.to_le_bytes()).collect()
+        }
+        fn gen_vals(n: usize, seed: u32) -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let x = (i as f32) * 0.7 + (seed as f32) * 1.3;
+                    0.02 * x.sin()
+                })
+                .collect()
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_moe.gguf");
+        let head_dim = HIDDEN / N_HEADS;
+        let arch = "qwen3moe";
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture(arch)
+            .metadata(
+                format!("{arch}.embedding_length"),
+                MetadataValue::Uint32(HIDDEN as u32),
+            )
+            .metadata(
+                format!("{arch}.block_count"),
+                MetadataValue::Uint32(N_LAYERS as u32),
+            )
+            .metadata(
+                format!("{arch}.attention.head_count"),
+                MetadataValue::Uint32(N_HEADS as u32),
+            )
+            .metadata(
+                format!("{arch}.attention.head_count_kv"),
+                MetadataValue::Uint32(N_HEADS as u32),
+            )
+            .metadata(
+                format!("{arch}.feed_forward_length"),
+                MetadataValue::Uint32((HIDDEN * 2) as u32),
+            )
+            .metadata(
+                format!("{arch}.expert_count"),
+                MetadataValue::Uint32(NUM_EXPERTS as u32),
+            )
+            .metadata(
+                format!("{arch}.expert_used_count"),
+                MetadataValue::Uint32(TOP_K as u32),
+            )
+            .metadata(
+                format!("{arch}.expert_feed_forward_length"),
+                MetadataValue::Uint32(EXPERT_FFN as u32),
+            )
+            .metadata(
+                "tokenizer.ggml.tokens",
+                MetadataValue::Array(MetadataArray {
+                    values: (0..VOCAB)
+                        .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                        .collect(),
+                }),
+            );
+
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![HIDDEN as u64, VOCAB as u64],
+            GgmlType::F32,
+            f32_bytes(&gen_vals(HIDDEN * VOCAB, 1)),
+        ));
+        b = b.tensor(TensorToWrite::new(
+            "output_norm.weight",
+            vec![HIDDEN as u64],
+            GgmlType::F32,
+            f32_bytes(&vec![1.0f32; HIDDEN]),
+        ));
+        b = b.tensor(TensorToWrite::new(
+            "output.weight",
+            vec![HIDDEN as u64, VOCAB as u64],
+            GgmlType::F32,
+            f32_bytes(&gen_vals(HIDDEN * VOCAB, 2)),
+        ));
+
+        for l in 0..N_LAYERS {
+            let seed = 100 * (l as u32 + 1);
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.attn_norm.weight"),
+                vec![HIDDEN as u64],
+                GgmlType::F32,
+                f32_bytes(&vec![1.0f32; HIDDEN]),
+            ));
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.attn_q.weight"),
+                vec![HIDDEN as u64, (N_HEADS * head_dim) as u64],
+                GgmlType::F32,
+                f32_bytes(&gen_vals(HIDDEN * N_HEADS * head_dim, seed + 1)),
+            ));
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.attn_k.weight"),
+                vec![HIDDEN as u64, (N_HEADS * head_dim) as u64],
+                GgmlType::F32,
+                f32_bytes(&gen_vals(HIDDEN * N_HEADS * head_dim, seed + 2)),
+            ));
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.attn_v.weight"),
+                vec![HIDDEN as u64, (N_HEADS * head_dim) as u64],
+                GgmlType::F32,
+                f32_bytes(&gen_vals(HIDDEN * N_HEADS * head_dim, seed + 3)),
+            ));
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.attn_output.weight"),
+                vec![(N_HEADS * head_dim) as u64, HIDDEN as u64],
+                GgmlType::F32,
+                f32_bytes(&gen_vals(HIDDEN * N_HEADS * head_dim, seed + 4)),
+            ));
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![HIDDEN as u64],
+                GgmlType::F32,
+                f32_bytes(&vec![1.0f32; HIDDEN]),
+            ));
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.ffn_gate_inp.weight"),
+                vec![HIDDEN as u64, NUM_EXPERTS as u64],
+                GgmlType::F32,
+                f32_bytes(&gen_vals(HIDDEN * NUM_EXPERTS, seed + 5)),
+            ));
+
+            let gate_vals: Vec<f32> = (0..NUM_EXPERTS)
+                .flat_map(|e| gen_vals(HIDDEN * EXPERT_FFN, seed + 10 + e as u32))
+                .collect();
+            let up_vals: Vec<f32> = (0..NUM_EXPERTS)
+                .flat_map(|e| gen_vals(HIDDEN * EXPERT_FFN, seed + 20 + e as u32))
+                .collect();
+            let down_vals: Vec<f32> = (0..NUM_EXPERTS)
+                .flat_map(|e| gen_vals(EXPERT_FFN * HIDDEN, seed + 30 + e as u32))
+                .collect();
+
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                vec![HIDDEN as u64, EXPERT_FFN as u64, NUM_EXPERTS as u64],
+                GgmlType::F32,
+                f32_bytes(&gate_vals),
+            ));
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.ffn_up_exps.weight"),
+                vec![HIDDEN as u64, EXPERT_FFN as u64, NUM_EXPERTS as u64],
+                GgmlType::F32,
+                f32_bytes(&up_vals),
+            ));
+            b = b.tensor(TensorToWrite::new(
+                format!("blk.{l}.ffn_down_exps.weight"),
+                vec![EXPERT_FFN as u64, HIDDEN as u64, NUM_EXPERTS as u64],
+                GgmlType::F32,
+                f32_bytes(&down_vals),
+            ));
+        }
+
+        b.write_to_file(&path).expect("write tiny MoE gguf");
+        (dir, path)
+    }
+
+    /// A non-streaming load (the overwhelmingly common case: `--streaming`
+    /// not passed, `EngineConfig::streaming` left at its default `None`)
+    /// must never populate `expert_store()`. `ModelLoader::set_streaming`
+    /// is only called when `config.streaming` carries an enabled
+    /// `StreamingConfig`; this exercises that seam end-to-end through a
+    /// real (tiny) model load rather than asserting on the wiring alone.
+    #[test]
+    fn non_streaming_load_has_no_expert_store() {
+        let (_dir, path) = write_tiny_moe_gguf_for_engine_test();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert!(config.streaming.is_none());
+
+        let engine = Engine::load(config).expect("tiny MoE fixture must load");
+        assert!(
+            engine.expert_store().is_none(),
+            "non-streaming load must not populate expert_store()"
+        );
+    }
+
+    /// A streaming-enabled load of a SafeTensors directory must engage the
+    /// expert store, mirroring the GGUF path's wiring at load_gguf.
+    #[test]
+    fn safetensors_streaming_load_engages_store() {
+        use crate::model::streaming::{CacheMode, StreamingConfig};
+
+        let (dir, _n) = crate::safetensors::loader::tests::write_tiny_moe_safetensors_fixture();
+        // The fixture is loader-focused (Task 4) and has no tokenizer;
+        // Engine::load_safetensors requires one, so supply a minimal BPE
+        // tokenizer.json here rather than teaching the shared fixture about
+        // tokenizers it doesn't otherwise need.
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{"model": {"type": "BPE", "vocab": {"<unk>":0,"<s>":1,"</s>":2,"a":3,"b":4,"c":5,"d":6,"e":7}, "merges": []}}"#,
+        )
+        .unwrap();
+        let config = EngineConfig {
+            model_path: dir.path().to_string_lossy().into_owned(),
+            streaming: Some(StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = Engine::load(config).expect("tiny MoE safetensors fixture must load");
+        assert!(engine.expert_store().is_some());
+    }
+}
+
+#[cfg(test)]
+mod phase5_guard_tests {
+    use super::{
+        EngineConfig, EngineError, gpu_streaming_supported, reject_non_mla_gpu_streaming,
+        validate_gpu_streaming,
+    };
+    use crate::model::streaming::{CacheMode, StreamingConfig};
+
+    fn streaming(cache: CacheMode) -> StreamingConfig {
+        StreamingConfig {
+            enabled: true,
+            cache,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gpu_streaming_supported_matches_cuda_feature() {
+        assert_eq!(gpu_streaming_supported(), cfg!(feature = "cuda"));
+    }
+
+    // --- validate_gpu_streaming (arch-agnostic top guard) ---
+
+    #[test]
+    fn validate_allows_non_streaming_and_cpu_streaming() {
+        // No streaming config at all.
+        assert!(validate_gpu_streaming(true, None, true).is_ok());
+        // Streaming but not GPU: fine on any build, any cache mode.
+        let s = streaming(CacheMode::ViewOnly);
+        assert!(validate_gpu_streaming(false, Some(&s), true).is_ok());
+        assert!(validate_gpu_streaming(false, Some(&s), false).is_ok());
+        // Streaming struct present but disabled.
+        let disabled = StreamingConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(validate_gpu_streaming(true, Some(&disabled), false).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_gpu_streaming_without_cuda_build() {
+        let s = streaming(CacheMode::Lru);
+        let err = validate_gpu_streaming(true, Some(&s), false).unwrap_err();
+        match err {
+            EngineError::Other(msg) => {
+                assert!(msg.contains("requires the `cuda` feature"), "got: {msg}");
+            }
+            other => panic!("expected Other, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_gpu_streaming_viewonly_on_cuda_build() {
+        // Finding 2: --streaming-cache off (ViewOnly) + GPU voids the VRAM
+        // budget (every mmap expert accounts as 0 bytes -> no eviction).
+        let s = streaming(CacheMode::ViewOnly);
+        let err = validate_gpu_streaming(true, Some(&s), true).unwrap_err();
+        match err {
+            EngineError::Other(msg) => {
+                assert!(msg.contains("requires the LRU cache"), "got: {msg}");
+            }
+            other => panic!("expected Other, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_allows_gpu_streaming_lru_on_cuda_build() {
+        let s = streaming(CacheMode::Lru);
+        assert!(validate_gpu_streaming(true, Some(&s), true).is_ok());
+    }
+
+    // --- reject_non_mla_gpu_streaming (per-dispatch, Finding 1a) ---
+
+    #[test]
+    fn non_mla_gpu_streaming_is_rejected() {
+        let config = EngineConfig {
+            use_gpu: true,
+            streaming: Some(streaming(CacheMode::Lru)),
+            ..Default::default()
+        };
+        let err = reject_non_mla_gpu_streaming(&config).unwrap_err();
+        match err {
+            EngineError::Other(msg) => {
+                assert!(
+                    msg.contains("DeepSeek/MLA-family models"),
+                    "expected an MLA-only explanation, got: {msg}"
+                );
+            }
+            other => panic!("expected Other, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_mla_gpu_without_streaming_is_allowed() {
+        // GPU but no streaming: the resident MoE GPU path is fine.
+        let gpu_only = EngineConfig {
+            use_gpu: true,
+            streaming: None,
+            ..Default::default()
+        };
+        assert!(reject_non_mla_gpu_streaming(&gpu_only).is_ok());
+        // Streaming on CPU (no GPU): the CPU streaming path is fine.
+        let cpu_stream = EngineConfig {
+            use_gpu: false,
+            streaming: Some(streaming(CacheMode::Lru)),
+            ..Default::default()
+        };
+        assert!(reject_non_mla_gpu_streaming(&cpu_stream).is_ok());
     }
 }

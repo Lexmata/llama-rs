@@ -756,12 +756,25 @@ impl SqliteStore {
         }
 
         if let Some(ref idx) = *self.hnsw_index.borrow() {
-            let results = idx.search(query_embedding, limit);
+            // The metadata filter is applied as SQL AFTER the ANN top-k, so a
+            // filtered query over the unfiltered neighborhood can return far
+            // fewer than `limit`. Over-fetch candidates only when a filter is
+            // active, then truncate back to `limit` after filtering. The
+            // unfiltered path is unchanged (fetch_k == limit).
+            const FILTER_OVERFETCH: usize = 4;
+            let fetch_k = if filter.is_some() {
+                limit.saturating_mul(FILTER_OVERFETCH)
+            } else {
+                limit
+            };
+            let results = idx.search(query_embedding, fetch_k);
             let ids: Vec<i64> = results.iter().map(|(id, _)| *id).collect();
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
-            return self.fetch_documents_by_ids(&ids, &results, filter);
+            let mut docs = self.fetch_documents_by_ids(&ids, &results, filter)?;
+            docs.truncate(limit);
+            return Ok(docs);
         }
 
         self.brute_force_search(query_embedding, limit, filter)

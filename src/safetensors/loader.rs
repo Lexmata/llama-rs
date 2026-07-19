@@ -18,8 +18,10 @@
 //!   correctly.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::model::hf_config::HfConfig;
+use crate::model::streaming::{ExpertProj, ExpertStore, StreamingConfig, TensorSpec, WeightSource};
 use crate::model::{Architecture, ModelConfig, ModelError, ModelResult, ModelSource};
 use crate::tensor::Tensor;
 
@@ -38,10 +40,14 @@ use super::{ShardedSafeTensors, TensorNameMapper};
 ///   tokenizer.json               (used by Engine, not by this loader)
 /// ```
 pub struct SafeTensorsLoader {
-    files: ShardedSafeTensors,
+    files: Arc<ShardedSafeTensors>,
     name_mapper: TensorNameMapper,
     config: ModelConfig,
     architecture: Architecture,
+    /// Expert-weight streaming configuration (disabled by default).
+    streaming: StreamingConfig,
+    /// Expert store constructed by `set_streaming`, if streaming is enabled.
+    expert_store: Option<Arc<ExpertStore>>,
 }
 
 impl SafeTensorsLoader {
@@ -92,11 +98,45 @@ impl SafeTensorsLoader {
         );
 
         Ok(Self {
-            files,
+            files: Arc::new(files),
             name_mapper,
             config,
             architecture,
+            streaming: StreamingConfig::default(),
+            expert_store: None,
         })
+    }
+
+    /// Enable expert-weight streaming for this load. Mirrors
+    /// `ModelLoader::set_streaming`: when `config.enabled`, constructs an
+    /// `Arc<ExpertStore>` over the already-retained `Arc<ShardedSafeTensors>`
+    /// (no re-open, no extra mmap). Must be called before `build_model`.
+    pub fn set_streaming(&mut self, config: StreamingConfig) {
+        if config.enabled {
+            let source = Arc::new(WeightSource::SafeTensors(Arc::clone(&self.files)));
+            self.expert_store = Some(Arc::new(ExpertStore::new(source, config.clone())));
+        } else {
+            self.expert_store = None;
+        }
+        self.streaming = config;
+    }
+
+    /// Resolve the HuggingFace per-expert tensor name for `{layer}/{expert}/{proj}`,
+    /// probing the same `model.`/`language_model.model.` prefixes as
+    /// `load_batched_expert_tensor`. Shared by both so the eager fusion path
+    /// and the lazy per-expert spec path can never drift.
+    fn expert_tensor_name(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        proj: &str,
+    ) -> Option<String> {
+        let name_for =
+            |prefix: &str| format!("{prefix}layers.{layer_idx}.mlp.experts.{expert_idx}.{proj}");
+        ["model.", "language_model.model."]
+            .into_iter()
+            .map(name_for)
+            .find(|name| self.files.tensor_info(name).is_some())
     }
 
     /// Whether this architecture requires Gemma-style norm weight offset (+1).
@@ -125,19 +165,32 @@ impl SafeTensorsLoader {
     }
 }
 
+/// Single source of truth for the HF per-expert projection filename suffix
+/// (`model.layers.L.mlp.experts.E.{gate,up,down}_proj.weight`), shared by
+/// `parse_batched_expert_name` (fused GGUF-style name -> suffix) and
+/// `try_per_expert_spec` (per-expert SafeTensors/HF layout), so the two
+/// match arms can't drift out of sync.
+fn expert_proj_hf_suffix(proj: ExpertProj) -> &'static str {
+    match proj {
+        ExpertProj::Gate => "gate_proj.weight",
+        ExpertProj::Up => "up_proj.weight",
+        ExpertProj::Down => "down_proj.weight",
+    }
+}
+
 /// Parse `blk.{L}.ffn_{gate|up|down}_exps.weight` into the layer number and
 /// the per-expert HF projection filename.
 fn parse_batched_expert_name(internal_name: &str) -> Option<(usize, &'static str)> {
     let rest = internal_name.strip_prefix("blk.")?;
     let (layer_str, suffix) = rest.split_once('.')?;
     let layer_num: usize = layer_str.parse().ok()?;
-    let hf_proj_name = match suffix {
-        "ffn_gate_exps.weight" => "gate_proj.weight",
-        "ffn_up_exps.weight" => "up_proj.weight",
-        "ffn_down_exps.weight" => "down_proj.weight",
+    let proj = match suffix {
+        "ffn_gate_exps.weight" => ExpertProj::Gate,
+        "ffn_up_exps.weight" => ExpertProj::Up,
+        "ffn_down_exps.weight" => ExpertProj::Down,
         _ => return None,
     };
-    Some((layer_num, hf_proj_name))
+    Some((layer_num, expert_proj_hf_suffix(proj)))
 }
 
 impl ModelSource for SafeTensorsLoader {
@@ -239,6 +292,36 @@ impl ModelSource for SafeTensorsLoader {
     fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
         self.load_tensor(name).ok()
     }
+
+    fn streaming_config(&self) -> &StreamingConfig {
+        &self.streaming
+    }
+
+    fn expert_store(&self) -> Option<Arc<ExpertStore>> {
+        self.expert_store.clone()
+    }
+
+    fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
+        if self.is_batched_expert_tensor(name) {
+            // Batched (fused) MoE tensors have no single HF counterpart in
+            // SafeTensors layout — per-expert specs are resolved via
+            // `try_per_expert_spec` instead.
+            return None;
+        }
+        let hf_name = self.name_mapper.to_hf(name)?;
+        self.files.tensor_spec(hf_name)
+    }
+
+    fn try_per_expert_spec(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        proj: ExpertProj,
+    ) -> Option<TensorSpec> {
+        let proj_name = expert_proj_hf_suffix(proj);
+        let hf_name = self.expert_tensor_name(layer_idx, expert_idx, proj_name)?;
+        self.files.tensor_spec(&hf_name)
+    }
 }
 
 impl SafeTensorsLoader {
@@ -247,7 +330,7 @@ impl SafeTensorsLoader {
     /// DeepSeek V2/V3 HF models store 64 separate expert tensors:
     ///   model.layers.{L}.mlp.experts.{E}.gate_proj.weight (for E=0..63)
     /// but the internal format batches them into a single 3D tensor:
-    ///   blk.{L}.ffn_gate_exps.weight [n_experts, intermediate_size, hidden_size]
+    ///   blk.{L}.ffn_gate_exps.weight [hidden_size, intermediate_size, n_experts] (ne-order)
     fn is_batched_expert_tensor(&self, name: &str) -> bool {
         name.contains(".ffn_gate_exps.weight")
             || name.contains(".ffn_up_exps.weight")
@@ -261,7 +344,8 @@ impl SafeTensorsLoader {
     ///   model.layers.L.mlp.experts.1.gate_proj.weight
     ///   ...
     ///   model.layers.L.mlp.experts.63.gate_proj.weight
-    /// and stacks them into a 3D tensor [n_experts, intermediate, hidden].
+    /// and stacks them into a 3D tensor [hidden, intermediate, n_experts]
+    /// (ne-order — see `is_batched_expert_tensor`).
     fn load_batched_expert_tensor(&self, internal_name: &str) -> ModelResult<Tensor> {
         let (layer_num, hf_proj_name) =
             parse_batched_expert_name(internal_name).ok_or_else(|| {
@@ -278,18 +362,15 @@ impl SafeTensorsLoader {
         }
 
         // Load first expert to get dimensions. Kimi-VL / Kimi-K2.5 wrap the
-        // text backbone under a "language_model." prefix.
-        let name_for = |prefix: &str, expert: usize| {
-            format!(
-                "{}layers.{}.mlp.experts.{}.{}",
-                prefix, layer_num, expert, hf_proj_name
-            )
-        };
-        let prefix = ["model.", "language_model.model."]
-            .into_iter()
-            .find(|p| self.files.tensor_info(&name_for(p, 0)).is_some())
-            .ok_or_else(|| ModelError::MissingTensor(name_for("model.", 0)))?;
-        let first_hf_name = name_for(prefix, 0);
+        // text backbone under a "language_model." prefix (probed by
+        // `expert_tensor_name`, shared with the streaming spec path).
+        let first_hf_name = self
+            .expert_tensor_name(layer_num, 0, hf_proj_name)
+            .ok_or_else(|| {
+                ModelError::MissingTensor(format!(
+                    "model.layers.{layer_num}.mlp.experts.0.{hf_proj_name}"
+                ))
+            })?;
         let first_info = self
             .files
             .tensor_info(&first_hf_name)
@@ -313,7 +394,13 @@ impl SafeTensorsLoader {
 
         // Load and concatenate all experts
         for expert_idx in 0..n_experts {
-            let hf_name = name_for(prefix, expert_idx);
+            let hf_name = self
+                .expert_tensor_name(layer_num, expert_idx, hf_proj_name)
+                .ok_or_else(|| {
+                    ModelError::MissingTensor(format!(
+                        "model.layers.{layer_num}.mlp.experts.{expert_idx}.{hf_proj_name}"
+                    ))
+                })?;
 
             let info = self
                 .files
@@ -354,9 +441,13 @@ impl SafeTensorsLoader {
             }
         };
 
-        // GGML convention: [n_experts, in_dim, out_dim]. Each PyTorch
-        // row-major [out, in] block is byte-identical to GGML [in, out].
-        let shape = vec![n_experts, in_dim, out_dim];
+        // GGML ne-order convention: [in_dim, out_dim, n_experts] — the
+        // expert axis is shape[2] (GGML's slowest-varying axis), matching
+        // GGUF's own batched expert tensors so `extract_expert_tensor` (the
+        // sole consumer) needs only one convention. Each PyTorch row-major
+        // [out, in] block is byte-identical to GGML [in, out]; bytes stay
+        // expert-major (unchanged) — only the shape *metadata* changes here.
+        let shape = vec![in_dim, out_dim, n_experts];
         let mut tensor = Tensor::new(batched_data, shape, dtype)?;
         tensor.set_name(internal_name);
         Ok(tensor)
@@ -364,7 +455,7 @@ impl SafeTensorsLoader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
@@ -652,5 +743,178 @@ mod tests {
         for &v in norm_vals.iter() {
             assert!((v - 0.5).abs() < 1e-6, "Expected 0.5, got {v}");
         }
+    }
+
+    /// Minimal MoE-shaped SafeTensors dir: config.json (1 layer, 2 experts)
+    /// plus per-expert gate/up/down tensors for layer 0. hidden=4, ffn=8.
+    ///
+    /// Also carries a full set of dense attention/FFN/norm tensors so the
+    /// directory is loadable end-to-end via `Engine::load` (architecture is
+    /// plain `llama`, which never routes to the per-expert tensors — those
+    /// exist purely so streaming's per-expert spec resolution has something
+    /// to find). Returns (dir, n_experts).
+    pub(crate) fn write_tiny_moe_safetensors_fixture() -> (TempDir, usize) {
+        let dir = TempDir::new().unwrap();
+
+        let hidden = 4usize;
+        let ffn = 8usize;
+        let vocab = 8usize;
+        let config = serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": hidden,
+            "intermediate_size": ffn,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": vocab,
+            "head_dim": hidden,
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let n_experts = 2;
+        let mut tensors: Vec<(&str, Vec<usize>, &[f32])> = Vec::new();
+
+        // Base tensors so the loader has something non-expert to map too.
+        let embd_data = vec![0.1f32; vocab * hidden];
+        let norm_data = vec![1.0f32; hidden];
+        tensors.push(("model.embed_tokens.weight", vec![vocab, hidden], &embd_data));
+        tensors.push(("model.norm.weight", vec![hidden], &norm_data));
+
+        // Dense attention block (llama architecture never routes through
+        // the per-expert tensors below, so these are required for a full
+        // `Engine::load` to succeed).
+        let attn_norm_data = vec![1.0f32; hidden];
+        let ffn_norm_data = vec![1.0f32; hidden];
+        let q_data = vec![0.05f32; hidden * hidden];
+        let k_data = vec![0.06f32; hidden * hidden];
+        let v_data = vec![0.07f32; hidden * hidden];
+        let o_data = vec![0.08f32; hidden * hidden];
+        tensors.push((
+            "model.layers.0.input_layernorm.weight",
+            vec![hidden],
+            &attn_norm_data,
+        ));
+        tensors.push((
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![hidden],
+            &ffn_norm_data,
+        ));
+        tensors.push((
+            "model.layers.0.self_attn.q_proj.weight",
+            vec![hidden, hidden],
+            &q_data,
+        ));
+        tensors.push((
+            "model.layers.0.self_attn.k_proj.weight",
+            vec![hidden, hidden],
+            &k_data,
+        ));
+        tensors.push((
+            "model.layers.0.self_attn.v_proj.weight",
+            vec![hidden, hidden],
+            &v_data,
+        ));
+        tensors.push((
+            "model.layers.0.self_attn.o_proj.weight",
+            vec![hidden, hidden],
+            &o_data,
+        ));
+
+        // Dense (non-expert) FFN, required because the fixture's
+        // architecture (plain `llama`) is not detected as MoE.
+        let dense_gate_data = vec![0.11f32; ffn * hidden];
+        let dense_up_data = vec![0.12f32; ffn * hidden];
+        let dense_down_data = vec![0.13f32; hidden * ffn];
+        tensors.push((
+            "model.layers.0.mlp.gate_proj.weight",
+            vec![ffn, hidden],
+            &dense_gate_data,
+        ));
+        tensors.push((
+            "model.layers.0.mlp.up_proj.weight",
+            vec![ffn, hidden],
+            &dense_up_data,
+        ));
+        tensors.push((
+            "model.layers.0.mlp.down_proj.weight",
+            vec![hidden, ffn],
+            &dense_down_data,
+        ));
+
+        // Per-expert projections: gate/up are [ffn, hidden] (out, in);
+        // down is [hidden, ffn] (out, in), PyTorch convention.
+        let gate_names: Vec<String> = (0..n_experts)
+            .map(|e| format!("model.layers.0.mlp.experts.{e}.gate_proj.weight"))
+            .collect();
+        let up_names: Vec<String> = (0..n_experts)
+            .map(|e| format!("model.layers.0.mlp.experts.{e}.up_proj.weight"))
+            .collect();
+        let down_names: Vec<String> = (0..n_experts)
+            .map(|e| format!("model.layers.0.mlp.experts.{e}.down_proj.weight"))
+            .collect();
+        let gate_data = vec![[0.2f32; 32]; n_experts];
+        let up_data = vec![[0.3f32; 32]; n_experts];
+        let down_data = vec![[0.4f32; 32]; n_experts];
+
+        for e in 0..n_experts {
+            tensors.push((
+                gate_names[e].as_str(),
+                vec![ffn, hidden],
+                gate_data[e].as_slice(),
+            ));
+            tensors.push((
+                up_names[e].as_str(),
+                vec![ffn, hidden],
+                up_data[e].as_slice(),
+            ));
+            tensors.push((
+                down_names[e].as_str(),
+                vec![hidden, ffn],
+                down_data[e].as_slice(),
+            ));
+        }
+
+        write_safetensors_file(&dir.path().join("model.safetensors"), &tensors);
+        (dir, n_experts)
+    }
+
+    #[test]
+    fn safetensors_loader_provides_per_expert_specs_when_streaming() {
+        use crate::model::streaming::{CacheMode, ExpertProj, StreamingConfig};
+
+        let (dir, n_experts) = write_tiny_moe_safetensors_fixture();
+        let mut loader = SafeTensorsLoader::load(dir.path()).unwrap();
+        loader.set_streaming(StreamingConfig {
+            enabled: true,
+            cache: CacheMode::ViewOnly,
+            ..Default::default()
+        });
+        assert!(loader.expert_store().is_some());
+        for e in 0..n_experts {
+            for proj in [ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down] {
+                let spec = loader.try_per_expert_spec(0, e, proj);
+                assert!(spec.is_some(), "missing spec for expert {e} {proj:?}");
+            }
+        }
+
+        // The per-expert spec's transposed 2D shape must match what the
+        // fused eager path (`load_batched_expert_tensor`) stamps per-expert:
+        // GGML ne-order [in_dim, out_dim, n_experts] sliced to [in_dim, out_dim].
+        // gate/up: HF [out=8, in=4] -> transposed [in=4, out=8].
+        let gate_spec = loader.try_per_expert_spec(0, 0, ExpertProj::Gate).unwrap();
+        assert_eq!(gate_spec.shape, vec![4, 8]);
+        // down: HF [out=4, in=8] -> transposed [in=8, out=4].
+        let down_spec = loader.try_per_expert_spec(0, 0, ExpertProj::Down).unwrap();
+        assert_eq!(down_spec.shape, vec![8, 4]);
+
+        // Disabled config clears the store.
+        loader.set_streaming(StreamingConfig::default());
+        assert!(loader.expert_store().is_none());
     }
 }

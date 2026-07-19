@@ -245,7 +245,12 @@ impl MetalGpuInference {
         let expert_intermediate = layers
             .iter()
             .find_map(|l| l.moe())
-            .and_then(|m| m.experts.first().map(|e| e.gate_proj.shape()[1]))
+            .and_then(|m| {
+                m.experts
+                    .as_resident()
+                    .and_then(|v| v.first())
+                    .map(|e| e.gate_proj.shape()[1])
+            })
             .unwrap_or(model_config.intermediate_size);
 
         let config = InferenceConfig {
@@ -564,6 +569,11 @@ impl MetalGpuInference {
                 FfnLayer::Dense(_) => self.dense_ffn_forward(layer_idx)?,
                 FfnLayer::NoGate(ffn) => self.nogate_ffn_forward(layer_idx, ffn.use_gelu)?,
                 FfnLayer::Moe(_) => self.moe_forward(layer_idx)?,
+                FfnLayer::DeepSeekMoe(_) => {
+                    return Err(BackendError::OperationFailed(
+                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the Metal GPU backend; use the CPU backend for this model".into(),
+                    ));
+                }
             }
 
             self.dispatch_add(&self.residual, &self.ffn_down, &self.hidden)?;
@@ -601,6 +611,11 @@ impl MetalGpuInference {
                 FfnLayer::Dense(_) => self.dense_ffn_forward(layer_idx)?,
                 FfnLayer::NoGate(ffn) => self.nogate_ffn_forward(layer_idx, ffn.use_gelu)?,
                 FfnLayer::Moe(_) => self.moe_forward(layer_idx)?,
+                FfnLayer::DeepSeekMoe(_) => {
+                    return Err(BackendError::OperationFailed(
+                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the Metal GPU backend; use the CPU backend for this model".into(),
+                    ));
+                }
             }
 
             if self.layers[layer_idx].post_ffn_norm.is_some() {
@@ -831,7 +846,10 @@ impl MetalGpuInference {
 
         for (sel_idx, &expert_idx) in top_indices.iter().enumerate() {
             let weight = routing_weights[sel_idx];
-            let expert = &moe.experts[expert_idx];
+            let expert =
+                &moe.experts.as_resident().expect(
+                    "Metal MoE path requires resident experts (streaming not yet supported)",
+                )[expert_idx];
 
             let gate_name = format!("{}.ffn_experts.{}.gate.weight", prefix, expert_idx);
             let up_name = format!("{}.ffn_experts.{}.up.weight", prefix, expert_idx);
@@ -1420,6 +1438,11 @@ fn upload_layer_weights(
             if let Some(ref gate) = moe.shared_expert_gate {
                 store.upload_f32(ctx, &format!("blk.{}.ffn_gate_shexp_gate", i), gate)?;
             }
+        }
+        FfnLayer::DeepSeekMoe(_) => {
+            return Err(BackendError::OperationFailed(
+                "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the Metal GPU backend; use the CPU backend for this model".into(),
+            ));
         }
         FfnLayer::Identity => {}
     }

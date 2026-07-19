@@ -1,14 +1,37 @@
 //! Grammar-constrained sampling for structured output
 //!
-//! This module provides grammar-based constraints for token sampling,
-//! enabling generation of valid JSON, code, or other structured formats.
+//! This module implements real token-masking enforcement for three grammar
+//! families. Enforcement works over **vocab token strings** (not single chars):
+//! a token is masked out iff its *entire* string cannot be consumed from the
+//! current match state (byte-level-BPE / multi-char tokens are handled).
 //!
-//! Supported grammar types:
-//! - JSON Schema validation
-//! - Regular expression patterns
-//! - Context-free grammars (GBNF format)
+//! - **Regular expressions** — enforced. The pattern is compiled to a Thompson
+//!   NFA over chars for the supported subset (literals, `.`, char classes
+//!   `[...]` with ranges/negation, `\d`/`\w`/`\s` and negations, quantifiers
+//!   `* + ?`, grouping `(...)`, concatenation, and alternation `|`). The NFA's
+//!   active state-set is advanced per accepted token; a token is masked when
+//!   feeding its chars drives the NFA to the empty (dead) set. Patterns that use
+//!   features outside this subset fail to compile and fall back to permissive
+//!   (advisory) behavior.
+//! - **Context-free grammars (GBNF)** — enforced via a stack-based CFG matcher.
+//!   The rule AST is normalized (literals expand to per-char terminals;
+//!   `?`/`*`/`+` desugar to synthetic recursive rules) and the matcher tracks a
+//!   set of partial-parse stacks. Continuation terminals are derived by
+//!   expanding nonterminals/alternatives at the stack tops; a token is masked
+//!   when its chars cannot be derived. Grammars that reference an undefined rule
+//!   fall back to permissive behavior. (A very large / deeply-nullable grammar
+//!   may hit an expansion cap and conservatively under-allow rather than admit
+//!   invalid tokens.)
+//! - **JSON** — enforced as **structural** JSON. A pushdown state machine tracks
+//!   container nesting and the per-position expectation (value / object-key /
+//!   colon / comma-or-close) plus string/number/literal lexing, so tokens that
+//!   would make `generated + token` a non-prefix of any valid JSON document are
+//!   masked (e.g. an unquoted key, or a value where a key is expected). The
+//!   top-level document is constrained to an object or array. Schema /
+//!   `required_fields` constraints beyond structural validity are **not** yet
+//!   enforced (the schema is stored but ignored by the filter).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Grammar constraint for token sampling
 #[derive(Debug, Clone, Default)]
@@ -26,7 +49,91 @@ pub enum Grammar {
     None,
 }
 
-/// JSON grammar constraint
+// ===========================================================================
+// Shared character matcher (used by both the regex NFA and the GBNF matcher)
+// ===========================================================================
+
+/// A predicate matching exactly one character.
+#[derive(Debug, Clone)]
+enum CharMatcher {
+    /// A specific literal character.
+    Literal(char),
+    /// `.` — any character.
+    Any,
+    /// `\d`
+    Digit,
+    /// `\D`
+    NotDigit,
+    /// `\w`
+    Word,
+    /// `\W`
+    NotWord,
+    /// `\s`
+    Space,
+    /// `\S`
+    NotSpace,
+    /// A `[...]` character class.
+    Class(CharClass),
+}
+
+/// A `[...]` character class body.
+#[derive(Debug, Clone)]
+struct CharClass {
+    negated: bool,
+    items: Vec<ClassItem>,
+}
+
+/// A single item inside a character class.
+#[derive(Debug, Clone)]
+enum ClassItem {
+    Char(char),
+    Range(char, char),
+    Digit,
+    Word,
+    Space,
+}
+
+impl ClassItem {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            ClassItem::Char(x) => *x == c,
+            ClassItem::Range(a, b) => *a <= c && c <= *b,
+            ClassItem::Digit => c.is_ascii_digit(),
+            ClassItem::Word => c.is_ascii_alphanumeric() || c == '_',
+            ClassItem::Space => c.is_ascii_whitespace(),
+        }
+    }
+}
+
+impl CharMatcher {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            CharMatcher::Literal(x) => *x == c,
+            CharMatcher::Any => true,
+            CharMatcher::Digit => c.is_ascii_digit(),
+            CharMatcher::NotDigit => !c.is_ascii_digit(),
+            CharMatcher::Word => c.is_ascii_alphanumeric() || c == '_',
+            CharMatcher::NotWord => !(c.is_ascii_alphanumeric() || c == '_'),
+            CharMatcher::Space => c.is_ascii_whitespace(),
+            CharMatcher::NotSpace => !c.is_ascii_whitespace(),
+            CharMatcher::Class(cc) => {
+                let hit = cc.items.iter().any(|it| it.matches(c));
+                hit ^ cc.negated
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// JSON structural grammar
+// ===========================================================================
+
+/// JSON grammar constraint.
+///
+/// Filtering enforces **structural** JSON validity via a pushdown state machine
+/// (see module docs). The `schema` / `required_fields` / `allow_any` fields are
+/// stored but the token filter enforces structure only; schema-field
+/// constraints beyond structure are not yet applied.
 #[derive(Debug, Clone)]
 pub struct JsonGrammar {
     /// JSON schema (optional)
@@ -53,7 +160,11 @@ impl JsonGrammar {
         Self::default()
     }
 
-    /// Create a grammar with a JSON schema
+    /// Create a grammar carrying a JSON schema.
+    ///
+    /// The schema is stored for future use but is **not** enforced during token
+    /// filtering today; only structural JSON validity is applied (see module
+    /// docs).
     pub fn with_schema(schema: impl Into<String>) -> Self {
         Self {
             schema: Some(schema.into()),
@@ -63,82 +174,782 @@ impl JsonGrammar {
     }
 }
 
-/// Regular expression grammar constraint
+/// Container kind on the JSON parse stack.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Container {
+    Object,
+    Array,
+}
+
+/// Structural expectation for the next non-whitespace character.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Expect {
+    /// Top-level, before the document value: only `{` or `[` (or whitespace).
+    TopValue,
+    /// A value must begin here (after `:`, or after `,` in an array).
+    Value,
+    /// Beginning of an array element: a value, or `]` (empty array).
+    ArrayValueOrClose,
+    /// Right after `{`: a `"` key or `}` (empty object).
+    ObjKeyOrClose,
+    /// After `,` in an object: a `"` key.
+    ObjKey,
+    /// After an object key string: `:`.
+    Colon,
+    /// After a completed value: consult the stack top for `,` / `]` / `}`.
+    AfterValue,
+}
+
+/// Numeric lexer sub-state (JSON number grammar).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NumSt {
+    LeadMinus,
+    Zero,
+    Int,
+    DotNeedDigit,
+    Frac,
+    ExpSign,
+    ExpNeedDigit,
+    Exp,
+}
+
+/// Token-level lexer state (spans multiple characters).
+#[derive(Debug, Clone, Copy)]
+enum Lex {
+    None,
+    Str { is_key: bool, escape: bool, uni: u8 },
+    Num(NumSt),
+    Lit { s: &'static str, pos: usize },
+}
+
+enum NumRes {
+    Ok,
+    Complete,
+    Invalid,
+}
+
+/// Incremental structural-JSON prefix validator.
+///
+/// `feed` returns `false` when a character makes the accumulated text no longer
+/// a prefix of any valid JSON document; otherwise the state advances and returns
+/// `true`. A mid-string / mid-number position is a valid prefix.
+#[derive(Debug, Clone)]
+struct JsonPrefixState {
+    stack: Vec<Container>,
+    expect: Expect,
+    lex: Lex,
+}
+
+impl JsonPrefixState {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            expect: Expect::TopValue,
+            lex: Lex::None,
+        }
+    }
+
+    fn is_ws(c: char) -> bool {
+        matches!(c, ' ' | '\t' | '\n' | '\r')
+    }
+
+    fn feed(&mut self, c: char) -> bool {
+        loop {
+            match self.lex {
+                Lex::Str { .. } => return self.feed_str(c),
+                Lex::Lit { .. } => return self.feed_lit(c),
+                Lex::Num(_) => match self.feed_num(c) {
+                    NumRes::Ok => return true,
+                    NumRes::Invalid => return false,
+                    NumRes::Complete => {
+                        // Number terminated by `c`; `c` is structural. Re-feed.
+                        self.lex = Lex::None;
+                        self.expect = Expect::AfterValue;
+                        continue;
+                    }
+                },
+                Lex::None => return self.feed_struct(c),
+            }
+        }
+    }
+
+    fn start_value(&mut self, c: char) -> bool {
+        match c {
+            '"' => {
+                self.lex = Lex::Str {
+                    is_key: false,
+                    escape: false,
+                    uni: 0,
+                };
+                true
+            }
+            '{' => {
+                self.stack.push(Container::Object);
+                self.expect = Expect::ObjKeyOrClose;
+                true
+            }
+            '[' => {
+                self.stack.push(Container::Array);
+                self.expect = Expect::ArrayValueOrClose;
+                true
+            }
+            '-' => {
+                self.lex = Lex::Num(NumSt::LeadMinus);
+                true
+            }
+            '0' => {
+                self.lex = Lex::Num(NumSt::Zero);
+                true
+            }
+            '1'..='9' => {
+                self.lex = Lex::Num(NumSt::Int);
+                true
+            }
+            't' => {
+                self.lex = Lex::Lit { s: "true", pos: 1 };
+                true
+            }
+            'f' => {
+                self.lex = Lex::Lit { s: "false", pos: 1 };
+                true
+            }
+            'n' => {
+                self.lex = Lex::Lit { s: "null", pos: 1 };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn feed_struct(&mut self, c: char) -> bool {
+        if Self::is_ws(c) {
+            return true;
+        }
+        match self.expect {
+            Expect::TopValue => match c {
+                '{' => {
+                    self.stack.push(Container::Object);
+                    self.expect = Expect::ObjKeyOrClose;
+                    true
+                }
+                '[' => {
+                    self.stack.push(Container::Array);
+                    self.expect = Expect::ArrayValueOrClose;
+                    true
+                }
+                _ => false,
+            },
+            Expect::Value => self.start_value(c),
+            Expect::ArrayValueOrClose => {
+                if c == ']' {
+                    self.stack.pop();
+                    self.expect = Expect::AfterValue;
+                    true
+                } else {
+                    self.start_value(c)
+                }
+            }
+            Expect::ObjKeyOrClose => match c {
+                '"' => {
+                    self.lex = Lex::Str {
+                        is_key: true,
+                        escape: false,
+                        uni: 0,
+                    };
+                    true
+                }
+                '}' => {
+                    self.stack.pop();
+                    self.expect = Expect::AfterValue;
+                    true
+                }
+                _ => false,
+            },
+            Expect::ObjKey => {
+                if c == '"' {
+                    self.lex = Lex::Str {
+                        is_key: true,
+                        escape: false,
+                        uni: 0,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            Expect::Colon => {
+                if c == ':' {
+                    self.expect = Expect::Value;
+                    true
+                } else {
+                    false
+                }
+            }
+            Expect::AfterValue => match self.stack.last().copied() {
+                Some(Container::Array) => match c {
+                    ',' => {
+                        self.expect = Expect::Value;
+                        true
+                    }
+                    ']' => {
+                        self.stack.pop();
+                        self.expect = Expect::AfterValue;
+                        true
+                    }
+                    _ => false,
+                },
+                Some(Container::Object) => match c {
+                    ',' => {
+                        self.expect = Expect::ObjKey;
+                        true
+                    }
+                    '}' => {
+                        self.stack.pop();
+                        self.expect = Expect::AfterValue;
+                        true
+                    }
+                    _ => false,
+                },
+                None => false, // top-level document complete: only whitespace
+            },
+        }
+    }
+
+    fn feed_str(&mut self, c: char) -> bool {
+        if let Lex::Str {
+            is_key,
+            escape,
+            uni,
+        } = self.lex
+        {
+            if uni > 0 {
+                if c.is_ascii_hexdigit() {
+                    self.lex = Lex::Str {
+                        is_key,
+                        escape: false,
+                        uni: uni - 1,
+                    };
+                    true
+                } else {
+                    false
+                }
+            } else if escape {
+                match c {
+                    '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
+                        self.lex = Lex::Str {
+                            is_key,
+                            escape: false,
+                            uni: 0,
+                        };
+                        true
+                    }
+                    'u' => {
+                        self.lex = Lex::Str {
+                            is_key,
+                            escape: false,
+                            uni: 4,
+                        };
+                        true
+                    }
+                    _ => false,
+                }
+            } else if c == '\\' {
+                self.lex = Lex::Str {
+                    is_key,
+                    escape: true,
+                    uni: 0,
+                };
+                true
+            } else if c == '"' {
+                self.lex = Lex::None;
+                self.expect = if is_key {
+                    Expect::Colon
+                } else {
+                    Expect::AfterValue
+                };
+                true
+            } else if (c as u32) < 0x20 {
+                false // raw control char in string is invalid
+            } else {
+                true
+            }
+        } else {
+            unreachable!()
+        }
+    }
+
+    fn feed_lit(&mut self, c: char) -> bool {
+        if let Lex::Lit { s, pos } = self.lex {
+            let bytes = s.as_bytes();
+            if pos < bytes.len() && bytes[pos] as char == c {
+                let np = pos + 1;
+                if np == bytes.len() {
+                    self.lex = Lex::None;
+                    self.expect = Expect::AfterValue;
+                } else {
+                    self.lex = Lex::Lit { s, pos: np };
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            unreachable!()
+        }
+    }
+
+    fn feed_num(&mut self, c: char) -> NumRes {
+        let st = if let Lex::Num(st) = self.lex {
+            st
+        } else {
+            unreachable!()
+        };
+        let set = |this: &mut Self, s: NumSt| {
+            this.lex = Lex::Num(s);
+            NumRes::Ok
+        };
+        match st {
+            NumSt::LeadMinus => match c {
+                '0' => set(self, NumSt::Zero),
+                '1'..='9' => set(self, NumSt::Int),
+                _ => NumRes::Invalid,
+            },
+            NumSt::Zero => match c {
+                '.' => set(self, NumSt::DotNeedDigit),
+                'e' | 'E' => set(self, NumSt::ExpSign),
+                '0'..='9' => NumRes::Invalid, // leading zero
+                _ => NumRes::Complete,
+            },
+            NumSt::Int => match c {
+                '0'..='9' => set(self, NumSt::Int),
+                '.' => set(self, NumSt::DotNeedDigit),
+                'e' | 'E' => set(self, NumSt::ExpSign),
+                _ => NumRes::Complete,
+            },
+            NumSt::DotNeedDigit => match c {
+                '0'..='9' => set(self, NumSt::Frac),
+                _ => NumRes::Invalid,
+            },
+            NumSt::Frac => match c {
+                '0'..='9' => set(self, NumSt::Frac),
+                'e' | 'E' => set(self, NumSt::ExpSign),
+                _ => NumRes::Complete,
+            },
+            NumSt::ExpSign => match c {
+                '+' | '-' => set(self, NumSt::ExpNeedDigit),
+                '0'..='9' => set(self, NumSt::Exp),
+                _ => NumRes::Invalid,
+            },
+            NumSt::ExpNeedDigit => match c {
+                '0'..='9' => set(self, NumSt::Exp),
+                _ => NumRes::Invalid,
+            },
+            NumSt::Exp => match c {
+                '0'..='9' => set(self, NumSt::Exp),
+                _ => NumRes::Complete,
+            },
+        }
+    }
+}
+
+// ===========================================================================
+// Regular expression grammar (Thompson NFA over chars)
+// ===========================================================================
+
+/// Regular expression grammar constraint.
+///
+/// Enforced for the supported subset (see module docs): the pattern is compiled
+/// to a Thompson NFA over chars, and the active state-set is advanced per
+/// accepted token. A token is masked when feeding its full string drives the
+/// NFA to the empty (dead) set. Patterns outside the subset fail to compile and
+/// fall back to permissive (advisory) behavior.
 #[derive(Debug, Clone)]
 pub struct RegexGrammar {
     /// The regex pattern
     pub pattern: String,
-    /// Compiled state machine (simplified)
-    state: RegexState,
+    /// Compiled NFA (`None` if the pattern is outside the supported subset).
+    nfa: Option<RegexNfa>,
+    /// Current epsilon-closed active state-set.
+    active: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct RegexState {
-    /// Current position in pattern matching
-    position: usize,
-    /// Whether we're in a character class
-    _in_class: bool,
-    /// Minimum remaining characters needed
-    _min_remaining: usize,
+#[derive(Debug, Clone)]
+struct RegexNfa {
+    states: Vec<NfaState>,
+    start: usize,
+}
+
+#[derive(Debug, Clone)]
+struct NfaState {
+    eps: Vec<usize>,
+    trans: Option<(CharMatcher, usize)>,
+}
+
+impl RegexNfa {
+    fn closure(&self, set: &[usize]) -> Vec<usize> {
+        let mut seen = vec![false; self.states.len()];
+        let mut stack: Vec<usize> = set.to_vec();
+        let mut out = Vec::new();
+        while let Some(s) = stack.pop() {
+            if seen[s] {
+                continue;
+            }
+            seen[s] = true;
+            out.push(s);
+            for &e in &self.states[s].eps {
+                if !seen[e] {
+                    stack.push(e);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn step(&self, set: &[usize], c: char) -> Vec<usize> {
+        let mut targets = Vec::new();
+        for &s in set {
+            if let Some((m, t)) = &self.states[s].trans
+                && m.matches(c)
+            {
+                targets.push(*t);
+            }
+        }
+        self.closure(&targets)
+    }
 }
 
 impl RegexGrammar {
     /// Create a new regex grammar
     pub fn new(pattern: impl Into<String>) -> Self {
         let pattern = pattern.into();
+        let nfa = compile_regex(&pattern);
+        let active = match &nfa {
+            Some(n) => n.closure(&[n.start]),
+            None => Vec::new(),
+        };
         Self {
             pattern,
-            state: RegexState::default(),
+            nfa,
+            active,
         }
     }
 
-    /// Check if a character is allowed at current position
+    /// Check if a character is allowed from the current state.
+    ///
+    /// Returns whether consuming `c` from the current active state-set leaves a
+    /// viable (non-empty) NFA state. For patterns outside the supported subset
+    /// (no compiled NFA) this is permissive and returns `true`.
     pub fn allows_char(&self, c: char) -> bool {
-        // Simplified regex matching - full implementation would compile to NFA/DFA
-        if self.state.position >= self.pattern.len() {
+        match &self.nfa {
+            None => true,
+            Some(n) => !n.step(&self.active, c).is_empty(),
+        }
+    }
+
+    /// Check whether the full token string can be consumed from the current
+    /// state without hitting a dead state.
+    fn token_viable(&self, token: &str) -> bool {
+        let n = match &self.nfa {
+            Some(n) => n,
+            None => return true, // permissive fallback
+        };
+        let mut cur = self.active.clone();
+        if cur.is_empty() {
             return false;
         }
-
-        let pattern_chars: Vec<char> = self.pattern.chars().collect();
-        let current = pattern_chars.get(self.state.position);
-
-        match current {
-            Some('.') => true, // Dot matches any character
-            Some('\\') => {
-                // Escape sequence
-                if let Some(&next) = pattern_chars.get(self.state.position + 1) {
-                    match next {
-                        'd' => c.is_ascii_digit(),
-                        'w' => c.is_alphanumeric() || c == '_',
-                        's' => c.is_whitespace(),
-                        _ => c == next,
-                    }
-                } else {
-                    false
-                }
+        for c in token.chars() {
+            cur = n.step(&cur, c);
+            if cur.is_empty() {
+                return false;
             }
-            Some('[') => {
-                // Character class - simplified
-                true
-            }
-            Some(&pc) if pc == c => true,
-            Some('*') | Some('+') | Some('?') => true, // Quantifiers
-            _ => false,
         }
+        true
     }
 
     /// Advance state after accepting a character
-    pub fn advance(&mut self, _c: char) {
-        self.state.position += 1;
+    pub fn advance(&mut self, c: char) {
+        if let Some(n) = &self.nfa {
+            self.active = n.step(&self.active, c);
+        }
     }
 
     /// Reset to initial state
     pub fn reset(&mut self) {
-        self.state = RegexState::default();
+        self.active = match &self.nfa {
+            Some(n) => n.closure(&[n.start]),
+            None => Vec::new(),
+        };
     }
 }
 
-/// GBNF (GGML BNF) grammar constraint
+/// Regex AST for the supported subset.
+enum Ast {
+    Empty,
+    Ch(CharMatcher),
+    Concat(Vec<Ast>),
+    Alt(Vec<Ast>),
+    Star(Box<Ast>),
+    Plus(Box<Ast>),
+    Quest(Box<Ast>),
+}
+
+/// Recursive-descent parser over the pattern characters.
+struct RegexParser {
+    chars: Vec<char>,
+    i: usize,
+}
+
+impl RegexParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.i).copied()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let c = self.chars.get(self.i).copied();
+        if c.is_some() {
+            self.i += 1;
+        }
+        c
+    }
+
+    fn alt(&mut self) -> Option<Ast> {
+        let mut v = vec![self.concat()?];
+        while self.peek() == Some('|') {
+            self.i += 1;
+            v.push(self.concat()?);
+        }
+        Some(if v.len() == 1 {
+            v.pop().unwrap()
+        } else {
+            Ast::Alt(v)
+        })
+    }
+
+    fn concat(&mut self) -> Option<Ast> {
+        let mut v = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            v.push(self.repeat()?);
+        }
+        Some(if v.is_empty() {
+            Ast::Empty
+        } else if v.len() == 1 {
+            v.pop().unwrap()
+        } else {
+            Ast::Concat(v)
+        })
+    }
+
+    fn repeat(&mut self) -> Option<Ast> {
+        let a = self.atom()?;
+        match self.peek() {
+            Some('*') => {
+                self.i += 1;
+                Some(Ast::Star(Box::new(a)))
+            }
+            Some('+') => {
+                self.i += 1;
+                Some(Ast::Plus(Box::new(a)))
+            }
+            Some('?') => {
+                self.i += 1;
+                Some(Ast::Quest(Box::new(a)))
+            }
+            _ => Some(a),
+        }
+    }
+
+    fn atom(&mut self) -> Option<Ast> {
+        let c = self.peek()?;
+        match c {
+            '(' => {
+                self.i += 1;
+                let a = self.alt()?;
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.i += 1;
+                Some(a)
+            }
+            '[' => self.class(),
+            '.' => {
+                self.i += 1;
+                Some(Ast::Ch(CharMatcher::Any))
+            }
+            '\\' => {
+                self.i += 1;
+                let e = self.next_char()?;
+                Some(Ast::Ch(escape_matcher(e)))
+            }
+            // A dangling quantifier or closing/alternation metachar with no atom
+            // is a parse error.
+            '*' | '+' | '?' | ')' | '|' => None,
+            _ => {
+                self.i += 1;
+                Some(Ast::Ch(CharMatcher::Literal(c)))
+            }
+        }
+    }
+
+    fn class(&mut self) -> Option<Ast> {
+        self.i += 1; // consume '['
+        let mut negated = false;
+        if self.peek() == Some('^') {
+            negated = true;
+            self.i += 1;
+        }
+        let mut items = Vec::new();
+        loop {
+            let c = self.peek()?;
+            if c == ']' {
+                self.i += 1;
+                break;
+            }
+            if c == '\\' {
+                self.i += 1;
+                let e = self.next_char()?;
+                match e {
+                    'd' => items.push(ClassItem::Digit),
+                    'w' => items.push(ClassItem::Word),
+                    's' => items.push(ClassItem::Space),
+                    other => items.push(ClassItem::Char(other)),
+                }
+                continue;
+            }
+            self.i += 1;
+            // Range `a-z` when a `-` follows and it isn't the closing `]`.
+            if self.peek() == Some('-')
+                && self.chars.get(self.i + 1).copied() != Some(']')
+                && self.i + 1 < self.chars.len()
+            {
+                self.i += 1; // consume '-'
+                let hi = self.next_char()?;
+                items.push(ClassItem::Range(c, hi));
+                continue;
+            }
+            items.push(ClassItem::Char(c));
+        }
+        if items.is_empty() {
+            return None;
+        }
+        Some(Ast::Ch(CharMatcher::Class(CharClass { negated, items })))
+    }
+}
+
+fn escape_matcher(e: char) -> CharMatcher {
+    match e {
+        'd' => CharMatcher::Digit,
+        'D' => CharMatcher::NotDigit,
+        'w' => CharMatcher::Word,
+        'W' => CharMatcher::NotWord,
+        's' => CharMatcher::Space,
+        'S' => CharMatcher::NotSpace,
+        other => CharMatcher::Literal(other),
+    }
+}
+
+fn compile_regex(pattern: &str) -> Option<RegexNfa> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut p = RegexParser { chars, i: 0 };
+    let ast = p.alt()?;
+    if p.i != p.chars.len() {
+        return None; // trailing unparsed input
+    }
+    let mut states: Vec<NfaState> = Vec::new();
+    let (start, _accept) = build_nfa(&ast, &mut states);
+    Some(RegexNfa { states, start })
+}
+
+fn new_state(states: &mut Vec<NfaState>) -> usize {
+    states.push(NfaState {
+        eps: Vec::new(),
+        trans: None,
+    });
+    states.len() - 1
+}
+
+/// Thompson construction: returns `(start, accept)` for the fragment.
+fn build_nfa(ast: &Ast, states: &mut Vec<NfaState>) -> (usize, usize) {
+    match ast {
+        Ast::Empty => {
+            let s = new_state(states);
+            let a = new_state(states);
+            states[s].eps.push(a);
+            (s, a)
+        }
+        Ast::Ch(m) => {
+            let s = new_state(states);
+            let a = new_state(states);
+            states[s].trans = Some((m.clone(), a));
+            (s, a)
+        }
+        Ast::Concat(v) => {
+            if v.is_empty() {
+                return build_nfa(&Ast::Empty, states);
+            }
+            let (start, mut acc) = build_nfa(&v[0], states);
+            for child in &v[1..] {
+                let (cs, ca) = build_nfa(child, states);
+                states[acc].eps.push(cs);
+                acc = ca;
+            }
+            (start, acc)
+        }
+        Ast::Alt(v) => {
+            let s = new_state(states);
+            let a = new_state(states);
+            for child in v {
+                let (cs, ca) = build_nfa(child, states);
+                states[s].eps.push(cs);
+                states[ca].eps.push(a);
+            }
+            (s, a)
+        }
+        Ast::Star(f) => {
+            let s = new_state(states);
+            let a = new_state(states);
+            let (fs, fa) = build_nfa(f, states);
+            states[s].eps.push(fs);
+            states[s].eps.push(a);
+            states[fa].eps.push(fs);
+            states[fa].eps.push(a);
+            (s, a)
+        }
+        Ast::Plus(f) => {
+            let s = new_state(states);
+            let a = new_state(states);
+            let (fs, fa) = build_nfa(f, states);
+            states[s].eps.push(fs);
+            states[fa].eps.push(fs);
+            states[fa].eps.push(a);
+            (s, a)
+        }
+        Ast::Quest(f) => {
+            let s = new_state(states);
+            let a = new_state(states);
+            let (fs, fa) = build_nfa(f, states);
+            states[s].eps.push(fs);
+            states[s].eps.push(a);
+            states[fa].eps.push(a);
+            (s, a)
+        }
+    }
+}
+
+// ===========================================================================
+// GBNF grammar (stack-based CFG matcher)
+// ===========================================================================
+
+/// GBNF (GGML BNF) grammar constraint.
+///
+/// Enforced via a stack-based CFG matcher over a normalized form of the rule
+/// AST (see module docs). `parse` builds the rule tree; `allowed_chars` and
+/// token filtering derive continuations from the current partial-parse stacks.
+/// A grammar that references an undefined rule falls back to permissive
+/// behavior.
 #[derive(Debug, Clone)]
 pub struct GbnfGrammar {
     /// Grammar rules
@@ -147,6 +958,8 @@ pub struct GbnfGrammar {
     pub root: String,
     /// Current parse state
     state: GbnfState,
+    /// Normalized grammar for enforcement (`None` if not fully buildable).
+    norm: Option<NormGrammar>,
 }
 
 /// A single GBNF rule
@@ -184,19 +997,229 @@ pub enum GbnfElement {
     OneOrMore(Box<GbnfElement>),
 }
 
+/// A parse-stack frame: `(rule_index, alt_index, symbol_index)`.
+type Frame = (usize, usize, usize);
+
 #[derive(Debug, Clone, Default)]
 struct GbnfState {
-    /// Stack of rule states
-    _stack: Vec<(String, usize, usize)>, // (rule_name, alt_idx, elem_idx)
+    /// Set of active partial-parse stacks.
+    stacks: Vec<Vec<Frame>>,
+}
+
+/// A normalized symbol: either a one-char terminal or a nonterminal reference.
+#[derive(Debug, Clone)]
+enum NSym {
+    Term(CharMatcher),
+    Rule(usize),
+}
+
+/// Normalized, index-based grammar: `rules[r]` is a list of alternatives, each a
+/// sequence of [`NSym`]. Literals are expanded to per-char terminals and
+/// `?`/`*`/`+` are desugared to synthetic recursive rules.
+#[derive(Debug, Clone)]
+struct NormGrammar {
+    rules: Vec<Vec<Vec<NSym>>>,
+    root: usize,
+}
+
+impl NormGrammar {
+    fn initial_stacks(&self) -> Vec<Vec<Frame>> {
+        (0..self.rules[self.root].len())
+            .map(|a| vec![(self.root, a, 0)])
+            .collect()
+    }
+
+    /// Compute the set of shift options (a terminal matcher plus the stack that
+    /// results from consuming one matching char) reachable from `stacks` by
+    /// expanding nonterminals/alternatives, and whether any stack can complete.
+    fn shifts(&self, stacks: &[Vec<Frame>]) -> Vec<(CharMatcher, Vec<Frame>)> {
+        let mut work: Vec<Vec<Frame>> = stacks.to_vec();
+        let mut seen: HashSet<Vec<Frame>> = HashSet::new();
+        let mut shifts: Vec<(CharMatcher, Vec<Frame>)> = Vec::new();
+        let mut guard = 0usize;
+
+        while let Some(stack) = work.pop() {
+            if !seen.insert(stack.clone()) {
+                continue;
+            }
+            guard += 1;
+            if guard > 200_000 {
+                break; // pathological grammar: stop expanding (conservative)
+            }
+            match stack.last().copied() {
+                None => {
+                    // Empty stack => this derivation can complete. No shift.
+                }
+                Some((r, a, i)) => {
+                    let alt = &self.rules[r][a];
+                    if i >= alt.len() {
+                        // Alternative finished: pop and advance the parent frame.
+                        let mut s = stack.clone();
+                        s.pop();
+                        if let Some(top) = s.last_mut() {
+                            top.2 += 1;
+                        }
+                        work.push(s);
+                    } else {
+                        match &alt[i] {
+                            NSym::Term(m) => {
+                                let mut s = stack.clone();
+                                s.last_mut().unwrap().2 += 1;
+                                shifts.push((m.clone(), s));
+                            }
+                            NSym::Rule(rn) => {
+                                for an in 0..self.rules[*rn].len() {
+                                    let mut s = stack.clone();
+                                    s.push((*rn, an, 0));
+                                    work.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        shifts
+    }
+
+    /// Advance the stack-set by consuming one character.
+    fn step(&self, stacks: &[Vec<Frame>], c: char) -> Vec<Vec<Frame>> {
+        let mut next: Vec<Vec<Frame>> = Vec::new();
+        for (m, s) in self.shifts(stacks) {
+            if m.matches(c) && !next.contains(&s) {
+                next.push(s);
+            }
+        }
+        next
+    }
+
+    fn token_viable(&self, stacks: &[Vec<Frame>], token: &str) -> bool {
+        let mut cur = stacks.to_vec();
+        if cur.is_empty() {
+            return false;
+        }
+        for c in token.chars() {
+            cur = self.step(&cur, c);
+            if cur.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Builds a [`NormGrammar`] from the parsed rule AST.
+struct NormBuilder {
+    names: HashMap<String, usize>,
+    rules: Vec<Vec<Vec<NSym>>>,
+    ok: bool,
+}
+
+impl NormBuilder {
+    fn new_rule(&mut self) -> usize {
+        self.rules.push(Vec::new());
+        self.rules.len() - 1
+    }
+
+    fn convert_alt(&mut self, alt: &GbnfAlternative) -> Vec<NSym> {
+        let mut out = Vec::new();
+        for e in &alt.elements {
+            out.extend(self.convert_elem(e));
+        }
+        out
+    }
+
+    fn convert_elem(&mut self, e: &GbnfElement) -> Vec<NSym> {
+        match e {
+            GbnfElement::Literal(s) => s
+                .chars()
+                .map(|c| NSym::Term(CharMatcher::Literal(c)))
+                .collect(),
+            GbnfElement::RuleRef(name) => match self.names.get(name) {
+                Some(&idx) => vec![NSym::Rule(idx)],
+                None => {
+                    self.ok = false;
+                    Vec::new()
+                }
+            },
+            GbnfElement::CharRange(a, b) => vec![NSym::Term(CharMatcher::Class(CharClass {
+                negated: false,
+                items: vec![ClassItem::Range(*a, *b)],
+            }))],
+            GbnfElement::CharClass(chars) => vec![NSym::Term(CharMatcher::Class(CharClass {
+                negated: false,
+                items: chars.iter().map(|&c| ClassItem::Char(c)).collect(),
+            }))],
+            GbnfElement::Optional(inner) => {
+                let syn = self.new_rule();
+                let is = self.convert_elem(inner);
+                self.rules[syn] = vec![is, Vec::new()];
+                vec![NSym::Rule(syn)]
+            }
+            GbnfElement::ZeroOrMore(inner) => {
+                let syn = self.new_rule();
+                let is = self.convert_elem(inner);
+                let mut a0 = is;
+                a0.push(NSym::Rule(syn));
+                self.rules[syn] = vec![a0, Vec::new()];
+                vec![NSym::Rule(syn)]
+            }
+            GbnfElement::OneOrMore(inner) => {
+                let syn = self.new_rule();
+                let is = self.convert_elem(inner);
+                let mut a0 = is.clone();
+                a0.push(NSym::Rule(syn));
+                // syn ::= <inner> syn | <inner>   (one or more)
+                self.rules[syn] = vec![a0, is];
+                vec![NSym::Rule(syn)]
+            }
+        }
+    }
+}
+
+fn build_norm(rules: &[GbnfRule], root: &str) -> Option<NormGrammar> {
+    let mut names = HashMap::new();
+    for (i, r) in rules.iter().enumerate() {
+        names.insert(r.name.clone(), i);
+    }
+    let root_idx = *names.get(root)?;
+
+    let mut builder = NormBuilder {
+        names,
+        rules: vec![Vec::new(); rules.len()],
+        ok: true,
+    };
+    for (i, r) in rules.iter().enumerate() {
+        let alts: Vec<Vec<NSym>> = r
+            .alternatives
+            .iter()
+            .map(|a| builder.convert_alt(a))
+            .collect();
+        builder.rules[i] = alts;
+    }
+    if !builder.ok {
+        return None;
+    }
+    Some(NormGrammar {
+        rules: builder.rules,
+        root: root_idx,
+    })
 }
 
 impl GbnfGrammar {
     /// Create a new GBNF grammar
     pub fn new(rules: Vec<GbnfRule>, root: impl Into<String>) -> Self {
+        let root = root.into();
+        let norm = build_norm(&rules, &root);
+        let stacks = norm
+            .as_ref()
+            .map(|n| n.initial_stacks())
+            .unwrap_or_default();
         Self {
             rules,
-            root: root.into(),
-            state: GbnfState::default(),
+            root,
+            state: GbnfState { stacks },
+            norm,
         }
     }
 
@@ -308,24 +1331,62 @@ impl GbnfGrammar {
         Ok(elements)
     }
 
-    /// Get allowed next characters based on current state
+    /// Get the set of characters that can legally continue from the current
+    /// state.
+    ///
+    /// Derived from the current partial-parse stacks by expanding
+    /// nonterminals/alternatives; enumerated over printable ASCII plus common
+    /// whitespace. For a grammar that isn't fully buildable (undefined rule
+    /// reference) this is permissive and returns all printable ASCII.
     pub fn allowed_chars(&self) -> HashSet<char> {
-        // Simplified - return common characters
-        let mut allowed = HashSet::new();
-
-        // Add basic ASCII printable characters
-        for c in ' '..='~' {
-            allowed.insert(c);
+        let mut out = HashSet::new();
+        match &self.norm {
+            None => {
+                for c in ' '..='~' {
+                    out.insert(c);
+                }
+            }
+            Some(n) => {
+                let shifts = n.shifts(&self.state.stacks);
+                let candidates = ('\t'..='\r').chain(' '..='~');
+                for c in candidates {
+                    if shifts.iter().any(|(m, _)| m.matches(c)) {
+                        out.insert(c);
+                    }
+                }
+            }
         }
+        out
+    }
 
-        allowed
+    /// Whether the full token string can be derived from the current state.
+    fn token_viable(&self, token: &str) -> bool {
+        match &self.norm {
+            None => true, // permissive fallback
+            Some(n) => n.token_viable(&self.state.stacks, token),
+        }
+    }
+
+    /// Advance the parse-stack set by one character.
+    pub fn step_char(&mut self, c: char) {
+        if let Some(n) = &self.norm {
+            self.state.stacks = n.step(&self.state.stacks, c);
+        }
     }
 
     /// Reset to initial state
     pub fn reset(&mut self) {
-        self.state = GbnfState::default();
+        self.state.stacks = self
+            .norm
+            .as_ref()
+            .map(|n| n.initial_stacks())
+            .unwrap_or_default();
     }
 }
+
+// ===========================================================================
+// Grammar-aware token filter
+// ===========================================================================
 
 /// Grammar-aware token filter
 #[derive(Debug)]
@@ -336,6 +1397,13 @@ pub struct GrammarSampler {
     generated: String,
     /// Token vocabulary for filtering
     vocab: Vec<String>,
+    /// Incremental bracket depth of `generated` (`{`/`[` minus `}`/`]`).
+    ///
+    /// Maintained across `record_token`/`reset` for cheap balance inspection.
+    /// Invariant: always equals the bracket delta of `generated`.
+    json_depth: i32,
+    /// Structural-JSON validator state advanced across `record_token`/`reset`.
+    json_state: JsonPrefixState,
 }
 
 impl GrammarSampler {
@@ -345,7 +1413,22 @@ impl GrammarSampler {
             grammar,
             generated: String::new(),
             vocab,
+            json_depth: 0,
+            json_state: JsonPrefixState::new(),
         }
+    }
+
+    /// Net bracket delta of a string: `{`/`[` count minus `}`/`]` count.
+    fn bracket_delta(s: &str) -> i32 {
+        let mut d = 0;
+        for c in s.chars() {
+            match c {
+                '{' | '[' => d += 1,
+                '}' | ']' => d -= 1,
+                _ => {}
+            }
+        }
+        d
     }
 
     /// Get mask of allowed tokens (true = allowed, false = blocked)
@@ -357,19 +1440,15 @@ impl GrammarSampler {
                 // No filtering
             }
             Grammar::Json(_) => {
-                // Filter tokens based on JSON validity
                 self.filter_json_tokens(&mut mask);
             }
             Grammar::Regex(regex) => {
-                // Filter based on regex
                 self.filter_regex_tokens(&mut mask, regex);
             }
             Grammar::Gbnf(gbnf) => {
-                // Filter based on GBNF grammar
                 self.filter_gbnf_tokens(&mut mask, gbnf);
             }
             Grammar::Choice(choices) => {
-                // Only allow tokens that could lead to one of the choices
                 self.filter_choice_tokens(&mut mask, choices);
             }
         }
@@ -378,52 +1457,28 @@ impl GrammarSampler {
     }
 
     fn filter_json_tokens(&self, mask: &mut [bool]) {
-        let current = &self.generated;
-        let depth = current.chars().filter(|&c| c == '{' || c == '[').count() as i32
-            - current.chars().filter(|&c| c == '}' || c == ']').count() as i32;
-
         for (i, token) in self.vocab.iter().enumerate() {
-            let would_be = format!("{}{}", current, token);
-
-            // Basic JSON validity checks
-            let valid = if current.is_empty() {
-                // Must start with { or [
-                token.trim_start().starts_with('{')
-                    || token.trim_start().starts_with('[')
-                    || token.trim().is_empty()
-            } else if depth <= 0 && !current.trim().is_empty() {
-                // Already closed, don't allow more content
-                token.trim().is_empty()
-            } else {
-                // Check for balanced brackets
-                let new_depth = would_be.chars().filter(|&c| c == '{' || c == '[').count() as i32
-                    - would_be.chars().filter(|&c| c == '}' || c == ']').count() as i32;
-                new_depth >= 0
-            };
-
-            mask[i] = valid;
+            let mut st = self.json_state.clone();
+            let mut ok = true;
+            for c in token.chars() {
+                if !st.feed(c) {
+                    ok = false;
+                    break;
+                }
+            }
+            mask[i] = ok;
         }
     }
 
     fn filter_regex_tokens(&self, mask: &mut [bool], regex: &RegexGrammar) {
         for (i, token) in self.vocab.iter().enumerate() {
-            let mut allowed = true;
-            for c in token.chars() {
-                if !regex.allows_char(c) {
-                    allowed = false;
-                    break;
-                }
-            }
-            mask[i] = allowed;
+            mask[i] = regex.token_viable(token);
         }
     }
 
     fn filter_gbnf_tokens(&self, mask: &mut [bool], gbnf: &GbnfGrammar) {
-        let allowed_chars = gbnf.allowed_chars();
-
         for (i, token) in self.vocab.iter().enumerate() {
-            let all_allowed = token.chars().all(|c| allowed_chars.contains(&c));
-            mask[i] = all_allowed;
+            mask[i] = gbnf.token_viable(token);
         }
     }
 
@@ -454,11 +1509,37 @@ impl GrammarSampler {
     /// Record a generated token
     pub fn record_token(&mut self, token: &str) {
         self.generated.push_str(token);
+        // Keep the cached JSON bracket depth in sync with `generated`.
+        self.json_depth += Self::bracket_delta(token);
+
+        // Advance the structural-JSON validator only when JSON-constrained.
+        if matches!(self.grammar, Grammar::Json(_)) {
+            for c in token.chars() {
+                let _ = self.json_state.feed(c);
+            }
+        }
+
+        // Advance regex / GBNF match state.
+        match &mut self.grammar {
+            Grammar::Regex(r) => {
+                for c in token.chars() {
+                    r.advance(c);
+                }
+            }
+            Grammar::Gbnf(g) => {
+                for c in token.chars() {
+                    g.step_char(c);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Reset the sampler state
     pub fn reset(&mut self) {
         self.generated.clear();
+        self.json_depth = 0;
+        self.json_state = JsonPrefixState::new();
         match &mut self.grammar {
             Grammar::Regex(r) => r.reset(),
             Grammar::Gbnf(g) => g.reset(),
@@ -528,5 +1609,235 @@ mod tests {
         assert!(mask[0]); // "y" could lead to "yes"
         assert!(mask[1]); // "n" could lead to "no"
         assert!(!mask[2]); // "x" can't lead to either
+    }
+
+    /// F1 — Regex enforcement. For `\d+`, digit tokens (single and multi-char)
+    /// are allowed and any token containing a non-digit is masked. After
+    /// consuming a digit the state still accepts digits and still masks alpha.
+    #[test]
+    fn test_regex_enforcement_digits() {
+        let vocab = vec![
+            "5".to_string(),
+            "7".to_string(),
+            "a".to_string(),
+            "55".to_string(),
+            "5a".to_string(),
+        ];
+        let grammar = Grammar::Regex(RegexGrammar::new(r"\d+"));
+        let mut sampler = GrammarSampler::new(grammar, vocab);
+
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]); // "5"
+        assert!(mask[1]); // "7"
+        assert!(!mask[2]); // "a" — disallowed token masked out
+        assert!(mask[3]); // "55" — whole multi-char token consumable
+        assert!(!mask[4]); // "5a" — 'a' drives NFA dead, masked
+
+        // Advance by a digit; state must still accept digits and mask alpha.
+        sampler.record_token("5");
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]); // digit still allowed
+        assert!(mask[3]); // "55" still allowed
+        assert!(!mask[2]); // alpha still masked
+    }
+
+    /// F1 — alternation is honored: `cat|dog` masks a token that can't begin
+    /// either branch.
+    #[test]
+    fn test_regex_enforcement_alternation() {
+        let vocab = vec!["c".to_string(), "d".to_string(), "x".to_string()];
+        let grammar = Grammar::Regex(RegexGrammar::new("cat|dog"));
+        let sampler = GrammarSampler::new(grammar, vocab);
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]); // 'c' -> "cat"
+        assert!(mask[1]); // 'd' -> "dog"
+        assert!(!mask[2]); // 'x' -> neither, masked
+    }
+
+    /// F2 — GBNF enforcement. `root ::= "a" "b" "c"` allows only "a" first,
+    /// then "b", then "c", masking everything else at each step.
+    #[test]
+    fn test_gbnf_enforcement_sequence() {
+        let grammar = GbnfGrammar::parse(r#"root ::= "a" "b" "c""#).unwrap();
+        let vocab = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "x".to_string(),
+        ];
+        let mut sampler = GrammarSampler::new(Grammar::Gbnf(grammar), vocab);
+
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]); // only "a" allowed first
+        assert!(!mask[1]);
+        assert!(!mask[2]);
+        assert!(!mask[3]);
+
+        sampler.record_token("a");
+        let mask = sampler.get_token_mask();
+        assert!(!mask[0]);
+        assert!(mask[1]); // now only "b"
+        assert!(!mask[2]);
+        assert!(!mask[3]);
+
+        sampler.record_token("b");
+        let mask = sampler.get_token_mask();
+        assert!(!mask[0]);
+        assert!(!mask[1]);
+        assert!(mask[2]); // now only "c"
+        assert!(!mask[3]);
+    }
+
+    /// F2 — GBNF with a nonterminal + repetition: `root ::= "[" digit "]"`,
+    /// `digit ::= [0-9]+`. After "[" only a digit is allowed (not "]"), and a
+    /// bare letter is masked.
+    #[test]
+    fn test_gbnf_enforcement_nonterminal() {
+        let src = "root ::= \"[\" digit \"]\"\ndigit ::= [0-9]";
+        let grammar = GbnfGrammar::parse(src).unwrap();
+        let vocab = vec![
+            "[".to_string(),
+            "]".to_string(),
+            "5".to_string(),
+            "a".to_string(),
+        ];
+        let mut sampler = GrammarSampler::new(Grammar::Gbnf(grammar), vocab);
+
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]); // "[" first
+        assert!(!mask[2]);
+
+        sampler.record_token("[");
+        let mask = sampler.get_token_mask();
+        assert!(mask[2]); // digit allowed
+        assert!(!mask[1]); // "]" not allowed yet (digit required)
+        assert!(!mask[3]); // letter masked
+
+        sampler.record_token("5");
+        let mask = sampler.get_token_mask();
+        assert!(mask[1]); // now "]" closes
+        assert!(!mask[2]);
+    }
+
+    /// F3 — JSON structural enforcement. After `{`, the next allowed token must
+    /// start a string key or be `}`; a bare identifier or a nested `{` (where a
+    /// key is required) is masked.
+    #[test]
+    fn test_json_structural_after_open_brace() {
+        let vocab = vec![
+            "\"".to_string(),      // start of a key string
+            "}".to_string(),       // close empty object
+            "abc".to_string(),     // bare identifier (invalid key)
+            "{".to_string(),       // nested object where a key is required
+            "\"key\"".to_string(), // full quoted key
+        ];
+        let grammar = Grammar::Json(JsonGrammar::any());
+        let mut sampler = GrammarSampler::new(grammar, vocab);
+
+        sampler.record_token("{");
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]); // '"' begins a key
+        assert!(mask[1]); // '}' closes the object
+        assert!(!mask[2]); // bare identifier masked
+        assert!(!mask[3]); // '{' where a key is required, masked
+        assert!(mask[4]); // full "key" token accepted
+    }
+
+    /// F3 — a value where a key is expected is masked; after a key + colon, a
+    /// value is required (not another key/colon).
+    #[test]
+    fn test_json_structural_key_colon_value() {
+        let vocab = vec![
+            "\"k\"".to_string(),
+            ":".to_string(),
+            "123".to_string(),
+            ",".to_string(),
+        ];
+        let grammar = Grammar::Json(JsonGrammar::any());
+        let mut sampler = GrammarSampler::new(grammar, vocab);
+
+        sampler.record_token("{");
+        // Expect a key: ':' , number, and ',' are all structurally invalid here.
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]); // "k" key
+        assert!(!mask[1]); // ':' not allowed as key
+        assert!(!mask[2]); // number not allowed as key
+        assert!(!mask[3]); // ',' not allowed as key
+
+        sampler.record_token("\"k\"");
+        let mask = sampler.get_token_mask();
+        assert!(mask[1]); // now ':' expected
+        assert!(!mask[2]); // value not yet (colon first)
+
+        sampler.record_token(":");
+        let mask = sampler.get_token_mask();
+        assert!(mask[2]); // now a value is required
+        assert!(!mask[1]); // another ':' invalid
+    }
+
+    /// F4: the incrementally-maintained `json_depth` must stay in sync with a
+    /// from-scratch bracket count of `generated`, and structural JSON masking
+    /// must reject invalid continuations.
+    #[test]
+    fn test_json_incremental_depth_matches_rescan() {
+        let vocab = vec![
+            "{".to_string(),
+            "}".to_string(),
+            "\"a\"".to_string(),
+            "  ".to_string(),
+        ];
+        let grammar = Grammar::Json(JsonGrammar::any());
+        let mut sampler = GrammarSampler::new(grammar, vocab);
+
+        // Helper: recompute depth the old (rescan) way for the invariant check.
+        let rescan = |s: &str| -> i32 {
+            s.chars().filter(|&c| c == '{' || c == '[').count() as i32
+                - s.chars().filter(|&c| c == '}' || c == ']').count() as i32
+        };
+
+        // Empty: only an opener (or blank) may start a JSON document.
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]); // "{"
+        assert!(!mask[1]); // "}" cannot start
+        assert!(!mask[2]); // a bare string is not allowed as the top-level start here
+        assert_eq!(sampler.json_depth, 0);
+
+        // After "{": a key or the closing "}" is allowed, but NOT another "{"
+        // (structural JSON requires a string key before a value).
+        sampler.record_token("{");
+        assert_eq!(sampler.json_depth, rescan(&sampler.generated));
+        let mask = sampler.get_token_mask();
+        assert!(!mask[0]); // nested "{" is invalid where a key is required
+        assert!(mask[1]); // "}" -> closes the object
+        assert!(mask[2]); // "\"a\"" -> a key string
+
+        // Close it: "{}" -> top-level document complete -> further content blocked.
+        sampler.record_token("}");
+        assert_eq!(sampler.json_depth, 0);
+        assert_eq!(sampler.json_depth, rescan(&sampler.generated));
+        let mask = sampler.get_token_mask();
+        assert!(!mask[0]); // no more openers after closure
+        assert!(!mask[2]); // no more content
+        assert!(mask[3]); // trailing whitespace still allowed
+
+        // reset() clears generated text, cached depth, and structural state.
+        sampler.reset();
+        assert_eq!(sampler.json_depth, 0);
+        assert!(sampler.generated.is_empty());
+    }
+
+    /// F4: a token that would push bracket depth negative (an unmatched closer
+    /// after the document is already complete) is masked out.
+    #[test]
+    fn test_json_unbalanced_closer_blocked() {
+        let vocab = vec!["}".to_string()];
+        let grammar = Grammar::Json(JsonGrammar::any());
+        let mut sampler = GrammarSampler::new(grammar, vocab);
+
+        sampler.record_token("{"); // depth 1
+        sampler.record_token("}"); // depth 0, generated = "{}"
+        let mask = sampler.get_token_mask();
+        // Document already complete => an extra "}" is disallowed.
+        assert!(!mask[0]);
     }
 }

@@ -112,7 +112,10 @@ impl TextChunker {
         }
     }
 
-    /// Set the overlap between chunks
+    /// Set the overlap between consecutive chunks, measured in **characters**
+    /// (the same unit as `chunk_size`). The chunker splits on the separator and
+    /// advances by whole words, so the character overlap is converted to an
+    /// approximate word count using the current chunk's average word length.
     pub fn with_overlap(mut self, overlap: usize) -> Self {
         self.chunk_overlap = overlap;
         self
@@ -150,8 +153,16 @@ impl TextChunker {
             if !chunk_words.is_empty() {
                 chunks.push(chunk_words.join(&self.separator));
 
-                // Move forward, accounting for overlap
-                let advance = chunk_words.len().saturating_sub(self.chunk_overlap / 10);
+                // Move forward, accounting for overlap. `chunk_overlap` is a
+                // character count; convert it to a word count using this
+                // chunk's average word length (char_count / word count) so the
+                // overlap honours the unit callers pass in.
+                let overlap_words = if char_count > 0 {
+                    (self.chunk_overlap * chunk_words.len()) / char_count
+                } else {
+                    0
+                };
+                let advance = chunk_words.len().saturating_sub(overlap_words);
                 i += advance.max(1);
             } else {
                 i += 1;

@@ -569,7 +569,8 @@ impl GpuOnlyInference {
             .find_map(|l| l.moe())
             .map(|m| {
                 m.experts
-                    .first()
+                    .as_resident()
+                    .and_then(|v| v.first())
                     .map(|e| e.gate_proj.shape()[1])
                     .unwrap_or(512)
             })
@@ -1112,6 +1113,11 @@ impl GpuOnlyInference {
                 }
                 FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
                 FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
+                FfnLayer::DeepSeekMoe(_) => {
+                    return Err(BackendError::OperationFailed(
+                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the CUDA GPU backend; use the CPU backend for this model".into(),
+                    ));
+                }
                 FfnLayer::Identity => unreachable!(),
             }
 
@@ -1225,6 +1231,11 @@ impl GpuOnlyInference {
             }
             FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
             FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
+            FfnLayer::DeepSeekMoe(_) => {
+                return Err(BackendError::OperationFailed(
+                    "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the CUDA GPU backend; use the CPU backend for this model".into(),
+                ));
+            }
             FfnLayer::Identity => unreachable!(),
         }
 
@@ -2296,7 +2307,15 @@ impl GpuOnlyInference {
         // 3. For each selected expert: upload weights, compute on GPU, accumulate
         for (sel_idx, &expert_idx) in top_indices.iter().enumerate() {
             let weight = routing_weights[sel_idx];
-            let expert = &moe.experts[expert_idx];
+            let residents = moe.experts.as_resident().ok_or_else(|| {
+                BackendError::OperationFailed(
+                    "CUDA MoE path requires resident experts (GPU streaming is only \
+                     supported for DeepSeek/MLA-family models; drop --streaming or the \
+                     GPU flag for this architecture, or use CPU)"
+                        .into(),
+                )
+            })?;
+            let expert = &residents[expert_idx];
 
             // Upload expert weights to GPU scratch store (transposed for kernels)
             let gate_name = format!("{}.moe_scratch.gate", prefix);

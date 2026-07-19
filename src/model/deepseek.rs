@@ -592,6 +592,23 @@ impl Model for DeepSeekModel {
         Ok(logits)
     }
 
+    /// Real hidden-state embedding: run the full stack and return the last
+    /// token's post-`output_norm` vector (length `hidden_size`), sharing the
+    /// layer loop with [`Self::forward_with_mla_cache`].
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.mla_cache.as_mut().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DeepSeekModel requires an InferenceContext with an MLA cache \
+                 (create it via DeepSeekModel::create_context)"
+                    .into(),
+            )
+        })?;
+        let hidden = self.final_hidden_with_mla_cache(tokens, cache, backend.as_ref())?;
+        ctx.position = cache.seq_len;
+        Ok(hidden)
+    }
+
     fn config(&self) -> &ModelConfig {
         &self.config
     }
@@ -610,6 +627,21 @@ impl DeepSeekModel {
     /// extending `cache.seq_len` after each token. Returns the logits for
     /// the *last* token (matches the pattern used by `LlamaModel::forward`).
     pub fn forward_with_mla_cache(
+        &self,
+        tokens: &[u32],
+        cache: &mut MlaKvCache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        let hidden_normed = self.final_hidden_with_mla_cache(tokens, cache, backend)?;
+        self.compute_logits(&hidden_normed, backend)
+    }
+
+    /// Feed `tokens` through the full stack and return the *last* token's
+    /// final hidden state AFTER `output_norm` (the pre-LM-head embedding of
+    /// length `hidden_size`). Extends `cache.seq_len` as a side effect, exactly
+    /// like [`Self::forward_with_mla_cache`], which layers `compute_logits` on
+    /// top of this.
+    fn final_hidden_with_mla_cache(
         &self,
         tokens: &[u32],
         cache: &mut MlaKvCache,
@@ -643,7 +675,7 @@ impl DeepSeekModel {
             .forward(&last_hidden, &mut hidden_normed, backend)
             .map_err(ModelError::Backend)?;
 
-        self.compute_logits(&hidden_normed, backend)
+        Ok(hidden_normed)
     }
 }
 
@@ -837,7 +869,8 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         None
     };
 
-    DeepSeekModel::new(
+    let num_experts_per_token = config.num_experts_per_token;
+    let model = DeepSeekModel::new(
         config,
         architecture,
         token_embd,
@@ -845,7 +878,20 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         output_norm,
         lm_head,
         mtp,
-    )
+    )?;
+
+    // Mirror the floor check `ModelLoader::build_model` performs for dense
+    // models: the DeepSeek/MLA path is built directly via this free function
+    // rather than through `build_model`, so it must validate the streaming
+    // budget itself or the check is silently bypassed (see loader.rs
+    // `build_model`).
+    if let Some(store) = source.expert_store() {
+        store
+            .validate_budget(num_experts_per_token)
+            .map_err(ModelError::ConfigError)?;
+    }
+
+    Ok(model)
 }
 
 /// Build one DeepSeek transformer block from `blk.{layer_idx}.*` tensors.
@@ -904,6 +950,10 @@ fn build_deepseek_layer(
             yarn,
         )?;
 
+        // DeepSeek's own per-layer dense/MoE gating — deliberately separate
+        // from `ModelConfig::is_moe_layer` (config.rs), which drives the
+        // Qwen2/Qwen3-MoE `mlp_only_layers`/`decoder_sparse_step` semantics
+        // instead. Keep both in sync if either family's gating rule changes.
         let is_moe = config.num_experts > 0
             && layer_idx >= moe_cfg.first_k_dense_replace
             && layer_idx.is_multiple_of(moe_cfg.moe_layer_freq.max(1));
@@ -916,29 +966,72 @@ fn build_deepseek_layer(
                 .reshape(vec![n_exp, hidden])?;
             let routing_bias = source.try_load_tensor(&format!("{p}.exp_probs_b.bias"));
 
-            let gate_b = source.load_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
-            let up_b = source.load_tensor(&format!("{p}.ffn_up_exps.weight"))?;
-            let down_b = source.load_tensor(&format!("{p}.ffn_down_exps.weight"))?;
-            let gates = split_experts(&gate_b, n_exp, hidden, &format!("{p}.ffn_gate_exps"))?;
-            let ups = split_experts(&up_b, n_exp, hidden, &format!("{p}.ffn_up_exps"))?;
-            // down_proj is [inter, hidden]: in_dim is the expert intermediate.
-            let e_inter = gates
-                .first()
-                .map(|t| t.shape()[1])
-                .ok_or_else(|| ModelError::ConfigError("MoE layer with 0 experts".into()))?;
-            let downs = split_experts(&down_b, n_exp, e_inter, &format!("{p}.ffn_down_exps"))?;
+            // Load batched expert weights and split into individual experts,
+            // or — when streaming is enabled and the fused tensors resolve
+            // to lazy specs — register them with the ExpertStore instead of
+            // copying (spec Task 9, mirrors `load_moe_layer` in loader.rs).
+            let store = source.expert_store();
+            let streaming = source.streaming_config().enabled && store.is_some();
 
-            let routed: Vec<crate::model::moe::MoeExpert> = gates
-                .into_iter()
-                .zip(ups)
-                .zip(downs)
-                .map(|((g, u), d)| crate::model::moe::MoeExpert {
-                    gate_proj: g,
-                    up_proj: u,
-                    down_proj: d,
-                    use_gelu: false,
-                })
-                .collect();
+            let routed: crate::model::moe::ExpertBank = if streaming {
+                let store = store.unwrap();
+                crate::model::streaming::register_streamed_layer(
+                    source,
+                    store,
+                    layer_idx,
+                    &p,
+                    n_exp,
+                    false,
+                    crate::model::streaming::FusedLayoutConvention::EitherAxis,
+                    |s, e| s.expert_slice_major(e, n_exp),
+                )?
+            } else {
+                let gate_b = source.load_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
+                let up_b = source.load_tensor(&format!("{p}.ffn_up_exps.weight"))?;
+                let down_b = source.load_tensor(&format!("{p}.ffn_down_exps.weight"))?;
+
+                // A3: `split_experts` derives its per-expert split purely
+                // from numel/n_exp divisibility — it has no independent
+                // signal of the fused tensor's real expert count, unlike
+                // loader.rs's `extract_expert_tensor` (which at least reads
+                // shape[2]). A fused tensor whose actual encoded count
+                // disagrees with `n_exp` but still happens to divide evenly
+                // would silently produce `n_exp` wrongly-shaped per-expert
+                // chunks with no diagnostic. Catch it at load time instead,
+                // allowing either axis (DeepSeek fused tensors may be
+                // expert-major or ne-order — see `expert_slice_major`).
+                if let Some(mismatch) =
+                    crate::model::moe::check_fused_expert_count_either_axis(gate_b.shape(), n_exp)
+                {
+                    return Err(ModelError::ConfigError(format!(
+                        "MoE layer {layer_idx}: expert count mismatch — fused tensor shape {:?} agrees with neither axis for {n_exp} experts (config declares {n_exp}, encoded count {})",
+                        gate_b.shape(),
+                        mismatch.encoded
+                    )));
+                }
+
+                let gates = split_experts(&gate_b, n_exp, hidden, &format!("{p}.ffn_gate_exps"))?;
+                let ups = split_experts(&up_b, n_exp, hidden, &format!("{p}.ffn_up_exps"))?;
+                // down_proj is [inter, hidden]: in_dim is the expert intermediate.
+                let e_inter = gates
+                    .first()
+                    .map(|t| t.shape()[1])
+                    .ok_or_else(|| ModelError::ConfigError("MoE layer with 0 experts".into()))?;
+                let downs = split_experts(&down_b, n_exp, e_inter, &format!("{p}.ffn_down_exps"))?;
+
+                let routed: Vec<crate::model::moe::MoeExpert> = gates
+                    .into_iter()
+                    .zip(ups)
+                    .zip(downs)
+                    .map(|((g, u), d)| crate::model::moe::MoeExpert {
+                        gate_proj: g,
+                        up_proj: u,
+                        down_proj: d,
+                        use_gelu: false,
+                    })
+                    .collect();
+                crate::model::moe::ExpertBank::Resident(routed)
+            };
 
             // HF fuses the shared experts into single tensors
             // ([hidden, n_shared*inter]); one merged MoeExpert is
@@ -985,6 +1078,7 @@ fn build_deepseek_layer(
 mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
+    use crate::model::ModelSource;
     use crate::model::config::{DeepSeekMoeConfig, MlaConfig, ScoringFunc, TopkMethod};
     use crate::model::moe::MoeExpert;
     use crate::model::rope_yarn::YarnParams;
@@ -1132,7 +1226,7 @@ mod tests {
                     config.num_experts_per_token,
                     router_weight,
                     None,
-                    routed_experts,
+                    crate::model::moe::ExpertBank::Resident(routed_experts),
                     vec![],
                 )
                 .unwrap();
@@ -1521,5 +1615,407 @@ mod tests {
         let logits2 = Model::forward(&model, &[3], &mut ctx).unwrap();
         assert!(logits2.as_f32().unwrap().iter().all(|v| v.is_finite()));
         assert_eq!(ctx.position, 3);
+    }
+
+    /// A3: a DeepSeek fused expert tensor whose real encoded expert count
+    /// disagrees with `config.num_experts` on BOTH axes, but is still
+    /// evenly divisible by it, must error at load time instead of
+    /// `split_experts` silently producing wrongly-shaped per-expert
+    /// chunks. Same dims as `mock_source()`, except `ffn_gate_exps.weight`
+    /// is reshaped to `[4, hidden, e_inter/2]` (4 experts encoded on
+    /// neither axis for a 2-expert config) while `numel` (4 * hidden *
+    /// e_inter/2 == 2 * hidden * e_inter) stays divisible by n_exp=2, so
+    /// the pre-existing divisibility check alone would not catch it.
+    #[test]
+    fn test_build_deepseek_layer_fused_count_mismatch_errors_at_load() {
+        let mut source = mock_source();
+        let config = &source.config;
+        let hidden = config.hidden_size;
+        let e_inter = config.expert_intermediate_size;
+        let n_exp = config.num_experts;
+        assert_eq!(
+            n_exp, 2,
+            "test assumes the tiny_deepseek_model() 2-expert config"
+        );
+
+        // Original: [n_exp=2, e_inter, hidden] (numel = 2 * e_inter * hidden).
+        // Replacement: [4, hidden, e_inter/2] — neither axis is 2, numel is
+        // unchanged (4 * hidden * (e_inter/2) == 2 * e_inter * hidden).
+        assert!(
+            e_inter % 2 == 0,
+            "test assumes an even expert_intermediate_size"
+        );
+        let bogus = const_tensor(vec![4, hidden, e_inter / 2], 0.02);
+        source
+            .tensors
+            .insert("blk.1.ffn_gate_exps.weight".to_string(), bogus);
+
+        let err = build_deepseek_model(&source).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("neither axis"),
+            "expected the A3 fused-count diagnostic: {msg}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Task 9: DeepSeek routed experts through ExpertBank (streaming).
+    // -----------------------------------------------------------------
+
+    /// Writes a real (`GgufBuilder`-backed) DeepSeek-shaped GGUF: 2 layers
+    /// (layer 0 dense, layer 1 MoE — `leading_dense_block_count=1`), hidden=8,
+    /// 2 heads, kv_lora_rank=4, qk_nope=4, qk_rope=2, v_head=4, vocab=16,
+    /// 2 routed experts (top-1), expert ffn=8, no shared experts, no Q-LoRA,
+    /// all F32. Loaded through `ModelLoader` (unlike this module's other
+    /// tests, which use the in-memory `MockSource` — that path can't carry
+    /// `TensorSpec`s, so it can't exercise streaming).
+    ///
+    /// Expert tensors use distinct-per-expert values so a broken per-expert
+    /// byte offset in `expert_slice_major` would actually change the
+    /// resident-vs-streamed output (not just leave a uniform tensor
+    /// unchanged).
+    fn write_synthetic_deepseek_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::gguf::{GgmlType, GgufBuilder, MetadataValue, TensorToWrite};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek_tiny.gguf");
+
+        let hidden = 8usize;
+        let vocab = 16usize;
+        let heads = 2usize;
+        let kv_lora = 4usize;
+        let qk_nope = 4usize;
+        let qk_rope = 2usize;
+        let v_head = 4usize;
+        let qk_head_dim = qk_nope + qk_rope;
+        let inter = 16usize;
+        let n_exp = 2usize;
+        let e_inter = 8usize;
+
+        let const_bytes = |shape: &[usize], value: f32| -> Vec<u8> {
+            let n: usize = shape.iter().product();
+            vec![value; n]
+                .iter()
+                .flat_map(|f: &f32| f.to_le_bytes())
+                .collect()
+        };
+        // Distinct per-expert payload: expert e's values are
+        // `(e * 1000 + i) * scale`, so a mis-sliced expert reads visibly
+        // different bytes than the correct one.
+        let expert_bytes = |scale: f32| -> Vec<u8> {
+            (0..n_exp)
+                .flat_map(|e| {
+                    (0..hidden * e_inter)
+                        .map(move |i| (e * 1000 + i) as f32 * scale)
+                        .flat_map(|f| f.to_le_bytes())
+                })
+                .collect()
+        };
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek2")
+            .metadata("deepseek2.vocab_size", MetadataValue::Uint32(vocab as u32))
+            .metadata(
+                "deepseek2.embedding_length",
+                MetadataValue::Uint32(hidden as u32),
+            )
+            .metadata("deepseek2.block_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek2.attention.head_count",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .metadata(
+                "deepseek2.attention.head_count_kv",
+                MetadataValue::Uint32(heads as u32),
+            )
+            .metadata(
+                "deepseek2.attention.key_length",
+                MetadataValue::Uint32(qk_head_dim as u32),
+            )
+            .metadata(
+                "deepseek2.attention.value_length",
+                MetadataValue::Uint32(v_head as u32),
+            )
+            .metadata(
+                "deepseek2.attention.kv_lora_rank",
+                MetadataValue::Uint32(kv_lora as u32),
+            )
+            .metadata(
+                "deepseek2.rope.dimension_count",
+                MetadataValue::Uint32(qk_rope as u32),
+            )
+            .metadata(
+                "deepseek2.feed_forward_length",
+                MetadataValue::Uint32(inter as u32),
+            )
+            .metadata(
+                "deepseek2.expert_count",
+                MetadataValue::Uint32(n_exp as u32),
+            )
+            // top_k == n_exp so every forward pass visits BOTH experts,
+            // strengthening the bit-identity oracle below: a single-expert
+            // top_k=1 forward could tie-break onto expert 0 every time
+            // (the router weights are constant) and never exercise the
+            // second expert's slice at all.
+            .metadata("deepseek2.expert_used_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek2.expert_feed_forward_length",
+                MetadataValue::Uint32(e_inter as u32),
+            )
+            .metadata(
+                "deepseek2.leading_dense_block_count",
+                MetadataValue::Uint32(1),
+            )
+            .metadata(
+                "deepseek2.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-6),
+            )
+            .metadata("deepseek2.context_length", MetadataValue::Uint32(8));
+
+        b = b
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![vocab as u64, hidden as u64],
+                GgmlType::F32,
+                (0..vocab * hidden)
+                    .map(|i| i as f32 * 0.001)
+                    .flat_map(|f| f.to_le_bytes())
+                    .collect(),
+            ))
+            .tensor(TensorToWrite::new(
+                "output_norm.weight",
+                vec![hidden as u64],
+                GgmlType::F32,
+                const_bytes(&[hidden], 1.0),
+            ))
+            .tensor(TensorToWrite::new(
+                "output.weight",
+                vec![hidden as u64, vocab as u64],
+                GgmlType::F32,
+                const_bytes(&[hidden, vocab], 0.01),
+            ));
+
+        for layer in 0..2 {
+            let p = format!("blk.{layer}");
+            b = b
+                .tensor(TensorToWrite::new(
+                    format!("{p}.attn_norm.weight"),
+                    vec![hidden as u64],
+                    GgmlType::F32,
+                    const_bytes(&[hidden], 1.0),
+                ))
+                .tensor(TensorToWrite::new(
+                    format!("{p}.ffn_norm.weight"),
+                    vec![hidden as u64],
+                    GgmlType::F32,
+                    const_bytes(&[hidden], 1.0),
+                ))
+                .tensor(TensorToWrite::new(
+                    format!("{p}.attn_q.weight"),
+                    vec![hidden as u64, (heads * qk_head_dim) as u64],
+                    GgmlType::F32,
+                    const_bytes(&[hidden, heads * qk_head_dim], 0.02),
+                ))
+                .tensor(TensorToWrite::new(
+                    format!("{p}.attn_kv_a_mqa.weight"),
+                    vec![hidden as u64, (kv_lora + qk_rope) as u64],
+                    GgmlType::F32,
+                    const_bytes(&[hidden, kv_lora + qk_rope], 0.03),
+                ))
+                .tensor(TensorToWrite::new(
+                    format!("{p}.attn_kv_a_norm.weight"),
+                    vec![kv_lora as u64],
+                    GgmlType::F32,
+                    const_bytes(&[kv_lora], 1.0),
+                ))
+                .tensor(TensorToWrite::new(
+                    format!("{p}.attn_kv_b.weight"),
+                    vec![kv_lora as u64, (heads * (qk_nope + v_head)) as u64],
+                    GgmlType::F32,
+                    const_bytes(&[kv_lora, heads * (qk_nope + v_head)], 0.04),
+                ))
+                .tensor(TensorToWrite::new(
+                    format!("{p}.attn_output.weight"),
+                    vec![(heads * v_head) as u64, hidden as u64],
+                    GgmlType::F32,
+                    const_bytes(&[heads * v_head, hidden], 0.05),
+                ));
+
+            if layer < 1 {
+                b = b
+                    .tensor(TensorToWrite::new(
+                        format!("{p}.ffn_gate.weight"),
+                        vec![hidden as u64, inter as u64],
+                        GgmlType::F32,
+                        const_bytes(&[hidden, inter], 0.02),
+                    ))
+                    .tensor(TensorToWrite::new(
+                        format!("{p}.ffn_up.weight"),
+                        vec![hidden as u64, inter as u64],
+                        GgmlType::F32,
+                        const_bytes(&[hidden, inter], 0.03),
+                    ))
+                    .tensor(TensorToWrite::new(
+                        format!("{p}.ffn_down.weight"),
+                        vec![inter as u64, hidden as u64],
+                        GgmlType::F32,
+                        const_bytes(&[inter, hidden], 0.04),
+                    ));
+            } else {
+                b = b
+                    .tensor(TensorToWrite::new(
+                        format!("{p}.ffn_gate_inp.weight"),
+                        vec![hidden as u64, n_exp as u64],
+                        GgmlType::F32,
+                        const_bytes(&[hidden, n_exp], 0.1),
+                    ))
+                    // Expert-major [n_experts, out, in] (spec Task 9's
+                    // `expert_slice_major` convention).
+                    .tensor(TensorToWrite::new(
+                        format!("{p}.ffn_gate_exps.weight"),
+                        vec![n_exp as u64, e_inter as u64, hidden as u64],
+                        GgmlType::F32,
+                        expert_bytes(0.0001),
+                    ))
+                    .tensor(TensorToWrite::new(
+                        format!("{p}.ffn_up_exps.weight"),
+                        vec![n_exp as u64, e_inter as u64, hidden as u64],
+                        GgmlType::F32,
+                        expert_bytes(0.0002),
+                    ))
+                    .tensor(TensorToWrite::new(
+                        format!("{p}.ffn_down_exps.weight"),
+                        vec![n_exp as u64, hidden as u64, e_inter as u64],
+                        GgmlType::F32,
+                        expert_bytes(0.00015),
+                    ));
+            }
+        }
+
+        b.write_to_file(&path).unwrap();
+        (dir, path)
+    }
+
+    /// Test-only accessor: does this model's (only) MoE layer use a
+    /// streamed `ExpertBank`? Lets the bit-identity test assert streaming
+    /// actually engaged rather than silently falling back to resident.
+    fn model_uses_streamed_bank(model: &DeepSeekModel) -> bool {
+        model.layers().iter().any(|l| {
+            matches!(
+                &l.ffn,
+                DeepSeekFfn::Moe(m) if matches!(m.routed_experts, crate::model::moe::ExpertBank::Streamed { .. })
+            )
+        })
+    }
+
+    /// Load the synthetic fixture (optionally with streaming enabled), run
+    /// one forward, and return `(logits, used_streamed_bank)`.
+    fn load_and_forward(
+        path: &std::path::Path,
+        streaming: Option<crate::model::streaming::StreamingConfig>,
+    ) -> (Vec<f32>, bool) {
+        let mut loader = crate::model::ModelLoader::load(path).unwrap();
+        if let Some(cfg) = streaming.clone() {
+            loader.set_streaming(cfg);
+        }
+        let model = build_deepseek_model(&loader).unwrap();
+        let used_streamed = model_uses_streamed_bank(&model);
+        if streaming.is_some() {
+            assert!(
+                used_streamed,
+                "streaming was enabled but no layer used a Streamed ExpertBank"
+            );
+        }
+        let backend = CpuBackend::default();
+        let mut cache = model.create_mla_cache();
+        let logits = model
+            .forward_with_mla_cache(&[1], &mut cache, &backend)
+            .unwrap();
+        (logits.as_f32().unwrap().to_vec(), used_streamed)
+    }
+
+    #[test]
+    fn deepseek_streamed_forward_bit_identical() {
+        let (dir, path) = write_synthetic_deepseek_gguf();
+        let _keep = dir;
+
+        let (out_resident, resident_streamed) = load_and_forward(&path, None);
+        assert!(
+            !resident_streamed,
+            "resident load must not use a streamed bank"
+        );
+
+        let (out_streamed, streamed_streamed) = load_and_forward(
+            &path,
+            Some(crate::model::streaming::StreamingConfig {
+                enabled: true,
+                cache: crate::model::streaming::CacheMode::ViewOnly,
+                ..Default::default()
+            }),
+        );
+        assert!(streamed_streamed, "streaming must actually engage");
+        assert_eq!(out_resident, out_streamed);
+    }
+
+    /// Streaming must actually engage (not silently fall back to resident)
+    /// — verified via `ExpertStore::stats()` miss counters, mirroring
+    /// Task 8's `streaming_engages_and_records_misses`. ViewOnly mode
+    /// (used above) bypasses the LRU hit/miss counters entirely, so this
+    /// uses `CacheMode::Lru` instead.
+    #[test]
+    fn deepseek_streaming_engages_and_records_misses() {
+        let (dir, path) = write_synthetic_deepseek_gguf();
+        let _keep = dir;
+
+        let mut loader = crate::model::ModelLoader::load(&path).unwrap();
+        loader.set_streaming(crate::model::streaming::StreamingConfig {
+            enabled: true,
+            cache: crate::model::streaming::CacheMode::Lru,
+            budget_bytes: Some(64 * 1024 * 1024),
+            ..Default::default()
+        });
+        let store = loader.expert_store().expect("store constructed");
+
+        let model = build_deepseek_model(&loader).unwrap();
+        assert!(model_uses_streamed_bank(&model));
+        let backend = CpuBackend::default();
+        let mut cache = model.create_mla_cache();
+        let _ = model
+            .forward_with_mla_cache(&[1], &mut cache, &backend)
+            .unwrap();
+
+        let stats = store.stats();
+        assert!(stats.misses > 0, "expected cache misses under streaming");
+    }
+
+    /// `build_model` validates the streaming budget floor, but the DeepSeek
+    /// (MLA) path is built via `build_deepseek_model` directly and never
+    /// went through `build_model` — so an under-floor budget was silently
+    /// accepted instead of rejected at load. Verify `build_deepseek_model`
+    /// enforces the floor itself.
+    #[test]
+    fn deepseek_build_rejects_budget_below_floor() {
+        let (dir, path) = write_synthetic_deepseek_gguf();
+        let _keep = dir;
+
+        let mut loader = crate::model::ModelLoader::load(&path).unwrap();
+        loader.set_streaming(crate::model::streaming::StreamingConfig {
+            enabled: true,
+            cache: crate::model::streaming::CacheMode::Lru,
+            budget_bytes: Some(64),
+            ..Default::default()
+        });
+
+        let err = build_deepseek_model(&loader).expect_err("budget is far below the floor");
+        match err {
+            ModelError::ConfigError(msg) => {
+                assert!(
+                    msg.contains("minimum working set"),
+                    "error should explain the computed minimum, got: {msg}"
+                );
+            }
+            other => panic!("expected ModelError::ConfigError, got: {other:?}"),
+        }
     }
 }
