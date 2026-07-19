@@ -866,6 +866,17 @@ impl HfConfig {
             let index_skip_topk_offset = self.index_skip_topk_offset.unwrap_or(0);
             let rope_interleave = self.indexer_rope_interleave.unwrap_or(true);
 
+            // Bound num_layers before allocating layer_types below — an
+            // untrusted config.json could otherwise request an
+            // arbitrarily large `Vec<IndexerType>` allocation (CWE-789).
+            const MAX_GLM_DSA_LAYERS: usize = 1024;
+            if config.num_layers > MAX_GLM_DSA_LAYERS {
+                return Err(ModelError::ConfigError(format!(
+                    "num_hidden_layers {} exceeds supported maximum {MAX_GLM_DSA_LAYERS}",
+                    config.num_layers
+                )));
+            }
+
             // Per-layer indexer variant: prefer the explicit `indexer_types`
             // array; otherwise synthesize as the first `index_skip_topk_offset`
             // layers Full, then a repeating [Full, Shared x (freq-1)] cycle.
@@ -880,16 +891,26 @@ impl HfConfig {
                 types
                     .iter()
                     .map(|t| match t.as_str() {
-                        "shared" => IndexerType::Shared,
-                        _ => IndexerType::Full,
+                        "shared" => Ok(IndexerType::Shared),
+                        "full" => Ok(IndexerType::Full),
+                        other => Err(ModelError::ConfigError(format!(
+                            "unknown indexer_types value {other:?} (expected \"full\" or \"shared\")"
+                        ))),
                     })
-                    .collect()
+                    .collect::<ModelResult<Vec<_>>>()?
             } else {
+                // RECONCILE-6b: this synthesized layer_types pattern is a
+                // heuristic (offset/freq), NOT verified against a real
+                // glm_moe_dsa checkpoint's explicit indexer_types. The real
+                // GLM-5.2 config ships explicit indexer_types (used above), so
+                // this is dormant; before the DSA forward path (6b) indexes
+                // off layer_types, verify the synthesized schedule against a
+                // real checkpoint (ties to the Task-8 parity capstone).
                 (0..config.num_layers)
                     .map(|idx| {
-                        if idx < index_skip_topk_offset {
-                            IndexerType::Full
-                        } else if (idx - index_skip_topk_offset) % index_topk_freq == 0 {
+                        if idx < index_skip_topk_offset
+                            || (idx - index_skip_topk_offset) % index_topk_freq == 0
+                        {
                             IndexerType::Full
                         } else {
                             IndexerType::Shared
@@ -1939,5 +1960,119 @@ mod tests {
         let hf = HfConfig::from_json(json).unwrap();
         let err = hf.to_model_config().unwrap_err();
         assert!(err.to_string().contains("missing n_routed_experts"));
+    }
+
+    /// GLM-5.2 config with `n_routed_experts` present but
+    /// `num_experts_per_tok` omitted must hard-error rather than silently
+    /// defaulting the MoE top-k.
+    #[test]
+    fn test_glm52_dsa_config_missing_num_experts_per_tok_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("num_experts_per_tok"),
+            "error must mention num_experts_per_tok, got: {err}"
+        );
+    }
+
+    /// GLM-5.2 config missing `index_n_heads` (the DSA lightning indexer's
+    /// head count) must hard-error rather than silently defaulting it.
+    #[test]
+    fn test_glm52_dsa_config_missing_index_n_heads_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_head_dim": 128,
+            "index_topk": 2048
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("index_n_heads"),
+            "error must mention index_n_heads, got: {err}"
+        );
+    }
+
+    /// GLM-5.2 config with an explicit `indexer_types` entry that is
+    /// neither "full" nor "shared" must hard-error rather than silently
+    /// coercing the typo/unknown value to `Full` (Fix 2).
+    #[test]
+    fn test_glm52_dsa_config_unknown_indexer_type_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "indexer_types": ["full", "dense", "full"]
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("unknown indexer_types"),
+            "error must mention unknown indexer_types, got: {err}"
+        );
+    }
+
+    /// GLM-5.2 config with an absurdly large `num_hidden_layers` must
+    /// hard-error before the `layer_types` allocation rather than attempting
+    /// a huge `Vec<IndexerType>` allocation (Fix 1, CWE-789).
+    #[test]
+    fn test_glm52_dsa_config_num_hidden_layers_bound_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 5000,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds supported maximum"),
+            "error must mention exceeds supported maximum, got: {err}"
+        );
     }
 }
