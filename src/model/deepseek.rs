@@ -1046,8 +1046,8 @@ fn build_deepseek_layer(
 mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
-    use crate::model::config::{DeepSeekMoeConfig, MlaConfig, ScoringFunc, TopkMethod};
     use crate::model::ModelSource;
+    use crate::model::config::{DeepSeekMoeConfig, MlaConfig, ScoringFunc, TopkMethod};
     use crate::model::moe::MoeExpert;
     use crate::model::rope_yarn::YarnParams;
 
@@ -1601,12 +1601,18 @@ mod tests {
         let hidden = config.hidden_size;
         let e_inter = config.expert_intermediate_size;
         let n_exp = config.num_experts;
-        assert_eq!(n_exp, 2, "test assumes the tiny_deepseek_model() 2-expert config");
+        assert_eq!(
+            n_exp, 2,
+            "test assumes the tiny_deepseek_model() 2-expert config"
+        );
 
         // Original: [n_exp=2, e_inter, hidden] (numel = 2 * e_inter * hidden).
         // Replacement: [4, hidden, e_inter/2] — neither axis is 2, numel is
         // unchanged (4 * hidden * (e_inter/2) == 2 * e_inter * hidden).
-        assert!(e_inter % 2 == 0, "test assumes an even expert_intermediate_size");
+        assert!(
+            e_inter % 2 == 0,
+            "test assumes an even expert_intermediate_size"
+        );
         let bogus = const_tensor(vec![4, hidden, e_inter / 2], 0.02);
         source
             .tensors
@@ -1711,7 +1717,10 @@ mod tests {
                 "deepseek2.feed_forward_length",
                 MetadataValue::Uint32(inter as u32),
             )
-            .metadata("deepseek2.expert_count", MetadataValue::Uint32(n_exp as u32))
+            .metadata(
+                "deepseek2.expert_count",
+                MetadataValue::Uint32(n_exp as u32),
+            )
             // top_k == n_exp so every forward pass visits BOTH experts,
             // strengthening the bit-identity oracle below: a single-expert
             // top_k=1 forward could tie-break onto expert 0 every time
@@ -1730,10 +1739,7 @@ mod tests {
                 "deepseek2.attention.layer_norm_rms_epsilon",
                 MetadataValue::Float32(1e-6),
             )
-            .metadata(
-                "deepseek2.context_length",
-                MetadataValue::Uint32(8),
-            );
+            .metadata("deepseek2.context_length", MetadataValue::Uint32(8));
 
         b = b
             .tensor(TensorToWrite::new(
@@ -1903,7 +1909,10 @@ mod tests {
         let _keep = dir;
 
         let (out_resident, resident_streamed) = load_and_forward(&path, None);
-        assert!(!resident_streamed, "resident load must not use a streamed bank");
+        assert!(
+            !resident_streamed,
+            "resident load must not use a streamed bank"
+        );
 
         let (out_streamed, streamed_streamed) = load_and_forward(
             &path,

@@ -68,7 +68,10 @@ fn prefetch_wired_gated_bit_identical_and_heat_free() {
 
     // Resident (no streaming) reference bytes.
     let resident_bytes = {
-        let model = ModelLoader::load(&gguf_path).unwrap().build_model().unwrap();
+        let model = ModelLoader::load(&gguf_path)
+            .unwrap()
+            .build_model()
+            .unwrap();
         common::greedy_tokens_bytes_from_model(&model, &[1, 2, 3], 6)
     };
 

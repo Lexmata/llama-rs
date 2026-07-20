@@ -201,7 +201,12 @@ impl MoeRouter {
 
     /// Create from existing weight tensor.
     /// GGML shape convention: `[hidden_dim, num_experts]` where dim 0 is fastest.
-    pub fn from_weight(weight: Tensor, top_k: usize, normalize: bool, renormalize_topk: bool) -> Self {
+    pub fn from_weight(
+        weight: Tensor,
+        top_k: usize,
+        normalize: bool,
+        renormalize_topk: bool,
+    ) -> Self {
         let shape = weight.shape();
         let num_experts = if shape.len() >= 2 { shape[1] } else { shape[0] };
         Self {
@@ -476,10 +481,15 @@ impl ExpertBank {
     /// Resolve the selected expert ids once, up front. For the streamed
     /// bank this performs the `get_many` fetch; for the resident bank it
     /// borrows in place (no allocation).
-    pub fn resolve(&self, ids: &[usize]) -> Result<ResolvedExperts<'_>, crate::backend::BackendError> {
+    pub fn resolve(
+        &self,
+        ids: &[usize],
+    ) -> Result<ResolvedExperts<'_>, crate::backend::BackendError> {
         match self {
             Self::Resident(v) => Ok(ResolvedExperts::Resident(v)),
-            Self::Streamed { store, layer_idx, .. } => Ok(ResolvedExperts::Streamed(
+            Self::Streamed {
+                store, layer_idx, ..
+            } => Ok(ResolvedExperts::Streamed(
                 store
                     .get_many(*layer_idx, ids)
                     .map_err(crate::backend::BackendError::Streaming)?,
@@ -551,8 +561,10 @@ pub(crate) fn fill_union_expert_slots(
     // Per-token, per-selected-position result slot (in SELECTION order).
     // Order of filling is irrelevant — these are indexed writes, not an
     // accumulation — so chunked/parallel fetch cannot reorder the reduce.
-    let mut slots: Vec<Vec<Option<Vec<f32>>>> =
-        per_token_ids.iter().map(|idx| vec![None; idx.len()]).collect();
+    let mut slots: Vec<Vec<Option<Vec<f32>>>> = per_token_ids
+        .iter()
+        .map(|idx| vec![None; idx.len()])
+        .collect();
 
     match bank {
         ExpertBank::Resident(experts) => {
@@ -564,7 +576,9 @@ pub(crate) fn fill_union_expert_slots(
                 }
             }
         }
-        ExpertBank::Streamed { store, layer_idx, .. } => {
+        ExpertBank::Streamed {
+            store, layer_idx, ..
+        } => {
             // Deduped union of selected ids across all N tokens.
             let mut seen = std::collections::HashSet::new();
             let mut union: Vec<usize> = Vec::new();
@@ -1056,8 +1070,18 @@ mod tests {
         let expect_p1 = 1.0f32.exp() / exp_sum;
 
         let w = &selection.weights[0];
-        assert!((w[0] - expect_p0).abs() < 1e-5, "got {}, want {}", w[0], expect_p0);
-        assert!((w[1] - expect_p1).abs() < 1e-5, "got {}, want {}", w[1], expect_p1);
+        assert!(
+            (w[0] - expect_p0).abs() < 1e-5,
+            "got {}, want {}",
+            w[0],
+            expect_p0
+        );
+        assert!(
+            (w[1] - expect_p1).abs() < 1e-5,
+            "got {}, want {}",
+            w[1],
+            expect_p1
+        );
 
         // Sum over the selected subset must be < 1.0 (expert 2's mass is
         // dropped, not redistributed).
@@ -1129,9 +1153,7 @@ mod tests {
         // Router weights: GGML shape [hidden_dim, num_experts], data laid out
         // expert-major ([e*hidden_dim..]). Deterministic, spread so different
         // tokens pick different top-2 experts.
-        let router_w: Vec<f32> = (0..4 * HIDDEN)
-            .map(|i| ((i as f32) * 0.37).sin())
-            .collect();
+        let router_w: Vec<f32> = (0..4 * HIDDEN).map(|i| ((i as f32) * 0.37).sin()).collect();
         layer.router = MoeRouter::from_weight(
             Tensor::from_f32(&router_w, vec![HIDDEN, 4]).unwrap(),
             2,
@@ -1180,7 +1202,10 @@ mod tests {
             .collect();
         let refs: Vec<&Tensor> = h.iter().collect();
 
-        let per_token: Vec<Tensor> = h.iter().map(|x| layer.forward(x, &backend).unwrap()).collect();
+        let per_token: Vec<Tensor> = h
+            .iter()
+            .map(|x| layer.forward(x, &backend).unwrap())
+            .collect();
         let batched = layer.forward_batch(&refs, &backend).unwrap();
 
         assert_eq!(batched.len(), 3);
@@ -1204,7 +1229,7 @@ mod tests {
     #[test]
     fn forward_batch_streamed_cross_chunk_equals_per_token() {
         use crate::model::streaming::{
-            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
         };
         use std::sync::Arc;
 
@@ -1242,12 +1267,19 @@ mod tests {
         .collect();
         let refs: Vec<&Tensor> = h.iter().collect();
 
-        let per_token: Vec<Tensor> = h.iter().map(|x| layer.forward(x, &backend).unwrap()).collect();
+        let per_token: Vec<Tensor> = h
+            .iter()
+            .map(|x| layer.forward(x, &backend).unwrap())
+            .collect();
         let batched = layer.forward_batch(&refs, &backend).unwrap();
 
         assert_eq!(batched.len(), 3);
         for (b, p) in batched.iter().zip(per_token.iter()) {
-            assert_eq!(b.data(), p.data(), "streamed batched must equal per-token exactly");
+            assert_eq!(
+                b.data(),
+                p.data(),
+                "streamed batched must equal per-token exactly"
+            );
         }
     }
 
@@ -1279,7 +1311,7 @@ mod tests {
     #[test]
     fn forward_batch_streamed_union_reduces_fetch_count_vs_per_token() {
         use crate::model::streaming::{
-            store::test_fixture_n, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
         };
         use std::sync::Arc;
 
@@ -1377,7 +1409,10 @@ mod tests {
         ));
         store_a.register_layer(0, specs.clone());
         let layer_a = build_layer(Arc::clone(&store_a));
-        let per_token: Vec<Tensor> = h.iter().map(|x| layer_a.forward(x, &backend).unwrap()).collect();
+        let per_token: Vec<Tensor> = h
+            .iter()
+            .map(|x| layer_a.forward(x, &backend).unwrap())
+            .collect();
         let misses_per_token = store_a.stats().misses;
 
         // Measurement B: union, fresh store (identical config, new counters).
@@ -1402,7 +1437,11 @@ mod tests {
         // meaningless.
         assert_eq!(batched.len(), N_TOKENS);
         for (b, p) in batched.iter().zip(per_token.iter()) {
-            assert_eq!(b.data(), p.data(), "union output must equal per-token exactly");
+            assert_eq!(
+                b.data(),
+                p.data(),
+                "union output must equal per-token exactly"
+            );
         }
 
         assert!(
@@ -1436,7 +1475,7 @@ mod tests {
     #[test]
     fn streamed_forward_bit_identical_to_resident() {
         use crate::model::streaming::{
-            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
         };
         use std::sync::Arc;
 
@@ -1448,7 +1487,9 @@ mod tests {
             .iter()
             .map(|s| MoeExpert {
                 gate_proj: {
-                    let b = f.tensor_slice(s.gate.shard, s.gate.offset, s.gate.len).unwrap();
+                    let b = f
+                        .tensor_slice(s.gate.shard, s.gate.offset, s.gate.len)
+                        .unwrap();
                     Tensor::new(b.to_vec(), s.gate.shape.clone(), s.gate.dtype).unwrap()
                 },
                 up_proj: {
@@ -1456,7 +1497,9 @@ mod tests {
                     Tensor::new(b.to_vec(), s.up.shape.clone(), s.up.dtype).unwrap()
                 },
                 down_proj: {
-                    let b = f.tensor_slice(s.down.shard, s.down.offset, s.down.len).unwrap();
+                    let b = f
+                        .tensor_slice(s.down.shard, s.down.offset, s.down.len)
+                        .unwrap();
                     Tensor::new(b.to_vec(), s.down.shape.clone(), s.down.dtype).unwrap()
                 },
                 use_gelu: false,
@@ -1534,7 +1577,7 @@ mod tests {
     #[test]
     fn forward_batch_streamed_three_term_reduce_is_position_order() {
         use crate::model::streaming::{
-            store::test_fixture_n, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
         };
         use std::sync::Arc;
 
@@ -1604,7 +1647,10 @@ mod tests {
         // Tokens B and C route to the same expert SET as A but in a DIFFERENT
         // order than the union/chunk-arrival order ([6,5,4]) — the property a
         // chunk-order reduce would get wrong.
-        assert_ne!(orders[1], orders[0], "B order must differ from A/union order");
+        assert_ne!(
+            orders[1], orders[0],
+            "B order must differ from A/union order"
+        );
         // Explicit, in-test proof (post-review) that token C's order also
         // genuinely diverges from the union/chunk-arrival order `[6, 5, 4]`
         // (== `orders[0]`) — not just from `orders[1]` above. Without this,
@@ -1637,8 +1683,10 @@ mod tests {
         };
 
         let refs: Vec<&Tensor> = h.iter().collect();
-        let per_token: Vec<Tensor> =
-            h.iter().map(|x| layer.forward(x, &backend).unwrap()).collect();
+        let per_token: Vec<Tensor> = h
+            .iter()
+            .map(|x| layer.forward(x, &backend).unwrap())
+            .collect();
         let batched = layer.forward_batch(&refs, &backend).unwrap();
 
         assert_eq!(batched.len(), 3);
@@ -1689,7 +1737,7 @@ mod tests {
     #[test]
     fn forward_batch_shared_budget_invariant_holds_with_pinned_tier() {
         use crate::model::streaming::{
-            store::test_fixture_n, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
         };
         use std::sync::Arc;
 
@@ -1766,12 +1814,18 @@ mod tests {
             })
             .collect();
         let refs: Vec<&Tensor> = h.iter().collect();
-        let per_token: Vec<Tensor> =
-            h.iter().map(|x| layer.forward(x, &backend).unwrap()).collect();
+        let per_token: Vec<Tensor> = h
+            .iter()
+            .map(|x| layer.forward(x, &backend).unwrap())
+            .collect();
         let batched = layer.forward_batch(&refs, &backend).unwrap();
         assert_eq!(batched.len(), hidden);
         for (t, (b, p)) in batched.iter().zip(per_token.iter()).enumerate() {
-            assert_eq!(b.data(), p.data(), "token {t}: batched must equal per-token");
+            assert_eq!(
+                b.data(),
+                p.data(),
+                "token {t}: batched must equal per-token"
+            );
         }
         // Post-call snapshot within budget (sanity anchor; the transient peak is
         // already reclaimed here since forward_batch dropped every chunk's Arcs).

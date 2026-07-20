@@ -23,7 +23,11 @@ fn is_batched_expert_internal(internal_name: &str) -> bool {
 /// correctly served by `map_deepseek_expert` and would silently mismatch if
 /// routed through it.
 fn uses_deepseek_style_expert_naming(architecture: Architecture) -> bool {
-    architecture.uses_mla() || matches!(architecture, Architecture::Qwen2Moe | Architecture::Qwen3Moe)
+    architecture.uses_mla()
+        || matches!(
+            architecture,
+            Architecture::Qwen2Moe | Architecture::Qwen3Moe
+        )
 }
 
 /// Bidirectional mapper between HuggingFace and internal tensor names.

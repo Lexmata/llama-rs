@@ -17,9 +17,7 @@ use super::error::{ModelError, ModelResult};
 /// plain scalar for the same field name. Accept either shape and collapse
 /// an array to its first element (Hunyuan's real configs are uniform
 /// across layers for these fields).
-fn deserialize_scalar_or_first_of_array<'de, D>(
-    deserializer: D,
-) -> Result<Option<usize>, D::Error>
+fn deserialize_scalar_or_first_of_array<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -30,14 +28,18 @@ where
         Array(Vec<usize>),
     }
 
-    Ok(<Option<ScalarOrArray> as serde::Deserialize>::deserialize(deserializer)?.map(|v| match v {
-        ScalarOrArray::Scalar(n) => n,
-        ScalarOrArray::Array(arr) => {
-            // Empty arrays aren't expected in practice (real Hunyuan
-            // configs always have >= 1 layer); 0 is a safe, inert fallback.
-            arr.first().copied().unwrap_or(0)
-        }
-    }))
+    Ok(
+        <Option<ScalarOrArray> as serde::Deserialize>::deserialize(deserializer)?.map(
+            |v| match v {
+                ScalarOrArray::Scalar(n) => n,
+                ScalarOrArray::Array(arr) => {
+                    // Empty arrays aren't expected in practice (real Hunyuan
+                    // configs always have >= 1 layer); 0 is a safe, inert fallback.
+                    arr.first().copied().unwrap_or(0)
+                }
+            },
+        ),
+    )
 }
 
 /// Parsed HuggingFace config.json
@@ -555,8 +557,15 @@ impl HfConfig {
         };
 
         // Hunyuan NTK-alpha RoPE rescale (v1 dense/MoE only).
-        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
-            let alpha = self.rope_scaling.as_ref().and_then(|s| s.alpha).unwrap_or(1.0);
+        if matches!(
+            architecture,
+            Architecture::HunyuanDense | Architecture::HunyuanMoe
+        ) {
+            let alpha = self
+                .rope_scaling
+                .as_ref()
+                .and_then(|s| s.alpha)
+                .unwrap_or(1.0);
             if alpha != 1.0 {
                 freq_base = super::config::hunyuan_ntk_alpha_freq_base(freq_base, alpha, head_dim);
             }
@@ -682,8 +691,10 @@ impl HfConfig {
         // `use_cla` explicitly — `cla_share_factor` may be present even when
         // CLA is inactive (e.g. the real Hunyuan-7B-Instruct config has both
         // `cla_share_factor: 2` and `use_cla: false`).
-        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe)
-            && self.use_cla == Some(true)
+        if matches!(
+            architecture,
+            Architecture::HunyuanDense | Architecture::HunyuanMoe
+        ) && self.use_cla == Some(true)
             && let Some(cla_share_factor) = self.cla_share_factor
             && cla_share_factor > 1
         {
@@ -1037,7 +1048,10 @@ mod tests {
         let hf = HfConfig::from_json(json).unwrap();
         let c = hf.to_model_config().unwrap();
         assert!(c.is_moe());
-        assert!(!c.is_moe_layer(0), "layer 0 forced dense by mlp_only_layers");
+        assert!(
+            !c.is_moe_layer(0),
+            "layer 0 forced dense by mlp_only_layers"
+        );
         assert!(c.is_moe_layer(1), "layer 1 should stay MoE");
     }
 
@@ -1340,7 +1354,9 @@ mod tests {
         );
 
         // CLA: cla_share_factor=2 over 32 layers -> even layers own, odd layers share.
-        let kv_source = model_config.kv_source_layer.expect("CLA mapping must be set");
+        let kv_source = model_config
+            .kv_source_layer
+            .expect("CLA mapping must be set");
         assert_eq!(kv_source[0], 0);
         assert_eq!(kv_source[1], 0);
         assert_eq!(kv_source[2], 2);

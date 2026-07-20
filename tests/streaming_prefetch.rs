@@ -25,9 +25,7 @@ use llama_rs::safetensors::SafeTensorsLoader;
 /// mirroring `store.rs`'s own `prefetch_populates_cache_without_heat_and_demand_gets_prefetch_hit`
 /// unit test (2000 x 1ms spin). Returns the final stats snapshot regardless
 /// of whether the wait condition was met — callers assert on the result.
-fn wait_for_prefetch_loads(
-    store: &Arc<llama_rs::model::streaming::ExpertStore>,
-) -> StoreStats {
+fn wait_for_prefetch_loads(store: &Arc<llama_rs::model::streaming::ExpertStore>) -> StoreStats {
     let mut waited = 0;
     while store.stats().prefetch_loads == 0 && waited < 2000 {
         std::thread::sleep(Duration::from_millis(1));
@@ -382,8 +380,7 @@ fn safetensors_prefetch_and_batch_union_bit_identical_all_modes() {
     let _keep = &dir;
     let prompt: Vec<u32> = (1u32..=12).collect();
 
-    let (resident, _) =
-        greedy_run_safetensors_llama_waiting_for_prefetch(&path, None, &prompt, 6);
+    let (resident, _) = greedy_run_safetensors_llama_waiting_for_prefetch(&path, None, &prompt, 6);
 
     for mode in [
         PrefetchMode::Off,
@@ -467,4 +464,3 @@ fn safetensors_prefetch_and_batch_union_bit_identical_all_modes() {
 //     `forward_batch_equals_per_token_forward` (streamed & resident vs per-token).
 // A model-level e2e for this FFN variant awaits either streaming being wired
 // into the Hunyuan/Hy3 loader path, or a batched-prefill seam in `DeepSeekModel`.
-

@@ -5,7 +5,7 @@
 //! demand/speculative requests as the forward loop routes each layer.
 
 use std::collections::{HashMap, VecDeque};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -86,7 +86,11 @@ impl LoaderPool {
             })
             .collect();
 
-        Self { state, cond, workers }
+        Self {
+            state,
+            cond,
+            workers,
+        }
     }
 
     fn worker_loop<F>(state: Arc<Mutex<PoolState>>, cond: Arc<Condvar>, run: Arc<F>)
@@ -181,8 +185,10 @@ impl LoaderPool {
                 // still sitting in the speculative queue. If it isn't, a
                 // worker has already popped it and is running (or about to
                 // run) it; that's a true no-op, nothing left to upgrade.
-                if let Some(pos) =
-                    guard.speculative.iter().position(|r| (r.layer, r.expert) == key)
+                if let Some(pos) = guard
+                    .speculative
+                    .iter()
+                    .position(|r| (r.layer, r.expert) == key)
                 {
                     guard.speculative.remove(pos);
                     guard.demand.push_back(key);
@@ -254,10 +260,25 @@ mod tests {
         });
         let epoch0 = 0;
         // Submit speculative first, then demand: demand must run first.
-        pool.submit(PrefetchRequest { layer: 0, expert: 9, epoch: epoch0, priority: Priority::Speculative });
-        pool.submit(PrefetchRequest { layer: 0, expert: 1, epoch: epoch0, priority: Priority::Demand });
+        pool.submit(PrefetchRequest {
+            layer: 0,
+            expert: 9,
+            epoch: epoch0,
+            priority: Priority::Speculative,
+        });
+        pool.submit(PrefetchRequest {
+            layer: 0,
+            expert: 1,
+            epoch: epoch0,
+            priority: Priority::Demand,
+        });
         // Dedup: a duplicate demand for (0,1) must not run twice.
-        pool.submit(PrefetchRequest { layer: 0, expert: 1, epoch: epoch0, priority: Priority::Demand });
+        pool.submit(PrefetchRequest {
+            layer: 0,
+            expert: 1,
+            epoch: epoch0,
+            priority: Priority::Demand,
+        });
         // `Drop` now discards any still-queued work instead of draining it
         // (M1: shutdown is prompt, not a drain point — see `worker_loop`), so
         // wait until the demand job (0,1) has actually been recorded before
@@ -314,14 +335,34 @@ mod tests {
         // Submit a throwaway speculative request first: the lone worker
         // will pop and block on it (via the gate), holding the queue open
         // for the rest of this test's setup.
-        pool.submit(PrefetchRequest { layer: 9, expert: 9, epoch: 0, priority: Priority::Speculative });
+        pool.submit(PrefetchRequest {
+            layer: 9,
+            expert: 9,
+            epoch: 0,
+            priority: Priority::Speculative,
+        });
 
         // Submit (0,5) as Speculative at epoch 0, then filler (0,9) Speculative,
         // then resubmit (0,5) as Demand — this must upgrade it: move it ahead
         // of (0,9) onto the demand queue and make it immune to epoch cancellation.
-        pool.submit(PrefetchRequest { layer: 0, expert: 5, epoch: 0, priority: Priority::Speculative });
-        pool.submit(PrefetchRequest { layer: 0, expert: 9, epoch: 0, priority: Priority::Speculative });
-        pool.submit(PrefetchRequest { layer: 0, expert: 5, epoch: 0, priority: Priority::Demand });
+        pool.submit(PrefetchRequest {
+            layer: 0,
+            expert: 5,
+            epoch: 0,
+            priority: Priority::Speculative,
+        });
+        pool.submit(PrefetchRequest {
+            layer: 0,
+            expert: 9,
+            epoch: 0,
+            priority: Priority::Speculative,
+        });
+        pool.submit(PrefetchRequest {
+            layer: 0,
+            expert: 5,
+            epoch: 0,
+            priority: Priority::Demand,
+        });
 
         // Bump the epoch so any epoch-0 speculative still queued would be
         // cancelled. (0,5) must survive this because it was upgraded to Demand.
@@ -404,12 +445,22 @@ mod tests {
 
         // Throwaway job (distinct key, outside both ranges): the lone worker
         // pops it and blocks on the gate, holding the queue open for setup.
-        pool.submit(PrefetchRequest { layer: 9, expert: 999, epoch: 0, priority: Priority::Speculative });
+        pool.submit(PrefetchRequest {
+            layer: 9,
+            expert: 999,
+            epoch: 0,
+            priority: Priority::Speculative,
+        });
 
         // STALE speculative for ids 0..K stamped epoch 0 (submitted FIRST, so
         // FIFO puts them ahead of the fresh ids).
         for e in 0..K {
-            pool.submit(PrefetchRequest { layer: 0, expert: e, epoch: 0, priority: Priority::Speculative });
+            pool.submit(PrefetchRequest {
+                layer: 0,
+                expert: e,
+                epoch: 0,
+                priority: Priority::Speculative,
+            });
         }
         // Bump the pool epoch to 1: every still-queued epoch-0 spec is now stale.
         let new_epoch = pool.bump_epoch();
@@ -417,7 +468,12 @@ mod tests {
         // FRESH speculative for ids K..2K stamped epoch 1 (== pool epoch, NOT
         // stale) — these must run.
         for e in K..2 * K {
-            pool.submit(PrefetchRequest { layer: 0, expert: e, epoch: 1, priority: Priority::Speculative });
+            pool.submit(PrefetchRequest {
+                layer: 0,
+                expert: e,
+                epoch: 1,
+                priority: Priority::Speculative,
+            });
         }
 
         // Release the worker; it drains the FIFO: throwaway, then all stale ids
@@ -426,8 +482,7 @@ mod tests {
 
         // Bounded-spin until every FRESH id has run. Once they all have, every
         // stale id (ahead of them in FIFO) has necessarily been popped already.
-        let fresh: std::collections::HashSet<(usize, usize)> =
-            (K..2 * K).map(|e| (0, e)).collect();
+        let fresh: std::collections::HashSet<(usize, usize)> = (K..2 * K).map(|e| (0, e)).collect();
         let mut waited = 0;
         loop {
             let have: std::collections::HashSet<(usize, usize)> =

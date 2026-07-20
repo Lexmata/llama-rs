@@ -125,10 +125,14 @@ impl SafeTensorsLoader {
     /// probing the same `model.`/`language_model.model.` prefixes as
     /// `load_batched_expert_tensor`. Shared by both so the eager fusion path
     /// and the lazy per-expert spec path can never drift.
-    fn expert_tensor_name(&self, layer_idx: usize, expert_idx: usize, proj: &str) -> Option<String> {
-        let name_for = |prefix: &str| {
-            format!("{prefix}layers.{layer_idx}.mlp.experts.{expert_idx}.{proj}")
-        };
+    fn expert_tensor_name(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        proj: &str,
+    ) -> Option<String> {
+        let name_for =
+            |prefix: &str| format!("{prefix}layers.{layer_idx}.mlp.experts.{expert_idx}.{proj}");
         ["model.", "language_model.model."]
             .into_iter()
             .map(name_for)
@@ -859,9 +863,21 @@ pub(crate) mod tests {
         let down_data = vec![[0.4f32; 32]; n_experts];
 
         for e in 0..n_experts {
-            tensors.push((gate_names[e].as_str(), vec![ffn, hidden], gate_data[e].as_slice()));
-            tensors.push((up_names[e].as_str(), vec![ffn, hidden], up_data[e].as_slice()));
-            tensors.push((down_names[e].as_str(), vec![hidden, ffn], down_data[e].as_slice()));
+            tensors.push((
+                gate_names[e].as_str(),
+                vec![ffn, hidden],
+                gate_data[e].as_slice(),
+            ));
+            tensors.push((
+                up_names[e].as_str(),
+                vec![ffn, hidden],
+                up_data[e].as_slice(),
+            ));
+            tensors.push((
+                down_names[e].as_str(),
+                vec![hidden, ffn],
+                down_data[e].as_slice(),
+            ));
         }
 
         write_safetensors_file(&dir.path().join("model.safetensors"), &tensors);

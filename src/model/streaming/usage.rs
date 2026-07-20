@@ -118,11 +118,9 @@ impl UsageFile {
 
         let mut fingerprint = Vec::with_capacity(fp_count);
         for _ in 0..fp_count {
-            let layer_idx =
-                u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
+            let layer_idx = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
             pos += 4;
-            let expert_count =
-                u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
+            let expert_count = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
             pos += 4;
             fingerprint.push((layer_idx, expert_count));
         }
@@ -343,7 +341,10 @@ mod tests {
         std::fs::write(&path, &buf).unwrap();
 
         let result = std::panic::catch_unwind(|| UsageFile::load(&path, &[]));
-        assert!(result.is_ok(), "load must not panic on the +4 overflow boundary");
+        assert!(
+            result.is_ok(),
+            "load must not panic on the +4 overflow boundary"
+        );
         assert!(result.unwrap().is_none());
     }
 
@@ -371,9 +372,9 @@ mod tests {
         let uf = UsageFile {
             fingerprint: fp.clone(),
             heats: vec![
-                (0, 2, 5.0),         // valid: layer 0, expert 2 < 4
-                (0, 99, f32::MAX),   // invalid: expert out of range for layer 0
-                (0, 0, -1.0),        // invalid: non-positive heat
+                (0, 2, 5.0),       // valid: layer 0, expert 2 < 4
+                (0, 99, f32::MAX), // invalid: expert out of range for layer 0
+                (0, 0, -1.0),      // invalid: non-positive heat
             ],
         };
         uf.save(&path).unwrap();

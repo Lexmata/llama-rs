@@ -1960,7 +1960,9 @@ mod tests {
             ..Default::default()
         };
 
-        let err = Engine::load(config).err().expect("streaming + gpu must be rejected");
+        let err = Engine::load(config)
+            .err()
+            .expect("streaming + gpu must be rejected");
         match err {
             EngineError::Other(msg) => {
                 assert!(
@@ -1987,7 +1989,9 @@ mod tests {
             ..Default::default()
         };
 
-        let err = Engine::load(config).err().expect("bogus model path must still fail");
+        let err = Engine::load(config)
+            .err()
+            .expect("bogus model path must still fail");
         if let EngineError::Other(msg) = &err {
             assert!(
                 !msg.contains("CPU-only"),

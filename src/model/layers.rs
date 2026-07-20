@@ -1257,18 +1257,20 @@ impl TransformerLayer {
     pub fn ffn(&self) -> Option<&FeedForward> {
         match &self.ffn_layer {
             FfnLayer::Dense(ffn) => Some(ffn),
-            FfnLayer::NoGate(_) | FfnLayer::Moe(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
-                None
-            }
+            FfnLayer::NoGate(_)
+            | FfnLayer::Moe(_)
+            | FfnLayer::DeepSeekMoe(_)
+            | FfnLayer::Identity => None,
         }
     }
 
     /// Get the MoE layer if this is not a dense or NoGate FFN layer
     pub fn moe(&self) -> Option<&super::moe::MoeLayer> {
         match &self.ffn_layer {
-            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
-                None
-            }
+            FfnLayer::Dense(_)
+            | FfnLayer::NoGate(_)
+            | FfnLayer::DeepSeekMoe(_)
+            | FfnLayer::Identity => None,
             FfnLayer::Moe(moe) => Some(moe),
         }
     }
@@ -1277,7 +1279,9 @@ impl TransformerLayer {
     /// dense, generic-MoE, or NoGate FFN layer
     pub fn deepseek_moe(&self) -> Option<&super::deepseek_moe::DeepSeekMoeLayer> {
         match &self.ffn_layer {
-            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => None,
+            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => {
+                None
+            }
             FfnLayer::DeepSeekMoe(moe) => Some(moe),
         }
     }
@@ -1285,9 +1289,10 @@ impl TransformerLayer {
     /// Get the NoGate FFN layer if this is not a dense or MoE layer
     pub fn no_gate_ffn(&self) -> Option<&NoGateFeedForward> {
         match &self.ffn_layer {
-            FfnLayer::Dense(_) | FfnLayer::Moe(_) | FfnLayer::DeepSeekMoe(_) | FfnLayer::Identity => {
-                None
-            }
+            FfnLayer::Dense(_)
+            | FfnLayer::Moe(_)
+            | FfnLayer::DeepSeekMoe(_)
+            | FfnLayer::Identity => None,
             FfnLayer::NoGate(ffn) => Some(ffn),
         }
     }
@@ -1693,7 +1698,8 @@ impl TransformerLayer {
         let mut ffn_outs: Vec<Tensor> = match &self.ffn_layer {
             FfnLayer::Moe(moe) => {
                 let refs: Vec<&Tensor> = ffn_norm_outs.iter().collect();
-                moe.forward_batch(&refs, backend).map_err(ModelError::Backend)?
+                moe.forward_batch(&refs, backend)
+                    .map_err(ModelError::Backend)?
             }
             FfnLayer::DeepSeekMoe(moe) => {
                 let refs: Vec<&Tensor> = ffn_norm_outs.iter().collect();
@@ -1719,7 +1725,8 @@ impl TransformerLayer {
         for i in 0..n {
             let h = post_attn[i];
             let hidden_size = h.shape().last().copied().unwrap_or(0);
-            let mut ffn_out = std::mem::replace(&mut ffn_outs[i], Tensor::zeros(vec![0], DType::F32));
+            let mut ffn_out =
+                std::mem::replace(&mut ffn_outs[i], Tensor::zeros(vec![0], DType::F32));
 
             if let Some(ref norm) = self.post_ffn_norm {
                 let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -2167,34 +2174,55 @@ mod tests {
 
         let make_attn = |after_rope: bool| {
             let wq = Linear::new(
-                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
-                                   0.0, 1.0, 0.0, 0.0,
-                                   0.0, 0.0, 1.0, 0.0,
-                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                Tensor::from_f32(
+                    &[
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    vec![hidden, head_dim],
+                )
+                .unwrap(),
                 None,
-            ).unwrap();
+            )
+            .unwrap();
             let wk = Linear::new(
-                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
-                                   0.0, 1.0, 0.0, 0.0,
-                                   0.0, 0.0, 1.0, 0.0,
-                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                Tensor::from_f32(
+                    &[
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    vec![hidden, head_dim],
+                )
+                .unwrap(),
                 None,
-            ).unwrap();
+            )
+            .unwrap();
             let wv = Linear::new(
-                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
-                                   0.0, 1.0, 0.0, 0.0,
-                                   0.0, 0.0, 1.0, 0.0,
-                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                Tensor::from_f32(
+                    &[
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    vec![hidden, head_dim],
+                )
+                .unwrap(),
                 None,
-            ).unwrap();
+            )
+            .unwrap();
             let wo = Linear::new(
-                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
-                                   0.0, 1.0, 0.0, 0.0,
-                                   0.0, 0.0, 1.0, 0.0,
-                                   0.0, 0.0, 0.0, 1.0], vec![head_dim, hidden]).unwrap(),
+                Tensor::from_f32(
+                    &[
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    vec![head_dim, hidden],
+                )
+                .unwrap(),
                 None,
-            ).unwrap();
-            let mut attn = Attention::with_rope_type(wq, wk, wv, wo, num_heads, num_kv_heads, head_dim, false);
+            )
+            .unwrap();
+            let mut attn =
+                Attention::with_rope_type(wq, wk, wv, wo, num_heads, num_kv_heads, head_dim, false);
             let norm_w = Tensor::from_f32(&[2.0, 1.0, 2.0, 1.0], vec![head_dim]).unwrap();
             let q_norm = RMSNorm::new(norm_w.clone(), 1e-6).unwrap();
             let k_norm = RMSNorm::new(norm_w, 1e-6).unwrap();
@@ -2210,14 +2238,32 @@ mod tests {
         let mut k_cache_before = Tensor::zeros(vec![num_kv_heads, 8, head_dim], DType::F32);
         let mut v_cache_before = Tensor::zeros(vec![num_kv_heads, 8, head_dim], DType::F32);
         let out_before = attn_before
-            .forward(&x, &mut k_cache_before, &mut v_cache_before, 2, 10000.0, 1.0, &backend, false)
+            .forward(
+                &x,
+                &mut k_cache_before,
+                &mut v_cache_before,
+                2,
+                10000.0,
+                1.0,
+                &backend,
+                false,
+            )
             .unwrap();
 
         let attn_after = make_attn(true);
         let mut k_cache_after = Tensor::zeros(vec![num_kv_heads, 8, head_dim], DType::F32);
         let mut v_cache_after = Tensor::zeros(vec![num_kv_heads, 8, head_dim], DType::F32);
         let out_after = attn_after
-            .forward(&x, &mut k_cache_after, &mut v_cache_after, 2, 10000.0, 1.0, &backend, false)
+            .forward(
+                &x,
+                &mut k_cache_after,
+                &mut v_cache_after,
+                2,
+                10000.0,
+                1.0,
+                &backend,
+                false,
+            )
             .unwrap();
 
         let before_data = out_before.as_f32().unwrap();
@@ -2244,34 +2290,55 @@ mod tests {
 
         let make_attn = |after_rope: bool| {
             let wq = Linear::new(
-                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
-                                   0.0, 1.0, 0.0, 0.0,
-                                   0.0, 0.0, 1.0, 0.0,
-                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                Tensor::from_f32(
+                    &[
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    vec![hidden, head_dim],
+                )
+                .unwrap(),
                 None,
-            ).unwrap();
+            )
+            .unwrap();
             let wk = Linear::new(
-                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
-                                   0.0, 1.0, 0.0, 0.0,
-                                   0.0, 0.0, 1.0, 0.0,
-                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                Tensor::from_f32(
+                    &[
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    vec![hidden, head_dim],
+                )
+                .unwrap(),
                 None,
-            ).unwrap();
+            )
+            .unwrap();
             let wv = Linear::new(
-                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
-                                   0.0, 1.0, 0.0, 0.0,
-                                   0.0, 0.0, 1.0, 0.0,
-                                   0.0, 0.0, 0.0, 1.0], vec![hidden, head_dim]).unwrap(),
+                Tensor::from_f32(
+                    &[
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    vec![hidden, head_dim],
+                )
+                .unwrap(),
                 None,
-            ).unwrap();
+            )
+            .unwrap();
             let wo = Linear::new(
-                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0,
-                                   0.0, 1.0, 0.0, 0.0,
-                                   0.0, 0.0, 1.0, 0.0,
-                                   0.0, 0.0, 0.0, 1.0], vec![head_dim, hidden]).unwrap(),
+                Tensor::from_f32(
+                    &[
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    vec![head_dim, hidden],
+                )
+                .unwrap(),
                 None,
-            ).unwrap();
-            let mut attn = Attention::with_rope_type(wq, wk, wv, wo, num_heads, num_kv_heads, head_dim, false);
+            )
+            .unwrap();
+            let mut attn =
+                Attention::with_rope_type(wq, wk, wv, wo, num_heads, num_kv_heads, head_dim, false);
             let norm_w = Tensor::from_f32(&[2.0, 1.0, 2.0, 1.0], vec![head_dim]).unwrap();
             let q_norm = RMSNorm::new(norm_w.clone(), 1e-6).unwrap();
             let k_norm = RMSNorm::new(norm_w, 1e-6).unwrap();
@@ -2308,8 +2375,7 @@ mod tests {
             .unwrap();
 
         let attn_after = make_attn(true);
-        let mut tq_cache_after =
-            TurboQuantKVCache::new(1, num_kv_heads, 8, head_dim, tq_config);
+        let mut tq_cache_after = TurboQuantKVCache::new(1, num_kv_heads, 8, head_dim, tq_config);
         tq_cache_after.write_kv(0, &dummy_k, &dummy_v);
         let out_after = attn_after
             .forward_turboquant(&x, &mut tq_cache_after, 0, 2, 10000.0, 1.0, &backend)
@@ -2398,7 +2464,18 @@ mod tests {
         let x = Tensor::from_f32(&[1.0, 0.5, -0.5, 0.25], vec![4]).unwrap();
 
         let out = layer
-            .forward(&x, &mut k_cache, &mut v_cache, 0, 10000.0, 1.0, &backend, None, None, false)
+            .forward(
+                &x,
+                &mut k_cache,
+                &mut v_cache,
+                0,
+                10000.0,
+                1.0,
+                &backend,
+                None,
+                None,
+                false,
+            )
             .unwrap();
 
         assert_eq!(out.shape(), &[4]);
@@ -2473,10 +2550,18 @@ mod tests {
         );
 
         let attn_norm = NormLayer::RMS(
-            RMSNorm::new(Tensor::from_f32(&[1.0; HIDDEN], vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+            RMSNorm::new(
+                Tensor::from_f32(&[1.0; HIDDEN], vec![HIDDEN]).unwrap(),
+                1e-5,
+            )
+            .unwrap(),
         );
         let ffn_norm = NormLayer::RMS(
-            RMSNorm::new(Tensor::from_f32(&[1.0; HIDDEN], vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+            RMSNorm::new(
+                Tensor::from_f32(&[1.0; HIDDEN], vec![HIDDEN]).unwrap(),
+                1e-5,
+            )
+            .unwrap(),
         );
 
         TransformerLayer {
@@ -2502,7 +2587,9 @@ mod tests {
         let layer = split_test_moe_layer();
         let backend = crate::backend::cpu::CpuBackend::new();
         let x = Tensor::from_f32(
-            &(0..HIDDEN).map(|j| ((j as f32) * 0.3).sin()).collect::<Vec<_>>(),
+            &(0..HIDDEN)
+                .map(|j| ((j as f32) * 0.3).sin())
+                .collect::<Vec<_>>(),
             vec![HIDDEN],
         )
         .unwrap();
@@ -2574,10 +2661,12 @@ mod tests {
         // Non-trivial (non-uniform) post-attention and post-FFN norm gains so
         // these branches genuinely alter the values — a no-op norm would leave
         // the branch technically covered but numerically invisible.
-        let pan_gains: Vec<f32> =
-            (0..HIDDEN).map(|i| 0.5 + ((i as f32) * 0.41).sin().abs()).collect();
-        let pfn_gains: Vec<f32> =
-            (0..HIDDEN).map(|i| 0.7 + ((i as f32) * 0.53).cos().abs()).collect();
+        let pan_gains: Vec<f32> = (0..HIDDEN)
+            .map(|i| 0.5 + ((i as f32) * 0.41).sin().abs())
+            .collect();
+        let pfn_gains: Vec<f32> = (0..HIDDEN)
+            .map(|i| 0.7 + ((i as f32) * 0.53).cos().abs())
+            .collect();
         layer.post_attn_norm = Some(NormLayer::RMS(
             RMSNorm::new(Tensor::from_f32(&pan_gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
         ));
@@ -2587,20 +2676,35 @@ mod tests {
 
         // PLIE triple. inp_gate: [HIDDEN -> N_EPL]; proj: [N_EPL -> HIDDEN];
         // post_norm over HIDDEN. Deterministic non-trivial weights.
-        let gate_w: Vec<f32> =
-            (0..HIDDEN * N_EPL).map(|i| (((i + 3) as f32) * 0.09).sin() * 0.4).collect();
-        let proj_w: Vec<f32> =
-            (0..N_EPL * HIDDEN).map(|i| (((i + 5) as f32) * 0.07).cos() * 0.3).collect();
-        let plie_norm_gains: Vec<f32> =
-            (0..HIDDEN).map(|i| 0.6 + ((i as f32) * 0.29).sin().abs()).collect();
+        let gate_w: Vec<f32> = (0..HIDDEN * N_EPL)
+            .map(|i| (((i + 3) as f32) * 0.09).sin() * 0.4)
+            .collect();
+        let proj_w: Vec<f32> = (0..N_EPL * HIDDEN)
+            .map(|i| (((i + 5) as f32) * 0.07).cos() * 0.3)
+            .collect();
+        let plie_norm_gains: Vec<f32> = (0..HIDDEN)
+            .map(|i| 0.6 + ((i as f32) * 0.29).sin().abs())
+            .collect();
         layer.plie_inp_gate = Some(
-            Linear::new(Tensor::from_f32(&gate_w, vec![HIDDEN, N_EPL]).unwrap(), None).unwrap(),
+            Linear::new(
+                Tensor::from_f32(&gate_w, vec![HIDDEN, N_EPL]).unwrap(),
+                None,
+            )
+            .unwrap(),
         );
         layer.plie_proj = Some(
-            Linear::new(Tensor::from_f32(&proj_w, vec![N_EPL, HIDDEN]).unwrap(), None).unwrap(),
+            Linear::new(
+                Tensor::from_f32(&proj_w, vec![N_EPL, HIDDEN]).unwrap(),
+                None,
+            )
+            .unwrap(),
         );
         layer.plie_post_norm = Some(
-            RMSNorm::new(Tensor::from_f32(&plie_norm_gains, vec![HIDDEN]).unwrap(), 1e-5).unwrap(),
+            RMSNorm::new(
+                Tensor::from_f32(&plie_norm_gains, vec![HIDDEN]).unwrap(),
+                1e-5,
+            )
+            .unwrap(),
         );
 
         // Per-layer output scale (Gemma 4). Non-1.0 so the scale branch bites.
@@ -2697,9 +2801,10 @@ mod tests {
             })
             .collect();
         let pa_refs: Vec<&Tensor> = post_attn.iter().collect();
-        let pl_opts: Vec<Option<&[f32]>> =
-            pl_inputs.iter().map(|p| Some(p.as_slice())).collect();
-        let batched = layer.forward_ffn_batch(&pa_refs, &pl_opts, &backend).unwrap();
+        let pl_opts: Vec<Option<&[f32]>> = pl_inputs.iter().map(|p| Some(p.as_slice())).collect();
+        let batched = layer
+            .forward_ffn_batch(&pa_refs, &pl_opts, &backend)
+            .unwrap();
 
         assert_eq!(batched.len(), N_TOK);
         for t in 0..N_TOK {
@@ -2738,14 +2843,19 @@ mod tests {
         // expert SETS (not merely a different order): the ffn_norm'd route
         // picks {3, 0}, the raw route picks {3, 1}.
         let post_attn = Tensor::from_f32(
-            &(0..HIDDEN).map(|j| ((j as f32 + 7.0) * 0.7).cos() * 0.9).collect::<Vec<_>>(),
+            &(0..HIDDEN)
+                .map(|j| ((j as f32 + 7.0) * 0.7).cos() * 0.9)
+                .collect::<Vec<_>>(),
             vec![HIDDEN],
         )
         .unwrap();
 
         // What the FFN actually routes: router.route(ffn_norm(post_attn)).
         let mut normed = Tensor::zeros(vec![HIDDEN], DType::F32);
-        layer.ffn_norm.forward(&post_attn, &mut normed, &backend).unwrap();
+        layer
+            .ffn_norm
+            .forward(&post_attn, &mut normed, &backend)
+            .unwrap();
         let moe = match &layer.ffn_layer {
             FfnLayer::Moe(m) => m,
             _ => unreachable!("split_test_moe_layer builds FfnLayer::Moe"),
@@ -2802,7 +2912,10 @@ mod tests {
             },
             attn_qkv: lin(),
             attn_gate: lin(),
-            ssm_ba: BetaAlphaProjection::Separate { beta: lin(), alpha: lin() },
+            ssm_ba: BetaAlphaProjection::Separate {
+                beta: lin(),
+                alpha: lin(),
+            },
             ssm_conv1d_weight: Tensor::zeros(vec![1, 1], DType::F32),
             ssm_a: Tensor::zeros(vec![1], DType::F32),
             ssm_dt_bias: Tensor::zeros(vec![1], DType::F32),
@@ -2826,7 +2939,12 @@ mod tests {
             ssm_d: None,
             ssm_norm: None,
             ssm_out: lin(),
-            config: MambaConfig { d_inner: 1, d_state: 1, dt_rank: 1, conv_kernel: 1 },
+            config: MambaConfig {
+                d_inner: 1,
+                d_state: 1,
+                dt_rank: 1,
+                conv_kernel: 1,
+            },
         }))
     }
 
@@ -2843,7 +2961,14 @@ mod tests {
             ssm_d: None,
             ssm_norm: RMSNorm::new(Tensor::from_f32(&[1.0], vec![1]).unwrap(), 1e-5).unwrap(),
             ssm_out: lin(),
-            config: Mamba2Config { d_inner: 1, d_state: 1, n_heads: 1, head_dim: 1, n_groups: 1, conv_kernel: 1 },
+            config: Mamba2Config {
+                d_inner: 1,
+                d_state: 1,
+                n_heads: 1,
+                head_dim: 1,
+                n_groups: 1,
+                conv_kernel: 1,
+            },
         }))
     }
 
@@ -2856,43 +2981,58 @@ mod tests {
     /// plus the tempdir keeping its GGUF alive.
     fn streamed_moe_ffn() -> (FfnLayer, tempfile::TempDir) {
         use crate::model::moe::{ExpertBank, MoeConfig, MoeLayer, MoeRouter};
-        use crate::model::streaming::{store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource};
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
+        };
 
         let (dir, f, specs) = test_fixture();
         let store = std::sync::Arc::new(ExpertStore::new(
             std::sync::Arc::new(WeightSource::Gguf(f)),
-            StreamingConfig { enabled: true, cache: CacheMode::Lru, budget_bytes: Some(1 << 20), ..Default::default() },
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
         ));
         let n = specs.len();
         store.register_layer(0, specs);
 
-        let mut moe = MoeLayer::new(4, MoeConfig {
-            num_experts: n,
-            num_experts_per_token: 1,
-            expert_hidden_dim: 8,
-            num_shared_experts: 0,
-            aux_loss_coef: 0.0,
-            normalize_router_logits: false,
-            renormalize_topk: true,
-        });
-        moe.router = MoeRouter::from_weight(
-            Tensor::zeros(vec![4, n], DType::F32), 1, false, true,
+        let mut moe = MoeLayer::new(
+            4,
+            MoeConfig {
+                num_experts: n,
+                num_experts_per_token: 1,
+                expert_hidden_dim: 8,
+                num_shared_experts: 0,
+                aux_loss_coef: 0.0,
+                normalize_router_logits: false,
+                renormalize_topk: true,
+            },
         );
-        moe.experts = ExpertBank::Streamed { store, layer_idx: 0, num_experts: n };
+        moe.router = MoeRouter::from_weight(Tensor::zeros(vec![4, n], DType::F32), 1, false, true);
+        moe.experts = ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: n,
+        };
         (FfnLayer::Moe(moe), dir)
     }
 
     fn resident_moe_ffn() -> FfnLayer {
         use crate::model::moe::{ExpertBank, MoeConfig, MoeExpert, MoeLayer};
-        let mut moe = MoeLayer::new(4, MoeConfig {
-            num_experts: 2,
-            num_experts_per_token: 1,
-            expert_hidden_dim: 8,
-            num_shared_experts: 0,
-            aux_loss_coef: 0.0,
-            normalize_router_logits: false,
-            renormalize_topk: true,
-        });
+        let mut moe = MoeLayer::new(
+            4,
+            MoeConfig {
+                num_experts: 2,
+                num_experts_per_token: 1,
+                expert_hidden_dim: 8,
+                num_shared_experts: 0,
+                aux_loss_coef: 0.0,
+                normalize_router_logits: false,
+                renormalize_topk: true,
+            },
+        );
         moe.experts = ExpertBank::Resident(vec![MoeExpert::new(4, 8), MoeExpert::new(4, 8)]);
         FfnLayer::Moe(moe)
     }
@@ -2906,9 +3046,11 @@ mod tests {
     }
 
     fn assemble_layer(attn: AttentionLayer, ffn: FfnLayer, parallel: bool) -> TransformerLayer {
-        let rms = || NormLayer::RMS(
-            RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![4]).unwrap(), 1e-5).unwrap(),
-        );
+        let rms = || {
+            NormLayer::RMS(
+                RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![4]).unwrap(), 1e-5).unwrap(),
+            )
+        };
         TransformerLayer {
             attn_norm: rms(),
             attn_layer: attn,
@@ -2977,18 +3119,28 @@ mod tests {
         use crate::model::moe::{ExpertBank, MoeConfig, MoeLayer, MoeRouter};
         match src {
             FfnLayer::Moe(m) => match &m.experts {
-                ExpertBank::Streamed { store, layer_idx, num_experts } => {
-                    let mut moe = MoeLayer::new(4, MoeConfig {
-                        num_experts: *num_experts,
-                        num_experts_per_token: 1,
-                        expert_hidden_dim: 8,
-                        num_shared_experts: 0,
-                        aux_loss_coef: 0.0,
-                        normalize_router_logits: false,
-                        renormalize_topk: true,
-                    });
+                ExpertBank::Streamed {
+                    store,
+                    layer_idx,
+                    num_experts,
+                } => {
+                    let mut moe = MoeLayer::new(
+                        4,
+                        MoeConfig {
+                            num_experts: *num_experts,
+                            num_experts_per_token: 1,
+                            expert_hidden_dim: 8,
+                            num_shared_experts: 0,
+                            aux_loss_coef: 0.0,
+                            normalize_router_logits: false,
+                            renormalize_topk: true,
+                        },
+                    );
                     moe.router = MoeRouter::from_weight(
-                        Tensor::zeros(vec![4, *num_experts], DType::F32), 1, false, true,
+                        Tensor::zeros(vec![4, *num_experts], DType::F32),
+                        1,
+                        false,
+                        true,
                     );
                     moe.experts = ExpertBank::Streamed {
                         store: std::sync::Arc::clone(store),
@@ -3023,12 +3175,19 @@ mod tests {
         use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
         use crate::model::deepseek_moe::DeepSeekMoeLayer;
         use crate::model::moe::ExpertBank;
-        use crate::model::streaming::{store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource};
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
+        };
 
         let (dir, f, specs) = test_fixture();
         let store = std::sync::Arc::new(ExpertStore::new(
             std::sync::Arc::new(WeightSource::Gguf(f)),
-            StreamingConfig { enabled: true, cache: CacheMode::Lru, budget_bytes: Some(1 << 20), ..Default::default() },
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
         ));
         let n = specs.len();
         store.register_layer(0, specs);
@@ -3052,7 +3211,11 @@ mod tests {
             1,
             router_weight,
             None,
-            ExpertBank::Streamed { store, layer_idx: 0, num_experts: n },
+            ExpertBank::Streamed {
+                store,
+                layer_idx: 0,
+                num_experts: n,
+            },
             vec![],
         )
         .unwrap();
@@ -3064,7 +3227,9 @@ mod tests {
     #[test]
     fn expert_bank_is_streamed_variant_only() {
         use crate::model::moe::{ExpertBank, MoeExpert};
-        use crate::model::streaming::{store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource};
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
+        };
 
         let resident = ExpertBank::Resident(vec![MoeExpert::new(4, 8)]);
         assert!(!resident.is_streamed(), "resident bank is not streamed");
@@ -3072,12 +3237,23 @@ mod tests {
         let (_dir, f, specs) = test_fixture();
         let store = std::sync::Arc::new(ExpertStore::new(
             std::sync::Arc::new(WeightSource::Gguf(f)),
-            StreamingConfig { enabled: true, cache: CacheMode::Lru, budget_bytes: Some(1 << 20), ..Default::default() },
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
         ));
         let n = specs.len();
         store.register_layer(0, specs);
-        let streamed = ExpertBank::Streamed { store, layer_idx: 0, num_experts: n };
-        assert!(streamed.is_streamed(), "streamed bank must report is_streamed");
+        let streamed = ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: n,
+        };
+        assert!(
+            streamed.is_streamed(),
+            "streamed bank must report is_streamed"
+        );
     }
-
 }

@@ -17,10 +17,7 @@ pub(crate) fn parse_split_name(path: &Path) -> Option<SplitName> {
     let stem_and_suffix = file_name.strip_suffix(".gguf")?;
 
     let of_idx = stem_and_suffix.rfind("-of-")?;
-    let (prefix, count_part) = (
-        &stem_and_suffix[..of_idx],
-        &stem_and_suffix[of_idx + 4..],
-    );
+    let (prefix, count_part) = (&stem_and_suffix[..of_idx], &stem_and_suffix[of_idx + 4..]);
     if count_part.len() != 5 || !count_part.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

@@ -229,7 +229,10 @@ impl ModelLoader {
         let freq_scale = get_f32_or(&format!("{}.rope.scale_linear", arch), 1.0);
 
         // Hunyuan NTK-alpha RoPE rescale (v1 dense/MoE only — Hy3 uses plain RoPE).
-        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
+        if matches!(
+            architecture,
+            Architecture::HunyuanDense | Architecture::HunyuanMoe
+        ) {
             let alpha = get_f32_or(&format!("{}.rope.scaling.alpha", arch), 1.0);
             if alpha != 1.0 {
                 freq_base = hunyuan_ntk_alpha_freq_base(freq_base, alpha, head_dim);
@@ -667,7 +670,10 @@ impl ModelLoader {
         }
 
         // Hunyuan CLA: cross-layer KV sharing (v1 dense/MoE only).
-        if matches!(architecture, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
+        if matches!(
+            architecture,
+            Architecture::HunyuanDense | Architecture::HunyuanMoe
+        ) {
             let cla_share_factor =
                 get_u32(&format!("{}.attention.cla_share_factor", arch)).unwrap_or(1) as usize;
             if cla_share_factor > 1 {
@@ -1240,7 +1246,10 @@ fn load_transformer_layer(
 
     // Load FFN: MoE, dense, or dummy for pure Mamba without FFN
     let ffn_layer = if config.is_moe_layer(layer_idx) {
-        if matches!(source.architecture(), Architecture::HunyuanMoe | Architecture::Hy3) {
+        if matches!(
+            source.architecture(),
+            Architecture::HunyuanMoe | Architecture::Hy3
+        ) {
             load_hunyuan_moe_layer(source, layer_idx)?
         } else {
             load_moe_layer(source, layer_idx)?
@@ -3039,7 +3048,10 @@ mod tests {
 
         let err = load_hunyuan_moe_layer(&source, 3).unwrap_err();
         let msg = format!("{err}");
-        assert!(msg.contains("layer 3"), "error should name the layer index, got: {msg}");
+        assert!(
+            msg.contains("layer 3"),
+            "error should name the layer index, got: {msg}"
+        );
         assert!(
             msg.contains("blk.3.ffn_expert_bias"),
             "error should name the exact tensor key that was tried, got: {msg}"
@@ -3071,7 +3083,10 @@ mod tests {
         let vocab = 12usize;
 
         let const_bytes = |n: usize, value: f32| -> Vec<u8> {
-            vec![value; n].iter().flat_map(|f| f.to_le_bytes()).collect()
+            vec![value; n]
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect()
         };
 
         let mut b = GgufBuilder::new()
@@ -3185,7 +3200,8 @@ mod tests {
 
         let mut loader = ModelLoader::load(&path).unwrap();
         assert_eq!(
-            loader.config().num_experts, 0,
+            loader.config().num_experts,
+            0,
             "fixture must be dense (no expert_count metadata)"
         );
 
@@ -3231,20 +3247,11 @@ mod tests {
             .metadata("qwen2moe.embedding_length", MetadataValue::Uint32(8))
             .metadata("qwen2moe.block_count", MetadataValue::Uint32(1))
             .metadata("qwen2moe.attention.head_count", MetadataValue::Uint32(2))
-            .metadata(
-                "qwen2moe.attention.head_count_kv",
-                MetadataValue::Uint32(2),
-            )
-            .metadata(
-                "qwen2moe.feed_forward_length",
-                MetadataValue::Uint32(16),
-            )
+            .metadata("qwen2moe.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("qwen2moe.feed_forward_length", MetadataValue::Uint32(16))
             .metadata("qwen2moe.expert_count", MetadataValue::Uint32(4))
             .metadata("qwen2moe.expert_used_count", MetadataValue::Uint32(2))
-            .metadata(
-                "qwen2moe.expert_weights_norm",
-                MetadataValue::Bool(false),
-            );
+            .metadata("qwen2moe.expert_weights_norm", MetadataValue::Bool(false));
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("qwen2moe.gguf");
         b = b.tensor(crate::gguf::TensorToWrite::new(
@@ -3275,14 +3282,8 @@ mod tests {
             .metadata("qwen2moe.embedding_length", MetadataValue::Uint32(8))
             .metadata("qwen2moe.block_count", MetadataValue::Uint32(1))
             .metadata("qwen2moe.attention.head_count", MetadataValue::Uint32(2))
-            .metadata(
-                "qwen2moe.attention.head_count_kv",
-                MetadataValue::Uint32(2),
-            )
-            .metadata(
-                "qwen2moe.feed_forward_length",
-                MetadataValue::Uint32(16),
-            )
+            .metadata("qwen2moe.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("qwen2moe.feed_forward_length", MetadataValue::Uint32(16))
             .metadata("qwen2moe.expert_count", MetadataValue::Uint32(4))
             .metadata("qwen2moe.expert_used_count", MetadataValue::Uint32(2));
         let dir = tempfile::TempDir::new().unwrap();
@@ -3313,14 +3314,8 @@ mod tests {
             .metadata("qwen3moe.embedding_length", MetadataValue::Uint32(8))
             .metadata("qwen3moe.block_count", MetadataValue::Uint32(1))
             .metadata("qwen3moe.attention.head_count", MetadataValue::Uint32(2))
-            .metadata(
-                "qwen3moe.attention.head_count_kv",
-                MetadataValue::Uint32(2),
-            )
-            .metadata(
-                "qwen3moe.feed_forward_length",
-                MetadataValue::Uint32(16),
-            )
+            .metadata("qwen3moe.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("qwen3moe.feed_forward_length", MetadataValue::Uint32(16))
             .metadata("qwen3moe.expert_count", MetadataValue::Uint32(4))
             .metadata("qwen3moe.expert_used_count", MetadataValue::Uint32(2));
         let dir = tempfile::TempDir::new().unwrap();

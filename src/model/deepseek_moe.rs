@@ -28,7 +28,7 @@ use crate::backend::Backend;
 use crate::backend::cpu::simd;
 use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
 use crate::model::error::{ModelError, ModelResult};
-use crate::model::moe::{fill_union_expert_slots, ExpertBank, MoeExpert};
+use crate::model::moe::{ExpertBank, MoeExpert, fill_union_expert_slots};
 use crate::tensor::Tensor;
 
 /// One DeepSeek-style MoE FFN layer.
@@ -352,8 +352,9 @@ impl DeepSeekMoeLayer {
         // bit-identity-critical, caller-specific part (DeepSeek has no
         // shared-expert gate). `fill_union_expert_slots` surfaces
         // `get_many`/`forward` errors as `BackendError`; wrap once here.
-        let results = fill_union_expert_slots(&self.routed_experts, &topk_idx, hidden_states, backend)
-            .map_err(ModelError::Backend)?;
+        let results =
+            fill_union_expert_slots(&self.routed_experts, &topk_idx, hidden_states, backend)
+                .map_err(ModelError::Backend)?;
 
         // Reduce per token in position order, then add shared experts —
         // identical math and order to `forward_selected`
@@ -368,18 +369,22 @@ impl DeepSeekMoeLayer {
             .map_err(ModelError::ConfigError)?;
 
             for shared in &self.shared_experts {
-                let shared_out = shared.forward(hidden_states[t], backend).map_err(ModelError::Backend)?;
+                let shared_out = shared
+                    .forward(hidden_states[t], backend)
+                    .map_err(ModelError::Backend)?;
                 let shared_data = shared_out.as_f32()?;
                 for (o, &s) in output_data.iter_mut().zip(shared_data.iter()) {
                     *o += s;
                 }
             }
 
-            outputs.push(Tensor::from_f32(&output_data, vec![self.hidden_dim]).map_err(|e| {
-                ModelError::ConfigError(format!(
-                    "Tensor::from_f32 in DeepSeekMoeLayer.forward_batch: {e}"
-                ))
-            })?);
+            outputs.push(
+                Tensor::from_f32(&output_data, vec![self.hidden_dim]).map_err(|e| {
+                    ModelError::ConfigError(format!(
+                        "Tensor::from_f32 in DeepSeekMoeLayer.forward_batch: {e}"
+                    ))
+                })?,
+            );
         }
 
         Ok(outputs)
@@ -746,7 +751,7 @@ mod tests {
     #[test]
     fn forward_batch_streamed_cross_chunk_equals_per_token() {
         use crate::model::streaming::{
-            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
         };
         use std::sync::Arc;
 
@@ -838,7 +843,7 @@ mod tests {
     #[test]
     fn forward_batch_streamed_three_term_reduce_is_position_order() {
         use crate::model::streaming::{
-            store::test_fixture_n, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
         };
         use std::sync::Arc;
 
@@ -915,8 +920,16 @@ mod tests {
         // per chunk the arrival order is 6,5,4. Tokens B and C route to the
         // same SET but in a DIFFERENT order than that arrival order — the exact
         // property a chunk-order (or reversed) reduce would get wrong.
-        assert_ne!(orders[1], vec![6, 5, 4], "B order must differ from union/arrival order");
-        assert_ne!(orders[2], vec![6, 5, 4], "C order must differ from union/arrival order");
+        assert_ne!(
+            orders[1],
+            vec![6, 5, 4],
+            "B order must differ from union/arrival order"
+        );
+        assert_ne!(
+            orders[2],
+            vec![6, 5, 4],
+            "C order must differ from union/arrival order"
+        );
 
         let store = Arc::new(ExpertStore::new(
             Arc::new(WeightSource::Gguf(Arc::clone(&f))),
@@ -946,8 +959,10 @@ mod tests {
         .unwrap();
 
         let refs: Vec<&Tensor> = h.iter().collect();
-        let per_token: Vec<Tensor> =
-            h.iter().map(|x| layer.forward(x, &backend).unwrap()).collect();
+        let per_token: Vec<Tensor> = h
+            .iter()
+            .map(|x| layer.forward(x, &backend).unwrap())
+            .collect();
         let batched = layer.forward_batch(&refs, &backend).unwrap();
 
         assert_eq!(batched.len(), 3);
@@ -1019,7 +1034,7 @@ mod tests {
     #[test]
     fn forward_batch_streamed_equals_resident_ground_truth() {
         use crate::model::streaming::{
-            store::test_fixture, CacheMode, ExpertStore, StreamingConfig, WeightSource,
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
         };
         use std::sync::Arc;
 
@@ -1035,7 +1050,9 @@ mod tests {
             .iter()
             .map(|s| MoeExpert {
                 gate_proj: {
-                    let b = f.tensor_slice(s.gate.shard, s.gate.offset, s.gate.len).unwrap();
+                    let b = f
+                        .tensor_slice(s.gate.shard, s.gate.offset, s.gate.len)
+                        .unwrap();
                     Tensor::new(b.to_vec(), s.gate.shape.clone(), s.gate.dtype).unwrap()
                 },
                 up_proj: {
@@ -1043,7 +1060,9 @@ mod tests {
                     Tensor::new(b.to_vec(), s.up.shape.clone(), s.up.dtype).unwrap()
                 },
                 down_proj: {
-                    let b = f.tensor_slice(s.down.shard, s.down.offset, s.down.len).unwrap();
+                    let b = f
+                        .tensor_slice(s.down.shard, s.down.offset, s.down.len)
+                        .unwrap();
                     Tensor::new(b.to_vec(), s.down.shape.clone(), s.down.dtype).unwrap()
                 },
                 use_gelu: false,

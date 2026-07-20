@@ -59,7 +59,10 @@ fn batched_prefill_branch_taken_for_streamed_moe_only() {
     );
 
     // --- Phase 3: resident model, 3-token prefill -> batched branch NOT taken ---
-    let resident = ModelLoader::load(&gguf_path).unwrap().build_model().unwrap();
+    let resident = ModelLoader::load(&gguf_path)
+        .unwrap()
+        .build_model()
+        .unwrap();
     let mut rctx = resident.create_context(backend.clone());
     BATCHED_PREFILL_LAYER_COUNT.store(0, Ordering::Relaxed);
     let _ = resident.forward(&[1, 2, 3], &mut rctx).unwrap();
