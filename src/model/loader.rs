@@ -12,8 +12,8 @@ use crate::tensor::{DType, Tensor};
 use super::Architecture;
 use super::bert::{BertLayer, BertModel};
 use super::config::{
-    ActivationType, DeepSeekMoeConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType,
-    ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
+    ActivationType, DeepSeekMoeConfig, DsaConfig, IndexerType, ModelConfig, RopeConfig,
+    RopeScalingType, RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
 };
 use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
@@ -144,7 +144,16 @@ impl ModelLoader {
 
     /// Parse model configuration from GGUF metadata
     fn parse_config(gguf: &GgufFile, architecture: &Architecture) -> ModelResult<ModelConfig> {
-        let arch = architecture.as_str();
+        // GLM-5.2's real GGUF (unsloth/GLM-5.2-GGUF) declares
+        // `general.architecture = "glm-dsa"` and namespaces every key under
+        // `glm-dsa.*` — that literal string, not `as_str()`'s HF-style
+        // `"glm_moe_dsa"` model_type, is what GGUF metadata keys are
+        // prefixed with (pinned by inspecting the real file).
+        let arch = if matches!(architecture, Architecture::GlmMoeDsa) {
+            "glm-dsa"
+        } else {
+            architecture.as_str()
+        };
 
         // Helper to get u32 metadata
         let get_u32 = |key: &str| -> ModelResult<u32> {
@@ -182,7 +191,18 @@ impl ModelLoader {
 
         let hidden_size = get_u32(&format!("{}.embedding_length", arch))? as usize;
 
-        let num_layers = get_u32(&format!("{}.block_count", arch))? as usize;
+        let block_count = get_u32(&format!("{}.block_count", arch))? as usize;
+        // GLM-5.2's `block_count` includes a trailing MTP ("nextn") block
+        // that is not a real transformer layer (verified: block_count=79,
+        // nextn_predict_layers=1 on the real GGUF → 78 transformer layers).
+        // That block is parked the same way DeepSeek's MTP head is (see
+        // `has_mtp` in deepseek.rs) rather than counted as layer 78.
+        let nextn_predict_layers = if matches!(architecture, Architecture::GlmMoeDsa) {
+            get_u32(&format!("{}.nextn_predict_layers", arch)).unwrap_or(0) as usize
+        } else {
+            0
+        };
+        let num_layers = block_count - nextn_predict_layers;
 
         // Mamba/Mamba2 have no attention heads; use SSM params or defaults
         let (num_heads, num_kv_heads, head_dim) =
@@ -407,8 +427,13 @@ impl ModelLoader {
                 scoring_func,
                 topk_method,
                 norm_topk_prob: norm_topk,
-                n_group: 1,
-                topk_group: 1,
+                // expert_group_count/expert_group_used_count (GLM-5.2's
+                // routing-group keys — DeepSeek V2/V3 GGUFs we've inspected
+                // don't carry these, so absent defaults to 1/1 = no
+                // grouping, matching prior behavior for those families).
+                n_group: get_u32(&format!("{}.expert_group_count", arch)).unwrap_or(1) as usize,
+                topk_group: get_u32(&format!("{}.expert_group_used_count", arch)).unwrap_or(1)
+                    as usize,
             };
             (mla, deepseek_moe)
         } else {
@@ -556,7 +581,7 @@ impl ModelLoader {
             mla,
             deepseek_moe,
             dsa: None,
-            num_nextn_predict_layers: 0,
+            num_nextn_predict_layers: nextn_predict_layers,
         };
 
         // Gemma 4: heterogeneous attention layers.
@@ -731,6 +756,38 @@ impl ModelLoader {
                 n_group: 1,
                 topk_group: 1,
             };
+        }
+
+        // GLM-5.2 DSA "lightning indexer" — layered on top of the
+        // DeepSeek-V3.2-shaped MLA + MoE base filled above. Keys pinned by
+        // inspecting the real unsloth/GLM-5.2-GGUF Q8_0 file.
+        if matches!(architecture, Architecture::GlmMoeDsa) {
+            let index_n_heads =
+                get_u32(&format!("{}.attention.indexer.head_count", arch))? as usize;
+            let index_head_dim =
+                get_u32(&format!("{}.attention.indexer.key_length", arch))? as usize;
+            let index_topk = get_u32(&format!("{}.attention.indexer.top_k", arch))? as usize;
+
+            // RECONCILE-6b: the real GGUF carries no per-layer
+            // `indexer_types`/topk-frequency/skip-offset metadata (unlike
+            // the SafeTensors config.json path in hf_config.rs), so
+            // topk_freq/skip_offset/rope_interleave fall back to the same
+            // absent-key defaults hf_config.rs uses, and every layer is
+            // provisionally marked `Full`. Task 2 replaces this with
+            // tensor-presence-based per-layer derivation (each block's
+            // `blk.N.indexer.*` tensors indicate its real variant) — do NOT
+            // treat this all-`Full` vec as a verified schedule.
+            let layer_types = vec![IndexerType::Full; config.num_layers];
+
+            config.dsa = Some(DsaConfig {
+                index_n_heads,
+                index_head_dim,
+                index_topk,
+                index_topk_freq: 1,
+                index_skip_topk_offset: 0,
+                rope_interleave: true,
+                layer_types,
+            });
         }
 
         Ok(config)

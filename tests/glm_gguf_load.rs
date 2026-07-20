@@ -1,0 +1,50 @@
+//! End-to-end test for GLM-5.2 (`glm-dsa`) GGUF metadata mapping.
+//!
+//! Model: unsloth/GLM-5.2-GGUF Q8_0 (17 shards, ~800 GB) — lives at
+//! ~/models/GLM-5.2-Q8_0/Q8_0 on the Spark host; skipped when absent.
+
+fn glm52_gguf_path() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let path = format!("{home}/models/GLM-5.2-Q8_0/Q8_0/GLM-5.2-Q8_0-00001-of-00017.gguf");
+    if std::path::Path::new(&path).exists() {
+        Some(path)
+    } else {
+        eprintln!("Skipping: {path} not found");
+        None
+    }
+}
+
+#[test]
+fn glm_gguf_metadata_maps_like_safetensors() {
+    let Some(path) = glm52_gguf_path() else {
+        return;
+    };
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let cfg = loader.config();
+
+    assert_eq!(
+        cfg.num_layers, 78,
+        "MTP nextn block must not count as a transformer layer"
+    );
+    assert_eq!(cfg.hidden_size, 6144);
+    assert_eq!(cfg.mla.q_lora_rank, Some(2048));
+    assert_eq!(cfg.mla.kv_lora_rank, 512);
+    assert_eq!(cfg.num_nextn_predict_layers, 1);
+    assert_eq!(cfg.deepseek_moe.first_k_dense_replace, 3);
+    assert_eq!(cfg.deepseek_moe.n_shared_experts, 1);
+    assert_eq!(cfg.num_experts, 256);
+    assert_eq!(cfg.num_experts_per_token, 8);
+    assert_eq!(
+        cfg.deepseek_moe.scoring_func,
+        llama_rs::model::ScoringFunc::Sigmoid
+    );
+    assert_eq!(cfg.deepseek_moe.routed_scaling_factor, 2.5);
+    assert!(cfg.deepseek_moe.norm_topk_prob);
+
+    let dsa = cfg.dsa.as_ref().expect("GLM GGUF must produce DsaConfig");
+    assert_eq!(
+        (dsa.index_n_heads, dsa.index_head_dim, dsa.index_topk),
+        (32, 128, 2048)
+    );
+    assert_eq!(dsa.layer_types.len(), 78);
+}
