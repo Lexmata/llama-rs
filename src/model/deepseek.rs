@@ -379,6 +379,7 @@ fn forward_deepseek_layer(
             position,
             backend,
             norm_eps,
+            None,
         )?;
 
         {
