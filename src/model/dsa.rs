@@ -1,0 +1,396 @@
+//! DeepSeek Sparse Attention (DSA) "lightning indexer" (GLM-5.2).
+//!
+//! Computes a single scalar importance score per (query, key) position pair,
+//! used upstream (in a later phase) to select the top-`k` past positions
+//! that dense MLA attention actually attends to. Pinned from the published
+//! DeepSeek-V3.2 DSA description:
+//!
+//! ```text
+//!   I_{t,s} = sum_{j=1..H_I}  W_{t,j} * ReLU( Q^I_{t,j} . K^I_s )
+//! ```
+//!
+//! - `H_I` indexer heads, each of dimension `index_head_dim`.
+//! - `K^I_s` is a single MQA key vector per token (shared across all heads).
+//! - `W_{t,j}` are per-head scalar gates for query `t`, from the `proj`
+//!   tensor.
+//! - The gated per-head dot products are summed into one scalar per `s`.
+//!
+//! Real per-layer tensors (verified against `blk.0.indexer.*` in a
+//! GLM-5.2-Q8_0 GGUF; GGUF `Linear` weights are stored `[in_features,
+//! out_features]`):
+//!
+//! | Tensor | Shape | Wiring |
+//! |---|---|---|
+//! | `attn_q_b.weight` | `[q_lora_rank=2048, H_I*index_head_dim=4096]` | `q_lora_rank -> H_I*d_I` (`H_I=32`, `d_I=128`) |
+//! | `attn_k.weight` | `[hidden=6144, index_head_dim=128]` | `hidden -> d_I` (single MQA key, shared across heads) |
+//! | `k_norm.weight` / `k_norm.bias` | `[128]` / `[128]` | LayerNorm (mean/var + scale/shift) — has both weight AND bias, unlike the crate's weight-only RMSNorm |
+//! | `proj.weight` | `[hidden=6144, H_I=32]` | `hidden -> H_I` per-head scalar gate |
+//!
+//! RoPE convention: mirrors the MLA convention already pinned in
+//! [`crate::model::mla`] for this same model family — each head's
+//! `index_head_dim` splits into `[nope | rope]` with the rotary part in the
+//! LAST `rope_dims` dimensions (`rope_dims` from `{arch}.rope.dimension_count`,
+//! 64 of 128 for GLM-5.2), interleaved `(2i, 2i+1)` pairing, no YaRN scaling
+//! (indexer rope uses a plain base frequency, no context-extension ramp).
+//! `rope_dims == 0` disables rope entirely (used by unit tests to keep the
+//! ReLU-gated sum hand-computable).
+
+use crate::backend::Backend;
+use crate::model::error::{ModelError, ModelResult};
+use crate::model::layers::{LayerNorm, Linear};
+use crate::model::rope_yarn::{RopePairing, apply_yarn_rope};
+use crate::tensor::{DType, Tensor};
+
+/// The DSA lightning indexer for one transformer layer.
+#[derive(Debug)]
+pub struct DsaIndexer {
+    /// `q_lora_rank -> H_I * index_head_dim`.
+    pub attn_q_b: Linear,
+    /// `hidden -> index_head_dim` (single MQA key, shared across heads).
+    pub attn_k: Linear,
+    /// LayerNorm (weight + bias) applied to the projected MQA key.
+    pub k_norm: LayerNorm,
+    /// `hidden -> H_I` per-head scalar gate weights.
+    pub proj: Linear,
+    /// Number of indexer heads (`H_I`).
+    pub index_n_heads: usize,
+    /// Per-head / per-key dimension (`d_I`).
+    pub index_head_dim: usize,
+    /// Number of rotated dimensions at the end of each `index_head_dim`
+    /// vector (`0` disables rope).
+    pub rope_dims: usize,
+    /// Precomputed inverse-frequency vector, length `rope_dims / 2`.
+    pub rope_inv_freq: Vec<f32>,
+}
+
+impl DsaIndexer {
+    /// Apply partial interleaved RoPE, in place, to the last `rope_dims` of
+    /// each `index_head_dim`-wide row in `data` (there are `num_rows` rows,
+    /// each stored contiguously). No-op when `rope_dims == 0`.
+    fn apply_partial_rope(
+        &self,
+        data: &mut [f32],
+        num_rows: usize,
+        position: usize,
+    ) -> ModelResult<()> {
+        if self.rope_dims == 0 {
+            return Ok(());
+        }
+        let d_i = self.index_head_dim;
+        let rope_off = d_i - self.rope_dims;
+
+        let mut scratch = Tensor::zeros(vec![num_rows, 1, self.rope_dims], DType::F32);
+        {
+            let scratch_data = scratch.as_f32_mut()?;
+            for r in 0..num_rows {
+                let src = r * d_i + rope_off;
+                let dst = r * self.rope_dims;
+                scratch_data[dst..dst + self.rope_dims]
+                    .copy_from_slice(&data[src..src + self.rope_dims]);
+            }
+        }
+        apply_yarn_rope(
+            &mut scratch,
+            position,
+            &self.rope_inv_freq,
+            1.0,
+            RopePairing::Interleaved,
+        )
+        .map_err(ModelError::Backend)?;
+        {
+            let scratch_data = scratch.as_f32()?;
+            for r in 0..num_rows {
+                let src = r * self.rope_dims;
+                let dst = r * d_i + rope_off;
+                data[dst..dst + self.rope_dims]
+                    .copy_from_slice(&scratch_data[src..src + self.rope_dims]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Project this position's MQA indexer key from `hidden` (shape
+    /// `[hidden_size]`) and write it into `key_cache[position]`.
+    ///
+    /// `key_cache` has shape `[max_seq_len, index_head_dim]`.
+    pub fn write_key(
+        &self,
+        hidden: &Tensor,
+        position: usize,
+        key_cache: &mut Tensor,
+        backend: &dyn Backend,
+    ) -> ModelResult<()> {
+        let d_i = self.index_head_dim;
+
+        let mut k = Tensor::zeros(vec![d_i], DType::F32);
+        self.attn_k
+            .forward_no_bias(hidden, &mut k, backend)
+            .map_err(ModelError::Backend)?;
+
+        let mut k_normed = Tensor::zeros(vec![d_i], DType::F32);
+        self.k_norm
+            .forward(&k, &mut k_normed, backend)
+            .map_err(ModelError::Backend)?;
+
+        {
+            let k_data = k_normed.as_f32_mut()?;
+            self.apply_partial_rope(k_data, 1, position)?;
+        }
+
+        let cache_shape = key_cache.shape();
+        if cache_shape.len() != 2 || cache_shape[1] != d_i {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "key_cache".into(),
+                expected: vec![cache_shape.first().copied().unwrap_or(0), d_i],
+                got: cache_shape.to_vec(),
+            });
+        }
+        let max_seq_len = cache_shape[0];
+        if position >= max_seq_len {
+            return Err(ModelError::ContextLengthExceeded {
+                current: position + 1,
+                max: max_seq_len,
+            });
+        }
+
+        let k_normed_data = k_normed.as_f32()?.to_vec();
+        let cache_data = key_cache.as_f32_mut()?;
+        let off = position * d_i;
+        cache_data[off..off + d_i].copy_from_slice(&k_normed_data);
+        Ok(())
+    }
+
+    /// Score every cached key at positions `0..=position` against the
+    /// current query. Returns one scalar score per position.
+    ///
+    /// `q_compressed` has shape `[q_lora_rank]`; `hidden` (shape
+    /// `[hidden_size]`) is the current query position's hidden state, used
+    /// to derive the per-head gate weights `W_{t,j}` via `proj`.
+    pub fn scores(
+        &self,
+        q_compressed: &Tensor,
+        hidden: &Tensor,
+        position: usize,
+        key_cache: &Tensor,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<f32>> {
+        let h_i = self.index_n_heads;
+        let d_i = self.index_head_dim;
+
+        let mut q = Tensor::zeros(vec![h_i * d_i], DType::F32);
+        self.attn_q_b
+            .forward_no_bias(q_compressed, &mut q, backend)
+            .map_err(ModelError::Backend)?;
+        {
+            let q_data = q.as_f32_mut()?;
+            self.apply_partial_rope(q_data, h_i, position)?;
+        }
+
+        let mut w = Tensor::zeros(vec![h_i], DType::F32);
+        self.proj
+            .forward_no_bias(hidden, &mut w, backend)
+            .map_err(ModelError::Backend)?;
+
+        let cache_shape = key_cache.shape();
+        if cache_shape.len() != 2 || cache_shape[1] != d_i {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "key_cache".into(),
+                expected: vec![cache_shape.first().copied().unwrap_or(0), d_i],
+                got: cache_shape.to_vec(),
+            });
+        }
+        if position >= cache_shape[0] {
+            return Err(ModelError::ContextLengthExceeded {
+                current: position + 1,
+                max: cache_shape[0],
+            });
+        }
+
+        let q_data = q.as_f32()?;
+        let w_data = w.as_f32()?;
+        let cache_data = key_cache.as_f32()?;
+
+        let mut scores = Vec::with_capacity(position + 1);
+        for s in 0..=position {
+            let key_row = &cache_data[s * d_i..s * d_i + d_i];
+            let mut score = 0.0f32;
+            for j in 0..h_i {
+                let q_row = &q_data[j * d_i..j * d_i + d_i];
+                let dot: f32 = q_row.iter().zip(key_row.iter()).map(|(a, b)| a * b).sum();
+                score += w_data[j] * dot.max(0.0);
+            }
+            scores.push(score);
+        }
+        Ok(scores)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::cpu::CpuBackend;
+
+    /// Builds a `Linear` whose GGUF-convention `[in, out]` weight matrix is
+    /// given directly as a flat row-major `in x out` buffer, so tests can
+    /// hand-pick "selector" matrices that make the projection trivially
+    /// predictable.
+    fn linear(weight: &[f32], in_features: usize, out_features: usize) -> Linear {
+        let w = Tensor::from_f32(weight, vec![in_features, out_features]).unwrap();
+        Linear::new(w, None).unwrap()
+    }
+
+    fn identity(n: usize) -> Vec<f32> {
+        let mut m = vec![0.0f32; n * n];
+        for i in 0..n {
+            m[i * n + i] = 1.0;
+        }
+        m
+    }
+
+    #[test]
+    fn indexer_scores_match_hand_computed_relu_gated_sum() {
+        // H_I=2 heads, d_I=4, hidden_size=4, q_lora_rank=8 (=H_I*d_I).
+        // All projections are identity/selector matrices so q, k (pre-norm),
+        // and w are exactly the raw inputs — only the LayerNorm and the
+        // ReLU-gated weighted sum are nontrivial, and both are computed by
+        // hand below.
+        let attn_q_b = linear(&identity(8), 8, 8);
+        let attn_k = linear(&identity(4), 4, 4);
+        // k_norm: weight=1, bias=0 -> pure standardization (mean/var).
+        let k_norm = LayerNorm::new(
+            Tensor::from_f32(&[1.0, 1.0, 1.0, 1.0], vec![4]).unwrap(),
+            Tensor::from_f32(&[0.0, 0.0, 0.0, 0.0], vec![4]).unwrap(),
+            1e-8,
+        )
+        .unwrap();
+        // proj: hidden[0] -> w[0], hidden[1] -> w[1] (columns select coords).
+        // GGUF-convention `[in, out]` weights are column-major in memory
+        // (element (i, j) at offset `i + j*in_features`, per
+        // `backend::cpu::ops::vec_mat`): column 0 = e0, column 1 = e1.
+        #[rustfmt::skip]
+        let proj_w = vec![
+            1.0, 0.0, 0.0, 0.0, // column 0 (out index 0): selects hidden[0]
+            0.0, 1.0, 0.0, 0.0, // column 1 (out index 1): selects hidden[1]
+        ];
+        let proj = linear(&proj_w, 4, 2);
+
+        let indexer = DsaIndexer {
+            attn_q_b,
+            attn_k,
+            k_norm,
+            proj,
+            index_n_heads: 2,
+            index_head_dim: 4,
+            rope_dims: 0, // disabled: isolates the ReLU-gated sum for hand verification
+            rope_inv_freq: vec![],
+        };
+        let backend = CpuBackend::default();
+
+        // Write 3 keys. Pre-norm k = hidden (identity attn_k), so choosing
+        // hidden lets us pick the post-LayerNorm k directly:
+        //   hidden=[0,0,1,1] -> mean=0.5,var=0.25,std=0.5 -> k_normed=[-1,-1,1,1]
+        //   hidden=[1,1,0,0] -> k_normed=[ 1, 1,-1,-1]
+        //   hidden=[0,1,0,1] -> k_normed=[-1, 1,-1, 1]
+        let mut key_cache = Tensor::zeros(vec![3, 4], DType::F32);
+        for (pos, hidden_vals) in [
+            (0usize, [0.0f32, 0.0, 1.0, 1.0]),
+            (1, [1.0, 1.0, 0.0, 0.0]),
+            (2, [0.0, 1.0, 0.0, 1.0]),
+        ] {
+            let hidden = Tensor::from_f32(&hidden_vals, vec![4]).unwrap();
+            indexer
+                .write_key(&hidden, pos, &mut key_cache, &backend)
+                .unwrap();
+        }
+
+        // q_compressed (identity attn_q_b): head0 q=[1,0,0,0], head1 q=[0,0,0,1].
+        let q_compressed =
+            Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], vec![8]).unwrap();
+        // hidden at the query position selects w=[2,3] via proj.
+        let hidden_query = Tensor::from_f32(&[2.0, 3.0, 0.0, 0.0], vec![4]).unwrap();
+
+        let scores = indexer
+            .scores(&q_compressed, &hidden_query, 2, &key_cache, &backend)
+            .unwrap();
+
+        // dot(q0=[1,0,0,0], k0=[-1,-1,1,1]) = -1 -> ReLU = 0  (negative dot -> exactly 0)
+        // dot(q1=[0,0,0,1], k0)             =  1 -> ReLU = 1
+        // score[0] = w0*0 + w1*1 = 2*0 + 3*1 = 3
+        //
+        // dot(q0, k1=[1,1,-1,-1]) =  1 -> ReLU = 1
+        // dot(q1, k1)             = -1 -> ReLU = 0  (negative dot -> exactly 0)
+        // score[1] = 2*1 + 3*0 = 2
+        //
+        // dot(q0, k2=[-1,1,-1,1]) = -1 -> ReLU = 0  (negative dot -> exactly 0)
+        // dot(q1, k2)             =  1 -> ReLU = 1
+        // score[2] = 2*0 + 3*1 = 3
+        assert_eq!(scores.len(), 3);
+        assert!((scores[0] - 3.0).abs() < 1e-4, "score[0] = {}", scores[0]);
+        assert!((scores[1] - 2.0).abs() < 1e-4, "score[1] = {}", scores[1]);
+        assert!((scores[2] - 3.0).abs() < 1e-4, "score[2] = {}", scores[2]);
+    }
+
+    #[test]
+    fn indexer_key_cache_is_mqa_one_key_per_token() {
+        // A single shared key per token, independent of index_n_heads:
+        // key_cache is [max_seq_len, index_head_dim] — NOT
+        // [max_seq_len, H_I, index_head_dim] — proving the key is MQA
+        // (one vector per token, shared across all indexer heads).
+        let attn_q_b = linear(&identity(12), 12, 12); // H_I=3, d_I=4 -> 12
+        let attn_k = linear(&identity(4), 4, 4);
+        let k_norm = LayerNorm::new(
+            Tensor::from_f32(&[1.0, 1.0, 1.0, 1.0], vec![4]).unwrap(),
+            Tensor::from_f32(&[0.0, 0.0, 0.0, 0.0], vec![4]).unwrap(),
+            1e-8,
+        )
+        .unwrap();
+        // proj needs hidden(4) -> H_I(3); its values are irrelevant here
+        // since this test only exercises `write_key`.
+        let proj = linear(&[0.0f32; 4 * 3], 4, 3);
+
+        let indexer = DsaIndexer {
+            attn_q_b,
+            attn_k,
+            k_norm,
+            proj,
+            index_n_heads: 3,
+            index_head_dim: 4,
+            rope_dims: 0,
+            rope_inv_freq: vec![],
+        };
+        let backend = CpuBackend::default();
+
+        let max_seq_len = 5;
+        let mut key_cache = Tensor::zeros(vec![max_seq_len, 4], DType::F32);
+        assert_eq!(key_cache.shape(), &[max_seq_len, 4]);
+
+        // Three distinct (non-shift-equivalent) hidden patterns so their
+        // LayerNorm-normalized keys are guaranteed pairwise distinct.
+        let hiddens: [[f32; 4]; 3] = [
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ];
+        for (pos, h) in hiddens.iter().enumerate() {
+            let hidden = Tensor::from_f32(h, vec![4]).unwrap();
+            indexer
+                .write_key(&hidden, pos, &mut key_cache, &backend)
+                .unwrap();
+        }
+
+        // Row count is max_seq_len (fixed cache capacity); each row is
+        // exactly index_head_dim=4 wide, and only one row is written per
+        // call regardless of index_n_heads (3 heads share this one key).
+        assert_eq!(key_cache.shape(), &[max_seq_len, 4]);
+        let data = key_cache.as_f32().unwrap();
+        assert_eq!(data.len(), max_seq_len * 4);
+
+        // The three written rows must be pairwise distinct (each token's own
+        // key), proving per-token (not per-head, not shared-across-positions)
+        // key storage.
+        let row = |p: usize| &data[p * 4..p * 4 + 4];
+        assert_ne!(row(0), row(1));
+        assert_ne!(row(1), row(2));
+        assert_ne!(row(0), row(2));
+    }
+}

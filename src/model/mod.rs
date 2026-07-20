@@ -15,6 +15,7 @@ mod config;
 pub mod deepseek;
 pub mod deepseek_moe;
 pub mod deltanet;
+pub mod dsa;
 pub mod embeddings;
 mod error;
 pub mod glm;
