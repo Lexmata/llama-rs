@@ -877,10 +877,14 @@ impl HfConfig {
                 )));
             }
 
-            // Per-layer indexer variant: prefer the explicit `indexer_types`
-            // array; otherwise synthesize as the first `index_skip_topk_offset`
-            // layers Full, then a repeating [Full, Shared x (freq-1)] cycle.
-            let layer_types: Vec<IndexerType> = if let Some(types) = &self.indexer_types {
+            // Per-layer indexer variant: advisory-only HF metadata. When the
+            // config.json ships an explicit `indexer_types` array, parse and
+            // validate it; otherwise `None` — we do not guess a sharing
+            // schedule. Every layer computes and applies its own indexer
+            // regardless of this value (confirmed against a real GLM-5.2
+            // GGUF: every layer carries a complete `blk.N.indexer.*` tensor
+            // set and the GGUF has no sharing-schedule metadata at all).
+            let layer_types: Option<Vec<IndexerType>> = if let Some(types) = &self.indexer_types {
                 if types.len() != config.num_layers {
                     return Err(ModelError::ConfigError(format!(
                         "indexer_types length ({}) does not match num_hidden_layers ({})",
@@ -888,35 +892,20 @@ impl HfConfig {
                         config.num_layers
                     )));
                 }
-                types
-                    .iter()
-                    .map(|t| match t.as_str() {
-                        "shared" => Ok(IndexerType::Shared),
-                        "full" => Ok(IndexerType::Full),
-                        other => Err(ModelError::ConfigError(format!(
-                            "unknown indexer_types value {other:?} (expected \"full\" or \"shared\")"
-                        ))),
-                    })
-                    .collect::<ModelResult<Vec<_>>>()?
+                Some(
+                    types
+                        .iter()
+                        .map(|t| match t.as_str() {
+                            "shared" => Ok(IndexerType::Shared),
+                            "full" => Ok(IndexerType::Full),
+                            other => Err(ModelError::ConfigError(format!(
+                                "unknown indexer_types value {other:?} (expected \"full\" or \"shared\")"
+                            ))),
+                        })
+                        .collect::<ModelResult<Vec<_>>>()?,
+                )
             } else {
-                // RECONCILE-6b: this synthesized layer_types pattern is a
-                // heuristic (offset/freq), NOT verified against a real
-                // glm_moe_dsa checkpoint's explicit indexer_types. The real
-                // GLM-5.2 config ships explicit indexer_types (used above), so
-                // this is dormant; before the DSA forward path (6b) indexes
-                // off layer_types, verify the synthesized schedule against a
-                // real checkpoint (ties to the Task-8 parity capstone).
-                (0..config.num_layers)
-                    .map(|idx| {
-                        if idx < index_skip_topk_offset
-                            || (idx - index_skip_topk_offset) % index_topk_freq == 0
-                        {
-                            IndexerType::Full
-                        } else {
-                            IndexerType::Shared
-                        }
-                    })
-                    .collect()
+                None
             };
 
             config.dsa = Some(DsaConfig {
@@ -1801,9 +1790,10 @@ mod tests {
     /// DeepSeek-V3.2-shaped: its config maps 1:1 onto the existing
     /// `MlaConfig` + `DeepSeekMoeConfig`, plus a `DsaConfig` "lightning
     /// indexer". Real config.json values (trimmed to a small
-    /// `num_hidden_layers` isn't done here — kept at the real 78 so the
-    /// `indexer_types` synthesis has enough layers to exercise the
-    /// skip-offset + repeating-frequency pattern).
+    /// `num_hidden_layers` isn't done here — kept at the real 78 layers).
+    /// This JSON omits `indexer_types`, so `layer_types` must be `None` —
+    /// we no longer synthesize a full/shared schedule from
+    /// skip-offset/freq.
     #[test]
     fn test_glm52_dsa_config() {
         let json = r#"{
@@ -1876,23 +1866,14 @@ mod tests {
         assert_eq!(dsa.index_topk_freq, 4);
         assert_eq!(dsa.index_skip_topk_offset, 3);
         assert!(dsa.rope_interleave);
-        assert_eq!(dsa.layer_types.len(), 78);
-
-        // Synthesized layer_types: first 3 layers Full (skip offset), then a
-        // repeating [Full, Shared, Shared, Shared] (freq=4) cycle.
-        use crate::model::IndexerType::{Full, Shared};
-        assert_eq!(dsa.layer_types[0], Full);
-        assert_eq!(dsa.layer_types[1], Full);
-        assert_eq!(dsa.layer_types[2], Full);
-        assert_eq!(dsa.layer_types[3], Full);
-        assert_eq!(dsa.layer_types[4], Shared);
-        assert_eq!(dsa.layer_types[5], Shared);
-        assert_eq!(dsa.layer_types[6], Shared);
-        assert_eq!(dsa.layer_types[7], Full);
+        assert!(
+            dsa.layer_types.is_none(),
+            "no indexer_types in config.json; layer_types must be None, not a synthesized schedule"
+        );
     }
 
     /// GLM-5.2 with an explicit `indexer_types` array must use it verbatim
-    /// instead of synthesizing from skip-offset/freq.
+    /// (as `Some(...)`), not synthesize from skip-offset/freq.
     #[test]
     fn test_glm52_dsa_config_explicit_indexer_types() {
         let json = r#"{
@@ -1916,7 +1897,7 @@ mod tests {
         let c = hf.to_model_config().unwrap();
         let dsa = c.dsa.as_ref().unwrap();
         use crate::model::IndexerType::{Full, Shared};
-        assert_eq!(dsa.layer_types, vec![Full, Shared, Full]);
+        assert_eq!(dsa.layer_types, Some(vec![Full, Shared, Full]));
     }
 
     /// GLM-5.2 with an explicit `indexer_types` array whose length doesn't

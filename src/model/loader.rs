@@ -12,8 +12,8 @@ use crate::tensor::{DType, Tensor};
 use super::Architecture;
 use super::bert::{BertLayer, BertModel};
 use super::config::{
-    ActivationType, DeepSeekMoeConfig, DsaConfig, IndexerType, ModelConfig, RopeConfig,
-    RopeScalingType, RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
+    ActivationType, DeepSeekMoeConfig, DsaConfig, ModelConfig, RopeConfig, RopeScalingType,
+    RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
 };
 use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
@@ -768,17 +768,11 @@ impl ModelLoader {
                 get_u32(&format!("{}.attention.indexer.key_length", arch))? as usize;
             let index_topk = get_u32(&format!("{}.attention.indexer.top_k", arch))? as usize;
 
-            // RECONCILE-6b: the real GGUF carries no per-layer
-            // `indexer_types`/topk-frequency/skip-offset metadata (unlike
-            // the SafeTensors config.json path in hf_config.rs), so
-            // topk_freq/skip_offset/rope_interleave fall back to the same
-            // absent-key defaults hf_config.rs uses, and every layer is
-            // provisionally marked `Full`. Task 2 replaces this with
-            // tensor-presence-based per-layer derivation (each block's
-            // `blk.N.indexer.*` tensors indicate its real variant) — do NOT
-            // treat this all-`Full` vec as a verified schedule.
-            let layer_types = vec![IndexerType::Full; config.num_layers];
-
+            // The real GGUF carries a complete indexer weight set
+            // (`blk.N.indexer.*`) for every transformer layer and no
+            // `indexer_types`/topk-frequency/skip-offset metadata: every
+            // layer computes and applies its own indexer, so there is no
+            // full/shared sharing schedule to record.
             config.dsa = Some(DsaConfig {
                 index_n_heads,
                 index_head_dim,
@@ -786,7 +780,7 @@ impl ModelLoader {
                 index_topk_freq: 1,
                 index_skip_topk_offset: 0,
                 rope_interleave: true,
-                layer_types,
+                layer_types: None,
             });
         }
 

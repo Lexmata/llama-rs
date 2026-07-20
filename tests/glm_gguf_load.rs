@@ -46,5 +46,39 @@ fn glm_gguf_metadata_maps_like_safetensors() {
         (dsa.index_n_heads, dsa.index_head_dim, dsa.index_topk),
         (32, 128, 2048)
     );
-    assert_eq!(dsa.layer_types.len(), 78);
+    assert!(
+        dsa.layer_types.is_none(),
+        "GGUF carries no indexer sharing schedule; layer_types must be None"
+    );
+}
+
+/// The real GLM-5.2 GGUF carries a complete indexer weight set
+/// (`blk.N.indexer.*`) for every transformer layer (0..79, including the MTP
+/// block) and no `indexer_types`/`topk_freq`/`skip_offset` metadata keys.
+/// There is no full/shared sharing schedule to synthesize: every layer
+/// computes its own index and attends sparsely.
+#[test]
+fn glm_gguf_every_layer_carries_its_own_indexer_and_no_schedule() {
+    let Some(path) = glm52_gguf_path() else {
+        return;
+    };
+    let gguf = llama_rs::gguf::GgufFile::open(&path).unwrap();
+    let n = 79usize; // block_count incl. the MTP block
+    for layer in 0..n {
+        assert!(
+            gguf.data
+                .tensors
+                .iter()
+                .any(|t| t.name == format!("blk.{layer}.indexer.attn_k.weight")),
+            "layer {layer} must carry its own indexer (GGUF has no sharing schedule)"
+        );
+    }
+
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let cfg = loader.config();
+    let dsa = cfg.dsa.as_ref().expect("GLM GGUF must produce DsaConfig");
+    assert!(
+        dsa.layer_types.is_none(),
+        "GGUF carries no indexer schedule; layer_types must be None"
+    );
 }
