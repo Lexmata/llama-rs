@@ -526,15 +526,22 @@ impl MlaLayer {
         // byte-identical to the pre-selection code path. `Some(sel)`
         // restricts attention to exactly those cached rows — unselected
         // rows are never indexed into `k_data`/`v_data`.
-        let dense_positions: Vec<u32>;
-        let positions: &[u32] = match selection {
-            Some(sel) => sel,
-            None => {
-                dense_positions = (0..=position as u32).collect();
-                &dense_positions
+        //
+        // The dense (`None`) case is the hot path (called once per layer per
+        // token), so it must not materialize `0..=position` into a `Vec`.
+        // `pos_at` gives the i-th attended position without allocating:
+        // for the dense case that's simply `i` itself.
+        #[inline(always)]
+        fn pos_at(selection: Option<&[u32]>, i: usize) -> usize {
+            match selection {
+                Some(sel) => sel[i] as usize,
+                None => i,
             }
+        }
+        let kv_len = match selection {
+            Some(sel) => sel.len(),
+            None => position + 1,
         };
-        let kv_len = positions.len();
         let max_seq_k = k_cache.shape()[1];
         let max_seq_v = v_cache.shape()[1];
         let q_data = q.as_f32()?;
@@ -551,7 +558,7 @@ impl MlaLayer {
             let k_head_base = h * max_seq_k * qk_head_dim;
             // Compute logits.
             for (i, score) in scores.iter_mut().enumerate() {
-                let s = positions[i] as usize;
+                let s = pos_at(selection, i);
                 let k_off = k_head_base + s * qk_head_dim;
                 let mut dot = 0.0_f32;
                 for d in 0..qk_head_dim {
@@ -559,7 +566,7 @@ impl MlaLayer {
                 }
                 *score = dot * self.softmax_scale;
             }
-            // Causal mask is implicit: `positions` only ever contains cached,
+            // Causal mask is implicit: `pos_at` only ever yields cached,
             // already-written slots (`0..=position` when dense, or the
             // caller-provided causal subset when selecting).
             // Stable softmax.
@@ -578,14 +585,14 @@ impl MlaLayer {
             for s in scores.iter_mut() {
                 *s *= inv_denom;
             }
-            // Weighted sum: out[h, :] = sum_i scores[i] * v_cache[h, positions[i], :].
+            // Weighted sum: out[h, :] = sum_i scores[i] * v_cache[h, pos_at(i), :].
             let v_head_base = h * max_seq_v * v_head_dim;
             let out_off = h * v_head_dim;
             for d in 0..v_head_dim {
                 out_data[out_off + d] = 0.0;
             }
             for (i, &w) in scores.iter().enumerate() {
-                let s = positions[i] as usize;
+                let s = pos_at(selection, i);
                 let v_off = v_head_base + s * v_head_dim;
                 for d in 0..v_head_dim {
                     out_data[out_off + d] += w * v_data[v_off + d];
