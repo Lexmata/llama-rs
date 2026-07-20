@@ -73,41 +73,43 @@ Adjust accessor names to the real API (read `loader.rs`'s existing `deepseek2.*`
 
 ---
 
-### Task 2: Derive the real full/shared indexer schedule
+### Task 2: Resolve the layer schedule — every GGUF layer indexes (drop the heuristic)
 
-**Files:** Modify `src/model/loader.rs`, `src/model/config.rs`; Test: `tests/glm_load.rs`
+**Files:** Modify `src/model/loader.rs`, `src/model/config.rs`; Test: `tests/glm_gguf_load.rs`
 
-**Rationale:** 6a's synthesized `layer_types` heuristic is **wrong** (it puts `Full` at 0,1,2,3,7,11…; the real `config.json` has `Full` at 0,1,2 then the *last* of each 4-group: 6,10,14…). The authoritative signal is **which layers actually carry indexer tensors** — a `Shared` layer reuses the previous `Full` layer's selection and need not own `indexer.wk`.
+**Rationale (empirically settled — do NOT re-litigate):** inspection of the real Q8_0 shows
+(a) **all 79 layers carry a complete indexer weight set** (`blk.N.indexer.{attn_q_b, attn_k, k_norm.weight, k_norm.bias, proj}` for every `N`), and
+(b) the GGUF metadata contains **no** `indexer_types` / `topk_freq` / `skip_offset` key — the only indexer keys are `attention.indexer.{head_count, key_length, top_k}`.
+Therefore, in the GGUF representation **every layer computes its own index and attends sparsely**; there is no full/shared sharing to honor. 6a's synthesized `layer_types` heuristic (`Full` at 0,1,2,3,7,11…) was wrong *and* is unnecessary. The HF `config.json` `indexer_types` array is an HF-side detail the GGUF conversion does not carry; keep it parsed (6a) but treat it as **not required for inference**, and do not build sharing machinery we cannot validate against the real artifact.
 
-**Interfaces:** Produces `DsaConfig.layer_types: Vec<IndexerType>` derived from tensor presence, replacing the heuristic for the GGUF path.
+**Interfaces:** `DsaConfig` keeps `index_n_heads`/`index_head_dim`/`index_topk`. `layer_types` becomes advisory-only: `Option<Vec<IndexerType>>` (populated from HF `indexer_types` when present, `None` for GGUF). Nothing in the forward path reads it.
 
 - [ ] **Step 1: Write the failing test**
 ```rust
 #[test]
-fn glm_gguf_layer_schedule_matches_indexer_tensor_presence() {
+fn glm_gguf_every_layer_carries_its_own_indexer() {
     let Some(path) = glm52_gguf_path() else { return };
     let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let n = gguf.data.get_u32("glm-dsa.block_count").unwrap() as usize;
+    for layer in 0..n {
+        assert!(
+            gguf.data.tensors.iter().any(|t| t.name == format!("blk.{layer}.indexer.attn_k.weight")),
+            "layer {layer} must carry its own indexer (GGUF has no sharing schedule)"
+        );
+    }
     let cfg = gguf.to_model_config().unwrap();
     let dsa = cfg.dsa.as_ref().unwrap();
-    for (layer, ty) in dsa.layer_types.iter().enumerate() {
-        let has_wk = gguf.data.tensors.iter()
-            .any(|t| t.name == format!("blk.{layer}.attn_indexer_wk.weight")); // real name from Task 1
-        assert_eq!(*ty == IndexerType::Full, has_wk,
-            "layer {layer}: schedule says {ty:?} but indexer-tensor presence says has_wk={has_wk}");
-    }
-    // Sanity vs the published config.json schedule.
-    assert_eq!(dsa.layer_types[0], IndexerType::Full);
-    assert_eq!(dsa.layer_types[3], IndexerType::Shared);
+    assert!(dsa.layer_types.is_none(), "GGUF carries no indexer schedule; layer_types must be None");
 }
 ```
 
-- [ ] **Step 2: Run to verify it fails.**
+- [ ] **Step 2: Run to verify it fails** (currently `layer_types` is a length-78 all-`Full` vec).
 
-- [ ] **Step 3: Implement** — in the GGUF GLM mapping, set `layer_types[i] = Full` iff layer `i` owns its indexer tensors, else `Shared`. Keep the explicit-`indexer_types` path for SafeTensors. **Remove the `RECONCILE-6b` marker and the wrong synthesis fallback**; if neither an explicit array nor indexer tensors are available, return a `ConfigError` rather than guessing (per the 6a review: fail loudly, don't guess).
+- [ ] **Step 3: Implement** — change `DsaConfig.layer_types` to `Option<Vec<IndexerType>>`; GGUF sets `None`; the HF path sets `Some(parsed)` when `indexer_types` is present (keep the existing length validation) and `None` when absent. **Delete the synthesis fallback and the `RECONCILE-6b` marker entirely** (resolved: no schedule is needed). Update the 6a tests that asserted the synthesized pattern — they now assert `None`/`Some(explicit)` instead. Document on `DsaConfig` that every layer indexes and `layer_types` is advisory metadata only.
 
-- [ ] **Step 4: Verify** — test passes; `cargo test --lib` green.
+- [ ] **Step 4: Verify** — test passes with the real model; `cargo test --lib` fully green (the 6a synthesis tests must be updated, not deleted wholesale — preserve any that still assert real behavior).
 
-- [ ] **Step 5: Commit** — `git commit -m "LR: fix(glm): derive DSA full/shared schedule from indexer tensor presence (drop wrong heuristic)"`
+- [ ] **Step 5: Commit** — `git commit -m "LR: fix(glm): every GGUF layer owns its indexer; drop the unusable full/shared schedule heuristic"`
 
 ---
 
@@ -233,7 +235,7 @@ fn mla_selection_subset_ignores_unselected_positions() {
 
 **Files:** Modify `src/model/glm.rs`, `src/model/loader.rs`; Test: `tests/glm_dsa.rs` (new)
 
-**Interfaces:** `build_glm_model` now constructs per-layer `DsaIndexer`s (for `Full` layers) + an indexer key cache, and the GLM forward drives: `Full` layer → compute scores → `select_topk` → publish `Selection`; `Shared` layer → reuse the last published `Selection`; both pass it to `MlaLayer::forward`. `--dsa off` and `seq_len <= top_k` → pass `None` (dense).
+**Interfaces:** `build_glm_model` constructs a `DsaIndexer` **per layer** (every layer owns one — see Task 2) plus a per-layer indexer key cache. The GLM forward, for each layer: `write_key` → `scores` → `select_topk` → pass the `Selection` to `MlaLayer::forward`. `--dsa off` and `seq_len <= top_k` → pass `None` (dense). No cross-layer index sharing (the GGUF carries no schedule).
 
 - [ ] **Step 1: Write the failing test**
 ```rust
@@ -245,11 +247,15 @@ fn glm_dsa_matches_dense_when_seq_len_below_topk() {
     assert_eq!(out_dsa, out_dense, "with seq_len <= top_k, DSA must equal dense");
 }
 #[test]
-fn glm_dsa_shared_layers_reuse_the_full_layers_selection() {
-    // Instrument: assert the indexer runs exactly once per 4-layer group.
+fn glm_dsa_sparsifies_above_topk() {
+    // With a deliberately tiny top_k (e.g. 2) and a longer prompt, DSA must
+    // (a) still run and (b) differ from dense — proving selection engages.
+    let out_dsa   = run_tiny_glm_topk(2, "a b c d e f");
+    let out_dense = run_tiny_glm(/*dsa=*/false, "a b c d e f");
+    assert_ne!(out_dsa, out_dense, "above top_k, sparse attention must diverge from dense");
 }
 ```
-Extend the 6a fixture (`tests/common::write_tiny_glm_safetensors`) with the four indexer tensors and a small `index_topk` so both branches are exercisable.
+Extend the 6a fixture (`tests/common::write_tiny_glm_safetensors`) with the **five** indexer tensors per layer (`indexer.{attn_q_b, attn_k, k_norm.weight, k_norm.bias, proj}`) and a configurable `index_topk` so both branches are exercisable.
 
 - [ ] **Step 2: Run to verify it fails.**
 
