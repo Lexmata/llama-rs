@@ -17,7 +17,9 @@ mod common;
 /// the model is reachable through the public `Engine::load` SafeTensors
 /// path.
 fn build_tiny_glm_dir() -> (tempfile::TempDir, std::path::PathBuf) {
-    let (dir, dir_path) = common::write_tiny_glm_safetensors();
+    // Large top_k relative to this fixture's short prompts keeps DSA
+    // dense-equivalent here; sparsity itself is exercised by `glm_dsa.rs`.
+    let (dir, dir_path) = common::write_tiny_glm_safetensors(64);
 
     // Minimal HF "fast" tokenizer: 12 single-character vocab entries (0..12)
     // matching the fixture's VOCAB=12 embedding/lm_head row count exactly,

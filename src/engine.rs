@@ -124,6 +124,20 @@ pub struct EngineConfig {
     /// config surface — set from CLI flags only.
     #[serde(skip)]
     pub streaming: Option<crate::model::streaming::StreamingConfig>,
+
+    /// Enable DSA (DeepSeek Sparse Attention) sparse selection for GLM-5.2
+    /// models. `true` (the default) engages sparse top-k attention whenever
+    /// the loaded model carries DSA indexer weights; `false` forces every
+    /// layer to dense attention regardless (the `--dsa off` CLI bypass).
+    /// Has no effect on non-GLM models (DeepSeek/Kimi-K2 never load a
+    /// `DsaIndexer` to begin with).
+    pub dsa_enabled: bool,
+
+    /// Override the DSA top-k selection size. `None` (the default) uses the
+    /// value from the model's own metadata (`DsaConfig::index_topk`); `Some`
+    /// overrides it (the `--dsa-topk` CLI flag). Ignored when `dsa_enabled`
+    /// is `false`.
+    pub dsa_top_k: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -144,6 +158,8 @@ impl Default for EngineConfig {
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
             streaming: None,
+            dsa_enabled: true,
+            dsa_top_k: None,
         }
     }
 }
@@ -1276,11 +1292,21 @@ impl Engine {
     /// forward (resident activations, MLA kernels); MTP speculative decoding
     /// is unavailable on the GPU path (the plain fused decode runs instead).
     fn select_deepseek_model(
-        model: crate::model::deepseek::DeepSeekModel,
+        mut model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
         expert_store: Option<&Arc<crate::model::streaming::ExpertStore>>,
     ) -> (Arc<dyn Backend>, Box<dyn Model>) {
+        // DSA (GLM-5.2 only; inert on plain DeepSeek/Kimi-K2 models, which
+        // never load a DsaIndexer): `dsa_enabled: false` forces dense
+        // attention regardless of loaded indexers; otherwise apply the
+        // `--dsa-topk` override on top of the model's own metadata default
+        // (already set by `DeepSeekModel::new`).
+        if !engine_config.dsa_enabled {
+            model.set_dsa_top_k(None);
+        } else if let Some(top_k) = engine_config.dsa_top_k {
+            model.set_dsa_top_k(Some(top_k));
+        }
         if !engine_config.use_gpu {
             return (
                 Arc::new(crate::backend::cpu::CpuBackend::new()),

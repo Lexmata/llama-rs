@@ -82,6 +82,16 @@ enum Commands {
         #[arg(long)]
         mtp: bool,
 
+        /// Enable/disable DSA (DeepSeek Sparse Attention) sparse selection
+        /// for GLM-5.2 models. Default: on. Has no effect on non-GLM models.
+        #[arg(long, default_value = "on", value_name = "on|off")]
+        dsa: String,
+
+        /// Override DSA's top-k selection size (default: from the model's
+        /// own metadata). Ignored when `--dsa off`.
+        #[arg(long, value_name = "N")]
+        dsa_topk: Option<usize>,
+
         /// Use Hailo AI accelerator for inference
         #[arg(long)]
         hailo: bool,
@@ -748,6 +758,8 @@ fn main() {
             gpu,
             ctx_len,
             mtp,
+            dsa,
+            dsa_topk,
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
@@ -775,6 +787,11 @@ fn main() {
             config.tokenizer_path = tokenizer;
             config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
+            config.dsa_enabled = match dsa.to_ascii_lowercase().as_str() {
+                "off" | "false" | "0" => false,
+                _ => true,
+            };
+            config.dsa_top_k = dsa_topk.or(config.dsa_top_k);
             let model_path = resolve_model_path(&model, &cfg);
             match llama_rs::model::streaming::streaming_config_from_flags(
                 streaming,

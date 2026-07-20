@@ -358,10 +358,22 @@ enum AttnBlock {
         qk_nope: usize,
         qk_rope: usize,
         v_head: usize,
+        /// `Some(dims)` additionally emits the five per-layer DSA "lightning
+        /// indexer" tensors (`self_attn.indexer.*`, GLM-5.2 only). `None`
+        /// (every pre-existing MLA fixture) emits none.
+        indexer: Option<IndexerDims>,
     },
     /// Qwen3-style direct attention: separate q/k/v/o projections plus
     /// per-head qk-norm.
     Direct { head_dim: usize },
+}
+
+/// Shape parameters for the DSA "lightning indexer" tensors emitted by
+/// `push_attn_entries`'s `AttnBlock::Mla { indexer: Some(..), .. }` arm.
+#[derive(Clone, Copy)]
+pub struct IndexerDims {
+    pub n_heads: usize,
+    pub head_dim: usize,
 }
 
 /// Appends one layer's attention-block tensor entries, matching
@@ -382,6 +394,7 @@ fn push_attn_entries(
             qk_nope,
             qk_rope,
             v_head,
+            indexer,
         } => {
             let (q_lora, kv_lora, qk_nope, qk_rope, v_head) =
                 (*q_lora, *kv_lora, *qk_nope, *qk_rope, *v_head);
@@ -453,6 +466,47 @@ fn push_attn_entries(
                 "F32",
                 st_f32_bytes(&st_gen_vals(hidden * n_heads * v_head, kv_seed + 3)),
             ));
+
+            // DSA "lightning indexer" (GLM-5.2 only): five per-layer tensors,
+            // HF [out, in] convention (transposed to internal [in, out] by
+            // the SafeTensors loader like every other 2D weight here).
+            // Requires the Q-LoRA path (`indexer.wq_b` maps from
+            // `q_lora_rank`), matching the real checkpoint.
+            if let Some(idx) = indexer {
+                let q_lora = q_lora
+                    .expect("DSA indexer fixture entries require Q-LoRA (q_lora: Some(rank))");
+                let idx_seed = kv_seed + 4;
+                entries.push((
+                    format!("{p}.self_attn.indexer.wq_b.weight"),
+                    vec![idx.n_heads * idx.head_dim, q_lora],
+                    "F32",
+                    st_f32_bytes(&st_gen_vals(idx.n_heads * idx.head_dim * q_lora, idx_seed)),
+                ));
+                entries.push((
+                    format!("{p}.self_attn.indexer.wk.weight"),
+                    vec![idx.head_dim, hidden],
+                    "F32",
+                    st_f32_bytes(&st_gen_vals(idx.head_dim * hidden, idx_seed + 1)),
+                ));
+                entries.push((
+                    format!("{p}.self_attn.indexer.k_norm.weight"),
+                    vec![idx.head_dim],
+                    "F32",
+                    st_f32_bytes(&vec![1.0f32; idx.head_dim]),
+                ));
+                entries.push((
+                    format!("{p}.self_attn.indexer.k_norm.bias"),
+                    vec![idx.head_dim],
+                    "F32",
+                    st_f32_bytes(&vec![0.0f32; idx.head_dim]),
+                ));
+                entries.push((
+                    format!("{p}.self_attn.indexer.weights_proj.weight"),
+                    vec![idx.n_heads, hidden],
+                    "F32",
+                    st_f32_bytes(&st_gen_vals(idx.n_heads * hidden, idx_seed + 2)),
+                ));
+            }
         }
         AttnBlock::Direct { head_dim } => {
             let head_dim = *head_dim;
@@ -811,6 +865,7 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             qk_nope: ST_QK_NOPE,
             qk_rope: ST_QK_ROPE,
             v_head: ST_V_HEAD,
+            indexer: None,
         },
     );
     let path = dir.path().to_path_buf();
@@ -1162,19 +1217,24 @@ const GLM_N_SHARED_EXPERTS: usize = 1;
 const GLM_MOE_FFN: usize = 16;
 const GLM_DENSE_FFN: usize = 24;
 const GLM_FIRST_K_DENSE: usize = 1;
+const GLM_INDEX_N_HEADS: usize = 4;
+const GLM_INDEX_HEAD_DIM: usize = 8;
 
 /// Writes a tiny synthetic GLM-5.2 (`glm_moe_dsa`)-shaped SafeTensors
 /// checkpoint: 4 layers (1 dense + 3 MoE), hidden=32, 2 heads, Q-LoRA
 /// (rank 16) + compressed-KV MLA (kv_lora=16, qk_nope=8, qk_rope=8,
 /// v_head=16), 8 routed experts (top-2) + 1 shared expert, aux-loss-free
-/// routing bias, F32 per-expert projections. DSA (`indexer.*` tensors) is
-/// off this milestone, so no indexer tensors are emitted.
+/// routing bias, F32 per-expert projections, plus the five per-layer DSA
+/// "lightning indexer" tensors (`self_attn.indexer.*`, 4 indexer heads x
+/// 8-dim). `index_topk` is a parameter (not a fixed constant) so tests can
+/// force sparsity by passing a small value against a longer prompt, or pass
+/// something >= the prompt length to force the dense-equivalence bypass.
 ///
 /// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
 /// the model directory path. Callers that go through `Engine::load` (which
 /// requires a tokenizer for the SafeTensors path) still need to write a
 /// `tokenizer.json` into the returned directory themselves.
-pub fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+pub fn write_tiny_glm_safetensors(index_topk: usize) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
 
     let config = serde_json::json!({
@@ -1207,9 +1267,9 @@ pub fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
         "vocab_size": GLM_VOCAB,
         "max_position_embeddings": 128,
         "rope_interleave": true,
-        "index_n_heads": 4,
-        "index_head_dim": 8,
-        "index_topk": 64,
+        "index_n_heads": GLM_INDEX_N_HEADS,
+        "index_head_dim": GLM_INDEX_HEAD_DIM,
+        "index_topk": index_topk,
         "index_topk_freq": 4,
         "index_skip_topk_offset": 1,
     });
@@ -1237,6 +1297,10 @@ pub fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             qk_nope: GLM_QK_NOPE,
             qk_rope: GLM_QK_ROPE,
             v_head: GLM_V_HEAD,
+            indexer: Some(IndexerDims {
+                n_heads: GLM_INDEX_N_HEADS,
+                head_dim: GLM_INDEX_HEAD_DIM,
+            }),
         },
     );
 
