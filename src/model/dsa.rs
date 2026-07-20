@@ -225,10 +225,62 @@ impl DsaIndexer {
     }
 }
 
+/// Select the `top_k` highest-scoring positions, returned in ASCENDING
+/// position order so downstream attention iterates the KV cache in cache
+/// order. When `scores.len() <= top_k` every position is selected — this is
+/// the dense-equivalence fast path that makes DSA bit-identical to dense
+/// attention below `top_k`.
+pub fn select_topk(scores: &[f32], top_k: usize) -> Vec<u32> {
+    if top_k == 0 {
+        return Vec::new();
+    }
+    if scores.len() <= top_k {
+        return (0..scores.len() as u32).collect();
+    }
+
+    // NaN-safe comparator: NaN sorts as the lowest possible value so it is
+    // never preferred over a real score (and never causes a panic/UB via
+    // `.unwrap()` on `partial_cmp`).
+    let cmp = |a: f32, b: f32| a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Less);
+
+    let mut indices: Vec<u32> = (0..scores.len() as u32).collect();
+    // Partial selection: partition so the top_k highest-scoring indices end
+    // up in the tail, in O(n) rather than a full O(n log n) sort.
+    indices.select_nth_unstable_by(scores.len() - top_k, |&a, &b| {
+        cmp(scores[a as usize], scores[b as usize])
+    });
+    let mut selected: Vec<u32> = indices[scores.len() - top_k..].to_vec();
+    selected.sort_unstable();
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
+
+    #[test]
+    fn select_topk_picks_highest_and_preserves_ascending_order() {
+        let scores = [0.1, 5.0, 0.2, 4.0, 0.3];
+        assert_eq!(select_topk(&scores, 2), vec![1, 3]); // highest two, ascending by POSITION
+    }
+
+    #[test]
+    fn select_topk_returns_all_when_len_le_topk() {
+        let scores = [0.5, 0.1, 0.9];
+        assert_eq!(select_topk(&scores, 8), vec![0, 1, 2]); // top_k > len
+        assert_eq!(select_topk(&scores, 3), vec![0, 1, 2]); // top_k == len
+    }
+
+    #[test]
+    fn select_topk_handles_ties_and_edges() {
+        assert_eq!(select_topk(&[], 4), Vec::<u32>::new());
+        assert_eq!(select_topk(&[1.0, 1.0, 1.0], 2).len(), 2); // ties: any 2, but exactly 2
+        assert_eq!(select_topk(&[0.0, 1.0], 0), Vec::<u32>::new()); // top_k == 0
+        // NaN must not panic and must not be selected over a real score.
+        let sel = select_topk(&[f32::NAN, 1.0], 1);
+        assert_eq!(sel, vec![1]);
+    }
 
     /// Builds a `Linear` whose GGUF-convention `[in, out]` weight matrix is
     /// given directly as a flat row-major `in x out` buffer, so tests can
