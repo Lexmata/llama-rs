@@ -71,6 +71,13 @@ pub struct StreamingConfig {
     /// Background prefetch strategy. `Off` (default) matches phase-1..3
     /// behavior (no background loader pool).
     pub prefetch: PrefetchMode,
+    /// VRAM cap for the CUDA hybrid expert cache (`--streaming-vram-budget`),
+    /// in bytes. `None` = let the DeepSeek GPU path use its default, a fixed
+    /// 12 GiB cap (device-aware free-VRAM sizing is not yet implemented; on
+    /// GPUs with <24 GB VRAM this default can over-commit — pass an explicit
+    /// value on smaller cards). Ignored entirely on non-CUDA builds and on
+    /// the CPU streaming path.
+    pub vram_budget: Option<u64>,
 }
 
 impl Default for StreamingConfig {
@@ -85,6 +92,7 @@ impl Default for StreamingConfig {
             pin_budget: None,
             repin: 0,
             prefetch: PrefetchMode::Off,
+            vram_budget: None,
         }
     }
 }
@@ -94,6 +102,10 @@ impl Default for StreamingConfig {
 /// `cache` must be `"lru"` or `"off"` — anything else is a startup error
 /// rather than a silent default, so a typo'd flag doesn't quietly disable
 /// the cache.
+// ponytail: one positional argument per CLI flag it mirrors; a config-struct
+// wrapper would just move the same fields one level out for a single
+// production call site. Revisit if a second production caller appears.
+#[allow(clippy::too_many_arguments)]
 pub fn streaming_config_from_flags(
     streaming: bool,
     budget: Option<&str>,
@@ -104,6 +116,7 @@ pub fn streaming_config_from_flags(
     pin_budget: Option<&str>,
     repin: usize,
     prefetch: &str,
+    vram_budget: Option<&str>,
     available_ram: u64,
 ) -> Result<StreamingConfig, String> {
     let cache_mode = match cache {
@@ -176,6 +189,10 @@ pub fn streaming_config_from_flags(
     if cache_mode == CacheMode::ViewOnly && prefetch_mode != PrefetchMode::Off {
         return Err("prefetch requires the LRU cache (drop --streaming-cache off)".to_string());
     }
+    let vram_budget = match vram_budget {
+        Some(b) => Some(parse_budget(b, available_ram)?),
+        None => None,
+    };
     Ok(StreamingConfig {
         enabled: streaming,
         budget_bytes,
@@ -186,6 +203,7 @@ pub fn streaming_config_from_flags(
         pin_budget,
         repin,
         prefetch: prefetch_mode,
+        vram_budget,
     })
 }
 
@@ -211,7 +229,7 @@ pub fn available_ram_bytes() -> u64 {
         Some(bytes) => bytes,
         None => {
             eprintln!(
-                "warning: could not determine available RAM (/proc/meminfo unreadable); \
+                "warning: /proc/meminfo present but unparseable (no MemAvailable/MemTotal); \
                  assuming 4 GiB — set --streaming-budget explicitly"
             );
             FALLBACK
@@ -315,6 +333,7 @@ mod tests {
             None,
             0,
             "off",
+            None,
             1000,
         )
         .unwrap();
@@ -322,21 +341,26 @@ mod tests {
         assert_eq!(c.budget_bytes, Some(100));
         assert_eq!(c.io_threads, 4);
         assert_eq!(c.cache, CacheMode::ViewOnly);
-        let d =
-            streaming_config_from_flags(false, None, 8, "lru", None, None, None, 0, "off", 1000)
-                .unwrap();
+        let d = streaming_config_from_flags(
+            false, None, 8, "lru", None, None, None, 0, "off", None, 1000,
+        )
+        .unwrap();
         assert!(!d.enabled);
         assert_eq!(d.budget_bytes, None);
         assert!(
-            streaming_config_from_flags(true, None, 8, "bogus", None, None, None, 0, "off", 1000)
-                .is_err()
+            streaming_config_from_flags(
+                true, None, 8, "bogus", None, None, None, 0, "off", None, 1000
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn default_budget_resolves_to_half_available_ram() {
-        let c = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, "off", 1000)
-            .unwrap();
+        let c = streaming_config_from_flags(
+            true, None, 8, "lru", None, None, None, 0, "off", None, 1000,
+        )
+        .unwrap();
         assert_eq!(c.budget_bytes, Some(500));
     }
 
@@ -352,6 +376,7 @@ mod tests {
             None,
             0,
             "off",
+            None,
             1000,
         )
         .unwrap();
@@ -367,12 +392,15 @@ mod tests {
                 None,
                 0,
                 "off",
+                None,
                 1000
             )
             .is_err()
         );
-        let d = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, "off", 1000)
-            .unwrap();
+        let d = streaming_config_from_flags(
+            true, None, 8, "lru", None, None, None, 0, "off", None, 1000,
+        )
+        .unwrap();
         assert_eq!(d.requant, None);
     }
 
@@ -388,6 +416,7 @@ mod tests {
             Some("1G"),
             4,
             "off",
+            None,
             1000,
         )
         .unwrap();
@@ -405,6 +434,7 @@ mod tests {
             None,
             0,
             "off",
+            None,
             1000,
         )
         .unwrap();
@@ -426,14 +456,16 @@ mod tests {
             Some("24G"),
             0,
             "off",
+            None,
             1000,
         )
         .unwrap_err();
         assert!(err.contains("pinning/repin"), "err was: {err}");
 
-        let err =
-            streaming_config_from_flags(true, None, 8, "off", None, None, None, 8, "off", 1000)
-                .unwrap_err();
+        let err = streaming_config_from_flags(
+            true, None, 8, "off", None, None, None, 8, "off", None, 1000,
+        )
+        .unwrap_err();
         assert!(err.contains("pinning/repin"), "err was: {err}");
 
         // An explicit pin_budget of exactly 0 is equivalent to "pinning
@@ -449,6 +481,7 @@ mod tests {
                 Some("0"),
                 0,
                 "off",
+                None,
                 1000
             )
             .is_ok()
@@ -461,8 +494,10 @@ mod tests {
         // must stay a silent no-op — only EXPLICIT pin_budget/repin intent
         // is rejected. persistence-on-by-default under ViewOnly should
         // still just record+persist heats without pinning.
-        let c = streaming_config_from_flags(true, None, 8, "off", None, None, None, 0, "off", 1000)
-            .unwrap();
+        let c = streaming_config_from_flags(
+            true, None, 8, "off", None, None, None, 0, "off", None, 1000,
+        )
+        .unwrap();
         assert_eq!(c.pin_budget, None);
         assert_eq!(c.cache, CacheMode::ViewOnly);
     }
@@ -473,7 +508,7 @@ mod tests {
         // config-time error, not a silently-inert no-op that still burns
         // hot-path compute in the deferred seam.
         let err = streaming_config_from_flags(
-            true, None, 8, "off", None, None, None, 0, "deferred", 1000,
+            true, None, 8, "off", None, None, None, 0, "deferred", None, 1000,
         )
         .unwrap_err();
         assert!(
@@ -491,6 +526,7 @@ mod tests {
             None,
             0,
             "lookahead",
+            None,
             1000,
         )
         .unwrap_err();
@@ -501,8 +537,10 @@ mod tests {
 
         // `off` prefetch under ViewOnly stays valid.
         assert!(
-            streaming_config_from_flags(true, None, 8, "off", None, None, None, 0, "off", 1000)
-                .is_ok()
+            streaming_config_from_flags(
+                true, None, 8, "off", None, None, None, 0, "off", None, 1000
+            )
+            .is_ok()
         );
     }
 
@@ -518,16 +556,66 @@ mod tests {
             None,
             0,
             "lookahead",
+            None,
             1000,
         )
         .unwrap();
         assert_eq!(c.prefetch, PrefetchMode::Lookahead);
-        let d = streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, "off", 1000)
-            .unwrap();
+        let d = streaming_config_from_flags(
+            true, None, 8, "lru", None, None, None, 0, "off", None, 1000,
+        )
+        .unwrap();
         assert_eq!(d.prefetch, PrefetchMode::Off);
         assert!(
-            streaming_config_from_flags(true, None, 8, "lru", None, None, None, 0, "bogus", 1000)
-                .is_err()
+            streaming_config_from_flags(
+                true, None, 8, "lru", None, None, None, 0, "bogus", None, 1000
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn vram_budget_flag_parses() {
+        // Present: parsed as a byte budget (G/M/bytes/percent via parse_budget).
+        let c = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            None,
+            None,
+            0,
+            "off",
+            Some("18G"),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(c.vram_budget, Some(18 * 1024 * 1024 * 1024));
+
+        // Absent: None (the DeepSeek GPU path derives free-VRAM behavior itself).
+        let d = streaming_config_from_flags(
+            true, None, 8, "lru", None, None, None, 0, "off", None, 1000,
+        )
+        .unwrap();
+        assert_eq!(d.vram_budget, None);
+
+        // Bad value is a startup error, not a silent default.
+        assert!(
+            streaming_config_from_flags(
+                true,
+                None,
+                8,
+                "lru",
+                None,
+                None,
+                None,
+                0,
+                "off",
+                Some("nonsense%%"),
+                1000
+            )
+            .is_err()
         );
     }
 

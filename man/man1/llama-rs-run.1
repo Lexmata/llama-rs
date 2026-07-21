@@ -1,6 +1,6 @@
 .\" Man page for llama-rs-run
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-RS-RUN 1 "February 2026" "llama-rs 0.5.2" "User Commands"
+.TH LLAMA-RS-RUN 1 "February 2026" "llama-rs 0.21.0" "User Commands"
 .SH NAME
 llama-rs-run \- run inference on a GGUF model
 .SH SYNOPSIS
@@ -42,6 +42,65 @@ Random seed for reproducible output. If not specified, a random seed is used.
 .TP
 .BR \-\-gpu
 Use GPU acceleration (CUDA). Requires the \fBcuda\fR feature to be compiled in.
+.TP
+.BR \-\-ctx-len " " \fIN\fR
+Max context length for the KV cache. Lowering this reduces VRAM/RAM usage.
+If not specified, the model's trained context length is used.
+.TP
+.BR \-\-mtp
+Enable MTP speculative decoding (DeepSeek V3 models with an MTP head).
+Greedy sampling only.
+.TP
+.BR \-\-tokenizer " " \fIPATH\fR
+Path to an external tokenizer (\fBtokenizer.json\fR or a \fB.gguf\fR file).
+By default the tokenizer is loaded from the model's GGUF metadata.
+.TP
+.BR \-\-kv-cache-type " " \fITYPE\fR
+KV cache quantization type: \fBf32\fR (default), \fBturboquant2\fR (2-bit MSE),
+\fBturboquant3\fR (3-bit MSE), \fBturboquant2-qjl\fR (2-bit with QJL correction),
+or \fBturboquant3-qjl\fR (3-bit with QJL correction).
+.TP
+.BR \-\-streaming
+Stream MoE expert weights from disk instead of loading them into RAM, for
+models larger than available RAM. Opt-in; see the documentation for details.
+.TP
+.BR \-\-streaming-budget " " \fISIZE\fR
+RAM budget for the streaming expert cache: \fB"50%"\fR, \fB"24G"\fR, \fB"512M"\fR,
+or a raw byte count. Default: 50% of available RAM.
+.TP
+.BR \-\-streaming-io-threads " " \fIN\fR
+Number of loader threads used for streaming fetches. Default: 8.
+.TP
+.BR \-\-streaming-cache " " \fIMODE\fR
+Streaming cache mode: \fBlru\fR (default) or \fBoff\fR (zero-copy debug mode).
+.TP
+.BR \-\-streaming-requant " " \fIMODE\fR
+Requantize cached expert weights to shrink the resident cache footprint.
+Only \fBq8_0\fR is supported; requires \fB--streaming-cache lru\fR. Default: off.
+.TP
+.BR \-\-streaming-usage-file " " \fIPATH|off\fR
+Path to the expert-usage learning cache, or \fBoff\fR to disable persistence.
+Default: \fB<model>.llrs-usage\fR next to the model file.
+.TP
+.BR \-\-streaming-pin-budget " " \fISIZE\fR
+RAM budget for pinning "hot" experts predicted from the usage file:
+\fB"50%"\fR, \fB"24G"\fR, \fB"512M"\fR, or a raw byte count. Default: the streaming
+budget minus working-set headroom when a usage file exists.
+.TP
+.BR \-\-streaming-repin " " \fIN\fR
+Re-pin this many experts per generation step based on updated usage stats.
+Default: 0 (off).
+.TP
+.BR \-\-streaming-prefetch " " \fIMODE\fR
+Prefetch mode: \fBoff\fR, \fBdeferred\fR (background-fetch the routed union during
+multi-token prefill; no effect on decode), or \fBlookahead\fR (also speculatively
+fetch the next layer's predicted experts; experimental).
+.TP
+.BR \-\-streaming-vram-budget " " \fISIZE\fR
+VRAM budget for the CUDA hybrid expert cache: \fB"18G"\fR, \fB"512M"\fR, or a raw
+byte count. Only used with \fB--gpu --streaming\fR on a DeepSeek model.
+Default: a fixed 12 GiB cap. On GPUs with <24 GB VRAM this default can
+over-commit — pass an explicit value on smaller cards.
 .SH CHAT TEMPLATES
 For models trained with chat/instruction formats, the prompt is automatically
 wrapped in the appropriate template based on model metadata. Supported formats:

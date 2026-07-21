@@ -277,6 +277,17 @@ pub(crate) fn select_model_and_backend(
     #[cfg(feature = "cuda")]
     {
         if cudarc::driver::CudaContext::new(0).is_ok() {
+            // No `reject_non_mla_gpu_streaming` call here (unlike
+            // `Engine::load` in `engine.rs`): this server path has no
+            // streaming config plumbing at all — `ModelConfig` carries no
+            // `StreamingConfig` and `GpuOnlyInference::from_model` takes none,
+            // so a non-MLA arch can never reach here with streaming enabled
+            // via this entry point today. If streaming config is ever wired
+            // into the server path, add the same rejection as `engine.rs`'s
+            // `reject_non_mla_gpu_streaming` before this call. Until then,
+            // the backstop is `gpu_only.rs`'s per-token `Err` ("CUDA MoE path
+            // requires resident experts...") on an `ExpertBank::Streamed`,
+            // which is a clean error rather than a panic (wave 1).
             match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(model, max_seq_len) {
                 Ok(gpu) => {
                     eprintln!("Using full GPU inference (attention + DeltaNet + MoE all on CUDA)");

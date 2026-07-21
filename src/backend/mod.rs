@@ -299,6 +299,15 @@ pub trait GpuInference: Send {
 
     /// Current sequence position (number of tokens processed so far).
     fn position(&self) -> usize;
+
+    /// VRAM expert-cache counters (spec §3), for backends that stream MoE
+    /// experts through a device-side cache. Default `None`; only the CUDA
+    /// DeepSeek fused path (`DeepSeekGpuInference`) overrides this. Lets
+    /// callers (tests, diagnostics) confirm the streamed path actually
+    /// uploaded/evicted experts rather than silently falling back.
+    fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        None
+    }
 }
 
 /// Generic wrapper that adapts any [`GpuInference`] engine into a [`Model`].
@@ -363,5 +372,12 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
 
     fn architecture(&self) -> crate::model::Architecture {
         self.architecture
+    }
+
+    /// Delegates to the wrapped `GpuInference`'s VRAM cache counters (see
+    /// `GpuInference::vram_cache_stats`), so `Engine::vram_cache_stats` can
+    /// reach them through the `dyn Model` handle without downcasting.
+    fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        self.gpu.lock().ok().and_then(|gpu| gpu.vram_cache_stats())
     }
 }

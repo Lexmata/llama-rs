@@ -592,6 +592,23 @@ impl Model for DeepSeekModel {
         Ok(logits)
     }
 
+    /// Real hidden-state embedding: run the full stack and return the last
+    /// token's post-`output_norm` vector (length `hidden_size`), sharing the
+    /// layer loop with [`Self::forward_with_mla_cache`].
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.mla_cache.as_mut().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DeepSeekModel requires an InferenceContext with an MLA cache \
+                 (create it via DeepSeekModel::create_context)"
+                    .into(),
+            )
+        })?;
+        let hidden = self.final_hidden_with_mla_cache(tokens, cache, backend.as_ref())?;
+        ctx.position = cache.seq_len;
+        Ok(hidden)
+    }
+
     fn config(&self) -> &ModelConfig {
         &self.config
     }
@@ -610,6 +627,21 @@ impl DeepSeekModel {
     /// extending `cache.seq_len` after each token. Returns the logits for
     /// the *last* token (matches the pattern used by `LlamaModel::forward`).
     pub fn forward_with_mla_cache(
+        &self,
+        tokens: &[u32],
+        cache: &mut MlaKvCache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        let hidden_normed = self.final_hidden_with_mla_cache(tokens, cache, backend)?;
+        self.compute_logits(&hidden_normed, backend)
+    }
+
+    /// Feed `tokens` through the full stack and return the *last* token's
+    /// final hidden state AFTER `output_norm` (the pre-LM-head embedding of
+    /// length `hidden_size`). Extends `cache.seq_len` as a side effect, exactly
+    /// like [`Self::forward_with_mla_cache`], which layers `compute_logits` on
+    /// top of this.
+    fn final_hidden_with_mla_cache(
         &self,
         tokens: &[u32],
         cache: &mut MlaKvCache,
@@ -643,7 +675,7 @@ impl DeepSeekModel {
             .forward(&last_hidden, &mut hidden_normed, backend)
             .map_err(ModelError::Backend)?;
 
-        self.compute_logits(&hidden_normed, backend)
+        Ok(hidden_normed)
     }
 }
 

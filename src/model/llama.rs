@@ -432,11 +432,20 @@ impl LlamaModel {
         .map_err(|e| e.into())
     }
 
-    /// Compute logits from hidden state
-    fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
-        // Apply final normalization
+    /// Apply the final RMS/layer normalization to a hidden state, producing
+    /// the post-final-norm, pre-LM-head vector. This is the true embedding
+    /// (see [`Model::hidden_states`]); [`Self::compute_logits`] projects it
+    /// through the LM head to obtain logits, so both share this step.
+    fn apply_final_norm(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
         let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
         self.norm.forward(hidden, &mut normed, backend)?;
+        Ok(normed)
+    }
+
+    /// Compute logits from hidden state
+    fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
+        // Apply final normalization (shared with hidden-state extraction).
+        let normed = self.apply_final_norm(hidden, backend)?;
 
         // Project to vocabulary
         let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
@@ -453,15 +462,19 @@ impl LlamaModel {
 
         Ok(logits)
     }
-}
 
-impl Model for LlamaModel {
-    fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
-        self.create_context(backend)
-    }
-
-    /// Forward pass. Supports LLaMA 1/2/3, Gemma2 (final logit softcapping when `final_logit_softcap` > 0).
-    fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+    /// Run the token embeddings through the transformer stack, returning the
+    /// per-token hidden states AFTER the transformer blocks (pre final-norm /
+    /// LM head). When `max_layers` is `Some(n)`, only the first `n` blocks run
+    /// (an early exit used by self-speculative drafting); `None` runs the full
+    /// stack. Shared by [`Model::forward`], [`Model::hidden_states`], and
+    /// [`Model::forward_partial`] so all three drive the identical layer loop.
+    fn run_layers(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        max_layers: Option<usize>,
+    ) -> ModelResult<Vec<Tensor>> {
         let backend = ctx.backend.as_ref();
         let num_tokens = tokens.len();
 
@@ -521,6 +534,12 @@ impl Model for LlamaModel {
         let n_layers = self.config.num_layers;
         let total_pl_dim = n_epl * n_layers;
 
+        // Number of transformer blocks to actually execute. `None` => full
+        // stack; `Some(n)` => early exit after the first `n` blocks (draft).
+        let layers_to_run = max_layers
+            .map(|n| n.min(self.layers.len()))
+            .unwrap_or(self.layers.len());
+
         // Advance the prefetch pool's generation epoch once per forward, so
         // last step's still-queued speculative (lookahead) loads are cancelled
         // (see `ExpertStore::new_generation_epoch`). Bump EVERY streamed layer's
@@ -537,7 +556,7 @@ impl Model for LlamaModel {
             }
         }
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
+        for (layer_idx, layer) in self.layers.iter().enumerate().take(layers_to_run) {
             if hiddens.len() > 1 && layer.qualifies_for_batched_prefill() {
                 // BATCHED-PREFILL branch: multi-token prefill of a streamed-MoE
                 // layer. Run attention per token (genuinely sequential — it
@@ -683,7 +702,7 @@ impl Model for LlamaModel {
             // a lookahead run's heat snapshot equals a no-lookahead run's. Gated
             // on L+1 being a streamed MoE whose store is in `Lookahead` mode.
             let next = layer_idx + 1;
-            if next < self.layers.len()
+            if next < layers_to_run
                 && self.layers[next].qualifies_for_batched_prefill()
                 && let Some((store, sl_idx)) = self.layers[next].streamed_store()
                 && store.prefetch_mode() == PrefetchMode::Lookahead
@@ -714,7 +733,47 @@ impl Model for LlamaModel {
         ctx.position = new_pos;
         ctx.kv_cache.seq_len = new_pos;
 
-        // Compute logits from the last token's hidden state
+        Ok(hiddens)
+    }
+}
+
+impl Model for LlamaModel {
+    fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
+        self.create_context(backend)
+    }
+
+    /// Forward pass. Supports LLaMA 1/2/3, Gemma2 (final logit softcapping when `final_logit_softcap` > 0).
+    fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let hiddens = self.run_layers(tokens, ctx, None)?;
+        let backend = ctx.backend.as_ref();
+        // Compute logits from the last token's hidden state.
+        self.compute_logits(hiddens.last().unwrap(), backend)
+    }
+
+    /// Real hidden-state embedding: run the full transformer stack, then apply
+    /// the final norm to the last token's hidden state (the pre-LM-head
+    /// vector). Length is `hidden_size`, not `vocab_size`.
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let hiddens = self.run_layers(tokens, ctx, None)?;
+        let backend = ctx.backend.as_ref();
+        self.apply_final_norm(hiddens.last().unwrap(), backend)
+    }
+
+    /// Early-exit draft forward: run only the first `num_layers` transformer
+    /// blocks, then the shared final-norm + LM-head tail on the truncated
+    /// hidden state, yielding vocab-sized logits. Used by self-speculative
+    /// decoding to produce a fast, approximate draft; correctness is preserved
+    /// by full-model verification, so divergent early-exit logits are
+    /// acceptable. `num_layers >= self.layers.len()` is equivalent to a full
+    /// `forward`.
+    fn forward_partial(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        num_layers: usize,
+    ) -> ModelResult<Tensor> {
+        let hiddens = self.run_layers(tokens, ctx, Some(num_layers))?;
+        let backend = ctx.backend.as_ref();
         self.compute_logits(hiddens.last().unwrap(), backend)
     }
 
@@ -730,6 +789,8 @@ impl Model for LlamaModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::cpu::CpuBackend;
+    use crate::model::layers::{Attention, AttentionLayer, FeedForward, FfnLayer, RMSNorm};
 
     #[test]
     fn test_llama_config() {
@@ -738,5 +799,129 @@ mod tests {
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_layers, 32);
         assert_eq!(config.num_heads, 32);
+    }
+
+    /// Build a tiny but real 2-layer LLaMA model (hidden=4, vocab=8). Attention
+    /// and FFN weights are zero (identity residual — no NaN/softmax edge
+    /// cases); the LM head is non-zero so logits are meaningful. Enough to
+    /// drive the real layer loop for the early-exit smoke test.
+    fn tiny_llama() -> LlamaModel {
+        let hidden = 4usize;
+        let vocab = 8usize;
+        let inter = 8usize;
+        let num_layers = 2usize;
+
+        let config = ModelConfig {
+            vocab_size: vocab,
+            hidden_size: hidden,
+            intermediate_size: inter,
+            num_layers,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: hidden,
+            key_length: hidden,
+            value_length: hidden,
+            max_seq_len: 16,
+            ..Default::default()
+        };
+
+        let zeros_lin =
+            |r: usize, c: usize| Linear::new(Tensor::zeros(vec![r, c], DType::F32), None).unwrap();
+        let rms = || {
+            NormLayer::RMS(
+                RMSNorm::new(Tensor::from_f32(&[1.0; 4], vec![hidden]).unwrap(), 1e-5).unwrap(),
+            )
+        };
+
+        let mut layers = Vec::new();
+        for idx in 0..num_layers {
+            let attn = AttentionLayer::FullAttention(Attention::new(
+                zeros_lin(hidden, hidden),
+                zeros_lin(hidden, hidden),
+                zeros_lin(hidden, hidden),
+                zeros_lin(hidden, hidden),
+                1,
+                1,
+                hidden,
+            ));
+            let ffn = FfnLayer::Dense(FeedForward::new(
+                zeros_lin(hidden, inter),
+                zeros_lin(hidden, inter),
+                zeros_lin(inter, hidden),
+            ));
+            layers.push(TransformerLayer {
+                attn_norm: rms(),
+                attn_layer: attn,
+                post_attn_norm: None,
+                ffn_norm: rms(),
+                ffn_layer: ffn,
+                post_ffn_norm: None,
+                layer_idx: idx,
+                use_parallel_residual: false,
+                rope_freq_base_override: 0.0,
+                plie_inp_gate: None,
+                plie_proj: None,
+                plie_post_norm: None,
+                layer_output_scale: None,
+            });
+        }
+
+        // Non-zero token embeddings (ramp) and LM head so logits are non-trivial.
+        let embd: Vec<f32> = (0..vocab * hidden).map(|i| (i as f32) * 0.01).collect();
+        let token_embedding = Tensor::from_f32(&embd, vec![vocab, hidden]).unwrap();
+        let head: Vec<f32> = (0..hidden * vocab)
+            .map(|i| (i as f32) * 0.02 - 0.1)
+            .collect();
+        let output =
+            Linear::new(Tensor::from_f32(&head, vec![hidden, vocab]).unwrap(), None).unwrap();
+
+        LlamaModel::new(
+            config,
+            token_embedding,
+            layers,
+            rms(),
+            output,
+            Architecture::Llama,
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_forward_partial_returns_vocab_logits() {
+        let model = tiny_llama();
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+
+        // Early-exit draft over the first layer only (n < full).
+        let mut ctx = model.create_context(Arc::clone(&backend));
+        let draft = model.forward_partial(&[1u32, 2, 3], &mut ctx, 1).unwrap();
+        assert_eq!(
+            draft.as_f32().unwrap().len(),
+            model.config.vocab_size,
+            "forward_partial must return vocab-sized logits"
+        );
+
+        // Full forward for comparison — same vocab-sized shape.
+        let mut ctx2 = model.create_context(Arc::clone(&backend));
+        let full = model.forward(&[1u32, 2, 3], &mut ctx2).unwrap();
+        assert_eq!(full.as_f32().unwrap().len(), model.config.vocab_size);
+    }
+
+    #[test]
+    fn test_hidden_states_returns_hidden_sized_vector() {
+        let model = tiny_llama();
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+        let mut ctx = model.create_context(Arc::clone(&backend));
+
+        let hidden = model.hidden_states(&[1u32, 2, 3], &mut ctx).unwrap();
+        assert_eq!(
+            hidden.as_f32().unwrap().len(),
+            model.config.hidden_size,
+            "hidden_states must return a hidden_size vector, not vocab logits"
+        );
+        assert_ne!(model.config.hidden_size, model.config.vocab_size);
     }
 }

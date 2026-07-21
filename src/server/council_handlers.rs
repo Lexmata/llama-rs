@@ -7,11 +7,20 @@
 //!   JSON object per `data:` frame).
 //!
 //! Each request body carries the full council config as a TOML string
-//! plus the prompt. The orchestrator node is stateless: it loads the
-//! embedder per request. Keyed caching is future work.
+//! plus the prompt. The orchestrator node itself stays stateless across
+//! requests, but the two heavy per-request costs — loading the GGUF
+//! embedder and connecting every gRPC/HTTP agent — are memoized in
+//! process-wide caches keyed by the config that determines them (see
+//! [`embedder_key`] / [`agents_key`]). Two requests with different
+//! embedder or agent configs derive different keys and never share a
+//! cached instance; identical configs reuse the already-loaded models
+//! and live connections.
 
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -22,12 +31,110 @@ use futures::Stream;
 use futures::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 
+use crate::council::agent::Agent;
 use crate::council::builder::build_agents;
-use crate::council::config::{CouncilConfig, EmbedderConfig};
+use crate::council::config::{AgentConfig, CouncilConfig, EmbedderConfig};
 use crate::council::embedder::Embedder;
 use crate::council::event::CouncilEvent;
 use crate::council::local_embedder::LocalGgufEmbedder;
 use crate::council::{Council, CouncilParams};
+
+/// A connected set of agents: `(experts, synthesizer)`. Clonable because
+/// every element is an `Arc<dyn Agent>`, so caching hands out cheap
+/// clones of the shared connections.
+type AgentSet = (Vec<Arc<dyn Agent>>, Arc<dyn Agent>);
+
+/// Process-wide cache of loaded embedders, keyed by [`embedder_key`].
+/// Both the trait object and the map are `Send + Sync`, so the cache is
+/// shared safely across concurrent axum handlers.
+fn embedder_cache() -> &'static Mutex<HashMap<u64, Arc<dyn Embedder>>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<dyn Embedder>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Process-wide cache of connected agent sets, keyed by [`agents_key`].
+fn agents_cache() -> &'static Mutex<HashMap<u64, AgentSet>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, AgentSet>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stable per-process key for the config fields that fully determine a
+/// loaded embedder. Different embedder configs hash to different keys so
+/// they never share a cached instance.
+fn embedder_key(cfg: &EmbedderConfig) -> u64 {
+    let mut h = DefaultHasher::new();
+    match cfg {
+        EmbedderConfig::LocalGguf { path } => {
+            // Variant discriminant tag, so future variants can't collide
+            // with a `LocalGguf` that happens to hash the same bytes.
+            0u8.hash(&mut h);
+            path.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Stable per-process key for the config fields that fully determine the
+/// connected agent set. Any change to endpoint/model/role/timeout/api-key
+/// yields a different key and forces a fresh connect.
+fn agents_key(agents: &[AgentConfig]) -> u64 {
+    let mut h = DefaultHasher::new();
+    agents.len().hash(&mut h);
+    for a in agents {
+        // `AgentRole` is a field-less enum, so the cast is a stable tag.
+        (a.role as u8).hash(&mut h);
+        a.endpoint.hash(&mut h);
+        a.model.hash(&mut h);
+        a.timeout_ms.hash(&mut h);
+        a.api_key_env.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Return the cached embedder for `cfg`, loading and caching it on a
+/// miss. On a concurrent double-load the first insert wins and both
+/// callers receive the same `Arc`.
+fn get_or_load_embedder(cfg: &EmbedderConfig) -> Result<Arc<dyn Embedder>, Response> {
+    let key = embedder_key(cfg);
+    // Fast path: cache hit. Drop the guard before doing any heavy work.
+    let hit = embedder_cache().lock().unwrap().get(&key).cloned();
+    if let Some(e) = hit {
+        return Ok(e);
+    }
+
+    // Miss: load outside the lock (loading is heavy and blocking).
+    let loaded: Arc<dyn Embedder> = match cfg {
+        EmbedderConfig::LocalGguf { path } => {
+            let e = LocalGgufEmbedder::load(path)
+                .map_err(|e| upstream_error(format!("embedder load: {e}")))?;
+            Arc::new(e)
+        }
+    };
+
+    let mut guard = embedder_cache().lock().unwrap();
+    let stored = guard.entry(key).or_insert_with(|| loaded.clone()).clone();
+    Ok(stored)
+}
+
+/// Return the cached agent set for `cfg`, connecting and caching it on a
+/// miss. On a concurrent double-connect the first insert wins.
+async fn get_or_build_agents(cfg: &CouncilConfig) -> Result<AgentSet, Response> {
+    let key = agents_key(&cfg.agents);
+    let hit = agents_cache().lock().unwrap().get(&key).cloned();
+    if let Some(set) = hit {
+        return Ok(set);
+    }
+
+    // Miss: connect outside the lock (the std Mutex must not be held
+    // across the `.await`).
+    let built = build_agents(cfg)
+        .await
+        .map_err(|e| upstream_error(e.to_string()))?;
+
+    let mut guard = agents_cache().lock().unwrap();
+    let stored = guard.entry(key).or_insert_with(|| built.clone()).clone();
+    Ok(stored)
+}
 
 /// Body shared by both endpoints.
 #[derive(Debug, Deserialize)]
@@ -139,21 +246,18 @@ pub async fn council_transcript(
 
 /// Build a `Council` (and a sentinel `Arc` that owns the embedder so it
 /// survives as long as the returned stream / future).
+///
+/// The embedder and the connected agent set are both served from
+/// process-wide caches ([`get_or_load_embedder`] / [`get_or_build_agents`]),
+/// so repeat requests with the same config avoid reloading the GGUF model
+/// and reconnecting every agent.
 async fn build_council(req: &CouncilRequest) -> Result<(Council, Arc<dyn Embedder>), Response> {
     let cfg = CouncilConfig::from_toml_str(&req.config_toml)
         .map_err(|e| bad_request(format!("bad council config: {e}")))?;
 
-    let (experts, synthesizer) = build_agents(&cfg)
-        .await
-        .map_err(|e| upstream_error(e.to_string()))?;
+    let (experts, synthesizer) = get_or_build_agents(&cfg).await?;
 
-    let embedder: Arc<dyn Embedder> = match &cfg.embedder {
-        EmbedderConfig::LocalGguf { path } => {
-            let e = LocalGgufEmbedder::load(path)
-                .map_err(|e| upstream_error(format!("embedder load: {e}")))?;
-            Arc::new(e)
-        }
-    };
+    let embedder = get_or_load_embedder(&cfg.embedder)?;
 
     let council = Council::new(
         experts,
@@ -174,9 +278,78 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::council::config::AgentRole;
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    fn expert(endpoint: &str) -> AgentConfig {
+        AgentConfig {
+            role: AgentRole::Expert,
+            endpoint: endpoint.to_string(),
+            model: "m".to_string(),
+            timeout_ms: 1000,
+            api_key_env: None,
+        }
+    }
+
+    #[test]
+    fn embedder_key_is_stable_and_path_sensitive() {
+        let a = EmbedderConfig::LocalGguf {
+            path: "/models/a.gguf".into(),
+        };
+        let a2 = EmbedderConfig::LocalGguf {
+            path: "/models/a.gguf".into(),
+        };
+        let b = EmbedderConfig::LocalGguf {
+            path: "/models/b.gguf".into(),
+        };
+        assert_eq!(embedder_key(&a), embedder_key(&a2), "same path → same key");
+        assert_ne!(embedder_key(&a), embedder_key(&b), "diff path → diff key");
+    }
+
+    #[test]
+    fn agents_key_distinguishes_configs() {
+        let set1 = vec![expert("grpc://a:1"), expert("grpc://b:1")];
+        let set1_dup = vec![expert("grpc://a:1"), expert("grpc://b:1")];
+        let set_endpoint = vec![expert("grpc://a:1"), expert("grpc://c:1")];
+        let set_timeout = {
+            let mut v = set1.clone();
+            v[0].timeout_ms = 2000;
+            v
+        };
+
+        assert_eq!(agents_key(&set1), agents_key(&set1_dup), "identical → same");
+        assert_ne!(
+            agents_key(&set1),
+            agents_key(&set_endpoint),
+            "endpoint change → diff"
+        );
+        assert_ne!(
+            agents_key(&set1),
+            agents_key(&set_timeout),
+            "timeout change → diff"
+        );
+    }
+
+    #[test]
+    fn embedder_cache_hit_skips_reload() {
+        use crate::council::embedder::testing::MockEmbedder;
+
+        // Unique path so this test's cache slot never collides with
+        // another test running concurrently in the same process.
+        let cfg = EmbedderConfig::LocalGguf {
+            path: "/does-not-exist/cache-hit-test-model.gguf".into(),
+        };
+        let key = embedder_key(&cfg);
+        let mock: Arc<dyn Embedder> = Arc::new(MockEmbedder::new(2, vec![vec![1.0, 0.0]]));
+        embedder_cache().lock().unwrap().insert(key, mock.clone());
+
+        // If caching weren't wired, this would try to load the missing
+        // GGUF path and return an error instead of the cached instance.
+        let got = get_or_load_embedder(&cfg).expect("cache hit must not reload");
+        assert!(Arc::ptr_eq(&got, &mock), "must return the cached Arc");
+    }
 
     #[tokio::test]
     async fn completions_rejects_bad_config() {

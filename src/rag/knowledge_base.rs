@@ -768,27 +768,35 @@ impl KnowledgeBase {
         // Chunk the content
         let chunks = self.chunk_text(content);
 
-        // Create documents for each chunk
-        for (i, chunk_text) in chunks.iter().enumerate() {
-            let chunk_metadata = serde_json::json!({
-                "source": source_id,
-                "chunk_index": i,
-                "total_chunks": chunks.len(),
-                "parent": metadata.clone(),
-            });
+        // Embed every chunk in a single batch (one reused model context),
+        // then persist all chunks with one pipelined batch insert.
+        let chunk_refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
+        let embeddings = self.embed_texts(&chunk_refs)?;
 
-            // Generate embedding (placeholder)
-            let embedding = self.embed_text(chunk_text)?;
+        // Create documents for each chunk, preserving per-chunk metadata.
+        let total_chunks = chunks.len();
+        let docs: Vec<NewDocument> = chunks
+            .iter()
+            .zip(embeddings)
+            .enumerate()
+            .map(|(i, (chunk_text, embedding))| {
+                let chunk_metadata = serde_json::json!({
+                    "source": source_id,
+                    "chunk_index": i,
+                    "total_chunks": total_chunks,
+                    "parent": metadata.clone(),
+                });
+                NewDocument {
+                    content: chunk_text.clone(),
+                    embedding,
+                    metadata: Some(chunk_metadata),
+                }
+            })
+            .collect();
 
-            let doc = NewDocument {
-                content: chunk_text.clone(),
-                embedding,
-                metadata: Some(chunk_metadata),
-            };
-
-            self.store.insert(doc).await?;
-            result.chunks_created += 1;
-        }
+        let inserted = docs.len();
+        self.store.insert_batch(docs).await?;
+        result.chunks_created += inserted;
 
         Ok(())
     }
@@ -871,12 +879,16 @@ impl KnowledgeBase {
         }
     }
 
-    fn embed_text(&self, text: &str) -> RagResult<Vec<f32>> {
+    fn embed_texts(&self, texts: &[&str]) -> RagResult<Vec<Vec<f32>>> {
         if let Some(emb) = &self.embedding_gen {
-            emb.embed(text)
+            // One batch call reuses a single model context for all chunks.
+            emb.embed_batch(texts)
         } else {
-            // Fallback: zero vector (for testing without a model)
-            Ok(vec![0.0f32; self.config.storage.embedding_dim()])
+            // Fallback: zero vectors (for testing without a model)
+            Ok(vec![
+                vec![0.0f32; self.config.storage.embedding_dim()];
+                texts.len()
+            ])
         }
     }
 

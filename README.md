@@ -145,6 +145,10 @@ Flags:
   50% of available RAM (read from `/proc/meminfo` on Linux) if omitted.
 - `--streaming-io-threads <N>` — number of loader threads used for
   streaming fetches (default 8).
+- `--streaming-vram-budget <SIZE>` — VRAM cap for the CUDA hybrid expert
+  cache (`18G`, `512M`, or a raw byte count). Only used with `--gpu
+  --streaming` on a DeepSeek model built with `--features cuda`. Defaults to
+  a conservative fixed 12 GiB if unset.
 - `--streaming-cache <lru|off>` — `lru` (default) keeps a budget-accounted
   LRU cache of fetched experts; `off` is a zero-copy, no-cache debug mode
   that re-reads every expert from disk on every access.
@@ -230,6 +234,38 @@ resident output in every prefetch mode and with batch-union active, across
 GGUF and SafeTensors (`tests/streaming_prefetch.rs`,
 `tests/streaming_bit_identity.rs`, `tests/streaming_safetensors.rs`) — a
 failed or cancelled prefetch never affects output, only timing.
+
+#### CUDA hybrid tier (DeepSeek path)
+
+With `--gpu --streaming` on a DeepSeek-family model (built with
+`--features cuda`), routed experts stream through a memory hierarchy instead
+of being pre-uploaded to VRAM:
+
+```
+NVMe → OS page cache → ExpertStore (RAM) → VRAM expert cache → compute
+```
+
+- The **dense core** (norms, attention/MLA, router, shared experts) stays
+  resident in VRAM, exactly as in non-streaming GPU inference.
+- Routed experts are fetched per token from the RAM `ExpertStore` and
+  uploaded on demand into a budget-accounted **VRAM expert cache** (LRU tier
+  + heat-pinned hot sub-tier, capped by `--streaming-vram-budget`). VRAM
+  hits skip disk and the RAM→VRAM copy entirely.
+- Uploads overlap GPU compute via a pinned-host staging ring and a
+  dedicated copy stream: 3 slots × 128 MiB, a constant ~384 MiB footprint
+  independent of the VRAM cache's own budget. The cache itself stays
+  pageable — pinning tens of GB of expert weights on a shared desktop GPU
+  box would make that memory unswappable. If the staging ring can't be
+  constructed (e.g. pinned host memory exhausted), uploads fall back to a
+  synchronous path with no loss of correctness, just without the overlap.
+- If a VRAM upload fails under memory pressure, the cache evicts and
+  retries, falling back to the RAM tier rather than crashing.
+
+**Scope:** the CUDA hybrid tier is specified and validated on the
+**DeepSeek path only**. GPU inference is **not bit-identical to CPU**
+(unchanged); the correctness bar for streaming is streamed-GPU ==
+resident-GPU output on the same model and tokens, with the CPU path
+remaining the determinism oracle.
 
 ### Model Information
 

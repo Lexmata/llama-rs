@@ -6,6 +6,7 @@ mod prefetch;
 mod spec;
 pub(crate) mod store;
 mod usage;
+mod vram_cache;
 
 pub use config::{
     CacheMode, PrefetchMode, RequantMode, StreamingConfig, available_ram_bytes, parse_budget,
@@ -15,6 +16,15 @@ pub(crate) use prefetch::{LoaderPool, PrefetchRequest, Priority};
 pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;
+pub use vram_cache::VramCacheStats;
+// Only consumed by the CUDA backend (`backend::cuda::{deepseek_gpu,
+// vram_uploader}`); the underlying items are still exercised directly by
+// `vram_cache`'s own `#[cfg(test)]` unit tests (incl. the CPU-testable
+// `mark_hot` test) via `super::*`, which does not go through this re-export.
+#[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
+pub(crate) use vram_cache::{
+    DeviceUploader, ProjectionSink, VramExpertCache, upload_projections_transactional,
+};
 
 /// Resolve the three expert tensors for a MoE layer as lazy `TensorSpec`s,
 /// slice them per-expert, and register the layer with the `ExpertStore`.
@@ -57,6 +67,11 @@ pub(crate) enum FusedLayoutConvention {
     EitherAxis,
 }
 
+// ponytail: one parameter per piece of per-layer/per-tensor context the
+// loader already has in hand; a wrapper struct would just move these fields
+// one level out for its call sites. Revisit if the call sites converge on a
+// shared builder.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register_streamed_layer(
     source: &dyn crate::model::loader::ModelSource,
     store: std::sync::Arc<ExpertStore>,
@@ -86,19 +101,18 @@ pub(crate) fn register_streamed_layer(
             // below has no fused tensor and needs no such check. Only
             // applies under the strict ne-order convention (see
             // `FusedLayoutConvention`).
-            if layout == FusedLayoutConvention::NeOrderOnly {
-                if let Some(mismatch) =
+            if layout == FusedLayoutConvention::NeOrderOnly
+                && let Some(mismatch) =
                     crate::model::moe::check_fused_expert_count(&g.shape, num_experts)
-                {
-                    let mut msg = format!(
-                        "layer {layer_idx}: fused expert tensor encodes {} experts, config declares {num_experts}",
-                        mismatch.encoded
-                    );
-                    if mismatch.legacy_axis_first_hint {
-                        msg.push_str(crate::model::moe::LEGACY_AXIS_FIRST_HINT);
-                    }
-                    return Err(ModelError::ConfigError(msg));
+            {
+                let mut msg = format!(
+                    "layer {layer_idx}: fused expert tensor encodes {} experts, config declares {num_experts}",
+                    mismatch.encoded
+                );
+                if mismatch.legacy_axis_first_hint {
+                    msg.push_str(crate::model::moe::LEGACY_AXIS_FIRST_HINT);
                 }
+                return Err(ModelError::ConfigError(msg));
             }
 
             (0..num_experts)

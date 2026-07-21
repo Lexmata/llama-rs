@@ -397,6 +397,77 @@ fn auto_pin_store(store: &Option<Arc<crate::model::streaming::ExpertStore>>) {
     }
 }
 
+/// Whether the build can actually run streaming on the GPU. Streaming's CUDA
+/// hybrid tier (spec §3) is only wired for CUDA builds; other GPU backends
+/// (Metal/DX12/Vulkan) still require resident experts, so `--gpu --streaming`
+/// on those must remain an explicit error rather than silently pre-uploading.
+fn gpu_streaming_supported() -> bool {
+    cfg!(feature = "cuda")
+}
+
+/// Validate the `--gpu --streaming` combination at load, independent of build
+/// features so it is unit-testable on a CPU-only box. `cuda_build` is whether
+/// the CUDA hybrid tier is compiled in (the real caller passes
+/// `gpu_streaming_supported()`).
+///
+/// Two rejections, both arch-agnostic (they run before the model is opened):
+/// 1. Non-CUDA build: GPU streaming's hybrid tier only exists under `cuda`
+///    (Metal/DX12/Vulkan still require resident experts), so reject.
+/// 2. CUDA build + `--streaming-cache off` (`ViewOnly`): the VRAM LRU cache
+///    accounts every entry by its device byte size, but ViewOnly (mmap
+///    zero-copy) experts own no device buffer and account as 0 bytes, so the
+///    budget never evicts and VRAM grows unbounded. GPU streaming therefore
+///    requires the real LRU cache. The CPU streaming path does not touch the
+///    VRAM cache, so this is gated on `use_gpu` only (mirroring how ViewOnly
+///    already rejects pinning/prefetch in `streaming_config_from_flags`).
+fn validate_gpu_streaming(
+    use_gpu: bool,
+    streaming: Option<&crate::model::streaming::StreamingConfig>,
+    cuda_build: bool,
+) -> Result<(), EngineError> {
+    let Some(streaming) = streaming.filter(|s| s.enabled) else {
+        return Ok(());
+    };
+    if !use_gpu {
+        return Ok(());
+    }
+    if !cuda_build {
+        return Err(EngineError::Other(
+            "GPU streaming requires the `cuda` feature; drop --streaming, \
+             drop the GPU flag, or rebuild with --features cuda"
+                .into(),
+        ));
+    }
+    if streaming.cache == crate::model::streaming::CacheMode::ViewOnly {
+        return Err(EngineError::Other(
+            "GPU streaming requires the LRU cache; drop --streaming-cache off \
+             (ViewOnly mmap experts own no device buffer, so the VRAM budget \
+             cannot evict them and would grow unbounded)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject `--gpu --streaming` on a non-MLA architecture. GPU streaming's
+/// hybrid tier is only wired for the DeepSeek/MLA route
+/// (`DeepSeekGpuInference`). A non-MLA MoE model (Mixtral, Qwen2-MoE, generic
+/// Llama-family MoE) dispatches to `select_gpu_model` -> `GpuOnlyInference`,
+/// which requires resident experts and would fail per-token once streaming
+/// hands it an `ExpertBank::Streamed`. Called at the non-MLA GPU dispatch
+/// sites (arch is only known after the loader parses the model, so this can't
+/// live in the arch-agnostic top guard).
+fn reject_non_mla_gpu_streaming(config: &EngineConfig) -> Result<(), EngineError> {
+    if config.use_gpu && config.streaming.as_ref().is_some_and(|s| s.enabled) {
+        return Err(EngineError::Other(
+            "GPU streaming is only supported for DeepSeek/MLA-family models; \
+             drop --streaming or the GPU flag for this architecture, or use CPU"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Load a model and create an inference engine.
     ///
@@ -411,14 +482,11 @@ impl Engine {
             return Err(EngineError::Other("model_path is required".into()));
         }
 
-        if config.use_gpu
-            && let Some(streaming_cfg) = config.streaming.as_ref()
-            && streaming_cfg.enabled
-        {
-            return Err(EngineError::Other(
-                "streaming is CPU-only in phase 1; drop --streaming or the GPU flag".into(),
-            ));
-        }
+        validate_gpu_streaming(
+            config.use_gpu,
+            config.streaming.as_ref(),
+            gpu_streaming_supported(),
+        )?;
 
         let path = std::path::Path::new(&config.model_path);
 
@@ -496,8 +564,9 @@ impl Engine {
             )
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config)
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else {
+            reject_non_mla_gpu_streaming(&config)?;
             let concrete_model = loader.build_model()?;
 
             // When CUDA is available we try to create a GpuModelWrapper first.
@@ -673,8 +742,9 @@ impl Engine {
             // itself (it's a free function, bypassed by `ModelLoader::build_model`'s
             // wrapper) -- do not duplicate that check here.
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config)
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else {
+            reject_non_mla_gpu_streaming(&config)?;
             let concrete_model = build_llama_model(&loader)?;
             // `build_llama_model` is the same free function `ModelLoader::build_model`
             // delegates to for GGUF, but its budget-floor check lives in that
@@ -1145,6 +1215,18 @@ impl Engine {
         &self.backend
     }
 
+    /// VRAM expert-cache counters (spec §3) if this engine is running the
+    /// CUDA DeepSeek fused streaming path (`GpuModelWrapper<DeepSeekGpuInference>`);
+    /// `None` for every other model/backend combination. Delegates through
+    /// `Model::vram_cache_stats` (default `None`, overridden by
+    /// `GpuModelWrapper`), so no downcasting is needed here. Lets callers —
+    /// notably the GPU integration tests — confirm a streamed run actually
+    /// exercised the VRAM cache (uploads/evictions > 0) rather than silently
+    /// falling back to a resident path.
+    pub fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        self.model.vram_cache_stats()
+    }
+
     /// Whether to add a BOS token when encoding prompts.
     pub fn add_bos(&self) -> bool {
         self.add_bos
@@ -1188,6 +1270,7 @@ impl Engine {
         model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
+        expert_store: Option<&Arc<crate::model::streaming::ExpertStore>>,
     ) -> (Arc<dyn Backend>, Box<dyn Model>) {
         if !engine_config.use_gpu {
             return (
@@ -1203,9 +1286,17 @@ impl Engine {
             };
             let architecture = model.architecture();
             let model_config = model.config().clone();
+            let vram_budget = engine_config
+                .streaming
+                .as_ref()
+                .filter(|s| s.enabled)
+                .and_then(|s| s.vram_budget);
+            let store = expert_store.map(Arc::clone);
             match crate::backend::cuda::deepseek_gpu::DeepSeekGpuInference::from_model(
                 model,
                 gpu_seq_len,
+                store,
+                vram_budget,
             ) {
                 Ok(gpu) => {
                     if engine_config.use_mtp {
@@ -1232,6 +1323,7 @@ impl Engine {
         {
             eprintln!("GPU requested but the cuda feature is not enabled; using CPU");
             let _ = config;
+            let _ = expert_store;
             (
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(model),
@@ -1942,14 +2034,20 @@ impl<'a> Iterator for ChatStream<'a> {
 mod tests {
     use super::*;
 
-    /// Streaming is CPU-only in phase 1. `--streaming --gpu` previously
-    /// panicked deep in the load path (a `.expect` in the CUDA DeepSeek
-    /// dequant path, or a mid-generation panic on the generic GPU path)
-    /// instead of failing fast with a config error. This check must run
-    /// before any model file I/O, so a bogus `model_path` is enough to
-    /// prove it fires first.
+    /// GPU streaming requires the `cuda` feature (phase 5). On non-CUDA
+    /// builds, `--streaming --gpu` previously panicked deep in the load path
+    /// (a `.expect` in the CUDA DeepSeek dequant path, or a mid-generation
+    /// panic on the generic GPU path) instead of failing fast with a config
+    /// error. This check must run before any model file I/O, so a bogus
+    /// `model_path` is enough to prove it fires first. Under `--features
+    /// cuda` this combination is now permitted (see phase5_guard_tests), so
+    /// this test only asserts the rejection on the default (no-cuda) build.
     #[test]
     fn streaming_with_gpu_fails_fast_as_config_error() {
+        if cfg!(feature = "cuda") {
+            return;
+        }
+
         let config = EngineConfig {
             model_path: "/nonexistent/path/does-not-exist.gguf".into(),
             use_gpu: true,
@@ -1966,8 +2064,8 @@ mod tests {
         match err {
             EngineError::Other(msg) => {
                 assert!(
-                    msg.contains("CPU-only"),
-                    "expected a CPU-only explanation, got: {msg}"
+                    msg.contains("requires the `cuda` feature"),
+                    "expected a cuda-feature explanation, got: {msg}"
                 );
             }
             other => panic!("expected EngineError::Other, got: {other:?}"),
@@ -2224,5 +2322,116 @@ mod tests {
         };
         let engine = Engine::load(config).expect("tiny MoE safetensors fixture must load");
         assert!(engine.expert_store().is_some());
+    }
+}
+
+#[cfg(test)]
+mod phase5_guard_tests {
+    use super::{
+        EngineConfig, EngineError, gpu_streaming_supported, reject_non_mla_gpu_streaming,
+        validate_gpu_streaming,
+    };
+    use crate::model::streaming::{CacheMode, StreamingConfig};
+
+    fn streaming(cache: CacheMode) -> StreamingConfig {
+        StreamingConfig {
+            enabled: true,
+            cache,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gpu_streaming_supported_matches_cuda_feature() {
+        assert_eq!(gpu_streaming_supported(), cfg!(feature = "cuda"));
+    }
+
+    // --- validate_gpu_streaming (arch-agnostic top guard) ---
+
+    #[test]
+    fn validate_allows_non_streaming_and_cpu_streaming() {
+        // No streaming config at all.
+        assert!(validate_gpu_streaming(true, None, true).is_ok());
+        // Streaming but not GPU: fine on any build, any cache mode.
+        let s = streaming(CacheMode::ViewOnly);
+        assert!(validate_gpu_streaming(false, Some(&s), true).is_ok());
+        assert!(validate_gpu_streaming(false, Some(&s), false).is_ok());
+        // Streaming struct present but disabled.
+        let disabled = StreamingConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(validate_gpu_streaming(true, Some(&disabled), false).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_gpu_streaming_without_cuda_build() {
+        let s = streaming(CacheMode::Lru);
+        let err = validate_gpu_streaming(true, Some(&s), false).unwrap_err();
+        match err {
+            EngineError::Other(msg) => {
+                assert!(msg.contains("requires the `cuda` feature"), "got: {msg}");
+            }
+            other => panic!("expected Other, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_gpu_streaming_viewonly_on_cuda_build() {
+        // Finding 2: --streaming-cache off (ViewOnly) + GPU voids the VRAM
+        // budget (every mmap expert accounts as 0 bytes -> no eviction).
+        let s = streaming(CacheMode::ViewOnly);
+        let err = validate_gpu_streaming(true, Some(&s), true).unwrap_err();
+        match err {
+            EngineError::Other(msg) => {
+                assert!(msg.contains("requires the LRU cache"), "got: {msg}");
+            }
+            other => panic!("expected Other, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_allows_gpu_streaming_lru_on_cuda_build() {
+        let s = streaming(CacheMode::Lru);
+        assert!(validate_gpu_streaming(true, Some(&s), true).is_ok());
+    }
+
+    // --- reject_non_mla_gpu_streaming (per-dispatch, Finding 1a) ---
+
+    #[test]
+    fn non_mla_gpu_streaming_is_rejected() {
+        let config = EngineConfig {
+            use_gpu: true,
+            streaming: Some(streaming(CacheMode::Lru)),
+            ..Default::default()
+        };
+        let err = reject_non_mla_gpu_streaming(&config).unwrap_err();
+        match err {
+            EngineError::Other(msg) => {
+                assert!(
+                    msg.contains("DeepSeek/MLA-family models"),
+                    "expected an MLA-only explanation, got: {msg}"
+                );
+            }
+            other => panic!("expected Other, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_mla_gpu_without_streaming_is_allowed() {
+        // GPU but no streaming: the resident MoE GPU path is fine.
+        let gpu_only = EngineConfig {
+            use_gpu: true,
+            streaming: None,
+            ..Default::default()
+        };
+        assert!(reject_non_mla_gpu_streaming(&gpu_only).is_ok());
+        // Streaming on CPU (no GPU): the CPU streaming path is fine.
+        let cpu_stream = EngineConfig {
+            use_gpu: false,
+            streaming: Some(streaming(CacheMode::Lru)),
+            ..Default::default()
+        };
+        assert!(reject_non_mla_gpu_streaming(&cpu_stream).is_ok());
     }
 }

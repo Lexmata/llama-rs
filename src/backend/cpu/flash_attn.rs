@@ -189,7 +189,13 @@ pub fn flash_attention(
     Ok(())
 }
 
-/// Flash Attention with explicit block sizes
+/// Flash Attention with a [`FlashAttentionConfig`].
+///
+/// Note: `config.block_q` and `config.block_kv` are currently **advisory and
+/// not yet used**. The underlying implementation uses online-softmax streaming
+/// with O(`head_dim`) memory irrespective of the requested block sizes, so the
+/// tiling knobs have no effect on behavior or memory footprint. Only
+/// `config.causal` is honored.
 pub fn flash_attention_blocked(
     q: &Tensor,
     k: &Tensor,
@@ -198,8 +204,8 @@ pub fn flash_attention_blocked(
     scale: f32,
     config: &FlashAttentionConfig,
 ) -> BackendResult<()> {
-    // For now, delegate to the standard implementation
-    // A full implementation would use the specified block sizes
+    // `block_q`/`block_kv` are advisory only: the standard implementation already
+    // streams via online softmax with O(head_dim) memory regardless of block size.
     flash_attention(q, k, v, out, scale, config.causal)
 }
 

@@ -407,4 +407,14 @@ impl GpuInference for HailoGpuInference {
     }
 }
 
+// SAFETY: `HailoGpuInference` is the sole owner of the raw HailoRT handles it
+// holds — the `vdevice` inside `ctx` and the per-layer `HefHandle`s (each owning
+// raw `hef`/network-group/vstream pointers). These handles are never shared,
+// cloned, or aliased: they are stored inline (not behind `Arc`/`Rc`), the struct
+// exposes no interior mutability, and every method that touches them is reached
+// through the `GpuInference` trait's `&mut self` receivers (`forward`,
+// `prefill_token`, `reset`). All access is therefore serialized through unique
+// ownership, so moving the whole value (and its handles) to another thread is
+// sound. It is deliberately not `Sync`: the handles must not be touched from two
+// threads at once, so `&self` cross-thread sharing is not asserted here.
 unsafe impl Send for HailoGpuInference {}

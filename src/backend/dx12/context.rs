@@ -25,9 +25,18 @@ pub struct Dx12Context {
 }
 
 /// A compiled compute pipeline with root signature and PSO.
+///
+/// Root parameter order (must match `create_compute_pipeline` and both dispatch paths):
+/// 1. Root constants (`cbuffer ... : register(b0)`), if `root_constant_count > 0`
+/// 2. SRV root descriptors (`ByteAddressBuffer ... : register(t0..)`), `num_srv_params` of them
+/// 3. UAV root descriptors (`RWStructuredBuffer ... : register(u0..)`), `num_uav_params` of them
+///
+/// The buffers passed to `dispatch`/`dispatch_persistent` are ordered SRV inputs first,
+/// then UAV buffers, matching this parameter order.
 pub struct ComputePipeline {
     pub root_signature: ID3D12RootSignature,
     pub pipeline_state: ID3D12PipelineState,
+    pub num_srv_params: u32,
     pub num_uav_params: u32,
     pub root_constant_count: u32,
 }
@@ -187,87 +196,158 @@ impl Dx12Context {
         device: &ID3D12Device,
         pipelines: &mut HashMap<String, ComputePipeline>,
     ) -> Result<(), BackendError> {
-        // Each shader: (name, CSO bytes, num_uav_params, root_constant_count in 32-bit words)
-        let shader_defs: Vec<(&str, &[u8], u32, u32)> = vec![
+        // Each shader: (name, CSO bytes, num_srv_params, num_uav_params, root_constant_count in
+        // 32-bit words). Buffers are bound SRV-first then UAV; see `ComputePipeline` docs.
+        let shader_defs: Vec<(&str, &[u8], u32, u32, u32)> = vec![
             (
                 "add",
                 include_bytes!(concat!(env!("OUT_DIR"), "/add.cso")),
+                0,
                 3,
                 1,
             ),
             (
                 "mul",
                 include_bytes!(concat!(env!("OUT_DIR"), "/mul.cso")),
+                0,
                 3,
                 1,
             ),
             (
                 "scale",
                 include_bytes!(concat!(env!("OUT_DIR"), "/scale.cso")),
+                0,
                 2,
                 2,
             ),
             (
                 "silu",
                 include_bytes!(concat!(env!("OUT_DIR"), "/silu.cso")),
+                0,
                 2,
                 1,
             ),
             (
                 "gelu",
                 include_bytes!(concat!(env!("OUT_DIR"), "/gelu.cso")),
+                0,
                 2,
                 1,
             ),
             (
                 "softmax_max",
                 include_bytes!(concat!(env!("OUT_DIR"), "/softmax_max.cso")),
+                0,
                 2,
                 1,
             ),
             (
                 "softmax_exp",
                 include_bytes!(concat!(env!("OUT_DIR"), "/softmax_exp.cso")),
+                0,
                 2,
                 2,
             ),
             (
                 "softmax_div",
                 include_bytes!(concat!(env!("OUT_DIR"), "/softmax_div.cso")),
+                0,
                 1,
                 2,
             ),
             (
                 "rms_norm_sum",
                 include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm_sum.cso")),
+                0,
                 2,
                 1,
             ),
             (
                 "rms_norm_scale",
                 include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm_scale.cso")),
+                0,
                 3,
                 2,
             ),
             (
                 "vec_mat",
                 include_bytes!(concat!(env!("OUT_DIR"), "/vec_mat.cso")),
+                0,
                 3,
                 2,
             ),
             (
                 "rope",
                 include_bytes!(concat!(env!("OUT_DIR"), "/rope.cso")),
+                0,
                 2,
                 7,
             ),
+            // Dequant pipelines: HLSL binds `ByteAddressBuffer raw : register(t0)` (SRV) for the
+            // packed input, `RWStructuredBuffer<float> result : register(u0)` (UAV) for the f32
+            // output, and `cbuffer Params : register(b0)` with a single `int num_blocks` root
+            // constant. Buffers must be passed as [raw_input (SRV), result_output (UAV)].
+            (
+                "dequant_q8_0",
+                include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q8_0.cso")),
+                1,
+                1,
+                1,
+            ),
+            (
+                "dequant_q4_k",
+                include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q4_k.cso")),
+                1,
+                1,
+                1,
+            ),
+            (
+                "dequant_q6_k",
+                include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q6_k.cso")),
+                1,
+                1,
+                1,
+            ),
+            // UAV-only matmul/matvec/attention pipelines. Counts verified against each
+            // shader's HLSL: matmul binds a/b/result (u0..u2) + {m,K,n} constants; matvec
+            // binds a/x/result (u0..u2) + {mm,n}; attention/attention_cached bind
+            // q/k/v/out (u0..u3) + 6 constants (5 int + 1 float scale = 6 DWORDs).
+            (
+                "matmul",
+                include_bytes!(concat!(env!("OUT_DIR"), "/matmul.cso")),
+                0,
+                3,
+                3,
+            ),
+            (
+                "matvec",
+                include_bytes!(concat!(env!("OUT_DIR"), "/matvec.cso")),
+                0,
+                3,
+                2,
+            ),
+            (
+                "attention",
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention.cso")),
+                0,
+                4,
+                6,
+            ),
+            (
+                "attention_cached",
+                include_bytes!(concat!(env!("OUT_DIR"), "/attention_cached.cso")),
+                0,
+                4,
+                6,
+            ),
         ];
 
-        for (name, cso_bytes, num_uav_params, root_constant_count) in shader_defs {
+        for (name, cso_bytes, num_srv_params, num_uav_params, root_constant_count) in shader_defs {
             let pipeline = unsafe {
                 Self::create_compute_pipeline(
                     device,
                     cso_bytes,
+                    num_srv_params,
                     num_uav_params,
                     root_constant_count,
                 )?
@@ -280,12 +360,14 @@ impl Dx12Context {
 
     /// Create a single compute pipeline from CSO bytecode.
     ///
-    /// Root signature layout:
-    /// - Param 0: Root constants (32-bit values)
-    /// - Params 1..N: Root UAV descriptors (one per buffer)
+    /// Root signature layout (order matters — the dispatch paths bind params in this order):
+    /// - Param 0: Root constants (32-bit values), if `root_constant_count > 0`
+    /// - Next `num_srv_params`: Root SRV descriptors (register(t0), t1, ...)
+    /// - Next `num_uav_params`: Root UAV descriptors (register(u0), u1, ...)
     unsafe fn create_compute_pipeline(
         device: &ID3D12Device,
         cso_bytes: &[u8],
+        num_srv_params: u32,
         num_uav_params: u32,
         root_constant_count: u32,
     ) -> Result<ComputePipeline, BackendError> {
@@ -305,7 +387,19 @@ impl Dx12Context {
             root_params.push(param);
         }
 
-        // Params 1..N: Root UAV descriptors (register(u0), u1, u2, ...)
+        // SRV root descriptors (register(t0), t1, ...) — e.g. dequant `ByteAddressBuffer raw`.
+        for i in 0..num_srv_params {
+            let mut param = D3D12_ROOT_PARAMETER::default();
+            param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            param.Anonymous.Descriptor = D3D12_ROOT_DESCRIPTOR {
+                ShaderRegister: i,
+                RegisterSpace: 0,
+            };
+            param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            root_params.push(param);
+        }
+
+        // UAV root descriptors (register(u0), u1, u2, ...)
         for i in 0..num_uav_params {
             let mut param = D3D12_ROOT_PARAMETER::default();
             param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -393,6 +487,7 @@ impl Dx12Context {
         Ok(ComputePipeline {
             root_signature,
             pipeline_state,
+            num_srv_params,
             num_uav_params,
             root_constant_count,
         })
@@ -665,8 +760,20 @@ impl Dx12Context {
                     BackendError::OperationFailed(format!("CreateCommandList failed: {}", e))
                 })?;
 
+            // The first `num_srv_params` buffers are SRV inputs (bound as shader resource
+            // views, so they live in NON_PIXEL_SHADER_RESOURCE state); the rest are UAVs.
+            let num_srv = pipeline.num_srv_params as usize;
+            let compute_state = |i: usize| -> D3D12_RESOURCE_STATES {
+                if i < num_srv {
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                }
+            };
+
             // Copy upload → default for buffers with upload resources
-            for buf in buffers {
+            for (i, buf) in buffers.iter().enumerate() {
+                let state = compute_state(i);
                 if let Some(ref upload) = buf.upload_resource {
                     // Barrier: COMMON → COPY_DEST
                     let barrier = Self::transition_barrier(
@@ -678,19 +785,19 @@ impl Dx12Context {
 
                     command_list.CopyResource(&buf.default_resource, upload);
 
-                    // Barrier: COPY_DEST → UNORDERED_ACCESS
+                    // Barrier: COPY_DEST → compute state (UAV or SRV)
                     let barrier = Self::transition_barrier(
                         &buf.default_resource,
                         D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        state,
                     );
                     command_list.ResourceBarrier(&[barrier]);
                 } else {
-                    // Output buffer: COMMON → UNORDERED_ACCESS
+                    // Output/scratch buffer: COMMON → compute state
                     let barrier = Self::transition_barrier(
                         &buf.default_resource,
                         D3D12_RESOURCE_STATE_COMMON,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        state,
                     );
                     command_list.ResourceBarrier(&[barrier]);
                 }
@@ -709,8 +816,14 @@ impl Dx12Context {
                 param_idx += 1;
             }
 
-            // Set root UAV descriptors (params 1..N)
-            for buf in buffers {
+            // Set root SRV descriptors, then root UAV descriptors, matching the root signature
+            // parameter order and the SRV-first buffer ordering.
+            for buf in buffers.iter().take(num_srv) {
+                let gpu_addr = buf.default_resource.GetGPUVirtualAddress();
+                command_list.SetComputeRootShaderResourceView(param_idx, gpu_addr);
+                param_idx += 1;
+            }
+            for buf in buffers.iter().skip(num_srv) {
                 let gpu_addr = buf.default_resource.GetGPUVirtualAddress();
                 command_list.SetComputeRootUnorderedAccessView(param_idx, gpu_addr);
                 param_idx += 1;
@@ -731,13 +844,15 @@ impl Dx12Context {
             };
             command_list.ResourceBarrier(&[uav_barrier]);
 
-            // Copy default → readback for output buffers
-            for buf in buffers {
+            // Copy default → readback for output buffers, transitioning each buffer back to
+            // COMMON from whichever compute state it was left in (SRV or UAV).
+            for (i, buf) in buffers.iter().enumerate() {
+                let state = compute_state(i);
                 if buf.readback_resource.is_some() {
-                    // Barrier: UAV → COPY_SOURCE
+                    // Barrier: compute state → COPY_SOURCE
                     let barrier = Self::transition_barrier(
                         &buf.default_resource,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        state,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     );
                     command_list.ResourceBarrier(&[barrier]);
@@ -755,10 +870,10 @@ impl Dx12Context {
                     );
                     command_list.ResourceBarrier(&[barrier]);
                 } else {
-                    // Input buffer: UAV → COMMON
+                    // Input buffer: compute state → COMMON
                     let barrier = Self::transition_barrier(
                         &buf.default_resource,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        state,
                         D3D12_RESOURCE_STATE_COMMON,
                     );
                     command_list.ResourceBarrier(&[barrier]);
@@ -1153,14 +1268,26 @@ impl Dx12Context {
                     BackendError::OperationFailed(format!("CreateCommandList failed: {}", e))
                 })?;
 
-            // Transition all buffers COMMON → UNORDERED_ACCESS
+            // The first `num_srv_params` buffers are SRV inputs (NON_PIXEL_SHADER_RESOURCE); the
+            // rest are UAVs. Persistent buffers already hold their data in the default resource.
+            let num_srv = pipeline.num_srv_params as usize;
+            let compute_state = |i: usize| -> D3D12_RESOURCE_STATES {
+                if i < num_srv {
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                }
+            };
+
+            // Transition all buffers COMMON → compute state (SRV or UAV)
             let barriers: Vec<D3D12_RESOURCE_BARRIER> = buffers
                 .iter()
-                .map(|buf| {
+                .enumerate()
+                .map(|(i, buf)| {
                     Self::transition_barrier(
                         &buf.default_resource,
                         D3D12_RESOURCE_STATE_COMMON,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        compute_state(i),
                     )
                 })
                 .collect();
@@ -1179,7 +1306,14 @@ impl Dx12Context {
                 param_idx += 1;
             }
 
-            for buf in buffers {
+            // Set root SRV descriptors first, then root UAV descriptors, matching the root
+            // signature parameter order and the SRV-first buffer ordering.
+            for buf in buffers.iter().take(num_srv) {
+                let gpu_addr = buf.default_resource.GetGPUVirtualAddress();
+                command_list.SetComputeRootShaderResourceView(param_idx, gpu_addr);
+                param_idx += 1;
+            }
+            for buf in buffers.iter().skip(num_srv) {
                 let gpu_addr = buf.default_resource.GetGPUVirtualAddress();
                 command_list.SetComputeRootUnorderedAccessView(param_idx, gpu_addr);
                 param_idx += 1;
@@ -1199,13 +1333,14 @@ impl Dx12Context {
             };
             command_list.ResourceBarrier(&[uav_barrier]);
 
-            // Transition back to COMMON
+            // Transition back to COMMON from whichever compute state each buffer was left in.
             let barriers_back: Vec<D3D12_RESOURCE_BARRIER> = buffers
                 .iter()
-                .map(|buf| {
+                .enumerate()
+                .map(|(i, buf)| {
                     Self::transition_barrier(
                         &buf.default_resource,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        compute_state(i),
                         D3D12_RESOURCE_STATE_COMMON,
                     )
                 })
