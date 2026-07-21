@@ -102,6 +102,10 @@ impl Default for StreamingConfig {
 /// `cache` must be `"lru"` or `"off"` — anything else is a startup error
 /// rather than a silent default, so a typo'd flag doesn't quietly disable
 /// the cache.
+// ponytail: one positional argument per CLI flag it mirrors; a config-struct
+// wrapper would just move the same fields one level out for a single
+// production call site. Revisit if a second production caller appears.
+#[allow(clippy::too_many_arguments)]
 pub fn streaming_config_from_flags(
     streaming: bool,
     budget: Option<&str>,

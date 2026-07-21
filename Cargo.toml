@@ -22,6 +22,16 @@ required-features = ["cli"]
 name = "llama-rs-inspect"
 path = "src/bin/inspect.rs"
 
+[[bin]]
+name = "llama-rs-server"
+path = "src/bin/serve.rs"
+required-features = ["cli", "server"]
+
+[[test]]
+name = "server_bin"
+path = "tests/server_bin.rs"
+required-features = ["cli", "server"]
+
 [features]
 default = ["cpu", "huggingface", "cli", "client", "onnx", "server"]
 cli = ["dep:clap", "dep:clap_mangen"]

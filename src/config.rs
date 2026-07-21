@@ -533,6 +533,15 @@ impl Config {
     }
 }
 
+/// Resolve the model path: CLI positional arg wins, then config file, then empty.
+pub fn resolve_model_path(cli_model: &str, cfg: &Config) -> String {
+    if !cli_model.is_empty() {
+        cli_model.to_string()
+    } else {
+        cfg.model.path.clone().unwrap_or_default()
+    }
+}
+
 // ============================================================================
 // Example config generator
 // ============================================================================

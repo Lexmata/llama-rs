@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use llama_rs::Model;
-use llama_rs::config::Config;
+use llama_rs::config::{Config, resolve_model_path};
 use llama_rs::engine::{ChatEngine, Engine, EngineConfig};
 use llama_rs::gguf::{GgufFile, MetadataValue};
 #[cfg(feature = "huggingface")]
@@ -216,32 +216,6 @@ enum Commands {
         /// KV cache type: f32 (default), turboquant2, turboquant3, turboquant2-qjl, turboquant3-qjl
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
-    },
-
-    /// Start HTTP server with OpenAI-compatible API
-    #[cfg(feature = "server")]
-    Serve {
-        /// Path to the GGUF model file
-        model: String,
-
-        /// Host address to bind to
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-
-        /// Port to listen on
-        #[arg(short, long, default_value = "8080")]
-        port: u16,
-
-        /// Enable RAG with PostgreSQL/pgvector database URL
-        /// Format: postgres://user:pass@host:port/database
-        #[cfg(feature = "rag")]
-        #[arg(long, env = "RAG_DATABASE_URL")]
-        rag_database_url: Option<String>,
-
-        /// Path to RAG config file (alternative to --rag-database-url)
-        #[cfg(feature = "rag")]
-        #[arg(long)]
-        rag_config: Option<String>,
     },
 
     /// Quantize a model to a different format
@@ -925,65 +899,6 @@ fn main() {
                 }
             }
         }
-        #[cfg(feature = "server")]
-        Commands::Serve {
-            model,
-            host,
-            port,
-            #[cfg(feature = "rag")]
-            rag_database_url,
-            #[cfg(feature = "rag")]
-            rag_config,
-        } => {
-            let model_path = resolve_model_path(&model, &cfg);
-            let host = if host == "127.0.0.1" && cfg.server.host != "127.0.0.1" {
-                cfg.server.host.clone()
-            } else {
-                host
-            };
-            let port = if port == 8080 && cfg.server.port != 8080 {
-                cfg.server.port
-            } else {
-                port
-            };
-
-            // Determine RAG database URL
-            #[cfg(feature = "rag")]
-            let rag_url = if let Some(url) = rag_database_url {
-                Some(url)
-            } else if let Some(config_path) = rag_config {
-                match llama_rs::rag::RagConfig::load(Some(&config_path)) {
-                    Ok(config) => Some(config.connection_string().to_string()),
-                    Err(e) => {
-                        eprintln!("Warning: Failed to load RAG config: {}", e);
-                        cfg.server.rag_database_url.clone()
-                    }
-                }
-            } else if cfg.server.rag_database_url.is_some() {
-                cfg.server.rag_database_url.clone()
-            } else {
-                match llama_rs::rag::RagConfig::load(None::<&str>) {
-                    Ok(config) if !config.connection_string().is_empty() => {
-                        Some(config.connection_string().to_string())
-                    }
-                    _ => None,
-                }
-            };
-
-            #[cfg(not(feature = "rag"))]
-            let rag_url: Option<String> = None;
-
-            if let Err(e) = run_server(
-                &model_path,
-                &host,
-                port,
-                cfg.generation.max_context_len,
-                rag_url,
-            ) {
-                eprintln!("Error: {}", e);
-                std::process::exit(1);
-            }
-        }
         Commands::Quantize {
             input,
             output,
@@ -1215,41 +1130,6 @@ fn cli_or_config_f32(cli_val: f32, clap_default: f32, config_val: f32) -> f32 {
     } else {
         cli_val
     }
-}
-
-/// Resolve the model path: CLI positional arg wins, then config file, then empty.
-fn resolve_model_path(cli_model: &str, cfg: &Config) -> String {
-    if !cli_model.is_empty() {
-        cli_model.to_string()
-    } else {
-        cfg.model.path.clone().unwrap_or_default()
-    }
-}
-
-#[cfg(feature = "server")]
-fn run_server(
-    model_path: &str,
-    host: &str,
-    port: u16,
-    max_context_len: usize,
-    rag_database_url: Option<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(feature = "rag"))]
-    let _ = rag_database_url;
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
-        llama_rs::server::run_server(llama_rs::server::ServerConfig {
-            host: host.to_string(),
-            port,
-            model_path: model_path.to_string(),
-            max_concurrent: 1,
-            max_queue_depth: 64,
-            max_context_len,
-            #[cfg(feature = "rag")]
-            rag_database_url,
-        })
-        .await
-    })
 }
 
 fn run_inference(

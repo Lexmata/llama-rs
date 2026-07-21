@@ -2,6 +2,10 @@
 //! Qwen3-MoE-shaped GGUF small enough to load and generate from in
 //! milliseconds, plus a greedy-decode helper with no sampling.
 
+// Each test binary compiles this module separately and uses a different
+// subset of it, so per-target dead_code warnings are false positives.
+#![allow(dead_code)]
+
 use llama_rs::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
 
 /// Fixture shape (kept in sync with `write_tiny_moe_gguf`). Exposed so
@@ -694,7 +698,6 @@ pub fn greedy_tokens_bytes_safetensors(
     prompt: &[u32],
     n: usize,
 ) -> Vec<u8> {
-    use llama_rs::model::Model;
     use llama_rs::safetensors::SafeTensorsLoader;
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
@@ -738,8 +741,6 @@ pub fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
     prompt: &[u32],
     n: usize,
 ) -> Vec<u8> {
-    use llama_rs::model::Model;
-
     let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
         std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
     let mut ctx = model.create_context(backend.clone());

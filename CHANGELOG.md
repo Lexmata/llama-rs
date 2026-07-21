@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (Breaking)
 
+- The HTTP server is now its own binary, `llama-rs-server`, and the `llama-rs serve` subcommand has been removed. Migration: `llama-rs serve <MODEL> --host H -p P` → `llama-rs-server <MODEL> --host H -p P`; flags, env vars (`RAG_DATABASE_URL`, `LLAMA_CONFIG`), and TOML config layering are unchanged. `resolve_model_path` moved from the CLI into `llama_rs::config` so both binaries share it.
 - `MoeLayer.experts` and `DeepSeekMoeLayer::{new, routed_experts}` now use `ExpertBank` instead of `Vec<MoeExpert>`, so the streaming cache can back expert storage. Migration: wrap existing constructions in `ExpertBank::Resident(...)`, and read experts back out via `.as_resident()`.
 - `BackendError` gained a `Streaming(String)` variant and is now `#[non_exhaustive]`. Exhaustive matches on `BackendError` outside this crate need a wildcard (`_`) arm.
 - Next release must be `0.21.0` (SemVer major-equivalent bump per the 0.x breaking-change convention above).
