@@ -99,6 +99,23 @@ jobs:
     name: Features (${{ matrix.name }})
     needs: check
     runs-on: ubuntu-latest
+    services:
+      # Only consumed by the rag/rag-both/all-portable entries (via
+      # tests/rag_integration_test.rs, which defaults to this exact
+      # host/port/db), but services are job-scoped in Actions, not
+      # matrix-scoped, so every entry pays a small idle-container cost.
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: ragtest
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     strategy:
       fail-fast: false
       matrix:
@@ -140,6 +157,16 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      - name: Install psql client
+        if: contains(matrix.cargo_args, 'rag')
+        run: sudo apt-get install -y postgresql-client
+
+      - name: Enable pgvector extension
+        if: contains(matrix.cargo_args, 'rag')
+        env:
+          PGPASSWORD: testpass
+        run: psql -h localhost -p 5434 -U postgres -d ragtest -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
       - name: Build
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
@@ -148,7 +175,12 @@ jobs:
       - name: Test
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
-        run: cargo test --tests --lib --bins $CARGO_ARGS
+        run: |
+          if [[ "$CARGO_ARGS" == *rag* ]]; then
+            cargo test --tests --lib --bins $CARGO_ARGS -- --test-threads=1
+          else
+            cargo test --tests --lib --bins $CARGO_ARGS
+          fi
 
   vulkan:
     name: Vulkan (Linux)
