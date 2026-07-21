@@ -212,6 +212,18 @@ impl Sampler {
             return self.sample_mirostat(&mut probs, mirostat.clone());
         }
 
+        // Greedy decoding: argmax is invariant under temperature scaling and
+        // softmax (both monotonic), so pick straight from the penalized logits
+        // and skip those transforms entirely.
+        if self.config.temperature == 0.0 || self.config.top_k == 1 {
+            return probs
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
+        }
+
         // Apply temperature
         if self.config.temperature > 0.0 && self.config.temperature != 1.0 {
             let inv_temp = 1.0 / self.config.temperature;
@@ -231,23 +243,24 @@ impl Sampler {
             *p /= sum;
         }
 
-        // Greedy decoding
-        if self.config.temperature == 0.0 || self.config.top_k == 1 {
-            return probs
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
-        }
-
-        // Create sorted indices by probability
+        // Create sorted indices by probability. When top-k bounds the
+        // candidate set, partition the k largest with select_nth_unstable
+        // and fully sort only that prefix — downstream min-p/top-p filters
+        // combined with the top-k truncation below never keep anything past
+        // the first top_k entries, so the tail's order is irrelevant.
         let mut indices: Vec<usize> = (0..vocab_size).collect();
-        indices.sort_by(|&a, &b| {
-            probs[b]
-                .partial_cmp(&probs[a])
+        let by_prob_desc = |a: &usize, b: &usize| {
+            probs[*b]
+                .partial_cmp(&probs[*a])
                 .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        };
+        let top_k = self.config.top_k;
+        if top_k > 0 && top_k < vocab_size {
+            indices.select_nth_unstable_by(top_k - 1, by_prob_desc);
+            indices[..top_k].sort_by(by_prob_desc);
+        } else {
+            indices.sort_by(by_prob_desc);
+        }
 
         // Apply min-p filtering
         if self.config.min_p > 0.0 {

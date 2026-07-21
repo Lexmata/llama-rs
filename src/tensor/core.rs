@@ -1,5 +1,7 @@
 //! Tensor struct implementation
 
+use std::sync::Arc;
+
 use super::dtype::DType;
 use super::error::TensorError;
 use super::storage::TensorStorage;
@@ -167,9 +169,19 @@ impl Tensor {
     }
 
     /// Get mutable access to the raw byte data
+    ///
+    /// Copy-on-write: `reshape` (and `Tensor::clone`) share the Arc-backed
+    /// storage, so mutating one tensor must not alias the others. If the
+    /// owned storage is shared, a private copy is materialized here before
+    /// handing out the mutable slice. Returns `None` only for `View`
+    /// (memory-mapped) storage, which is never mutable in place.
     pub fn data_mut(&mut self) -> Option<&mut [u8]> {
         let size = self.dtype.size_for_elements(self.numel());
         let offset = self.offset;
+        if let TensorStorage::Owned(data) = &mut self.storage {
+            // Clones the underlying Vec only when the Arc is shared.
+            Arc::make_mut(data);
+        }
         self.storage
             .as_bytes_mut()
             .map(|bytes| &mut bytes[offset..offset + size])
@@ -247,7 +259,9 @@ impl Tensor {
     /// Reshape the tensor to a new shape
     ///
     /// Returns a new tensor with the same data but different shape.
-    /// The new tensor has its own copy of the data to allow mutation.
+    /// For contiguous owned tensors this is metadata-only: the Arc-backed
+    /// storage is shared, and `data_mut` copies-on-write if either tensor
+    /// is later mutated while the storage is still shared.
     pub fn reshape(&self, new_shape: Vec<usize>) -> Result<Self, TensorError> {
         let old_numel: usize = self.shape.iter().product();
         let new_numel: usize = new_shape.iter().product();
@@ -265,13 +279,21 @@ impl Tensor {
 
         let new_strides = compute_strides(&new_shape);
 
-        // Create owned copy to allow mutation
+        let storage = match &self.storage {
+            // Cheap Arc refcount bump; mutation goes through the
+            // copy-on-write path in `data_mut`.
+            TensorStorage::Owned(_) => self.storage.clone(),
+            // Views (memory-mapped) are never mutable in place; materialize
+            // an owned copy to preserve reshape's mutability guarantee.
+            TensorStorage::View { .. } => self.storage.to_owned(),
+        };
+
         Ok(Self {
-            storage: self.storage.to_owned(),
+            storage,
             shape: new_shape,
             strides: new_strides,
             dtype: self.dtype,
-            offset: 0, // Reset offset since we copied the data
+            offset: self.offset,
             name: self.name.clone(),
         })
     }

@@ -1302,20 +1302,33 @@ fn apply_rope_to_tensor(
 ) {
     let half_dim = head_dim / 2;
 
-    for head in 0..num_heads {
-        for s in 0..seq_len {
-            // For linear scaling, positions are divided by the scale factor
-            // (e.g., if scale_linear=4.0, position 4 becomes 1)
-            let position = (pos + s) as f32 / freq_scale;
+    // Compute the rotation frequency for each dimension once; it depends only
+    // on the dimension index. Frequency decreases as dimension index increases.
+    let freqs: Vec<f32> = (0..half_dim)
+        .map(|i| 1.0 / freq_base.powf((2 * i) as f32 / head_dim as f32))
+        .collect();
+    let mut cos_table = vec![0.0f32; half_dim];
+    let mut sin_table = vec![0.0f32; half_dim];
+
+    for s in 0..seq_len {
+        // For linear scaling, positions are divided by the scale factor
+        // (e.g., if scale_linear=4.0, position 4 becomes 1)
+        let position = (pos + s) as f32 / freq_scale;
+
+        // theta/cos/sin depend only on (position, i); compute once per
+        // position and reuse across all heads.
+        for i in 0..half_dim {
+            let theta = position * freqs[i];
+            cos_table[i] = theta.cos();
+            sin_table[i] = theta.sin();
+        }
+
+        for head in 0..num_heads {
             let head_offset = head * seq_len * head_dim + s * head_dim;
 
             for i in 0..half_dim {
-                // Compute the rotation frequency for this dimension
-                // Frequency decreases as dimension index increases
-                let freq = 1.0 / freq_base.powf((2 * i) as f32 / head_dim as f32);
-                let theta = position * freq;
-                let cos_theta = theta.cos();
-                let sin_theta = theta.sin();
+                let cos_theta = cos_table[i];
+                let sin_theta = sin_table[i];
 
                 if use_neox {
                     // NeoX style: pairs are (i, i+half_dim)
