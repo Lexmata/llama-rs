@@ -1339,7 +1339,7 @@ mod tests {
         let hidden = 4usize;
         let mut router_w = vec![0f32; hidden * N_EXPERTS];
         for d in 0..hidden {
-            router_w[0 * hidden + d] = 10.0; // expert 0: shared
+            router_w[d] = 10.0; // expert 0: shared
         }
         for i in 0..N_TOKENS {
             router_w[(i + 1) * hidden + i] = 100.0; // expert i+1: token-i-only
@@ -1776,7 +1776,7 @@ mod tests {
         // 4 one-hot tokens; router routes token i to {0 (pinned), i+2}.
         let mut router_w = vec![0f32; hidden * N_EXPERTS];
         for d in 0..hidden {
-            router_w[0 * hidden + d] = 5.0; // expert 0: shared, pinned
+            router_w[d] = 5.0; // expert 0: shared, pinned
         }
         for i in 0..hidden {
             router_w[(i + 2) * hidden + i] = 10.0; // expert i+2: token-i-specific
