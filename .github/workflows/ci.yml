@@ -110,10 +110,10 @@ jobs:
             cargo_args: --no-default-features --features cpu
             cache_key: ubuntu-cpu
           - name: onnx
-            cargo_args: --no-default-features --features "cpu,onnx"
+            cargo_args: --no-default-features --features cpu,onnx
             cache_key: ubuntu-onnx
           - name: server
-            cargo_args: --no-default-features --features "cpu,server"
+            cargo_args: --no-default-features --features cpu,server
             cache_key: ubuntu-server
           - name: rag
             cargo_args: --features rag
@@ -122,13 +122,13 @@ jobs:
             cargo_args: --features rag-sqlite
             cache_key: ubuntu-rag-sqlite
           - name: rag-both
-            cargo_args: --features "rag,rag-sqlite"
+            cargo_args: --features rag,rag-sqlite
             cache_key: ubuntu-rag-both
           - name: distributed
             cargo_args: --features distributed
             cache_key: ubuntu-distributed
           - name: all-portable
-            cargo_args: --features "cpu,huggingface,cli,client,onnx,server,rag,rag-sqlite,distributed"
+            cargo_args: --features cpu,huggingface,cli,client,onnx,server,rag,rag-sqlite,distributed
             cache_key: ubuntu-all
     steps:
       - uses: actions/checkout@v4
