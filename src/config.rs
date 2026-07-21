@@ -317,74 +317,6 @@ impl Config {
         Ok(config)
     }
 
-    /// Load configuration from environment variables.
-    ///
-    /// Supported variables:
-    /// - `LLAMA_MODEL_PATH` - Path to GGUF model file
-    /// - `LLAMA_GPU` - Enable GPU acceleration ("1", "true", "yes")
-    /// - `LLAMA_TEMPERATURE` - Sampling temperature
-    /// - `LLAMA_TOP_K` - Top-K sampling value
-    /// - `LLAMA_TOP_P` - Top-P sampling value
-    /// - `LLAMA_REPEAT_PENALTY` - Repetition penalty
-    /// - `LLAMA_MAX_TOKENS` - Maximum tokens to generate
-    /// - `LLAMA_SEED` - Random seed
-    /// - `LLAMA_HOST` - Server host address
-    /// - `LLAMA_PORT` - Server port
-    /// - `LLAMA_SYSTEM_PROMPT` - Default system prompt for chat
-    pub fn from_env() -> Self {
-        let mut config = Self::default();
-
-        if let Ok(path) = std::env::var("LLAMA_MODEL_PATH") {
-            config.model.path = Some(path);
-        }
-        if let Ok(gpu) = std::env::var("LLAMA_GPU") {
-            config.model.gpu = matches!(gpu.to_lowercase().as_str(), "1" | "true" | "yes");
-        }
-        if let Ok(val) = std::env::var("LLAMA_TEMPERATURE")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.temperature = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_TOP_K")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.top_k = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_TOP_P")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.top_p = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_REPEAT_PENALTY")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.repeat_penalty = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_MAX_TOKENS")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.max_tokens = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_SEED")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.seed = Some(v);
-        }
-        if let Ok(val) = std::env::var("LLAMA_HOST") {
-            config.server.host = val;
-        }
-        if let Ok(val) = std::env::var("LLAMA_PORT")
-            && let Ok(v) = val.parse()
-        {
-            config.server.port = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_SYSTEM_PROMPT") {
-            config.chat.system_prompt = Some(val);
-        }
-
-        config
-    }
-
     /// Load configuration with full precedence chain.
     ///
     /// 1. If `config_path` is provided, load from that file.
@@ -421,6 +353,19 @@ impl Config {
     }
 
     /// Apply environment variable overrides to the current configuration.
+    ///
+    /// Supported variables:
+    /// - `LLAMA_MODEL_PATH` - Path to GGUF model file
+    /// - `LLAMA_GPU` - Enable GPU acceleration ("1", "true", "yes")
+    /// - `LLAMA_TEMPERATURE` - Sampling temperature
+    /// - `LLAMA_TOP_K` - Top-K sampling value
+    /// - `LLAMA_TOP_P` - Top-P sampling value
+    /// - `LLAMA_REPEAT_PENALTY` - Repetition penalty
+    /// - `LLAMA_MAX_TOKENS` - Maximum tokens to generate
+    /// - `LLAMA_SEED` - Random seed
+    /// - `LLAMA_HOST` - Server host address
+    /// - `LLAMA_PORT` - Server port
+    /// - `LLAMA_SYSTEM_PROMPT` - Default system prompt for chat
     pub fn apply_env(&mut self) {
         if let Ok(path) = std::env::var("LLAMA_MODEL_PATH") {
             self.model.path = Some(path);
@@ -540,6 +485,34 @@ pub fn resolve_model_path(cli_model: &str, cfg: &Config) -> String {
     } else {
         cfg.model.path.clone().unwrap_or_default()
     }
+}
+
+/// Resolve the server host: an explicit CLI value wins, otherwise the config
+/// value is used (which itself defaults to `127.0.0.1` via
+/// [`ServerSection::default`]).
+pub fn resolve_host(cli_host: Option<String>, cfg: &Config) -> String {
+    cli_host.unwrap_or_else(|| cfg.server.host.clone())
+}
+
+/// Resolve the server port: an explicit CLI value wins, otherwise the config
+/// value is used (which itself defaults to `8080` via
+/// [`ServerSection::default`]).
+pub fn resolve_port(cli_port: Option<u16>, cfg: &Config) -> u16 {
+    cli_port.unwrap_or(cfg.server.port)
+}
+
+/// Return the first default config file that exists on disk — the file
+/// [`Config::load`] would pick up when no explicit path is given — or
+/// `None` if no default config file is present.
+///
+/// Searches [`DEFAULT_CONFIG_PATHS`] in order, relative to the current
+/// working directory.
+pub fn discover_config_path() -> Option<std::path::PathBuf> {
+    DEFAULT_CONFIG_PATHS
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .map(Path::to_path_buf)
 }
 
 // ============================================================================
@@ -810,6 +783,66 @@ temperature = 0.3
         assert!(example.contains("[generation]"));
         assert!(example.contains("[chat]"));
         assert!(example.contains("[server]"));
+    }
+
+    #[test]
+    fn test_resolve_model_path() {
+        let cfg = Config {
+            model: ModelSection {
+                path: Some("/config/model.gguf".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // CLI positional arg wins
+        assert_eq!(
+            resolve_model_path("/cli/model.gguf", &cfg),
+            "/cli/model.gguf"
+        );
+        // Empty CLI arg falls back to the config value
+        assert_eq!(resolve_model_path("", &cfg), "/config/model.gguf");
+        // Empty CLI arg and no config value yields the empty string
+        assert_eq!(resolve_model_path("", &Config::default()), "");
+    }
+
+    #[test]
+    fn test_resolve_host() {
+        let cfg = Config {
+            server: ServerSection {
+                host: "0.0.0.0".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Explicit CLI value wins, even when it matches the built-in default
+        assert_eq!(
+            resolve_host(Some("127.0.0.1".to_string()), &cfg),
+            "127.0.0.1"
+        );
+        // No CLI value takes the config value
+        assert_eq!(resolve_host(None, &cfg), "0.0.0.0");
+        // Unset everywhere yields the built-in default
+        assert_eq!(resolve_host(None, &Config::default()), "127.0.0.1");
+    }
+
+    #[test]
+    fn test_resolve_port() {
+        let cfg = Config {
+            server: ServerSection {
+                port: 9999,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Explicit CLI value wins, even when it matches the built-in default
+        assert_eq!(resolve_port(Some(8080), &cfg), 8080);
+        // No CLI value takes the config value
+        assert_eq!(resolve_port(None, &cfg), 9999);
+        // Unset everywhere yields the built-in default
+        assert_eq!(resolve_port(None, &Config::default()), 8080);
     }
 
     #[test]

@@ -1,16 +1,20 @@
-.\" Man page for llama-rs-serve
+.\" Man page for llama-rs-server
 .\" Copyright (c) 2026 Lexmata LLC
-.TH LLAMA-RS-SERVE 1 "February 2026" "llama-rs 0.21.0" "User Commands"
+.TH LLAMA-RS-SERVER 1 "July 2026" "llama-rs 0.21.0" "User Commands"
 .SH NAME
-llama-rs-serve \- start HTTP server with OpenAI-compatible API
+llama-rs-server \- standalone HTTP server with OpenAI-compatible API
 .SH SYNOPSIS
-.B llama-rs serve
+.B llama-rs-server
 [\fIOPTIONS\fR]
 \fIMODEL\fR
 .SH DESCRIPTION
 Start an HTTP server that provides an OpenAI-compatible API for inference.
 This allows other applications and tools to interact with the model using
 standard OpenAI client libraries.
+.PP
+\fBllama-rs-server\fR is a standalone binary; it replaces the former
+\fBllama-rs serve\fR subcommand. Configuration layering matches the rest of
+the CLI: flags win, then the TOML config file, then built-in defaults.
 .PP
 Requires the \fBserver\fR feature to be compiled in.
 .SH ARGUMENTS
@@ -26,14 +30,23 @@ Use 0.0.0.0 to accept connections from any interface.
 .BR \-p ", " \-\-port " " \fIPORT\fR
 Port to listen on. Default: 8080.
 .TP
+.BR \-c ", " \-\-config " " \fIFILE\fR
+Path to TOML configuration file. Can also be set via the
+\fBLLAMA_CONFIG\fR environment variable. Without an explicit path,
+\fBllama-rs.toml\fR, \fBconfig/llama-rs.toml\fR, and \fB.llama-rs.toml\fR
+are searched in order.
+.TP
 .BR \-\-rag-database-url " " \fIURL\fR
 Enable RAG with PostgreSQL/pgvector database. Format:
 \fBpostgres://user:pass@host:port/database\fR.
-Can also be set via the \fBRAG_DATABASE_URL\fR environment variable.
+Can also be set via the \fBRAG_DATABASE_URL\fR environment variable,
+which is preferred for credentials \(em command-line arguments are
+world-readable on most systems.
 Requires the \fBrag\fR feature.
 .TP
 .BR \-\-rag-config " " \fIFILE\fR
 Path to RAG configuration file (alternative to \fB--rag-database-url\fR).
+An explicitly given file that fails to load is a fatal error.
 Requires the \fBrag\fR feature.
 .SH API ENDPOINTS
 .TP
@@ -62,23 +75,31 @@ Retrieve documents and generate a response.
 .TP
 .B POST /v1/rag/ingest
 Ingest documents into the knowledge base.
+.SH ENVIRONMENT
+.TP
+.B LLAMA_CONFIG
+Path to configuration file (overridden by \fB--config\fR).
+.TP
+.B RAG_DATABASE_URL
+PostgreSQL connection string for RAG (overridden by
+\fB--rag-database-url\fR). Preferred over the flag for credentials.
 .SH EXAMPLES
 Start server on localhost:
 .PP
 .RS
-.B llama-rs serve model.gguf
+.B llama-rs-server model.gguf
 .RE
 .PP
 Start server accessible from network:
 .PP
 .RS
-.B llama-rs serve model.gguf --host 0.0.0.0 --port 8080
+.B llama-rs-server model.gguf --host 0.0.0.0 --port 8080
 .RE
 .PP
 Start server with RAG enabled:
 .PP
 .RS
-.B llama-rs serve model.gguf --rag-database-url postgres://user:pass@localhost/ragdb
+.B llama-rs-server model.gguf --rag-database-url postgres://user:pass@localhost/ragdb
 .RE
 .PP
 Use with curl:

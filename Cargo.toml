@@ -21,10 +21,11 @@ required-features = ["cli"]
 [[bin]]
 name = "llama-rs-inspect"
 path = "src/bin/inspect.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "llama-rs-server"
-path = "src/bin/serve.rs"
+path = "src/bin/server.rs"
 required-features = ["cli", "server"]
 
 [[test]]
@@ -127,6 +128,7 @@ predicates = "3.1"
 [profile.release]
 lto = true
 codegen-units = 1
+strip = "symbols"
 
 [[bench]]
 name = "quantization"

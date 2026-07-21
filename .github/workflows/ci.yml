@@ -72,10 +72,24 @@ jobs:
           FEATURES: ${{ matrix.features }}
         run: cargo build --features "$FEATURES"
 
+      # --tests --lib --bins keeps the ~64 examples out of every matrix job;
+      # they get one compile check (and doctests one run) in the Linux job below.
       - name: Test
         env:
           FEATURES: ${{ matrix.features }}
-        run: cargo test --features "$FEATURES"
+        run: cargo test --tests --lib --bins --features "$FEATURES"
+
+      - name: Doc tests (Linux only)
+        if: runner.os == 'Linux'
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo test --doc --features "$FEATURES"
+
+      - name: Build examples (compile check, Linux only)
+        if: runner.os == 'Linux'
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo build --examples --features "$FEATURES"
 
       - name: Metal integration tests
         if: contains(matrix.features, 'metal')
@@ -134,7 +148,7 @@ jobs:
       - name: Test
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
-        run: cargo test $CARGO_ARGS
+        run: cargo test --tests --lib --bins $CARGO_ARGS
 
   vulkan:
     name: Vulkan (Linux)
@@ -161,7 +175,7 @@ jobs:
         run: cargo build --features vulkan
 
       - name: Test
-        run: cargo test --features vulkan
+        run: cargo test --tests --lib --bins --features vulkan
 
   dx12:
     name: DX12 (Windows)
@@ -185,7 +199,7 @@ jobs:
         run: cargo build --features dx12
 
       - name: Test
-        run: cargo test --features dx12 -- --test-threads=1
+        run: cargo test --tests --lib --bins --features dx12 -- --test-threads=1
 
       - name: DX12 integration tests
         run: cargo test --features dx12 --test dx12_integration -- --test-threads=1

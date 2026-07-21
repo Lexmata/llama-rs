@@ -16,6 +16,16 @@ fn help_lists_expected_flags() {
 }
 
 #[test]
+fn version_prints_and_exits_zero() {
+    let output = Command::new(env!("CARGO_BIN_EXE_llama-rs-server"))
+        .arg("--version")
+        .output()
+        .expect("failed to run llama-rs-server --version");
+    assert!(output.status.success());
+    assert!(!output.stdout.is_empty(), "expected version info on stdout");
+}
+
+#[test]
 fn missing_model_arg_is_an_error() {
     let output = Command::new(env!("CARGO_BIN_EXE_llama-rs-server"))
         .output()
