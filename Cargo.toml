@@ -38,6 +38,11 @@ name = "inspect_cli"
 path = "tests/inspect_cli.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "streaming_cli"
+path = "tests/streaming_cli.rs"
+required-features = ["cli"]
+
 [features]
 default = ["cpu", "huggingface", "cli", "client", "onnx", "server"]
 cli = ["dep:clap", "dep:clap_mangen"]

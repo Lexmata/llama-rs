@@ -247,14 +247,28 @@ mod tests {
 
     #[test]
     fn pool_runs_demand_before_speculative_and_cancels_stale() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::{Arc, Mutex};
         let order = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
         let ran = Arc::new(AtomicU64::new(0));
+        // Gate: the single worker blocks on its first dequeue until this
+        // flips, so all three `submit()` calls below land in the queue
+        // before anything runs — otherwise the worker's wake latency after
+        // the first `submit` is a race against the second/third `submit`,
+        // and CI's shared/throttled scheduling can let it win, popping the
+        // speculative (0,9) job before the demand (0,1) job is even
+        // enqueued. That's not a pool bug — FIFO-per-priority-queue is
+        // correct — it's this test's setup needing to be race-free instead
+        // of merely "usually fast enough".
+        let gate_open = Arc::new(AtomicBool::new(false));
         let o2 = Arc::clone(&order);
         let r2 = Arc::clone(&ran);
+        let g2 = Arc::clone(&gate_open);
         // Single worker so ordering is deterministic; the callback records and counts.
         let pool = LoaderPool::new(1, move |layer, expert| {
+            while !g2.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
             o2.lock().unwrap().push((layer, expert));
             r2.fetch_add(1, Ordering::SeqCst);
         });
@@ -279,6 +293,9 @@ mod tests {
             epoch: epoch0,
             priority: Priority::Demand,
         });
+        // All three submissions are enqueued (this thread hasn't yielded
+        // since the first `submit` returned); only now let the worker run.
+        gate_open.store(true, Ordering::Release);
         // `Drop` now discards any still-queued work instead of draining it
         // (M1: shutdown is prompt, not a drain point — see `worker_loop`), so
         // wait until the demand job (0,1) has actually been recorded before
