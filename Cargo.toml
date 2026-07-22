@@ -21,16 +21,27 @@ required-features = ["cli"]
 [[bin]]
 name = "llama-rs-inspect"
 path = "src/bin/inspect.rs"
+required-features = ["cli"]
 
 [[bin]]
 name = "llama-rs-server"
-path = "src/bin/serve.rs"
+path = "src/bin/server.rs"
 required-features = ["cli", "server"]
 
 [[test]]
 name = "server_bin"
 path = "tests/server_bin.rs"
 required-features = ["cli", "server"]
+
+[[test]]
+name = "inspect_cli"
+path = "tests/inspect_cli.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "streaming_cli"
+path = "tests/streaming_cli.rs"
+required-features = ["cli"]
 
 [features]
 default = ["cpu", "huggingface", "cli", "client", "onnx", "server"]
@@ -127,6 +138,7 @@ predicates = "3.1"
 [profile.release]
 lto = true
 codegen-units = 1
+strip = "symbols"
 
 [[bench]]
 name = "quantization"

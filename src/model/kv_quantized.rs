@@ -241,7 +241,9 @@ impl QuantizedKVCache {
                         let scale_idx = head * self.max_seq_len + pos;
                         let scale = self.k_scales[layer][scale_idx];
                         let q = k_layer[offset + d] as i8;
-                        dequantize_int8(&[q], scale)[0]
+                        // Inlined scalar form of `dequantize_int8` to avoid a
+                        // 1-element Vec allocation per element.
+                        (q as f32) * scale
                     }
                     KVCacheFormat::Fp8E4M3 => dequantize_fp8_e4m3(k_layer[offset + d]),
                     KVCacheFormat::Fp8E5M2 => dequantize_fp8_e5m2(k_layer[offset + d]),
@@ -281,7 +283,9 @@ impl QuantizedKVCache {
                         let scale_idx = head * self.max_seq_len + pos;
                         let scale = self.v_scales[layer][scale_idx];
                         let q = v_layer[offset + d] as i8;
-                        dequantize_int8(&[q], scale)[0]
+                        // Inlined scalar form of `dequantize_int8` to avoid a
+                        // 1-element Vec allocation per element.
+                        (q as f32) * scale
                     }
                     KVCacheFormat::Fp8E4M3 => dequantize_fp8_e4m3(v_layer[offset + d]),
                     KVCacheFormat::Fp8E5M2 => dequantize_fp8_e5m2(v_layer[offset + d]),
@@ -368,6 +372,11 @@ fn quantize_int8(data: &[f32]) -> (Vec<i8>, f32) {
 }
 
 /// Dequantize INT8: value = scale * int8_value
+///
+/// The hot read paths (`read_k_range`/`read_v_range`) inline this formula
+/// per element; this batch form is kept as the reference implementation
+/// for the quantization round-trip test.
+#[cfg(test)]
 fn dequantize_int8(data: &[i8], scale: f32) -> Vec<f32> {
     data.iter().map(|&q| (q as f32) * scale).collect()
 }

@@ -72,10 +72,24 @@ jobs:
           FEATURES: ${{ matrix.features }}
         run: cargo build --features "$FEATURES"
 
+      # --tests --lib --bins keeps the ~64 examples out of every matrix job;
+      # they get one compile check (and doctests one run) in the Linux job below.
       - name: Test
         env:
           FEATURES: ${{ matrix.features }}
-        run: cargo test --features "$FEATURES"
+        run: cargo test --tests --lib --bins --features "$FEATURES"
+
+      - name: Doc tests (Linux only)
+        if: runner.os == 'Linux'
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo test --doc --features "$FEATURES"
+
+      - name: Build examples (compile check, Linux only)
+        if: runner.os == 'Linux'
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo build --examples --features "$FEATURES"
 
       - name: Metal integration tests
         if: contains(matrix.features, 'metal')
@@ -85,6 +99,23 @@ jobs:
     name: Features (${{ matrix.name }})
     needs: check
     runs-on: ubuntu-latest
+    services:
+      # Only consumed by the rag/rag-both/all-portable entries (via
+      # tests/rag_integration_test.rs, which defaults to this exact
+      # host/port/db), but services are job-scoped in Actions, not
+      # matrix-scoped, so every entry pays a small idle-container cost.
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: ragtest
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     strategy:
       fail-fast: false
       matrix:
@@ -96,10 +127,10 @@ jobs:
             cargo_args: --no-default-features --features cpu
             cache_key: ubuntu-cpu
           - name: onnx
-            cargo_args: --no-default-features --features "cpu,onnx"
+            cargo_args: --no-default-features --features cpu,onnx
             cache_key: ubuntu-onnx
           - name: server
-            cargo_args: --no-default-features --features "cpu,server"
+            cargo_args: --no-default-features --features cpu,server
             cache_key: ubuntu-server
           - name: rag
             cargo_args: --features rag
@@ -108,13 +139,13 @@ jobs:
             cargo_args: --features rag-sqlite
             cache_key: ubuntu-rag-sqlite
           - name: rag-both
-            cargo_args: --features "rag,rag-sqlite"
+            cargo_args: --features rag,rag-sqlite
             cache_key: ubuntu-rag-both
           - name: distributed
             cargo_args: --features distributed
             cache_key: ubuntu-distributed
           - name: all-portable
-            cargo_args: --features "cpu,huggingface,cli,client,onnx,server,rag,rag-sqlite,distributed"
+            cargo_args: --features cpu,huggingface,cli,client,onnx,server,rag,rag-sqlite,distributed
             cache_key: ubuntu-all
     steps:
       - uses: actions/checkout@v4
@@ -126,6 +157,16 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      - name: Install psql client
+        if: contains(matrix.cargo_args, 'rag')
+        run: sudo apt-get install -y postgresql-client
+
+      - name: Enable pgvector extension
+        if: contains(matrix.cargo_args, 'rag')
+        env:
+          PGPASSWORD: testpass
+        run: psql -h localhost -p 5434 -U postgres -d ragtest -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
       - name: Build
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
@@ -134,7 +175,12 @@ jobs:
       - name: Test
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
-        run: cargo test $CARGO_ARGS
+        run: |
+          if [[ "$CARGO_ARGS" == *rag* ]]; then
+            cargo test --tests --lib --bins $CARGO_ARGS -- --test-threads=1
+          else
+            cargo test --tests --lib --bins $CARGO_ARGS
+          fi
 
   vulkan:
     name: Vulkan (Linux)
@@ -161,7 +207,7 @@ jobs:
         run: cargo build --features vulkan
 
       - name: Test
-        run: cargo test --features vulkan
+        run: cargo test --tests --lib --bins --features vulkan
 
   dx12:
     name: DX12 (Windows)
@@ -185,7 +231,7 @@ jobs:
         run: cargo build --features dx12
 
       - name: Test
-        run: cargo test --features dx12 -- --test-threads=1
+        run: cargo test --tests --lib --bins --features dx12 -- --test-threads=1
 
       - name: DX12 integration tests
         run: cargo test --features dx12 --test dx12_integration -- --test-threads=1

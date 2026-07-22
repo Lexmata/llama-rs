@@ -1049,31 +1049,6 @@ impl Tokenizer {
         Ok(tokens)
     }
 
-    /// Fallback encoding (character/byte level) - kept for potential future use
-    #[allow(dead_code)]
-    fn encode_fallback(&self, text: &str) -> TokenizerResult<Vec<u32>> {
-        let mut tokens = Vec::new();
-
-        for ch in text.chars() {
-            let ch_str = ch.to_string();
-            if let Some(&id) = self.token_to_id.get(&ch_str) {
-                tokens.push(id);
-            } else {
-                // Try byte fallback
-                for byte in ch_str.as_bytes() {
-                    let byte_token = format!("<0x{:02X}>", byte);
-                    if let Some(&id) = self.token_to_id.get(&byte_token) {
-                        tokens.push(id);
-                    } else if let Some(unk_id) = self.special_tokens.unk_token_id {
-                        tokens.push(unk_id);
-                    }
-                }
-            }
-        }
-
-        Ok(tokens)
-    }
-
     /// Unigram encoding using Viterbi algorithm (for HuggingFace Unigram models)
     fn encode_unigram(&self, text: &str) -> TokenizerResult<Vec<u32>> {
         if text.is_empty() {

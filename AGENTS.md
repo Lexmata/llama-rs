@@ -261,7 +261,7 @@ When a model produces incorrect output:
 
 1. Check architecture: `cargo run --release -- info <model.gguf>`
 2. Verify RoPE type matches llama.cpp (use `llama-cpp-python` verbose mode)
-3. Compare hidden states layer-by-layer using `examples/trace_all_layers.rs`
+3. Compare hidden states layer-by-layer using `examples/validate_inference.rs` as a starting point
 4. Check tensor shapes match expected dimensions
 5. Verify dequantization produces reasonable values
 
