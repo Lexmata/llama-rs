@@ -102,6 +102,7 @@ impl Default for StreamingConfig {
 /// `cache` must be `"lru"` or `"off"` — anything else is a startup error
 /// rather than a silent default, so a typo'd flag doesn't quietly disable
 /// the cache.
+#[allow(clippy::too_many_arguments)]
 pub fn streaming_config_from_flags(
     streaming: bool,
     budget: Option<&str>,
