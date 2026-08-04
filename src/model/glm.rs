@@ -26,7 +26,7 @@ pub fn build_glm_model(source: &dyn ModelSource) -> ModelResult<DeepSeekModel> {
 }
 
 #[cfg(test)]
-pub(crate) fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
     const HIDDEN: usize = 32;
     const N_LAYERS: usize = 4;
     const N_HEADS: usize = 2;

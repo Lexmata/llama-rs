@@ -284,11 +284,6 @@ impl DeepSeekModel {
         })
     }
 
-    /// Current DSA top-k selection size (`None` = dense, DSA off).
-    pub fn dsa_top_k(&self) -> Option<usize> {
-        self.dsa_top_k
-    }
-
     /// Override the DSA top-k selection size at runtime: `None` forces
     /// dense attention (the `--dsa off` bypass — every layer's `selection`
     /// argument to `MlaLayer::forward` becomes `None`, regardless of any
