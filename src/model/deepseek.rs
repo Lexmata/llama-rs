@@ -476,11 +476,35 @@ fn forward_deepseek_layer(
                         "DSA indexer requires the MLA layer's Q-LoRA path (q_a_proj)".into(),
                     )
                 })?;
+                let q_a_norm = layer.mla.q_a_norm.as_ref().ok_or_else(|| {
+                    ModelError::ConfigError(
+                        "DSA indexer requires the MLA layer's Q-LoRA path (q_a_norm)".into(),
+                    )
+                })?;
                 let mut q_low = Tensor::zeros(vec![q_lora_rank], DType::F32);
                 q_a.forward(&h_norm, &mut q_low, backend)
                     .map_err(ModelError::Backend)?;
+                // Feed the indexer's `attn_q_b` the SAME normalized Q-LoRA
+                // latent that MLA's own `q_b_proj` consumes (`q_a_proj ->
+                // q_a_norm -> q_b_proj`; see `mla.rs`). The indexer's
+                // `attn_q_b` is the structural parallel of `q_b_proj`, so it
+                // takes the post-LayerNorm latent, not the raw `q_a_proj`
+                // output.
+                //
+                // INFERRED / oracle-blind (like the indexer RoPE split, see
+                // `dsa.rs` module doc): clean-room design can't confirm the
+                // indexer shares `q_a_norm` vs. feeding the raw latent, and
+                // the bit-identity oracle can't tell the two apart (below
+                // `top_k` every position is selected regardless of score
+                // quality). Sharing the normalized latent is the principled
+                // default (matches MLA); revisit under long-context eval in
+                // 6c/6d, which is the phase that can actually validate it.
+                let mut q_low_n = Tensor::zeros(vec![q_lora_rank], DType::F32);
+                q_a_norm
+                    .forward(&q_low, &mut q_low_n, backend)
+                    .map_err(ModelError::Backend)?;
 
-                let scores = indexer.scores(&q_low, &h_norm, position, dsa_key_cache, backend)?;
+                let scores = indexer.scores(&q_low_n, &h_norm, position, dsa_key_cache, backend)?;
                 let seq_len = position + 1;
                 if seq_len <= top_k {
                     None
@@ -985,10 +1009,17 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                 })
             }
             _ => {
-                tracing::info!(
+                // `warn!`, not `info!`: for GLM-5.2 this is expected (its
+                // `nextn` block legitimately reuses the main token_embd/lm_head
+                // and so looks "incomplete"), but for a full-MTP model
+                // (DeepSeek/Kimi) an incomplete block means a truncated/broken
+                // conversion silently downgraded the user's MTP request — that
+                // should be visible, not buried at info level.
+                tracing::warn!(
                     "config declares {} MTP head(s) but blk.{idx}.nextn is absent or \
                      incomplete (GLM-5.2 ships eh_proj/enorm/hnorm/shared_head_norm but \
-                     reuses the main token_embd/lm_head); continuing without MTP",
+                     reuses the main token_embd/lm_head; a full-MTP model here means a \
+                     truncated conversion); continuing without MTP",
                     config.num_nextn_predict_layers
                 );
                 None
