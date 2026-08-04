@@ -949,8 +949,22 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
     let mtp = if config.num_nextn_predict_layers > 0 {
         let idx = config.num_layers;
         let np = format!("blk.{idx}.nextn");
-        match source.try_load_tensor(&format!("{np}.eh_proj.weight")) {
-            Some(eh_w) => {
+        // Probe the tensors the head actually needs — not just `eh_proj` —
+        // and REUSE what we probe (no double-load of the large ones).
+        //
+        // Some conversions ship a PARTIAL nextn block. GLM-5.2's `blk.78`
+        // carries `eh_proj`/`enorm`/`hnorm`/`shared_head_norm` but has NO
+        // `nextn.token_embd` and NO `nextn.shared_head`: its MTP block
+        // reuses the main `token_embd`/`lm_head`. Probing only `eh_proj`
+        // therefore passed and then failed the ENTIRE model load with
+        // `MissingTensor("blk.78.nextn.token_embd.weight")`. Treat an
+        // incomplete nextn block as "no MTP head" instead. (GLM's MTP
+        // variant, which reuses the main embedding/head, is milestone 6d.)
+        let probed_eh = source.try_load_tensor(&format!("{np}.eh_proj.weight"));
+        let probed_token_embd = source.try_load_tensor(&format!("{np}.token_embd.weight"));
+        let probed_head = source.try_load_tensor(&format!("{np}.shared_head.weight"));
+        match (probed_eh, probed_token_embd, probed_head) {
+            (Some(eh_w), Some(token_embd_w), Some(head_w)) => {
                 if config.num_nextn_predict_layers > 1 {
                     tracing::warn!(
                         "model declares {} MTP heads; only the first is used",
@@ -961,24 +975,21 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                     enorm: RMSNorm::new(source.load_tensor(&format!("{np}.enorm.weight"))?, eps)?,
                     hnorm: RMSNorm::new(source.load_tensor(&format!("{np}.hnorm.weight"))?, eps)?,
                     eh_proj: Linear::new(eh_w, None)?,
-                    token_embd: tensor_to_f32(
-                        source.load_tensor(&format!("{np}.token_embd.weight"))?,
-                    )?,
+                    token_embd: tensor_to_f32(token_embd_w)?,
                     block: build_deepseek_layer(source, idx, &config, yarn)?,
                     head_norm: RMSNorm::new(
                         source.load_tensor(&format!("{np}.shared_head_norm.weight"))?,
                         eps,
                     )?,
-                    head: Linear::new(
-                        source.load_tensor(&format!("{np}.shared_head.weight"))?,
-                        None,
-                    )?,
+                    head: Linear::new(head_w, None)?,
                 })
             }
-            None => {
-                tracing::warn!(
-                    "config declares MTP heads but blk.{idx}.nextn tensors are absent; \
-                     continuing without MTP"
+            _ => {
+                tracing::info!(
+                    "config declares {} MTP head(s) but blk.{idx}.nextn is absent or \
+                     incomplete (GLM-5.2 ships eh_proj/enorm/hnorm/shared_head_norm but \
+                     reuses the main token_embd/lm_head); continuing without MTP",
+                    config.num_nextn_predict_layers
                 );
                 None
             }
