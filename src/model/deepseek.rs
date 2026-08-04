@@ -357,8 +357,10 @@ impl DeepSeekModel {
                 // All DSA layers share the same indexer dims, so one scratch
                 // instance serves them all — allocate it once, on first sight.
                 if cache.dsa_scratch.is_none() {
-                    cache.dsa_scratch =
-                        Some(DsaScratch::new(indexer.index_n_heads, indexer.index_head_dim));
+                    cache.dsa_scratch = Some(DsaScratch::new(
+                        indexer.index_n_heads,
+                        indexer.index_head_dim,
+                    ));
                 }
             }
         }

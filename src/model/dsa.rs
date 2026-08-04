@@ -398,7 +398,14 @@ mod tests {
         let hidden_query = Tensor::from_f32(&[2.0, 3.0, 0.0, 0.0], vec![4]).unwrap();
 
         let scores = indexer
-            .scores(&q_compressed, &hidden_query, 2, &key_cache, &mut scratch, &backend)
+            .scores(
+                &q_compressed,
+                &hidden_query,
+                2,
+                &key_cache,
+                &mut scratch,
+                &backend,
+            )
             .unwrap();
 
         // dot(q0=[1,0,0,0], k0=[-1,-1,1,1]) = -1 -> ReLU = 0  (negative dot -> exactly 0)
