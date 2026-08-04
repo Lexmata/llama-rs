@@ -2,19 +2,25 @@
 //!
 //! GLM-5.2 is DeepSeek-V3.2-shaped: identical MLA attention (Q-LoRA +
 //! compressed KV) and DeepSeek-style routed/shared-expert MoE tensor naming.
-//! The only GLM-specific addition is the DSA "lightning indexer"
-//! (`indexer.*` tensors), which is off this milestone — so the whole forward
-//! pass is served by the existing `DeepSeekModel`/`build_deepseek_model`
-//! machinery without any GLM-specific tensor plumbing.
+//! The GLM-specific addition is the DSA "lightning indexer" (`indexer.*`
+//! tensors). Because the attention/MoE tensor layout is exactly DeepSeek's,
+//! the whole forward pass — including DSA — is served by the existing
+//! `DeepSeekModel`/`build_deepseek_model` machinery: `build_deepseek_model`
+//! loads each layer's `indexer.*` tensors into `DeepSeekLayer::dsa` (driven by
+//! the model's `DsaConfig`), and the DeepSeek forward path runs the indexer
+//! and restricts MLA attention to the selected positions. DSA is on by default
+//! for GLM and opts out via `--dsa off` (`DeepSeekModel::set_dsa_top_k(None)`).
 
 use crate::model::deepseek::{DeepSeekModel, build_deepseek_model};
 use crate::model::{Architecture, ModelError, ModelResult, ModelSource};
 
 /// Build a [`DeepSeekModel`] from a GLM-5.2 (`GlmMoeDsa`) source.
 ///
-/// GLM's SafeTensors tensor names for attention + MoE are identical to
-/// DeepSeek-V3's, so this delegates straight to [`build_deepseek_model`].
-/// DSA (`indexer.*`) tensors are ignored — this milestone runs DSA off.
+/// GLM's SafeTensors/GGUF tensor names for attention + MoE are identical to
+/// DeepSeek-V3's, and its DSA `indexer.*` tensors are loaded by
+/// [`build_deepseek_model`] too (when the source's `DsaConfig` is present), so
+/// this delegates straight to it. DSA runs by default for GLM; opt out at
+/// runtime with [`DeepSeekModel::set_dsa_top_k`]`(None)` (the `--dsa off` path).
 pub fn build_glm_model(source: &dyn ModelSource) -> ModelResult<DeepSeekModel> {
     let architecture = source.architecture();
     if architecture != Architecture::GlmMoeDsa {

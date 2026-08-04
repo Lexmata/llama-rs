@@ -1307,3 +1307,174 @@ pub fn write_tiny_glm_safetensors(index_topk: usize) -> (tempfile::TempDir, std:
     let path = dir.path().to_path_buf();
     (dir, path)
 }
+
+// ---------------------------------------------------------------------
+// GLM-5.2 GGUF `glm-dsa` metadata fixture.
+//
+// `tests/glm_gguf_load.rs`'s real-checkpoint tests are gated on an ~800GB
+// GGUF that only exists on one host, so on any other host (including CI)
+// the `glm-dsa.*` GGUF key STRINGS this loader reads
+// (`src/model/loader.rs`'s `parse_config`) are never exercised — a typo'd
+// key name would silently fall back to its default and only surface once
+// someone runs the real model. This synthetic fixture pins those key
+// strings without the checkpoint: `ModelLoader::load` only needs
+// `GgufFile::open` + the metadata -> `ModelConfig` mapping to succeed, not
+// a full tensor set, so no `blk.N.*` tensors are written at all — the
+// lightest path that still round-trips the real key names.
+// ---------------------------------------------------------------------
+
+/// Real GLM-5.2 indexer dims (pinned by inspecting unsloth/GLM-5.2-GGUF),
+/// deliberately kept exact even though every other dim in this fixture is
+/// tiny, so the test asserts the real numbers, not placeholders.
+pub const GLM_DSA_INDEX_N_HEADS: u32 = 32;
+pub const GLM_DSA_INDEX_HEAD_DIM: u32 = 128;
+pub const GLM_DSA_INDEX_TOPK: u32 = 2048;
+
+/// `block_count` for the synthetic fixture; combined with
+/// `GLM_DSA_NEXTN_PREDICT_LAYERS` the expected `num_layers` is
+/// `GLM_DSA_BLOCK_COUNT - GLM_DSA_NEXTN_PREDICT_LAYERS` (3).
+pub const GLM_DSA_BLOCK_COUNT: u32 = 4;
+pub const GLM_DSA_NEXTN_PREDICT_LAYERS: u32 = 1;
+
+/// Writes a minimal synthetic `glm-dsa` GGUF: metadata only, no tensors.
+/// Covers every key `ModelLoader::parse_config`'s glm-dsa path reads
+/// (`src/model/loader.rs`), namespaced under the real GGUF arch string
+/// `"glm-dsa"` (not `as_str()`'s HF-style `"glm_moe_dsa"` model_type) —
+/// including the three DSA-specific `attention.indexer.*` keys, set to the
+/// real pinned values rather than placeholders.
+///
+/// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
+/// the GGUF path.
+pub fn write_tiny_glm_dsa_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("tiny_glm_dsa.gguf");
+
+    let arch = "glm-dsa";
+    const HIDDEN: u32 = 32;
+    const N_HEADS: u32 = 2;
+    const N_EXPERTS: u32 = 4;
+    const TOP_K: u32 = 2;
+
+    let b = GgufBuilder::new()
+        .version(3)
+        .architecture(arch)
+        .metadata(
+            format!("{arch}.embedding_length"),
+            MetadataValue::Uint32(HIDDEN),
+        )
+        .metadata(
+            format!("{arch}.block_count"),
+            MetadataValue::Uint32(GLM_DSA_BLOCK_COUNT),
+        )
+        .metadata(
+            format!("{arch}.nextn_predict_layers"),
+            MetadataValue::Uint32(GLM_DSA_NEXTN_PREDICT_LAYERS),
+        )
+        .metadata(
+            format!("{arch}.attention.head_count"),
+            MetadataValue::Uint32(N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.attention.head_count_kv"),
+            MetadataValue::Uint32(N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.attention.key_length"),
+            MetadataValue::Uint32(HIDDEN / N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.attention.value_length"),
+            MetadataValue::Uint32(HIDDEN / N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.feed_forward_length"),
+            MetadataValue::Uint32(HIDDEN * 2),
+        )
+        .metadata(format!("{arch}.vocab_size"), MetadataValue::Uint32(16))
+        .metadata(
+            format!("{arch}.attention.layer_norm_rms_epsilon"),
+            MetadataValue::Float32(1e-5),
+        )
+        .metadata(
+            format!("{arch}.rope.freq_base"),
+            MetadataValue::Float32(10000.0),
+        )
+        .metadata(
+            format!("{arch}.rope.dimension_count"),
+            MetadataValue::Uint32(8),
+        )
+        // MLA (DeepSeek-V3-shaped) keys the glm-dsa path reuses.
+        .metadata(
+            format!("{arch}.attention.q_lora_rank"),
+            MetadataValue::Uint32(16),
+        )
+        .metadata(
+            format!("{arch}.attention.kv_lora_rank"),
+            MetadataValue::Uint32(16),
+        )
+        .metadata(
+            format!("{arch}.attention.key_length_mla"),
+            MetadataValue::Uint32(16),
+        )
+        .metadata(
+            format!("{arch}.attention.value_length_mla"),
+            MetadataValue::Uint32(16),
+        )
+        // DeepSeek-V3-style MoE gating/expert keys.
+        .metadata(
+            format!("{arch}.expert_count"),
+            MetadataValue::Uint32(N_EXPERTS),
+        )
+        .metadata(
+            format!("{arch}.expert_used_count"),
+            MetadataValue::Uint32(TOP_K),
+        )
+        .metadata(
+            format!("{arch}.expert_shared_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.expert_feed_forward_length"),
+            MetadataValue::Uint32(16),
+        )
+        .metadata(
+            format!("{arch}.leading_dense_block_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.expert_gating_func"),
+            MetadataValue::Uint32(2),
+        )
+        .metadata(
+            format!("{arch}.expert_weights_scale"),
+            MetadataValue::Float32(2.5),
+        )
+        .metadata(
+            format!("{arch}.expert_weights_norm"),
+            MetadataValue::Bool(true),
+        )
+        .metadata(
+            format!("{arch}.expert_group_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.expert_group_used_count"),
+            MetadataValue::Uint32(1),
+        )
+        // DSA "lightning indexer" keys — the whole point of this fixture.
+        .metadata(
+            format!("{arch}.attention.indexer.head_count"),
+            MetadataValue::Uint32(GLM_DSA_INDEX_N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.attention.indexer.key_length"),
+            MetadataValue::Uint32(GLM_DSA_INDEX_HEAD_DIM),
+        )
+        .metadata(
+            format!("{arch}.attention.indexer.top_k"),
+            MetadataValue::Uint32(GLM_DSA_INDEX_TOPK),
+        );
+
+    b.write_to_file(&path).expect("write tiny glm-dsa gguf");
+    (dir, path)
+}

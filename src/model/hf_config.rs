@@ -508,6 +508,12 @@ impl HfConfig {
             ModelError::ConfigError("missing num_hidden_layers in config.json".into())
         })?;
 
+        // NOTE: for MLA families (GLM-5.2, DeepSeek V2/V3, Kimi-K2) this field
+        // is inert — MLA uses a latent KV cache and no attention/cache-sizing
+        // code reads `num_kv_heads`. The GGUF path maps GLM's `head_count_kv`
+        // to 1 while this HF path yields `num_key_value_heads` (64 for GLM), so
+        // the two `ModelConfig`s differ on this one field; the divergence is
+        // harmless precisely because the value is unused for MLA.
         let num_kv_heads = self.num_key_value_heads.unwrap_or(num_heads);
         let head_dim = self.head_dim.unwrap_or(hidden_size / num_heads);
         let intermediate_size = self.intermediate_size.unwrap_or(hidden_size * 4 * 2 / 3);

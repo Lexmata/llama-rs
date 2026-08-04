@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crate::backend::Backend;
 use crate::model::config::ModelConfig;
 use crate::model::deepseek_moe::DeepSeekMoeLayer;
-use crate::model::dsa::{DsaIndexer, select_topk};
+use crate::model::dsa::{DsaIndexer, DsaScratch, select_topk};
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{FeedForward, LayerNorm, Linear, RMSNorm};
 use crate::model::mla::MlaLayer;
@@ -64,6 +64,11 @@ pub struct MlaKvCache {
     /// per-sequence state (like `k_cache`/`v_cache`), not per-model, so it
     /// lives here rather than on `DeepSeekLayer`/`DsaIndexer` themselves.
     pub dsa_key_cache: Vec<Option<Tensor>>,
+    /// Reusable indexer scratch, shared by every DSA layer (all share the same
+    /// indexer dims). `Some` only for models with a loaded DSA indexer; `None`
+    /// for plain DeepSeek/Kimi. Kept here (per-sequence state) so the indexer
+    /// hot path allocates nothing per token.
+    pub dsa_scratch: Option<DsaScratch>,
 }
 
 impl MlaKvCache {
@@ -86,6 +91,7 @@ impl MlaKvCache {
             seq_len: 0,
             max_seq_len: max_seq,
             dsa_key_cache: vec![None; num_layers],
+            dsa_scratch: None,
         }
     }
 
@@ -348,6 +354,12 @@ impl DeepSeekModel {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if let Some(indexer) = &layer.dsa {
                 cache.enable_dsa_layer(layer_idx, indexer.index_head_dim);
+                // All DSA layers share the same indexer dims, so one scratch
+                // instance serves them all — allocate it once, on first sight.
+                if cache.dsa_scratch.is_none() {
+                    cache.dsa_scratch =
+                        Some(DsaScratch::new(indexer.index_n_heads, indexer.index_head_dim));
+                }
             }
         }
         cache
@@ -396,6 +408,10 @@ impl DeepSeekModel {
         // DSA only engages when BOTH the layer carries a loaded indexer AND
         // the model's runtime top_k is `Some` (the `--dsa off` bypass sets
         // it to `None`, forcing dense regardless of what's loaded).
+        // Disjoint field borrows of `cache`: `dsa_key_cache[layer_idx]` and
+        // `dsa_scratch` here, `k_cache[layer_idx]`/`v_cache[layer_idx]` in the
+        // forward call below — all four coexist because they name distinct
+        // fields.
         let dsa = match (&layer.dsa, self.dsa_top_k) {
             (Some(indexer), Some(top_k)) => {
                 let key_cache = cache.dsa_key_cache[layer_idx].as_mut().ok_or_else(|| {
@@ -404,7 +420,13 @@ impl DeepSeekModel {
                          allocated (cache must come from DeepSeekModel::create_mla_cache)"
                     ))
                 })?;
-                Some((indexer, key_cache, top_k))
+                let scratch = cache.dsa_scratch.as_mut().ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "layer {layer_idx} has a loaded DSA indexer but no scratch was \
+                         allocated (cache must come from DeepSeekModel::create_mla_cache)"
+                    ))
+                })?;
+                Some((indexer, key_cache, scratch, top_k))
             }
             _ => None,
         };
@@ -440,7 +462,7 @@ fn forward_deepseek_layer(
     backend: &dyn Backend,
     hidden_size: usize,
     norm_eps: f32,
-    dsa: Option<(&DsaIndexer, &mut Tensor, usize)>,
+    dsa: Option<(&DsaIndexer, &mut Tensor, &mut DsaScratch, usize)>,
 ) -> ModelResult<()> {
     {
         // ---- Attention block: norm -> MLA -> residual ----
@@ -458,8 +480,8 @@ fn forward_deepseek_layer(
         // either way since `MlaLayer::forward` treats `Some(0..=position)`
         // and `None` the same mathematically.
         let selection: Option<Vec<u32>> = match dsa {
-            Some((indexer, dsa_key_cache, top_k)) => {
-                indexer.write_key(&h_norm, position, dsa_key_cache, backend)?;
+            Some((indexer, dsa_key_cache, scratch, top_k)) => {
+                indexer.write_key(&h_norm, position, dsa_key_cache, scratch, backend)?;
 
                 let q_lora_rank = layer.mla.mla.q_lora_rank.ok_or_else(|| {
                     ModelError::ConfigError(
@@ -499,12 +521,13 @@ fn forward_deepseek_layer(
                     .forward(&q_low, &mut q_low_n, backend)
                     .map_err(ModelError::Backend)?;
 
-                let scores = indexer.scores(&q_low_n, &h_norm, position, dsa_key_cache, backend)?;
+                let scores =
+                    indexer.scores(&q_low_n, &h_norm, position, dsa_key_cache, scratch, backend)?;
                 let seq_len = position + 1;
                 if seq_len <= top_k {
                     None
                 } else {
-                    Some(select_topk(&scores, top_k))
+                    Some(select_topk(scores, top_k))
                 }
             }
             None => None,

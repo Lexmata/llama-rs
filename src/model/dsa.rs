@@ -63,6 +63,38 @@ pub struct DsaIndexer {
     pub rope_inv_freq: Vec<f32>,
 }
 
+/// Reusable per-call scratch for the indexer hot path, so `write_key` and
+/// `scores` don't heap-allocate their projection outputs on every token of
+/// every DSA layer. Dimensions are constant across all of a model's DSA
+/// layers, so one instance (owned by the KV cache) is shared by them all.
+#[derive(Debug)]
+pub struct DsaScratch {
+    /// `attn_k` output `[index_head_dim]`.
+    k: Tensor,
+    /// `k_norm` output `[index_head_dim]`.
+    k_normed: Tensor,
+    /// `attn_q_b` output `[index_n_heads * index_head_dim]`.
+    q: Tensor,
+    /// `proj` output (per-head gate weights) `[index_n_heads]`.
+    w: Tensor,
+    /// Reused score buffer (`cleared` and refilled each call, keeping capacity).
+    scores: Vec<f32>,
+}
+
+impl DsaScratch {
+    /// Allocate scratch sized for an indexer with `index_n_heads` heads of
+    /// `index_head_dim` each.
+    pub fn new(index_n_heads: usize, index_head_dim: usize) -> Self {
+        Self {
+            k: Tensor::zeros(vec![index_head_dim], DType::F32),
+            k_normed: Tensor::zeros(vec![index_head_dim], DType::F32),
+            q: Tensor::zeros(vec![index_n_heads * index_head_dim], DType::F32),
+            w: Tensor::zeros(vec![index_n_heads], DType::F32),
+            scores: Vec::new(),
+        }
+    }
+}
+
 impl DsaIndexer {
     /// Apply partial interleaved RoPE, in place, to the last `rope_dims` of
     /// each `index_head_dim`-wide row in `data` (there are `num_rows` rows,
@@ -118,22 +150,21 @@ impl DsaIndexer {
         hidden: &Tensor,
         position: usize,
         key_cache: &mut Tensor,
+        scratch: &mut DsaScratch,
         backend: &dyn Backend,
     ) -> ModelResult<()> {
         let d_i = self.index_head_dim;
 
-        let mut k = Tensor::zeros(vec![d_i], DType::F32);
         self.attn_k
-            .forward_no_bias(hidden, &mut k, backend)
+            .forward_no_bias(hidden, &mut scratch.k, backend)
             .map_err(ModelError::Backend)?;
 
-        let mut k_normed = Tensor::zeros(vec![d_i], DType::F32);
         self.k_norm
-            .forward(&k, &mut k_normed, backend)
+            .forward(&scratch.k, &mut scratch.k_normed, backend)
             .map_err(ModelError::Backend)?;
 
         {
-            let k_data = k_normed.as_f32_mut()?;
+            let k_data = scratch.k_normed.as_f32_mut()?;
             self.apply_partial_rope(k_data, 1, position)?;
         }
 
@@ -153,10 +184,13 @@ impl DsaIndexer {
             });
         }
 
-        let k_normed_data = k_normed.as_f32()?.to_vec();
+        // `scratch.k_normed` and `key_cache` are distinct tensors, so the
+        // immutable read of one and the mutable borrow of the other do not
+        // alias — no intermediate `Vec` copy is needed.
+        let src = scratch.k_normed.as_f32()?;
         let cache_data = key_cache.as_f32_mut()?;
         let off = position * d_i;
-        cache_data[off..off + d_i].copy_from_slice(&k_normed_data);
+        cache_data[off..off + d_i].copy_from_slice(src);
         Ok(())
     }
 
@@ -166,29 +200,28 @@ impl DsaIndexer {
     /// `q_compressed` has shape `[q_lora_rank]`; `hidden` (shape
     /// `[hidden_size]`) is the current query position's hidden state, used
     /// to derive the per-head gate weights `W_{t,j}` via `proj`.
-    pub fn scores(
+    pub fn scores<'s>(
         &self,
         q_compressed: &Tensor,
         hidden: &Tensor,
         position: usize,
         key_cache: &Tensor,
+        scratch: &'s mut DsaScratch,
         backend: &dyn Backend,
-    ) -> ModelResult<Vec<f32>> {
+    ) -> ModelResult<&'s [f32]> {
         let h_i = self.index_n_heads;
         let d_i = self.index_head_dim;
 
-        let mut q = Tensor::zeros(vec![h_i * d_i], DType::F32);
         self.attn_q_b
-            .forward_no_bias(q_compressed, &mut q, backend)
+            .forward_no_bias(q_compressed, &mut scratch.q, backend)
             .map_err(ModelError::Backend)?;
         {
-            let q_data = q.as_f32_mut()?;
+            let q_data = scratch.q.as_f32_mut()?;
             self.apply_partial_rope(q_data, h_i, position)?;
         }
 
-        let mut w = Tensor::zeros(vec![h_i], DType::F32);
         self.proj
-            .forward_no_bias(hidden, &mut w, backend)
+            .forward_no_bias(hidden, &mut scratch.w, backend)
             .map_err(ModelError::Backend)?;
 
         let cache_shape = key_cache.shape();
@@ -206,11 +239,13 @@ impl DsaIndexer {
             });
         }
 
-        let q_data = q.as_f32()?;
-        let w_data = w.as_f32()?;
+        let q_data = scratch.q.as_f32()?;
+        let w_data = scratch.w.as_f32()?;
         let cache_data = key_cache.as_f32()?;
 
-        let mut scores = Vec::with_capacity(position + 1);
+        let scores = &mut scratch.scores;
+        scores.clear();
+        scores.reserve(position + 1);
         for s in 0..=position {
             let key_row = &cache_data[s * d_i..s * d_i + d_i];
             let mut score = 0.0f32;
@@ -221,7 +256,7 @@ impl DsaIndexer {
             }
             scores.push(score);
         }
-        Ok(scores)
+        Ok(&scratch.scores)
     }
 }
 
@@ -344,6 +379,7 @@ mod tests {
         //   hidden=[1,1,0,0] -> k_normed=[ 1, 1,-1,-1]
         //   hidden=[0,1,0,1] -> k_normed=[-1, 1,-1, 1]
         let mut key_cache = Tensor::zeros(vec![3, 4], DType::F32);
+        let mut scratch = DsaScratch::new(indexer.index_n_heads, indexer.index_head_dim);
         for (pos, hidden_vals) in [
             (0usize, [0.0f32, 0.0, 1.0, 1.0]),
             (1, [1.0, 1.0, 0.0, 0.0]),
@@ -351,7 +387,7 @@ mod tests {
         ] {
             let hidden = Tensor::from_f32(&hidden_vals, vec![4]).unwrap();
             indexer
-                .write_key(&hidden, pos, &mut key_cache, &backend)
+                .write_key(&hidden, pos, &mut key_cache, &mut scratch, &backend)
                 .unwrap();
         }
 
@@ -362,7 +398,7 @@ mod tests {
         let hidden_query = Tensor::from_f32(&[2.0, 3.0, 0.0, 0.0], vec![4]).unwrap();
 
         let scores = indexer
-            .scores(&q_compressed, &hidden_query, 2, &key_cache, &backend)
+            .scores(&q_compressed, &hidden_query, 2, &key_cache, &mut scratch, &backend)
             .unwrap();
 
         // dot(q0=[1,0,0,0], k0=[-1,-1,1,1]) = -1 -> ReLU = 0  (negative dot -> exactly 0)
@@ -414,6 +450,7 @@ mod tests {
 
         let max_seq_len = 5;
         let mut key_cache = Tensor::zeros(vec![max_seq_len, 4], DType::F32);
+        let mut scratch = DsaScratch::new(indexer.index_n_heads, indexer.index_head_dim);
         assert_eq!(key_cache.shape(), &[max_seq_len, 4]);
 
         // Three distinct (non-shift-equivalent) hidden patterns so their
@@ -426,7 +463,7 @@ mod tests {
         for (pos, h) in hiddens.iter().enumerate() {
             let hidden = Tensor::from_f32(h, vec![4]).unwrap();
             indexer
-                .write_key(&hidden, pos, &mut key_cache, &backend)
+                .write_key(&hidden, pos, &mut key_cache, &mut scratch, &backend)
                 .unwrap();
         }
 

@@ -3,6 +3,35 @@
 //! Model: unsloth/GLM-5.2-GGUF Q8_0 (17 shards, ~800 GB) — lives at
 //! ~/models/GLM-5.2-Q8_0/Q8_0 on the Spark host; skipped when absent.
 
+mod common;
+
+/// Pins the `glm-dsa.*` GGUF metadata KEY STRINGS in CI. Unlike the tests
+/// below (gated on the real 800GB checkpoint, so they never run on a
+/// dev/CI host), this test builds a tiny synthetic metadata-only `glm-dsa`
+/// GGUF (`common::write_tiny_glm_dsa_gguf`) and always runs — a wrong key
+/// name in `src/model/loader.rs`'s glm-dsa mapping fails this immediately
+/// instead of only surfacing on the real model.
+#[test]
+fn glm_dsa_synthetic_gguf_metadata_maps_correctly() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf();
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let cfg = loader.config();
+
+    assert_eq!(
+        cfg.num_layers, 3,
+        "block_count (4) - nextn_predict_layers (1) must equal 3"
+    );
+
+    let dsa = cfg
+        .dsa
+        .as_ref()
+        .expect("glm-dsa GGUF must produce a DsaConfig");
+    assert_eq!(
+        (dsa.index_n_heads, dsa.index_head_dim, dsa.index_topk),
+        (32, 128, 2048)
+    );
+}
+
 fn glm52_gguf_path() -> Option<String> {
     let home = std::env::var("HOME").ok()?;
     let path = format!("{home}/models/GLM-5.2-Q8_0/Q8_0/GLM-5.2-Q8_0-00001-of-00017.gguf");
