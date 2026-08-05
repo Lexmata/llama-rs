@@ -103,6 +103,13 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+    env:
+      # The all-features build links a very large test binary; full debuginfo
+      # exhausts the runner's memory and SIGBUSes `ld` (collect2 signal 7).
+      # `line-tables-only` keeps panic/backtrace line numbers at a fraction of
+      # the link-memory cost.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     strategy:
       fail-fast: false
       matrix:
