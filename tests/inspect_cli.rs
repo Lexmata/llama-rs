@@ -1,4 +1,10 @@
 //! Subprocess smoke tests for the `llama-rs-inspect` binary.
+//!
+//! The `llama-rs-inspect` bin is `required-features = ["cli"]`, so it isn't
+//! built for feature sets without `cli` (minimal/cpu-only/onnx/server). Gate
+//! these tests on the same feature so they don't try to invoke a binary that
+//! was never built.
+#![cfg(feature = "cli")]
 
 use std::path::PathBuf;
 

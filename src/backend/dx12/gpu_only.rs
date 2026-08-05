@@ -528,7 +528,7 @@ impl Dx12GpuInference {
             BufRef::HiddenNorm,
         )?;
 
-        if matches!(self.layers[layer_idx].attn_layer, AttentionLayer::Mamba) {
+        if matches!(self.layers[layer_idx].attn_layer, AttentionLayer::Mamba(_)) {
             return Err(BackendError::OperationFailed(
                 "Mamba SSM not yet supported on DX12 GPU".into(),
             ));
@@ -1456,6 +1456,10 @@ fn upload_layer_weights(
                 "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the DirectX 12 GPU backend; use the CPU backend for this model".into(),
             ));
         }
+        // Pure-SSM (Mamba) layers carry no FFN weights to upload. Such models
+        // are already rejected earlier in the forward path on DX12, so this is
+        // just here to keep the match exhaustive.
+        FfnLayer::Identity => {}
     }
 
     if let Some(ref norm) = layer.post_ffn_norm {

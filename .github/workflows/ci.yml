@@ -85,6 +85,31 @@ jobs:
     name: Features (${{ matrix.name }})
     needs: check
     runs-on: ubuntu-latest
+    # pgvector-enabled Postgres for the rag integration tests
+    # (tests/rag_integration_test.rs, gated on the `rag` feature). Runs for
+    # every matrix entry — GitHub can't scope a service to a subset — but only
+    # the rag/rag-both/all-portable entries connect to it.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: ragtest
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # The all-features build links a very large test binary; full debuginfo
+      # exhausts the runner's memory and SIGBUSes `ld` (collect2 signal 7).
+      # `line-tables-only` keeps panic/backtrace line numbers at a fraction of
+      # the link-memory cost.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     strategy:
       fail-fast: false
       matrix:
@@ -96,10 +121,10 @@ jobs:
             cargo_args: --no-default-features --features cpu
             cache_key: ubuntu-cpu
           - name: onnx
-            cargo_args: --no-default-features --features "cpu,onnx"
+            cargo_args: --no-default-features --features cpu,onnx
             cache_key: ubuntu-onnx
           - name: server
-            cargo_args: --no-default-features --features "cpu,server"
+            cargo_args: --no-default-features --features cpu,server
             cache_key: ubuntu-server
           - name: rag
             cargo_args: --features rag
@@ -108,13 +133,13 @@ jobs:
             cargo_args: --features rag-sqlite
             cache_key: ubuntu-rag-sqlite
           - name: rag-both
-            cargo_args: --features "rag,rag-sqlite"
+            cargo_args: --features rag,rag-sqlite
             cache_key: ubuntu-rag-both
           - name: distributed
             cargo_args: --features distributed
             cache_key: ubuntu-distributed
           - name: all-portable
-            cargo_args: --features "cpu,huggingface,cli,client,onnx,server,rag,rag-sqlite,distributed"
+            cargo_args: --features cpu,huggingface,cli,client,onnx,server,rag,rag-sqlite,distributed
             cache_key: ubuntu-all
     steps:
       - uses: actions/checkout@v4
@@ -126,6 +151,13 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      - name: Enable pgvector extension
+        if: matrix.name == 'rag' || matrix.name == 'rag-both' || matrix.name == 'all-portable'
+        run: |
+          sudo apt-get install -y postgresql-client
+          PGPASSWORD=testpass psql -h localhost -p 5434 -U postgres -d ragtest \
+            -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
       - name: Build
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
@@ -134,6 +166,9 @@ jobs:
       - name: Test
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
+          # Matches the default in tests/rag_integration_test.rs; only the
+          # rag-feature jobs actually connect.
+          RAG_TEST_DATABASE_URL: postgres://postgres:testpass@localhost:5434/ragtest
         run: cargo test $CARGO_ARGS
 
   vulkan:

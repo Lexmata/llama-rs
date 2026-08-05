@@ -21,6 +21,7 @@ required-features = ["cli"]
 [[bin]]
 name = "llama-rs-inspect"
 path = "src/bin/inspect.rs"
+required-features = ["cli"]
 
 [features]
 default = ["cpu", "huggingface", "cli", "client", "onnx", "server"]
