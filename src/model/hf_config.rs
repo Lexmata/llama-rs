@@ -6,8 +6,8 @@
 use std::path::Path;
 
 use crate::model::{
-    ActivationType, Architecture, DeepSeekMoeConfig, MlaConfig, ModelConfig, RopeConfig,
-    RopeScalingType, RopeType, ScoringFunc, TopkMethod,
+    ActivationType, Architecture, DeepSeekMoeConfig, DsaConfig, IndexerType, MlaConfig,
+    ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod,
 };
 
 use super::error::{ModelError, ModelResult};
@@ -254,6 +254,33 @@ pub struct HfConfig {
     /// 2` and `use_cla: false`) — CLA only applies when this is `true`.
     #[serde(default)]
     pub use_cla: Option<bool>,
+
+    // ---------------------------------------------------------------------
+    // DeepSeek Sparse Attention (DSA) "lightning indexer" — GLM-5.2.
+    // ---------------------------------------------------------------------
+    /// Number of indexer attention heads.
+    #[serde(default)]
+    pub index_n_heads: Option<usize>,
+    /// Per-head dimension for the indexer projection.
+    #[serde(default)]
+    pub index_head_dim: Option<usize>,
+    /// Number of tokens selected by the indexer's top-k.
+    #[serde(default)]
+    pub index_topk: Option<usize>,
+    /// Frequency (in layers) at which top-k indexing is applied.
+    #[serde(default)]
+    pub index_topk_freq: Option<usize>,
+    /// Number of leading layers to skip before top-k indexing kicks in.
+    #[serde(default)]
+    pub index_skip_topk_offset: Option<usize>,
+    /// Whether the indexer's RoPE uses interleaved (GPT-NeoX style) layout.
+    #[serde(default)]
+    pub indexer_rope_interleave: Option<bool>,
+    /// Per-layer indexer variant ("full"/"shared"), length ==
+    /// `num_hidden_layers`. When absent, synthesized from
+    /// `index_skip_topk_offset`/`index_topk_freq`.
+    #[serde(default)]
+    pub indexer_types: Option<Vec<String>>,
 }
 
 /// RoPE scaling configuration from config.json
@@ -432,6 +459,9 @@ impl HfConfig {
             Some("kimi_k2") | Some("kimi_k25") | Some("kimi_k26") | Some("kimi_vl") => {
                 Architecture::KimiK2
             }
+            // GLM-5.2: DeepSeek-V3.2-shaped (MLA + sigmoid noaux_tc MoE) plus
+            // a DSA "lightning indexer" on top.
+            Some("glm_moe_dsa") => Architecture::GlmMoeDsa,
             Some("mixtral") => Architecture::Mixtral,
             // Qwen2/Qwen3 MoE family (non-MLA, per-layer softmax router).
             Some("qwen3_moe") => Architecture::Qwen3Moe,
@@ -478,6 +508,12 @@ impl HfConfig {
             ModelError::ConfigError("missing num_hidden_layers in config.json".into())
         })?;
 
+        // NOTE: for MLA families (GLM-5.2, DeepSeek V2/V3, Kimi-K2) this field
+        // is inert — MLA uses a latent KV cache and no attention/cache-sizing
+        // code reads `num_kv_heads`. The GGUF path maps GLM's `head_count_kv`
+        // to 1 while this HF path yields `num_key_value_heads` (64 for GLM), so
+        // the two `ModelConfig`s differ on this one field; the divergence is
+        // harmless precisely because the value is unused for MLA.
         let num_kv_heads = self.num_key_value_heads.unwrap_or(num_heads);
         let head_dim = self.head_dim.unwrap_or(hidden_size / num_heads);
         let intermediate_size = self.intermediate_size.unwrap_or(hidden_size * 4 * 2 / 3);
@@ -637,6 +673,7 @@ impl HfConfig {
             kv_source_layer: None,
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
+            dsa: None,
             num_nextn_predict_layers: 0,
         };
 
@@ -702,6 +739,23 @@ impl HfConfig {
                 config.num_layers,
                 cla_share_factor,
             ));
+        }
+
+        // GLM-5.2 declares experts unconditionally (unlike V2-Lite, which can
+        // be dense) — a config claiming this architecture without the two
+        // load-bearing MoE keys is malformed, so hard-error instead of
+        // silently falling back to dense.
+        if matches!(architecture, Architecture::GlmMoeDsa) {
+            if self.n_routed_experts.unwrap_or(0) == 0 {
+                return Err(ModelError::ConfigError(
+                    "missing n_routed_experts in config.json".into(),
+                ));
+            }
+            if self.num_experts_per_tok.is_none() {
+                return Err(ModelError::ConfigError(
+                    "missing num_experts_per_tok in config.json".into(),
+                ));
+            }
         }
 
         // DeepSeek V2/V3 / Kimi K2 — wire MLA dims and DeepSeek-style MoE.
@@ -800,6 +854,75 @@ impl HfConfig {
                 config.mlp_only_layers = self.mlp_only_layers.clone().unwrap_or_default();
                 config.decoder_sparse_step = self.decoder_sparse_step.unwrap_or(1);
             }
+        }
+
+        // GLM-5.2 DSA "lightning indexer" — layered on top of the
+        // DeepSeek-V3.2-shaped MLA + MoE base filled above.
+        if matches!(architecture, Architecture::GlmMoeDsa) {
+            let index_n_heads = self.index_n_heads.ok_or_else(|| {
+                ModelError::ConfigError("missing index_n_heads in config.json".into())
+            })?;
+            let index_head_dim = self.index_head_dim.ok_or_else(|| {
+                ModelError::ConfigError("missing index_head_dim in config.json".into())
+            })?;
+            let index_topk = self.index_topk.ok_or_else(|| {
+                ModelError::ConfigError("missing index_topk in config.json".into())
+            })?;
+            let index_topk_freq = self.index_topk_freq.unwrap_or(1).max(1);
+            let index_skip_topk_offset = self.index_skip_topk_offset.unwrap_or(0);
+            let rope_interleave = self.indexer_rope_interleave.unwrap_or(true);
+
+            // Bound num_layers before allocating layer_types below — an
+            // untrusted config.json could otherwise request an
+            // arbitrarily large `Vec<IndexerType>` allocation (CWE-789).
+            const MAX_GLM_DSA_LAYERS: usize = 1024;
+            if config.num_layers > MAX_GLM_DSA_LAYERS {
+                return Err(ModelError::ConfigError(format!(
+                    "num_hidden_layers {} exceeds supported maximum {MAX_GLM_DSA_LAYERS}",
+                    config.num_layers
+                )));
+            }
+
+            // Per-layer indexer variant: advisory-only HF metadata. When the
+            // config.json ships an explicit `indexer_types` array, parse and
+            // validate it; otherwise `None` — we do not guess a sharing
+            // schedule. Every layer computes and applies its own indexer
+            // regardless of this value (confirmed against a real GLM-5.2
+            // GGUF: every layer carries a complete `blk.N.indexer.*` tensor
+            // set and the GGUF has no sharing-schedule metadata at all).
+            let layer_types: Option<Vec<IndexerType>> = if let Some(types) = &self.indexer_types {
+                if types.len() != config.num_layers {
+                    return Err(ModelError::ConfigError(format!(
+                        "indexer_types length ({}) does not match num_hidden_layers ({})",
+                        types.len(),
+                        config.num_layers
+                    )));
+                }
+                Some(
+                    types
+                        .iter()
+                        .map(|t| match t.as_str() {
+                            "shared" => Ok(IndexerType::Shared),
+                            "full" => Ok(IndexerType::Full),
+                            other => Err(ModelError::ConfigError(format!(
+                                "unknown indexer_types value {other:?} (expected \"full\" or \"shared\")"
+                            ))),
+                        })
+                        .collect::<ModelResult<Vec<_>>>()?,
+                )
+            } else {
+                None
+            };
+
+            config.dsa = Some(DsaConfig {
+                index_n_heads,
+                index_head_dim,
+                index_topk,
+                index_topk_freq,
+                index_skip_topk_offset,
+                rope_interleave,
+                layer_types,
+            });
         }
 
         // Hunyuan-v1-MoE: softmax-gated MoE, no bias, no expert grouping.
@@ -1667,5 +1790,279 @@ mod tests {
         assert_eq!(config.n_shared_experts, Some(2));
         assert_eq!(config.routed_scaling_factor, Some(1.5));
         assert_eq!(config.norm_topk_prob, Some(false));
+    }
+
+    /// GLM-5.2 (`GlmMoeDsaForCausalLM`, model_type `glm_moe_dsa`) is
+    /// DeepSeek-V3.2-shaped: its config maps 1:1 onto the existing
+    /// `MlaConfig` + `DeepSeekMoeConfig`, plus a `DsaConfig` "lightning
+    /// indexer". Real config.json values (trimmed to a small
+    /// `num_hidden_layers` isn't done here — kept at the real 78 layers).
+    /// This JSON omits `indexer_types`, so `layer_types` must be `None` —
+    /// we no longer synthesize a full/shared schedule from
+    /// skip-offset/freq.
+    #[test]
+    fn test_glm52_dsa_config() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "hidden_size": 6144,
+            "num_hidden_layers": 78,
+            "vocab_size": 154880,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 1048576,
+            "q_lora_rank": 2048,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "rope_interleave": true,
+            "n_routed_experts": 256,
+            "num_experts_per_tok": 8,
+            "n_shared_experts": 1,
+            "moe_intermediate_size": 2048,
+            "intermediate_size": 12288,
+            "first_k_dense_replace": 3,
+            "moe_layer_freq": 1,
+            "scoring_func": "sigmoid",
+            "topk_method": "noaux_tc",
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 2.5,
+            "n_group": 1,
+            "topk_group": 1,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "index_topk_freq": 4,
+            "index_skip_topk_offset": 3,
+            "indexer_rope_interleave": true
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(hf.architecture(), Architecture::GlmMoeDsa);
+        assert!(hf.architecture().uses_mla());
+
+        let c = hf.to_model_config().unwrap();
+
+        // MLA dims.
+        assert_eq!(c.mla.q_lora_rank, Some(2048));
+        assert_eq!(c.mla.kv_lora_rank, 512);
+        assert_eq!(c.mla.qk_nope_head_dim, 192);
+        assert_eq!(c.mla.qk_rope_head_dim, 64);
+        assert_eq!(c.mla.v_head_dim, 256);
+
+        // DeepSeek-style MoE.
+        assert_eq!(c.num_experts, 256);
+        assert_eq!(c.num_experts_per_token, 8);
+        assert_eq!(c.deepseek_moe.n_shared_experts, 1);
+        assert_eq!(c.deepseek_moe.first_k_dense_replace, 3);
+        assert_eq!(c.deepseek_moe.scoring_func, ScoringFunc::Sigmoid);
+        assert_eq!(c.deepseek_moe.topk_method, TopkMethod::NoauxTc);
+        assert!(c.deepseek_moe.norm_topk_prob);
+        assert!((c.deepseek_moe.routed_scaling_factor - 2.5).abs() < 1e-6);
+
+        // DSA "lightning indexer".
+        let dsa = c
+            .dsa
+            .as_ref()
+            .expect("dsa config must be populated for GLM-5.2");
+        assert_eq!(dsa.index_n_heads, 32);
+        assert_eq!(dsa.index_head_dim, 128);
+        assert_eq!(dsa.index_topk, 2048);
+        assert_eq!(dsa.index_topk_freq, 4);
+        assert_eq!(dsa.index_skip_topk_offset, 3);
+        assert!(dsa.rope_interleave);
+        assert!(
+            dsa.layer_types.is_none(),
+            "no indexer_types in config.json; layer_types must be None, not a synthesized schedule"
+        );
+    }
+
+    /// GLM-5.2 with an explicit `indexer_types` array must use it verbatim
+    /// (as `Some(...)`), not synthesize from skip-offset/freq.
+    #[test]
+    fn test_glm52_dsa_config_explicit_indexer_types() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "indexer_types": ["full", "shared", "full"]
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let c = hf.to_model_config().unwrap();
+        let dsa = c.dsa.as_ref().unwrap();
+        use crate::model::IndexerType::{Full, Shared};
+        assert_eq!(dsa.layer_types, Some(vec![Full, Shared, Full]));
+    }
+
+    /// GLM-5.2 with an explicit `indexer_types` array whose length doesn't
+    /// match `num_hidden_layers` must hard-error rather than silently
+    /// producing a wrong-length `layer_types` that misindexes per-layer.
+    #[test]
+    fn test_glm52_dsa_config_indexer_types_length_mismatch_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "indexer_types": ["full", "shared"]
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("indexer_types"),
+            "error must mention indexer_types, got: {err}"
+        );
+    }
+
+    /// GLM-5.2 config missing the load-bearing MoE keys must hard-error
+    /// rather than silently falling back to a dense model.
+    #[test]
+    fn test_glm52_dsa_config_missing_moe_keys_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(err.to_string().contains("missing n_routed_experts"));
+    }
+
+    /// GLM-5.2 config with `n_routed_experts` present but
+    /// `num_experts_per_tok` omitted must hard-error rather than silently
+    /// defaulting the MoE top-k.
+    #[test]
+    fn test_glm52_dsa_config_missing_num_experts_per_tok_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("num_experts_per_tok"),
+            "error must mention num_experts_per_tok, got: {err}"
+        );
+    }
+
+    /// GLM-5.2 config missing `index_n_heads` (the DSA lightning indexer's
+    /// head count) must hard-error rather than silently defaulting it.
+    #[test]
+    fn test_glm52_dsa_config_missing_index_n_heads_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_head_dim": 128,
+            "index_topk": 2048
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("index_n_heads"),
+            "error must mention index_n_heads, got: {err}"
+        );
+    }
+
+    /// GLM-5.2 config with an explicit `indexer_types` entry that is
+    /// neither "full" nor "shared" must hard-error rather than silently
+    /// coercing the typo/unknown value to `Full` (Fix 2).
+    #[test]
+    fn test_glm52_dsa_config_unknown_indexer_type_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "indexer_types": ["full", "dense", "full"]
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("unknown indexer_types"),
+            "error must mention unknown indexer_types, got: {err}"
+        );
+    }
+
+    /// GLM-5.2 config with an absurdly large `num_hidden_layers` must
+    /// hard-error before the `layer_types` allocation rather than attempting
+    /// a huge `Vec<IndexerType>` allocation (Fix 1, CWE-789).
+    #[test]
+    fn test_glm52_dsa_config_num_hidden_layers_bound_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 5000,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds supported maximum"),
+            "error must mention exceeds supported maximum, got: {err}"
+        );
     }
 }

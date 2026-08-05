@@ -104,7 +104,9 @@ pub enum Architecture {
     ChatGLM,
     GLM4,
     GLM4Moe,
-    GlmDsa,
+    /// GLM-5.2 — GLM4Moe backbone + DeepSeek-style sparse attention (DSA)
+    /// with MLA (Q/KV LoRA decomposition, split nope/rope head dims).
+    GlmMoeDsa,
     BitNet,
     T5,
     T5Encoder,
@@ -251,7 +253,8 @@ impl Architecture {
             "chatglm" => Self::ChatGLM,
             "glm4" => Self::GLM4,
             "glm4moe" => Self::GLM4Moe,
-            "glm-dsa" => Self::GlmDsa,
+            "glm-dsa" => Self::GlmMoeDsa,
+            "glm_moe_dsa" | "glmmoedsaforcausallm" => Self::GlmMoeDsa,
             "bitnet" => Self::BitNet,
             "t5" => Self::T5,
             "t5encoder" => Self::T5Encoder,
@@ -393,7 +396,7 @@ impl Architecture {
             Self::ChatGLM => "chatglm",
             Self::GLM4 => "glm4",
             Self::GLM4Moe => "glm4moe",
-            Self::GlmDsa => "glm-dsa",
+            Self::GlmMoeDsa => "glm_moe_dsa",
             Self::BitNet => "bitnet",
             Self::T5 => "t5",
             Self::T5Encoder => "t5encoder",
@@ -462,7 +465,7 @@ impl Architecture {
     pub fn uses_mla(&self) -> bool {
         matches!(
             self,
-            Self::DeepSeek | Self::DeepSeekV2 | Self::DeepSeekV3 | Self::KimiK2
+            Self::DeepSeek | Self::DeepSeekV2 | Self::DeepSeekV3 | Self::KimiK2 | Self::GlmMoeDsa
         )
     }
 
@@ -788,5 +791,19 @@ mod tests {
         assert!(Architecture::Hy3.uses_qk_norm());
         assert_eq!(Architecture::from_gguf_str("hy3"), Architecture::Hy3);
         assert_eq!(Architecture::Hy3.as_str(), "hy3");
+    }
+
+    #[test]
+    fn glm_moe_dsa_detected_and_joins_mla_family() {
+        assert_eq!(
+            Architecture::from_gguf_str("glm_moe_dsa"),
+            Architecture::GlmMoeDsa
+        );
+        assert_eq!(
+            Architecture::from_gguf_str("GlmMoeDsaForCausalLM"),
+            Architecture::GlmMoeDsa
+        );
+        assert_eq!(Architecture::GlmMoeDsa.as_str(), "glm_moe_dsa");
+        assert!(Architecture::GlmMoeDsa.uses_mla());
     }
 }

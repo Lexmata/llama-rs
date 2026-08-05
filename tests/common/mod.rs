@@ -346,17 +346,34 @@ fn write_mixed_safetensors(path: &std::path::Path, entries: &[StEntry]) {
 /// else (embeddings, norms, router, per-expert projections) is identical in
 /// shape/seed pattern between the DeepSeek-MLA and Qwen3-direct fixtures.
 enum AttnBlock {
-    /// DeepSeek-style MLA: fused q_proj, compressed kv_a (+ its layernorm),
-    /// decompressed kv_b, output projection. No qk-norm.
+    /// DeepSeek-style MLA: fused (or Q-LoRA-compressed) Q, compressed kv_a
+    /// (+ its layernorm), decompressed kv_b, output projection. No qk-norm.
     Mla {
+        /// `Some(rank)` emits GLM/DeepSeek-V3-style Q-LoRA (`q_a_proj` +
+        /// `q_a_layernorm` + `q_b_proj`) instead of a direct `q_proj`.
+        /// `None` (existing DeepSeek-V2-Lite fixture convention) keeps the
+        /// direct, non-LoRA `q_proj`.
+        q_lora: Option<usize>,
         kv_lora: usize,
         qk_nope: usize,
         qk_rope: usize,
         v_head: usize,
+        /// `Some(dims)` additionally emits the five per-layer DSA "lightning
+        /// indexer" tensors (`self_attn.indexer.*`, GLM-5.2 only). `None`
+        /// (every pre-existing MLA fixture) emits none.
+        indexer: Option<IndexerDims>,
     },
     /// Qwen3-style direct attention: separate q/k/v/o projections plus
     /// per-head qk-norm.
     Direct { head_dim: usize },
+}
+
+/// Shape parameters for the DSA "lightning indexer" tensors emitted by
+/// `push_attn_entries`'s `AttnBlock::Mla { indexer: Some(..), .. }` arm.
+#[derive(Clone, Copy)]
+pub struct IndexerDims {
+    pub n_heads: usize,
+    pub head_dim: usize,
 }
 
 /// Appends one layer's attention-block tensor entries, matching
@@ -372,27 +389,59 @@ fn push_attn_entries(
 ) {
     match attn {
         AttnBlock::Mla {
+            q_lora,
             kv_lora,
             qk_nope,
             qk_rope,
             v_head,
+            indexer,
         } => {
-            let (kv_lora, qk_nope, qk_rope, v_head) = (*kv_lora, *qk_nope, *qk_rope, *v_head);
+            let (q_lora, kv_lora, qk_nope, qk_rope, v_head) =
+                (*q_lora, *kv_lora, *qk_nope, *qk_rope, *v_head);
             let qk_head_dim = qk_nope + qk_rope;
 
-            // Direct (non-LoRA) Q projection: HF [out, in] = [heads*qk_head_dim, hidden].
-            entries.push((
-                format!("{p}.self_attn.q_proj.weight"),
-                vec![n_heads * qk_head_dim, hidden],
-                "F32",
-                st_f32_bytes(&st_gen_vals(n_heads * qk_head_dim * hidden, seed + 1)),
-            ));
+            let kv_seed = match q_lora {
+                Some(q_lora) => {
+                    // Q-LoRA (GLM/DeepSeek-V3 style): compressed Q latent +
+                    // its layernorm + decompressed Q-B projection.
+                    entries.push((
+                        format!("{p}.self_attn.q_a_proj.weight"),
+                        vec![q_lora, hidden],
+                        "F32",
+                        st_f32_bytes(&st_gen_vals(q_lora * hidden, seed + 1)),
+                    ));
+                    entries.push((
+                        format!("{p}.self_attn.q_a_layernorm.weight"),
+                        vec![q_lora],
+                        "F32",
+                        st_f32_bytes(&vec![1.0f32; q_lora]),
+                    ));
+                    entries.push((
+                        format!("{p}.self_attn.q_b_proj.weight"),
+                        vec![n_heads * qk_head_dim, q_lora],
+                        "F32",
+                        st_f32_bytes(&st_gen_vals(n_heads * qk_head_dim * q_lora, seed + 2)),
+                    ));
+                    seed + 2
+                }
+                None => {
+                    // Direct (non-LoRA) Q projection: HF [out, in] = [heads*qk_head_dim, hidden].
+                    entries.push((
+                        format!("{p}.self_attn.q_proj.weight"),
+                        vec![n_heads * qk_head_dim, hidden],
+                        "F32",
+                        st_f32_bytes(&st_gen_vals(n_heads * qk_head_dim * hidden, seed + 1)),
+                    ));
+                    seed + 1
+                }
+            };
+
             // KV-A (compressed latent + rope) projection: [out, in] = [lora+qk_rope, hidden].
             entries.push((
                 format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
                 vec![kv_lora + qk_rope, hidden],
                 "F32",
-                st_f32_bytes(&st_gen_vals((kv_lora + qk_rope) * hidden, seed + 2)),
+                st_f32_bytes(&st_gen_vals((kv_lora + qk_rope) * hidden, kv_seed + 1)),
             ));
             entries.push((
                 format!("{p}.self_attn.kv_a_layernorm.weight"),
@@ -407,7 +456,7 @@ fn push_attn_entries(
                 "F32",
                 st_f32_bytes(&st_gen_vals(
                     n_heads * (qk_nope + v_head) * kv_lora,
-                    seed + 3,
+                    kv_seed + 2,
                 )),
             ));
             // Output projection: [out, in] = [hidden, heads*v_head].
@@ -415,8 +464,49 @@ fn push_attn_entries(
                 format!("{p}.self_attn.o_proj.weight"),
                 vec![hidden, n_heads * v_head],
                 "F32",
-                st_f32_bytes(&st_gen_vals(hidden * n_heads * v_head, seed + 4)),
+                st_f32_bytes(&st_gen_vals(hidden * n_heads * v_head, kv_seed + 3)),
             ));
+
+            // DSA "lightning indexer" (GLM-5.2 only): five per-layer tensors,
+            // HF [out, in] convention (transposed to internal [in, out] by
+            // the SafeTensors loader like every other 2D weight here).
+            // Requires the Q-LoRA path (`indexer.wq_b` maps from
+            // `q_lora_rank`), matching the real checkpoint.
+            if let Some(idx) = indexer {
+                let q_lora = q_lora
+                    .expect("DSA indexer fixture entries require Q-LoRA (q_lora: Some(rank))");
+                let idx_seed = kv_seed + 4;
+                entries.push((
+                    format!("{p}.self_attn.indexer.wq_b.weight"),
+                    vec![idx.n_heads * idx.head_dim, q_lora],
+                    "F32",
+                    st_f32_bytes(&st_gen_vals(idx.n_heads * idx.head_dim * q_lora, idx_seed)),
+                ));
+                entries.push((
+                    format!("{p}.self_attn.indexer.wk.weight"),
+                    vec![idx.head_dim, hidden],
+                    "F32",
+                    st_f32_bytes(&st_gen_vals(idx.head_dim * hidden, idx_seed + 1)),
+                ));
+                entries.push((
+                    format!("{p}.self_attn.indexer.k_norm.weight"),
+                    vec![idx.head_dim],
+                    "F32",
+                    st_f32_bytes(&vec![1.0f32; idx.head_dim]),
+                ));
+                entries.push((
+                    format!("{p}.self_attn.indexer.k_norm.bias"),
+                    vec![idx.head_dim],
+                    "F32",
+                    st_f32_bytes(&vec![0.0f32; idx.head_dim]),
+                ));
+                entries.push((
+                    format!("{p}.self_attn.indexer.weights_proj.weight"),
+                    vec![idx.n_heads, hidden],
+                    "F32",
+                    st_f32_bytes(&st_gen_vals(idx.n_heads * hidden, idx_seed + 2)),
+                ));
+            }
         }
         AttnBlock::Direct { head_dim } => {
             let head_dim = *head_dim;
@@ -480,6 +570,29 @@ pub struct MoeFixtureDims {
     /// no router/experts) instead of the usual MoE router+experts block.
     /// Empty for the plain (non-dense) fixtures.
     pub dense_layers: Vec<usize>,
+    /// `Some(size)` overrides the dense-layer FFN intermediate size (GLM's
+    /// dense layer 0 uses a different width than its MoE layers). `None`
+    /// (every pre-existing fixture) keeps the original `hidden * 2` default.
+    pub dense_intermediate: Option<usize>,
+    /// Number of shared experts fused into one
+    /// `mlp.shared_experts.{gate,up,down}_proj` tensor block sized
+    /// `n_shared_experts * expert_ffn`. `0` (default, every pre-existing
+    /// fixture) emits no shared-experts block.
+    pub n_shared_experts: usize,
+    /// Whether to emit a zero-initialized `mlp.gate.e_score_correction_bias`
+    /// tensor (GLM/DeepSeek-V3 aux-loss-free routing bias). `false` by
+    /// default.
+    pub score_correction_bias: bool,
+    /// Per-expert projection dtype: `true` emits F32 (GLM fixture), `false`
+    /// (default, every pre-existing fixture) keeps the original BF16.
+    pub experts_f32: bool,
+    /// `Some(col)` biases `lm_head.weight` so column `col` dominates every
+    /// row (`+= 5.0 + row * 0.01`), making greedy-argmax decode
+    /// deterministic under any f32 reduction order — needed by fixtures
+    /// that decode through `Engine::generate` (GLM's `Engine::load` e2e
+    /// test). `None` (every pre-existing fixture) leaves `lm_head` as
+    /// plain `st_gen_vals` output.
+    pub lm_head_dominant_col: Option<usize>,
 }
 
 /// Shared body of `write_tiny_moe_safetensors` (DeepSeek-MLA),
@@ -505,6 +618,11 @@ fn write_moe_safetensors_common(
         num_experts,
         expert_ffn,
         dense_layers,
+        dense_intermediate,
+        n_shared_experts,
+        score_correction_bias,
+        experts_f32,
+        lm_head_dominant_col,
     } = dims;
     std::fs::write(
         dir_path.join("config.json"),
@@ -526,16 +644,29 @@ fn write_moe_safetensors_common(
         "F32",
         st_f32_bytes(&vec![1.0f32; hidden]),
     ));
-    entries.push((
-        "lm_head.weight".into(),
-        vec![vocab, hidden],
-        "F32",
-        st_f32_bytes(&st_gen_vals(vocab * hidden, 2)),
-    ));
+    {
+        // Dominant column (when requested): avoids tied-logit argmax
+        // nondeterminism that plain small-magnitude weights caused in a
+        // phase-5 test — see `lm_head_dominant_col`'s doc comment.
+        let mut lm_head = st_gen_vals(vocab * hidden, 2);
+        if let Some(col) = lm_head_dominant_col {
+            for row in 0..vocab {
+                lm_head[row * hidden + col] += 5.0 + row as f32 * 0.01;
+            }
+        }
+        entries.push((
+            "lm_head.weight".into(),
+            vec![vocab, hidden],
+            "F32",
+            st_f32_bytes(&lm_head),
+        ));
+    }
 
     // Dense-layer FFN intermediate size, matching this module's convention
-    // of `intermediate_size: hidden * 2` in every fixture's config.json.
-    let dense_intermediate = hidden * 2;
+    // of `intermediate_size: hidden * 2` in every fixture's config.json,
+    // unless the caller overrides it (GLM's dense layer uses a different
+    // width than its MoE layers).
+    let dense_intermediate = dense_intermediate.unwrap_or(hidden * 2);
 
     for l in 0..n_layers {
         let seed = 100 * (l as u32 + 1);
@@ -587,29 +718,88 @@ fn write_moe_safetensors_common(
             st_f32_bytes(&st_gen_vals(num_experts * hidden, seed + 5)),
         ));
 
-        // Per-expert projections, BF16, distinct per-expert values (phase-1
+        // GLM/DeepSeek-V3 aux-loss-free routing bias: zero-initialized so it
+        // doesn't perturb which experts route to (only present, not zeroed
+        // out by a real checkpoint, but a fixture only needs it to exist).
+        if score_correction_bias {
+            entries.push((
+                format!("{p}.mlp.gate.e_score_correction_bias"),
+                vec![num_experts],
+                "F32",
+                st_f32_bytes(&vec![0.0f32; num_experts]),
+            ));
+        }
+
+        // Shared-experts block: one fused tensor per projection sized
+        // `n_shared_experts * expert_ffn`, matching HF's convention of fusing
+        // all shared experts into a single wider projection.
+        if n_shared_experts > 0 {
+            let shared_ffn = n_shared_experts * expert_ffn;
+            entries.push((
+                format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                vec![shared_ffn, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(shared_ffn * hidden, seed + 6)),
+            ));
+            entries.push((
+                format!("{p}.mlp.shared_experts.up_proj.weight"),
+                vec![shared_ffn, hidden],
+                "F32",
+                st_f32_bytes(&st_gen_vals(shared_ffn * hidden, seed + 7)),
+            ));
+            entries.push((
+                format!("{p}.mlp.shared_experts.down_proj.weight"),
+                vec![hidden, shared_ffn],
+                "F32",
+                st_f32_bytes(&st_gen_vals(hidden * shared_ffn, seed + 8)),
+            ));
+        }
+
+        // Per-expert projections, distinct per-expert values (phase-1
         // fixture convention: seed the small-magnitude generator with
         // `e * 1000` so experts are distinguishable without blowing up the
-        // forward pass with raw weight magnitudes of that size).
+        // forward pass with raw weight magnitudes of that size). BF16 by
+        // default (existing DeepSeek-V2-Lite/Qwen3-MoE convention); F32 when
+        // `experts_f32` (GLM fixture).
         for e in 0..num_experts {
             let expert_seed = seed + 10 + (e as u32) * 1000;
+            let (gate_vals, up_vals, down_vals) = (
+                st_gen_vals(expert_ffn * hidden, expert_seed),
+                st_gen_vals(expert_ffn * hidden, expert_seed + 1),
+                st_gen_vals(hidden * expert_ffn, expert_seed + 2),
+            );
+            let (dtype, gate_bytes, up_bytes, down_bytes) = if experts_f32 {
+                (
+                    "F32",
+                    st_f32_bytes(&gate_vals),
+                    st_f32_bytes(&up_vals),
+                    st_f32_bytes(&down_vals),
+                )
+            } else {
+                (
+                    "BF16",
+                    st_bf16_bytes(&gate_vals),
+                    st_bf16_bytes(&up_vals),
+                    st_bf16_bytes(&down_vals),
+                )
+            };
             entries.push((
                 format!("{p}.mlp.experts.{e}.gate_proj.weight"),
                 vec![expert_ffn, hidden],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(expert_ffn * hidden, expert_seed)),
+                dtype,
+                gate_bytes,
             ));
             entries.push((
                 format!("{p}.mlp.experts.{e}.up_proj.weight"),
                 vec![expert_ffn, hidden],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(expert_ffn * hidden, expert_seed + 1)),
+                dtype,
+                up_bytes,
             ));
             entries.push((
                 format!("{p}.mlp.experts.{e}.down_proj.weight"),
                 vec![hidden, expert_ffn],
-                "BF16",
-                st_bf16_bytes(&st_gen_vals(hidden * expert_ffn, expert_seed + 2)),
+                dtype,
+                down_bytes,
             ));
         }
     }
@@ -663,12 +853,19 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             num_experts: ST_NUM_EXPERTS,
             expert_ffn: ST_EXPERT_FFN,
             dense_layers: Vec::new(),
+            dense_intermediate: None,
+            n_shared_experts: 0,
+            score_correction_bias: false,
+            experts_f32: false,
+            lm_head_dominant_col: None,
         },
         AttnBlock::Mla {
+            q_lora: None,
             kv_lora: ST_KV_LORA,
             qk_nope: ST_QK_NOPE,
             qk_rope: ST_QK_ROPE,
             v_head: ST_V_HEAD,
+            indexer: None,
         },
     );
     let path = dir.path().to_path_buf();
@@ -913,6 +1110,11 @@ pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::Path
             num_experts: QW_NUM_EXPERTS,
             expert_ffn: QW_EXPERT_FFN,
             dense_layers: Vec::new(),
+            dense_intermediate: None,
+            n_shared_experts: 0,
+            score_correction_bias: false,
+            experts_f32: false,
+            lm_head_dominant_col: None,
         },
         AttnBlock::Direct {
             head_dim: QW_HEAD_DIM,
@@ -973,11 +1175,306 @@ pub fn write_tiny_qwen3_moe_safetensors_dense_layer0() -> (tempfile::TempDir, st
             num_experts: QW_NUM_EXPERTS,
             expert_ffn: QW_EXPERT_FFN,
             dense_layers: vec![0],
+            dense_intermediate: None,
+            n_shared_experts: 0,
+            score_correction_bias: false,
+            experts_f32: false,
+            lm_head_dominant_col: None,
         },
         AttnBlock::Direct {
             head_dim: QW_HEAD_DIM,
         },
     );
     let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+// ---------------------------------------------------------------------
+// GLM-5.2 (`GlmMoeDsaForCausalLM`) SafeTensors oracle fixture.
+//
+// GLM-5.2 is DeepSeek-V3-shaped: Q-LoRA + compressed-KV MLA attention, plus
+// DeepSeek-V3-style aux-loss-free routing (`e_score_correction_bias`) and a
+// fused shared-experts block, on top of the same routed-expert tensor
+// layout every other fixture in this module already uses. It only needs
+// three additions over the shared helper: the shared-experts block +
+// `e_score_correction_bias`, F32 (not BF16) per-expert projections, and the
+// `lm_head` dominant-column trick (needed because this fixture is decoded
+// through `Engine::generate`, not just loaded).
+// ---------------------------------------------------------------------
+
+const GLM_HIDDEN: usize = 32;
+const GLM_N_LAYERS: usize = 4;
+const GLM_N_HEADS: usize = 2;
+const GLM_VOCAB: usize = 12;
+const GLM_Q_LORA: usize = 16;
+const GLM_KV_LORA: usize = 16;
+const GLM_QK_NOPE: usize = 8;
+const GLM_QK_ROPE: usize = 8;
+const GLM_V_HEAD: usize = 16;
+const GLM_N_ROUTED_EXPERTS: usize = 8;
+const GLM_TOP_K: usize = 2;
+const GLM_N_SHARED_EXPERTS: usize = 1;
+const GLM_MOE_FFN: usize = 16;
+const GLM_DENSE_FFN: usize = 24;
+const GLM_FIRST_K_DENSE: usize = 1;
+const GLM_INDEX_N_HEADS: usize = 4;
+const GLM_INDEX_HEAD_DIM: usize = 8;
+
+/// Writes a tiny synthetic GLM-5.2 (`glm_moe_dsa`)-shaped SafeTensors
+/// checkpoint: 4 layers (1 dense + 3 MoE), hidden=32, 2 heads, Q-LoRA
+/// (rank 16) + compressed-KV MLA (kv_lora=16, qk_nope=8, qk_rope=8,
+/// v_head=16), 8 routed experts (top-2) + 1 shared expert, aux-loss-free
+/// routing bias, F32 per-expert projections, plus the five per-layer DSA
+/// "lightning indexer" tensors (`self_attn.indexer.*`, 4 indexer heads x
+/// 8-dim). `index_topk` is a parameter (not a fixed constant) so tests can
+/// force sparsity by passing a small value against a longer prompt, or pass
+/// something >= the prompt length to force the dense-equivalence bypass.
+///
+/// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
+/// the model directory path. Callers that go through `Engine::load` (which
+/// requires a tokenizer for the SafeTensors path) still need to write a
+/// `tokenizer.json` into the returned directory themselves.
+pub fn write_tiny_glm_safetensors(index_topk: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "glm_moe_dsa",
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "hidden_size": GLM_HIDDEN,
+        "num_hidden_layers": GLM_N_LAYERS,
+        "num_attention_heads": GLM_N_HEADS,
+        "num_key_value_heads": GLM_N_HEADS,
+        "q_lora_rank": GLM_Q_LORA,
+        "kv_lora_rank": GLM_KV_LORA,
+        "qk_nope_head_dim": GLM_QK_NOPE,
+        "qk_rope_head_dim": GLM_QK_ROPE,
+        "v_head_dim": GLM_V_HEAD,
+        "head_dim": GLM_QK_NOPE + GLM_QK_ROPE,
+        "n_routed_experts": GLM_N_ROUTED_EXPERTS,
+        "num_experts_per_tok": GLM_TOP_K,
+        "n_shared_experts": GLM_N_SHARED_EXPERTS,
+        "moe_intermediate_size": GLM_MOE_FFN,
+        "intermediate_size": GLM_DENSE_FFN,
+        "first_k_dense_replace": GLM_FIRST_K_DENSE,
+        "moe_layer_freq": 1,
+        "scoring_func": "sigmoid",
+        "topk_method": "noaux_tc",
+        "norm_topk_prob": true,
+        "routed_scaling_factor": 2.5,
+        "n_group": 1,
+        "topk_group": 1,
+        "rms_norm_eps": 1e-5,
+        "vocab_size": GLM_VOCAB,
+        "max_position_embeddings": 128,
+        "rope_interleave": true,
+        "index_n_heads": GLM_INDEX_N_HEADS,
+        "index_head_dim": GLM_INDEX_HEAD_DIM,
+        "index_topk": index_topk,
+        "index_topk_freq": 4,
+        "index_skip_topk_offset": 1,
+    });
+
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        MoeFixtureDims {
+            vocab: GLM_VOCAB,
+            hidden: GLM_HIDDEN,
+            n_layers: GLM_N_LAYERS,
+            n_heads: GLM_N_HEADS,
+            num_experts: GLM_N_ROUTED_EXPERTS,
+            expert_ffn: GLM_MOE_FFN,
+            dense_layers: (0..GLM_FIRST_K_DENSE).collect(),
+            dense_intermediate: Some(GLM_DENSE_FFN),
+            n_shared_experts: GLM_N_SHARED_EXPERTS,
+            score_correction_bias: true,
+            experts_f32: true,
+            lm_head_dominant_col: Some(3),
+        },
+        AttnBlock::Mla {
+            q_lora: Some(GLM_Q_LORA),
+            kv_lora: GLM_KV_LORA,
+            qk_nope: GLM_QK_NOPE,
+            qk_rope: GLM_QK_ROPE,
+            v_head: GLM_V_HEAD,
+            indexer: Some(IndexerDims {
+                n_heads: GLM_INDEX_N_HEADS,
+                head_dim: GLM_INDEX_HEAD_DIM,
+            }),
+        },
+    );
+
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+// ---------------------------------------------------------------------
+// GLM-5.2 GGUF `glm-dsa` metadata fixture.
+//
+// `tests/glm_gguf_load.rs`'s real-checkpoint tests are gated on an ~800GB
+// GGUF that only exists on one host, so on any other host (including CI)
+// the `glm-dsa.*` GGUF key STRINGS this loader reads
+// (`src/model/loader.rs`'s `parse_config`) are never exercised — a typo'd
+// key name would silently fall back to its default and only surface once
+// someone runs the real model. This synthetic fixture pins those key
+// strings without the checkpoint: `ModelLoader::load` only needs
+// `GgufFile::open` + the metadata -> `ModelConfig` mapping to succeed, not
+// a full tensor set, so no `blk.N.*` tensors are written at all — the
+// lightest path that still round-trips the real key names.
+// ---------------------------------------------------------------------
+
+/// Real GLM-5.2 indexer dims (pinned by inspecting unsloth/GLM-5.2-GGUF),
+/// deliberately kept exact even though every other dim in this fixture is
+/// tiny, so the test asserts the real numbers, not placeholders.
+pub const GLM_DSA_INDEX_N_HEADS: u32 = 32;
+pub const GLM_DSA_INDEX_HEAD_DIM: u32 = 128;
+pub const GLM_DSA_INDEX_TOPK: u32 = 2048;
+
+/// `block_count` for the synthetic fixture; combined with
+/// `GLM_DSA_NEXTN_PREDICT_LAYERS` the expected `num_layers` is
+/// `GLM_DSA_BLOCK_COUNT - GLM_DSA_NEXTN_PREDICT_LAYERS` (3).
+pub const GLM_DSA_BLOCK_COUNT: u32 = 4;
+pub const GLM_DSA_NEXTN_PREDICT_LAYERS: u32 = 1;
+
+/// Writes a minimal synthetic `glm-dsa` GGUF: metadata only, no tensors.
+/// Covers every key `ModelLoader::parse_config`'s glm-dsa path reads
+/// (`src/model/loader.rs`), namespaced under the real GGUF arch string
+/// `"glm-dsa"` (not `as_str()`'s HF-style `"glm_moe_dsa"` model_type) —
+/// including the three DSA-specific `attention.indexer.*` keys, set to the
+/// real pinned values rather than placeholders.
+///
+/// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
+/// the GGUF path.
+pub fn write_tiny_glm_dsa_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("tiny_glm_dsa.gguf");
+
+    let arch = "glm-dsa";
+    const HIDDEN: u32 = 32;
+    const N_HEADS: u32 = 2;
+    const N_EXPERTS: u32 = 4;
+    const TOP_K: u32 = 2;
+
+    let b = GgufBuilder::new()
+        .version(3)
+        .architecture(arch)
+        .metadata(
+            format!("{arch}.embedding_length"),
+            MetadataValue::Uint32(HIDDEN),
+        )
+        .metadata(
+            format!("{arch}.block_count"),
+            MetadataValue::Uint32(GLM_DSA_BLOCK_COUNT),
+        )
+        .metadata(
+            format!("{arch}.nextn_predict_layers"),
+            MetadataValue::Uint32(GLM_DSA_NEXTN_PREDICT_LAYERS),
+        )
+        .metadata(
+            format!("{arch}.attention.head_count"),
+            MetadataValue::Uint32(N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.attention.head_count_kv"),
+            MetadataValue::Uint32(N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.attention.key_length"),
+            MetadataValue::Uint32(HIDDEN / N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.attention.value_length"),
+            MetadataValue::Uint32(HIDDEN / N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.feed_forward_length"),
+            MetadataValue::Uint32(HIDDEN * 2),
+        )
+        .metadata(format!("{arch}.vocab_size"), MetadataValue::Uint32(16))
+        .metadata(
+            format!("{arch}.attention.layer_norm_rms_epsilon"),
+            MetadataValue::Float32(1e-5),
+        )
+        .metadata(
+            format!("{arch}.rope.freq_base"),
+            MetadataValue::Float32(10000.0),
+        )
+        .metadata(
+            format!("{arch}.rope.dimension_count"),
+            MetadataValue::Uint32(8),
+        )
+        // MLA (DeepSeek-V3-shaped) keys the glm-dsa path reuses.
+        .metadata(
+            format!("{arch}.attention.q_lora_rank"),
+            MetadataValue::Uint32(16),
+        )
+        .metadata(
+            format!("{arch}.attention.kv_lora_rank"),
+            MetadataValue::Uint32(16),
+        )
+        .metadata(
+            format!("{arch}.attention.key_length_mla"),
+            MetadataValue::Uint32(16),
+        )
+        .metadata(
+            format!("{arch}.attention.value_length_mla"),
+            MetadataValue::Uint32(16),
+        )
+        // DeepSeek-V3-style MoE gating/expert keys.
+        .metadata(
+            format!("{arch}.expert_count"),
+            MetadataValue::Uint32(N_EXPERTS),
+        )
+        .metadata(
+            format!("{arch}.expert_used_count"),
+            MetadataValue::Uint32(TOP_K),
+        )
+        .metadata(
+            format!("{arch}.expert_shared_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.expert_feed_forward_length"),
+            MetadataValue::Uint32(16),
+        )
+        .metadata(
+            format!("{arch}.leading_dense_block_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.expert_gating_func"),
+            MetadataValue::Uint32(2),
+        )
+        .metadata(
+            format!("{arch}.expert_weights_scale"),
+            MetadataValue::Float32(2.5),
+        )
+        .metadata(
+            format!("{arch}.expert_weights_norm"),
+            MetadataValue::Bool(true),
+        )
+        .metadata(
+            format!("{arch}.expert_group_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.expert_group_used_count"),
+            MetadataValue::Uint32(1),
+        )
+        // DSA "lightning indexer" keys — the whole point of this fixture.
+        .metadata(
+            format!("{arch}.attention.indexer.head_count"),
+            MetadataValue::Uint32(GLM_DSA_INDEX_N_HEADS),
+        )
+        .metadata(
+            format!("{arch}.attention.indexer.key_length"),
+            MetadataValue::Uint32(GLM_DSA_INDEX_HEAD_DIM),
+        )
+        .metadata(
+            format!("{arch}.attention.indexer.top_k"),
+            MetadataValue::Uint32(GLM_DSA_INDEX_TOPK),
+        );
+
+    b.write_to_file(&path).expect("write tiny glm-dsa gguf");
     (dir, path)
 }

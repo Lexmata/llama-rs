@@ -72,16 +72,22 @@ impl GgufFile {
         let mut shard_datas: Vec<Option<GgufData>> = (0..split_count).map(|_| None).collect();
         let mut mmaps: Vec<Option<memmap2::Mmap>> = (0..split_count).map(|_| None).collect();
 
-        for shard_no in 1..=split_count {
-            let idx = (shard_no - 1) as usize;
+        // `split.no` is 0-indexed per the GGUF split convention, while the
+        // shard filename number (`-NNNNN-of-`) is 1-indexed — the first file
+        // `-00001-of-` carries `split.no=0`. So `split_idx` (0-indexed) drives
+        // the metadata slot + `split.no` validation, and `file_no =
+        // split_idx + 1` drives the sibling filename.
+        for split_idx in 0..split_count {
+            let file_no = (split_idx + 1) as u32;
+            let idx = split_idx as usize;
             let (shard_data, shard_mmap, shard_path) = match pending.take() {
-                Some((n, d, m)) if n == shard_no => (d, m, resolved.clone()),
+                Some((n, d, m)) if n == split_idx => (d, m, resolved.clone()),
                 other => {
                     pending = other;
                     let shard_path = split::sibling_shard_path(
                         &dir,
                         &split_name.stem,
-                        shard_no as u32,
+                        file_no,
                         split_count as u32,
                     );
                     let (data, mmap) = Self::open_shard(&shard_path).map_err(|e| {
@@ -101,10 +107,11 @@ impl GgufFile {
             // split set from silently being merged in.
             let self_no = shard_data.get_u16("split.no");
             let self_count = shard_data.get_u16("split.count");
-            if self_no != Some(shard_no) || self_count != Some(split_count) {
+            if self_no != Some(split_idx) || self_count != Some(split_count) {
                 return Err(GgufError::InvalidData(format!(
-                    "{} is expected to be split shard {shard_no} of {split_count} but its own \
-                     metadata reports split.no={self_no:?}, split.count={self_count:?}",
+                    "{} is expected to be split shard {file_no} of {split_count} \
+                     (split.no={split_idx}) but its own metadata reports \
+                     split.no={self_no:?}, split.count={self_count:?}",
                     shard_path.display()
                 )));
             }
@@ -284,8 +291,10 @@ mod tests {
         if no == 1 {
             b = b.metadata("split.tensors.count", MetadataValue::Int32(2));
         }
+        // `split.no` is 0-indexed per the GGUF split convention while `no`
+        // (the filename shard number) is 1-indexed, so emit `no - 1`.
         b = b
-            .metadata("split.no", MetadataValue::Uint16(no as u16))
+            .metadata("split.no", MetadataValue::Uint16((no - 1) as u16))
             .metadata("split.count", MetadataValue::Uint16(count as u16))
             .tensor(TensorToWrite::new(
                 tensor_name,
@@ -400,7 +409,7 @@ mod tests {
         // but with split.count metadata set to 3 (mismatch)
         let mut b = GgufBuilder::new().version(3).architecture("llama");
         b = b
-            .metadata("split.no", MetadataValue::Uint16(1))
+            .metadata("split.no", MetadataValue::Uint16(0))
             .metadata("split.count", MetadataValue::Uint16(3)) // Mismatch: filename says 2, metadata says 3
             .tensor(TensorToWrite::new(
                 "a.weight",
@@ -466,7 +475,7 @@ mod tests {
         let mut b1 = GgufBuilder::new().version(3).architecture("llama");
         b1 = b1
             .metadata("split.tensors.count", MetadataValue::Int32(5))
-            .metadata("split.no", MetadataValue::Uint16(1))
+            .metadata("split.no", MetadataValue::Uint16(0))
             .metadata("split.count", MetadataValue::Uint16(2))
             .tensor(TensorToWrite::new(
                 "a.weight",
@@ -479,7 +488,7 @@ mod tests {
 
         let mut b2 = GgufBuilder::new().version(3).architecture("llama");
         b2 = b2
-            .metadata("split.no", MetadataValue::Uint16(2))
+            .metadata("split.no", MetadataValue::Uint16(1))
             .metadata("split.count", MetadataValue::Uint16(2))
             .tensor(TensorToWrite::new(
                 "b.weight",
@@ -504,7 +513,7 @@ mod tests {
         let mut b1 = GgufBuilder::new().version(3).architecture("llama");
         b1 = b1
             .metadata("split.tensors.count", MetadataValue::Int32(3))
-            .metadata("split.no", MetadataValue::Uint16(1))
+            .metadata("split.no", MetadataValue::Uint16(0))
             .metadata("split.count", MetadataValue::Uint16(3))
             .tensor(TensorToWrite::new(
                 "a.weight",
@@ -533,7 +542,7 @@ mod tests {
 
         let mut b3 = GgufBuilder::new().version(3).architecture("llama");
         b3 = b3
-            .metadata("split.no", MetadataValue::Uint16(3))
+            .metadata("split.no", MetadataValue::Uint16(2))
             .metadata("split.count", MetadataValue::Uint16(3))
             .tensor(TensorToWrite::new(
                 "c.weight",

@@ -18,8 +18,9 @@ use std::sync::Arc;
 use crate::backend::Backend;
 use crate::model::config::ModelConfig;
 use crate::model::deepseek_moe::DeepSeekMoeLayer;
+use crate::model::dsa::{DsaIndexer, DsaScratch, select_topk};
 use crate::model::error::{ModelError, ModelResult};
-use crate::model::layers::{FeedForward, Linear, RMSNorm};
+use crate::model::layers::{FeedForward, LayerNorm, Linear, RMSNorm};
 use crate::model::mla::MlaLayer;
 use crate::model::{Architecture, InferenceContext, Model};
 use crate::tensor::{DType, Tensor};
@@ -43,6 +44,11 @@ pub struct DeepSeekLayer {
     pub mla: MlaLayer,
     pub post_attention_layernorm: RMSNorm,
     pub ffn: DeepSeekFfn,
+    /// DSA "lightning indexer" (GLM-5.2 only). `None` for every plain
+    /// DeepSeek/Kimi-K2 layer (and for any GLM layer whose indexer tensors
+    /// happen to be absent, e.g. an MTP `nextn` block) — dense attention
+    /// (`selection: None`) is used whenever this is `None`.
+    pub dsa: Option<DsaIndexer>,
 }
 
 /// MLA-aware KV cache. One `(K, V)` pair per layer; per-layer
@@ -53,6 +59,16 @@ pub struct MlaKvCache {
     pub v_cache: Vec<Tensor>,
     pub seq_len: usize,
     pub max_seq_len: usize,
+    /// Per-layer DSA indexer key cache (`[max_seq_len, index_head_dim]`),
+    /// `Some` only for layers whose `DeepSeekLayer::dsa` is loaded. This is
+    /// per-sequence state (like `k_cache`/`v_cache`), not per-model, so it
+    /// lives here rather than on `DeepSeekLayer`/`DsaIndexer` themselves.
+    pub dsa_key_cache: Vec<Option<Tensor>>,
+    /// Reusable indexer scratch, shared by every DSA layer (all share the same
+    /// indexer dims). `Some` only for models with a loaded DSA indexer; `None`
+    /// for plain DeepSeek/Kimi. Kept here (per-sequence state) so the indexer
+    /// hot path allocates nothing per token.
+    pub dsa_scratch: Option<DsaScratch>,
 }
 
 impl MlaKvCache {
@@ -74,7 +90,21 @@ impl MlaKvCache {
             v_cache,
             seq_len: 0,
             max_seq_len: max_seq,
+            dsa_key_cache: vec![None; num_layers],
+            dsa_scratch: None,
         }
+    }
+
+    /// Allocate a DSA indexer key cache for `layer_idx`, sized
+    /// `[max_seq_len, index_head_dim]`. Called by
+    /// `DeepSeekModel::create_mla_cache` for every layer whose
+    /// `DeepSeekLayer::dsa` is loaded; a no-op path (this method never runs)
+    /// for plain DeepSeek models, which never populate `dsa`.
+    fn enable_dsa_layer(&mut self, layer_idx: usize, index_head_dim: usize) {
+        self.dsa_key_cache[layer_idx] = Some(Tensor::zeros(
+            vec![self.max_seq_len, index_head_dim],
+            DType::F32,
+        ));
     }
 
     pub fn reset(&mut self) {
@@ -150,6 +180,10 @@ impl MtpHead {
             .forward(&fused_t, &mut x, backend)
             .map_err(ModelError::Backend)?;
 
+        // MTP's speculative draft block never engages DSA (it has its own
+        // private single-layer cache, unrelated to the main stack's
+        // `dsa_key_cache`, and this milestone scopes DSA to the main
+        // autoregressive forward path only).
         forward_deepseek_layer(
             &self.block,
             &mut x,
@@ -159,6 +193,7 @@ impl MtpHead {
             backend,
             hidden_size,
             norm_eps,
+            None,
         )?;
 
         let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -184,6 +219,13 @@ pub struct DeepSeekModel {
     output_norm: RMSNorm,
     lm_head: Linear,
     mtp: Option<MtpHead>,
+    /// DSA top-k selection size, runtime-adjustable via
+    /// [`Self::set_dsa_top_k`]. `None` means dense attention regardless of
+    /// whether any layer carries a loaded `DsaIndexer` (the `--dsa off`
+    /// bypass). Defaults from `config.dsa.index_topk` at construction time —
+    /// `None` for every plain DeepSeek/Kimi-K2 model (whose `config.dsa` is
+    /// always `None`), `Some(index_topk)` for GLM-5.2.
+    dsa_top_k: Option<usize>,
 }
 
 impl std::fmt::Debug for DeepSeekModel {
@@ -235,6 +277,7 @@ impl DeepSeekModel {
                 token_embd_shape, config.vocab_size, config.hidden_size
             )));
         }
+        let dsa_top_k = config.dsa.as_ref().map(|d| d.index_topk);
         Ok(Self {
             config,
             architecture,
@@ -243,7 +286,18 @@ impl DeepSeekModel {
             output_norm,
             lm_head,
             mtp,
+            dsa_top_k,
         })
+    }
+
+    /// Override the DSA top-k selection size at runtime: `None` forces
+    /// dense attention (the `--dsa off` bypass — every layer's `selection`
+    /// argument to `MlaLayer::forward` becomes `None`, regardless of any
+    /// loaded `DsaIndexer`); `Some(k)` sets/overrides the selection size
+    /// (the `--dsa-topk` override). Has no effect on plain DeepSeek/Kimi-K2
+    /// models, whose layers never carry a `DsaIndexer` to begin with.
+    pub fn set_dsa_top_k(&mut self, top_k: Option<usize>) {
+        self.dsa_top_k = top_k;
     }
 
     /// Whether this model carries a loaded MTP head.
@@ -285,15 +339,32 @@ impl DeepSeekModel {
         &self.layers
     }
 
-    /// Allocate an MLA-aware KV cache sized for this model.
+    /// Allocate an MLA-aware KV cache sized for this model. Also allocates a
+    /// DSA indexer key cache for every layer whose `DeepSeekLayer::dsa` is
+    /// loaded (a no-op loop for plain DeepSeek/Kimi-K2 models, which never
+    /// populate `dsa`).
     pub fn create_mla_cache(&self) -> MlaKvCache {
-        MlaKvCache::new(
+        let mut cache = MlaKvCache::new(
             self.config.num_layers,
             self.config.num_heads,
             self.config.max_seq_len,
             self.config.mla.qk_head_dim(),
             self.config.mla.v_head_dim,
-        )
+        );
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if let Some(indexer) = &layer.dsa {
+                cache.enable_dsa_layer(layer_idx, indexer.index_head_dim);
+                // All DSA layers share the same indexer dims, so one scratch
+                // instance serves them all — allocate it once, on first sight.
+                if cache.dsa_scratch.is_none() {
+                    cache.dsa_scratch = Some(DsaScratch::new(
+                        indexer.index_n_heads,
+                        indexer.index_head_dim,
+                    ));
+                }
+            }
+        }
+        cache
     }
 
     /// Look up token embedding. token_embd is stored as
@@ -335,8 +406,34 @@ impl DeepSeekModel {
         position: usize,
         backend: &dyn Backend,
     ) -> ModelResult<()> {
+        let layer = &self.layers[layer_idx];
+        // DSA only engages when BOTH the layer carries a loaded indexer AND
+        // the model's runtime top_k is `Some` (the `--dsa off` bypass sets
+        // it to `None`, forcing dense regardless of what's loaded).
+        // Disjoint field borrows of `cache`: `dsa_key_cache[layer_idx]` and
+        // `dsa_scratch` here, `k_cache[layer_idx]`/`v_cache[layer_idx]` in the
+        // forward call below — all four coexist because they name distinct
+        // fields.
+        let dsa = match (&layer.dsa, self.dsa_top_k) {
+            (Some(indexer), Some(top_k)) => {
+                let key_cache = cache.dsa_key_cache[layer_idx].as_mut().ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "layer {layer_idx} has a loaded DSA indexer but no key cache was \
+                         allocated (cache must come from DeepSeekModel::create_mla_cache)"
+                    ))
+                })?;
+                let scratch = cache.dsa_scratch.as_mut().ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "layer {layer_idx} has a loaded DSA indexer but no scratch was \
+                         allocated (cache must come from DeepSeekModel::create_mla_cache)"
+                    ))
+                })?;
+                Some((indexer, key_cache, scratch, top_k))
+            }
+            _ => None,
+        };
         forward_deepseek_layer(
-            &self.layers[layer_idx],
+            layer,
             hidden,
             &mut cache.k_cache[layer_idx],
             &mut cache.v_cache[layer_idx],
@@ -344,6 +441,7 @@ impl DeepSeekModel {
             backend,
             self.config.hidden_size,
             self.config.norm_eps,
+            dsa,
         )
     }
 }
@@ -351,6 +449,11 @@ impl DeepSeekModel {
 /// One transformer block forward with residuals, against explicit K/V cache
 /// tensors (shared by the main stack and the MTP head, which carries its own
 /// single-layer cache).
+///
+/// `dsa`: `Some((indexer, dsa_key_cache, top_k))` computes the DSA lightning
+/// indexer's per-position key + score, top-k-selects, and restricts MLA
+/// attention to that selection; `None` keeps MLA fully dense
+/// (`selection: None`), byte-identical to before DSA existed.
 #[allow(clippy::too_many_arguments)]
 fn forward_deepseek_layer(
     layer: &DeepSeekLayer,
@@ -361,6 +464,7 @@ fn forward_deepseek_layer(
     backend: &dyn Backend,
     hidden_size: usize,
     norm_eps: f32,
+    dsa: Option<(&DsaIndexer, &mut Tensor, &mut DsaScratch, usize)>,
 ) -> ModelResult<()> {
     {
         // ---- Attention block: norm -> MLA -> residual ----
@@ -369,6 +473,67 @@ fn forward_deepseek_layer(
             .input_layernorm
             .forward(hidden, &mut h_norm, backend)
             .map_err(ModelError::Backend)?;
+
+        // DSA sparse selection: write this position's indexer key, score
+        // every cached position 0..=position, top-k select. Below `top_k`
+        // (`seq_len <= top_k`) `select_topk` already returns every
+        // position — short-circuit to `None` (plain dense) there rather
+        // than paying for a no-op selection; behavior is bit-identical
+        // either way since `MlaLayer::forward` treats `Some(0..=position)`
+        // and `None` the same mathematically.
+        let selection: Option<Vec<u32>> = match dsa {
+            Some((indexer, dsa_key_cache, scratch, top_k)) => {
+                indexer.write_key(&h_norm, position, dsa_key_cache, scratch, backend)?;
+
+                let q_lora_rank = layer.mla.mla.q_lora_rank.ok_or_else(|| {
+                    ModelError::ConfigError(
+                        "DSA indexer requires the MLA layer's Q-LoRA path (q_lora_rank)".into(),
+                    )
+                })?;
+                let q_a = layer.mla.q_a_proj.as_ref().ok_or_else(|| {
+                    ModelError::ConfigError(
+                        "DSA indexer requires the MLA layer's Q-LoRA path (q_a_proj)".into(),
+                    )
+                })?;
+                let q_a_norm = layer.mla.q_a_norm.as_ref().ok_or_else(|| {
+                    ModelError::ConfigError(
+                        "DSA indexer requires the MLA layer's Q-LoRA path (q_a_norm)".into(),
+                    )
+                })?;
+                let mut q_low = Tensor::zeros(vec![q_lora_rank], DType::F32);
+                q_a.forward(&h_norm, &mut q_low, backend)
+                    .map_err(ModelError::Backend)?;
+                // Feed the indexer's `attn_q_b` the SAME normalized Q-LoRA
+                // latent that MLA's own `q_b_proj` consumes (`q_a_proj ->
+                // q_a_norm -> q_b_proj`; see `mla.rs`). The indexer's
+                // `attn_q_b` is the structural parallel of `q_b_proj`, so it
+                // takes the post-LayerNorm latent, not the raw `q_a_proj`
+                // output.
+                //
+                // INFERRED / oracle-blind (like the indexer RoPE split, see
+                // `dsa.rs` module doc): clean-room design can't confirm the
+                // indexer shares `q_a_norm` vs. feeding the raw latent, and
+                // the bit-identity oracle can't tell the two apart (below
+                // `top_k` every position is selected regardless of score
+                // quality). Sharing the normalized latent is the principled
+                // default (matches MLA); revisit under long-context eval in
+                // 6c/6d, which is the phase that can actually validate it.
+                let mut q_low_n = Tensor::zeros(vec![q_lora_rank], DType::F32);
+                q_a_norm
+                    .forward(&q_low, &mut q_low_n, backend)
+                    .map_err(ModelError::Backend)?;
+
+                let scores =
+                    indexer.scores(&q_low_n, &h_norm, position, dsa_key_cache, scratch, backend)?;
+                let seq_len = position + 1;
+                if seq_len <= top_k {
+                    None
+                } else {
+                    Some(select_topk(scores, top_k))
+                }
+            }
+            None => None,
+        };
 
         let mut attn_out = Tensor::zeros(vec![hidden_size], DType::F32);
         layer.mla.forward(
@@ -379,6 +544,7 @@ fn forward_deepseek_layer(
             position,
             backend,
             norm_eps,
+            selection.as_deref(),
         )?;
 
         {
@@ -567,14 +733,10 @@ impl Model for DeepSeekModel {
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
         // The standard kv_cache stays unused (MLA K/V head dims differ);
         // attention state lives in the context's mla_cache instead.
+        // `create_mla_cache` (not a bare `MlaKvCache::new`) so any loaded
+        // DSA indexer's key cache gets allocated too.
         let mut ctx = InferenceContext::new(&self.config, backend);
-        ctx.mla_cache = Some(MlaKvCache::new(
-            self.config.num_layers,
-            self.config.num_heads,
-            self.config.max_seq_len,
-            self.config.mla.qk_head_dim(),
-            self.config.mla.v_head_dim,
-        ));
+        ctx.mla_cache = Some(self.create_mla_cache());
         ctx
     }
 
@@ -831,8 +993,22 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
     let mtp = if config.num_nextn_predict_layers > 0 {
         let idx = config.num_layers;
         let np = format!("blk.{idx}.nextn");
-        match source.try_load_tensor(&format!("{np}.eh_proj.weight")) {
-            Some(eh_w) => {
+        // Probe the tensors the head actually needs — not just `eh_proj` —
+        // and REUSE what we probe (no double-load of the large ones).
+        //
+        // Some conversions ship a PARTIAL nextn block. GLM-5.2's `blk.78`
+        // carries `eh_proj`/`enorm`/`hnorm`/`shared_head_norm` but has NO
+        // `nextn.token_embd` and NO `nextn.shared_head`: its MTP block
+        // reuses the main `token_embd`/`lm_head`. Probing only `eh_proj`
+        // therefore passed and then failed the ENTIRE model load with
+        // `MissingTensor("blk.78.nextn.token_embd.weight")`. Treat an
+        // incomplete nextn block as "no MTP head" instead. (GLM's MTP
+        // variant, which reuses the main embedding/head, is milestone 6d.)
+        let probed_eh = source.try_load_tensor(&format!("{np}.eh_proj.weight"));
+        let probed_token_embd = source.try_load_tensor(&format!("{np}.token_embd.weight"));
+        let probed_head = source.try_load_tensor(&format!("{np}.shared_head.weight"));
+        match (probed_eh, probed_token_embd, probed_head) {
+            (Some(eh_w), Some(token_embd_w), Some(head_w)) => {
                 if config.num_nextn_predict_layers > 1 {
                     tracing::warn!(
                         "model declares {} MTP heads; only the first is used",
@@ -843,24 +1019,28 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                     enorm: RMSNorm::new(source.load_tensor(&format!("{np}.enorm.weight"))?, eps)?,
                     hnorm: RMSNorm::new(source.load_tensor(&format!("{np}.hnorm.weight"))?, eps)?,
                     eh_proj: Linear::new(eh_w, None)?,
-                    token_embd: tensor_to_f32(
-                        source.load_tensor(&format!("{np}.token_embd.weight"))?,
-                    )?,
+                    token_embd: tensor_to_f32(token_embd_w)?,
                     block: build_deepseek_layer(source, idx, &config, yarn)?,
                     head_norm: RMSNorm::new(
                         source.load_tensor(&format!("{np}.shared_head_norm.weight"))?,
                         eps,
                     )?,
-                    head: Linear::new(
-                        source.load_tensor(&format!("{np}.shared_head.weight"))?,
-                        None,
-                    )?,
+                    head: Linear::new(head_w, None)?,
                 })
             }
-            None => {
+            _ => {
+                // `warn!`, not `info!`: for GLM-5.2 this is expected (its
+                // `nextn` block legitimately reuses the main token_embd/lm_head
+                // and so looks "incomplete"), but for a full-MTP model
+                // (DeepSeek/Kimi) an incomplete block means a truncated/broken
+                // conversion silently downgraded the user's MTP request — that
+                // should be visible, not buried at info level.
                 tracing::warn!(
-                    "config declares MTP heads but blk.{idx}.nextn tensors are absent; \
-                     continuing without MTP"
+                    "config declares {} MTP head(s) but blk.{idx}.nextn is absent or \
+                     incomplete (GLM-5.2 ships eh_proj/enorm/hnorm/shared_head_norm but \
+                     reuses the main token_embd/lm_head; a full-MTP model here means a \
+                     truncated conversion); continuing without MTP",
+                    config.num_nextn_predict_layers
                 );
                 None
             }
@@ -1065,11 +1245,72 @@ fn build_deepseek_layer(
             ))
         };
 
+        // DSA "lightning indexer" (GLM-5.2 only): five per-layer tensors.
+        // `config.dsa` is `None` for every plain DeepSeek/Kimi-K2 model, so
+        // this whole block — and the resulting `DeepSeekLayer.dsa` field —
+        // is inert (`None`) there, leaving that forward path byte-identical
+        // to before this change. All five tensors are probed with
+        // `try_load_tensor` (rather than a hard `load_tensor`) so a layer
+        // that happens to lack them (e.g. an MTP `nextn` block, which this
+        // same function also builds) degrades to dense attention instead of
+        // erroring.
+        let dsa = if let Some(dsa_cfg) = &config.dsa {
+            let ip = format!("{p}.indexer");
+            let tensors = (
+                source.try_load_tensor(&format!("{ip}.attn_q_b.weight")),
+                source.try_load_tensor(&format!("{ip}.attn_k.weight")),
+                source.try_load_tensor(&format!("{ip}.k_norm.weight")),
+                source.try_load_tensor(&format!("{ip}.k_norm.bias")),
+                source.try_load_tensor(&format!("{ip}.proj.weight")),
+            );
+            match tensors {
+                (Some(attn_q_b), Some(attn_k), Some(k_norm_w), Some(k_norm_b), Some(proj)) => {
+                    // Indexer RoPE rotates the LAST `rope_dims` of each
+                    // `index_head_dim`-wide row, using the same
+                    // `{arch}.rope.dimension_count`-derived dimension count
+                    // as MLA's own qk_rope_head_dim (both are populated from
+                    // that same metadata key), but with a plain base
+                    // frequency and no YaRN context-extension ramp (see
+                    // `dsa.rs`'s module doc).
+                    let rope_dims = mla.qk_rope_head_dim;
+                    let plain_yarn = crate::model::rope_yarn::YarnParams {
+                        freq_base: config.rope_config.freq_base,
+                        factor: 1.0,
+                        original_max_position_embeddings: config
+                            .rope_config
+                            .original_max_position_embeddings
+                            as f32,
+                        beta_fast: 32.0,
+                        beta_slow: 1.0,
+                        mscale: 1.0,
+                        mscale_all_dim: 1.0,
+                    };
+                    let rope_inv_freq =
+                        crate::model::rope_yarn::build_yarn_inv_freq(rope_dims, &plain_yarn);
+
+                    Some(DsaIndexer {
+                        attn_q_b: Linear::new(attn_q_b, None)?,
+                        attn_k: Linear::new(attn_k, None)?,
+                        k_norm: LayerNorm::new(k_norm_w, k_norm_b, eps)?,
+                        proj: Linear::new(proj, None)?,
+                        index_n_heads: dsa_cfg.index_n_heads,
+                        index_head_dim: dsa_cfg.index_head_dim,
+                        rope_dims,
+                        rope_inv_freq,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         Ok(DeepSeekLayer {
             input_layernorm,
             mla: mla_layer,
             post_attention_layernorm,
             ffn,
+            dsa,
         })
     }
 }
@@ -1238,6 +1479,7 @@ mod tests {
                 mla: mla_layer,
                 post_attention_layernorm,
                 ffn,
+                dsa: None,
             });
         }
 

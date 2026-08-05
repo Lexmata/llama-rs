@@ -299,6 +299,25 @@ impl TensorNameMapper {
                     return Some(format!("blk.{}.attn_output.weight", layer_num));
                 }
 
+                // GLM-5.2 DSA "lightning indexer" — five per-layer tensors.
+                // Real GGUF names these `blk.N.indexer.*`; mirror that
+                // internal naming here.
+                "self_attn.indexer.wq_b.weight" => {
+                    return Some(format!("blk.{}.indexer.attn_q_b.weight", layer_num));
+                }
+                "self_attn.indexer.wk.weight" => {
+                    return Some(format!("blk.{}.indexer.attn_k.weight", layer_num));
+                }
+                "self_attn.indexer.k_norm.weight" => {
+                    return Some(format!("blk.{}.indexer.k_norm.weight", layer_num));
+                }
+                "self_attn.indexer.k_norm.bias" => {
+                    return Some(format!("blk.{}.indexer.k_norm.bias", layer_num));
+                }
+                "self_attn.indexer.weights_proj.weight" => {
+                    return Some(format!("blk.{}.indexer.proj.weight", layer_num));
+                }
+
                 // DeepSeek V3 MTP (nextn) head tensors — live at layer index
                 // num_layers. GGUF conversions drop these, so the internal
                 // names are our own (nextn.-prefixed).

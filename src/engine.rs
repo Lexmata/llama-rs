@@ -22,8 +22,8 @@ use std::sync::Arc;
 use crate::backend::Backend;
 use crate::gguf::GgufFile;
 use crate::model::{
-    EmbeddingConfig, EmbeddingExtractor, InferenceContext, Model, ModelConfig, ModelLoader,
-    ModelSource, build_llama_model,
+    Architecture, EmbeddingConfig, EmbeddingExtractor, InferenceContext, Model, ModelConfig,
+    ModelLoader, ModelSource, build_llama_model,
 };
 use crate::safetensors::SafeTensorsLoader;
 use crate::sampling::{Sampler, SamplerConfig};
@@ -124,6 +124,20 @@ pub struct EngineConfig {
     /// config surface — set from CLI flags only.
     #[serde(skip)]
     pub streaming: Option<crate::model::streaming::StreamingConfig>,
+
+    /// Enable DSA (DeepSeek Sparse Attention) sparse selection for GLM-5.2
+    /// models. `true` (the default) engages sparse top-k attention whenever
+    /// the loaded model carries DSA indexer weights; `false` forces every
+    /// layer to dense attention regardless (the `--dsa off` CLI bypass).
+    /// Has no effect on non-GLM models (DeepSeek/Kimi-K2 never load a
+    /// `DsaIndexer` to begin with).
+    pub dsa_enabled: bool,
+
+    /// Override the DSA top-k selection size. `None` (the default) uses the
+    /// value from the model's own metadata (`DsaConfig::index_topk`); `Some`
+    /// overrides it (the `--dsa-topk` CLI flag). Ignored when `dsa_enabled`
+    /// is `false`.
+    pub dsa_top_k: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -144,6 +158,8 @@ impl Default for EngineConfig {
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
             streaming: None,
+            dsa_enabled: true,
+            dsa_top_k: None,
         }
     }
 }
@@ -562,6 +578,9 @@ impl Engine {
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(bert_model),
             )
+        } else if arch == Architecture::GlmMoeDsa {
+            let ds_model = crate::model::glm::build_glm_model(&loader)?;
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -734,36 +753,42 @@ impl Engine {
         );
 
         // Build model using the shared format-independent builder.
-        // MLA architectures (DeepSeek V2/V3, Kimi K2) have their own model
-        // type with a compressed-shape KV cache; everything else goes
-        // through the LLaMA-shaped builder.
-        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture.uses_mla() {
-            // `build_deepseek_model` validates the streaming budget floor
-            // itself (it's a free function, bypassed by `ModelLoader::build_model`'s
-            // wrapper) -- do not duplicate that check here.
-            let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
-        } else {
-            reject_non_mla_gpu_streaming(&config)?;
-            let concrete_model = build_llama_model(&loader)?;
-            // `build_llama_model` is the same free function `ModelLoader::build_model`
-            // delegates to for GGUF, but its budget-floor check lives in that
-            // wrapper, not in the free function -- so the SafeTensors path (which
-            // calls the free function directly) must validate it here itself.
-            if let Some(store) = &expert_store {
-                store
-                    .validate_budget(model_config.num_experts_per_token)
-                    .map_err(crate::model::ModelError::ConfigError)?;
-            }
-            if config.use_gpu {
-                Self::select_gpu_model(concrete_model, &model_config, &config)
+        // MLA architectures (DeepSeek V2/V3, Kimi K2, GLM-5.2) have their own
+        // model type with a compressed-shape KV cache; everything else goes
+        // through the LLaMA-shaped builder. The free-function builders
+        // (`build_deepseek_model`/`build_glm_model`) validate the streaming
+        // budget floor themselves (they bypass `ModelLoader::build_model`'s
+        // wrapper), so the per-arm dispatch below does not duplicate that check.
+        // GLM currently delegates to `build_deepseek_model`; its dedicated arm
+        // is the seam where the DSA forward path diverges (milestone 6b).
+        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) =
+            if architecture == Architecture::GlmMoeDsa {
+                let ds_model = crate::model::glm::build_glm_model(&loader)?;
+                Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+            } else if architecture.uses_mla() {
+                let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
+                Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
             } else {
-                (
-                    Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    Box::new(concrete_model),
-                )
-            }
-        };
+                reject_non_mla_gpu_streaming(&config)?;
+                let concrete_model = build_llama_model(&loader)?;
+                // `build_llama_model` is the same free function `ModelLoader::build_model`
+                // delegates to for GGUF, but its budget-floor check lives in that
+                // wrapper, not in the free function -- so the SafeTensors path (which
+                // calls the free function directly) must validate it here itself.
+                if let Some(store) = &expert_store {
+                    store
+                        .validate_budget(model_config.num_experts_per_token)
+                        .map_err(crate::model::ModelError::ConfigError)?;
+                }
+                if config.use_gpu {
+                    Self::select_gpu_model(concrete_model, &model_config, &config)
+                } else {
+                    (
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(concrete_model),
+                    )
+                }
+            };
 
         // Auto-pin hottest experts from the usage file, now that the store's
         // layers are registered and the budget floor has been validated
@@ -1267,11 +1292,21 @@ impl Engine {
     /// forward (resident activations, MLA kernels); MTP speculative decoding
     /// is unavailable on the GPU path (the plain fused decode runs instead).
     fn select_deepseek_model(
-        model: crate::model::deepseek::DeepSeekModel,
+        mut model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
         expert_store: Option<&Arc<crate::model::streaming::ExpertStore>>,
     ) -> (Arc<dyn Backend>, Box<dyn Model>) {
+        // DSA (GLM-5.2 only; inert on plain DeepSeek/Kimi-K2 models, which
+        // never load a DsaIndexer): `dsa_enabled: false` forces dense
+        // attention regardless of loaded indexers; otherwise apply the
+        // `--dsa-topk` override on top of the model's own metadata default
+        // (already set by `DeepSeekModel::new`).
+        if !engine_config.dsa_enabled {
+            model.set_dsa_top_k(None);
+        } else if let Some(top_k) = engine_config.dsa_top_k {
+            model.set_dsa_top_k(Some(top_k));
+        }
         if !engine_config.use_gpu {
             return (
                 Arc::new(crate::backend::cpu::CpuBackend::new()),

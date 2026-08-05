@@ -199,6 +199,9 @@ pub struct ModelConfig {
     /// meaningful when `num_experts > 0` AND `n_shared_experts > 0` OR
     /// `scoring_func != Softmax` OR `first_k_dense_replace > 0`.
     pub deepseek_moe: DeepSeekMoeConfig,
+    /// DeepSeek Sparse Attention "lightning indexer" parameters (GLM-5.2).
+    /// `None` for architectures without a DSA indexer.
+    pub dsa: Option<DsaConfig>,
 }
 
 impl Default for ModelConfig {
@@ -244,6 +247,7 @@ impl Default for ModelConfig {
             kv_source_layer: None,
             mla: MlaConfig::default(),
             deepseek_moe: DeepSeekMoeConfig::default(),
+            dsa: None,
         }
     }
 }
@@ -338,6 +342,7 @@ impl ModelConfig {
             kv_source_layer: None,
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
+            dsa: None,
         }
     }
 
@@ -411,6 +416,7 @@ impl ModelConfig {
             kv_source_layer: None,
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
+            dsa: None,
         }
     }
 
@@ -658,6 +664,45 @@ pub struct DeepSeekMoeConfig {
     pub topk_group: usize,
 }
 
+/// DSA "lightning indexer" layer variant (GLM-5.2). `Full` layers compute
+/// the full indexer projection; `Shared` layers reuse a shared indexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexerType {
+    Full,
+    Shared,
+}
+
+/// DeepSeek Sparse Attention (DSA) "lightning indexer" configuration
+/// (GLM-5.2). Parsed but unused until the DSA forward path is wired up.
+///
+/// Every transformer layer computes and applies its own lightning indexer —
+/// confirmed by inspecting a real GLM-5.2 GGUF, where every `blk.N.indexer.*`
+/// tensor set is present for every layer `N` and no `indexer_types` /
+/// `topk_freq` / `skip_offset` sharing-schedule metadata exists. There is no
+/// full/shared indexer-sharing schedule in the GGUF representation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DsaConfig {
+    /// Number of indexer attention heads.
+    pub index_n_heads: usize,
+    /// Per-head dimension for the indexer projection.
+    pub index_head_dim: usize,
+    /// Number of tokens selected by the indexer's top-k.
+    pub index_topk: usize,
+    /// Frequency (in layers) at which top-k indexing is applied.
+    pub index_topk_freq: usize,
+    /// Number of leading layers to skip before top-k indexing kicks in.
+    pub index_skip_topk_offset: usize,
+    /// Whether the indexer's RoPE uses interleaved (GPT-NeoX style) layout.
+    pub rope_interleave: bool,
+    /// Advisory-only per-layer indexer variant (`Full` vs `Shared`), sourced
+    /// from an HF `config.json`'s explicit `indexer_types` array when
+    /// present. This is HF-side metadata that the GGUF conversion does not
+    /// carry — `None` when absent (including always for GGUF-loaded
+    /// models). The forward path MUST NOT read this field: every layer
+    /// computes and applies its own indexer regardless of this value.
+    pub layer_types: Option<Vec<IndexerType>>,
+}
+
 /// Activation function types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ActivationType {
@@ -684,6 +729,33 @@ mod tests {
         assert_eq!(config.vocab_size, 32000);
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_layers, 32);
+    }
+
+    #[test]
+    fn test_dsa_config_layer_types() {
+        let dsa = DsaConfig {
+            index_n_heads: 32,
+            index_head_dim: 128,
+            index_topk: 2048,
+            index_topk_freq: 4,
+            index_skip_topk_offset: 3,
+            rope_interleave: true,
+            layer_types: Some(vec![
+                IndexerType::Full,
+                IndexerType::Shared,
+                IndexerType::Shared,
+                IndexerType::Shared,
+            ]),
+        };
+        let layer_types = dsa.layer_types.as_ref().expect("layer_types set");
+        assert_eq!(layer_types[0], IndexerType::Full);
+        assert_eq!(
+            layer_types
+                .iter()
+                .filter(|t| **t == IndexerType::Full)
+                .count(),
+            1
+        );
     }
 
     #[test]

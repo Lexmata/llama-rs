@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use llama_rs::Model;
 use llama_rs::config::Config;
 use llama_rs::engine::{ChatEngine, Engine, EngineConfig};
@@ -9,6 +9,15 @@ use llama_rs::gguf::{GgufFile, MetadataValue};
 #[cfg(feature = "huggingface")]
 use llama_rs::huggingface::{HfClient, RepoType, format_bytes};
 use llama_rs::model::ModelLoader;
+
+/// `--dsa on|off` toggle. A `ValueEnum` (rather than a free-form `String`)
+/// so the parser rejects unrecognized values — a mistyped `--dsa of` errors
+/// instead of silently enabling DSA.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, ValueEnum)]
+enum DsaToggle {
+    On,
+    Off,
+}
 
 #[derive(Parser)]
 #[command(name = "llama-rs")]
@@ -81,6 +90,18 @@ enum Commands {
         /// greedy sampling only)
         #[arg(long)]
         mtp: bool,
+
+        /// Enable/disable DSA (DeepSeek Sparse Attention) sparse selection
+        /// for GLM-5.2 models. Default: on. Has no effect on non-GLM models.
+        /// Unrecognized values are rejected by the parser (not silently
+        /// treated as "on").
+        #[arg(long, default_value_t = DsaToggle::On, value_enum)]
+        dsa: DsaToggle,
+
+        /// Override DSA's top-k selection size (default: from the model's
+        /// own metadata). Ignored when `--dsa off`.
+        #[arg(long, value_name = "N")]
+        dsa_topk: Option<usize>,
 
         /// Use Hailo AI accelerator for inference
         #[arg(long)]
@@ -748,6 +769,8 @@ fn main() {
             gpu,
             ctx_len,
             mtp,
+            dsa,
+            dsa_topk,
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
@@ -775,6 +798,8 @@ fn main() {
             config.tokenizer_path = tokenizer;
             config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
+            config.dsa_enabled = matches!(dsa, DsaToggle::On);
+            config.dsa_top_k = dsa_topk.or(config.dsa_top_k);
             let model_path = resolve_model_path(&model, &cfg);
             match llama_rs::model::streaming::streaming_config_from_flags(
                 streaming,
