@@ -1,4 +1,8 @@
 //! Subprocess smoke tests for `llama-rs run --streaming` CLI flag validation.
+//!
+//! Invokes the `llama-rs` bin, which is `required-features = ["cli"]`; gate on
+//! `cli` so these don't run (and fail) under feature sets that never build it.
+#![cfg(feature = "cli")]
 
 use assert_cmd::Command;
 
