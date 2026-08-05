@@ -85,6 +85,24 @@ jobs:
     name: Features (${{ matrix.name }})
     needs: check
     runs-on: ubuntu-latest
+    # pgvector-enabled Postgres for the rag integration tests
+    # (tests/rag_integration_test.rs, gated on the `rag` feature). Runs for
+    # every matrix entry — GitHub can't scope a service to a subset — but only
+    # the rag/rag-both/all-portable entries connect to it.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: ragtest
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     strategy:
       fail-fast: false
       matrix:
@@ -126,6 +144,13 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      - name: Enable pgvector extension
+        if: matrix.name == 'rag' || matrix.name == 'rag-both' || matrix.name == 'all-portable'
+        run: |
+          sudo apt-get install -y postgresql-client
+          PGPASSWORD=testpass psql -h localhost -p 5434 -U postgres -d ragtest \
+            -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
       - name: Build
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
@@ -134,6 +159,9 @@ jobs:
       - name: Test
         env:
           CARGO_ARGS: ${{ matrix.cargo_args }}
+          # Matches the default in tests/rag_integration_test.rs; only the
+          # rag-feature jobs actually connect.
+          RAG_TEST_DATABASE_URL: postgres://postgres:testpass@localhost:5434/ragtest
         run: cargo test $CARGO_ARGS
 
   vulkan:
