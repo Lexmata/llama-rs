@@ -1470,24 +1470,28 @@ mod tests {
     #[test]
     fn scalar_fma_matches_simd_dispatcher() {
         let (a, b, c) = (probe(37), probe(37), probe(37));
-        let mut simd = vec![0.0; 37];
+        // BOTH buffers are NaN-prefilled: NaN is the sentinel the no-op
+        // regression leaves behind, and a `0.0` prefill would have made the
+        // finiteness guard below pass for a dispatcher that wrote nothing.
+        let mut simd = vec![f32::NAN; 37];
         fma_f32(&a, &b, &c, &mut simd);
         let mut scalar = vec![f32::NAN; 37];
         fma_f32_scalar(&a, &b, &c, &mut scalar);
         assert_close(&scalar, &simd, "fma_f32");
         // Guard against the no-op regression specifically: the dispatcher must
-        // have written every element, not left the buffer untouched.
+        // have written every element, not left the NaN sentinel behind.
         assert!(simd.iter().all(|v| v.is_finite()), "fma_f32 left NaN/inf");
     }
 
     #[test]
     fn scalar_scale_matches_simd_dispatcher() {
         let a = probe(37);
-        let mut simd = vec![0.0; 37];
+        let mut simd = vec![f32::NAN; 37];
         scale_f32(&a, -2.5, &mut simd);
         let mut scalar = vec![f32::NAN; 37];
         scale_f32_scalar(&a, -2.5, &mut scalar);
         assert_close(&scalar, &simd, "scale_f32");
+        assert!(simd.iter().all(|v| v.is_finite()), "scale_f32 left NaN/inf");
     }
 
     #[test]
@@ -1520,13 +1524,14 @@ mod tests {
         let x = probe(37);
         let weight = probe(37).iter().map(|v| v.abs() + 0.25).collect::<Vec<_>>();
         let eps = 1e-6;
-        let mut simd = vec![0.0; 37];
+        let mut simd = vec![f32::NAN; 37];
         rms_norm(&x, &weight, eps, &mut simd);
 
         let inv_rms = 1.0 / (sum_of_squares(&x) / 37.0 + eps).sqrt();
         let mut scalar = vec![f32::NAN; 37];
         rms_norm_scale_scalar(&x, &weight, inv_rms, &mut scalar);
         assert_close(&scalar, &simd, "rms_norm");
+        assert!(simd.iter().all(|v| v.is_finite()), "rms_norm left NaN/inf");
     }
 
     use super::*;

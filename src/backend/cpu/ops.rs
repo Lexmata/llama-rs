@@ -1629,26 +1629,29 @@ mod tests {
             simd_probe(N).iter().rev().copied().collect::<Vec<_>>(),
         );
 
-        let mut simd_add = vec![0.0; N];
+        // NaN, not 0.0: NaN is the sentinel a no-op dispatcher leaves behind,
+        // so prefilling with 0.0 would make the finiteness guard below pass
+        // for a dispatcher that wrote nothing at all.
+        let mut simd_add = vec![f32::NAN; N];
         add_f32_simd(&a, &b, &mut simd_add);
         let mut scalar_add = vec![f32::NAN; N];
         add_f32_scalar(&a, &b, &mut scalar_add);
         assert_eq!(scalar_add, simd_add, "add_f32_scalar must match SIMD");
 
-        let mut simd_mul = vec![0.0; N];
+        let mut simd_mul = vec![f32::NAN; N];
         mul_f32_simd(&a, &b, &mut simd_mul);
         let mut scalar_mul = vec![f32::NAN; N];
         mul_f32_scalar(&a, &b, &mut scalar_mul);
         assert_eq!(scalar_mul, simd_mul, "mul_f32_scalar must match SIMD");
 
-        let mut simd_scale = vec![0.0; N];
+        let mut simd_scale = vec![f32::NAN; N];
         scale_f32_simd(&a, -1.75, &mut simd_scale);
         let mut scalar_scale = vec![f32::NAN; N];
         scale_f32_scalar(&a, -1.75, &mut scalar_scale);
         assert_eq!(scalar_scale, simd_scale, "scale_f32_scalar must match SIMD");
 
         // Regression guard for the silent no-op: every dispatcher must have
-        // written the whole buffer, never left the sentinel behind.
+        // written the whole buffer, never left the NaN sentinel behind.
         for (name, v) in [
             ("add", &simd_add),
             ("mul", &simd_mul),
