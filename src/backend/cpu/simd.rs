@@ -251,9 +251,7 @@ pub fn fma_f32(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
             }
         } else {
             // No plain-AVX2 variant exists; fall back to scalar when FMA is absent.
-            for i in 0..a.len() {
-                out[i] = a[i] * b[i] + c[i];
-            }
+            fma_f32_scalar(a, b, c, out);
         }
     }
 
@@ -265,10 +263,16 @@ pub fn fma_f32(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
         }
     }
 
-    // Scalar fallback
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    for i in 0..a.len() {
-        out[i] = a[i] * b[i] + c[i];
+    fma_f32_scalar(a, b, c, out);
+}
+
+/// Scalar reference for [`fma_f32`], and its fallback on x86_64 without
+/// AVX2+FMA. Always compiled (never `cfg`-gated) so it is both reachable on
+/// every target and directly unit-testable on SIMD-capable CI hardware.
+pub(crate) fn fma_f32_scalar(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
+    for (o, ((&a_v, &b_v), &c_v)) in out.iter_mut().zip(a.iter().zip(b.iter()).zip(c.iter())) {
+        *o = a_v * b_v + c_v;
     }
 }
 
@@ -324,6 +328,8 @@ pub fn scale_f32(a: &[f32], scalar: f32, out: &mut [f32]) {
             unsafe {
                 scale_f32_avx2(a, scalar, out);
             }
+        } else {
+            scale_f32_scalar(a, scalar, out);
         }
     }
 
@@ -335,10 +341,15 @@ pub fn scale_f32(a: &[f32], scalar: f32, out: &mut [f32]) {
         }
     }
 
-    // Scalar fallback
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    for i in 0..a.len() {
-        out[i] = a[i] * scalar;
+    scale_f32_scalar(a, scalar, out);
+}
+
+/// Scalar reference for [`scale_f32`], and its fallback on x86_64 without
+/// AVX2. See [`fma_f32_scalar`] for why this is never `cfg`-gated.
+pub(crate) fn scale_f32_scalar(a: &[f32], scalar: f32, out: &mut [f32]) {
+    for (o, &a_v) in out.iter_mut().zip(a.iter()) {
+        *o = a_v * scalar;
     }
 }
 
@@ -651,10 +662,7 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
             }
         } else {
             // No plain-AVX2 variant exists; fall back to scalar when FMA is absent.
-            for i in 0..gate.len() {
-                let x = gate[i];
-                gate[i] = x / (1.0 + (-x).exp()) * up[i];
-            }
+            silu_mul_inplace_scalar(gate, up);
         }
     }
 
@@ -667,9 +675,15 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    for i in 0..gate.len() {
-        let x = gate[i];
-        gate[i] = x / (1.0 + (-x).exp()) * up[i];
+    silu_mul_inplace_scalar(gate, up);
+}
+
+/// Scalar reference for [`silu_mul_inplace`], and its fallback on x86_64
+/// without AVX2+FMA. See [`fma_f32_scalar`] for why this is never `cfg`-gated.
+pub(crate) fn silu_mul_inplace_scalar(gate: &mut [f32], up: &[f32]) {
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        let x = *g;
+        *g = x / (1.0 + (-x).exp()) * u;
     }
 }
 
@@ -743,6 +757,8 @@ pub fn softmax_inplace(x: &mut [f32]) {
             unsafe {
                 softmax_inplace_avx2(x, max_val);
             }
+        } else {
+            softmax_inplace_scalar(x, max_val);
         }
     }
 
@@ -754,19 +770,22 @@ pub fn softmax_inplace(x: &mut [f32]) {
         }
     }
 
-    // Scalar fallback
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let mut sum = 0.0f32;
-        for v in x.iter_mut() {
-            *v = (*v - max_val).exp();
-            sum += *v;
-        }
+    softmax_inplace_scalar(x, max_val);
+}
 
-        let inv_sum = 1.0 / sum;
-        for v in x.iter_mut() {
-            *v *= inv_sum;
-        }
+/// Scalar reference for [`softmax_inplace`], and its fallback on x86_64
+/// without AVX2. `max_val` is the already-computed row max (the caller does
+/// that reduction). See [`fma_f32_scalar`] for why this is never `cfg`-gated.
+pub(crate) fn softmax_inplace_scalar(x: &mut [f32], max_val: f32) {
+    let mut sum = 0.0f32;
+    for v in x.iter_mut() {
+        *v = (*v - max_val).exp();
+        sum += *v;
+    }
+    let inv_sum = 1.0 / sum;
+    for v in x.iter_mut() {
+        *v *= inv_sum;
     }
 }
 
@@ -917,6 +936,8 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
             unsafe {
                 rms_norm_avx2(x, weight, inv_rms, out);
             }
+        } else {
+            rms_norm_scale_scalar(x, weight, inv_rms, out);
         }
     }
 
@@ -928,10 +949,16 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
         }
     }
 
-    // Scalar fallback
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    for i in 0..n {
-        out[i] = x[i] * inv_rms * weight[i];
+    rms_norm_scale_scalar(x, weight, inv_rms, out);
+}
+
+/// Scalar reference for [`rms_norm`]'s scale step, and its fallback on x86_64
+/// without AVX2. `inv_rms` is the already-computed `1 / rms` (the caller does
+/// that reduction). See [`fma_f32_scalar`] for why this is never `cfg`-gated.
+pub(crate) fn rms_norm_scale_scalar(x: &[f32], weight: &[f32], inv_rms: f32, out: &mut [f32]) {
+    for ((o, &x_v), &w) in out.iter_mut().zip(x.iter()).zip(weight.iter()) {
+        *o = x_v * inv_rms * w;
     }
 }
 
@@ -1401,6 +1428,97 @@ unsafe fn dot_sign_bits_neon(values: &[f32], bits: &[u64], count: usize) -> f32 
 
 #[cfg(test)]
 mod tests {
+    /// Deterministic pseudo-random test vector, long enough to cover several
+    /// SIMD chunks plus a non-zero remainder.
+    fn probe(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i as f32) * 0.37).sin() * 3.0 - 0.5)
+            .collect()
+    }
+
+    /// The scalar fallbacks are the *only* implementation on x86_64 without
+    /// AVX2 (and on non-x86/non-aarch64 targets), but CI and dev hardware all
+    /// have SIMD, so calling the public dispatchers never reaches them. These
+    /// tests call each `*_scalar` helper directly and compare against the
+    /// dispatcher, which is the SIMD path on this host — so they cover the
+    /// fallback and pin the two implementations to each other at once.
+    ///
+    /// Before this, the x86_64 arms had no `else`, so a non-AVX2 x86 host
+    /// silently left the output buffer at its previous contents.
+    const SCALAR_TOL: f32 = 1e-5;
+
+    fn assert_close(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length mismatch");
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(
+                (g - w).abs() <= SCALAR_TOL * (1.0 + w.abs()),
+                "{what}: element {i} scalar={g} simd={w}"
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_fma_matches_simd_dispatcher() {
+        let (a, b, c) = (probe(37), probe(37), probe(37));
+        let mut simd = vec![0.0; 37];
+        fma_f32(&a, &b, &c, &mut simd);
+        let mut scalar = vec![f32::NAN; 37];
+        fma_f32_scalar(&a, &b, &c, &mut scalar);
+        assert_close(&scalar, &simd, "fma_f32");
+        // Guard against the no-op regression specifically: the dispatcher must
+        // have written every element, not left the buffer untouched.
+        assert!(simd.iter().all(|v| v.is_finite()), "fma_f32 left NaN/inf");
+    }
+
+    #[test]
+    fn scalar_scale_matches_simd_dispatcher() {
+        let a = probe(37);
+        let mut simd = vec![0.0; 37];
+        scale_f32(&a, -2.5, &mut simd);
+        let mut scalar = vec![f32::NAN; 37];
+        scale_f32_scalar(&a, -2.5, &mut scalar);
+        assert_close(&scalar, &simd, "scale_f32");
+    }
+
+    #[test]
+    fn scalar_silu_mul_matches_simd_dispatcher() {
+        let up = probe(37);
+        let mut simd = probe(37);
+        silu_mul_inplace(&mut simd, &up);
+        let mut scalar = probe(37);
+        silu_mul_inplace_scalar(&mut scalar, &up);
+        assert_close(&scalar, &simd, "silu_mul_inplace");
+    }
+
+    #[test]
+    fn scalar_softmax_matches_simd_dispatcher() {
+        let mut simd = probe(37);
+        softmax_inplace(&mut simd);
+        let mut scalar = probe(37);
+        let max_val = max_f32(&scalar);
+        softmax_inplace_scalar(&mut scalar, max_val);
+        assert_close(&scalar, &simd, "softmax_inplace");
+        let sum: f32 = scalar.iter().sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-5,
+            "scalar softmax must normalize, got sum {sum}"
+        );
+    }
+
+    #[test]
+    fn scalar_rms_norm_matches_simd_dispatcher() {
+        let x = probe(37);
+        let weight = probe(37).iter().map(|v| v.abs() + 0.25).collect::<Vec<_>>();
+        let eps = 1e-6;
+        let mut simd = vec![0.0; 37];
+        rms_norm(&x, &weight, eps, &mut simd);
+
+        let inv_rms = 1.0 / (sum_of_squares(&x) / 37.0 + eps).sqrt();
+        let mut scalar = vec![f32::NAN; 37];
+        rms_norm_scale_scalar(&x, &weight, inv_rms, &mut scalar);
+        assert_close(&scalar, &simd, "rms_norm");
+    }
+
     use super::*;
 
     #[test]

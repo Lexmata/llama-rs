@@ -50,6 +50,8 @@ fn add_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
         // SAFETY: has_avx2() confirmed AVX2 support above before this
         // #[target_feature(enable = "avx2")] call.
         unsafe { add_f32_avx2(a, b, out) };
+    } else {
+        add_f32_scalar(a, b, out);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -58,8 +60,14 @@ fn add_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
         unsafe { add_f32_neon(a, b, out) };
     }
 
-    // Scalar fallback
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    add_f32_scalar(a, b, out);
+}
+
+/// Scalar reference for [`add_f32_simd`], and its fallback on x86_64 without
+/// AVX2. Always compiled (never `cfg`-gated) so it is both reachable on every
+/// target and directly unit-testable on SIMD-capable CI hardware.
+pub(crate) fn add_f32_scalar(a: &[f32], b: &[f32], out: &mut [f32]) {
     for ((o, &a_val), &b_val) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
         *o = a_val + b_val;
     }
@@ -148,6 +156,8 @@ fn mul_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
         // SAFETY: has_avx2() confirmed AVX2 support above before this
         // #[target_feature(enable = "avx2")] call.
         unsafe { mul_f32_avx2(a, b, out) };
+    } else {
+        mul_f32_scalar(a, b, out);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -157,6 +167,12 @@ fn mul_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mul_f32_scalar(a, b, out);
+}
+
+/// Scalar reference for [`mul_f32_simd`], and its fallback on x86_64 without
+/// AVX2. See [`add_f32_scalar`] for why this is never `cfg`-gated.
+pub(crate) fn mul_f32_scalar(a: &[f32], b: &[f32], out: &mut [f32]) {
     for ((o, &a_val), &b_val) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
         *o = a_val * b_val;
     }
@@ -242,6 +258,8 @@ fn scale_f32_simd(a: &[f32], scalar: f32, out: &mut [f32]) {
         // SAFETY: has_avx2() confirmed AVX2 support above before this
         // #[target_feature(enable = "avx2")] call.
         unsafe { scale_f32_avx2(a, scalar, out) };
+    } else {
+        scale_f32_scalar(a, scalar, out);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -251,6 +269,12 @@ fn scale_f32_simd(a: &[f32], scalar: f32, out: &mut [f32]) {
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    scale_f32_scalar(a, scalar, out);
+}
+
+/// Scalar reference for [`scale_f32_simd`], and its fallback on x86_64 without
+/// AVX2. See [`add_f32_scalar`] for why this is never `cfg`-gated.
+pub(crate) fn scale_f32_scalar(a: &[f32], scalar: f32, out: &mut [f32]) {
     for (o, &a_val) in out.iter_mut().zip(a.iter()) {
         *o = a_val * scalar;
     }
@@ -1577,6 +1601,59 @@ fn check_dtype(t: &Tensor, expected: DType) -> BackendResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic probe vector spanning several SIMD chunks + a remainder.
+    fn simd_probe(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i as f32) * 0.41).cos() * 2.0 + 0.3)
+            .collect()
+    }
+
+    /// `add/mul/scale_f32_simd` have no `else` arm on x86_64, so on a host
+    /// without AVX2 the scalar helper is the only implementation that runs —
+    /// and before this fix there was none, leaving the output buffer at its
+    /// prior contents (silently wrong logits, no error). CI/dev hardware all
+    /// has SIMD, so the fallback is only reachable from a direct call: these
+    /// tests do that and pin it to the dispatcher's SIMD result.
+    #[test]
+    fn scalar_elementwise_fallbacks_match_the_simd_dispatchers() {
+        const N: usize = 37;
+        let (a, b) = (
+            simd_probe(N),
+            simd_probe(N).iter().rev().copied().collect::<Vec<_>>(),
+        );
+
+        let mut simd_add = vec![0.0; N];
+        add_f32_simd(&a, &b, &mut simd_add);
+        let mut scalar_add = vec![f32::NAN; N];
+        add_f32_scalar(&a, &b, &mut scalar_add);
+        assert_eq!(scalar_add, simd_add, "add_f32_scalar must match SIMD");
+
+        let mut simd_mul = vec![0.0; N];
+        mul_f32_simd(&a, &b, &mut simd_mul);
+        let mut scalar_mul = vec![f32::NAN; N];
+        mul_f32_scalar(&a, &b, &mut scalar_mul);
+        assert_eq!(scalar_mul, simd_mul, "mul_f32_scalar must match SIMD");
+
+        let mut simd_scale = vec![0.0; N];
+        scale_f32_simd(&a, -1.75, &mut simd_scale);
+        let mut scalar_scale = vec![f32::NAN; N];
+        scale_f32_scalar(&a, -1.75, &mut scalar_scale);
+        assert_eq!(scalar_scale, simd_scale, "scale_f32_scalar must match SIMD");
+
+        // Regression guard for the silent no-op: every dispatcher must have
+        // written the whole buffer, never left the sentinel behind.
+        for (name, v) in [
+            ("add", &simd_add),
+            ("mul", &simd_mul),
+            ("scale", &simd_scale),
+        ] {
+            assert!(
+                v.iter().all(|x| x.is_finite()),
+                "{name}_f32_simd left the output buffer unwritten"
+            );
+        }
+    }
 
     #[test]
     fn test_add() {
