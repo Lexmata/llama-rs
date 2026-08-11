@@ -15,10 +15,14 @@
 //! GLM-5.2's DSA sparse attention (see [`DsaGpu`]) rides on the same fused
 //! path: per DSA layer per token the indexer key is projected/normed/roped
 //! into a per-layer MQA key cache, every cached position is scored on-device,
-//! and top-k selection runs on the *host* (reusing `model::dsa::select_topk`,
-//! so GPU selection is identical to CPU selection by construction) before the
-//! `mla_attn_sparse` kernel attends over the chosen positions. `--dsa off`
-//! and `seq_len <= top_k` route to the untouched dense `mla_attn` kernel.
+//! and top-k selection runs on the *host* through the same
+//! `model::dsa::select_topk` the CPU path uses, before the `mla_attn_sparse`
+//! kernel attends over the chosen positions. Sharing the selector means GPU
+//! and CPU selection agree whenever the score ordering is stable under float
+//! noise — the two paths compute the *scores* with different summation orders,
+//! so scores within ~1e-6 of each other around the top-k cutoff can still
+//! order differently. `--dsa off` and `seq_len <= top_k` route to the
+//! untouched dense `mla_attn` kernel.
 
 use std::sync::Arc;
 
@@ -145,10 +149,13 @@ struct DsaGpu {
     /// Device scores `[max_seq]` and selected positions `[max_seq]`.
     scores: CudaSlice<f32>,
     sel: CudaSlice<i32>,
-    /// Reused host buffers: score download + i32 selection upload. Sized once
-    /// so the per-token hot path allocates nothing.
+    /// Reused host buffers: score download + i32 selection upload, plus the
+    /// two `select_topk_into` working buffers. All pre-sized to `max_seq` so
+    /// the per-token hot path allocates nothing.
     scores_host: Vec<f32>,
     sel_host: Vec<i32>,
+    topk_scratch: Vec<u32>,
+    topk_out: Vec<u32>,
 }
 
 pub struct DeepSeekGpuInference {
@@ -319,14 +326,59 @@ impl DeepSeekGpuInference {
         };
 
         // DSA (GLM-5.2): active only when the model carries indexers AND the
-        // runtime top-k is set (`--dsa off` clears it). All indexer layers
-        // share one set of dims, so scratch is allocated once.
+        // runtime top-k is set (`--dsa off` clears it).
         let dsa = match (
             model.dsa_top_k(),
             model.layers().iter().find_map(|l| l.dsa.as_ref()),
         ) {
             (Some(top_k), Some(first)) if top_k > 0 => {
                 let (h_i, d_i) = (first.index_n_heads, first.index_head_dim);
+
+                // The indexer's query rows are `attn_q_b` applied to the
+                // *normalized Q-LoRA latent* (`qa_norm_buf`), so a DSA layer
+                // that projects Q directly from the hidden state has no input
+                // for the indexer to consume — the CPU path rejects the same
+                // shape with a ConfigError, and silently reading a stale
+                // `qa_norm_buf` here would produce wrong selections instead.
+                // (`LayerMeta::has_q_lora` is `q_proj.is_none()`, i.e. "uses
+                // the Q-LoRA path".)
+                //
+                // The scratch below is allocated once from `first`'s dims, so
+                // also reject a model whose indexers disagree on those dims
+                // rather than scoring later layers with the wrong shapes.
+                if cfg.mla.q_lora_rank.is_none() {
+                    return Err(BackendError::Unsupported(
+                        "DSA indexer requires the MLA layer's Q-LoRA path (q_lora_rank)".into(),
+                    ));
+                }
+                for (idx, (layer, meta)) in model.layers().iter().zip(&layer_meta).enumerate() {
+                    let Some(indexer) = layer.dsa.as_ref() else {
+                        continue;
+                    };
+                    if !meta.has_q_lora {
+                        return Err(BackendError::Unsupported(format!(
+                            "layer {idx}: DSA indexer requires the MLA layer's Q-LoRA path \
+                             (q_a_proj/q_a_norm/q_b_proj), but this layer projects Q directly"
+                        )));
+                    }
+                    if (
+                        indexer.index_n_heads,
+                        indexer.index_head_dim,
+                        indexer.rope_dims,
+                    ) != (h_i, d_i, first.rope_dims)
+                    {
+                        return Err(BackendError::Unsupported(format!(
+                            "layer {idx}: DSA indexer dims ({}, {}, {}) differ from the first \
+                             indexer's ({h_i}, {d_i}, {}); per-layer indexer geometry is not \
+                             supported on the fused GPU path",
+                            indexer.index_n_heads,
+                            indexer.index_head_dim,
+                            indexer.rope_dims,
+                            first.rope_dims,
+                        )));
+                    }
+                }
+
                 let inv_freq = stream
                     .clone_htod(&first.rope_inv_freq)
                     .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?;
@@ -355,6 +407,8 @@ impl DeepSeekGpuInference {
                         .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
                     scores_host: vec![0.0; max_seq],
                     sel_host: vec![0; max_seq],
+                    topk_scratch: Vec::with_capacity(max_seq),
+                    topk_out: Vec::with_capacity(max_seq),
                 })
             }
             _ => None,
@@ -422,8 +476,14 @@ impl DeepSeekGpuInference {
     ///
     /// ponytail: top-k runs on the host over a downloaded score buffer
     /// (`seq_len` floats down, `top_k` ints up per DSA layer per token) so it
-    /// reuses `model::dsa::select_topk` and is selection-identical to the CPU
-    /// path by construction. The O(seq_len * H_I * d_I) score FLOPs — the part
+    /// reuses `model::dsa::select_topk_into`, giving selection identical to the
+    /// CPU path whenever the score ordering is stable under float noise. It is
+    /// not identical *by construction*: the GPU and CPU score kernels reduce in
+    /// different orders, so a near-tie straddling the top-k cutoff can flip.
+    /// That is the one latent flakiness source in the
+    /// `gpu_and_cpu_sparse_selection_agree` test, which is why it asserts a
+    /// bounded divergence rather than exact index equality.
+    /// The O(seq_len * H_I * d_I) score FLOPs — the part
     /// that actually scales — stay on the device. Upgrade path if the transfer
     /// shows up in a profile at 100k+ context: a device-side top-k writing
     /// `dsa.sel` directly, validated against `select_topk`.
@@ -541,9 +601,14 @@ impl DeepSeekGpuInference {
                 &mut dsa.scores_host[..seq_len],
             )
             .map_err(|e| BackendError::OperationFailed(format!("dsa score dl: {e}")))?;
-        let selected = crate::model::dsa::select_topk(&dsa.scores_host[..seq_len], top_k);
-        let n = selected.len();
-        for (dst, &src) in dsa.sel_host[..n].iter_mut().zip(selected.iter()) {
+        crate::model::dsa::select_topk_into(
+            &dsa.scores_host[..seq_len],
+            top_k,
+            &mut dsa.topk_scratch,
+            &mut dsa.topk_out,
+        );
+        let n = dsa.topk_out.len();
+        for (dst, &src) in dsa.sel_host[..n].iter_mut().zip(dsa.topk_out.iter()) {
             *dst = src as i32;
         }
         self.stream
@@ -731,28 +796,11 @@ impl DeepSeekGpuInference {
                 )
                 .map_err(|e| BackendError::OperationFailed(format!("mla_rope_write: {e}")))?;
 
-                match selection {
-                    None => {
-                        crate::launch_kernel!(
-                            self.stream,
-                            self.kernels.mla_attn,
-                            config,
-                            &self.q_buf,
-                            &self.k_caches[layer_idx],
-                            &self.v_caches[layer_idx],
-                            &mut self.scores_scratch,
-                            &mut self.attn_out,
-                            &meta_softmax_scale,
-                            &(position as i32),
-                            &(heads as i32),
-                            &(qk_head as i32),
-                            &(v_head as i32),
-                            &(self.max_seq as i32)
-                        )
-                        .map_err(|e| BackendError::OperationFailed(format!("mla_attn: {e}")))?;
-                    }
-                    Some(sel_len) => {
-                        let dsa = self.dsa.as_ref().expect("selection implies DSA state");
+                // Matching on the pair keeps the "a selection implies DSA
+                // state" invariant unrepresentable rather than asserted: no
+                // `dsa` borrow, no sparse launch.
+                match (selection, self.dsa.as_ref()) {
+                    (Some(sel_len), Some(dsa)) => {
                         crate::launch_kernel!(
                             self.stream,
                             self.kernels.mla_attn_sparse,
@@ -773,6 +821,25 @@ impl DeepSeekGpuInference {
                         .map_err(|e| {
                             BackendError::OperationFailed(format!("mla_attn_sparse: {e}"))
                         })?;
+                    }
+                    _ => {
+                        crate::launch_kernel!(
+                            self.stream,
+                            self.kernels.mla_attn,
+                            config,
+                            &self.q_buf,
+                            &self.k_caches[layer_idx],
+                            &self.v_caches[layer_idx],
+                            &mut self.scores_scratch,
+                            &mut self.attn_out,
+                            &meta_softmax_scale,
+                            &(position as i32),
+                            &(heads as i32),
+                            &(qk_head as i32),
+                            &(v_head as i32),
+                            &(self.max_seq as i32)
+                        )
+                        .map_err(|e| BackendError::OperationFailed(format!("mla_attn: {e}")))?;
                     }
                 }
             }

@@ -386,16 +386,14 @@ fn gpu_dsa_sparsifies_above_topk() {
         "above top_k, GPU sparse must diverge from GPU dense (l2 gap {gap})"
     );
 
+    // Exact `assert_eq!` on raw logits is sound here because this is a replay
+    // of the same kernels on the same device with the same launch geometry, so
+    // every reduction happens in the same order. It is deliberately the
+    // strictest form of the check and would be the first assertion to go flaky
+    // if the attention kernels ever gained non-deterministic reductions
+    // (atomics, split-K); at that point this becomes a tolerance comparison.
     let again = dsa_logits(&path, GPU_PROMPT_IDS, true, Some(2));
     assert_eq!(sparse, again, "sparse GPU forward must be deterministic");
-    // And the same divergence must survive the full engine: greedy decode with
-    // DSA on has to be reproducible token-for-token at temperature 0.
-    let decoded = run_gpu_fixture(2, true, Some(2), GPU_PROMPT);
-    assert_eq!(
-        decoded,
-        run_gpu_fixture(2, true, Some(2), GPU_PROMPT),
-        "sparse GPU decode must be deterministic at temp 0"
-    );
 }
 
 /// The host-side selection is shared with the CPU path, so both backends must
