@@ -11,6 +11,14 @@
 //! The CPU [`DeepSeekModel`] is kept inside for the embedding table, the
 //! routing weights/config, and layer metadata. MTP heads are not used on
 //! this path (the speculative loop stays on the CPU model).
+//!
+//! GLM-5.2's DSA sparse attention (see [`DsaGpu`]) rides on the same fused
+//! path: per DSA layer per token the indexer key is projected/normed/roped
+//! into a per-layer MQA key cache, every cached position is scored on-device,
+//! and top-k selection runs on the *host* (reusing `model::dsa::select_topk`,
+//! so GPU selection is identical to CPU selection by construction) before the
+//! `mla_attn_sparse` kernel attends over the chosen positions. `--dsa off`
+//! and `seq_len <= top_k` route to the untouched dense `mla_attn` kernel.
 
 use std::sync::Arc;
 
@@ -55,6 +63,11 @@ struct LayerWeightNames {
     ffn_gate_shexp: String,
     ffn_up_shexp: String,
     ffn_down_shexp: String,
+    idx_q_b: String,
+    idx_k: String,
+    idx_k_norm: String,
+    idx_k_norm_bias: String,
+    idx_proj: String,
     expert_gate: Vec<String>,
     expert_up: Vec<String>,
     expert_down: Vec<String>,
@@ -95,11 +108,47 @@ impl LayerWeightNames {
             ffn_gate_shexp: format!("{p}.ffn_gate_shexp.weight"),
             ffn_up_shexp: format!("{p}.ffn_up_shexp.weight"),
             ffn_down_shexp: format!("{p}.ffn_down_shexp.weight"),
+            idx_q_b: format!("{p}.indexer.attn_q_b.weight"),
+            idx_k: format!("{p}.indexer.attn_k.weight"),
+            idx_k_norm: format!("{p}.indexer.k_norm.weight"),
+            idx_k_norm_bias: format!("{p}.indexer.k_norm.bias"),
+            idx_proj: format!("{p}.indexer.proj.weight"),
             expert_gate,
             expert_up,
             expert_down,
         }
     }
+}
+
+/// Device state for GLM-5.2's DSA sparse attention on the fused path.
+/// `None` for every model without a loaded indexer or with DSA switched off
+/// (`--dsa off`), in which case the forward is byte-for-byte the dense path.
+struct DsaGpu {
+    /// Indexer heads (`H_I`).
+    h_i: usize,
+    /// Per-head / per-key indexer dim (`d_I`).
+    d_i: usize,
+    /// Rotated dims at the end of each `d_I` row (`0` = rope disabled).
+    rope_dims: usize,
+    /// Selection size (`--dsa-topk`, else the model metadata's `index_topk`).
+    top_k: usize,
+    /// Plain-base indexer rope frequencies (no YaRN ramp), length rope_dims/2.
+    inv_freq: CudaSlice<f32>,
+    /// Per-layer MQA key cache `[max_seq, d_I]`; `None` for layers with no
+    /// indexer (e.g. an MTP `nextn` block).
+    key_caches: Vec<Option<CudaSlice<f32>>>,
+    /// Scratch: projected key, normed key, indexer query rows, head gates.
+    k: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    w: CudaSlice<f32>,
+    /// Device scores `[max_seq]` and selected positions `[max_seq]`.
+    scores: CudaSlice<f32>,
+    sel: CudaSlice<i32>,
+    /// Reused host buffers: score download + i32 selection upload. Sized once
+    /// so the per-token hot path allocates nothing.
+    scores_host: Vec<f32>,
+    sel_host: Vec<i32>,
 }
 
 pub struct DeepSeekGpuInference {
@@ -154,6 +203,9 @@ pub struct DeepSeekGpuInference {
     ffn_accum: CudaSlice<f32>,
     scores_scratch: CudaSlice<f32>,
     logits_buf: CudaSlice<f32>,
+
+    /// DSA sparse-attention state (GLM-5.2). `None` = dense attention.
+    dsa: Option<DsaGpu>,
 }
 
 impl DeepSeekGpuInference {
@@ -266,6 +318,48 @@ impl DeepSeekGpuInference {
             None
         };
 
+        // DSA (GLM-5.2): active only when the model carries indexers AND the
+        // runtime top-k is set (`--dsa off` clears it). All indexer layers
+        // share one set of dims, so scratch is allocated once.
+        let dsa = match (
+            model.dsa_top_k(),
+            model.layers().iter().find_map(|l| l.dsa.as_ref()),
+        ) {
+            (Some(top_k), Some(first)) if top_k > 0 => {
+                let (h_i, d_i) = (first.index_n_heads, first.index_head_dim);
+                let inv_freq = stream
+                    .clone_htod(&first.rope_inv_freq)
+                    .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?;
+                let key_caches = model
+                    .layers()
+                    .iter()
+                    .map(|l| match l.dsa {
+                        Some(_) => alloc(max_seq * d_i).map(Some),
+                        None => Ok(None),
+                    })
+                    .collect::<BackendResult<Vec<_>>>()?;
+                Some(DsaGpu {
+                    h_i,
+                    d_i,
+                    rope_dims: first.rope_dims,
+                    top_k,
+                    inv_freq,
+                    key_caches,
+                    k: alloc(d_i)?,
+                    k_norm: alloc(d_i)?,
+                    q: alloc(h_i * d_i)?,
+                    w: alloc(h_i)?,
+                    scores: alloc(max_seq)?,
+                    sel: stream
+                        .alloc_zeros::<i32>(max_seq)
+                        .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
+                    scores_host: vec![0.0; max_seq],
+                    sel_host: vec![0; max_seq],
+                })
+            }
+            _ => None,
+        };
+
         let this = Self {
             cfg: cfg.clone(),
             layer_meta,
@@ -300,6 +394,7 @@ impl DeepSeekGpuInference {
             ffn_accum: alloc(hidden_size)?,
             scores_scratch: alloc(heads * max_seq)?,
             logits_buf: alloc(cfg.vocab_size)?,
+            dsa,
             model,
         };
         eprintln!(
@@ -317,6 +412,144 @@ impl DeepSeekGpuInference {
     /// case it stays all-zero since `get_or_upload` is never called).
     pub fn vram_cache_stats(&self) -> crate::model::streaming::VramCacheStats {
         self.vram_cache.stats()
+    }
+
+    /// Compute this layer's DSA selection for `position`, writing the indexer
+    /// key into the layer's key cache and returning the number of selected
+    /// positions in `dsa.sel` (device-side, ascending), or `None` when
+    /// selection covers every cached position (`seq_len <= top_k`) — the
+    /// dense-equivalent case, which routes to the plain `mla_attn` kernel.
+    ///
+    /// ponytail: top-k runs on the host over a downloaded score buffer
+    /// (`seq_len` floats down, `top_k` ints up per DSA layer per token) so it
+    /// reuses `model::dsa::select_topk` and is selection-identical to the CPU
+    /// path by construction. The O(seq_len * H_I * d_I) score FLOPs — the part
+    /// that actually scales — stay on the device. Upgrade path if the transfer
+    /// shows up in a profile at 100k+ context: a device-side top-k writing
+    /// `dsa.sel` directly, validated against `select_topk`.
+    fn dsa_select(&mut self, layer_idx: usize, position: usize) -> BackendResult<Option<usize>> {
+        let Some(dsa) = self.dsa.as_mut() else {
+            return Ok(None);
+        };
+        let Some(key_cache) = dsa.key_caches[layer_idx].as_mut() else {
+            return Ok(None);
+        };
+        let (h_i, d_i, rope_dims, top_k) = (dsa.h_i, dsa.d_i, dsa.rope_dims, dsa.top_k);
+        let seq_len = position + 1;
+
+        // --- indexer key for this position: attn_k -> LayerNorm -> rope ---
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].idx_k,
+            None,
+            &self.h_norm,
+            &mut dsa.k,
+        )?;
+        norm_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            d_i,
+            self.cfg.norm_eps,
+            &self.layer_names[layer_idx].idx_k_norm,
+            &self.layer_names[layer_idx].idx_k_norm_bias,
+            &dsa.k,
+            &mut dsa.k_norm,
+        )?;
+        let rope_cfg = |rows: usize| LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.dsa_rope,
+            rope_cfg(1),
+            &mut dsa.k_norm,
+            &dsa.inv_freq,
+            &1i32,
+            &(d_i as i32),
+            &(rope_dims as i32),
+            &(position as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_rope(key): {e}")))?;
+        self.stream
+            .memcpy_dtod(
+                &dsa.k_norm,
+                &mut key_cache.slice_mut(position * d_i..(position + 1) * d_i),
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("dsa key cache write: {e}")))?;
+
+        // Below top_k every position is selected: dense attention is
+        // mathematically identical, so skip scoring entirely (the CPU path
+        // scores and discards; the output is the same either way).
+        if seq_len <= top_k {
+            return Ok(None);
+        }
+
+        // --- indexer query rows + per-head gates, then score every key ---
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].idx_q_b,
+            None,
+            &self.qa_norm_buf,
+            &mut dsa.q,
+        )?;
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.dsa_rope,
+            rope_cfg(h_i),
+            &mut dsa.q,
+            &dsa.inv_freq,
+            &(h_i as i32),
+            &(d_i as i32),
+            &(rope_dims as i32),
+            &(position as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_rope(query): {e}")))?;
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].idx_proj,
+            None,
+            &self.h_norm,
+            &mut dsa.w,
+        )?;
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.dsa_scores,
+            LaunchConfig::for_num_elems(seq_len as u32),
+            &dsa.q,
+            &*key_cache,
+            &dsa.w,
+            &mut dsa.scores,
+            &(seq_len as i32),
+            &(h_i as i32),
+            &(d_i as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_scores: {e}")))?;
+
+        // --- host top-k (shared with the CPU path), then upload indices ---
+        self.stream
+            .memcpy_dtoh(
+                &dsa.scores.slice(0..seq_len),
+                &mut dsa.scores_host[..seq_len],
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("dsa score dl: {e}")))?;
+        let selected = crate::model::dsa::select_topk(&dsa.scores_host[..seq_len], top_k);
+        let n = selected.len();
+        for (dst, &src) in dsa.sel_host[..n].iter_mut().zip(selected.iter()) {
+            *dst = src as i32;
+        }
+        self.stream
+            .memcpy_htod(&dsa.sel_host[..n], &mut dsa.sel.slice_mut(0..n))
+            .map_err(|e| BackendError::OperationFailed(format!("dsa sel ul: {e}")))?;
+        Ok(Some(n))
     }
 
     fn process_token(&mut self, token_id: u32, need_logits: bool) -> BackendResult<Vec<f32>> {
@@ -463,6 +696,13 @@ impl DeepSeekGpuInference {
                 &mut self.kvb_buf,
             )?;
 
+            // DSA sparse selection (GLM-5.2 only; `None` everywhere else and
+            // below top_k, which is dense-equivalent). Runs here — after
+            // `qa_norm_buf` (the indexer shares the normalized Q-LoRA latent
+            // `attn_q_b` consumes) and `h_norm` (its `attn_k`/`proj` inputs)
+            // are filled, and before the block that borrows the KV caches.
+            let selection = self.dsa_select(layer_idx, position)?;
+
             // Rope + cache write, then attention.
             {
                 let config = LaunchConfig {
@@ -491,23 +731,50 @@ impl DeepSeekGpuInference {
                 )
                 .map_err(|e| BackendError::OperationFailed(format!("mla_rope_write: {e}")))?;
 
-                crate::launch_kernel!(
-                    self.stream,
-                    self.kernels.mla_attn,
-                    config,
-                    &self.q_buf,
-                    &self.k_caches[layer_idx],
-                    &self.v_caches[layer_idx],
-                    &mut self.scores_scratch,
-                    &mut self.attn_out,
-                    &meta_softmax_scale,
-                    &(position as i32),
-                    &(heads as i32),
-                    &(qk_head as i32),
-                    &(v_head as i32),
-                    &(self.max_seq as i32)
-                )
-                .map_err(|e| BackendError::OperationFailed(format!("mla_attn: {e}")))?;
+                match selection {
+                    None => {
+                        crate::launch_kernel!(
+                            self.stream,
+                            self.kernels.mla_attn,
+                            config,
+                            &self.q_buf,
+                            &self.k_caches[layer_idx],
+                            &self.v_caches[layer_idx],
+                            &mut self.scores_scratch,
+                            &mut self.attn_out,
+                            &meta_softmax_scale,
+                            &(position as i32),
+                            &(heads as i32),
+                            &(qk_head as i32),
+                            &(v_head as i32),
+                            &(self.max_seq as i32)
+                        )
+                        .map_err(|e| BackendError::OperationFailed(format!("mla_attn: {e}")))?;
+                    }
+                    Some(sel_len) => {
+                        let dsa = self.dsa.as_ref().expect("selection implies DSA state");
+                        crate::launch_kernel!(
+                            self.stream,
+                            self.kernels.mla_attn_sparse,
+                            config,
+                            &self.q_buf,
+                            &self.k_caches[layer_idx],
+                            &self.v_caches[layer_idx],
+                            &mut self.scores_scratch,
+                            &mut self.attn_out,
+                            &dsa.sel,
+                            &(sel_len as i32),
+                            &meta_softmax_scale,
+                            &(heads as i32),
+                            &(qk_head as i32),
+                            &(v_head as i32),
+                            &(self.max_seq as i32)
+                        )
+                        .map_err(|e| {
+                            BackendError::OperationFailed(format!("mla_attn_sparse: {e}"))
+                        })?;
+                    }
+                }
             }
 
             linear_gpu(

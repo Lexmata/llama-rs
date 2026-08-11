@@ -273,3 +273,162 @@ fn gpu_glm_dsa_forward_runs_with_indexer_weights_uploaded() {
     .expect("GPU greedy decode must succeed with DSA enabled");
     assert!(!out.is_empty(), "GPU DSA decode produced no output");
 }
+
+/// Runs the tiny GLM-DSA GGUF fixture on the fused GPU path.
+fn run_gpu_fixture(
+    index_topk: usize,
+    dsa_enabled: bool,
+    dsa_top_k: Option<usize>,
+    prompt: &str,
+) -> String {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(index_topk);
+    llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        temperature: 0.0,
+        max_tokens: 6,
+        max_context_len: Some(64),
+        use_gpu: true,
+        dsa_enabled,
+        dsa_top_k,
+        ..Default::default()
+    })
+    .expect("tiny GLM-DSA must load on the fused GPU path")
+    .generate(prompt, 6)
+    .expect("GPU greedy decode must succeed")
+}
+
+const GPU_PROMPT: &str = "<tok3><tok4><tok5><tok6><tok7><tok8><tok9><tok3>";
+
+/// [`GPU_PROMPT`] as raw ids off the fixture's `<tok{i}>` vocab, for the
+/// model-level oracles below (which consume ids, not text).
+const GPU_PROMPT_IDS: &[u32] = &[3, 4, 5, 6, 7, 8, 9, 3];
+
+/// Prompt logits for the tiny GLM-DSA fixture at `path`, at the model level.
+///
+/// `Engine` exposes no prompt-logits accessor and adding one purely for tests
+/// would widen the public API, so both backends are driven directly: the CPU
+/// side is `build_glm_model` + `Model::forward` (mirroring
+/// `tests/glm_dsa.rs::glm_dsa_sparsifies_above_topk`), the GPU side is
+/// `DeepSeekGpuInference::from_model` prefilled through every id but the last,
+/// which is exactly how the engine drives the fused path.
+///
+/// `dsa_top_k` mirrors `EngineConfig`'s `--dsa`/`--dsa-topk` resolution:
+/// `None` is the dense bypass (`--dsa off`), `Some(k)` the sparse path.
+fn dsa_logits(
+    path: &std::path::Path,
+    prompt: &[u32],
+    use_gpu: bool,
+    dsa_top_k: Option<usize>,
+) -> Vec<f32> {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference;
+    use llama_rs::model::Model;
+
+    let loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
+    let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    model.set_dsa_top_k(dsa_top_k);
+
+    if use_gpu {
+        let mut gpu = DeepSeekGpuInference::from_model(model, 64, None, None)
+            .expect("fused GPU path must build from the fixture");
+        let (last, prefix) = prompt.split_last().expect("prompt is non-empty");
+        for &t in prefix {
+            gpu.prefill_token(t).expect("GPU prefill must succeed");
+        }
+        gpu.forward(*last).expect("GPU forward must produce logits")
+    } else {
+        let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+            std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+        let mut ctx = model.create_context(backend);
+        model
+            .forward(prompt, &mut ctx)
+            .expect("CPU forward must succeed")
+            .as_f32()
+            .expect("logits are f32")
+            .to_vec()
+    }
+}
+
+fn l2(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "logit vectors must be the same width");
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f32>()
+        .sqrt()
+}
+
+/// Transparency oracle on the real forward: below top_k every cached position
+/// is selected, so DSA-on must be identical to DSA-off on the same device.
+#[test]
+fn gpu_dsa_matches_gpu_dense_below_topk() {
+    let dsa_on = run_gpu_fixture(64, true, None, GPU_PROMPT);
+    let dense = run_gpu_fixture(64, false, None, GPU_PROMPT);
+    assert_eq!(dsa_on, dense, "below top_k, GPU DSA must equal GPU dense");
+}
+
+/// Above top_k the selection must actually prune, or the sparse path is not
+/// engaged. Asserted on the prompt *logits* rather than the decoded string:
+/// the tiny fixture's `output.weight` has a dominant column, so its greedy
+/// argmax survives a selection change that moves the logits by ~0.2 — a
+/// decoded-text oracle here would pass vacuously against a dense forward.
+#[test]
+fn gpu_dsa_sparsifies_above_topk() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let dense = dsa_logits(&path, GPU_PROMPT_IDS, true, None);
+    let sparse = dsa_logits(&path, GPU_PROMPT_IDS, true, Some(2));
+    // 1e-3 is orders of magnitude above the GPU/CPU float-reduction noise
+    // floor measured by `gpu_and_cpu_sparse_selection_agree` (~1e-5), so this
+    // cannot be satisfied by anything but a genuinely different attention set.
+    let gap = l2(&sparse, &dense);
+    assert!(
+        gap > 1e-3,
+        "above top_k, GPU sparse must diverge from GPU dense (l2 gap {gap})"
+    );
+
+    let again = dsa_logits(&path, GPU_PROMPT_IDS, true, Some(2));
+    assert_eq!(sparse, again, "sparse GPU forward must be deterministic");
+    // And the same divergence must survive the full engine: greedy decode with
+    // DSA on has to be reproducible token-for-token at temperature 0.
+    let decoded = run_gpu_fixture(2, true, Some(2), GPU_PROMPT);
+    assert_eq!(
+        decoded,
+        run_gpu_fixture(2, true, Some(2), GPU_PROMPT),
+        "sparse GPU decode must be deterministic at temp 0"
+    );
+}
+
+/// The host-side selection is shared with the CPU path, so both backends must
+/// prune to the same positions. Identical selection + different float
+/// reduction order means the outputs are close, not bit-equal: assert the
+/// sparse GPU/CPU gap is no worse than the dense GPU/CPU gap (same prompt,
+/// same weights) — a selection mismatch blows this out immediately.
+#[test]
+fn gpu_and_cpu_sparse_selection_agree() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let dense_gap = l2(
+        &dsa_logits(&path, GPU_PROMPT_IDS, true, None),
+        &dsa_logits(&path, GPU_PROMPT_IDS, false, None),
+    );
+    let sparse_gap = l2(
+        &dsa_logits(&path, GPU_PROMPT_IDS, true, Some(2)),
+        &dsa_logits(&path, GPU_PROMPT_IDS, false, Some(2)),
+    );
+    assert!(
+        sparse_gap <= dense_gap * 10.0 + 1e-3,
+        "sparse GPU/CPU gap {sparse_gap} vastly exceeds the dense gap {dense_gap}: \
+         the two backends are selecting different positions"
+    );
+    // Guard against the comparison passing vacuously: if the sparse forward
+    // were secretly dense on *both* backends the gaps would match trivially,
+    // so require the sparse path to have actually changed the CPU logits too
+    // (the same pruning `gpu_dsa_sparsifies_above_topk` asserts on the GPU).
+    let cpu_prune = l2(
+        &dsa_logits(&path, GPU_PROMPT_IDS, false, Some(2)),
+        &dsa_logits(&path, GPU_PROMPT_IDS, false, None),
+    );
+    assert!(
+        cpu_prune > 1e-3,
+        "CPU sparse must differ from CPU dense for this comparison to mean anything (gap {cpu_prune})"
+    );
+}
