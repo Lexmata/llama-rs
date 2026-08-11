@@ -283,3 +283,31 @@ fn glm_dsa_sparsifies_above_topk() {
         "above top_k, sparse attention must diverge from dense"
     );
 }
+
+/// The runnable tiny GLM-DSA GGUF fixture must load and decode on CPU, with
+/// a live DSA config, and must be dense-equivalent below `top_k`. This is the
+/// fixture the CUDA tests in `tests/glm_dsa_gpu.rs` reuse.
+#[test]
+fn tiny_glm_dsa_gguf_loads_and_matches_dense_below_topk() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+
+    let run = |dsa_enabled: bool| {
+        llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            temperature: 0.0,
+            max_tokens: 8,
+            max_context_len: Some(64),
+            dsa_enabled,
+            ..Default::default()
+        })
+        .expect("tiny glm-dsa GGUF must load")
+        .generate("<tok3><tok4><tok5>", 8)
+        .expect("greedy decode must succeed")
+    };
+
+    assert_eq!(
+        run(true),
+        run(false),
+        "below top_k, DSA must be identical to dense on the GGUF fixture"
+    );
+}
