@@ -136,7 +136,8 @@ pub struct EngineConfig {
     /// Override the DSA top-k selection size. `None` (the default) uses the
     /// value from the model's own metadata (`DsaConfig::index_topk`); `Some`
     /// overrides it (the `--dsa-topk` CLI flag). Ignored when `dsa_enabled`
-    /// is `false`.
+    /// is `false`. `Some(0)` is rejected by [`Engine::load`] — see
+    /// [`validate_dsa_top_k`].
     pub dsa_top_k: Option<usize>,
 }
 
@@ -484,6 +485,39 @@ fn reject_non_mla_gpu_streaming(config: &EngineConfig) -> Result<(), EngineError
     Ok(())
 }
 
+/// Reject a DSA top-k override of `0`.
+///
+/// `0` is not a synonym for "disable DSA" — it means two *different* wrong
+/// things depending on the backend, and neither is what a user typing
+/// `--dsa-topk 0` could plausibly want:
+///
+/// - CPU: `seq_len <= top_k` is false at every position, so `select_topk`
+///   returns an empty selection, `MlaLayer::attention` runs with `kv_len == 0`
+///   and a zero softmax denominator, and every layer's attention output is
+///   zeroed — silent garbage generation, no error.
+/// - Fused CUDA: `DeepSeekGpuInference::from_model`'s `top_k > 0` guard fails,
+///   so no `DsaGpu` is built and the model runs fully dense, silently ignoring
+///   the flag.
+///
+/// Checked here (in `Engine::load`, ahead of any model construction) rather
+/// than only at the CLI so the TOML-config route (`Config::dsa_top_k`) and
+/// library embedders are covered too: this is the single choke point through
+/// which every `set_dsa_top_k` call is reached. Gated on `dsa_enabled` because
+/// `--dsa off` already discards the override entirely, so `--dsa off
+/// --dsa-topk 0` is genuinely inert rather than wrong.
+fn validate_dsa_top_k(dsa_enabled: bool, dsa_top_k: Option<usize>) -> Result<(), EngineError> {
+    if dsa_enabled && dsa_top_k == Some(0) {
+        return Err(EngineError::Other(
+            "--dsa-topk must be at least 1; use `--dsa off` to disable DSA \
+             (top-k 0 would select no positions at all, zeroing every \
+             attention output on CPU and being ignored outright on the fused \
+             GPU path)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Load a model and create an inference engine.
     ///
@@ -503,6 +537,7 @@ impl Engine {
             config.streaming.as_ref(),
             gpu_streaming_supported(),
         )?;
+        validate_dsa_top_k(config.dsa_enabled, config.dsa_top_k)?;
 
         let path = std::path::Path::new(&config.model_path);
 
@@ -2364,7 +2399,7 @@ mod tests {
 mod phase5_guard_tests {
     use super::{
         EngineConfig, EngineError, gpu_streaming_supported, reject_non_mla_gpu_streaming,
-        validate_gpu_streaming,
+        validate_dsa_top_k, validate_gpu_streaming,
     };
     use crate::model::streaming::{CacheMode, StreamingConfig};
 
@@ -2468,5 +2503,38 @@ mod phase5_guard_tests {
             ..Default::default()
         };
         assert!(reject_non_mla_gpu_streaming(&cpu_stream).is_ok());
+    }
+
+    // --- validate_dsa_top_k (A1: `--dsa-topk 0` means two different things) ---
+
+    #[test]
+    fn dsa_top_k_zero_is_rejected() {
+        let err = validate_dsa_top_k(true, Some(0)).expect_err("top-k 0 must be rejected");
+        match err {
+            EngineError::Other(msg) => {
+                assert!(
+                    msg.contains("at least 1") && msg.contains("--dsa off"),
+                    "the error must state the minimum and point at the supported \
+                     way to disable DSA, got: {msg}"
+                );
+            }
+            other => panic!("expected Other, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dsa_top_k_zero_is_inert_when_dsa_is_off() {
+        // `--dsa off` discards the override before it can reach
+        // `set_dsa_top_k`, so 0 is genuinely harmless there.
+        assert!(validate_dsa_top_k(false, Some(0)).is_ok());
+    }
+
+    #[test]
+    fn dsa_top_k_accepts_one_and_unset() {
+        // 1 is the smallest meaningful selection (attend to a single position).
+        assert!(validate_dsa_top_k(true, Some(1)).is_ok());
+        assert!(validate_dsa_top_k(true, Some(2048)).is_ok());
+        // Unset: the model's own `index_topk` metadata wins.
+        assert!(validate_dsa_top_k(true, None).is_ok());
     }
 }

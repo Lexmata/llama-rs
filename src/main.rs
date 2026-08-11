@@ -99,7 +99,9 @@ enum Commands {
         dsa: DsaToggle,
 
         /// Override DSA's top-k selection size (default: from the model's
-        /// own metadata). Ignored when `--dsa off`.
+        /// own metadata). Must be at least 1 — `0` is rejected, since it
+        /// would select no positions at all; use `--dsa off` to disable DSA.
+        /// Ignored when `--dsa off`.
         #[arg(long, value_name = "N")]
         dsa_topk: Option<usize>,
 

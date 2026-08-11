@@ -392,7 +392,7 @@ GLM-5.2 (`glm_moe_dsa` / `GlmMoeDsaForCausalLM`) runs DSA sparse attention on bo
 
 Top-k selection runs on the host for both backends using the same selection code (`model::dsa::select_topk`), so GPU and CPU agree on the selected positions whenever the score ordering is stable under float noise. The GPU and CPU score kernels use different float reduction orders, so near-ties within ~1e-6 of each other around the top-k cutoff can legitimately order differently. GPU vs CPU numeric output is close but not bit-identical (a pre-existing property of the fused path).
 
-**Known limitation:** MTP (multi-token prediction) on GLM is phase 6d and is not available on the GPU path.
+**Known limitation:** MTP (multi-token prediction) on GLM is not available on the GPU path.
 
 ## RAG (Retrieval-Augmented Generation)
 

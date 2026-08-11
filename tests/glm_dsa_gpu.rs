@@ -129,6 +129,125 @@ fn dsa_rope_kernel_matches_cpu_interleaved_partial_rope() {
     }
 }
 
+/// `rope_dims > d_i` makes `dsa_rope`'s `(d_i - rope_dims)` offset negative in
+/// `int` arithmetic, which would write *ahead* of `data` — out of bounds with no
+/// fault. Host-side validation rejects that geometry (`validate_dsa_supported`),
+/// and the kernel must additionally treat it as a no-op rather than corrupt
+/// memory. Asserted by fencing the row buffer with sentinel padding on both
+/// sides and requiring the whole allocation to come back untouched.
+#[test]
+fn dsa_rope_kernel_is_a_noop_when_rope_dims_exceeds_head_dim() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (rows, d_i) = (3usize, 8usize);
+    const PAD: usize = 16;
+    // The kernel is handed a pointer PAD floats into the buffer, so a negative
+    // offset lands inside the leading pad instead of outside the allocation —
+    // which is what makes the corruption observable rather than UB.
+    let buf: Vec<f32> = (0..PAD + rows * d_i + PAD)
+        .map(|i| ((i as f32) * 0.31).sin())
+        .collect();
+    let inv_freq: Vec<f32> = (0..8).map(|i| 1.0 / (i as f32 + 1.0)).collect();
+
+    let mut d_buf = stream.clone_htod(&buf).unwrap();
+    let d_inv = stream.clone_htod(&inv_freq).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (rows as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    // rope_dims = d_i + 4: offset would be -4 floats per row. Scoped so the
+    // mutable borrow of `d_buf` ends before the readback below.
+    {
+        let mut view = d_buf.slice_mut(PAD..PAD + rows * d_i);
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.dsa_rope,
+            cfg,
+            &mut view,
+            &d_inv,
+            &(rows as i32),
+            &(d_i as i32),
+            &((d_i + 4) as i32),
+            &7i32
+        )
+        .unwrap();
+    }
+
+    let got = stream.clone_dtoh(&d_buf).unwrap();
+    assert_eq!(
+        got, buf,
+        "rope_dims > d_i must leave the buffer (and its padding) completely untouched"
+    );
+}
+
+/// An ODD `rope_dims` rotates `rope_dims / 2` interleaved pairs and leaves the
+/// unpaired trailing dimension alone — the same thing `model::dsa`'s CPU twin
+/// does (`inv_freq` is `rope_dims / 2` long), so parity is preserved. Pinned
+/// here so the behavior is a checked contract rather than an accident of integer
+/// division.
+#[test]
+fn dsa_rope_kernel_leaves_the_unpaired_dim_of_an_odd_rope_dims_alone() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (rows, d_i, rope_dims, position) = (2usize, 8usize, 5usize, 3usize);
+    let data: Vec<f32> = (0..rows * d_i).map(|i| ((i as f32) * 0.41).sin()).collect();
+    let inv_freq: Vec<f32> = (0..rope_dims / 2)
+        .map(|i| 1.0 / 10000f32.powf(2.0 * i as f32 / rope_dims as f32))
+        .collect();
+
+    // CPU reference: rotate the rope_dims/2 = 2 leading pairs of the rotary
+    // slice; the 5th (unpaired) element stays as-is.
+    let mut want = data.clone();
+    for r in 0..rows {
+        let off = r * d_i + (d_i - rope_dims);
+        for (i, &freq) in inv_freq.iter().enumerate() {
+            let theta = position as f32 * freq;
+            let (c, s) = (theta.cos(), theta.sin());
+            let (x0, x1) = (want[off + 2 * i], want[off + 2 * i + 1]);
+            want[off + 2 * i] = x0 * c - x1 * s;
+            want[off + 2 * i + 1] = x0 * s + x1 * c;
+        }
+    }
+
+    let mut d_data = stream.clone_htod(&data).unwrap();
+    let d_inv = stream.clone_htod(&inv_freq).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (rows as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_rope,
+        cfg,
+        &mut d_data,
+        &d_inv,
+        &(rows as i32),
+        &(d_i as i32),
+        &(rope_dims as i32),
+        &(position as i32)
+    )
+    .unwrap();
+
+    let got = stream.clone_dtoh(&d_data).unwrap();
+    for (i, (g, e)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - e).abs() < 1e-5, "rope[{i}]: gpu={g} cpu={e}");
+    }
+    // The unpaired trailing dim of each row must be bit-identical to the input.
+    for r in 0..rows {
+        let last = r * d_i + d_i - 1;
+        assert_eq!(
+            got[last], data[last],
+            "row {r}: the unpaired trailing rope dim must be untouched"
+        );
+    }
+}
+
 #[test]
 fn mla_attn_sparse_over_all_positions_equals_dense_mla_attn() {
     let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
@@ -236,14 +355,119 @@ fn mla_attn_sparse_over_all_positions_equals_dense_mla_attn() {
     );
 }
 
+/// Degenerate selections must not produce NaN/garbage or read past the caches.
+///
+/// - `sel_len == 0` divided by a zero softmax denominator before the guard,
+///   giving `inf * 0` per value dim.
+/// - An out-of-range `sel[i]` indexed the key/value caches past `max_seq`
+///   (silent garbage read, or a fault).
+///
+/// Neither is reachable through `dsa_select` today, which is exactly why they
+/// need a direct kernel-level test: nothing else would notice a regression.
+#[test]
+fn mla_attn_sparse_handles_empty_and_out_of_range_selections() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (heads, qk_head, v_head, max_seq) = (2usize, 16usize, 16usize, 32usize);
+    let q: Vec<f32> = (0..heads * qk_head)
+        .map(|i| ((i as f32) * 0.13).sin())
+        .collect();
+    let k: Vec<f32> = (0..heads * max_seq * qk_head)
+        .map(|i| ((i as f32) * 0.07).cos())
+        .collect();
+    let v: Vec<f32> = (0..heads * max_seq * v_head)
+        .map(|i| ((i as f32) * 0.017).sin())
+        .collect();
+    let scale = 1.0f32 / (qk_head as f32).sqrt();
+
+    let d_q = stream.clone_htod(&q).unwrap();
+    let d_k = stream.clone_htod(&k).unwrap();
+    let d_v = stream.clone_htod(&v).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut d_scores = stream.alloc_zeros::<f32>(heads * max_seq).unwrap();
+
+    // `sel_len` is passed separately from the buffer so the empty case can hand
+    // the kernel a real (non-zero-sized) allocation with a length of 0.
+    let run =
+        |sel: &[i32], sel_len: usize, d_scores: &mut cudarc::driver::CudaSlice<f32>| -> Vec<f32> {
+            let d_sel = stream.clone_htod(&sel.to_vec()).unwrap();
+            // Non-zero fill, so "output was zeroed" is a real observation rather
+            // than the allocator's initial state.
+            let mut d_out = stream.clone_htod(&vec![7.0f32; heads * v_head]).unwrap();
+            llama_rs::launch_kernel!(
+                stream,
+                kernels.mla_attn_sparse,
+                cfg,
+                &d_q,
+                &d_k,
+                &d_v,
+                d_scores,
+                &mut d_out,
+                &d_sel,
+                &(sel_len as i32),
+                &scale,
+                &(heads as i32),
+                &(qk_head as i32),
+                &(v_head as i32),
+                &(max_seq as i32)
+            )
+            .unwrap();
+            stream.clone_dtoh(&d_out).unwrap()
+        };
+
+    // Empty selection: all-zero output, no NaN/inf. The buffer holds valid
+    // indices the kernel must not look at, so a missing `sel_len <= 0` guard
+    // shows up as a non-zero result rather than a crash.
+    let empty = run(&[0, 1, 2], 0, &mut d_scores);
+    assert!(
+        empty.iter().all(|x| *x == 0.0),
+        "an empty selection must zero the output, got {empty:?}"
+    );
+
+    // Every index out of range (negative and >= max_seq): also all-zero.
+    let bad = [-1, max_seq as i32, max_seq as i32 + 100];
+    let all_bad = run(&bad, bad.len(), &mut d_scores);
+    assert!(
+        all_bad.iter().all(|x| *x == 0.0),
+        "a fully out-of-range selection must zero the output, got {all_bad:?}"
+    );
+
+    // Mixed: the out-of-range entries must be ignored entirely, leaving exactly
+    // the result of the valid subset alone.
+    let valid_only = run(&[0, 3, 5], 3, &mut d_scores);
+    let mixed = [-1, 0, 3, max_seq as i32, 5, max_seq as i32 * 2];
+    let padded = run(&mixed, mixed.len(), &mut d_scores);
+    assert_eq!(
+        padded, valid_only,
+        "out-of-range selections must be dropped, not weighted"
+    );
+    assert!(
+        valid_only.iter().all(|x| x.is_finite()),
+        "valid subset output must be finite, got {valid_only:?}"
+    );
+}
+
 /// The fused GPU path must find every DSA indexer tensor in the weight store.
 /// Proven indirectly but decisively: with DSA enabled, a GPU forward on the
 /// runnable GLM-DSA fixture must succeed and produce finite logits — a
 /// missing `blk.N.indexer.*` entry makes `linear_gpu`/`norm_gpu` fail the
-/// name lookup, so this cannot pass vacuously once Task 5 wires the forward.
+/// name lookup.
+///
+/// The fixture is deliberately built with `index_topk = 2` against a 3-token
+/// prompt so `dsa_select` runs past its `seq_len <= top_k` early return and
+/// actually looks up all five names. With a large `index_topk` (the fixture's
+/// other callers) selection covers everything, `dsa_select` returns before
+/// touching `idx_q_b`/`idx_proj`, and a missing entry for either of those two
+/// would go unnoticed here.
 #[test]
 fn gpu_glm_dsa_forward_runs_with_indexer_weights_uploaded() {
-    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
 
     // Sanity: the store must actually carry the indexer weights. Uses the
     // model-side view of the same tensors, so a rename on either side trips.
@@ -360,10 +584,19 @@ fn l2(a: &[f32], b: &[f32]) -> f32 {
 
 /// Transparency oracle on the real forward: below top_k every cached position
 /// is selected, so DSA-on must be identical to DSA-off on the same device.
+///
+/// Asserted on the prompt *logit vector*, not the decoded string. The fixture
+/// plants a dominant `output.weight` column (see `tests/common/mod.rs`) to make
+/// greedy argmax deterministic, and that same dominance makes the argmax
+/// survive essentially any change to the attended set — a decoded-text oracle
+/// here is not capable of failing. Below top_k both configurations launch the
+/// identical dense `mla_attn` kernel with the same launch geometry, so exact
+/// `assert_eq!` on the logits is valid and strictly stronger than a tolerance.
 #[test]
 fn gpu_dsa_matches_gpu_dense_below_topk() {
-    let dsa_on = run_gpu_fixture(64, true, None, GPU_PROMPT);
-    let dense = run_gpu_fixture(64, false, None, GPU_PROMPT);
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    let dsa_on = dsa_logits(&path, GPU_PROMPT_IDS, true, Some(64));
+    let dense = dsa_logits(&path, GPU_PROMPT_IDS, true, None);
     assert_eq!(dsa_on, dense, "below top_k, GPU DSA must equal GPU dense");
 }
 
@@ -484,6 +717,13 @@ fn run_real_glm52_gpu(dsa_enabled: bool, dsa_top_k: Option<usize>) -> String {
         streaming: Some(StreamingConfig {
             enabled: true,
             cache: CacheMode::Lru,
+            // `/4`, not the CLI's usual `/2`: on this unified-memory host the
+            // MemAvailable figure `available_ram_bytes()` reports is the same
+            // physical pool the GPU allocates from, so a half-of-available
+            // expert budget stacks on top of the ~21.5 GB device-resident
+            // dense core, the fused path's 12 GiB VRAM expert cache and the
+            // mmap page cache, and OOMs. `/2` is fine on a discrete GPU, where
+            // the device allocations come out of separate VRAM.
             budget_bytes: Some(available / 4),
             ..Default::default()
         }),

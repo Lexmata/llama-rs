@@ -227,12 +227,15 @@ struct DsaLayerShape {
     /// This is [`LayerMeta::has_q_lora`], whose name reads backwards from its
     /// definition (`q_proj.is_none()`) — hence the explicit field name here.
     uses_q_lora: bool,
+    /// True when this layer's indexer `k_norm.bias` tensor carries a name.
+    /// Meaningless (and ignored) when `indexer_dims` is `None`.
+    k_norm_bias_named: bool,
 }
 
 /// Rejects DSA models the fused GPU path cannot honor, before any device state
 /// is allocated. No-op for models without indexers.
 ///
-/// Two things are checked, both of which would otherwise be silent corruption
+/// Four things are checked, all of which would otherwise be silent corruption
 /// rather than an error:
 ///
 /// 1. **Q-LoRA.** The indexer's query rows are `attn_q_b` applied to the
@@ -244,6 +247,26 @@ struct DsaLayerShape {
 ///    caches are sized once from the first indexer's dims, so a later indexer
 ///    with different dims would be scored with the wrong shapes into undersized
 ///    buffers.
+/// 3. **A named `k_norm.bias`.** The indexer key is LayerNorm'd, not
+///    RMSNorm'd, and `norm_gpu` picks between the two purely on whether the
+///    bias name is present in the [`GpuWeightStore`] — while `upload_*`'s
+///    per-tensor closure silently skips any tensor with no name. An unnamed
+///    bias therefore degrades the indexer to RMSNorm (dropping the learned
+///    shift) with no error anywhere, producing quietly wrong indexer keys and
+///    hence a wrong selection. Not reachable through today's GGUF/SafeTensors
+///    loaders, which always name what they load; checked here so it stays
+///    unreachable.
+/// 4. **`rope_dims <= index_head_dim`.** The `dsa_rope` kernel addresses the
+///    rotary slice as `data + r * d_i + (d_i - rope_dims)`, with both operands
+///    `int`: a `rope_dims` wider than `d_i` makes that offset *negative* and
+///    the kernel writes outside the key/query buffers entirely — device memory
+///    corruption with no error reported anywhere. (The CPU twin,
+///    `DsaIndexer::apply_partial_rope`, computes the same offset on `usize`
+///    and underflow-panics instead; it rejects this shape at construction, see
+///    `model::deepseek`.) `rope_dims` and `index_head_dim` come from two
+///    unrelated metadata keys (`{arch}.rope.dimension_count` and
+///    `{arch}.attention.indexer.key_length`), so nothing else forces the
+///    relationship.
 fn validate_dsa_supported(
     q_lora_rank: Option<usize>,
     layers: &[DsaLayerShape],
@@ -260,6 +283,14 @@ fn validate_dsa_supported(
         let Some(dims) = layer.indexer_dims else {
             continue;
         };
+        let (_, d_i, rope_dims) = dims;
+        if rope_dims > d_i {
+            return Err(BackendError::Unsupported(format!(
+                "layer {idx}: DSA indexer rope_dims {rope_dims} exceeds index_head_dim \
+                 {d_i}; the partial-rope offset (index_head_dim - rope_dims) would be \
+                 negative and dsa_rope would write outside the indexer key/query buffers"
+            )));
+        }
         if !layer.uses_q_lora {
             return Err(BackendError::Unsupported(format!(
                 "layer {idx}: DSA indexer requires the MLA layer's Q-LoRA path \
@@ -271,6 +302,13 @@ fn validate_dsa_supported(
                 "layer {idx}: DSA indexer dims {dims:?} differ from the first indexer's \
                  {first_dims:?} (index_n_heads, index_head_dim, rope_dims); per-layer \
                  indexer geometry is not supported on the fused GPU path"
+            )));
+        }
+        if !layer.k_norm_bias_named {
+            return Err(BackendError::Unsupported(format!(
+                "layer {idx}: DSA indexer k_norm.bias has no tensor name, so it cannot be \
+                 uploaded or looked up; the indexer key would silently be RMSNorm'd instead \
+                 of LayerNorm'd"
             )));
         }
     }
@@ -408,6 +446,10 @@ impl DeepSeekGpuInference {
                                 .as_ref()
                                 .map(|d| (d.index_n_heads, d.index_head_dim, d.rope_dims)),
                             uses_q_lora: m.has_q_lora,
+                            k_norm_bias_named: l
+                                .dsa
+                                .as_ref()
+                                .is_some_and(|d| d.k_norm.bias.name().is_some()),
                         })
                         .collect::<Vec<_>>(),
                 )?;
@@ -1159,6 +1201,7 @@ mod tests {
         DsaLayerShape {
             indexer_dims: Some(DIMS),
             uses_q_lora: true,
+            k_norm_bias_named: true,
         }
     }
 
@@ -1166,6 +1209,7 @@ mod tests {
         DsaLayerShape {
             indexer_dims: None,
             uses_q_lora: true,
+            k_norm_bias_named: false,
         }
     }
 
@@ -1208,6 +1252,7 @@ mod tests {
             DsaLayerShape {
                 indexer_dims: Some(DIMS),
                 uses_q_lora: false,
+                k_norm_bias_named: true,
             },
         ];
         let err = validate_dsa_supported(Some(512), &layers)
@@ -1235,6 +1280,7 @@ mod tests {
                 DsaLayerShape {
                     indexer_dims: Some(dims),
                     uses_q_lora: true,
+                    k_norm_bias_named: true,
                 },
             ];
             let err = validate_dsa_supported(Some(512), &layers)
@@ -1245,5 +1291,56 @@ mod tests {
                 "error for divergent {what} must name the layer and the dims: {msg}"
             );
         }
+    }
+
+    /// A `rope_dims` wider than `index_head_dim` makes `dsa_rope`'s
+    /// `(d_i - rope_dims)` offset negative, so the kernel writes *ahead* of the
+    /// indexer key/query buffers — silent device memory corruption. Must be a
+    /// hard error before any device state is allocated.
+    #[test]
+    fn rejects_rope_dims_wider_than_index_head_dim() {
+        let (h, d, _) = DIMS;
+        let layers = vec![DsaLayerShape {
+            indexer_dims: Some((h, d, d + 1)),
+            uses_q_lora: true,
+            k_norm_bias_named: true,
+        }];
+        let err = validate_dsa_supported(Some(512), &layers)
+            .expect_err("rope_dims > index_head_dim must be rejected");
+        let msg = format!("{err}");
+        assert!(msg.contains("layer 0"), "error must name the layer: {msg}");
+        assert!(
+            msg.contains("rope_dims") && msg.contains("index_head_dim"),
+            "error must name both dims: {msg}"
+        );
+
+        // Caught on a *later* layer too, not just the one the geometry is
+        // sampled from (a uniform-but-invalid model must not slip past by
+        // matching `first_dims`).
+        let bad = DsaLayerShape {
+            indexer_dims: Some((h, d, d + 1)),
+            uses_q_lora: true,
+            k_norm_bias_named: true,
+        };
+        let err = validate_dsa_supported(Some(512), &[dsa_layer(), bad])
+            .expect_err("a later layer's oversized rope_dims must be rejected");
+        assert!(
+            format!("{err}").contains("layer 1"),
+            "error must name the offending layer: {err}"
+        );
+    }
+
+    /// The boundary: `rope_dims == index_head_dim` rotates the whole vector
+    /// (offset 0) and is legitimate — the guard must not be `>=`.
+    #[test]
+    fn accepts_rope_dims_equal_to_index_head_dim() {
+        let (h, d, _) = DIMS;
+        let layers = vec![DsaLayerShape {
+            indexer_dims: Some((h, d, d)),
+            uses_q_lora: true,
+            k_norm_bias_named: true,
+        }];
+        validate_dsa_supported(Some(512), &layers)
+            .expect("full-width rope (offset 0) must be accepted");
     }
 }

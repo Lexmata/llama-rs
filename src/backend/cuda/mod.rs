@@ -52,7 +52,14 @@ pub mod deepseek_gpu;
 pub mod dequant_weights;
 #[cfg(feature = "cuda")]
 pub mod gpu_only;
+/// Raw CUDA kernel handles. `pub` only so integration tests
+/// (`tests/glm_dsa_gpu.rs`) can launch individual kernels against CPU
+/// references without a device-side test harness inside the crate;
+/// `#[doc(hidden)]` keeps it out of the published API surface, since the
+/// launch contracts (grid geometry, buffer sizes, `int` argument widths) are
+/// internal and unstable.
 #[cfg(feature = "cuda")]
+#[doc(hidden)]
 pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;

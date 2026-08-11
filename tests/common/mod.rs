@@ -1505,7 +1505,13 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
     const DENSE_FFN: usize = 24;
     const FIRST_K_DENSE: usize = 1;
     const IDX_HEADS: usize = 4;
-    const IDX_DIM: usize = 8;
+    // Deliberately WIDER than the indexer's rope width (`rope_dims` comes from
+    // `{arch}.rope.dimension_count` == QK_ROPE == 8), so the partial-rope
+    // offset `IDX_DIM - rope_dims` is non-zero end to end — 8 of 16 rotated
+    // here, mirroring the real model's 64 of 128. With IDX_DIM == QK_ROPE the
+    // offset is always 0 and no fixture-based test can distinguish partial rope
+    // from full rope.
+    const IDX_DIM: usize = 16;
 
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("tiny_glm_dsa_full.gguf");
@@ -1668,6 +1674,13 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
         ones(HIDDEN),
     ));
     // Dominant column per output row keeps greedy argmax deterministic.
+    //
+    // Layout note: GGUF `Linear` weights declared `[in, out]` are COLUMN-MAJOR
+    // in memory (element (i, j) lives at `i + j * in_features`, per
+    // `backend::cpu::ops::vec_mat`). So `out[v * HIDDEN + 3]` below is element
+    // (i=3, j=v): hidden dim 3's weight for vocab entry `v`. The buffer is
+    // therefore written as VOCAB consecutive HIDDEN-wide columns — do NOT
+    // transpose it into VOCAB-wide rows.
     {
         let mut out: Vec<f32> = (0..HIDDEN * VOCAB)
             .map(|i| 0.02 * ((i as f32) * 0.7 + 2.6).sin())

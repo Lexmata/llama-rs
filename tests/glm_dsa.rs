@@ -284,30 +284,78 @@ fn glm_dsa_sparsifies_above_topk() {
     );
 }
 
-/// The runnable tiny GLM-DSA GGUF fixture must load and decode on CPU, with
-/// a live DSA config, and must be dense-equivalent below `top_k`. This is the
+/// Prompt ids off the GGUF fixture's `<tok{i}>` vocab (VOCAB = 16), long
+/// enough to exercise several cached positions.
+const GGUF_PROMPT_IDS: &[u32] = &[3, 4, 5, 6, 7, 8, 9, 3];
+
+/// CPU prompt logits for the runnable tiny GLM-DSA GGUF fixture at `path`.
+///
+/// `dsa_top_k` mirrors `EngineConfig`'s `--dsa`/`--dsa-topk` resolution:
+/// `None` is the dense bypass (`--dsa off`), `Some(k)` the sparse path. Driven
+/// at the model level (`build_glm_model` + `Model::forward`) rather than through
+/// `Engine`, because `Engine` exposes no prompt-logits accessor and adding one
+/// purely for tests would widen the public API — the same approach
+/// `tests/glm_dsa_gpu.rs::dsa_logits` takes for its CPU arm.
+fn gguf_cpu_logits(path: &std::path::Path, prompt: &[u32], dsa_top_k: Option<usize>) -> Vec<f32> {
+    use llama_rs::model::Model;
+
+    let loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
+    let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    model.set_dsa_top_k(dsa_top_k);
+
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+    let mut ctx = model.create_context(backend);
+    model
+        .forward(prompt, &mut ctx)
+        .expect("CPU forward must succeed")
+        .as_f32()
+        .expect("logits are f32")
+        .to_vec()
+}
+
+/// The runnable tiny GLM-DSA GGUF fixture must load and run on CPU, with a
+/// live DSA config, and must be dense-equivalent below `top_k`. This is the
 /// fixture the CUDA tests in `tests/glm_dsa_gpu.rs` reuse.
+///
+/// Asserted on the prompt *logit vector*, not decoded greedy text. The fixture
+/// plants a dominant `output.weight` column (`tests/common/mod.rs`) so greedy
+/// argmax is deterministic, and that dominance also makes the argmax survive
+/// essentially any change to the attended set — a decoded-string oracle here
+/// cannot fail. Below top_k the DSA path takes the dense-equivalent bypass and
+/// runs the very same code, so exact `assert_eq!` on the logits is valid and
+/// strictly stronger than a tolerance.
 #[test]
 fn tiny_glm_dsa_gguf_loads_and_matches_dense_below_topk() {
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
 
-    let run = |dsa_enabled: bool| {
-        llama_rs::Engine::load(llama_rs::EngineConfig {
-            model_path: path.to_string_lossy().into_owned(),
-            temperature: 0.0,
-            max_tokens: 8,
-            max_context_len: Some(64),
-            dsa_enabled,
-            ..Default::default()
-        })
-        .expect("tiny glm-dsa GGUF must load")
-        .generate("<tok3><tok4><tok5>", 8)
-        .expect("greedy decode must succeed")
-    };
-
+    let dsa_on = gguf_cpu_logits(&path, GGUF_PROMPT_IDS, Some(64));
+    let dense = gguf_cpu_logits(&path, GGUF_PROMPT_IDS, None);
     assert_eq!(
-        run(true),
-        run(false),
+        dsa_on, dense,
         "below top_k, DSA must be identical to dense on the GGUF fixture"
     );
+}
+
+/// The GGUF fixture must still load and greedy-decode through the full public
+/// `Engine::load` path with DSA enabled — the plumbing the logit-level oracle
+/// above deliberately bypasses (`EngineConfig` -> `set_dsa_top_k`, tokenizer,
+/// sampler). Kept separate so the transparency assertion above is not diluted
+/// by an oracle that can only ever check "something came out".
+#[test]
+fn tiny_glm_dsa_gguf_decodes_through_engine() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+
+    let out = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        temperature: 0.0,
+        max_tokens: 8,
+        max_context_len: Some(64),
+        dsa_enabled: true,
+        ..Default::default()
+    })
+    .expect("tiny glm-dsa GGUF must load")
+    .generate("<tok3><tok4><tok5>", 8)
+    .expect("greedy decode must succeed");
+    assert!(!out.is_empty(), "Engine DSA decode produced no output");
 }

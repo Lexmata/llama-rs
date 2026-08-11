@@ -281,7 +281,12 @@ pub fn select_topk(scores: &[f32], top_k: usize) -> Vec<u32> {
 /// same two buffers across calls makes the selection allocation-free once
 /// their capacity has grown to `scores.len()`.
 pub fn select_topk_into(scores: &[f32], top_k: usize, scratch: &mut Vec<u32>, out: &mut Vec<u32>) {
+    // Both buffers are cleared before either early return, so the documented
+    // contract holds on every path. The GPU hot path shares one `topk_scratch`
+    // across every layer and token, so leaving stale indices in it on the
+    // early-return paths would hand a future caller another layer's selection.
     out.clear();
+    scratch.clear();
     if top_k == 0 {
         return;
     }
@@ -295,7 +300,6 @@ pub fn select_topk_into(scores: &[f32], top_k: usize, scratch: &mut Vec<u32>, ou
     // `.unwrap()` on `partial_cmp`).
     let cmp = |a: f32, b: f32| a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Less);
 
-    scratch.clear();
     scratch.extend(0..scores.len() as u32);
     // Partial selection: partition so the top_k highest-scoring indices end
     // up in the tail, in O(n) rather than a full O(n log n) sort.
@@ -367,6 +371,32 @@ mod tests {
         // regrow rather than an exact figure the allocator never promised.
         assert!(scratch.capacity() >= 16);
         assert!(out.capacity() >= 16);
+    }
+
+    /// The docstring promises both buffers are cleared on entry. Each early
+    /// return (`top_k == 0`, `scores.len() <= top_k`) used to bail before
+    /// `scratch.clear()`, leaving the previous call's indices visible to the
+    /// next caller of a shared scratch (the GPU path shares one across every
+    /// layer and token).
+    #[test]
+    fn select_topk_into_clears_scratch_on_every_early_return() {
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        // Prime `scratch` with a full-length working state from a real selection.
+        select_topk_into(&[0.1, 0.9, 0.2, 0.8, 0.5], 3, &mut scratch, &mut out);
+        assert!(!scratch.is_empty(), "the priming call must fill scratch");
+
+        for (scores, top_k) in [
+            (&[1.0f32, 2.0][..], 0usize), // top_k == 0
+            (&[1.0, 2.0][..], 4),         // scores.len() <= top_k
+            (&[][..], 2),                 // empty scores (also len <= top_k)
+        ] {
+            select_topk_into(scores, top_k, &mut scratch, &mut out);
+            assert!(
+                scratch.is_empty(),
+                "scratch must be cleared for scores={scores:?} top_k={top_k}"
+            );
+        }
     }
 
     /// Builds a `Linear` whose GGUF-convention `[in, out]` weight matrix is

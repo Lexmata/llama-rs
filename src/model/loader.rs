@@ -543,15 +543,16 @@ impl ModelLoader {
             } else {
                 expert_weights_norm_raw.unwrap_or(!matches!(architecture, Architecture::Qwen2Moe))
             },
-            // TODO: mlp_only_layers / decoder_sparse_step are not yet read
-            // from GGUF metadata — HF's `to_model_config` (hf_config.rs)
-            // reads them from config.json for the same architectures, but
-            // the equivalent GGUF metadata key names for these (if any
-            // llama.cpp-style converter even emits them) haven't been
-            // pinned by inspection. Every non-MLA MoE GGUF layer is
-            // unconditionally MoE until this is filled in — do NOT invent
-            // key names without inspecting a real GGUF file first (clean
-            // room policy).
+            // Limitation, by design: `mlp_only_layers` and
+            // `decoder_sparse_step` are not read from GGUF metadata. HF's
+            // `to_model_config` (hf_config.rs) reads both from config.json for
+            // the same architectures, but no GGUF metadata key names for them
+            // have been pinned by inspection of a real file — the clean-room
+            // policy forbids inventing key names from a converter's source, so
+            // the defaults below (every non-MLA MoE layer is unconditionally
+            // MoE, no sparse stride) stand for GGUF-loaded models until a real
+            // GGUF that carries these fields is inspected. SafeTensors-loaded
+            // models of the same architectures get the real values.
             mlp_only_layers: Vec::new(),
             decoder_sparse_step: 1,
             key_length,
