@@ -270,6 +270,8 @@ pub fn fma_f32(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
 /// Scalar reference for [`fma_f32`], and its fallback on x86_64 without
 /// AVX2+FMA. Always compiled (never `cfg`-gated) so it is both reachable on
 /// every target and directly unit-testable on SIMD-capable CI hardware.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn fma_f32_scalar(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
     for (o, ((&a_v, &b_v), &c_v)) in out.iter_mut().zip(a.iter().zip(b.iter()).zip(c.iter())) {
         *o = a_v * b_v + c_v;
@@ -347,6 +349,8 @@ pub fn scale_f32(a: &[f32], scalar: f32, out: &mut [f32]) {
 
 /// Scalar reference for [`scale_f32`], and its fallback on x86_64 without
 /// AVX2. See [`fma_f32_scalar`] for why this is never `cfg`-gated.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn scale_f32_scalar(a: &[f32], scalar: f32, out: &mut [f32]) {
     for (o, &a_v) in out.iter_mut().zip(a.iter()) {
         *o = a_v * scalar;
@@ -680,6 +684,8 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
 
 /// Scalar reference for [`silu_mul_inplace`], and its fallback on x86_64
 /// without AVX2+FMA. See [`fma_f32_scalar`] for why this is never `cfg`-gated.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn silu_mul_inplace_scalar(gate: &mut [f32], up: &[f32]) {
     for (g, &u) in gate.iter_mut().zip(up.iter()) {
         let x = *g;
@@ -777,6 +783,8 @@ pub fn softmax_inplace(x: &mut [f32]) {
 /// Scalar reference for [`softmax_inplace`], and its fallback on x86_64
 /// without AVX2. `max_val` is the already-computed row max (the caller does
 /// that reduction). See [`fma_f32_scalar`] for why this is never `cfg`-gated.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn softmax_inplace_scalar(x: &mut [f32], max_val: f32) {
     let mut sum = 0.0f32;
     for v in x.iter_mut() {
@@ -956,6 +964,8 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
 /// Scalar reference for [`rms_norm`]'s scale step, and its fallback on x86_64
 /// without AVX2. `inv_rms` is the already-computed `1 / rms` (the caller does
 /// that reduction). See [`fma_f32_scalar`] for why this is never `cfg`-gated.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn rms_norm_scale_scalar(x: &[f32], weight: &[f32], inv_rms: f32, out: &mut [f32]) {
     for ((o, &x_v), &w) in out.iter_mut().zip(x.iter()).zip(weight.iter()) {
         *o = x_v * inv_rms * w;

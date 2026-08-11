@@ -67,6 +67,8 @@ fn add_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
 /// Scalar reference for [`add_f32_simd`], and its fallback on x86_64 without
 /// AVX2. Always compiled (never `cfg`-gated) so it is both reachable on every
 /// target and directly unit-testable on SIMD-capable CI hardware.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn add_f32_scalar(a: &[f32], b: &[f32], out: &mut [f32]) {
     for ((o, &a_val), &b_val) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
         *o = a_val + b_val;
@@ -172,6 +174,8 @@ fn mul_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
 
 /// Scalar reference for [`mul_f32_simd`], and its fallback on x86_64 without
 /// AVX2. See [`add_f32_scalar`] for why this is never `cfg`-gated.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn mul_f32_scalar(a: &[f32], b: &[f32], out: &mut [f32]) {
     for ((o, &a_val), &b_val) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
         *o = a_val * b_val;
@@ -274,6 +278,8 @@ fn scale_f32_simd(a: &[f32], scalar: f32, out: &mut [f32]) {
 
 /// Scalar reference for [`scale_f32_simd`], and its fallback on x86_64 without
 /// AVX2. See [`add_f32_scalar`] for why this is never `cfg`-gated.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn scale_f32_scalar(a: &[f32], scalar: f32, out: &mut [f32]) {
     for (o, &a_val) in out.iter_mut().zip(a.iter()) {
         *o = a_val * scalar;
