@@ -290,6 +290,7 @@ llama-rs info model.onnx
 | DeepSeek V2 | ✅ | MLA attention + MoE (softmax routing), YaRN; SafeTensors, CPU |
 | DeepSeek V3 / R1 | ✅ | MLA + aux-loss-free MoE (sigmoid, noaux_tc, correction bias); SafeTensors, CPU |
 | Kimi K2.5 / Kimi-VL | ✅ | DeepSeek-V3 text backbone via wrapper detection; TikToken tokenizer; text-only. Validated end-to-end on Kimi-VL-A3B; full K2.5 (1T) is config-validated only |
+| GLM-5.2 | ✅ | DeepSeek-V3-shaped MLA + MoE with DSA (DeepSeek Sparse Attention); CPU and fused CUDA. GGUF and SafeTensors. Use `--dsa off` to force dense attention; `--dsa-topk N` overrides the model's top-k |
 | CodeLlama | ✅ | LLaMA-based |
 | Yi | ✅ | LLaMA-based |
 
@@ -325,6 +326,7 @@ We're always looking to refine output quality and extend support to as many open
 | `server` | | HTTP server with OpenAI-compatible API |
 | `rag` | | RAG with PostgreSQL/pgvector vector store |
 | `distributed` | | Pipeline-parallel inference via gRPC |
+| `diagnostics` | | Keep streaming wiring test oracles runnable under `--release` (not a default; adds a relaxed atomic increment per streamed layer) |
 
 ## GPU Acceleration
 
@@ -380,6 +382,17 @@ Requires Vulkan SDK and a Vulkan-capable GPU.
 - DeltaNet recurrent layer kernels
 - MoE expert routing and dispatch
 - KV cache management on GPU
+- DSA (DeepSeek Sparse Attention) for GLM-5.2 models
+
+### DSA Sparse Attention (GLM-5.2)
+
+GLM-5.2 (`glm_moe_dsa` / `GlmMoeDsaForCausalLM`) runs DSA sparse attention on both the CPU and the fused CUDA path. DSA selects a top-k subset of positions to attend over, reducing quadratic attention cost on long contexts.
+
+`--dsa off` forces dense attention (every position) on both backends. `--dsa-topk N` overrides the model's own `index_topk` metadata. When sequence length is below the configured top-k, DSA is dense-equivalent on both backends (selection covers every cached position).
+
+Top-k selection runs on the host for both backends using the same selection code (`model::dsa::select_topk`), so GPU and CPU agree on the selected positions whenever the score ordering is stable under float noise. The GPU and CPU score kernels use different float reduction orders, so near-ties within ~1e-6 of each other around the top-k cutoff can legitimately order differently. GPU vs CPU numeric output is close but not bit-identical (a pre-existing property of the fused path).
+
+**Known limitation:** MTP (multi-token prediction) on GLM is phase 6d and is not available on the GPU path.
 
 ## RAG (Retrieval-Augmented Generation)
 
@@ -608,6 +621,8 @@ Run Options:
       --repeat-penalty <R>   Repetition penalty [default: 1.1]
   -s, --seed <SEED>          Random seed for reproducibility
       --gpu                  Use GPU acceleration (requires GPU feature)
+      --dsa <on|off>         Enable/disable DSA sparse attention for GLM-5.2 [default: on]
+      --dsa-topk <N>         Override DSA top-k selection size (ignored when --dsa off)
 ```
 
 ## Performance
