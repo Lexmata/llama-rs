@@ -394,6 +394,20 @@ fn gpu_dsa_sparsifies_above_topk() {
     // (atomics, split-K); at that point this becomes a tolerance comparison.
     let again = dsa_logits(&path, GPU_PROMPT_IDS, true, Some(2));
     assert_eq!(sparse, again, "sparse GPU forward must be deterministic");
+
+    // One end-to-end smoke test through `Engine`, because the assertions above
+    // drive `DeepSeekGpuInference` directly. Every other Engine-level GPU DSA
+    // test builds the fixture with `index_topk = 64` against a <= 8 token
+    // prompt, so `seq_len <= top_k` and they all take the dense-equivalent
+    // bypass — without this call `mla_attn_sparse` would never be launched via
+    // `Engine` at all, and the `dsa_top_k: Some(k)` override in `engine.rs`
+    // would be GPU-uncovered. Determinism is NOT re-checked here; the
+    // model-level `assert_eq!` above already covers it.
+    let decoded = run_gpu_fixture(2, true, Some(2), GPU_PROMPT);
+    assert!(
+        !decoded.is_empty(),
+        "Engine must decode with the sparse GPU kernel engaged (topk override 2)"
+    );
 }
 
 /// The host-side selection is shared with the CPU path, so both backends must

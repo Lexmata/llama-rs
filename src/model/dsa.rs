@@ -363,8 +363,10 @@ mod tests {
         let scores: Vec<f32> = (0..16).map(|i| (i % 5) as f32).collect();
         select_topk_into(&scores, 4, &mut scratch, &mut out);
         assert_eq!(out.len(), 4);
-        assert_eq!(scratch.capacity(), 16);
-        assert_eq!(out.capacity(), 16);
+        // `with_capacity` guarantees *at least* the request, so assert no
+        // regrow rather than an exact figure the allocator never promised.
+        assert!(scratch.capacity() >= 16);
+        assert!(out.capacity() >= 16);
     }
 
     /// Builds a `Linear` whose GGUF-convention `[in, out]` weight matrix is

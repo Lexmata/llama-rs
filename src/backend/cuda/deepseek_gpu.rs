@@ -215,6 +215,68 @@ pub struct DeepSeekGpuInference {
     dsa: Option<DsaGpu>,
 }
 
+/// One layer's DSA-relevant shape, reduced to plain integers and a bool so
+/// [`validate_dsa_supported`] is exercisable without a CUDA device, a GGUF
+/// fixture, or a real `DsaIndexer`.
+struct DsaLayerShape {
+    /// `(index_n_heads, index_head_dim, rope_dims)`; `None` = no indexer on
+    /// this layer (e.g. an MTP `nextn` block).
+    indexer_dims: Option<(usize, usize, usize)>,
+    /// True when the layer takes the MLA Q-LoRA path
+    /// (`q_a_proj` → `q_a_norm` → `q_b_proj`) rather than a direct `q_proj`.
+    /// This is [`LayerMeta::has_q_lora`], whose name reads backwards from its
+    /// definition (`q_proj.is_none()`) — hence the explicit field name here.
+    uses_q_lora: bool,
+}
+
+/// Rejects DSA models the fused GPU path cannot honor, before any device state
+/// is allocated. No-op for models without indexers.
+///
+/// Two things are checked, both of which would otherwise be silent corruption
+/// rather than an error:
+///
+/// 1. **Q-LoRA.** The indexer's query rows are `attn_q_b` applied to the
+///    *normalized Q-LoRA latent* (`qa_norm_buf`). A layer that projects Q
+///    directly from the hidden state never writes that buffer, so `dsa_select`
+///    would score keys against whatever a previous Q-LoRA layer left behind.
+///    The CPU builder rejects the same shape with a `ConfigError`.
+/// 2. **Uniform indexer geometry.** [`DsaGpu`]'s scratch and per-layer key
+///    caches are sized once from the first indexer's dims, so a later indexer
+///    with different dims would be scored with the wrong shapes into undersized
+///    buffers.
+fn validate_dsa_supported(
+    q_lora_rank: Option<usize>,
+    layers: &[DsaLayerShape],
+) -> BackendResult<()> {
+    let Some(first_dims) = layers.iter().find_map(|l| l.indexer_dims) else {
+        return Ok(()); // No indexers: nothing DSA-specific to honor.
+    };
+    if q_lora_rank.is_none() {
+        return Err(BackendError::Unsupported(
+            "DSA indexer requires the MLA layer's Q-LoRA path (q_lora_rank)".into(),
+        ));
+    }
+    for (idx, layer) in layers.iter().enumerate() {
+        let Some(dims) = layer.indexer_dims else {
+            continue;
+        };
+        if !layer.uses_q_lora {
+            return Err(BackendError::Unsupported(format!(
+                "layer {idx}: DSA indexer requires the MLA layer's Q-LoRA path \
+                 (q_a_proj/q_a_norm/q_b_proj), but this layer projects Q directly"
+            )));
+        }
+        if dims != first_dims {
+            return Err(BackendError::Unsupported(format!(
+                "layer {idx}: DSA indexer dims {dims:?} differ from the first indexer's \
+                 {first_dims:?} (index_n_heads, index_head_dim, rope_dims); per-layer \
+                 indexer geometry is not supported on the fused GPU path"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl DeepSeekGpuInference {
     pub fn from_model(
         model: DeepSeekModel,
@@ -334,50 +396,21 @@ impl DeepSeekGpuInference {
             (Some(top_k), Some(first)) if top_k > 0 => {
                 let (h_i, d_i) = (first.index_n_heads, first.index_head_dim);
 
-                // The indexer's query rows are `attn_q_b` applied to the
-                // *normalized Q-LoRA latent* (`qa_norm_buf`), so a DSA layer
-                // that projects Q directly from the hidden state has no input
-                // for the indexer to consume — the CPU path rejects the same
-                // shape with a ConfigError, and silently reading a stale
-                // `qa_norm_buf` here would produce wrong selections instead.
-                // (`LayerMeta::has_q_lora` is `q_proj.is_none()`, i.e. "uses
-                // the Q-LoRA path".)
-                //
-                // The scratch below is allocated once from `first`'s dims, so
-                // also reject a model whose indexers disagree on those dims
-                // rather than scoring later layers with the wrong shapes.
-                if cfg.mla.q_lora_rank.is_none() {
-                    return Err(BackendError::Unsupported(
-                        "DSA indexer requires the MLA layer's Q-LoRA path (q_lora_rank)".into(),
-                    ));
-                }
-                for (idx, (layer, meta)) in model.layers().iter().zip(&layer_meta).enumerate() {
-                    let Some(indexer) = layer.dsa.as_ref() else {
-                        continue;
-                    };
-                    if !meta.has_q_lora {
-                        return Err(BackendError::Unsupported(format!(
-                            "layer {idx}: DSA indexer requires the MLA layer's Q-LoRA path \
-                             (q_a_proj/q_a_norm/q_b_proj), but this layer projects Q directly"
-                        )));
-                    }
-                    if (
-                        indexer.index_n_heads,
-                        indexer.index_head_dim,
-                        indexer.rope_dims,
-                    ) != (h_i, d_i, first.rope_dims)
-                    {
-                        return Err(BackendError::Unsupported(format!(
-                            "layer {idx}: DSA indexer dims ({}, {}, {}) differ from the first \
-                             indexer's ({h_i}, {d_i}, {}); per-layer indexer geometry is not \
-                             supported on the fused GPU path",
-                            indexer.index_n_heads,
-                            indexer.index_head_dim,
-                            indexer.rope_dims,
-                            first.rope_dims,
-                        )));
-                    }
-                }
+                validate_dsa_supported(
+                    cfg.mla.q_lora_rank,
+                    &model
+                        .layers()
+                        .iter()
+                        .zip(&layer_meta)
+                        .map(|(l, m)| DsaLayerShape {
+                            indexer_dims: l
+                                .dsa
+                                .as_ref()
+                                .map(|d| (d.index_n_heads, d.index_head_dim, d.rope_dims)),
+                            uses_q_lora: m.has_q_lora,
+                        })
+                        .collect::<Vec<_>>(),
+                )?;
 
                 let inv_freq = stream
                     .clone_htod(&first.rope_inv_freq)
@@ -1113,5 +1146,104 @@ impl GpuInference for DeepSeekGpuInference {
 
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         Some(self.vram_cache_stats())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIMS: (usize, usize, usize) = (4, 32, 16);
+
+    fn dsa_layer() -> DsaLayerShape {
+        DsaLayerShape {
+            indexer_dims: Some(DIMS),
+            uses_q_lora: true,
+        }
+    }
+
+    fn plain_layer() -> DsaLayerShape {
+        DsaLayerShape {
+            indexer_dims: None,
+            uses_q_lora: true,
+        }
+    }
+
+    /// The happy path, and the anchor for the polarity check below: if the `!`
+    /// in `if !layer.uses_q_lora` were ever dropped, this valid model would be
+    /// rejected and this test would fail — which is the whole point of pairing
+    /// it with `rejects_a_dsa_layer_off_the_q_lora_path`.
+    #[test]
+    fn accepts_uniform_dsa_layers_on_the_q_lora_path() {
+        let layers = vec![dsa_layer(), dsa_layer(), plain_layer(), dsa_layer()];
+        validate_dsa_supported(Some(512), &layers).expect("uniform Q-LoRA DSA must be accepted");
+    }
+
+    /// A model with no indexers at all is not a DSA model; validation must not
+    /// impose the Q-LoRA requirement on it.
+    #[test]
+    fn accepts_a_model_without_indexers_even_without_q_lora() {
+        let layers = vec![plain_layer(), plain_layer()];
+        validate_dsa_supported(None, &layers).expect("no indexers means nothing to validate");
+    }
+
+    #[test]
+    fn rejects_dsa_without_a_model_level_q_lora_rank() {
+        let err = validate_dsa_supported(None, &[dsa_layer()])
+            .expect_err("DSA without q_lora_rank must be rejected");
+        assert!(
+            format!("{err}").contains("q_lora_rank"),
+            "error must name the missing config: {err}"
+        );
+    }
+
+    /// The inverse of `accepts_uniform_dsa_layers_on_the_q_lora_path`. Together
+    /// they pin the polarity of `uses_q_lora`: dropping the `!` flips both, so
+    /// no single-character inversion can leave the suite green while silently
+    /// accepting exactly the models the guard exists to reject.
+    #[test]
+    fn rejects_a_dsa_layer_off_the_q_lora_path() {
+        let layers = vec![
+            dsa_layer(),
+            DsaLayerShape {
+                indexer_dims: Some(DIMS),
+                uses_q_lora: false,
+            },
+        ];
+        let err = validate_dsa_supported(Some(512), &layers)
+            .expect_err("an indexer on a direct-q_proj layer must be rejected");
+        let msg = format!("{err}");
+        assert!(msg.contains("layer 1"), "error must name the layer: {msg}");
+        assert!(
+            msg.contains("projects Q directly"),
+            "error must explain the cause: {msg}"
+        );
+    }
+
+    /// Each of the three dims independently, because the scratch is sized from
+    /// the first indexer and a mismatch in any one of them undersizes a buffer.
+    #[test]
+    fn rejects_divergent_indexer_dims_on_a_later_layer() {
+        let (h, d, r) = DIMS;
+        for (what, dims) in [
+            ("index_n_heads", (h + 1, d, r)),
+            ("index_head_dim", (h, d * 2, r)),
+            ("rope_dims", (h, d, r / 2)),
+        ] {
+            let layers = vec![
+                dsa_layer(),
+                DsaLayerShape {
+                    indexer_dims: Some(dims),
+                    uses_q_lora: true,
+                },
+            ];
+            let err = validate_dsa_supported(Some(512), &layers)
+                .expect_err(&format!("divergent {what} must be rejected"));
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("layer 1") && msg.contains("indexer dims"),
+                "error for divergent {what} must name the layer and the dims: {msg}"
+            );
+        }
     }
 }
