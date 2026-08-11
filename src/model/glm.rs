@@ -154,7 +154,7 @@ fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
         "model.norm.weight".into(),
         vec![HIDDEN],
         "F32",
-        f32_bytes(&vec![1.0f32; HIDDEN]),
+        f32_bytes(&[1.0f32; HIDDEN]),
     ));
 
     // lm_head: dominant column (index 3) so greedy argmax is deterministic
@@ -183,13 +183,13 @@ fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             format!("{p}.input_layernorm.weight"),
             vec![HIDDEN],
             "F32",
-            f32_bytes(&vec![1.0f32; HIDDEN]),
+            f32_bytes(&[1.0f32; HIDDEN]),
         ));
         entries.push((
             format!("{p}.post_attention_layernorm.weight"),
             vec![HIDDEN],
             "F32",
-            f32_bytes(&vec![1.0f32; HIDDEN]),
+            f32_bytes(&[1.0f32; HIDDEN]),
         ));
 
         // MLA attention: Q-LoRA triple + compressed KV.
@@ -203,7 +203,7 @@ fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             format!("{p}.self_attn.q_a_layernorm.weight"),
             vec![Q_LORA],
             "F32",
-            f32_bytes(&vec![1.0f32; Q_LORA]),
+            f32_bytes(&[1.0f32; Q_LORA]),
         ));
         entries.push((
             format!("{p}.self_attn.q_b_proj.weight"),
@@ -221,7 +221,7 @@ fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             format!("{p}.self_attn.kv_a_layernorm.weight"),
             vec![KV_LORA],
             "F32",
-            f32_bytes(&vec![1.0f32; KV_LORA]),
+            f32_bytes(&[1.0f32; KV_LORA]),
         ));
         entries.push((
             format!("{p}.self_attn.kv_b_proj.weight"),
@@ -270,7 +270,7 @@ fn write_tiny_glm_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             format!("{p}.mlp.gate.e_score_correction_bias"),
             vec![N_ROUTED_EXPERTS],
             "F32",
-            f32_bytes(&vec![0.0f32; N_ROUTED_EXPERTS]),
+            f32_bytes(&[0.0f32; N_ROUTED_EXPERTS]),
         ));
 
         entries.push((

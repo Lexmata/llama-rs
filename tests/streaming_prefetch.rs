@@ -311,14 +311,18 @@ fn deferred_multi_chunk_lands_background_prefetch() {
     // precondition this test's fixture-selection comment above claims. If
     // this ever fails, the fixture/capacity relationship broke, not the
     // Deferred path.
+    // Read the consts into locals so this reads as a runtime precondition
+    // guard (a bare `assert!` over two consts trips `assertions_on_constants`,
+    // which misses the point: this deliberately pins the fixture/budget
+    // relationship, with a descriptive message if the formula ever drifts).
+    let experts_8 = common::NUM_EXPERTS_8;
+    let chunk_capacity = common::FLOOR_BUDGET_CHUNK_CAPACITY;
     assert!(
-        common::NUM_EXPERTS_8 > common::FLOOR_BUDGET_CHUNK_CAPACITY,
-        "test precondition: the 8-expert fixture (NUM_EXPERTS_8 = {}) must \
+        experts_8 > chunk_capacity,
+        "test precondition: the 8-expert fixture (NUM_EXPERTS_8 = {experts_8}) must \
          exceed floor_budget()'s single-chunk capacity (FLOOR_BUDGET_CHUNK_CAPACITY \
-         = {}) — if this fails the fixture/budget formula changed, not the \
-         Deferred path",
-        common::NUM_EXPERTS_8,
-        common::FLOOR_BUDGET_CHUNK_CAPACITY
+         = {chunk_capacity}) — if this fails the fixture/budget formula changed, not \
+         the Deferred path"
     );
 
     let (resident, _) = greedy_run_gguf_waiting_for_prefetch(&path, None, &prompt, 8);

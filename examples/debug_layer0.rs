@@ -78,7 +78,7 @@ fn stats(name: &str, data: &[f32]) {
     );
     println!(
         "  First 5: {:?}",
-        &data[..5.min(data.len())]
+        data[..5.min(data.len())]
             .iter()
             .map(|x| format!("{:.4}", x))
             .collect::<Vec<_>>()

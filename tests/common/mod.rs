@@ -2,6 +2,13 @@
 //! Qwen3-MoE-shaped GGUF small enough to load and generate from in
 //! milliseconds, plus a greedy-decode helper with no sampling.
 
+// This module is compiled independently into every `tests/*.rs` binary that
+// declares `mod common;`, but each binary uses only the subset of fixtures it
+// needs. The unused remainder trips `dead_code` per-binary even though every
+// item is live in at least one consumer — the standard shared-test-module
+// false positive, silenced here rather than sprinkled per item.
+#![allow(dead_code)]
+
 use llama_rs::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
 
 /// Fixture shape (kept in sync with `write_tiny_moe_gguf`). Exposed so
@@ -139,7 +146,7 @@ fn write_moe_gguf_with_experts(num_experts: usize) -> (tempfile::TempDir, std::p
         "output_norm.weight",
         vec![HIDDEN as u64],
         GgmlType::F32,
-        f32_bytes(&vec![1.0f32; HIDDEN]),
+        f32_bytes(&[1.0f32; HIDDEN]),
     ));
     b = b.tensor(TensorToWrite::new(
         "output.weight",
@@ -154,7 +161,7 @@ fn write_moe_gguf_with_experts(num_experts: usize) -> (tempfile::TempDir, std::p
             format!("blk.{l}.attn_norm.weight"),
             vec![HIDDEN as u64],
             GgmlType::F32,
-            f32_bytes(&vec![1.0f32; HIDDEN]),
+            f32_bytes(&[1.0f32; HIDDEN]),
         ));
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.attn_q.weight"),
@@ -184,7 +191,7 @@ fn write_moe_gguf_with_experts(num_experts: usize) -> (tempfile::TempDir, std::p
             format!("blk.{l}.ffn_norm.weight"),
             vec![HIDDEN as u64],
             GgmlType::F32,
-            f32_bytes(&vec![1.0f32; HIDDEN]),
+            f32_bytes(&[1.0f32; HIDDEN]),
         ));
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.ffn_gate_inp.weight"),
@@ -891,7 +898,6 @@ pub fn greedy_tokens_bytes_safetensors(
     prompt: &[u32],
     n: usize,
 ) -> Vec<u8> {
-    use llama_rs::model::Model;
     use llama_rs::safetensors::SafeTensorsLoader;
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
@@ -935,8 +941,6 @@ pub fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
     prompt: &[u32],
     n: usize,
 ) -> Vec<u8> {
-    use llama_rs::model::Model;
-
     let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
         std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
     let mut ctx = model.create_context(backend.clone());

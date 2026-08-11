@@ -2220,7 +2220,7 @@ mod tests {
             "output_norm.weight",
             vec![HIDDEN as u64],
             GgmlType::F32,
-            f32_bytes(&vec![1.0f32; HIDDEN]),
+            f32_bytes(&[1.0f32; HIDDEN]),
         ));
         b = b.tensor(TensorToWrite::new(
             "output.weight",
@@ -2235,7 +2235,7 @@ mod tests {
                 format!("blk.{l}.attn_norm.weight"),
                 vec![HIDDEN as u64],
                 GgmlType::F32,
-                f32_bytes(&vec![1.0f32; HIDDEN]),
+                f32_bytes(&[1.0f32; HIDDEN]),
             ));
             b = b.tensor(TensorToWrite::new(
                 format!("blk.{l}.attn_q.weight"),
@@ -2265,7 +2265,7 @@ mod tests {
                 format!("blk.{l}.ffn_norm.weight"),
                 vec![HIDDEN as u64],
                 GgmlType::F32,
-                f32_bytes(&vec![1.0f32; HIDDEN]),
+                f32_bytes(&[1.0f32; HIDDEN]),
             ));
             b = b.tensor(TensorToWrite::new(
                 format!("blk.{l}.ffn_gate_inp.weight"),

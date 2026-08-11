@@ -963,14 +963,14 @@ mod tests {
         {
             let k_data = k_cache.as_f32_mut().unwrap();
             for h in 0..num_heads {
-                let dst = h * max_seq * qk_head_dim + 1 * qk_head_dim;
+                let dst = h * max_seq * qk_head_dim + qk_head_dim;
                 for d in 0..qk_head_dim {
                     k_data[dst + d] = 1e30;
                 }
             }
             let v_data = v_cache.as_f32_mut().unwrap();
             for h in 0..num_heads {
-                let dst = h * max_seq * v_head + 1 * v_head;
+                let dst = h * max_seq * v_head + v_head;
                 for d in 0..v_head {
                     v_data[dst + d] = 1e30;
                 }
@@ -1063,7 +1063,7 @@ mod tests {
             let v_data = v_cache.as_f32().unwrap();
             let dst = v_only.as_f32_mut().unwrap();
             for h in 0..num_heads {
-                let src = h * max_seq * v_head + 1 * v_head;
+                let src = h * max_seq * v_head + v_head;
                 dst[h * v_head..(h + 1) * v_head].copy_from_slice(&v_data[src..src + v_head]);
             }
         }

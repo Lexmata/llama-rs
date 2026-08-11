@@ -112,7 +112,10 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         return unsafe { dot_f32_neon(a, b) };
     }
 
-    // Scalar fallback (also taken on x86_64 lacking AVX2/FMA)
+    // Scalar fallback (also taken on x86_64 lacking AVX2/FMA). Unreachable on
+    // aarch64 only, where the NEON arm above returns unconditionally — the
+    // `allow` is for that arch, not a claim the tail is dead in general.
+    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
     dot_f32_scalar(a, b)
 }
 
@@ -260,7 +263,6 @@ pub fn fma_f32(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
         unsafe {
             fma_f32_neon(a, b, c, out);
         }
-        return;
     }
 
     // Scalar fallback
@@ -331,7 +333,6 @@ pub fn scale_f32(a: &[f32], scalar: f32, out: &mut [f32]) {
         unsafe {
             scale_f32_neon(a, scalar, out);
         }
-        return;
     }
 
     // Scalar fallback
@@ -414,7 +415,6 @@ pub fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
         unsafe {
             axpy_f32_neon(alpha, x, y);
         }
-        return;
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -497,7 +497,7 @@ pub fn sum_f32(a: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
-        return unsafe { sum_f32_neon(a) };
+        unsafe { sum_f32_neon(a) }
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -540,8 +540,8 @@ unsafe fn sum_f32_neon(a: &[f32]) -> f32 {
 
     let mut result = vaddvq_f32(sum);
 
-    for i in (chunks * 4)..n {
-        result += a[i];
+    for &v in &a[chunks * 4..n] {
+        result += v;
     }
 
     result
@@ -562,7 +562,7 @@ pub fn max_f32(a: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
-        return unsafe { max_f32_neon(a) };
+        unsafe { max_f32_neon(a) }
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -623,8 +623,8 @@ unsafe fn max_f32_neon(a: &[f32]) -> f32 {
 
     let mut result = vmaxvq_f32(vmax);
 
-    for i in (chunks * 4)..n {
-        result = result.max(a[i]);
+    for &v in &a[chunks * 4..n] {
+        result = result.max(v);
     }
 
     result
@@ -664,7 +664,6 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) {
         unsafe {
             silu_mul_inplace_neon(gate, up);
         }
-        return;
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -753,7 +752,6 @@ pub fn softmax_inplace(x: &mut [f32]) {
         unsafe {
             softmax_inplace_neon(x, max_val);
         }
-        return;
     }
 
     // Scalar fallback
@@ -826,8 +824,8 @@ unsafe fn softmax_inplace_neon(x: &mut [f32], max_val: f32) {
         vst1q_f32(x.as_mut_ptr().add(offset), result);
     }
 
-    for i in (chunks * 4)..n {
-        x[i] *= inv_sum;
+    for v in &mut x[chunks * 4..n] {
+        *v *= inv_sum;
     }
 }
 
@@ -851,7 +849,7 @@ pub fn sum_of_squares(x: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
-        return unsafe { sum_of_squares_neon(x) };
+        unsafe { sum_of_squares_neon(x) }
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -894,8 +892,8 @@ unsafe fn sum_of_squares_neon(x: &[f32]) -> f32 {
 
     let mut result = vaddvq_f32(sum);
 
-    for i in (chunks * 4)..n {
-        result += x[i] * x[i];
+    for &v in &x[chunks * 4..n] {
+        result += v * v;
     }
 
     result
@@ -928,7 +926,6 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
         unsafe {
             rms_norm_neon(x, weight, inv_rms, out);
         }
-        return;
     }
 
     // Scalar fallback

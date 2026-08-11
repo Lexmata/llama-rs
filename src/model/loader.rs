@@ -3021,21 +3021,23 @@ mod tests {
             Tensor::zeros(vec![num_experts], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 1,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 2.826,
-            scoring_func: ScoringFunc::Sigmoid,
-            topk_method: TopkMethod::NoauxTc,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 1,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 2.826,
+                scoring_func: ScoringFunc::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {
@@ -3079,21 +3081,23 @@ mod tests {
         );
         // Deliberately no ffn_expert_bias tensor, and no shared expert tensors either.
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 0,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 2.826,
-            scoring_func: ScoringFunc::Sigmoid,
-            topk_method: TopkMethod::NoauxTc,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 0,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 2.826,
+                scoring_func: ScoringFunc::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {

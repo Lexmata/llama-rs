@@ -56,7 +56,6 @@ fn add_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { add_f32_neon(a, b, out) };
-        return;
     }
 
     // Scalar fallback
@@ -96,25 +95,27 @@ unsafe fn add_f32_avx2(a: &[f32], b: &[f32], out: &mut [f32]) {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn add_f32_neon(a: &[f32], b: &[f32], out: &mut [f32]) {
-    use std::arch::aarch64::*;
+    unsafe {
+        use std::arch::aarch64::*;
 
-    let n = a.len();
-    let chunks = n / 4;
+        let n = a.len();
+        let chunks = n / 4;
 
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let out_ptr = out.as_mut_ptr();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let out_ptr = out.as_mut_ptr();
 
-    for i in 0..chunks {
-        let offset = i * 4;
-        let va = vld1q_f32(a_ptr.add(offset));
-        let vb = vld1q_f32(b_ptr.add(offset));
-        let vr = vaddq_f32(va, vb);
-        vst1q_f32(out_ptr.add(offset), vr);
-    }
+        for i in 0..chunks {
+            let offset = i * 4;
+            let va = vld1q_f32(a_ptr.add(offset));
+            let vb = vld1q_f32(b_ptr.add(offset));
+            let vr = vaddq_f32(va, vb);
+            vst1q_f32(out_ptr.add(offset), vr);
+        }
 
-    for i in (chunks * 4)..n {
-        *out.get_unchecked_mut(i) = *a.get_unchecked(i) + *b.get_unchecked(i);
+        for i in (chunks * 4)..n {
+            *out.get_unchecked_mut(i) = *a.get_unchecked(i) + *b.get_unchecked(i);
+        }
     }
 }
 
@@ -153,7 +154,6 @@ fn mul_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { mul_f32_neon(a, b, out) };
-        return;
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -191,25 +191,27 @@ unsafe fn mul_f32_avx2(a: &[f32], b: &[f32], out: &mut [f32]) {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn mul_f32_neon(a: &[f32], b: &[f32], out: &mut [f32]) {
-    use std::arch::aarch64::*;
+    unsafe {
+        use std::arch::aarch64::*;
 
-    let n = a.len();
-    let chunks = n / 4;
+        let n = a.len();
+        let chunks = n / 4;
 
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let out_ptr = out.as_mut_ptr();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let out_ptr = out.as_mut_ptr();
 
-    for i in 0..chunks {
-        let offset = i * 4;
-        let va = vld1q_f32(a_ptr.add(offset));
-        let vb = vld1q_f32(b_ptr.add(offset));
-        let vr = vmulq_f32(va, vb);
-        vst1q_f32(out_ptr.add(offset), vr);
-    }
+        for i in 0..chunks {
+            let offset = i * 4;
+            let va = vld1q_f32(a_ptr.add(offset));
+            let vb = vld1q_f32(b_ptr.add(offset));
+            let vr = vmulq_f32(va, vb);
+            vst1q_f32(out_ptr.add(offset), vr);
+        }
 
-    for i in (chunks * 4)..n {
-        *out.get_unchecked_mut(i) = *a.get_unchecked(i) * *b.get_unchecked(i);
+        for i in (chunks * 4)..n {
+            *out.get_unchecked_mut(i) = *a.get_unchecked(i) * *b.get_unchecked(i);
+        }
     }
 }
 
@@ -246,7 +248,6 @@ fn scale_f32_simd(a: &[f32], scalar: f32, out: &mut [f32]) {
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { scale_f32_neon(a, scalar, out) };
-        return;
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -283,24 +284,26 @@ unsafe fn scale_f32_avx2(a: &[f32], scalar: f32, out: &mut [f32]) {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn scale_f32_neon(a: &[f32], scalar: f32, out: &mut [f32]) {
-    use std::arch::aarch64::*;
+    unsafe {
+        use std::arch::aarch64::*;
 
-    let n = a.len();
-    let chunks = n / 4;
-    let vscalar = vdupq_n_f32(scalar);
+        let n = a.len();
+        let chunks = n / 4;
+        let vscalar = vdupq_n_f32(scalar);
 
-    let a_ptr = a.as_ptr();
-    let out_ptr = out.as_mut_ptr();
+        let a_ptr = a.as_ptr();
+        let out_ptr = out.as_mut_ptr();
 
-    for i in 0..chunks {
-        let offset = i * 4;
-        let va = vld1q_f32(a_ptr.add(offset));
-        let vr = vmulq_f32(va, vscalar);
-        vst1q_f32(out_ptr.add(offset), vr);
-    }
+        for i in 0..chunks {
+            let offset = i * 4;
+            let va = vld1q_f32(a_ptr.add(offset));
+            let vr = vmulq_f32(va, vscalar);
+            vst1q_f32(out_ptr.add(offset), vr);
+        }
 
-    for i in (chunks * 4)..n {
-        *out.get_unchecked_mut(i) = *a.get_unchecked(i) * scalar;
+        for i in (chunks * 4)..n {
+            *out.get_unchecked_mut(i) = *a.get_unchecked(i) * scalar;
+        }
     }
 }
 
