@@ -61,7 +61,7 @@ pub use kv_quantized::{KVCacheFormat, QuantizedKVCache};
 pub use kv_turboquant::TurboQuantKVCache;
 pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 pub use llama::LlamaModel;
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
 pub use loader::{ModelLoader, ModelSource, build_llama_model, load_llama_model};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};

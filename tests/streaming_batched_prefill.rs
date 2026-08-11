@@ -1,10 +1,14 @@
-#![cfg(debug_assertions)]
-//! Release-profile no-op: the diagnostic counters this file asserts on live
-//! behind `cfg(any(test, debug_assertions))`, and an integration test compiles
-//! the lib WITHOUT `cfg(test)` — so in `--release` the symbols do not exist and
-//! the file would fail to compile at all (it used to break
-//! `cargo build --release --tests`). Gate the whole binary out instead; the
-//! debug-profile run below is the real check.
+#![cfg(any(debug_assertions, feature = "diagnostics"))]
+//! Gated to match the diagnostic counters this file asserts on, which live
+//! behind `cfg(any(test, debug_assertions, feature = "diagnostics"))` in the
+//! library. An integration test compiles the lib WITHOUT `cfg(test)`, so in a
+//! default `--release` build the symbols do not exist and this file would fail
+//! to compile at all (it used to break `cargo build --release --tests`).
+//!
+//! The `diagnostics` feature is how this coverage stays available in release:
+//! `cargo test --release --features diagnostics --test ...` compiles the
+//! counters in and runs these assertions for real, so a release CI job need not
+//! settle for "0 tests".
 
 //! Task 7 guard: the batched-prefill branch in `LlamaModel::forward` is
 //! actually TAKEN for a streamed-MoE multi-token prefill, and NOT taken for
@@ -23,7 +27,10 @@ use llama_rs::model::{BATCHED_PREFILL_LAYER_COUNT, Model, ModelLoader};
 mod common;
 
 #[test]
-#[cfg_attr(not(debug_assertions), ignore = "diagnostic counters are debug-only")]
+#[cfg_attr(
+    not(any(debug_assertions, feature = "diagnostics")),
+    ignore = "diagnostic counters need debug_assertions or --features diagnostics"
+)]
 fn batched_prefill_branch_taken_for_streamed_moe_only() {
     let (dir, gguf_path) = common::write_tiny_moe_gguf(); // 2 layers, both streamed MoE
     let _keep = dir;
