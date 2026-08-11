@@ -300,6 +300,14 @@ impl DeepSeekModel {
         self.dsa_top_k = top_k;
     }
 
+    /// The DSA selection size in force for this model: `None` means dense
+    /// attention (either `--dsa off` or a model with no DSA config at all).
+    /// Read by the fused CUDA path, which must mirror the CPU path's
+    /// sparse/dense decision rather than silently running dense.
+    pub fn dsa_top_k(&self) -> Option<usize> {
+        self.dsa_top_k
+    }
+
     /// Whether this model carries a loaded MTP head.
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
@@ -2259,5 +2267,19 @@ mod tests {
             }
             other => panic!("expected ModelError::ConfigError, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn dsa_top_k_getter_round_trips_the_runtime_override() {
+        let (mut model, _cfg) = tiny_deepseek_model();
+        assert_eq!(model.dsa_top_k(), None, "plain DeepSeek has no DSA config");
+        model.set_dsa_top_k(Some(7));
+        assert_eq!(
+            model.dsa_top_k(),
+            Some(7),
+            "the GPU path reads DSA state here"
+        );
+        model.set_dsa_top_k(None);
+        assert_eq!(model.dsa_top_k(), None, "--dsa off must be observable");
     }
 }
