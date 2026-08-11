@@ -53,7 +53,7 @@ pub mod dequant_weights;
 #[cfg(feature = "cuda")]
 pub mod gpu_only;
 #[cfg(feature = "cuda")]
-pub(crate) mod kernels;
+pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
 #[cfg(feature = "cuda")]

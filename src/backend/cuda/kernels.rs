@@ -1963,6 +1963,120 @@ __global__ void turboquant_attention_2bit(
     }
 }
 
+// ---- GLM-5.2 DSA (DeepSeek Sparse Attention) ----
+
+// Partial interleaved RoPE over the LAST `rope_dims` of each `d_i`-wide row
+// (`num_rows` contiguous rows). Mirrors model::dsa::apply_partial_rope:
+// pairs (2i, 2i+1) with freq i, mscale 1.0 (the indexer uses a plain base
+// frequency, no YaRN ramp). One block per row.
+__global__ void dsa_rope(
+    float* data,
+    const float* inv_freq,
+    int num_rows,
+    int d_i,
+    int rope_dims,
+    int position
+) {
+    int r = blockIdx.x;
+    if (r >= num_rows || threadIdx.x != 0) return;
+    if (rope_dims <= 0) return;
+    int half = rope_dims / 2;
+    float* row = data + (size_t)r * d_i + (d_i - rope_dims);
+    float pos = (float)position;
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta);
+        float s = sinf(theta);
+        float x0 = row[2 * i];
+        float x1 = row[2 * i + 1];
+        row[2 * i]     = x0 * c - x1 * s;
+        row[2 * i + 1] = x0 * s + x1 * c;
+    }
+}
+
+// Lightning-indexer score for every cached key position:
+//   I_s = sum_{j<h_i} w_j * ReLU(q_j . k_s)
+// `keys` is the MQA indexer key cache [max_seq, d_i] (one key per token,
+// shared across indexer heads); one thread per key position.
+__global__ void dsa_scores(
+    const float* q,
+    const float* keys,
+    const float* w,
+    float* scores,
+    int kv_len,
+    int h_i,
+    int d_i
+) {
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= kv_len) return;
+    const float* k = keys + (size_t)s * d_i;
+    float acc = 0.0f;
+    for (int j = 0; j < h_i; j++) {
+        const float* qj = q + (size_t)j * d_i;
+        float dot = 0.0f;
+        for (int d = 0; d < d_i; d++) {
+            dot += qj[d] * k[d];
+        }
+        acc += w[j] * fmaxf(dot, 0.0f);
+    }
+    scores[s] = acc;
+}
+
+// mla_attn restricted to the `sel_len` key positions listed in `sel`
+// (ascending, as produced by model::dsa::select_topk). With `sel` covering
+// every causal position this is bit-identical to mla_attn.
+__global__ void mla_attn_sparse(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* scores,   // [heads * max_seq] scratch
+    float* out,      // [heads * v_head]
+    const int* sel,
+    int sel_len,
+    float softmax_scale,
+    int heads,
+    int qk_head,
+    int v_head,
+    int max_seq
+) {
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    const float* qh = q + h * qk_head;
+    const float* kh = k_cache + (size_t)h * max_seq * qk_head;
+    float* sh = scores + (size_t)h * max_seq;
+
+    float max_logit = -1e30f;
+    for (int i = 0; i < sel_len; i++) {
+        const float* kt = kh + (size_t)sel[i] * qk_head;
+        float dot = 0.0f;
+        for (int d = 0; d < qk_head; d++) {
+            dot += qh[d] * kt[d];
+        }
+        dot *= softmax_scale;
+        sh[i] = dot;
+        if (dot > max_logit) max_logit = dot;
+    }
+    float denom = 0.0f;
+    for (int i = 0; i < sel_len; i++) {
+        sh[i] = expf(sh[i] - max_logit);
+        denom += sh[i];
+    }
+    float inv = 1.0f / denom;
+
+    const float* vh = v_cache + (size_t)h * max_seq * v_head;
+    float* oh = out + h * v_head;
+    for (int d = 0; d < v_head; d++) {
+        oh[d] = 0.0f;
+    }
+    for (int i = 0; i < sel_len; i++) {
+        float wgt = sh[i] * inv;
+        const float* vt = vh + (size_t)sel[i] * v_head;
+        for (int d = 0; d < v_head; d++) {
+            oh[d] += wgt * vt[d];
+        }
+    }
+}
+
 } // extern "C"
 "#;
 
@@ -2048,6 +2162,9 @@ pub struct CudaKernels {
     // DeepSeek MLA
     pub mla_rope_write: CudaFunction,
     pub mla_attn: CudaFunction,
+    pub dsa_rope: CudaFunction,
+    pub dsa_scores: CudaFunction,
+    pub mla_attn_sparse: CudaFunction,
     pub scale_add_f32: CudaFunction,
     // Mamba2
     pub mamba2_conv1d_silu: CudaFunction,
@@ -2142,6 +2259,9 @@ impl CudaKernels {
             deltanet_recurrent: load("deltanet_recurrent")?,
             mla_rope_write: load("mla_rope_write")?,
             mla_attn: load("mla_attn")?,
+            dsa_rope: load("dsa_rope")?,
+            dsa_scores: load("dsa_scores")?,
+            mla_attn_sparse: load("mla_attn_sparse")?,
             scale_add_f32: load("scale_add_f32")?,
             mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
             mamba2_recurrent: load("mamba2_recurrent")?,
