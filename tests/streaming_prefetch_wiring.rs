@@ -1,3 +1,11 @@
+#![cfg(debug_assertions)]
+//! Release-profile no-op: the diagnostic counters this file asserts on live
+//! behind `cfg(any(test, debug_assertions))`, and an integration test compiles
+//! the lib WITHOUT `cfg(test)` — so in `--release` the symbols do not exist and
+//! the file would fail to compile at all (it used to break
+//! `cargo build --release --tests`). Gate the whole binary out instead; the
+//! debug-profile run below is the real check.
+
 //! Task 8 guard: the background-prefetch hooks in `LlamaModel::forward` are
 //! actually wired into the forward loop, are gated on the streamed store's
 //! prefetch mode, and never perturb correctness.
