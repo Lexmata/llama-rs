@@ -444,3 +444,99 @@ fn gpu_and_cpu_sparse_selection_agree() {
         "CPU sparse must differ from CPU dense for this comparison to mean anything (gap {cpu_prune})"
     );
 }
+
+// ============================================================================
+// Real GLM-5.2 Q8_0 on a CUDA host (streamed GPU). ~747 GB / 17 shards; gated on
+// every shard being present so this file stays green elsewhere.
+// ============================================================================
+
+fn glm52_gguf_path() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let dir = format!("{home}/models/GLM-5.2-Q8_0/Q8_0");
+    for shard in 1..=17u32 {
+        let path = format!("{dir}/GLM-5.2-Q8_0-{shard:05}-of-00017.gguf");
+        if !std::path::Path::new(&path).exists() {
+            eprintln!("Skipping: real GLM-5.2 Q8_0 not fully present ({path} missing)");
+            return None;
+        }
+    }
+    Some(format!("{dir}/GLM-5.2-Q8_0-00001-of-00017.gguf"))
+}
+
+/// One streamed GPU load at a time (unified memory; budget set at runtime via `available_ram_bytes()`).
+static GLM52_GPU_HEAVY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const GLM52_PROMPT: &str = "The capital of France is";
+const GLM52_MAX_TOKENS: usize = 6;
+
+fn run_real_glm52_gpu(dsa_enabled: bool, dsa_top_k: Option<usize>) -> String {
+    use llama_rs::model::streaming::{CacheMode, StreamingConfig};
+    let path = glm52_gguf_path().expect("caller must check glm52_gguf_path() first");
+    let available = llama_rs::model::streaming::available_ram_bytes();
+    let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: GLM52_MAX_TOKENS,
+        max_context_len: Some(256),
+        use_gpu: true,
+        dsa_enabled,
+        dsa_top_k,
+        streaming: Some(StreamingConfig {
+            enabled: true,
+            cache: CacheMode::Lru,
+            budget_bytes: Some(available / 4),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .expect("real GLM-5.2 Q8_0 must load on the streamed GPU path");
+    let out = engine
+        .generate(GLM52_PROMPT, GLM52_MAX_TOKENS)
+        .expect("streamed GPU greedy decode must succeed");
+    eprintln!("[glm52-gpu] dsa={dsa_enabled} top_k={dsa_top_k:?} out={out:?}");
+    out
+}
+
+/// The spec's phase-6c bar: streamed GPU, DSA-on == DSA-off below top_k
+/// (`index_topk = 2048` from the checkpoint's own metadata vs. a 5-token
+/// prompt), proving the whole device DSA path is transparent when selection
+/// covers everything.
+#[test]
+#[ignore = "two streamed GPU loads of the real 747 GB checkpoint; run on a CUDA host with the full checkpoint present"]
+fn glm52_real_gpu_dsa_on_matches_dense_below_topk() {
+    let Some(_p) = glm52_gguf_path() else { return };
+    let _guard = GLM52_GPU_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+
+    let dense = run_real_glm52_gpu(false, None);
+    let dsa_on = run_real_glm52_gpu(true, None);
+    assert!(
+        !dense.is_empty(),
+        "streamed GPU dense decode produced no output"
+    );
+    assert_eq!(
+        dsa_on, dense,
+        "streamed GPU DSA-on (top_k=2048) must equal dense below top_k"
+    );
+}
+
+/// Sparsity genuinely engaged on the real weights: force top_k down to 4 so
+/// selection prunes, and require a deterministic, non-empty decode. Not
+/// compared against dense (it legitimately differs) and not pinned to a
+/// golden string (clean-room: no reference implementation to derive one from).
+#[test]
+#[ignore = "two more streamed GPU loads of the real 747 GB checkpoint; run on a CUDA host with the full checkpoint present"]
+fn glm52_real_gpu_sparse_topk_is_deterministic() {
+    let Some(_p) = glm52_gguf_path() else { return };
+    let _guard = GLM52_GPU_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+
+    let first = run_real_glm52_gpu(true, Some(4));
+    let second = run_real_glm52_gpu(true, Some(4));
+    assert!(
+        !first.is_empty(),
+        "sparse streamed GPU decode produced no output"
+    );
+    assert_eq!(
+        first, second,
+        "sparse streamed GPU decode must be deterministic"
+    );
+}
