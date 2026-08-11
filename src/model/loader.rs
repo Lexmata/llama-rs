@@ -2884,13 +2884,15 @@ mod tests {
             Tensor::zeros(vec![num_heads * head_dim, hidden], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.num_heads = num_heads;
-        config.num_kv_heads = kv_heads;
-        config.head_dim = head_dim;
-        config.key_length = head_dim;
-        config.value_length = head_dim;
-        config.hidden_size = hidden;
+        let config = ModelConfig {
+            num_heads,
+            num_kv_heads: kv_heads,
+            head_dim,
+            key_length: head_dim,
+            value_length: head_dim,
+            hidden_size: hidden,
+            ..Default::default()
+        };
 
         let source = MockSource {
             tensors,
@@ -2947,21 +2949,23 @@ mod tests {
             Tensor::zeros(vec![expert_ffn_dim, hidden], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 1,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 1.0,
-            scoring_func: ScoringFunc::Softmax,
-            topk_method: TopkMethod::Greedy,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 1,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 1.0,
+                scoring_func: ScoringFunc::Softmax,
+                topk_method: TopkMethod::Greedy,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {

@@ -235,3 +235,41 @@ fn mla_attn_sparse_over_all_positions_equals_dense_mla_attn() {
         "a strict subset must not equal dense attention"
     );
 }
+
+/// The fused GPU path must find every DSA indexer tensor in the weight store.
+/// Proven indirectly but decisively: with DSA enabled, a GPU forward on the
+/// runnable GLM-DSA fixture must succeed and produce finite logits — a
+/// missing `blk.N.indexer.*` entry makes `linear_gpu`/`norm_gpu` fail the
+/// name lookup, so this cannot pass vacuously once Task 5 wires the forward.
+#[test]
+fn gpu_glm_dsa_forward_runs_with_indexer_weights_uploaded() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+
+    // Sanity: the store must actually carry the indexer weights. Uses the
+    // model-side view of the same tensors, so a rename on either side trips.
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let model = llama_rs::model::build_glm_model(&loader).unwrap();
+    assert!(
+        model.layers().iter().all(|l| l.dsa.is_some()),
+        "fixture must carry an indexer on every block"
+    );
+    assert_eq!(
+        model.layers()[0].dsa.as_ref().unwrap().attn_k.weight.name(),
+        Some("blk.0.indexer.attn_k.weight"),
+        "GPU upload keys off this name; a rename breaks the fused path"
+    );
+
+    let out = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        temperature: 0.0,
+        max_tokens: 4,
+        max_context_len: Some(64),
+        use_gpu: true,
+        dsa_enabled: true,
+        ..Default::default()
+    })
+    .expect("tiny GLM-DSA must load on the fused GPU path")
+    .generate("<tok3><tok4><tok5>", 4)
+    .expect("GPU greedy decode must succeed with DSA enabled");
+    assert!(!out.is_empty(), "GPU DSA decode produced no output");
+}

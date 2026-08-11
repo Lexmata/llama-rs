@@ -1465,7 +1465,7 @@ mod tests {
         assert_eq!(model_config.num_layers, 32);
         assert_eq!(model_config.num_heads, 32);
         assert_eq!(model_config.num_kv_heads, 8);
-        assert_eq!(model_config.tie_word_embeddings, true);
+        assert!(model_config.tie_word_embeddings);
 
         // NTK-alpha: base = 10000 * 1000^(128/126), rescaled since alpha != 1.0.
         let expected_base = 10000.0_f32 * 1000.0_f32.powf(128.0 / 126.0);

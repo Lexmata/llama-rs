@@ -289,7 +289,7 @@ fn main() {
     );
     println!(
         "  ours first 20: {:?}",
-        &logits[..20]
+        logits[..20]
             .iter()
             .map(|x| format!("{:.2}", x))
             .collect::<Vec<_>>()

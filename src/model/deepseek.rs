@@ -1892,7 +1892,7 @@ mod tests {
         // Replacement: [4, hidden, e_inter/2] — neither axis is 2, numel is
         // unchanged (4 * hidden * (e_inter/2) == 2 * e_inter * hidden).
         assert!(
-            e_inter % 2 == 0,
+            e_inter.is_multiple_of(2),
             "test assumes an even expert_intermediate_size"
         );
         let bogus = const_tensor(vec![4, hidden, e_inter / 2], 0.02);
