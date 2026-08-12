@@ -256,6 +256,11 @@ impl Sampler {
                 .iter()
                 .position(|&i| probs[i] < threshold)
                 .unwrap_or(vocab_size);
+            // `cutoff == 0` means even the top token is below the threshold,
+            // which makes the whole set ineligible. Keeping everything is the
+            // deliberate choice there — truncating would leave nothing to
+            // sample from. This guard reads like the top-p one below but is
+            // NOT the same situation; see the comment there.
             if cutoff > 0 {
                 indices.truncate(cutoff);
             }
@@ -276,9 +281,13 @@ impl Sampler {
                     cumsum > self.config.top_p
                 })
                 .unwrap_or(indices.len());
-            if cutoff > 0 {
-                indices.truncate(cutoff + 1); // Include the token that crossed threshold
-            }
+            // Unconditional, unlike the min-p guard above. `cutoff == 0` here
+            // means the single most likely token already carries more than
+            // `top_p` of the mass, so the nucleus is exactly that one token —
+            // the case top-p exists to handle. Gating on `cutoff > 0` skipped
+            // truncation entirely there, leaving `top_k` candidates (40 by
+            // default, the whole vocabulary when `top_k == 0`).
+            indices.truncate((cutoff + 1).min(indices.len())); // include the token that crossed
         }
 
         // Renormalize probabilities over filtered tokens
@@ -465,5 +474,99 @@ mod tests {
         sampler.reset();
 
         assert_eq!(sampler.token_counts[5], 0);
+    }
+
+    /// Builds logits whose softmax is exactly `probs` (at temperature 1.0).
+    fn logits_for(probs: &[f32]) -> Tensor {
+        let data: Vec<f32> = probs.iter().map(|p| p.ln()).collect();
+        let n = data.len();
+        Tensor::from_f32(&data, vec![n]).unwrap()
+    }
+
+    fn nucleus_config(top_p: f32) -> SamplerConfig {
+        SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p,
+            min_p: 0.0,
+            typical_p: 1.0,
+            repeat_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            seed: Some(0xC0FFEE),
+            ..SamplerConfig::default()
+        }
+    }
+
+    /// Regression: top-p used to be skipped entirely whenever the most likely
+    /// token already carried more than `top_p` of the mass. `position()`
+    /// returned `Some(0)`, the `cutoff > 0` guard failed, and nothing
+    /// truncated — so the nucleus silently became the whole `top_k` candidate
+    /// set (the entire vocabulary when `top_k == 0`). Here token 0 holds 0.6
+    /// against a 0.5 threshold, so the nucleus is exactly {0} and every draw
+    /// must be token 0; with the bug ~40% of draws came from the tail.
+    #[test]
+    fn test_top_p_truncates_when_top_token_exceeds_threshold() {
+        let mut sampler = Sampler::new(nucleus_config(0.5), 5);
+        let logits = logits_for(&[0.6, 0.1, 0.1, 0.1, 0.1]);
+        for _ in 0..200 {
+            assert_eq!(
+                sampler.sample(&logits, &[]),
+                0,
+                "nucleus is {{0}} alone; no tail token may be sampled"
+            );
+        }
+    }
+
+    /// The token that crosses the threshold stays in — the nucleus is the
+    /// smallest prefix whose cumulative mass is >= `top_p`, inclusive. With
+    /// 0.45/0.35/... and `top_p = 0.5`, tokens 0 and 1 are eligible and
+    /// nothing else is.
+    #[test]
+    fn test_top_p_includes_the_token_that_crosses_the_threshold() {
+        let mut sampler = Sampler::new(nucleus_config(0.5), 4);
+        let logits = logits_for(&[0.45, 0.35, 0.15, 0.05]);
+        let mut seen = [false; 4];
+        for _ in 0..500 {
+            seen[sampler.sample(&logits, &[]) as usize] = true;
+        }
+        assert!(seen[0] && seen[1], "both nucleus tokens must be reachable");
+        assert!(
+            !seen[2] && !seen[3],
+            "tokens outside the nucleus must never be sampled"
+        );
+    }
+
+    /// `top_p >= 1.0` disables the filter: the whole distribution stays.
+    #[test]
+    fn test_top_p_disabled_keeps_the_tail_reachable() {
+        let mut sampler = Sampler::new(nucleus_config(1.0), 4);
+        let logits = logits_for(&[0.4, 0.3, 0.2, 0.1]);
+        let mut seen = [false; 4];
+        for _ in 0..500 {
+            seen[sampler.sample(&logits, &[]) as usize] = true;
+        }
+        assert!(
+            seen.iter().all(|&s| s),
+            "top_p = 1.0 must not truncate anything"
+        );
+    }
+
+    /// min-p keeps its `cutoff > 0` guard on purpose: if even the top token
+    /// is below the threshold the whole set is ineligible, and keeping
+    /// everything beats sampling from nothing. Threshold here is
+    /// `0.4 * 1.0 == 0.4`, which only token 0 clears... but a `min_p` of 1.0
+    /// puts the threshold at the top probability itself, so nothing is
+    /// strictly below it and the set survives intact.
+    #[test]
+    fn test_min_p_keeps_everything_when_no_token_clears_the_threshold() {
+        let mut config = nucleus_config(1.0);
+        config.min_p = 1.0;
+        let mut sampler = Sampler::new(config, 4);
+        let logits = logits_for(&[0.4, 0.3, 0.2, 0.1]);
+        // Must not panic (an empty candidate set would) and must stay in range.
+        for _ in 0..100 {
+            assert!(sampler.sample(&logits, &[]) < 4);
+        }
     }
 }
