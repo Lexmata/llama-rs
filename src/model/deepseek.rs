@@ -296,6 +296,17 @@ impl DeepSeekModel {
     /// loaded `DsaIndexer`); `Some(k)` sets/overrides the selection size
     /// (the `--dsa-topk` override). Has no effect on plain DeepSeek/Kimi-K2
     /// models, whose layers never carry a `DsaIndexer` to begin with.
+    /// Whether `layer_idx` runs the lightning indexer under the config's
+    /// declared schedule. See [`DsaConfig::layer_is_scheduled`] — the fused
+    /// CUDA path applies the same rule, so both backends skip the same
+    /// layers.
+    fn dsa_layer_is_scheduled(&self, layer_idx: usize) -> bool {
+        self.config
+            .dsa
+            .as_ref()
+            .is_some_and(|cfg| cfg.layer_is_scheduled(layer_idx))
+    }
+
     pub fn set_dsa_top_k(&mut self, top_k: Option<usize>) {
         self.dsa_top_k = top_k;
     }
@@ -423,7 +434,7 @@ impl DeepSeekModel {
         // forward call below — all four coexist because they name distinct
         // fields.
         let dsa = match (&layer.dsa, self.dsa_top_k) {
-            (Some(indexer), Some(top_k)) => {
+            (Some(indexer), Some(top_k)) if self.dsa_layer_is_scheduled(layer_idx) => {
                 let key_cache = cache.dsa_key_cache[layer_idx].as_mut().ok_or_else(|| {
                     ModelError::ConfigError(format!(
                         "layer {layer_idx} has a loaded DSA indexer but no key cache was \

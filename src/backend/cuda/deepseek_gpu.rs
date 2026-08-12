@@ -139,7 +139,9 @@ struct DsaGpu {
     /// Plain-base indexer rope frequencies (no YaRN ramp), length rope_dims/2.
     inv_freq: CudaSlice<f32>,
     /// Per-layer MQA key cache `[max_seq, d_I]`; `None` for layers with no
-    /// indexer (e.g. an MTP `nextn` block).
+    /// indexer (e.g. an MTP `nextn` block) and for layers the config's
+    /// indexer schedule skips (`DsaConfig::layer_is_scheduled`), which is
+    /// how those layers fall through to dense attention.
     key_caches: Vec<Option<CudaSlice<f32>>>,
     /// Scratch: projected key, normed key, indexer query rows, head gates.
     k: CudaSlice<f32>,
@@ -457,12 +459,27 @@ impl DeepSeekGpuInference {
                 let inv_freq = stream
                     .clone_htod(&first.rope_inv_freq)
                     .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?;
+                // A layer the config's indexer schedule skips gets no key
+                // cache, which makes `dsa_select` return `None` for it and
+                // take the dense path — the same rule the CPU path applies
+                // via `DeepSeekModel::dsa_layer_is_scheduled`, so both
+                // backends skip exactly the same layers. For a GGUF
+                // (`freq: 1, offset: 0`) this selects every layer, as
+                // before.
                 let key_caches = model
                     .layers()
                     .iter()
-                    .map(|l| match l.dsa {
-                        Some(_) => alloc(max_seq * d_i).map(Some),
-                        None => Ok(None),
+                    .enumerate()
+                    .map(|(layer_idx, l)| match l.dsa {
+                        Some(_)
+                            if cfg
+                                .dsa
+                                .as_ref()
+                                .is_none_or(|d| d.layer_is_scheduled(layer_idx)) =>
+                        {
+                            alloc(max_seq * d_i).map(Some)
+                        }
+                        _ => Ok(None),
                     })
                     .collect::<BackendResult<Vec<_>>>()?;
                 Some(DsaGpu {

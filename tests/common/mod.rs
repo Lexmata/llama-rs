@@ -1239,6 +1239,18 @@ const GLM_INDEX_HEAD_DIM: usize = 8;
 /// requires a tokenizer for the SafeTensors path) still need to write a
 /// `tokenizer.json` into the returned directory themselves.
 pub fn write_tiny_glm_safetensors(index_topk: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_safetensors_scheduled(index_topk, 4, 1)
+}
+
+/// [`write_tiny_glm_safetensors`] with the indexer schedule chosen by the
+/// caller, so tests can pin which layers `DsaConfig::layer_is_scheduled`
+/// selects — including a frequency high enough that no layer indexes at all,
+/// which must be indistinguishable from running with DSA off.
+pub fn write_tiny_glm_safetensors_scheduled(
+    index_topk: usize,
+    index_topk_freq: usize,
+    index_skip_topk_offset: usize,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
 
     let config = serde_json::json!({
@@ -1274,8 +1286,8 @@ pub fn write_tiny_glm_safetensors(index_topk: usize) -> (tempfile::TempDir, std:
         "index_n_heads": GLM_INDEX_N_HEADS,
         "index_head_dim": GLM_INDEX_HEAD_DIM,
         "index_topk": index_topk,
-        "index_topk_freq": 4,
-        "index_skip_topk_offset": 1,
+        "index_topk_freq": index_topk_freq,
+        "index_skip_topk_offset": index_skip_topk_offset,
     });
 
     write_moe_safetensors_common(

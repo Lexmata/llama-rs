@@ -85,6 +85,20 @@ fn glm_dsa_matches_dense_when_seq_len_below_topk() {
     assert_eq!(dsa, dense, "below top_k, DSA must be identical to dense");
 }
 
+/// [`load_tiny_glm_model`] with the indexer schedule chosen by the caller.
+fn load_tiny_glm_model_scheduled(
+    index_topk: usize,
+    dsa_top_k: Option<usize>,
+    freq: usize,
+    skip: usize,
+) -> llama_rs::model::deepseek::DeepSeekModel {
+    let (_dir, path) = common::write_tiny_glm_safetensors_scheduled(index_topk, freq, skip);
+    let loader = llama_rs::safetensors::SafeTensorsLoader::load(&path).unwrap();
+    let mut model = llama_rs::model::glm::build_glm_model(&loader).unwrap();
+    model.set_dsa_top_k(dsa_top_k);
+    model
+}
+
 /// Loads the tiny GLM fixture directly (bypassing `Engine`/the tokenizer,
 /// which this test doesn't need) with `index_topk` and returns a model
 /// whose runtime DSA top_k is forced to `dsa_top_k` (`None` = dense).
@@ -358,4 +372,66 @@ fn tiny_glm_dsa_gguf_decodes_through_engine() {
     .generate("<tok3><tok4><tok5>", 8)
     .expect("greedy decode must succeed");
     assert!(!out.is_empty(), "Engine DSA decode produced no output");
+}
+
+/// The indexer schedule an HF `config.json` declares is honored: with a skip
+/// offset past the layer count, `DsaConfig::layer_is_scheduled` selects no
+/// layer, so every layer takes the dense path and the result must be
+/// numerically identical to running with DSA off — even at a `top_k` small
+/// enough that an ungated model provably diverges (that divergence is what
+/// `glm_dsa_sparsifies_above_topk` pins).
+///
+/// The offset, not the frequency, is what empties the schedule: any
+/// frequency still selects the first eligible layer, since
+/// `(idx - offset) % freq == 0` holds there for every `freq`.
+#[test]
+fn glm_dsa_schedule_selecting_no_layer_is_identical_to_dense() {
+    use llama_rs::model::Model;
+
+    let top_k = 2usize;
+    let prompt: Vec<u32> = vec![3, 4, 5, 4, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4, 5];
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+
+    // Offset far past the fixture's layer count => no layer is ever scheduled.
+    let gated = load_tiny_glm_model_scheduled(top_k, Some(top_k), 1, 1000);
+    let mut gated_ctx = gated.create_context(backend.clone());
+    let gated_logits = gated.forward(&prompt, &mut gated_ctx).unwrap();
+
+    let dense = load_tiny_glm_model_scheduled(top_k, None, 1, 1000);
+    let mut dense_ctx = dense.create_context(backend);
+    let dense_logits = dense.forward(&prompt, &mut dense_ctx).unwrap();
+
+    assert_eq!(
+        gated_logits.as_f32().unwrap(),
+        dense_logits.as_f32().unwrap(),
+        "a schedule that selects no layer must be indistinguishable from dense"
+    );
+}
+
+/// The complement: a schedule that DOES select layers still sparsifies, so
+/// the gate cannot be silently disabling DSA everywhere. `freq: 1, skip: 0`
+/// is the GGUF pinning, where every layer indexes.
+#[test]
+fn glm_dsa_schedule_selecting_every_layer_still_sparsifies() {
+    use llama_rs::model::Model;
+
+    let top_k = 2usize;
+    let prompt: Vec<u32> = vec![3, 4, 5, 4, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4, 5];
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+
+    let sparse = load_tiny_glm_model_scheduled(top_k, Some(top_k), 1, 0);
+    let mut sparse_ctx = sparse.create_context(backend.clone());
+    let sparse_logits = sparse.forward(&prompt, &mut sparse_ctx).unwrap();
+
+    let dense = load_tiny_glm_model_scheduled(top_k, None, 1, 0);
+    let mut dense_ctx = dense.create_context(backend);
+    let dense_logits = dense.forward(&prompt, &mut dense_ctx).unwrap();
+
+    assert_ne!(
+        sparse_logits.as_f32().unwrap(),
+        dense_logits.as_f32().unwrap(),
+        "with every layer scheduled, sparse attention must diverge from dense"
+    );
 }
