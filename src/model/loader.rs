@@ -202,7 +202,28 @@ impl ModelLoader {
         } else {
             0
         };
-        let num_layers = block_count - nextn_predict_layers;
+        // Both operands are independently-read metadata, so a malformed file
+        // can invert them. Unchecked, that panics in debug and yields a
+        // near-`usize::MAX` layer count in release; every other value here
+        // surfaces bad metadata as an error, so this does too.
+        let num_layers = block_count
+            .checked_sub(nextn_predict_layers)
+            .ok_or_else(|| ModelError::InvalidMetadata {
+                key: format!("{}.nextn_predict_layers", arch),
+                message: format!(
+                    "nextn_predict_layers ({nextn_predict_layers}) exceeds block_count \
+                     ({block_count})"
+                ),
+            })?;
+        if num_layers == 0 {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{}.block_count", arch),
+                message: format!(
+                    "model has no transformer layers (block_count {block_count} minus \
+                     nextn_predict_layers {nextn_predict_layers})"
+                ),
+            });
+        }
 
         // Mamba/Mamba2 have no attention heads; use SSM params or defaults
         let (num_heads, num_kv_heads, head_dim) =
@@ -768,6 +789,20 @@ impl ModelLoader {
             let index_head_dim =
                 get_u32(&format!("{}.attention.indexer.key_length", arch))? as usize;
             let index_topk = get_u32(&format!("{}.attention.indexer.top_k", arch))? as usize;
+
+            // top-k 0 selects no positions at all, which makes every MLA
+            // attention output exactly zero (empty selection => kv_len 0 =>
+            // denom 0.0) and produces garbage logits with no error. The CLI
+            // rejects `--dsa-topk 0` for the same reason; a model file must
+            // not be able to smuggle the same value in behind that guard.
+            if index_topk == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{}.attention.indexer.top_k", arch),
+                    message: "indexer top-k must be at least 1 (top-k 0 would select no \
+                              positions at all, zeroing every attention output)"
+                        .into(),
+                });
+            }
 
             // The real GGUF carries a complete indexer weight set
             // (`blk.N.indexer.*`) for every transformer layer and no

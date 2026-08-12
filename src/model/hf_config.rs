@@ -868,6 +868,16 @@ impl HfConfig {
             let index_topk = self.index_topk.ok_or_else(|| {
                 ModelError::ConfigError("missing index_topk in config.json".into())
             })?;
+            // Same guard as the GGUF loader and the `--dsa-topk` CLI check:
+            // top-k 0 selects no positions, so every MLA attention output is
+            // exactly zero and the model emits garbage logits with no error.
+            if index_topk == 0 {
+                return Err(ModelError::ConfigError(
+                    "index_topk must be at least 1 in config.json (top-k 0 would select no \
+                     positions at all, zeroing every attention output)"
+                        .into(),
+                ));
+            }
             let index_topk_freq = self.index_topk_freq.unwrap_or(1).max(1);
             let index_skip_topk_offset = self.index_skip_topk_offset.unwrap_or(0);
             let rope_interleave = self.indexer_rope_interleave.unwrap_or(true);
@@ -2004,6 +2014,38 @@ mod tests {
         assert!(
             err.to_string().contains("index_n_heads"),
             "error must mention index_n_heads, got: {err}"
+        );
+    }
+
+    /// `index_topk: 0` must hard-error, not load. An empty top-k selection
+    /// gives `MlaLayer` attention `kv_len == 0` and a `0.0` softmax
+    /// denominator, so every attention output is exactly zero and the model
+    /// emits garbage logits with no error raised anywhere. The GGUF loader
+    /// and the `--dsa-topk` CLI flag reject the same value.
+    #[test]
+    fn test_glm52_dsa_config_zero_index_topk_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 0
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index_topk") && msg.contains("at least 1"),
+            "error must name index_topk and its minimum, got: {msg}"
         );
     }
 

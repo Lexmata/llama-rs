@@ -1350,6 +1350,17 @@ pub const GLM_DSA_NEXTN_PREDICT_LAYERS: u32 = 1;
 /// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
 /// the GGUF path.
 pub fn write_tiny_glm_dsa_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_dsa_gguf_with_layer_counts(GLM_DSA_BLOCK_COUNT, GLM_DSA_NEXTN_PREDICT_LAYERS)
+}
+
+/// [`write_tiny_glm_dsa_gguf`] with `block_count` and `nextn_predict_layers`
+/// chosen by the caller, so tests can write the malformed combinations the
+/// loader must reject (`nextn > block_count`, and the two equal, which leaves
+/// zero transformer layers).
+pub fn write_tiny_glm_dsa_gguf_with_layer_counts(
+    block_count: u32,
+    nextn_predict_layers: u32,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("tiny_glm_dsa.gguf");
 
@@ -1368,11 +1379,11 @@ pub fn write_tiny_glm_dsa_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
         )
         .metadata(
             format!("{arch}.block_count"),
-            MetadataValue::Uint32(GLM_DSA_BLOCK_COUNT),
+            MetadataValue::Uint32(block_count),
         )
         .metadata(
             format!("{arch}.nextn_predict_layers"),
-            MetadataValue::Uint32(GLM_DSA_NEXTN_PREDICT_LAYERS),
+            MetadataValue::Uint32(nextn_predict_layers),
         )
         .metadata(
             format!("{arch}.attention.head_count"),

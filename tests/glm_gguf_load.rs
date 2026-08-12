@@ -32,6 +32,56 @@ fn glm_dsa_synthetic_gguf_metadata_maps_correctly() {
     );
 }
 
+/// `indexer.top_k == 0` must be rejected at load. It is not merely useless:
+/// `select_topk(scores, 0)` returns an empty selection, so `MlaLayer`
+/// attention runs with `kv_len == 0` and a `0.0` softmax denominator, and
+/// every attention output is exactly zero — garbage logits with no error
+/// anywhere. The CLI rejects `--dsa-topk 0` for this reason; a model file
+/// must not be able to reintroduce the same value behind that guard.
+#[test]
+fn glm_dsa_gguf_rejects_zero_indexer_top_k() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(0);
+    let Err(err) = llama_rs::model::ModelLoader::load(&path) else {
+        panic!("indexer.top_k == 0 must not load");
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("top_k") && msg.contains("at least 1"),
+        "error must name the key and the minimum, got: {msg}"
+    );
+}
+
+/// `nextn_predict_layers > block_count` inverts the subtraction that derives
+/// GLM's transformer-layer count. Unchecked that panics in debug and yields a
+/// near-`usize::MAX` count in release; it must surface as a metadata error
+/// like every other malformed value in this path.
+#[test]
+fn glm_dsa_gguf_rejects_nextn_predict_layers_exceeding_block_count() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_with_layer_counts(4, 5);
+    let Err(err) = llama_rs::model::ModelLoader::load(&path) else {
+        panic!("nextn_predict_layers > block_count must not load");
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("nextn_predict_layers") && msg.contains("block_count"),
+        "error must name both counts, got: {msg}"
+    );
+}
+
+/// The boundary case: equal counts subtract cleanly to zero, so `checked_sub`
+/// alone would let a model with no transformer layers at all load.
+#[test]
+fn glm_dsa_gguf_rejects_zero_transformer_layers() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_with_layer_counts(2, 2);
+    let Err(err) = llama_rs::model::ModelLoader::load(&path) else {
+        panic!("zero transformer layers must not load");
+    };
+    assert!(
+        err.to_string().contains("no transformer layers"),
+        "error must say the model has no layers, got: {err}"
+    );
+}
+
 fn glm52_gguf_path() -> Option<String> {
     let home = std::env::var("HOME").ok()?;
     let path = format!("{home}/models/GLM-5.2-Q8_0/Q8_0/GLM-5.2-Q8_0-00001-of-00017.gguf");
