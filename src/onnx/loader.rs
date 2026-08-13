@@ -3,6 +3,7 @@
 //! Loads model weights from ONNX initializer tensors and maps HuggingFace
 //! tensor naming conventions to the internal representation used by `LlamaModel`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -152,7 +153,20 @@ impl OnnxModelLoader {
         // Load output projection (may be tied to embeddings)
         let output =
             if self.config.tie_word_embeddings || name_map.resolve("output.weight").is_none() {
-                Linear::new(token_embedding.clone(), None)?
+                // `token_embedding` is loaded with shape [vocab_size, hidden_size]
+                // (ONNX's native row-major embedding-table order — see the
+                // `is_embedding` skip in `load_onnx_tensor`, which leaves this
+                // tensor's bytes untransposed so direct row lookup by token id
+                // stays correct). `Linear::new` expects [in_features,
+                // out_features], i.e. [hidden_size, vocab_size] here. The
+                // underlying bytes are already laid out as vocab_size
+                // contiguous blocks of hidden_size floats, which is exactly
+                // what a [hidden_size, vocab_size] column-major-labeled
+                // tensor requires too — so this is a pure shape relabel via
+                // `reshape`, not a data transpose.
+                let tied_weight = token_embedding
+                    .reshape(vec![self.config.hidden_size, self.config.vocab_size])?;
+                Linear::new(tied_weight, None)?
             } else {
                 let output_weight = self.load_mapped_tensor(&name_map, "output.weight")?;
                 Linear::new(output_weight, None)?
@@ -334,7 +348,7 @@ impl OnnxModelLoader {
                 rows,
                 cols
             );
-            transpose_f32_to_col_major(&data, rows, cols)
+            transpose_f32_to_col_major(&data, rows, cols)?
         } else {
             data
         };
@@ -477,33 +491,94 @@ fn hf_to_internal_name(hf_name: &str) -> Option<String> {
 // Tensor layout conversion
 // ============================================================================
 
+/// Reinterpret little-endian F32 bytes as a `[f32]`, without assuming alignment.
+///
+/// The bytes originate from protobuf-decoded `raw_data` buffers. Protobuf
+/// decoding produces a plain byte-aligned `Vec<u8>` (alignment 1, not 4), so
+/// casting an arbitrary `&[u8]` to `&[f32]` in place is undefined behavior
+/// whenever the buffer isn't coincidentally 4-byte aligned — this data comes
+/// from an untrusted, attacker-controlled downloaded model file, so "usually
+/// works" is not good enough.
+///
+/// When the buffer happens to already be aligned for `f32` we borrow it
+/// directly (zero-copy). Otherwise we fall back to reading each element with
+/// `f32::from_le_bytes`, per the ONNX spec's little-endian `raw_data` layout.
+fn f32_slice_from_le_bytes(bytes: &[u8]) -> OnnxResult<Cow<'_, [f32]>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(OnnxError::Other(format!(
+            "raw_data length {} is not a multiple of 4; cannot interpret as f32",
+            bytes.len()
+        )));
+    }
+    let n_elements = bytes.len() / 4;
+
+    if bytes.as_ptr().align_offset(std::mem::align_of::<f32>()) == 0 {
+        // SAFETY:
+        // - Alignment: `align_offset` returned 0 above, so `bytes.as_ptr()`
+        //   is already suitably aligned to read `f32` through.
+        // - Length: `n_elements == bytes.len() / 4` (checked above to divide
+        //   evenly), so `n_elements * size_of::<f32>() == bytes.len()` and
+        //   the slice covers only bytes that exist in `bytes`.
+        // - Validity: every 4-byte pattern is a valid `f32` bit pattern
+        //   (including NaN/inf payloads), so there is no validity concern
+        //   beyond alignment and length.
+        // - Lifetime/aliasing: the returned slice borrows `bytes` for its
+        //   own lifetime `'_`; `bytes` is an immutable `&[u8]`, so nothing
+        //   can mutate the underlying memory while the `&[f32]` is alive.
+        let f32_slice: &[f32] =
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, n_elements) };
+        Ok(Cow::Borrowed(f32_slice))
+    } else {
+        let values: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(Cow::Owned(values))
+    }
+}
+
 /// Transpose an F32 tensor from row-major to column-major layout.
 ///
 /// ONNX stores tensors in row-major (C) order where `W[i,j]` is at `i * cols + j`.
 /// GGUF / our backend expects column-major order where `W[i,j]` is at `i + j * rows`.
 ///
 /// The shape stays the same `[rows, cols]` — only the memory layout changes.
-fn transpose_f32_to_col_major(row_major_data: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+fn transpose_f32_to_col_major(
+    row_major_data: &[u8],
+    rows: usize,
+    cols: usize,
+) -> OnnxResult<Vec<u8>> {
     let n_elements = rows * cols;
-    let mut col_major = vec![0u8; n_elements * 4];
 
-    // Read all F32 values
-    let src: &[f32] =
-        unsafe { std::slice::from_raw_parts(row_major_data.as_ptr() as *const f32, n_elements) };
+    // Read all F32 values (alignment-checked; see `f32_slice_from_le_bytes`).
+    let src = f32_slice_from_le_bytes(row_major_data)?;
+    if src.len() != n_elements {
+        return Err(OnnxError::ShapeMismatch {
+            name: "transpose_f32_to_col_major input".to_string(),
+            expected: n_elements,
+            actual: src.len(),
+        });
+    }
 
-    // Write in column-major order
-    let dst: &mut [f32] =
-        unsafe { std::slice::from_raw_parts_mut(col_major.as_mut_ptr() as *mut f32, n_elements) };
-
+    // Write in column-major order. `col_major_f32` is a `Vec<f32>` we own
+    // outright (guaranteed 4-byte aligned by the allocator), so there is no
+    // unsafe cast needed on the write side — we convert to bytes afterward
+    // via `to_le_bytes`, matching ONNX/GGUF's little-endian wire format.
+    let mut col_major_f32 = vec![0f32; n_elements];
     for i in 0..rows {
         for j in 0..cols {
             // row-major: src[i * cols + j]
             // col-major: dst[i + j * rows]
-            dst[i + j * rows] = src[i * cols + j];
+            col_major_f32[i + j * rows] = src[i * cols + j];
         }
     }
 
-    col_major
+    let mut col_major = Vec::with_capacity(n_elements * 4);
+    for v in col_major_f32 {
+        col_major.extend_from_slice(&v.to_le_bytes());
+    }
+
+    Ok(col_major)
 }
 
 // ============================================================================
