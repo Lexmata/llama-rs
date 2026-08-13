@@ -863,9 +863,7 @@ impl<'a> CpuMtpDriver<'a> {
         // touches (`own_indexing` is `false`, so the `dsa_key_cache`/
         // `dsa_scratch` accessors are never reached). Skip the allocation
         // entirely on that path; only own-indexing runs need it.
-        if !index_share_for_mtp
-            && let Some(indexer) = &mtp.block.dsa
-        {
+        if !index_share_for_mtp && let Some(indexer) = &mtp.block.dsa {
             mtp_cache.enable_dsa_layer(0, indexer.index_head_dim);
             mtp_cache.dsa_scratch = Some(DsaScratch::new(
                 indexer.index_n_heads,
