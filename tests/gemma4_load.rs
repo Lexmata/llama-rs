@@ -1,14 +1,33 @@
 use llama_rs::model::AttentionLayerType;
 use llama_rs::model::ModelLoader;
 
+/// Resolves the test model from `MODEL_PATH`, falling back to the
+/// conventional local checkout location. Returns `None` (test skips) when
+/// neither exists.
+fn model_path() -> Option<String> {
+    let candidates = std::env::var("MODEL_PATH").into_iter().chain(
+        std::env::var("HOME")
+            .ok()
+            .map(|home| format!("{home}/Models/gemma-4-E2B-it-UD-IQ2_M.gguf")),
+    );
+    for path in candidates {
+        if std::path::Path::new(&path).exists() {
+            return Some(path);
+        }
+    }
+    eprintln!(
+        "Skipping: no test model. Set MODEL_PATH to a Gemma 4 E2B-it \
+         UD-IQ2_M GGUF, or place one at ~/Models/gemma-4-E2B-it-UD-IQ2_M.gguf"
+    );
+    None
+}
+
 #[test]
 fn test_gemma4_e2b_config_parsing() {
-    let path = "/tmp/gemma4-test/gemma-4-E2B-it-UD-IQ2_M.gguf";
-    if !std::path::Path::new(path).exists() {
-        eprintln!("Skipping: model file not found");
+    let Some(path) = model_path() else {
         return;
-    }
-    let loader = ModelLoader::load(path).unwrap();
+    };
+    let loader = ModelLoader::load(&path).unwrap();
     let config = loader.config();
 
     assert_eq!(config.num_layers, 35);
