@@ -709,16 +709,26 @@ pub struct DsaConfig {
     /// unconditionally interleaved (see `apply_partial_rope` and the
     /// `dsa_rope` kernel).
     pub rope_interleave: bool,
-    /// Whether the MTP draft block reuses the DSA selection the main stack
-    /// computed at this position instead of running its own indexer, as
-    /// declared by an HF `config.json`. `false` for GGUF-loaded models: a
-    /// real GGUF ships `blk.N.indexer.*` for every layer including the MTP
-    /// block, so that representation says the draft block can index itself.
-    /// Read by `DeepSeekModel::generate_mtp`, which resolves it against
-    /// `MlaKvCache::last_selection` and passes the result into
-    /// `MtpHead::forward`: `true` reuses the main stack's selection for the
-    /// current position (going dense, not self-indexing, if the main stack
-    /// computed none there); `false` has the draft block index itself.
+    /// Whether the MTP draft block skips its own indexer and attends
+    /// densely over its own cache instead of running it, as declared by an
+    /// HF `config.json`. `false` for GGUF-loaded models: a real GGUF ships
+    /// `blk.N.indexer.*` for every layer including the MTP block, so that
+    /// representation says the draft block can index itself.
+    ///
+    /// This is a skip, NOT a transplant of the main stack's selection: a
+    /// DSA selection is a set of row indices into the specific KV cache the
+    /// indexer scored, and the draft block's single-layer cache is a
+    /// private, sparsely-populated store the main stack never writes (plus
+    /// the draft block has its own attention projections, so even a written
+    /// row's K/V would differ from the main stack's). Applying the main
+    /// stack's indices to the draft cache would gather mostly-zero rows and
+    /// produce degenerate uniform attention — worse than the dense fallback
+    /// this flag is meant to preserve. So `true` here means "the draft
+    /// block goes dense, subject to `dsa_top_k`" (see
+    /// `DeepSeekModel::generate_mtp` and `MtpHead::forward`); `false` means
+    /// "the draft block indexes itself, subject to
+    /// [`DsaConfig::layer_is_scheduled`] at its own schedule index (the
+    /// MTP/`nextn` block's `blk.{num_layers}`), same as any other layer".
     ///
     /// This is the second field (with the `index_topk_freq` /
     /// `index_skip_topk_offset` schedule) where HF and GGUF legitimately

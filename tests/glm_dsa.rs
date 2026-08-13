@@ -454,8 +454,15 @@ fn glm_partial_nextn_block_loads_mtp_head_by_sharing() {
 }
 
 // ============================================================================
-// Task 4 (phase 6d): the MTP draft block reusing the main stack's DSA
-// selection instead of running its own indexer.
+// Task 4 (phase 6d): `index_share_for_mtp_iteration` skips the MTP draft
+// block's own indexer (attending densely over its own cache) instead of
+// running it. NOT a transplant of the main stack's selection — a DSA
+// selection is a set of row indices into the specific KV cache the indexer
+// scored, and the draft block's private, sparsely-populated cache holds
+// different (mostly zero) rows at those same indices, so applying the main
+// stack's selection there would gather zero V rows and produce degenerate
+// uniform attention. See the doc comments on `DsaConfig::index_share_for_mtp_iteration`
+// and `MtpHead::forward` for the full rationale.
 // ============================================================================
 
 /// Long enough (well past `top_k`) and non-repeating enough that the
@@ -543,28 +550,39 @@ fn run_tiny_glm_plain(top_k: usize) -> Vec<u32> {
     out
 }
 
+/// Serializes every test in this file that calls `generate_mtp`.
 /// `MTP_INDEXER_INVOCATION_COUNT` is a single process-global atomic, and
 /// cargo runs tests within one binary concurrently by default — without
-/// this, the two counter-sensitive tests below would race each other's
-/// counts (observed in practice: running both together inflated the
-/// sharing-on test's delta with the sharing-off test's own invocations).
-/// Other tests in this file never touch the counter, so only these two need
-/// to serialize against each other.
-static MTP_INDEXER_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// this, any two tests that draft would race each other's counts. This bit
+/// us in practice: the counter-only lock this replaced covered the three
+/// counter-asserting tests but not `mtp_is_exact_under_both_index_share_settings`,
+/// which also drafts with sharing off (and so also increments the counter)
+/// but took no lock, letting its increments land inside another test's
+/// before/after window. Every `generate_mtp`-calling test below takes this
+/// guard now, not just the ones that read the counter.
+///
+/// Gated like `MTP_INDEXER_INVOCATION_COUNT` itself: an integration test
+/// compiles the lib WITHOUT `cfg(test)`, so in a plain `--release` build
+/// (no `debug_assertions`, no `diagnostics` feature) the counter symbol
+/// does not exist at all, and there is nothing left to race — only the
+/// three counter-asserting tests below need this lock unconditionally
+/// compiled in; the exactness test takes it too, but only where it exists
+/// (see its `#[cfg(...)] let _guard` below).
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
+static MTP_RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// With sharing ON the draft block must not run its own indexer at all —
-/// it reuses the selection the main stack already computed at that
-/// position. Asserted on the invocation counter, not on output equality:
-/// two independent indexer runs over the same state would produce the same
-/// selection, so an output-only test cannot tell sharing from not-sharing.
+/// With sharing ON the draft block must not run its own indexer at all — it
+/// goes dense over its own cache instead. Asserted on the invocation
+/// counter, not on output equality: two independent indexer runs over the
+/// same state would produce the same selection, so an output-only test
+/// cannot tell sharing from not-sharing.
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
 #[test]
 fn mtp_index_share_on_skips_the_draft_block_indexer() {
     use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
     use std::sync::atomic::Ordering;
 
-    let _guard = MTP_INDEXER_COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
     let (_out, stats) = run_tiny_glm_mtp(/* share */ true, /* top_k */ 2);
     let after = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
@@ -578,22 +596,28 @@ fn mtp_index_share_on_skips_the_draft_block_indexer() {
 
 /// With sharing OFF the draft block runs its own indexer — the complement,
 /// so the test above cannot pass by the indexer never running at all.
+/// Asserts an EXACT count (one indexer invocation per drafted token, since
+/// `MtpHead::forward` is called once per draft and increments at most once
+/// per call), not just `after > before`: a `>` check would pass on residual
+/// counter contamination from another test alone, even if the own-indexing
+/// path were deleted entirely.
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
 #[test]
 fn mtp_index_share_off_runs_the_draft_block_indexer() {
     use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
     use std::sync::atomic::Ordering;
 
-    let _guard = MTP_INDEXER_COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
     let (_out, stats) = run_tiny_glm_mtp(/* share */ false, /* top_k */ 2);
     let after = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
 
     assert!(stats.drafted > 0, "the head must actually draft");
-    assert!(
-        after > before,
-        "sharing off: the draft block must invoke its own indexer"
+    assert_eq!(
+        after - before,
+        stats.drafted,
+        "sharing off: the draft block must invoke its own indexer exactly \
+         once per drafted token"
     );
 }
 
@@ -610,14 +634,13 @@ fn mtp_index_share_off_runs_the_draft_block_indexer() {
 /// `mtp_index_share_off_runs_the_draft_block_indexer` uses just above — an
 /// output-equality check cannot tell "went dense" from "indexed and landed
 /// on the same selection anyway".
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
 #[test]
 fn mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer() {
     use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
     use std::sync::atomic::Ordering;
 
-    let _guard = MTP_INDEXER_COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let top_k = 2usize;
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(top_k);
@@ -675,12 +698,24 @@ fn mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer() {
     );
 }
 
-/// Sharing changes WHERE the selection comes from, never what the model
-/// emits: both settings must produce the identical token sequence as plain
-/// decode. Run with a top_k small enough that DSA genuinely sparsifies, so
-/// the selection is not trivially every position.
+/// Sharing changes whether the draft block indexes itself or goes dense,
+/// never what the model emits: every emitted token is the MAIN model's own
+/// argmax (the draft only proposes; a wrong draft just lowers
+/// `stats.accepted`), so both settings must produce the identical token
+/// sequence as plain decode regardless of draft quality. Run with a top_k
+/// small enough that DSA genuinely sparsifies on the main stack, so this
+/// isn't vacuously true from every position being selected anyway.
+///
+/// Takes `MTP_RUN_LOCK` too (not just the three counter tests above): this
+/// test calls `run_tiny_glm_mtp(false, 2)`, which also increments
+/// `MTP_INDEXER_INVOCATION_COUNT` under `debug_assertions`/`diagnostics`
+/// builds, and running concurrently with a counter-asserting test would
+/// contaminate its count.
 #[test]
 fn mtp_is_exact_under_both_index_share_settings() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let plain = run_tiny_glm_plain(/* top_k */ 2);
     let (shared, _) = run_tiny_glm_mtp(true, 2);
     let (owned, _) = run_tiny_glm_mtp(false, 2);
