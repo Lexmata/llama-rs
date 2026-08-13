@@ -528,6 +528,22 @@ impl HfConfig {
         let head_dim = self.head_dim.unwrap_or(hidden_size / num_heads);
         let intermediate_size = self.intermediate_size.unwrap_or(hidden_size * 4 * 2 / 3);
         let max_seq_len = self.max_position_embeddings.unwrap_or(2048);
+        // `max_position_embeddings` is attacker-controlled (it comes straight
+        // from an untrusted config.json) and sizes allocations elsewhere —
+        // most notably the per-layer `[max_seq_len, index_head_dim]` DSA
+        // indexer buffer built below. Bound it the same way
+        // `MAX_GLM_DSA_LAYERS` bounds `num_hidden_layers` (CWE-789): the
+        // longest published context window as of this writing is
+        // 1,048,576 (GLM-5.2's own `max_position_embeddings`), so 16,777,216
+        // (2^24) leaves 16x headroom for any real model while still
+        // rejecting a multi-billion-token value designed to blow up a
+        // downstream allocation.
+        const MAX_HF_SEQ_LEN: usize = 16_777_216;
+        if max_seq_len > MAX_HF_SEQ_LEN {
+            return Err(ModelError::ConfigError(format!(
+                "max_position_embeddings {max_seq_len} exceeds supported maximum {MAX_HF_SEQ_LEN}"
+            )));
+        }
         let norm_eps = self.rms_norm_eps.unwrap_or(1e-5);
         let vocab_size = self.vocab_size.unwrap_or(32000);
 
@@ -875,6 +891,30 @@ impl HfConfig {
             let index_head_dim = self.index_head_dim.ok_or_else(|| {
                 ModelError::ConfigError("missing index_head_dim in config.json".into())
             })?;
+            // `index_n_heads` / `index_head_dim` are attacker-controlled
+            // (straight from config.json) and size the per-layer
+            // `[max_seq_len, index_head_dim]` DSA indexer buffer (and,
+            // through `index_n_heads * index_head_dim`, the indexer query
+            // projection) — an unbounded value lets a crafted config.json
+            // request an arbitrarily large allocation (CWE-789), and the
+            // multiplication that sizes it can itself wrap in a release
+            // build (CWE-190; see the checked-multiplication fix in
+            // `Tensor::zeros`/`Tensor::new`). Real GLM-5.2 ships
+            // `index_head_dim: 128` and `index_n_heads: 32`; these ceilings
+            // give an 8x/128x margin over that so no real model can hit
+            // them.
+            const MAX_INDEX_HEAD_DIM: usize = 1024;
+            const MAX_INDEX_N_HEADS: usize = 4096;
+            if index_head_dim > MAX_INDEX_HEAD_DIM {
+                return Err(ModelError::ConfigError(format!(
+                    "index_head_dim {index_head_dim} exceeds supported maximum {MAX_INDEX_HEAD_DIM}"
+                )));
+            }
+            if index_n_heads > MAX_INDEX_N_HEADS {
+                return Err(ModelError::ConfigError(format!(
+                    "index_n_heads {index_n_heads} exceeds supported maximum {MAX_INDEX_N_HEADS}"
+                )));
+            }
             let index_topk = self.index_topk.ok_or_else(|| {
                 ModelError::ConfigError("missing index_topk in config.json".into())
             })?;
@@ -2216,6 +2256,86 @@ mod tests {
         assert!(
             err.to_string().contains("exceeds supported maximum"),
             "error must mention exceeds supported maximum, got: {err}"
+        );
+    }
+
+    /// GLM-5.2 config with an absurdly large `index_head_dim` must hard-error
+    /// before it sizes the per-layer `[max_seq_len, index_head_dim]` DSA
+    /// indexer buffer, rather than requesting a huge allocation (CWE-789).
+    #[test]
+    fn test_glm52_dsa_config_index_head_dim_bound_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 32,
+            "index_head_dim": 100000000,
+            "index_topk": 2048
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index_head_dim") && msg.contains("exceeds supported maximum"),
+            "error must name index_head_dim and its ceiling, got: {msg}"
+        );
+    }
+
+    /// GLM-5.2 config with an absurdly large `index_n_heads` must hard-error
+    /// for the same reason as `index_head_dim` above (CWE-789).
+    #[test]
+    fn test_glm52_dsa_config_index_n_heads_bound_errors() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "index_n_heads": 100000000,
+            "index_head_dim": 128,
+            "index_topk": 2048
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index_n_heads") && msg.contains("exceeds supported maximum"),
+            "error must name index_n_heads and its ceiling, got: {msg}"
+        );
+    }
+
+    /// An absurdly large `max_position_embeddings` must hard-error before it
+    /// sizes the DSA indexer buffer (or any other max-seq-len-dependent
+    /// allocation) rather than requesting a huge allocation (CWE-789).
+    #[test]
+    fn test_max_position_embeddings_bound_errors() {
+        let json = r#"{
+            "model_type": "llama",
+            "hidden_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "max_position_embeddings": 100000000000
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("max_position_embeddings") && msg.contains("exceeds supported maximum"),
+            "error must name max_position_embeddings and its ceiling, got: {msg}"
         );
     }
 }

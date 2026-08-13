@@ -4,6 +4,22 @@ use super::dtype::DType;
 use super::error::TensorError;
 use super::storage::TensorStorage;
 
+/// Fold `shape` into a total element count using checked multiplication.
+///
+/// Tensor shapes are frequently derived from untrusted metadata (GGUF
+/// key/value pairs, HuggingFace `config.json` fields) that this crate does
+/// not otherwise bound pairwise. A plain `shape.iter().product()` wraps
+/// silently in a release build when the true product exceeds `usize::MAX`,
+/// which can turn a huge logical shape into a small `numel` — undersizing
+/// the backing allocation while callers keep indexing it by the large
+/// logical shape (CWE-190, integer-overflow-to-out-of-bounds). Every
+/// constructor below must go through this instead of a bare `.product()`.
+fn checked_numel(shape: &[usize]) -> Option<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+}
+
 /// Compute strides from shape (row-major order)
 pub fn compute_strides(shape: &[usize]) -> Vec<usize> {
     if shape.is_empty() {
@@ -31,7 +47,10 @@ pub struct Tensor {
 impl Tensor {
     /// Create a new tensor from raw data bytes with the given shape and dtype
     pub fn new(data: Vec<u8>, shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
-        let numel: usize = shape.iter().product();
+        let numel = checked_numel(&shape).ok_or(TensorError::SizeMismatch {
+            expected: usize::MAX,
+            got: data.len(),
+        })?;
         let expected_size = dtype.size_for_elements(numel);
 
         if data.len() != expected_size {
@@ -64,7 +83,10 @@ impl Tensor {
         dtype: DType,
         offset: usize,
     ) -> Result<Self, TensorError> {
-        let numel: usize = shape.iter().product();
+        let numel = checked_numel(&shape).ok_or(TensorError::SizeMismatch {
+            expected: usize::MAX,
+            got: storage.len(),
+        })?;
         let required_size = dtype.size_for_elements(numel);
 
         if offset + required_size > storage.len() {
@@ -87,8 +109,22 @@ impl Tensor {
     }
 
     /// Create a tensor filled with zeros
+    ///
+    /// # Panics
+    /// Panics if `shape`'s element count overflows `usize`. `zeros` is an
+    /// infallible constructor called from hundreds of call sites across the
+    /// crate with statically-known or config-derived shapes, so it cannot
+    /// grow a `Result`-returning signature here without a crate-wide
+    /// breaking change; every value that reaches this function is expected
+    /// to already be bounded by its caller (e.g. the `MAX_INDEX_HEAD_DIM` /
+    /// `MAX_HF_SEQ_LEN` ceilings in `hf_config.rs`/`loader.rs`). This panic
+    /// exists purely so a shape that slips past those bounds fails loudly
+    /// here instead of silently wrapping to an undersized allocation
+    /// (CWE-190) that a caller then indexes out of bounds.
     pub fn zeros(shape: Vec<usize>, dtype: DType) -> Self {
-        let numel: usize = shape.iter().product();
+        let numel = checked_numel(&shape).unwrap_or_else(|| {
+            panic!("Tensor::zeros: shape {shape:?} overflows usize when computing element count")
+        });
         let size = dtype.size_for_elements(numel);
         let data = vec![0u8; size];
         let strides = compute_strides(&shape);
@@ -105,7 +141,10 @@ impl Tensor {
 
     /// Create a tensor from f32 data
     pub fn from_f32(data: &[f32], shape: Vec<usize>) -> Result<Self, TensorError> {
-        let numel: usize = shape.iter().product();
+        let numel = checked_numel(&shape).ok_or(TensorError::ShapeMismatch {
+            expected: usize::MAX,
+            got: data.len(),
+        })?;
 
         if data.len() != numel {
             return Err(TensorError::ShapeMismatch {
@@ -249,8 +288,11 @@ impl Tensor {
     /// Returns a new tensor with the same data but different shape.
     /// The new tensor has its own copy of the data to allow mutation.
     pub fn reshape(&self, new_shape: Vec<usize>) -> Result<Self, TensorError> {
-        let old_numel: usize = self.shape.iter().product();
-        let new_numel: usize = new_shape.iter().product();
+        let old_numel = self.numel();
+        let new_numel = checked_numel(&new_shape).ok_or(TensorError::ShapeMismatch {
+            expected: old_numel,
+            got: usize::MAX,
+        })?;
 
         if old_numel != new_numel {
             return Err(TensorError::ShapeMismatch {
@@ -409,5 +451,37 @@ mod tests {
         let t = Tensor::zeros(vec![4], DType::F16);
         let result = t.as_f32();
         assert!(matches!(result, Err(TensorError::InvalidDType)));
+    }
+
+    #[test]
+    fn test_checked_numel_overflow_rejected() {
+        // Two dimensions whose product wraps `usize` (on both 32- and
+        // 64-bit targets `usize::MAX` itself is never divisible by 2, so
+        // `[usize::MAX, 2]` always overflows rather than landing exactly on
+        // the boundary).
+        assert_eq!(checked_numel(&[usize::MAX, 2]), None);
+        // Sanity check: a shape that does not overflow still computes the
+        // expected product.
+        assert_eq!(checked_numel(&[2, 3, 4]), Some(24));
+    }
+
+    #[test]
+    fn test_tensor_new_rejects_overflowing_shape() {
+        // Same adversarial pair as above, routed through the public
+        // constructor: this must surface as a `TensorError`, not a wrapped
+        // `numel` that undersizes the allocation backing a huge logical
+        // shape (CWE-190).
+        let result = Tensor::new(vec![0u8; 8], vec![usize::MAX, 2], DType::F32);
+        assert!(matches!(result, Err(TensorError::SizeMismatch { .. })));
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows usize")]
+    fn test_tensor_zeros_panics_on_overflowing_shape() {
+        // `zeros` cannot return a `Result` (it is called infallibly from
+        // hundreds of sites across the crate), so an overflowing shape must
+        // fail loudly here instead of silently wrapping to a small
+        // allocation that callers then index out of bounds.
+        let _ = Tensor::zeros(vec![usize::MAX, 2], DType::F32);
     }
 }

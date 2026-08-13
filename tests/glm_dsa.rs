@@ -17,6 +17,36 @@
 //!   argmax token itself insensitive to the small numeric shift DSA
 //!   produces at this scale, even though the underlying logits genuinely
 //!   differ — so the direct numeric comparison is the sound assertion here.
+//!
+//! ## Index-sharing coverage requires `--features diagnostics`
+//!
+//! `mtp_index_share_on_skips_the_draft_block_indexer`,
+//! `mtp_index_share_off_runs_the_draft_block_indexer`, and
+//! `mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer`
+//! are the ONLY tests in this suite able to tell "sharing skips the draft
+//! block's own indexer" apart from "sharing silently does nothing at all".
+//! Every other MTP test in this file compares emitted tokens, and index
+//! sharing is invisible to an output-based oracle by design: every emitted
+//! token is the main model's own argmax regardless of what the draft
+//! block's indexer did or didn't do, so a broken or deleted sharing path
+//! only shows up as a (silently tolerated) change in `stats.accepted`, never
+//! as a wrong token.
+//!
+//! These three tests are gated `#[cfg(any(debug_assertions, feature =
+//! "diagnostics"))]` because they read `MTP_INDEXER_INVOCATION_COUNT`, a
+//! counter that does not exist in the compiled lib at all unless one of
+//! those cfgs is active (an integration test compiles the lib without
+//! `cfg(test)`, so `cargo build --release --tests` would fail to link
+//! against the symbol without this gate — do not remove it). The practical
+//! consequence: a plain `cargo test --release` run compiles none of the
+//! three, and index sharing has zero regression coverage in that
+//! configuration. Always run this file as:
+//!
+//!   `cargo test --release --features diagnostics --test glm_dsa`
+//!
+//! A plain `cargo test --release --test glm_dsa` (no `diagnostics` feature)
+//! will report other tests passing while silently skipping all coverage of
+//! index sharing.
 
 mod common;
 
@@ -763,5 +793,45 @@ fn mtp_generate_matches_plain_decode_and_actually_drafts() {
         "accepted ({}) cannot exceed drafted ({})",
         stats.accepted,
         stats.drafted
+    );
+    assert!(
+        stats.accepted > 0,
+        "on this fixture/top_k the draft head is known to agree with the main \
+         model at least once (drafted=5, accepted=1 observed empirically); an \
+         accepted count of 0 here would mean the accept branch of \
+         `mtp_generate` — pushing the drafted token, advancing `hidden` to \
+         `h2`, re-sampling from `l2`, and leaving `cache.seq_len` advanced by \
+         two instead of rolling back — went entirely unexercised by this \
+         suite"
+    );
+}
+
+/// `MtpStats::draft_time`/`verify_time` are wired to real spans inside
+/// `mtp_generate`, not left at their zero default or overwritten instead of
+/// accumulated. Not a performance assertion — no relationship between the
+/// two durations or any absolute threshold is checked, since either would be
+/// timing-dependent and flaky on shared/loaded hardware. Just: after a run
+/// that actually drafted, both fields must be nonzero, which a bug that
+/// swapped the two spans, or that overwrote one instead of accumulating
+/// across drafts, would be unable to produce for both fields simultaneously
+/// in the swap case, or would leave one field at zero in the overwrite case
+/// if a single-draft run also has an unmeasured stage.
+#[test]
+fn mtp_generate_wires_draft_and_verify_time() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (_out, stats) = run_tiny_glm_mtp(true, 2);
+    assert!(
+        stats.drafted > 0,
+        "the head must actually draft for the timing fields to be meaningful"
+    );
+    assert!(
+        stats.draft_time > std::time::Duration::ZERO,
+        "draft_time must be wired to a real span, not left at zero default"
+    );
+    assert!(
+        stats.verify_time > std::time::Duration::ZERO,
+        "verify_time must be wired to a real span, not left at zero default"
     );
 }

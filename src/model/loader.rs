@@ -788,6 +788,38 @@ impl ModelLoader {
                 get_u32(&format!("{}.attention.indexer.head_count", arch))? as usize;
             let index_head_dim =
                 get_u32(&format!("{}.attention.indexer.key_length", arch))? as usize;
+
+            // Same bound as the HF config.json path (hf_config.rs) — these
+            // two GGUF metadata values are just as attacker-controlled as
+            // their config.json counterparts and size the same per-layer
+            // `[max_seq_len, index_head_dim]` DSA indexer buffer, so an
+            // unbounded value lets a crafted GGUF request an arbitrarily
+            // large allocation (CWE-789) whose sizing multiplication can
+            // itself wrap in a release build (CWE-190). Real GLM-5.2 ships
+            // `index_head_dim: 128` / `index_n_heads: 32`; these ceilings
+            // give an 8x/128x margin over that so no real model can hit
+            // them.
+            const MAX_INDEX_HEAD_DIM: usize = 1024;
+            const MAX_INDEX_N_HEADS: usize = 4096;
+            if index_head_dim > MAX_INDEX_HEAD_DIM {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{}.attention.indexer.key_length", arch),
+                    message: format!(
+                        "index_head_dim {index_head_dim} exceeds supported maximum \
+                         {MAX_INDEX_HEAD_DIM}"
+                    ),
+                });
+            }
+            if index_n_heads > MAX_INDEX_N_HEADS {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{}.attention.indexer.head_count", arch),
+                    message: format!(
+                        "index_n_heads {index_n_heads} exceeds supported maximum \
+                         {MAX_INDEX_N_HEADS}"
+                    ),
+                });
+            }
+
             let index_topk = get_u32(&format!("{}.attention.indexer.top_k", arch))? as usize;
 
             // top-k 0 selects no positions at all, which makes every MLA
@@ -3496,5 +3528,92 @@ mod tests {
         let gguf = GgufFile::open(&path).unwrap();
         let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen3Moe).unwrap();
         assert!(!config.moe_renormalize_topk);
+    }
+
+    /// A crafted GGUF with an absurdly large `glm-dsa.attention.indexer.key_length`
+    /// (`index_head_dim`) must hard-error before it sizes the per-layer
+    /// `[max_seq_len, index_head_dim]` DSA indexer buffer, rather than
+    /// requesting a huge allocation (CWE-789) whose sizing multiplication
+    /// could itself wrap (CWE-190).
+    #[test]
+    fn test_gguf_glm52_dsa_index_head_dim_bound_errors() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("glm-dsa")
+            .metadata("glm-dsa.vocab_size", MetadataValue::Uint32(8))
+            .metadata("glm-dsa.embedding_length", MetadataValue::Uint32(8))
+            .metadata("glm-dsa.block_count", MetadataValue::Uint32(1))
+            .metadata("glm-dsa.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("glm-dsa.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("glm-dsa.feed_forward_length", MetadataValue::Uint32(16))
+            .metadata(
+                "glm-dsa.attention.indexer.head_count",
+                MetadataValue::Uint32(32),
+            )
+            .metadata(
+                "glm-dsa.attention.indexer.key_length",
+                MetadataValue::Uint32(100_000_000),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("glm-dsa.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::GlmMoeDsa).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index_head_dim") && msg.contains("exceeds supported maximum"),
+            "error must name index_head_dim and its ceiling, got: {msg}"
+        );
+    }
+
+    /// Same bound, but for `glm-dsa.attention.indexer.head_count`
+    /// (`index_n_heads`) instead of `key_length`.
+    #[test]
+    fn test_gguf_glm52_dsa_index_n_heads_bound_errors() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("glm-dsa")
+            .metadata("glm-dsa.vocab_size", MetadataValue::Uint32(8))
+            .metadata("glm-dsa.embedding_length", MetadataValue::Uint32(8))
+            .metadata("glm-dsa.block_count", MetadataValue::Uint32(1))
+            .metadata("glm-dsa.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("glm-dsa.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("glm-dsa.feed_forward_length", MetadataValue::Uint32(16))
+            .metadata(
+                "glm-dsa.attention.indexer.head_count",
+                MetadataValue::Uint32(100_000_000),
+            )
+            .metadata(
+                "glm-dsa.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("glm-dsa.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::GlmMoeDsa).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index_n_heads") && msg.contains("exceeds supported maximum"),
+            "error must name index_n_heads and its ceiling, got: {msg}"
+        );
     }
 }

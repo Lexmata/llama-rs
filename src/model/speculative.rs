@@ -13,6 +13,27 @@ use crate::model::{InferenceContext, Model};
 use crate::sampling::Sampler;
 use crate::tensor::Tensor;
 
+/// Diagnostic counter: number of underlying model passes performed to satisfy
+/// [`SpeculativeBackend::forward_batch`] calls. Incremented once per
+/// `forward_batch` call, regardless of how many tokens that call processes
+/// (the whole point of batching: one pass per call, not per token).
+///
+/// Used by a backend's test suite to assert that the batching obligation is
+/// met: a loop-based implementation would increment once per token, a
+/// correct batching implementation increments once per call. This counter
+/// replaces the prose-only "must not loop" requirement with something
+/// measurable.
+///
+/// Test-only: defined (and incremented) only under
+/// `cfg(any(test, debug_assertions, feature = "diagnostics"))`, so a default
+/// release build carries no dead public symbol. The `diagnostics` feature is
+/// the escape hatch that lets a release-profile CI job run the test oracles
+/// that assert on this counter.
+#[doc(hidden)]
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+pub static FORWARD_BATCH_PASS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Speculative decoding mode
 #[derive(Debug, Clone, Default)]
 pub enum SpeculativeMode {
@@ -526,9 +547,17 @@ pub trait SpeculativeBackend {
     /// Run the main model over `tokens` as ONE batch, returning
     /// `(logits, hidden)` per row, in order, and advancing the backend by
     /// `tokens.len()` positions. MTP verify passes two tokens; the whole
-    /// point is that this costs one pass, not `tokens.len()` passes, so an
-    /// implementor must not satisfy it by looping over single-token calls
-    /// where its hardware can batch.
+    /// point is that this costs one pass, not `tokens.len()` passes.
+    ///
+    /// **Requirement on the implementor:** This method must execute exactly
+    /// ONE underlying model pass regardless of `tokens.len()`. An implementor
+    /// must not satisfy this by looping over single-token forward calls where
+    /// its hardware can batch. This obligation is enforced by the counter
+    /// [`FORWARD_BATCH_PASS_COUNT`]: a correct batching implementation
+    /// increments it once per call; a loop-based implementation would
+    /// increment once per token. A backend's test suite should assert that
+    /// `FORWARD_BATCH_PASS_COUNT` advances by 1 per `forward_batch` call,
+    /// not by `tokens.len()`.
     ///
     /// Known follow-on for a GPU implementor: this signature mandates that
     /// BOTH `logits` and `hidden` be materialized and copied back for every

@@ -697,17 +697,33 @@ pub struct DsaConfig {
     /// `1` for GGUF-loaded models, which carry no such key. Read by the
     /// forward path via [`DsaConfig::layer_is_scheduled`] on both the CPU
     /// and CUDA backends.
+    ///
+    /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
+    /// field; a missing key defaults to `0`, which `layer_is_scheduled`
+    /// clamps to `1` — the same "every layer indexes" behavior GGUF loading
+    /// pins explicitly.
+    #[serde(default)]
     pub index_topk_freq: usize,
     /// Leading layers that stay dense before top-k indexing begins, as
     /// declared by an HF `config.json`; `0` for GGUF-loaded models, which
     /// carry no such key. Read by the forward path via
     /// [`DsaConfig::layer_is_scheduled`] on both the CPU and CUDA backends.
+    ///
+    /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
+    /// field; a missing key defaults to `0`, matching the GGUF-style "no
+    /// skip" behavior.
+    #[serde(default)]
     pub index_skip_topk_offset: usize,
     /// Advisory-only declaration of whether the indexer's RoPE uses an
     /// interleaved (GPT-NeoX style) layout. The forward path MUST NOT read
     /// this field: both the CPU and CUDA indexer RoPE implementations are
     /// unconditionally interleaved (see `apply_partial_rope` and the
     /// `dsa_rope` kernel).
+    ///
+    /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
+    /// field; a missing key defaults to `false`. Harmless either way since
+    /// the forward path never reads it.
+    #[serde(default)]
     pub rope_interleave: bool,
     /// Whether the MTP draft block skips its own indexer and attends
     /// densely over its own cache instead of running it, as declared by an
@@ -741,6 +757,13 @@ pub struct DsaConfig {
     /// `index_skip_topk_offset` schedule) where HF and GGUF legitimately
     /// declare different behavior for the same model. If that pattern is
     /// ever unwanted, both must change together.
+    ///
+    /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
+    /// field, so without a serde default they fail to deserialize at
+    /// runtime instead of at compile time. A missing key defaults to
+    /// `false`, matching every existing GGUF/absent-case construction site
+    /// ("the draft block indexes itself" — see above).
+    #[serde(default)]
     pub index_share_for_mtp_iteration: bool,
     /// Advisory-only per-layer indexer variant (`Full` vs `Shared`), sourced
     /// from an HF `config.json`'s explicit `indexer_types` array when
@@ -748,6 +771,11 @@ pub struct DsaConfig {
     /// carry — `None` when absent (including always for GGUF-loaded
     /// models). The forward path MUST NOT read this field: every layer
     /// computes and applies its own indexer regardless of this value.
+    ///
+    /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
+    /// field; a missing key defaults to `None`, matching the GGUF/absent
+    /// case.
+    #[serde(default)]
     pub layer_types: Option<Vec<IndexerType>>,
 }
 

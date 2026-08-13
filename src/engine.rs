@@ -1487,7 +1487,17 @@ impl Engine {
                     }
                     // Match the plain path's trim (engine.rs returns output.trim()).
                     return Ok(trimmed.trim().to_string());
+                } else {
+                    eprintln!(
+                        "note: --mtp requires an MLA cache; \
+                         running plain decode"
+                    );
                 }
+            } else {
+                eprintln!(
+                    "note: --mtp requires a DeepSeek/GLM-5.2 model; \
+                     running plain decode"
+                );
             }
         }
 

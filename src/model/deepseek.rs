@@ -16,13 +16,18 @@
 use std::sync::Arc;
 
 use crate::backend::Backend;
-use crate::model::config::ModelConfig;
+use crate::model::config::{DsaConfig, ModelConfig};
 use crate::model::deepseek_moe::DeepSeekMoeLayer;
 use crate::model::dsa::{DsaIndexer, DsaScratch, select_topk};
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{FeedForward, LayerNorm, Linear, RMSNorm};
 use crate::model::mla::MlaLayer;
 use crate::model::speculative::{SpeculativeBackend, mtp_generate};
+// Gated exactly like the symbol itself: an integration test links the lib
+// WITHOUT `cfg(test)`, and `--release` turns off `debug_assertions`, so an
+// unconditional import breaks `cargo build --release --tests` with E0432.
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+use crate::model::speculative::FORWARD_BATCH_PASS_COUNT;
 use crate::model::{Architecture, InferenceContext, Model};
 use crate::tensor::{DType, Tensor};
 
@@ -472,6 +477,15 @@ impl DeepSeekModel {
         &mut self.config
     }
 
+    /// Narrow setter for `config.dsa`, for tests that only need to flip DSA
+    /// fields (e.g. `index_share_for_mtp_iteration`) without the desync risk
+    /// of `config_mut`'s unrestricted access to the rest of `ModelConfig`
+    /// (`num_layers`, `hidden_size`, etc., which must stay consistent with
+    /// `self.layers`).
+    pub fn set_dsa_config(&mut self, dsa: Option<DsaConfig>) {
+        self.config.dsa = dsa;
+    }
+
     pub fn layers(&self) -> &[DeepSeekLayer] {
         &self.layers
     }
@@ -874,11 +888,9 @@ impl<'a> CpuMtpDriver<'a> {
         // GLM-5.2 GGUF's `blk.78` with `num_layers == 78`, and this crate's
         // own fixture) — that is its index into the same freq/offset
         // schedule every other layer's own-indexing uses, when sharing is
-        // off. Real HF GLM-5.2 (`freq: 4, offset: 3`) does not select index
-        // 78 (`(78-3) % 4 == 3`), so the real model's draft block goes
-        // dense on the own-indexing path; the GGUF pinning (`freq: 1,
-        // offset: 0`) always selects it, consistent with a real GGUF
-        // shipping `blk.78.indexer.*` weights at all.
+        // off. See `MtpHead::forward`'s doc for why real GLM-5.2's freq 4 /
+        // offset 3 leaves index `num_layers` unscheduled (dense on the
+        // own-indexing path), while the GGUF pinning always selects it.
         let mtp_layer_scheduled = model.dsa_layer_is_scheduled(model.config.num_layers);
 
         Ok(Self {
@@ -910,6 +922,8 @@ impl SpeculativeBackend for CpuMtpDriver<'_> {
     /// `forward_capture` already runs `tokens` through one call, returning a
     /// row per position — the batched primitive the policy needs.
     fn forward_batch(&mut self, tokens: &[u32]) -> ModelResult<Vec<(Tensor, Tensor)>> {
+        #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+        FORWARD_BATCH_PASS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.model.forward_capture(tokens, self.cache, self.backend)
     }
 
@@ -1217,17 +1231,15 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
     let mtp = if config.num_nextn_predict_layers > 0 {
         let idx = config.num_layers;
         let np = format!("blk.{idx}.nextn");
-        // Probe the tensors the head actually needs — not just `eh_proj` —
-        // and REUSE what we probe (no double-load of the large ones).
-        //
-        // Some conversions ship a PARTIAL nextn block. GLM-5.2's `blk.78`
-        // carries `eh_proj`/`enorm`/`hnorm`/`shared_head_norm` but has NO
-        // `nextn.token_embd` and NO `nextn.shared_head`: its MTP block
-        // reuses the main `token_embd`/`lm_head`. Probing only `eh_proj`
-        // therefore passed and then failed the ENTIRE model load with
-        // `MissingTensor("blk.78.nextn.token_embd.weight")`. Treat an
-        // incomplete nextn block as "no MTP head" instead. (GLM's MTP
-        // variant, which reuses the main embedding/head, is milestone 6d.)
+        // Whether an MTP head exists is decided by probing `eh_proj` alone:
+        // its presence is what distinguishes "no MTP head" from "MTP head
+        // present". `token_embd`/`shared_head` are resolved separately below
+        // — as their own tensors when the checkpoint carries both, or shared
+        // from the main model's `token_embd`/`lm_head` otherwise. GLM-5.2's
+        // `blk.78` is the shared case: it carries `eh_proj`/`enorm`/`hnorm`/
+        // `shared_head_norm` but no `nextn.token_embd` and no
+        // `nextn.shared_head`, so its MTP block reuses the main model's
+        // embedding and output head.
         let probed_eh = source.try_load_tensor(&format!("{np}.eh_proj.weight"));
         let probed_token_embd = source.try_load_tensor(&format!("{np}.token_embd.weight"));
         let probed_head = source.try_load_tensor(&format!("{np}.shared_head.weight"));
@@ -1248,88 +1260,126 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
             Some(eh_w) => {
                 // The draft head's precision sets the acceptance rate: a
                 // low-bit head still produces tokens, they just get rejected,
-                // so this presents as "--mtp is useless" rather than as an
-                // error. Reject it at load instead.
-                let bits = eh_w.dtype().bits_per_weight();
-                if bits < 8 {
-                    return Err(ModelError::ConfigError(format!(
-                        "MTP head fuse projection (eh_proj) is {:?} ({bits}-bit); MTP \
-                         requires at least 8-bit head weights because a lower-precision \
-                         draft head collapses the acceptance rate rather than failing \
-                         outright",
-                        eh_w.dtype()
-                    )));
-                }
-                if config.num_nextn_predict_layers > 1 {
+                // so a sub-8-bit head presents as "--mtp is useless" rather
+                // than as an outright error. `build_deepseek_model` builds
+                // the WHOLE model and has no idea whether the caller even
+                // passed `--mtp` — aborting the load here would break plain
+                // generation and embeddings for any checkpoint that merely
+                // *has* a low-bit nextn block. So this is a downgrade, not a
+                // load failure: warn and fall through to `None`, the same
+                // outcome as the "no eh_proj" arm above.
+                let eh_bits = eh_w.dtype().bits_per_weight();
+                let eh_path = format!("{np}.eh_proj.weight");
+                if eh_bits < 8 {
                     tracing::warn!(
-                        "model declares {} MTP heads; only the first is used",
-                        config.num_nextn_predict_layers
+                        "{eh_path} is {:?} ({eh_bits}-bit); MTP requires at least 8-bit \
+                         head weights because a lower-precision draft head collapses the \
+                         acceptance rate rather than failing outright — disabling MTP for \
+                         this load (plain decode and embeddings are unaffected)",
+                        eh_w.dtype()
                     );
-                }
-                // A partial block is GLM-5.2's normal shape, not a broken
-                // conversion: its nextn block reuses the main token_embd and
-                // lm_head. Share them — `Tensor`/`Linear` are Arc-backed, so
-                // this is a refcount bump, not a copy of a vocab x hidden
-                // table (3.7 GB at GLM's 151k x 6144 in f32).
-                let (embd, head) = match (probed_token_embd, probed_head) {
-                    (Some(t), Some(h)) => (tensor_to_f32(t)?, Linear::new(h, None)?),
-                    (None, None) => {
-                        // GLM-5.2's real shape: the nextn block reuses the
-                        // main token_embd/lm_head, so neither is present.
-                        // Expected, not a fault.
-                        tracing::debug!(
-                            "blk.{idx}.nextn omits both token_embd and shared_head (GLM-5.2 \
-                             shape); sharing the main token_embd/lm_head"
-                        );
-                        (token_embd.clone(), lm_head.clone())
-                    }
-                    (t, h) => {
-                        // Exactly one of the pair is present. That is not
-                        // GLM's shape and not a coherent full-MTP block
-                        // either — the file shipped one MTP-specific tensor
-                        // and lost its counterpart, which is what a
-                        // truncated conversion looks like. Share so the
-                        // model still loads, but say so loudly: the tensor
-                        // that DID load is being discarded.
+                    None
+                } else {
+                    if config.num_nextn_predict_layers > 1 {
                         tracing::warn!(
-                            "blk.{idx}.nextn is asymmetric (token_embd present: {}, \
-                             shared_head present: {}); discarding the loaded tensor and \
-                             sharing the main token_embd/lm_head instead — this usually \
-                             means a truncated conversion",
-                            t.is_some(),
-                            h.is_some()
+                            "model declares {} MTP heads; only the first is used",
+                            config.num_nextn_predict_layers
                         );
-                        (token_embd.clone(), lm_head.clone())
                     }
-                };
-                // The resolved head matters at least as much as `eh_proj`
-                // for acceptance rate — it's the tensor that actually
-                // produces the draft logits, whether that's a cloned main
-                // `lm_head` (GLM's path) or `nextn.shared_head` (the full
-                // path). Same floor, same reasoning as the `eh_proj` check
-                // above.
-                let head_bits = head.weight.dtype().bits_per_weight();
-                if head_bits < 8 {
-                    return Err(ModelError::ConfigError(format!(
-                        "MTP head weight (resolved lm_head) is {:?} ({head_bits}-bit); \
-                         MTP requires at least 8-bit head weights because a \
-                         lower-precision draft head collapses the acceptance rate \
-                         rather than failing outright",
-                        head.weight.dtype()
-                    )));
+                    // A partial block is GLM-5.2's normal shape, not a broken
+                    // conversion: its nextn block reuses the main token_embd
+                    // and lm_head. Share them — `Tensor`/`Linear` are
+                    // Arc-backed, so this is a refcount bump, not a copy of a
+                    // vocab x hidden table (3.7 GB at GLM's 151k x 6144 in
+                    // f32).
+                    let (embd, head, head_path) = match (probed_token_embd, probed_head) {
+                        (Some(t), Some(h)) => (
+                            tensor_to_f32(t)?,
+                            Linear::new(h, None)?,
+                            format!("{np}.shared_head.weight"),
+                        ),
+                        (None, None) => {
+                            // GLM-5.2's real shape: the nextn block reuses the
+                            // main token_embd/lm_head, so neither is present.
+                            // Expected, not a fault.
+                            tracing::debug!(
+                                "blk.{idx}.nextn omits both token_embd and shared_head (GLM-5.2 \
+                                 shape); sharing the main token_embd/lm_head"
+                            );
+                            (
+                                token_embd.clone(),
+                                lm_head.clone(),
+                                "output.weight (shared main lm_head)".to_string(),
+                            )
+                        }
+                        (t, h) => {
+                            // Exactly one of the pair is present. That is not
+                            // GLM's shape and not a coherent full-MTP block
+                            // either — the file shipped one MTP-specific tensor
+                            // and lost its counterpart, which is what a
+                            // truncated conversion looks like. Share so the
+                            // model still loads, but say so loudly: the tensor
+                            // that DID load is being discarded.
+                            tracing::warn!(
+                                "blk.{idx}.nextn is asymmetric (token_embd present: {}, \
+                                 shared_head present: {}); discarding the loaded tensor and \
+                                 sharing the main token_embd/lm_head instead — this usually \
+                                 means a truncated conversion",
+                                t.is_some(),
+                                h.is_some()
+                            );
+                            (
+                                token_embd.clone(),
+                                lm_head.clone(),
+                                "output.weight (shared main lm_head, asymmetric fallback)"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    // The resolved head matters at least as much as
+                    // `eh_proj` for acceptance rate — it's the tensor that
+                    // actually produces the draft logits, whether that's a
+                    // cloned main `lm_head` (GLM's sharing path) or
+                    // `nextn.shared_head` (the full path). Same floor, same
+                    // reasoning, same downgrade-not-abort as the `eh_proj`
+                    // check above. IMPORTANT: on the sharing path `head` IS
+                    // the main model's `lm_head` clone, so this can fire on
+                    // a checkpoint whose MTP-specific tensors are perfectly
+                    // fine but whose main `output.weight` happens to be
+                    // quantized below the floor — that's a property of the
+                    // main model, not of MTP, so it must not fail the load.
+                    let head_bits = head.weight.dtype().bits_per_weight();
+                    if head_bits < 8 {
+                        tracing::warn!(
+                            "resolved MTP head weight ({head_path}) is {:?} ({head_bits}-bit); \
+                             MTP requires at least 8-bit head weights because a \
+                             lower-precision draft head collapses the acceptance rate \
+                             rather than failing outright — disabling MTP for this load \
+                             (plain decode and embeddings are unaffected)",
+                            head.weight.dtype()
+                        );
+                        None
+                    } else {
+                        Some(MtpHead {
+                            enorm: RMSNorm::new(
+                                source.load_tensor(&format!("{np}.enorm.weight"))?,
+                                eps,
+                            )?,
+                            hnorm: RMSNorm::new(
+                                source.load_tensor(&format!("{np}.hnorm.weight"))?,
+                                eps,
+                            )?,
+                            eh_proj: Linear::new(eh_w, None)?,
+                            token_embd: embd,
+                            block: build_deepseek_layer(source, idx, &config, yarn)?,
+                            head_norm: RMSNorm::new(
+                                source.load_tensor(&format!("{np}.shared_head_norm.weight"))?,
+                                eps,
+                            )?,
+                            head,
+                        })
+                    }
                 }
-                Some(MtpHead {
-                    enorm: RMSNorm::new(source.load_tensor(&format!("{np}.enorm.weight"))?, eps)?,
-                    hnorm: RMSNorm::new(source.load_tensor(&format!("{np}.hnorm.weight"))?, eps)?,
-                    eh_proj: Linear::new(eh_w, None)?,
-                    token_embd: embd,
-                    block: build_deepseek_layer(source, idx, &config, yarn)?,
-                    head_norm: RMSNorm::new(
-                        source.load_tensor(&format!("{np}.shared_head_norm.weight"))?,
-                        eps,
-                    )?,
-                    head,
-                })
             }
         }
     } else {
@@ -2372,17 +2422,21 @@ mod tests {
         source
     }
 
-    /// A sub-8-bit MTP head does not fail loudly — it silently tanks the
+    /// A sub-8-bit MTP head does not fail loudly, and it must not fail the
+    /// WHOLE model load either — `build_deepseek_model` builds plain
+    /// generation and embeddings too, and has no idea whether the caller
+    /// even passed `--mtp`. A low-bit head silently tanks the draft
     /// acceptance rate, which a user experiences as "--mtp does nothing"
-    /// rather than as a fault. Reject it at load with the dtype named.
+    /// rather than as a fault, so the correct behavior is a graceful
+    /// downgrade: the model still loads, but `has_mtp()` reports false.
     #[test]
-    fn mtp_head_below_eight_bits_is_rejected() {
+    fn mtp_head_below_eight_bits_disables_mtp_without_failing_the_load() {
         let source = mtp_mock_source(DType::Q4_0, false);
-        let err = build_deepseek_model(&source).expect_err("a Q4_0 MTP head must not load");
-        let msg = err.to_string();
+        let model = build_deepseek_model(&source)
+            .expect("a Q4_0 MTP head must downgrade, not fail the whole load");
         assert!(
-            msg.contains("Q4_0") && msg.contains("8"),
-            "error must name the dtype and the floor, got: {msg}"
+            !model.has_mtp(),
+            "a sub-8-bit MTP head must disable MTP rather than being built"
         );
     }
 
@@ -2448,12 +2502,17 @@ mod tests {
             .expect("asymmetric nextn tensors must still build, sharing the main ones");
         let mtp = model.mtp.as_ref().expect("MTP head must be built");
 
-        // Falls back to the shared main token_embd (the ramp), not the
-        // loaded-but-discarded own tensor (constant 0.5).
+        // Falls back to the shared MAIN token_embd (the `i * 0.001` ramp
+        // `mock_source()` builds), not merely "not the discarded 0.5
+        // constant" — that weaker assertion would also pass for a zeroed,
+        // garbage, or otherwise wrong fallback tensor.
         let embd = mtp.token_embd.as_f32().expect("token_embd is f32");
-        assert!(
-            !embd.iter().all(|&v| (v - 0.5).abs() < 1e-6),
-            "asymmetric case must discard the loaded own token_embd and share the main one"
+        let expected: Vec<f32> = (0..embd.len()).map(|i| i as f32 * 0.001).collect();
+        assert_eq!(
+            embd.to_vec(),
+            expected,
+            "asymmetric case must discard the loaded own token_embd and share the main \
+             model's token_embd ramp exactly"
         );
     }
 

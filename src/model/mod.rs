@@ -73,6 +73,8 @@ pub use moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
 pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
 };
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+pub use speculative::FORWARD_BATCH_PASS_COUNT;
 pub use speculative::{
     MtpStats, SpeculativeBackend, SpeculativeConfig, SpeculativeDecoder, SpeculativeMode,
     SpeculativeStats, mtp_generate,
