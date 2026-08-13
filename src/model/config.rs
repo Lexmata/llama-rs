@@ -750,7 +750,7 @@ impl DsaConfig {
     /// dense, then every `index_topk_freq`-th layer indexes.
     ///
     /// An HF `config.json` for GLM-5.2 supplies `index_topk_freq: 4` and
-    /// `index_skip_topk_offset: 1`, so honoring it is what matches the
+    /// `index_skip_topk_offset: 3`, so honoring it is what matches the
     /// reference model on the SafeTensors path. A GGUF carries no schedule
     /// keys and the loader pins `freq: 1, offset: 0`, making this a no-op
     /// there — every layer indexes, as the GGUF's own per-layer
@@ -758,6 +758,9 @@ impl DsaConfig {
     /// diverge for the same model; that follows from taking each format's
     /// own declaration at face value rather than overriding one with the
     /// other.
+    ///
+    /// (The fixture in `write_tiny_glm_safetensors` uses `offset: 1` for a
+    /// 4-layer toy model; do not read fixture values as the real model's.)
     ///
     /// Both the CPU and the fused CUDA path route through here, so a
     /// non-scheduled layer takes the plain dense path on both.
@@ -1010,8 +1013,9 @@ mod tests {
         assert!((0..16).all(|i| cfg.layer_is_scheduled(i)));
     }
 
-    /// GLM-5.2's HF config (`freq: 4, offset: 1`): layers 1, 5, 9, ... index;
+    /// Test schedule with `freq: 4, offset: 1`: layers 1, 5, 9, ... index;
     /// layer 0 is skipped by the offset and 2/3/4 by the frequency.
+    /// (This offset differs from the real GLM-5.2 model, which uses offset 3.)
     #[test]
     fn dsa_schedule_honors_frequency_and_offset() {
         let cfg = dsa_cfg(4, 1);
