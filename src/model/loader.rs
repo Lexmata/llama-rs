@@ -808,7 +808,10 @@ impl ModelLoader {
             // (`blk.N.indexer.*`) for every transformer layer and no
             // `indexer_types`/topk-frequency/skip-offset metadata: every
             // layer computes and applies its own indexer, so there is no
-            // full/shared sharing schedule to record.
+            // full/shared sharing schedule to record. This also pins
+            // `index_share_for_mtp_iteration` off for the same
+            // self-indexing reason: the MTP block carries its own
+            // `indexer.*` weights here too.
             config.dsa = Some(DsaConfig {
                 index_n_heads,
                 index_head_dim,

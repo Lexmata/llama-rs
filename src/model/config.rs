@@ -714,7 +714,10 @@ pub struct DsaConfig {
     /// declared by an HF `config.json`. `false` for GGUF-loaded models: a
     /// real GGUF ships `blk.N.indexer.*` for every layer including the MTP
     /// block, so that representation says the draft block can index itself.
-    /// Read by the forward path via `MtpHead::forward`.
+    /// Not yet read by the forward path — `MtpHead::forward` currently
+    /// hard-codes dense attention for the draft block. Wiring it is the
+    /// next milestone step; once wired, the draft block reuses the main
+    /// stack's selection instead of running its own indexer.
     ///
     /// This is the second field (with the `index_topk_freq` /
     /// `index_skip_topk_offset` schedule) where HF and GGUF legitimately
