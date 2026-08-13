@@ -24,6 +24,53 @@
 //! println!("Using backend: {}", backend.name());
 //! ```
 
+//! # Example: full inference loop
+//!
+//! Kept here rather than only in the README so `cargo test --doc` type-checks
+//! it — an uncompiled README snippet is how this example drifted out of date
+//! (CAI-36: it called `Sampler::new(0.8, 40, 0.9)` against a
+//! `new(SamplerConfig, usize)` signature, and passed a `Box<dyn Backend>`
+//! where an `Arc` is required).
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//!
+//! use llama_rs::backend::Backend;
+//! use llama_rs::backend::cpu::CpuBackend;
+//! use llama_rs::gguf::GgufFile;
+//! use llama_rs::model::{InferenceContext, Model, load_llama_model};
+//! use llama_rs::sampling::{Sampler, SamplerConfig};
+//! use llama_rs::tokenizer::Tokenizer;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let model = load_llama_model("model.gguf")?;
+//! let gguf = GgufFile::open("model.gguf")?;
+//! let tokenizer = Tokenizer::from_gguf(&gguf)?;
+//!
+//! let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+//! let mut ctx = InferenceContext::new(model.config(), backend);
+//!
+//! let sampler_config = SamplerConfig {
+//!     temperature: 0.8,
+//!     top_k: 40,
+//!     top_p: 0.9,
+//!     ..Default::default()
+//! };
+//! let mut sampler = Sampler::new(sampler_config, model.config().vocab_size);
+//!
+//! let mut tokens = tokenizer.encode("Hello, world!", true)?;
+//! for _ in 0..50 {
+//!     let logits = model.forward(&tokens[tokens.len() - 1..], &mut ctx)?;
+//!     let next = sampler.sample(&logits, &tokens);
+//!     tokens.push(next);
+//!     if let Ok(text) = tokenizer.decode(&[next]) {
+//!         print!("{text}");
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
 pub mod backend;
 #[cfg(feature = "client")]
 pub mod client;
