@@ -161,6 +161,14 @@ impl DType {
         }
     }
 
+    /// Average bits stored per weight. Derived from the block geometry rather
+    /// than a hand-written table, so a newly added dtype cannot silently get
+    /// the wrong answer here. Integer division truncates (Q8_0 is 8.5 bits
+    /// per weight and reports 8), which is correct for a floor comparison.
+    pub const fn bits_per_weight(&self) -> usize {
+        self.block_bytes() * 8 / self.block_size()
+    }
+
     /// Calculate the byte size needed for a given number of elements
     pub const fn size_for_elements(&self, n_elements: usize) -> usize {
         let block_size = self.block_size();
@@ -226,6 +234,16 @@ mod tests {
         // Q4K: 144 bytes per 256 elements
         assert_eq!(DType::Q4K.size_for_elements(256), 144);
         assert_eq!(DType::Q4K.size_for_elements(512), 288);
+    }
+
+    #[test]
+    fn test_bits_per_weight() {
+        // Non-quantized: block_size 1, so bits_per_weight == block_bytes * 8.
+        assert_eq!(DType::F32.bits_per_weight(), 32);
+        // Q8_0: 34 bytes / 32 elements = 8.5 bits/weight, truncates to 8.
+        assert_eq!(DType::Q8_0.bits_per_weight(), 8);
+        // Q4_0: 18 bytes / 32 elements = 4.5 bits/weight, truncates to 4.
+        assert_eq!(DType::Q4_0.bits_per_weight(), 4);
     }
 
     #[test]

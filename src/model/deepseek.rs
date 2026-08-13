@@ -1043,6 +1043,19 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                 None
             }
             Some(eh_w) => {
+                // The draft head's precision sets the acceptance rate: a
+                // low-bit head still produces tokens, they just get rejected,
+                // so this presents as "--mtp is useless" rather than as an
+                // error. Reject it at load instead.
+                let bits = eh_w.dtype().bits_per_weight();
+                if bits < 8 {
+                    return Err(ModelError::ConfigError(format!(
+                        "MTP head weights are {:?} ({bits}-bit); MTP requires at least \
+                         8-bit head weights because a lower-precision draft head \
+                         collapses the acceptance rate rather than failing outright",
+                        eh_w.dtype()
+                    )));
+                }
                 if config.num_nextn_predict_layers > 1 {
                     tracing::warn!(
                         "model declares {} MTP heads; only the first is used",
@@ -2017,6 +2030,125 @@ mod tests {
             );
         }
         source
+    }
+
+    /// Turns `mock_source()` into a GLM-5.2-shaped MTP source: sets
+    /// `num_nextn_predict_layers = 1` and supplies every tensor the nextn
+    /// probe loads at layer index `num_layers` — the block itself (MoE FFN,
+    /// since `num_layers >= first_k_dense_replace` in `tiny_deepseek_model()`)
+    /// plus `eh_proj`/`enorm`/`hnorm`/`shared_head_norm`. `token_embd` and
+    /// `shared_head` are deliberately omitted (GLM-5.2's real partial shape:
+    /// the nextn block reuses the main embedding/head), so this exercises the
+    /// same path a real GLM-5.2 checkpoint takes. `eh_proj` is built in
+    /// `dtype`, at whatever precision the caller wants to probe.
+    fn mtp_mock_source(dtype: DType) -> MockSource {
+        let mut source = mock_source();
+        let hidden = source.config.hidden_size;
+        let heads = source.config.num_heads;
+        let mla = source.config.mla;
+        let qk = mla.qk_head_dim();
+        let e_inter = source.config.expert_intermediate_size;
+        let n_exp = source.config.num_experts;
+        let idx = source.config.num_layers;
+        source.config.num_nextn_predict_layers = 1;
+
+        let p = format!("blk.{idx}");
+        source.tensors.insert(
+            format!("{p}.attn_norm.weight"),
+            const_tensor(vec![hidden], 1.0),
+        );
+        source.tensors.insert(
+            format!("{p}.ffn_norm.weight"),
+            const_tensor(vec![hidden], 1.0),
+        );
+        source.tensors.insert(
+            format!("{p}.attn_q.weight"),
+            const_tensor(vec![hidden, heads * qk], 0.02),
+        );
+        source.tensors.insert(
+            format!("{p}.attn_kv_a_mqa.weight"),
+            const_tensor(vec![hidden, mla.kv_lora_rank + mla.qk_rope_head_dim], 0.03),
+        );
+        source.tensors.insert(
+            format!("{p}.attn_kv_a_norm.weight"),
+            const_tensor(vec![mla.kv_lora_rank], 1.0),
+        );
+        source.tensors.insert(
+            format!("{p}.attn_kv_b.weight"),
+            const_tensor(
+                vec![
+                    mla.kv_lora_rank,
+                    heads * (mla.qk_nope_head_dim + mla.v_head_dim),
+                ],
+                0.04,
+            ),
+        );
+        source.tensors.insert(
+            format!("{p}.attn_output.weight"),
+            const_tensor(vec![heads * mla.v_head_dim, hidden], 0.05),
+        );
+        source.tensors.insert(
+            format!("{p}.ffn_gate_inp.weight"),
+            const_tensor(vec![hidden, n_exp], 0.1),
+        );
+        source.tensors.insert(
+            format!("{p}.ffn_gate_exps.weight"),
+            const_tensor(vec![n_exp, e_inter, hidden], 0.02),
+        );
+        source.tensors.insert(
+            format!("{p}.ffn_up_exps.weight"),
+            const_tensor(vec![n_exp, e_inter, hidden], 0.03),
+        );
+        source.tensors.insert(
+            format!("{p}.ffn_down_exps.weight"),
+            const_tensor(vec![n_exp, hidden, e_inter], 0.04),
+        );
+
+        let np = format!("blk.{idx}.nextn");
+        source.tensors.insert(
+            format!("{np}.eh_proj.weight"),
+            Tensor::zeros(vec![2 * hidden, hidden], dtype),
+        );
+        source.tensors.insert(
+            format!("{np}.enorm.weight"),
+            const_tensor(vec![hidden], 1.0),
+        );
+        source.tensors.insert(
+            format!("{np}.hnorm.weight"),
+            const_tensor(vec![hidden], 1.0),
+        );
+        source.tensors.insert(
+            format!("{np}.shared_head_norm.weight"),
+            const_tensor(vec![hidden], 1.0),
+        );
+
+        source
+    }
+
+    /// A sub-8-bit MTP head does not fail loudly — it silently tanks the
+    /// acceptance rate, which a user experiences as "--mtp does nothing"
+    /// rather than as a fault. Reject it at load with the dtype named.
+    #[test]
+    fn mtp_head_below_eight_bits_is_rejected() {
+        let source = mtp_mock_source(DType::Q4_0);
+        let err = build_deepseek_model(&source).expect_err("a Q4_0 MTP head must not load");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Q4_0") && msg.contains("8"),
+            "error must name the dtype and the floor, got: {msg}"
+        );
+    }
+
+    /// The exact boundary: Q8_0 (34 bytes / 32 weights, 8 bits/weight after
+    /// truncation) is the lowest precision the floor must still accept, and
+    /// it's also the real shipping GLM-5.2 artifact's format — a `<=` slip
+    /// in the guard would silently break loading that model. F32 would not
+    /// catch such a slip (it clears both `< 8` and `<= 8`), so this uses
+    /// Q8_0 specifically rather than the fixture's default F32 precision.
+    #[test]
+    fn mtp_head_at_or_above_eight_bits_builds() {
+        let source = mtp_mock_source(DType::Q8_0);
+        build_deepseek_model(&source).expect("a Q8_0 MTP head must build");
     }
 
     /// A2 (CPU half): the indexer's partial rope rotates the LAST `rope_dims`
