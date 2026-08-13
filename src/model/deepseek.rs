@@ -122,7 +122,9 @@ pub struct MtpHead {
     pub enorm: RMSNorm,
     pub hnorm: RMSNorm,
     pub eh_proj: Linear,
-    /// MTP's own embedding table copy, F32 `[vocab, hidden]`.
+    /// MTP's embedding table: its own copy for full-MTP models
+    /// (DeepSeek/Kimi), or a clone of the main model's `token_embd` for
+    /// GLM-5.2's partial-block shape. F32 `[vocab, hidden]` either way.
     pub token_embd: Tensor,
     pub block: DeepSeekLayer,
     pub head_norm: RMSNorm,
@@ -1029,14 +1031,15 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         match probed_eh {
             None => {
                 // No fuse projection means there is no MTP head to build,
-                // whatever else the config claims.
-                if config.num_nextn_predict_layers > 0 {
-                    tracing::warn!(
-                        "config declares {} MTP head(s) but blk.{idx}.nextn.eh_proj is \
-                         absent; continuing without MTP",
-                        config.num_nextn_predict_layers
-                    );
-                }
+                // whatever else the config claims. (This arm is only
+                // reached when `config.num_nextn_predict_layers > 0`, since
+                // that's the outer `if` gating the whole probe, so the warn
+                // is unconditional here.)
+                tracing::warn!(
+                    "config declares {} MTP head(s) but blk.{idx}.nextn.eh_proj is \
+                     absent; continuing without MTP",
+                    config.num_nextn_predict_layers
+                );
                 None
             }
             Some(eh_w) => {
@@ -1053,10 +1056,31 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                 // table (3.7 GB at GLM's 151k x 6144 in f32).
                 let (embd, head) = match (probed_token_embd, probed_head) {
                     (Some(t), Some(h)) => (tensor_to_f32(t)?, Linear::new(h, None)?),
-                    _ => {
+                    (None, None) => {
+                        // GLM-5.2's real shape: the nextn block reuses the
+                        // main token_embd/lm_head, so neither is present.
+                        // Expected, not a fault.
                         tracing::debug!(
-                            "blk.{idx}.nextn omits token_embd/shared_head (GLM-5.2 shape); \
-                             sharing the main token_embd/lm_head"
+                            "blk.{idx}.nextn omits both token_embd and shared_head (GLM-5.2 \
+                             shape); sharing the main token_embd/lm_head"
+                        );
+                        (token_embd.clone(), lm_head.clone())
+                    }
+                    (t, h) => {
+                        // Exactly one of the pair is present. That is not
+                        // GLM's shape and not a coherent full-MTP block
+                        // either — the file shipped one MTP-specific tensor
+                        // and lost its counterpart, which is what a
+                        // truncated conversion looks like. Share so the
+                        // model still loads, but say so loudly: the tensor
+                        // that DID load is being discarded.
+                        tracing::warn!(
+                            "blk.{idx}.nextn is asymmetric (token_embd present: {}, \
+                             shared_head present: {}); discarding the loaded tensor and \
+                             sharing the main token_embd/lm_head instead — this usually \
+                             means a truncated conversion",
+                            t.is_some(),
+                            h.is_some()
                         );
                         (token_embd.clone(), lm_head.clone())
                     }
