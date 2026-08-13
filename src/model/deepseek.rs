@@ -2002,6 +2002,7 @@ mod tests {
             index_topk_freq: 1,
             index_skip_topk_offset: 0,
             rope_interleave: true,
+            index_share_for_mtp_iteration: false,
             layer_types: None,
         });
         // `q_lora_rank` is `None` in this config, so the indexer's query

@@ -281,6 +281,12 @@ pub struct HfConfig {
     /// `index_skip_topk_offset`/`index_topk_freq`.
     #[serde(default)]
     pub indexer_types: Option<Vec<String>>,
+    /// Whether the MTP draft block reuses the main stack's DSA selection
+    /// instead of running its own indexer. Absent defaults to `false` in
+    /// [`DsaConfig`] — see that field's doc comment for why GGUF and HF
+    /// legitimately disagree here.
+    #[serde(default)]
+    pub index_share_for_mtp_iteration: Option<bool>,
 }
 
 /// RoPE scaling configuration from config.json
@@ -881,6 +887,7 @@ impl HfConfig {
             let index_topk_freq = self.index_topk_freq.unwrap_or(1).max(1);
             let index_skip_topk_offset = self.index_skip_topk_offset.unwrap_or(0);
             let rope_interleave = self.indexer_rope_interleave.unwrap_or(true);
+            let index_share_for_mtp_iteration = self.index_share_for_mtp_iteration.unwrap_or(false);
 
             // Bound num_layers before allocating layer_types below — an
             // untrusted config.json could otherwise request an
@@ -931,6 +938,7 @@ impl HfConfig {
                 index_topk_freq,
                 index_skip_topk_offset,
                 rope_interleave,
+                index_share_for_mtp_iteration,
                 layer_types,
             });
         }
@@ -1886,6 +1894,102 @@ mod tests {
             dsa.layer_types.is_none(),
             "no indexer_types in config.json; layer_types must be None, not a synthesized schedule"
         );
+    }
+
+    /// GLM-5.2's config.json declares index_share_for_mtp_iteration; it
+    /// governs whether the MTP draft block reuses the main stack's DSA
+    /// selection or runs its own indexer.
+    #[test]
+    fn test_glm52_index_share_for_mtp_iteration_is_parsed() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "hidden_size": 6144,
+            "num_hidden_layers": 78,
+            "vocab_size": 154880,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 1048576,
+            "q_lora_rank": 2048,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "rope_interleave": true,
+            "n_routed_experts": 256,
+            "num_experts_per_tok": 8,
+            "n_shared_experts": 1,
+            "moe_intermediate_size": 2048,
+            "intermediate_size": 12288,
+            "first_k_dense_replace": 3,
+            "moe_layer_freq": 1,
+            "scoring_func": "sigmoid",
+            "topk_method": "noaux_tc",
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 2.5,
+            "n_group": 1,
+            "topk_group": 1,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "index_topk_freq": 4,
+            "index_skip_topk_offset": 3,
+            "indexer_rope_interleave": true,
+            "index_share_for_mtp_iteration": true
+        }"#;
+        let cfg = HfConfig::from_json(json)
+            .unwrap()
+            .to_model_config()
+            .unwrap();
+        assert!(cfg.dsa.as_ref().unwrap().index_share_for_mtp_iteration);
+    }
+
+    /// Absent key defaults to false — sharing is opt-in, so a config that
+    /// says nothing gets the self-indexing behavior the weights support.
+    #[test]
+    fn test_index_share_for_mtp_iteration_defaults_to_false() {
+        let json = r#"{
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "hidden_size": 6144,
+            "num_hidden_layers": 78,
+            "vocab_size": 154880,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 1048576,
+            "q_lora_rank": 2048,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "rope_interleave": true,
+            "n_routed_experts": 256,
+            "num_experts_per_tok": 8,
+            "n_shared_experts": 1,
+            "moe_intermediate_size": 2048,
+            "intermediate_size": 12288,
+            "first_k_dense_replace": 3,
+            "moe_layer_freq": 1,
+            "scoring_func": "sigmoid",
+            "topk_method": "noaux_tc",
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 2.5,
+            "n_group": 1,
+            "topk_group": 1,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "index_topk_freq": 4,
+            "index_skip_topk_offset": 3,
+            "indexer_rope_interleave": true
+        }"#;
+        let cfg = HfConfig::from_json(json)
+            .unwrap()
+            .to_model_config()
+            .unwrap();
+        assert!(!cfg.dsa.as_ref().unwrap().index_share_for_mtp_iteration);
     }
 
     /// GLM-5.2 with an explicit `indexer_types` array must use it verbatim

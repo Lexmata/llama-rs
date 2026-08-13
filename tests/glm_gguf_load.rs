@@ -161,3 +161,16 @@ fn glm_gguf_every_layer_carries_its_own_indexer_and_no_schedule() {
         "GGUF carries no indexer schedule; layer_types must be None"
     );
 }
+
+/// A GGUF carries no index_share key and ships blk.N.indexer.* for every
+/// layer INCLUDING the MTP block — the representation says the draft block
+/// can index itself. The loader pins sharing off, mirroring how it pins
+/// freq: 1 / offset: 0 for the schedule. HF and GGUF therefore differ for
+/// the same model; that is deliberate (see DsaConfig::layer_is_scheduled).
+#[test]
+fn glm_dsa_gguf_pins_index_share_off() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf();
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let dsa = loader.config().dsa.as_ref().unwrap();
+    assert!(!dsa.index_share_for_mtp_iteration);
+}

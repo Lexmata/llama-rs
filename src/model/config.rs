@@ -709,6 +709,18 @@ pub struct DsaConfig {
     /// unconditionally interleaved (see `apply_partial_rope` and the
     /// `dsa_rope` kernel).
     pub rope_interleave: bool,
+    /// Whether the MTP draft block reuses the DSA selection the main stack
+    /// computed at this position instead of running its own indexer, as
+    /// declared by an HF `config.json`. `false` for GGUF-loaded models: a
+    /// real GGUF ships `blk.N.indexer.*` for every layer including the MTP
+    /// block, so that representation says the draft block can index itself.
+    /// Read by the forward path via `MtpHead::forward`.
+    ///
+    /// This is the second field (with the `index_topk_freq` /
+    /// `index_skip_topk_offset` schedule) where HF and GGUF legitimately
+    /// declare different behavior for the same model. If that pattern is
+    /// ever unwanted, both must change together.
+    pub index_share_for_mtp_iteration: bool,
     /// Advisory-only per-layer indexer variant (`Full` vs `Shared`), sourced
     /// from an HF `config.json`'s explicit `indexer_types` array when
     /// present. This is HF-side metadata that the GGUF conversion does not
@@ -782,6 +794,7 @@ mod tests {
             index_topk_freq: 4,
             index_skip_topk_offset: 3,
             rope_interleave: true,
+            index_share_for_mtp_iteration: false,
             layer_types: Some(vec![
                 IndexerType::Full,
                 IndexerType::Shared,
@@ -970,6 +983,7 @@ mod tests {
             index_topk_freq: freq,
             index_skip_topk_offset: skip,
             rope_interleave: true,
+            index_share_for_mtp_iteration: false,
             layer_types: None,
         }
     }
