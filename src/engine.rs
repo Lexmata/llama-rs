@@ -1431,11 +1431,21 @@ impl Engine {
                 .map_err(EngineError::Model)?;
             // eprintln (not tracing): the CLI installs no subscriber, and
             // the acceptance rate is the user-facing point of --mtp.
+            //
+            // The timings ride on the same line because acceptance rate alone
+            // cannot answer whether MTP was a net win: a run at 90% acceptance
+            // still loses if the draft head cost more than the main-model pass
+            // it saved. Reported in milliseconds rather than `Duration`'s Debug
+            // form, which switches units between runs (`1.2ms` vs `450µs`) and
+            // so cannot be eyeballed or diffed across two runs.
             eprintln!(
-                "MTP: drafted {} accepted {} ({:.0}% acceptance)",
+                "MTP: drafted {} accepted {} ({:.0}% acceptance), \
+                 draft {:.1}ms verify {:.1}ms",
                 stats.drafted,
                 stats.accepted,
-                100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32
+                100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
+                stats.draft_time.as_secs_f64() * 1000.0,
+                stats.verify_time.as_secs_f64() * 1000.0,
             );
             let end = generated
                 .iter()
