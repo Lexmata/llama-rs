@@ -191,6 +191,24 @@ pub struct StoreStats {
     /// rather than an `eprintln!`. The DEMAND path's real errors stay the
     /// loud/surfaced path. Never counted in `misses` (nothing was demanded).
     pub prefetch_failures: u64,
+    /// Prefetch jobs actually handed to the background pool by
+    /// `ExpertStore::prefetch` (the seam both the Lookahead and Deferred
+    /// callers in the forward loop go through). Bumped once per key that is
+    /// NOT already resident (LRU or pinned) and therefore results in a real
+    /// `LoaderPool::submit` call — a key skipped for already being resident
+    /// never reaches the pool and never bumps this.
+    ///
+    /// This is deliberately distinct from `prefetch_loads`: `prefetch_
+    /// submitted` increments synchronously, on the calling thread, the
+    /// moment the seam hands work off; `prefetch_loads` increments later,
+    /// on a background pool thread, once `fetch_and_insert_speculative`
+    /// actually finishes materializing that job. Submission is therefore
+    /// deterministic and immediate; completion is scheduler-dependent (pool
+    /// thread scheduling, disk I/O latency, epoch cancellation racing the
+    /// job before it runs) and can legitimately still read 0 right after a
+    /// submission that did happen. A test that wants to assert "prefetch
+    /// engaged" should assert on this counter, not on `prefetch_loads`.
+    pub prefetch_submitted: u64,
 }
 
 /// A resident cache entry plus its recency stamp. The stamp is a plain
@@ -435,14 +453,17 @@ impl ExpertStore {
     /// No-op if this store has no prefetch pool. Never bumps heat and never
     /// blocks — a demand `get_many` remains the correctness path. Keys that
     /// are already resident (LRU or pinned) are skipped so a redundant
-    /// submission doesn't re-read bytes off disk.
+    /// submission doesn't re-read bytes off disk. This is the ONLY call site
+    /// in the store that hands a job to the background pool, so it's also
+    /// where `StoreStats::prefetch_submitted` is bumped — synchronously, on
+    /// this calling thread, one increment per key actually submitted.
     pub(crate) fn prefetch(&self, layer_idx: usize, expert_ids: &[usize], priority: Priority) {
         let Some(pool) = self.pool.as_ref() else {
             return;
         };
         let epoch = pool.current_epoch();
         {
-            let cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
             for &e in expert_ids {
                 let key = (layer_idx, e);
                 if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
@@ -454,6 +475,12 @@ impl ExpertStore {
                     epoch,
                     priority,
                 });
+                // This IS the submission point (finding CAI-34): a real job
+                // just crossed from this calling thread into the background
+                // pool's queue. Count it here, synchronously, rather than
+                // waiting for a pool worker to land it — see the field doc
+                // on `prefetch_submitted` for why that distinction matters.
+                cache.stats.prefetch_submitted += 1;
             }
         }
     }
