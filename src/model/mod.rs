@@ -46,6 +46,8 @@ pub use config::{
     IndexerType, MlaConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc,
     TopkMethod,
 };
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+pub use deepseek::MTP_INDEXER_INVOCATION_COUNT;
 pub use deltanet::{
     DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
     RecurrentState,

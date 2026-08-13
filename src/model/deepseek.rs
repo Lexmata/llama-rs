@@ -25,6 +25,14 @@ use crate::model::mla::MlaLayer;
 use crate::model::{Architecture, InferenceContext, Model};
 use crate::tensor::{DType, Tensor};
 
+/// Borrowed indexer + its per-sequence key cache/scratch + the runtime
+/// top_k, for one layer's DSA engagement in `forward_deepseek_layer`.
+/// `None` means the layer runs fully dense. Factored into an alias purely
+/// to satisfy `clippy::type_complexity` — the four-tuple itself is exactly
+/// what `forward_deepseek_layer` and its two callers (`forward_layer`,
+/// `MtpHead::forward`) already agreed on before this alias existed.
+type DsaLayerArgs<'a> = Option<(&'a DsaIndexer, &'a mut Tensor, &'a mut DsaScratch, usize)>;
+
 /// FFN variant per layer. Dense for the leading `first_k_dense_replace`
 /// layers (DeepSeek V2-Lite/V3/Kimi K2 all use 1), MoE for the rest.
 // One instance per layer; boxing the large MoE variant would complicate
@@ -69,6 +77,19 @@ pub struct MlaKvCache {
     /// for plain DeepSeek/Kimi. Kept here (per-sequence state) so the indexer
     /// hot path allocates nothing per token.
     pub dsa_scratch: Option<DsaScratch>,
+    /// The DSA selection the main stack most recently computed, and the
+    /// position it was computed for. Read by `MtpHead::forward` when
+    /// `index_share_for_mtp_iteration` is set, so the draft block can reuse
+    /// the main stack's selection instead of running its own indexer. This
+    /// is per-sequence state, like `k_cache`, so it lives here rather than
+    /// widening `forward_capture`'s return type.
+    ///
+    /// `None` when the main stack computed no selection at that position —
+    /// every layer skipped by the schedule, or `seq_len <= top_k` so the
+    /// dense-equivalence short-circuit returned `None`. A stale selection
+    /// from an earlier position must never be reused: callers filter on the
+    /// stored position, not just presence.
+    pub last_selection: Option<(usize, Vec<u32>)>,
 }
 
 impl MlaKvCache {
@@ -92,6 +113,7 @@ impl MlaKvCache {
             max_seq_len: max_seq,
             dsa_key_cache: vec![None; num_layers],
             dsa_scratch: None,
+            last_selection: None,
         }
     }
 
@@ -111,6 +133,24 @@ impl MlaKvCache {
         self.seq_len = 0;
     }
 }
+
+/// Counts indexer invocations inside the MTP draft block (`MtpHead::forward`
+/// only — never the main stack's own layers). Exists so a test can prove
+/// `index_share_for_mtp_iteration` actually SKIPS the indexer rather than
+/// merely producing the same answer twice: two independent indexer runs over
+/// the same state produce the same selection, so an output-only test cannot
+/// distinguish sharing from not-sharing. Incremented at the one call site in
+/// `MtpHead::forward` that decides to build its own `dsa` tuple with no
+/// selection override — the same three conditions
+/// (`self.block.dsa.is_some()`, `dsa_top_k.is_some()`, sharing not in force)
+/// under which `forward_deepseek_layer`'s own-compute branch unconditionally
+/// calls `indexer.write_key` a few lines later, so the count is exact, not
+/// approximate. `#[doc(hidden)]`, and compiled under the same gate as
+/// `PREFETCH_INVOCATION_COUNT` so a release CI job can assert on it.
+#[doc(hidden)]
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+pub static MTP_INDEXER_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// DeepSeek V3 multi-token-prediction head: predicts token t+2 from the
 /// main model's final hidden state at t and the embedding of token t+1
@@ -143,6 +183,17 @@ impl MtpHead {
     /// output-norm) at the position of `token`; the head runs its own block
     /// against its private single-layer cache at `position`.
     /// Returns (logits, mtp_hidden).
+    ///
+    /// `dsa_top_k` mirrors `DeepSeekModel::dsa_top_k()` (the `--dsa off`
+    /// bypass: `None` forces dense regardless of `self.block.dsa`).
+    /// `index_share_for_mtp` and `shared_selection` together carry
+    /// `DsaConfig::index_share_for_mtp_iteration` and the main stack's
+    /// selection at this position: they are two separate parameters, not one
+    /// `Option`, because "sharing is off" (index the draft block normally)
+    /// and "sharing is on but the main stack computed nothing here" (go
+    /// dense, do NOT fall back to self-indexing) both would otherwise
+    /// present as `shared_selection: None` — a single `Option<&[u32]>`
+    /// cannot carry both meanings, and the two require opposite behavior.
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
@@ -153,6 +204,9 @@ impl MtpHead {
         backend: &dyn Backend,
         hidden_size: usize,
         norm_eps: f32,
+        dsa_top_k: Option<usize>,
+        index_share_for_mtp: bool,
+        shared_selection: Option<&[u32]>,
     ) -> ModelResult<(Tensor, Tensor)> {
         let emb_table = self.token_embd.as_f32()?;
         let src = token as usize * hidden_size;
@@ -182,10 +236,57 @@ impl MtpHead {
             .forward(&fused_t, &mut x, backend)
             .map_err(ModelError::Backend)?;
 
-        // MTP's speculative draft block never engages DSA (it has its own
-        // private single-layer cache, unrelated to the main stack's
-        // `dsa_key_cache`, and this milestone scopes DSA to the main
-        // autoregressive forward path only).
+        // With `index_share_for_mtp_iteration` the draft block reuses the
+        // selection the main stack computed at this position rather than
+        // running its own indexer (it does carry its own `indexer.*`
+        // weights — the real GGUF ships them for the MTP block too). With
+        // sharing off it indexes itself against its own private single-layer
+        // cache, subject to the same `--dsa off` bypass (`dsa_top_k: None`)
+        // the main stack honors.
+        //
+        // A `None` shared selection while sharing is ON means the main stack
+        // computed none at this position (every layer skipped by its
+        // schedule, or the dense-equivalence short-circuit fired), so the
+        // draft block goes dense too. It deliberately does NOT fall back to
+        // self-indexing there: that would make "shared" mean different
+        // things at different sequence lengths.
+        let own_indexing = !index_share_for_mtp;
+        let (dsa, selection_override): (DsaLayerArgs<'_>, Option<&[u32]>) = if own_indexing {
+            match (&self.block.dsa, dsa_top_k) {
+                (Some(indexer), Some(top_k)) => {
+                    let key_cache = cache.dsa_key_cache[0].as_mut().ok_or_else(|| {
+                        ModelError::ConfigError(
+                            "MTP draft block has a loaded DSA indexer but no key \
+                             cache was allocated (generate_mtp must enable it)"
+                                .into(),
+                        )
+                    })?;
+                    let scratch = cache.dsa_scratch.as_mut().ok_or_else(|| {
+                        ModelError::ConfigError(
+                            "MTP draft block has a loaded DSA indexer but no \
+                             scratch was allocated (generate_mtp must enable it)"
+                                .into(),
+                        )
+                    })?;
+                    // Fires exactly when the draft block is about to run its
+                    // own indexer: this arm is reached only when sharing is
+                    // off, the block carries a loaded indexer, and the
+                    // `--dsa off` bypass isn't in force — the same
+                    // conditions under which `forward_deepseek_layer`'s
+                    // own-compute branch unconditionally calls
+                    // `indexer.write_key` a few lines below (reached because
+                    // `selection_override` is `None` here and `dsa` is
+                    // `Some`).
+                    #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+                    MTP_INDEXER_INVOCATION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (Some((indexer, key_cache, scratch, top_k)), None)
+                }
+                _ => (None, None),
+            }
+        } else {
+            (None, shared_selection)
+        };
+
         forward_deepseek_layer(
             &self.block,
             &mut x,
@@ -195,7 +296,8 @@ impl MtpHead {
             backend,
             hidden_size,
             norm_eps,
-            None,
+            dsa,
+            selection_override,
         )?;
 
         let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -356,6 +458,14 @@ impl DeepSeekModel {
         &self.config
     }
 
+    /// Mutable config access, mirroring `set_dsa_top_k`'s runtime-override
+    /// pattern for fields that don't warrant a dedicated setter (tests flip
+    /// `dsa.index_share_for_mtp_iteration` this way rather than needing a
+    /// full model rebuild per setting).
+    pub fn config_mut(&mut self) -> &mut ModelConfig {
+        &mut self.config
+    }
+
     pub fn layers(&self) -> &[DeepSeekLayer] {
         &self.layers
     }
@@ -453,7 +563,10 @@ impl DeepSeekModel {
             }
             _ => None,
         };
-        forward_deepseek_layer(
+        // The main stack never overrides its own selection — `last_selection`
+        // is what OTHER consumers (the MTP draft block) read, not something
+        // the main stack itself consumes.
+        let selection = forward_deepseek_layer(
             layer,
             hidden,
             &mut cache.k_cache[layer_idx],
@@ -463,7 +576,20 @@ impl DeepSeekModel {
             self.config.hidden_size,
             self.config.norm_eps,
             dsa,
-        )
+            None,
+        )?;
+        // Record the selection for the MTP draft block to reuse, per
+        // `index_share_for_mtp_iteration`. Only written when this layer
+        // actually computed one — the last scheduled layer at this position
+        // wins, which is the "most recent selection" rule the field's own
+        // doc comment names. Left untouched (not reset to `None`) when this
+        // layer went dense, so a stale earlier-position entry can still be
+        // caught by the position filter at the read site rather than being
+        // silently and prematurely cleared here.
+        if let Some(sel) = selection {
+            cache.last_selection = Some((position, sel));
+        }
+        Ok(())
     }
 }
 
@@ -475,6 +601,18 @@ impl DeepSeekModel {
 /// indexer's per-position key + score, top-k-selects, and restricts MLA
 /// attention to that selection; `None` keeps MLA fully dense
 /// (`selection: None`), byte-identical to before DSA existed.
+///
+/// `selection_override`: when `Some`, use this selection verbatim instead of
+/// computing one — `dsa` is ignored and no indexer runs at all. This is how
+/// the MTP draft block reuses the main stack's selection
+/// (`index_share_for_mtp_iteration`) without paying for (or invoking) its
+/// own indexer. `None` here means "no override, decide from `dsa` as usual"
+/// — the pre-existing behavior, unconditionally taken at every main-stack
+/// call site.
+///
+/// Returns the selection actually used (`Ok(None)` for dense), so callers —
+/// today, only the main stack's `forward_layer` — can stash it on the cache
+/// for the MTP draft block to read back later.
 #[allow(clippy::too_many_arguments)]
 fn forward_deepseek_layer(
     layer: &DeepSeekLayer,
@@ -485,8 +623,10 @@ fn forward_deepseek_layer(
     backend: &dyn Backend,
     hidden_size: usize,
     norm_eps: f32,
-    dsa: Option<(&DsaIndexer, &mut Tensor, &mut DsaScratch, usize)>,
-) -> ModelResult<()> {
+    dsa: DsaLayerArgs<'_>,
+    selection_override: Option<&[u32]>,
+) -> ModelResult<Option<Vec<u32>>> {
+    let selection: Option<Vec<u32>>;
     {
         // ---- Attention block: norm -> MLA -> residual ----
         let mut h_norm = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -502,58 +642,67 @@ fn forward_deepseek_layer(
         // than paying for a no-op selection; behavior is bit-identical
         // either way since `MlaLayer::forward` treats `Some(0..=position)`
         // and `None` the same mathematically.
-        let selection: Option<Vec<u32>> = match dsa {
-            Some((indexer, dsa_key_cache, scratch, top_k)) => {
-                indexer.write_key(&h_norm, position, dsa_key_cache, scratch, backend)?;
+        selection = match selection_override {
+            Some(sel) => Some(sel.to_vec()),
+            None => match dsa {
+                Some((indexer, dsa_key_cache, scratch, top_k)) => {
+                    indexer.write_key(&h_norm, position, dsa_key_cache, scratch, backend)?;
 
-                let q_lora_rank = layer.mla.mla.q_lora_rank.ok_or_else(|| {
-                    ModelError::ConfigError(
-                        "DSA indexer requires the MLA layer's Q-LoRA path (q_lora_rank)".into(),
-                    )
-                })?;
-                let q_a = layer.mla.q_a_proj.as_ref().ok_or_else(|| {
-                    ModelError::ConfigError(
-                        "DSA indexer requires the MLA layer's Q-LoRA path (q_a_proj)".into(),
-                    )
-                })?;
-                let q_a_norm = layer.mla.q_a_norm.as_ref().ok_or_else(|| {
-                    ModelError::ConfigError(
-                        "DSA indexer requires the MLA layer's Q-LoRA path (q_a_norm)".into(),
-                    )
-                })?;
-                let mut q_low = Tensor::zeros(vec![q_lora_rank], DType::F32);
-                q_a.forward(&h_norm, &mut q_low, backend)
-                    .map_err(ModelError::Backend)?;
-                // Feed the indexer's `attn_q_b` the SAME normalized Q-LoRA
-                // latent that MLA's own `q_b_proj` consumes (`q_a_proj ->
-                // q_a_norm -> q_b_proj`; see `mla.rs`). The indexer's
-                // `attn_q_b` is the structural parallel of `q_b_proj`, so it
-                // takes the post-LayerNorm latent, not the raw `q_a_proj`
-                // output.
-                //
-                // INFERRED / oracle-blind (like the indexer RoPE split, see
-                // `dsa.rs` module doc): clean-room design can't confirm the
-                // indexer shares `q_a_norm` vs. feeding the raw latent, and
-                // the bit-identity oracle can't tell the two apart (below
-                // `top_k` every position is selected regardless of score
-                // quality). Sharing the normalized latent is the principled
-                // default (matches MLA); revisit under long-context eval in
-                // 6c/6d, which is the phase that can actually validate it.
-                let mut q_low_n = Tensor::zeros(vec![q_lora_rank], DType::F32);
-                q_a_norm
-                    .forward(&q_low, &mut q_low_n, backend)
-                    .map_err(ModelError::Backend)?;
+                    let q_lora_rank = layer.mla.mla.q_lora_rank.ok_or_else(|| {
+                        ModelError::ConfigError(
+                            "DSA indexer requires the MLA layer's Q-LoRA path (q_lora_rank)".into(),
+                        )
+                    })?;
+                    let q_a = layer.mla.q_a_proj.as_ref().ok_or_else(|| {
+                        ModelError::ConfigError(
+                            "DSA indexer requires the MLA layer's Q-LoRA path (q_a_proj)".into(),
+                        )
+                    })?;
+                    let q_a_norm = layer.mla.q_a_norm.as_ref().ok_or_else(|| {
+                        ModelError::ConfigError(
+                            "DSA indexer requires the MLA layer's Q-LoRA path (q_a_norm)".into(),
+                        )
+                    })?;
+                    let mut q_low = Tensor::zeros(vec![q_lora_rank], DType::F32);
+                    q_a.forward(&h_norm, &mut q_low, backend)
+                        .map_err(ModelError::Backend)?;
+                    // Feed the indexer's `attn_q_b` the SAME normalized Q-LoRA
+                    // latent that MLA's own `q_b_proj` consumes (`q_a_proj ->
+                    // q_a_norm -> q_b_proj`; see `mla.rs`). The indexer's
+                    // `attn_q_b` is the structural parallel of `q_b_proj`, so it
+                    // takes the post-LayerNorm latent, not the raw `q_a_proj`
+                    // output.
+                    //
+                    // INFERRED / oracle-blind (like the indexer RoPE split, see
+                    // `dsa.rs` module doc): clean-room design can't confirm the
+                    // indexer shares `q_a_norm` vs. feeding the raw latent, and
+                    // the bit-identity oracle can't tell the two apart (below
+                    // `top_k` every position is selected regardless of score
+                    // quality). Sharing the normalized latent is the principled
+                    // default (matches MLA); revisit under long-context eval in
+                    // 6c/6d, which is the phase that can actually validate it.
+                    let mut q_low_n = Tensor::zeros(vec![q_lora_rank], DType::F32);
+                    q_a_norm
+                        .forward(&q_low, &mut q_low_n, backend)
+                        .map_err(ModelError::Backend)?;
 
-                let scores =
-                    indexer.scores(&q_low_n, &h_norm, position, dsa_key_cache, scratch, backend)?;
-                let seq_len = position + 1;
-                if seq_len <= top_k {
-                    None
-                } else {
-                    Some(select_topk(scores, top_k))
+                    let scores = indexer.scores(
+                        &q_low_n,
+                        &h_norm,
+                        position,
+                        dsa_key_cache,
+                        scratch,
+                        backend,
+                    )?;
+                    let seq_len = position + 1;
+                    if seq_len <= top_k {
+                        None
+                    } else {
+                        Some(select_topk(scores, top_k))
+                    }
                 }
-            }
-            None => None,
+                None => None,
+            },
         };
 
         let mut attn_out = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -601,7 +750,7 @@ fn forward_deepseek_layer(
             }
         }
     }
-    Ok(())
+    Ok(selection)
 }
 
 impl DeepSeekModel {
@@ -668,6 +817,26 @@ impl DeepSeekModel {
             self.config.mla.qk_head_dim(),
             self.config.mla.v_head_dim,
         );
+        // Allocate the draft block's own indexer key cache/scratch up front —
+        // mirrors `create_mla_cache`'s per-layer setup for the main stack.
+        // Whether these ever get used depends on `index_share_for_mtp` below
+        // (constant for this whole call, sharing does not toggle mid-run),
+        // but allocating unconditionally here is simpler than threading a
+        // lazy first-use allocation through `MtpHead::forward`, and costs
+        // nothing when the block carries no indexer at all (plain
+        // DeepSeek/Kimi-K2 MTP heads, whose `block.dsa` is always `None`).
+        if let Some(indexer) = &mtp.block.dsa {
+            mtp_cache.enable_dsa_layer(0, indexer.index_head_dim);
+            mtp_cache.dsa_scratch = Some(DsaScratch::new(
+                indexer.index_n_heads,
+                indexer.index_head_dim,
+            ));
+        }
+        let index_share_for_mtp = self
+            .config
+            .dsa
+            .as_ref()
+            .is_some_and(|d| d.index_share_for_mtp_iteration);
 
         let argmax = |t: &Tensor| -> ModelResult<u32> {
             let d = t.as_f32()?;
@@ -709,6 +878,18 @@ impl DeepSeekModel {
 
             // Draft t2 from (hidden@next's predecessor, emb(next)).
             mtp_cache.seq_len = cache.seq_len;
+            // Position filter matters: a stale selection recorded for an
+            // earlier position must never be reused as if it were this
+            // position's.
+            let shared_selection = if index_share_for_mtp {
+                cache
+                    .last_selection
+                    .as_ref()
+                    .filter(|(pos, _)| *pos == cache.seq_len.saturating_sub(1))
+                    .map(|(_, sel)| sel.as_slice())
+            } else {
+                None
+            };
             let (draft_logits, _mtp_h) = mtp.forward(
                 &hidden,
                 next,
@@ -717,6 +898,9 @@ impl DeepSeekModel {
                 backend,
                 hidden_size,
                 eps,
+                self.dsa_top_k,
+                index_share_for_mtp,
+                shared_selection,
             )?;
             let draft = argmax(&draft_logits)?;
             stats.drafted += 1;

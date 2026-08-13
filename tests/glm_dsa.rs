@@ -452,3 +452,160 @@ fn glm_partial_nextn_block_loads_mtp_head_by_sharing() {
          token_embd/lm_head, not be discarded as incomplete"
     );
 }
+
+// ============================================================================
+// Task 4 (phase 6d): the MTP draft block reusing the main stack's DSA
+// selection instead of running its own indexer.
+// ============================================================================
+
+/// Long enough (well past `top_k`) and non-repeating enough that the
+/// indexer's selection is genuinely sparse — the same prompt
+/// `glm_dsa_sparsifies_above_topk` uses for the same reason.
+const MTP_DSA_PROMPT: &[u32] = &[3, 4, 5, 4, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4, 5];
+const MTP_DSA_MAX_TOKENS: usize = 6;
+
+/// Loads the runnable tiny GLM-DSA GGUF fixture (which carries an indexer for
+/// the MTP/nextn block too), forces `index_share_for_mtp_iteration` to
+/// `share`, and speculatively decodes [`MTP_DSA_PROMPT`] via `generate_mtp`.
+fn run_tiny_glm_mtp(share: bool, top_k: usize) -> (Vec<u32>, llama_rs::model::deepseek::MtpStats) {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(top_k);
+    let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+    let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    model.set_dsa_top_k(Some(top_k));
+    model
+        .config_mut()
+        .dsa
+        .as_mut()
+        .expect("the glm-dsa fixture must carry a DsaConfig")
+        .index_share_for_mtp_iteration = share;
+
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+    let mut cache = model.create_mla_cache();
+    let mut sampler = llama_rs::sampling::Sampler::new(
+        llama_rs::sampling::SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        },
+        model.config().vocab_size,
+    );
+
+    model
+        .generate_mtp(
+            MTP_DSA_PROMPT,
+            &mut cache,
+            backend.as_ref(),
+            MTP_DSA_MAX_TOKENS,
+            u32::MAX,
+            &mut sampler,
+        )
+        .expect("MTP speculative decode must succeed")
+}
+
+/// Plain greedy decode of [`MTP_DSA_PROMPT`] for [`MTP_DSA_MAX_TOKENS`] tokens
+/// against the same fixture/top_k, with no MTP speculation at all — the
+/// exactness oracle `mtp_is_exact_under_both_index_share_settings` compares
+/// against.
+fn run_tiny_glm_plain(top_k: usize) -> Vec<u32> {
+    use llama_rs::model::Model;
+
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(top_k);
+    let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+    let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    model.set_dsa_top_k(Some(top_k));
+
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+    let mut ctx = model.create_context(backend);
+    let mut sampler = llama_rs::sampling::Sampler::new(
+        llama_rs::sampling::SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        },
+        model.config().vocab_size,
+    );
+
+    let mut all_tokens = MTP_DSA_PROMPT.to_vec();
+    let mut logits = model
+        .forward(MTP_DSA_PROMPT, &mut ctx)
+        .expect("prompt forward must succeed");
+    let mut out = Vec::with_capacity(MTP_DSA_MAX_TOKENS);
+    for _ in 0..MTP_DSA_MAX_TOKENS {
+        let next = sampler.sample(&logits, &all_tokens);
+        out.push(next);
+        all_tokens.push(next);
+        logits = model
+            .forward(&[next], &mut ctx)
+            .expect("decode step must succeed");
+    }
+    out
+}
+
+/// `MTP_INDEXER_INVOCATION_COUNT` is a single process-global atomic, and
+/// cargo runs tests within one binary concurrently by default — without
+/// this, the two counter-sensitive tests below would race each other's
+/// counts (observed in practice: running both together inflated the
+/// sharing-on test's delta with the sharing-off test's own invocations).
+/// Other tests in this file never touch the counter, so only these two need
+/// to serialize against each other.
+static MTP_INDEXER_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// With sharing ON the draft block must not run its own indexer at all —
+/// it reuses the selection the main stack already computed at that
+/// position. Asserted on the invocation counter, not on output equality:
+/// two independent indexer runs over the same state would produce the same
+/// selection, so an output-only test cannot tell sharing from not-sharing.
+#[test]
+fn mtp_index_share_on_skips_the_draft_block_indexer() {
+    use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
+    use std::sync::atomic::Ordering;
+
+    let _guard = MTP_INDEXER_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
+    let (_out, stats) = run_tiny_glm_mtp(/* share */ true, /* top_k */ 2);
+    let after = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
+
+    assert!(stats.drafted > 0, "the head must actually draft");
+    assert_eq!(
+        after, before,
+        "sharing on: the draft block must not invoke its own indexer"
+    );
+}
+
+/// With sharing OFF the draft block runs its own indexer — the complement,
+/// so the test above cannot pass by the indexer never running at all.
+#[test]
+fn mtp_index_share_off_runs_the_draft_block_indexer() {
+    use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
+    use std::sync::atomic::Ordering;
+
+    let _guard = MTP_INDEXER_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
+    let (_out, stats) = run_tiny_glm_mtp(/* share */ false, /* top_k */ 2);
+    let after = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
+
+    assert!(stats.drafted > 0, "the head must actually draft");
+    assert!(
+        after > before,
+        "sharing off: the draft block must invoke its own indexer"
+    );
+}
+
+/// Sharing changes WHERE the selection comes from, never what the model
+/// emits: both settings must produce the identical token sequence as plain
+/// decode. Run with a top_k small enough that DSA genuinely sparsifies, so
+/// the selection is not trivially every position.
+#[test]
+fn mtp_is_exact_under_both_index_share_settings() {
+    let plain = run_tiny_glm_plain(/* top_k */ 2);
+    let (shared, _) = run_tiny_glm_mtp(true, 2);
+    let (owned, _) = run_tiny_glm_mtp(false, 2);
+    assert_eq!(shared, plain, "MTP with sharing on must match plain decode");
+    assert_eq!(owned, plain, "MTP with sharing off must match plain decode");
+}
