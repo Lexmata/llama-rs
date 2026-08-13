@@ -675,11 +675,16 @@ pub enum IndexerType {
 /// DeepSeek Sparse Attention (DSA) "lightning indexer" configuration
 /// (GLM-5.2).
 ///
-/// Every transformer layer computes and applies its own lightning indexer —
-/// confirmed by inspecting a real GLM-5.2 GGUF, where every `blk.N.indexer.*`
-/// tensor set is present for every layer `N` and no `indexer_types` /
-/// `topk_freq` / `skip_offset` sharing-schedule metadata exists. There is no
-/// full/shared indexer-sharing schedule in the GGUF representation.
+/// On the GGUF path every transformer layer computes and applies its own
+/// lightning indexer — confirmed by inspecting a real GLM-5.2 GGUF, where
+/// every `blk.N.indexer.*` tensor set is present for every layer `N` and no
+/// `indexer_types` / `topk_freq` / `skip_offset` sharing-schedule metadata
+/// exists. There is no full/shared indexer-sharing schedule in the GGUF
+/// representation, so the loader pins `freq: 1, offset: 0`.
+///
+/// An HF `config.json` DOES declare a schedule, and it is honored — see
+/// [`DsaConfig::layer_is_scheduled`]. The two formats therefore select
+/// different layers for the same model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DsaConfig {
     /// Number of indexer attention heads.
@@ -688,15 +693,15 @@ pub struct DsaConfig {
     pub index_head_dim: usize,
     /// Number of tokens selected by the indexer's top-k.
     pub index_topk: usize,
-    /// Advisory-only indexing frequency (in layers) as declared by an HF
-    /// `config.json`; `1` for GGUF-loaded models, which carry no such key.
-    /// The forward path MUST NOT read this field: every layer computes and
-    /// applies its own indexer regardless of this value.
+    /// Indexing frequency in layers, as declared by an HF `config.json`;
+    /// `1` for GGUF-loaded models, which carry no such key. Read by the
+    /// forward path via [`DsaConfig::layer_is_scheduled`] on both the CPU
+    /// and CUDA backends.
     pub index_topk_freq: usize,
-    /// Advisory-only count of leading layers to skip before top-k indexing,
-    /// as declared by an HF `config.json`; `0` for GGUF-loaded models, which
-    /// carry no such key. The forward path MUST NOT read this field: every
-    /// layer computes and applies its own indexer regardless of this value.
+    /// Leading layers that stay dense before top-k indexing begins, as
+    /// declared by an HF `config.json`; `0` for GGUF-loaded models, which
+    /// carry no such key. Read by the forward path via
+    /// [`DsaConfig::layer_is_scheduled`] on both the CPU and CUDA backends.
     pub index_skip_topk_offset: usize,
     /// Advisory-only declaration of whether the indexer's RoPE uses an
     /// interleaved (GPT-NeoX style) layout. The forward path MUST NOT read

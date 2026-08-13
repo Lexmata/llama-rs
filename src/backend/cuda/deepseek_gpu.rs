@@ -471,11 +471,15 @@ impl DeepSeekGpuInference {
                     .iter()
                     .enumerate()
                     .map(|(layer_idx, l)| match l.dsa {
+                        // `is_some_and`, matching the CPU path exactly: a
+                        // layer with a loaded indexer but no `config.dsa` is
+                        // inconsistent state, and both backends resolve it
+                        // the same way (dense) rather than disagreeing.
                         Some(_)
                             if cfg
                                 .dsa
                                 .as_ref()
-                                .is_none_or(|d| d.layer_is_scheduled(layer_idx)) =>
+                                .is_some_and(|d| d.layer_is_scheduled(layer_idx)) =>
                         {
                             alloc(max_seq * d_i).map(Some)
                         }
