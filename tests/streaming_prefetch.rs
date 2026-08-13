@@ -23,25 +23,11 @@ use llama_rs::safetensors::SafeTensorsLoader;
 
 /// Bounded wait for the background prefetch pool to land at least one load,
 /// mirroring `store.rs`'s own `prefetch_populates_cache_without_heat_and_demand_gets_prefetch_hit`
-/// unit test. Returns the final stats snapshot regardless of whether the wait
-/// condition was met — callers assert on the result.
-///
-/// The bound was 2s, which flaked on a Windows CI runner: the same commit
-/// passed in one job and failed in its twin with `prefetch_loads == 0`. The
-/// pool is not stopped by then — `on_generation_end` only repins and decays
-/// heat — so a landed load is a question of when the async I/O completes on a
-/// contended runner, not whether it ever will. 15s keeps the failure mode
-/// meaningful (a pool that never engages still fails) while not depending on
-/// CI disk latency.
-///
-/// This lowers the flake probability rather than making the wait
-/// deterministic; a genuinely deterministic version needs a store API that
-/// awaits pool quiescence, which does not exist yet.
-const PREFETCH_WAIT_MS: u32 = 15_000;
-
+/// unit test (2000 x 1ms spin). Returns the final stats snapshot regardless
+/// of whether the wait condition was met — callers assert on the result.
 fn wait_for_prefetch_loads(store: &Arc<llama_rs::model::streaming::ExpertStore>) -> StoreStats {
     let mut waited = 0;
-    while store.stats().prefetch_loads == 0 && waited < PREFETCH_WAIT_MS {
+    while store.stats().prefetch_loads == 0 && waited < 2000 {
         std::thread::sleep(Duration::from_millis(1));
         waited += 1;
     }
