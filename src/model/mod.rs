@@ -73,7 +73,10 @@ pub use moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
 pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
 };
-pub use speculative::{SpeculativeConfig, SpeculativeDecoder, SpeculativeMode, SpeculativeStats};
+pub use speculative::{
+    MtpStats, SpeculativeBackend, SpeculativeConfig, SpeculativeDecoder, SpeculativeMode,
+    SpeculativeStats, mtp_generate,
+};
 pub use turboquant::TurboQuantConfig;
 
 use std::sync::Arc;

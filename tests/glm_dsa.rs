@@ -722,3 +722,46 @@ fn mtp_is_exact_under_both_index_share_settings() {
     assert_eq!(shared, plain, "MTP with sharing on must match plain decode");
     assert_eq!(owned, plain, "MTP with sharing off must match plain decode");
 }
+
+/// The acceptance rule now lives in one place (`model::speculative::
+/// mtp_generate`) for both backends, reached through `SpeculativeBackend`.
+/// Pin the property it exists to guarantee: MTP emits exactly what plain
+/// decode emits, and it actually drafted. The drafting assertion is what keeps
+/// this non-vacuous — a head that never drafts satisfies exactness trivially,
+/// so an extraction that accidentally disabled speculation (say, by inverting
+/// the `positions_remaining() < 2` guard into an always-taken plain-step
+/// fallback) would still pass the equality check alone.
+///
+/// Distinct from `mtp_is_exact_under_both_index_share_settings` above, which
+/// discards the stats: that one pins sharing-invariance of the OUTPUT, this
+/// one pins that speculation happened at all and that the counters stay
+/// coherent (`accepted <= drafted` — the shared policy increments `accepted`
+/// only inside the branch that already incremented `drafted`).
+///
+/// Takes `MTP_RUN_LOCK` per this file's convention for every
+/// `generate_mtp`-calling test, even though `run_tiny_glm_mtp(true, ..)`
+/// cannot itself increment `MTP_INDEXER_INVOCATION_COUNT` (sharing on skips
+/// the draft block's indexer).
+#[test]
+fn mtp_generate_matches_plain_decode_and_actually_drafts() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let plain = run_tiny_glm_plain(/* top_k */ 2);
+    let (spec, stats) = run_tiny_glm_mtp(true, 2);
+    assert_eq!(
+        spec, plain,
+        "the shared draft/verify policy must emit exactly what plain decode \
+         emits"
+    );
+    assert!(
+        stats.drafted > 0,
+        "exactness is vacuous if the head never drafted"
+    );
+    assert!(
+        stats.accepted <= stats.drafted,
+        "accepted ({}) cannot exceed drafted ({})",
+        stats.accepted,
+        stats.drafted
+    );
+}

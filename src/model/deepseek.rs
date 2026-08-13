@@ -22,6 +22,7 @@ use crate::model::dsa::{DsaIndexer, DsaScratch, select_topk};
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{FeedForward, LayerNorm, Linear, RMSNorm};
 use crate::model::mla::MlaLayer;
+use crate::model::speculative::{SpeculativeBackend, mtp_generate};
 use crate::model::{Architecture, InferenceContext, Model};
 use crate::tensor::{DType, Tensor};
 
@@ -158,12 +159,11 @@ pub struct MtpHead {
     pub head: Linear,
 }
 
-/// Counters from an MTP-speculative generation run.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MtpStats {
-    pub drafted: usize,
-    pub accepted: usize,
-}
+/// Counters from an MTP-speculative generation run. Re-exported from
+/// [`crate::model::speculative`], where it lives alongside the draft/verify
+/// policy that populates it so both backends report the same shape; kept
+/// importable from here because `generate_mtp` returns it.
+pub use crate::model::speculative::MtpStats;
 
 impl MtpHead {
     /// One draft step. `hidden` is the main model's final hidden state (pre
@@ -747,12 +747,17 @@ impl DeepSeekModel {
         Ok(out)
     }
 
-    /// Greedy generation with MTP speculative decoding (draft length 1).
+    /// Generation with MTP speculative decoding (draft length 1).
     ///
-    /// Exactness property: emits the identical token sequence to plain
-    /// greedy decoding — the MTP head only proposes; every accepted token is
-    /// verified against the main model's own argmax. Returns the generated
-    /// tokens (prompt excluded) and draft/accept counters.
+    /// Exactness property: emits the identical token sequence `sampler` would
+    /// emit decoding one token at a time — the MTP head only proposes; every
+    /// emitted token is the main model's own sample at that position. Returns
+    /// the generated tokens (prompt excluded) and draft/accept counters.
+    ///
+    /// A thin wrapper by design: the draft/verify policy itself is
+    /// [`mtp_generate`], shared with the fused CUDA path so the acceptance
+    /// rule exists exactly once. Everything CPU-specific lives in
+    /// [`CpuMtpDriver`].
     pub fn generate_mtp(
         &self,
         prompt: &[u32],
@@ -762,25 +767,69 @@ impl DeepSeekModel {
         eos_token: u32,
         sampler: &mut crate::sampling::Sampler,
     ) -> ModelResult<(Vec<u32>, MtpStats)> {
-        let mtp = self.mtp.as_ref().ok_or_else(|| {
+        let mut driver = CpuMtpDriver::new(self, cache, backend)?;
+        mtp_generate(&mut driver, prompt, max_tokens, eos_token, sampler)
+    }
+}
+
+/// CPU [`SpeculativeBackend`]: drives a [`DeepSeekModel`]'s MTP head through
+/// the shared draft/verify policy.
+///
+/// Exists as a struct rather than an `impl` on [`DeepSeekModel`] because the
+/// CPU path needs mutable borrows the model does not own — the caller's
+/// [`MlaKvCache`] and a compute [`Backend`] — plus per-run state (the draft
+/// block's private cache) that must not outlive one generation. It also
+/// absorbs all the plumbing `MtpHead::forward` wants (`dsa_top_k`,
+/// `mtp_layer_scheduled`, `index_share_for_mtp`) so none of it leaks into the
+/// backend-neutral trait, where a GPU implementor would have no analogue for
+/// it.
+pub struct CpuMtpDriver<'a> {
+    model: &'a DeepSeekModel,
+    /// Borrowed out of `model.mtp` once at construction so the trait methods
+    /// need no per-call `Option` unwrap: a driver cannot exist without a head.
+    mtp: &'a MtpHead,
+    /// The main model's KV cache. `seq_len` here is the single source of truth
+    /// for the current position, for both `forward_batch` and `draft`.
+    cache: &'a mut MlaKvCache,
+    backend: &'a dyn Backend,
+    /// The MTP block's own single-layer cache, advanced in lockstep with the
+    /// main cache position of the token it drafts FROM. Per-run, not per-model:
+    /// it is speculative state, and a stale one would draft from another
+    /// sequence's rows.
+    mtp_cache: MlaKvCache,
+    /// `DsaConfig::index_share_for_mtp_iteration`, resolved once — sharing
+    /// cannot toggle mid-run. See `MtpHead::forward` for what it means (skip
+    /// the draft block's indexer, not transplant the main stack's selection).
+    index_share_for_mtp: bool,
+    /// Whether the MTP block's schedule index is selected. Resolved once for
+    /// the same reason.
+    mtp_layer_scheduled: bool,
+}
+
+impl<'a> CpuMtpDriver<'a> {
+    /// Fails if `model` carries no loaded MTP head — there is nothing to draft
+    /// with, and silently falling back to plain decode would misreport a
+    /// misconfigured `--mtp` run as a working one.
+    pub fn new(
+        model: &'a DeepSeekModel,
+        cache: &'a mut MlaKvCache,
+        backend: &'a dyn Backend,
+    ) -> ModelResult<Self> {
+        let mtp = model.mtp.as_ref().ok_or_else(|| {
             ModelError::ConfigError("generate_mtp requires a loaded MTP head".into())
         })?;
-        let hidden_size = self.config.hidden_size;
-        let eps = self.config.norm_eps;
 
-        // MTP block gets its own single-layer cache, advanced in lockstep
-        // with the main cache position of the token it drafts FROM.
         let mut mtp_cache = MlaKvCache::new(
             1,
-            self.config.num_heads,
+            model.config.num_heads,
             cache.max_seq_len,
-            self.config.mla.qk_head_dim(),
-            self.config.mla.v_head_dim,
+            model.config.mla.qk_head_dim(),
+            model.config.mla.v_head_dim,
         );
         // Allocate the draft block's own indexer key cache/scratch up front —
         // mirrors `create_mla_cache`'s per-layer setup for the main stack.
         // Whether these ever get used depends on `index_share_for_mtp` below
-        // (constant for this whole call, sharing does not toggle mid-run),
+        // (constant for this whole run, sharing does not toggle mid-run),
         // but allocating unconditionally here is simpler than threading a
         // lazy first-use allocation through `MtpHead::forward`, and costs
         // nothing when the block carries no indexer at all (plain
@@ -792,14 +841,15 @@ impl DeepSeekModel {
                 indexer.index_head_dim,
             ));
         }
+
         // `dsa_top_k.is_some()` mirrors the `--dsa off` bypass: if DSA is
         // off model-wide, sharing has nothing to skip past — the
-        // own-indexing match arm below already requires `Some(top_k)`
-        // itself, so this only matters for what `index_share_for_mtp`
-        // means as a value in its own right (it should not read "on" when
-        // DSA is entirely disabled).
-        let index_share_for_mtp = self.dsa_top_k.is_some()
-            && self
+        // own-indexing match arm in `MtpHead::forward` already requires
+        // `Some(top_k)` itself, so this only matters for what
+        // `index_share_for_mtp` means as a value in its own right (it should
+        // not read "on" when DSA is entirely disabled).
+        let index_share_for_mtp = model.dsa_top_k.is_some()
+            && model
                 .config
                 .dsa
                 .as_ref()
@@ -813,94 +863,77 @@ impl DeepSeekModel {
         // dense on the own-indexing path; the GGUF pinning (`freq: 1,
         // offset: 0`) always selects it, consistent with a real GGUF
         // shipping `blk.78.indexer.*` weights at all.
-        let mtp_layer_scheduled = self.dsa_layer_is_scheduled(self.config.num_layers);
+        let mtp_layer_scheduled = model.dsa_layer_is_scheduled(model.config.num_layers);
 
-        let argmax = |t: &Tensor| -> ModelResult<u32> {
-            let d = t.as_f32()?;
-            Ok(d.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0))
-        };
+        Ok(Self {
+            model,
+            mtp,
+            cache,
+            backend,
+            mtp_cache,
+            index_share_for_mtp,
+            mtp_layer_scheduled,
+        })
+    }
+}
 
-        if prompt.is_empty() {
-            return Err(ModelError::ConfigError("empty prompt".into()));
+impl SpeculativeBackend for CpuMtpDriver<'_> {
+    fn prefill(&mut self, tokens: &[u32]) -> ModelResult<(Tensor, Tensor)> {
+        let steps = self
+            .model
+            .forward_capture(tokens, self.cache, self.backend)?;
+        // `mtp_generate` rejects an empty prompt before calling this, so the
+        // capture is nonempty; erroring rather than `expect`ing keeps a future
+        // caller from turning a bad prompt into a panic.
+        steps
+            .into_iter()
+            .last()
+            .ok_or_else(|| ModelError::ConfigError("empty prompt".into()))
+    }
+
+    /// `forward_capture` already runs `tokens` through one call, returning a
+    /// row per position — the batched primitive the policy needs.
+    fn forward_batch(&mut self, tokens: &[u32]) -> ModelResult<Vec<(Tensor, Tensor)>> {
+        self.model.forward_capture(tokens, self.cache, self.backend)
+    }
+
+    fn draft(&mut self, hidden: &Tensor, token: u32) -> ModelResult<Tensor> {
+        // Re-point the draft cache at the main stack's current position every
+        // step: after a rejection the main cache has rolled back, and the
+        // draft must re-target the corrected position rather than march past
+        // it.
+        self.mtp_cache.seq_len = self.cache.seq_len;
+        let (logits, _mtp_hidden) = self.mtp.forward(
+            hidden,
+            token,
+            &mut self.mtp_cache,
+            self.cache.seq_len,
+            self.backend,
+            self.model.config.hidden_size,
+            self.model.config.norm_eps,
+            self.model.dsa_top_k,
+            self.mtp_layer_scheduled,
+            self.index_share_for_mtp,
+        )?;
+        Ok(logits)
+    }
+
+    fn rollback(&mut self, n: usize) -> ModelResult<()> {
+        if n > self.cache.seq_len {
+            return Err(ModelError::ConfigError(format!(
+                "MTP rollback of {n} positions exceeds cache seq_len {}",
+                self.cache.seq_len
+            )));
         }
-        // Context for the sampler's repetition penalty — must mirror the
-        // plain decode path exactly or greedy outputs diverge.
-        let mut all_tokens = prompt.to_vec();
-        let steps = self.forward_capture(prompt, cache, backend)?;
-        let (last_logits, mut hidden) = steps.into_iter().last().expect("nonempty");
-        let mut next = sampler.sample(&last_logits, &all_tokens);
+        // Un-counting the slot is the whole rollback: the rejected draft's row
+        // is simply overwritten by the next write at that position, so there is
+        // nothing to zero out in `k_cache`/`v_cache`/`dsa_key_cache`.
+        self.cache.seq_len -= n;
+        Ok(())
+    }
 
-        let mut generated = Vec::new();
-        let mut stats = MtpStats::default();
-
-        while generated.len() < max_tokens {
-            if next == eos_token {
-                generated.push(next);
-                break;
-            }
-            if cache.seq_len + 2 > cache.max_seq_len {
-                // No room to speculate; finish with plain steps.
-                let steps = self.forward_capture(&[next], cache, backend)?;
-                generated.push(next);
-                all_tokens.push(next);
-                let (l, h) = steps.into_iter().last().expect("one");
-                hidden = h;
-                next = sampler.sample(&l, &all_tokens);
-                continue;
-            }
-
-            // Draft t2 from (hidden@next's predecessor, emb(next)).
-            mtp_cache.seq_len = cache.seq_len;
-            let (draft_logits, _mtp_h) = mtp.forward(
-                &hidden,
-                next,
-                &mut mtp_cache,
-                cache.seq_len,
-                backend,
-                hidden_size,
-                eps,
-                self.dsa_top_k,
-                mtp_layer_scheduled,
-                index_share_for_mtp,
-            )?;
-            let draft = argmax(&draft_logits)?;
-            stats.drafted += 1;
-
-            // One main pass over [next, draft] verifies the draft.
-            let steps = self.forward_capture(&[next, draft], cache, backend)?;
-            let mut it = steps.into_iter();
-            let (l1, _h1) = it.next().expect("two");
-            let (l2, h2) = it.next().expect("two");
-
-            generated.push(next);
-            all_tokens.push(next);
-            let verified = sampler.sample(&l1, &all_tokens);
-            if verified == draft {
-                stats.accepted += 1;
-                all_tokens.push(draft);
-                if generated.len() < max_tokens {
-                    generated.push(draft);
-                }
-                hidden = h2;
-                next = sampler.sample(&l2, &all_tokens);
-            } else {
-                // Reject: drop the speculative slot from the cache. The
-                // draft's position is freed, so the next loop iteration's
-                // `mtp_cache.seq_len = cache.seq_len` (and the
-                // `mtp_layer_scheduled`/indexing decisions that follow it)
-                // naturally re-target the same (now-corrected) position —
-                // this is intentional, not a leftover bookkeeping gap.
-                cache.seq_len -= 1;
-                hidden = _h1;
-                next = verified;
-            }
-        }
-
-        Ok((generated, stats))
+    fn positions_remaining(&self) -> usize {
+        self.cache.max_seq_len.saturating_sub(self.cache.seq_len)
     }
 }
 
