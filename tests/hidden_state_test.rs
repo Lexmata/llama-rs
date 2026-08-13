@@ -1,17 +1,56 @@
-//! Integration test comparing hidden states between our implementation
-//! and reference values from llama-cpp (via Python script).
+//! Forward-pass sanity checks against a real Qwen2.5-0.5B Q4_K_M GGUF.
 //!
-//! This test verifies that our forward pass produces numerically similar
-//! results to the llama.cpp reference implementation.
+//! ## Provenance of the pinned constants
+//!
+//! The embedding min/max/mean constants below were recorded before the
+//! v0.2.0 clean room policy (`.claude/CLAUDE.md`), when this file compared
+//! against an external engine. They are retained as PINNED REGRESSION
+//! VALUES, not as an external oracle: they detect a change in our own
+//! dequantization and embedding lookup, and nothing here is derived from
+//! another engine's source. Do not add new constants sourced that way; if
+//! these ever need re-deriving, re-derive them from our own dequantizer.
+//!
+//! ## What each test actually asserts
+//!
+//! Only `test_embedding_lookup` checks specific numbers. The other two are
+//! structural: layer 0 produces finite, non-extreme values, and a full
+//! forward produces finite logits with a plausible top-10. That is weaker
+//! than a numerical reference comparison, and is stated here rather than
+//! implied.
+//!
+//! ## Running
+//!
+//! Requires a local model; set `MODEL_PATH` to a Qwen2.5-0.5B-Instruct
+//! Q4_K_M GGUF (same env var as `dx12_integration.rs`). Without it the
+//! tests skip — they cannot assert anything without weights, so a green run
+//! on a machine with no model is NOT evidence the forward pass is correct.
 
 use llama_rs::{
     backend::cpu::CpuBackend,
     model::load_llama_model,
     tensor::{DType, Tensor},
 };
-use std::path::Path;
 
-const MODEL_PATH: &str = "/home/joseph/Models/qwen2.5-0.5b-instruct-q4_k_m.gguf";
+/// Resolves the test model from `MODEL_PATH`, falling back to the
+/// conventional local checkout location. Returns `None` (test skips) when
+/// neither exists.
+fn model_path() -> Option<String> {
+    let candidates = std::env::var("MODEL_PATH").into_iter().chain(
+        std::env::var("HOME")
+            .ok()
+            .map(|home| format!("{home}/Models/qwen2.5-0.5b-instruct-q4_k_m.gguf")),
+    );
+    for path in candidates {
+        if std::path::Path::new(&path).exists() {
+            return Some(path);
+        }
+    }
+    eprintln!(
+        "Skipping: no test model. Set MODEL_PATH to a Qwen2.5-0.5B-Instruct \
+         Q4_K_M GGUF, or place one at ~/Models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+    );
+    None
+}
 
 fn stats(data: &[f32]) -> (f32, f32, f32) {
     let min = data.iter().cloned().fold(f32::INFINITY, f32::min);
@@ -22,13 +61,12 @@ fn stats(data: &[f32]) -> (f32, f32, f32) {
 
 #[test]
 fn test_embedding_lookup() {
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!("Skipping test: model file not found at {}", MODEL_PATH);
+    let Some(model_path) = model_path() else {
         return;
-    }
+    };
 
     let backend = CpuBackend::new();
-    let model = load_llama_model(MODEL_PATH).expect("Failed to load model");
+    let model = load_llama_model(&model_path).expect("Failed to load model");
 
     // Test token 28 ('=')
     let embedding = model
@@ -42,8 +80,9 @@ fn test_embedding_lookup() {
     let data = embedding.as_f32().expect("Failed to get f32 data");
     let (min, max, mean) = stats(data);
 
-    // Reference values from Python (verified to match llama-cpp)
-    // Embedding for '=': min=-0.0476, max=0.0532, mean=-0.0003
+    // Pinned pre-v0.2.0 regression values for the '=' embedding row:
+    // min=-0.0476, max=0.0532, mean=-0.0003. See the provenance note in the
+    // module doc — these detect a change in our own dequantization.
     assert!(
         (min - (-0.0476)).abs() < 0.001,
         "Embedding min mismatch: {} vs -0.0476",
@@ -63,13 +102,12 @@ fn test_embedding_lookup() {
 
 #[test]
 fn test_layer0_forward() {
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!("Skipping test: model file not found at {}", MODEL_PATH);
+    let Some(model_path) = model_path() else {
         return;
-    }
+    };
 
     let backend = CpuBackend::new();
-    let model = load_llama_model(MODEL_PATH).expect("Failed to load model");
+    let model = load_llama_model(&model_path).expect("Failed to load model");
 
     let hidden_size = model.config().hidden_size;
     let num_kv_heads = model.config().num_kv_heads;
@@ -110,8 +148,14 @@ fn test_layer0_forward() {
     let data = hidden.as_f32().expect("Failed to get f32 data");
     let (min, max, _mean) = stats(data);
 
-    // Layer 0 output should be in reasonable range
-    // After fixing Q4_K and Q5_K, values should be moderate
+    // Structural check only: this pins that layer 0 stays finite and within
+    // a sane magnitude, which catches a blown-up dequantization or a NaN
+    // leak. It is NOT a numerical comparison against a reference — there is
+    // no reference here, and claiming otherwise would overstate it.
+    assert!(
+        data.iter().all(|v| v.is_finite()),
+        "Layer 0 output must be finite"
+    );
     assert!(
         min > -100.0 && max < 100.0,
         "Layer 0 output has extreme values: min={}, max={}",
@@ -122,13 +166,12 @@ fn test_layer0_forward() {
 
 #[test]
 fn test_full_forward_produces_valid_logits() {
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!("Skipping test: model file not found at {}", MODEL_PATH);
+    let Some(model_path) = model_path() else {
         return;
-    }
+    };
 
     let backend = CpuBackend::new();
-    let model = load_llama_model(MODEL_PATH).expect("Failed to load model");
+    let model = load_llama_model(&model_path).expect("Failed to load model");
 
     let hidden_size = model.config().hidden_size;
     let num_kv_heads = model.config().num_kv_heads;
