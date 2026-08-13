@@ -529,6 +529,19 @@ pub trait SpeculativeBackend {
     /// point is that this costs one pass, not `tokens.len()` passes, so an
     /// implementor must not satisfy it by looping over single-token calls
     /// where its hardware can batch.
+    ///
+    /// Known follow-on for a GPU implementor: this signature mandates that
+    /// BOTH `logits` and `hidden` be materialized and copied back for every
+    /// row, but the policy in `mtp_generate` only ever reads `hidden` off
+    /// the LAST row (`h2`, to draft the next speculation from) — `h1`'s
+    /// hidden state is discarded unread on the accept path. The design
+    /// spec had a `RowMask` for exactly this: verify needs logits for both
+    /// rows but hidden for only one. The trait cannot express that
+    /// distinction without a signature change; a fused CUDA path pays a
+    /// D2H copy of a hidden state per step that the policy never uses.
+    /// Not changed now — the CPU path doesn't care, and a speculative
+    /// signature redesign ahead of a concrete GPU need is worse than a
+    /// documented limitation.
     fn forward_batch(&mut self, tokens: &[u32]) -> ModelResult<Vec<(Tensor, Tensor)>>;
 
     /// One draft step from the MTP head: predict the token after `token`,
@@ -538,12 +551,23 @@ pub trait SpeculativeBackend {
     /// bookkeeping.
     fn draft(&mut self, hidden: &Tensor, token: u32) -> ModelResult<Tensor>;
 
-    /// Discard the last `n` speculative positions after a rejection. The
-    /// rejected draft's cache slot needs no invalidation, only un-counting:
-    /// the next speculation overwrites it at the same position.
+    /// Discard the last `n` speculative positions after a rejection.
+    ///
+    /// Requirement on the implementor: after this returns, those `n`
+    /// positions must be unreachable to any subsequent read — the next
+    /// speculation will write over the same slots without first zeroing or
+    /// otherwise invalidating them. The CPU implementor satisfies this for
+    /// free (its next `forward_batch`/`draft` overwrites the same cache row
+    /// before anything reads it), but that is a fact about the CPU cache's
+    /// layout, not a property every implementor gets automatically — a GPU
+    /// implementor with different cache/read ordering must not inherit it
+    /// uncritically.
     fn rollback(&mut self, n: usize) -> ModelResult<()>;
 
-    /// Remaining room before the context is full, in positions.
+    /// Remaining room before the context is full, in positions. When this
+    /// reaches `0`, [`mtp_generate`] stops cleanly and returns `Ok` with
+    /// whatever has been generated so far, rather than attempting one more
+    /// step and erroring out of context exhaustion mid-generation.
     fn positions_remaining(&self) -> usize;
 }
 
@@ -595,13 +619,24 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
             generated.push(next);
             break;
         }
+        if driver.positions_remaining() == 0 {
+            // Context is exhausted: there is no position left for even a
+            // single plain step, let alone a two-position verify batch.
+            // Stop cleanly with whatever has been generated so far, rather
+            // than falling into the `< 2` branch below and having
+            // `forward_batch(&[next])` reject with `ContextLengthExceeded`
+            // — which would discard every token this run already produced.
+            break;
+        }
         if driver.positions_remaining() < 2 {
             // No room to speculate (verify needs two positions); finish with
             // plain single-token steps rather than failing the whole run.
             let steps = driver.forward_batch(&[next])?;
             generated.push(next);
             all_tokens.push(next);
-            let (l, h) = steps.into_iter().last().expect("one");
+            let (l, h) = steps.into_iter().last().ok_or_else(|| {
+                ModelError::ConfigError("forward_batch(1 token) returned 0 rows, expected 1".into())
+            })?;
             hidden = h;
             next = sampler.sample(&l, &all_tokens);
             continue;
@@ -618,9 +653,19 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
         let verify_start = std::time::Instant::now();
         let steps = driver.forward_batch(&[next, draft])?;
         stats.verify_time += verify_start.elapsed();
+        if steps.len() != 2 {
+            return Err(ModelError::ConfigError(format!(
+                "forward_batch(2 tokens) returned {} rows, expected 2",
+                steps.len()
+            )));
+        }
         let mut it = steps.into_iter();
-        let (l1, h1) = it.next().expect("two");
-        let (l2, h2) = it.next().expect("two");
+        let (l1, h1) = it.next().ok_or_else(|| {
+            ModelError::ConfigError("forward_batch(2 tokens) yielded no first row".into())
+        })?;
+        let (l2, h2) = it.next().ok_or_else(|| {
+            ModelError::ConfigError("forward_batch(2 tokens) yielded no second row".into())
+        })?;
 
         generated.push(next);
         all_tokens.push(next);
@@ -634,6 +679,9 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
             all_tokens.push(draft);
             if generated.len() < max_tokens {
                 generated.push(draft);
+            }
+            if draft == eos_token {
+                break;
             }
             hidden = h2;
             next = sampler.sample(&l2, &all_tokens);
@@ -655,6 +703,84 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sampling::SamplerConfig;
+    use crate::tensor::DType;
+
+    /// A minimal [`SpeculativeBackend`] whose only interesting behavior is
+    /// a hard position ceiling — `forward_batch`/`prefill` refuse once
+    /// `max_positions` would be exceeded, mirroring `forward_capture`'s
+    /// `ContextLengthExceeded`. Everything else (logits, hidden) is a fixed
+    /// dummy row over a 4-token vocab, since `mtp_generate`'s exhaustion
+    /// path under test doesn't care what token gets sampled, only that the
+    /// run ends `Ok` with whatever was generated so far.
+    struct ExhaustingMockDriver {
+        position: usize,
+        max_positions: usize,
+    }
+
+    impl ExhaustingMockDriver {
+        fn dummy_pair() -> (Tensor, Tensor) {
+            (
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap(),
+                Tensor::zeros(vec![4], DType::F32),
+            )
+        }
+    }
+
+    impl SpeculativeBackend for ExhaustingMockDriver {
+        fn prefill(&mut self, tokens: &[u32]) -> ModelResult<(Tensor, Tensor)> {
+            self.position += tokens.len();
+            Ok(Self::dummy_pair())
+        }
+
+        fn forward_batch(&mut self, tokens: &[u32]) -> ModelResult<Vec<(Tensor, Tensor)>> {
+            if self.position + tokens.len() > self.max_positions {
+                return Err(ModelError::ConfigError("ContextLengthExceeded".into()));
+            }
+            self.position += tokens.len();
+            Ok((0..tokens.len()).map(|_| Self::dummy_pair()).collect())
+        }
+
+        fn draft(&mut self, _hidden: &Tensor, _token: u32) -> ModelResult<Tensor> {
+            Ok(Tensor::from_f32(&[0.0, 1.0, 0.0, 0.0], vec![4]).unwrap())
+        }
+
+        fn rollback(&mut self, n: usize) -> ModelResult<()> {
+            self.position = self.position.saturating_sub(n);
+            Ok(())
+        }
+
+        fn positions_remaining(&self) -> usize {
+            self.max_positions.saturating_sub(self.position)
+        }
+    }
+
+    /// I3: exhausting the context mid-generation must return `Ok` with
+    /// whatever tokens were produced so far, not `Err`. Before the fix,
+    /// `positions_remaining() == 0` fell into the `< 2` single-step
+    /// fallback, which called `forward_batch(&[next])` — one position past
+    /// `max_positions` — discarding every token already generated behind an
+    /// `Err`.
+    #[test]
+    fn mtp_generate_stops_cleanly_at_context_exhaustion() {
+        // Prompt fills 2 of 3 positions; only 1 remains, so
+        // `positions_remaining()` reaches 0 well before `max_tokens`.
+        let mut driver = ExhaustingMockDriver {
+            position: 0,
+            max_positions: 3,
+        };
+        let prompt = [0u32, 0u32];
+        let mut sampler = Sampler::new(SamplerConfig::greedy(), 4);
+
+        let result = mtp_generate(&mut driver, &prompt, 50, u32::MAX, &mut sampler);
+
+        let (tokens, _stats) = result
+            .expect("context exhaustion must return Ok with tokens generated so far, not Err");
+        assert!(
+            !tokens.is_empty(),
+            "at least the single remaining position's token must have been generated"
+        );
+    }
 
     #[test]
     fn test_speculative_config_default() {

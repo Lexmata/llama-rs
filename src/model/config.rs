@@ -718,13 +718,20 @@ pub struct DsaConfig {
     /// This is a skip, NOT a transplant of the main stack's selection: a
     /// DSA selection is a set of row indices into the specific KV cache the
     /// indexer scored, and the draft block's single-layer cache is a
-    /// private, sparsely-populated store the main stack never writes (plus
-    /// the draft block has its own attention projections, so even a written
-    /// row's K/V would differ from the main stack's). Applying the main
-    /// stack's indices to the draft cache would gather mostly-zero rows and
-    /// produce degenerate uniform attention — worse than the dense fallback
-    /// this flag is meant to preserve. So `true` here means "the draft
-    /// block goes dense, subject to `dsa_top_k`" (see
+    /// private store the main stack never writes (plus the draft block has
+    /// its own attention projections, so even a written row's K/V would
+    /// differ from the main stack's). That private cache is sparsely
+    /// populated either way — dense or transplanted, its `seq_len` tracks
+    /// the main cache's position while only the handful of positions a
+    /// draft actually touched were ever written, so both paths gather
+    /// mostly-zero rows for the untouched positions. Dense is preferred not
+    /// because it avoids those zero rows (it doesn't) but because it is a
+    /// strict superset: dense gathers every row 0..=position, the zero ones
+    /// AND the real drafted ones, where a transplanted selection (indices
+    /// computed against the *main* cache's population) would land on
+    /// positions the draft cache never wrote at all and gather only zero
+    /// rows. So `true` here means "the draft block goes dense, subject to
+    /// `dsa_top_k`" (see
     /// `DeepSeekModel::generate_mtp` and `MtpHead::forward`); `false` means
     /// "the draft block indexes itself, subject to
     /// [`DsaConfig::layer_is_scheduled`] at its own schedule index (the

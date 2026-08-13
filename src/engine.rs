@@ -1412,47 +1412,83 @@ impl Engine {
 
         // MTP speculative decoding: greedy-only, DeepSeek models with a
         // loaded MTP head. Token-identical to the plain path by design.
-        if self.engine_config.use_mtp
-            && self.sampler_config.temperature == 0.0
-            && let Some(ds) = self.model.as_deepseek()
-            && ds.has_mtp()
-            && let Some(cache) = ctx.mla_cache.as_mut()
-        {
-            let eos = self.tokenizer.special_tokens.eos_token_id;
-            let (generated, stats) = ds
-                .generate_mtp(
-                    &tokens,
-                    cache,
-                    ctx.backend.as_ref(),
-                    max_tokens,
-                    eos,
-                    &mut sampler,
-                )
-                .map_err(EngineError::Model)?;
-            // eprintln (not tracing): the CLI installs no subscriber, and
-            // the acceptance rate is the user-facing point of --mtp.
-            //
-            // The timings ride on the same line because acceptance rate alone
-            // cannot answer whether MTP was a net win: a run at 90% acceptance
-            // still loses if the draft head cost more than the main-model pass
-            // it saved. Reported in milliseconds rather than `Duration`'s Debug
-            // form, which switches units between runs (`1.2ms` vs `450µs`) and
-            // so cannot be eyeballed or diffed across two runs.
-            eprintln!(
-                "MTP: drafted {} accepted {} ({:.0}% acceptance), \
-                 draft {:.1}ms verify {:.1}ms",
-                stats.drafted,
-                stats.accepted,
-                100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
-                stats.draft_time.as_secs_f64() * 1000.0,
-                stats.verify_time.as_secs_f64() * 1000.0,
-            );
-            let end = generated
-                .iter()
-                .position(|&t| t == eos)
-                .unwrap_or(generated.len());
-            // Match the plain path's trim (engine.rs returns output.trim()).
-            return Ok(self.tokenizer.decode(&generated[..end])?.trim().to_string());
+        //
+        // Greedy-only, and deliberately not widened to sampling: MTP's
+        // acceptance rule (`speculative::mtp_generate`) is distributionally
+        // correct under sampling too — every emitted token still comes from
+        // the main model's own sample at that position — but MTP and plain
+        // decode draw from the sampler's RNG in a different order (MTP
+        // sometimes draws a bonus sample the plain path wouldn't have
+        // reached yet, or skips one the plain path would have drawn on a
+        // rejection). With a fixed seed the two paths produce different,
+        // equally valid sequences, which breaks "token-identical to plain
+        // decode" as an observable property — and that property is exactly
+        // what this project's MTP tests assert. Greedy is the only setting
+        // where there is no RNG draw order to diverge on, so it's the only
+        // setting where the identity is literally checkable.
+        if self.engine_config.use_mtp {
+            if self.sampler_config.temperature != 0.0 {
+                eprintln!(
+                    "note: --mtp requires greedy decoding (temperature 0); \
+                     running plain decode"
+                );
+            } else if let Some(ds) = self.model.as_deepseek() {
+                if !ds.has_mtp() {
+                    eprintln!(
+                        "note: --mtp requested but the loaded model has no MTP \
+                         head; running plain decode"
+                    );
+                } else if let Some(cache) = ctx.mla_cache.as_mut() {
+                    let eos = self.tokenizer.special_tokens.eos_token_id;
+                    let (generated, stats) = ds
+                        .generate_mtp(
+                            &tokens,
+                            cache,
+                            ctx.backend.as_ref(),
+                            max_tokens,
+                            eos,
+                            &mut sampler,
+                        )
+                        .map_err(EngineError::Model)?;
+                    // eprintln (not tracing): the CLI installs no subscriber, and
+                    // the acceptance rate is the user-facing point of --mtp.
+                    //
+                    // The timings ride on the same line because acceptance rate alone
+                    // cannot answer whether MTP was a net win: a run at 90% acceptance
+                    // still loses if the draft head cost more than the main-model pass
+                    // it saved. Reported in milliseconds rather than `Duration`'s Debug
+                    // form, which switches units between runs (`1.2ms` vs `450µs`) and
+                    // so cannot be eyeballed or diffed across two runs.
+                    eprintln!(
+                        "MTP: drafted {} accepted {} ({:.0}% acceptance), \
+                         draft {:.1}ms verify {:.1}ms",
+                        stats.drafted,
+                        stats.accepted,
+                        100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
+                        stats.draft_time.as_secs_f64() * 1000.0,
+                        stats.verify_time.as_secs_f64() * 1000.0,
+                    );
+                    let end = generated
+                        .iter()
+                        .position(|&t| t == eos)
+                        .unwrap_or(generated.len());
+                    // Also honor stop patterns, same as the plain path below —
+                    // otherwise a model emitting a stop pattern under --mtp
+                    // leaks chat scaffolding that the plain path would have
+                    // trimmed, breaking the "token-identical to the plain
+                    // path by design" comment this block used to make untrue.
+                    let decoded = self.tokenizer.decode(&generated[..end])?;
+                    let mut trimmed = decoded.as_str();
+                    for pattern in self.chat_template.stop_patterns() {
+                        if let Some(idx) = trimmed.find(pattern) {
+                            trimmed = &trimmed[..idx];
+                            break;
+                        }
+                    }
+                    // Match the plain path's trim (engine.rs returns output.trim()).
+                    return Ok(trimmed.trim().to_string());
+                }
+            }
         }
 
         let mut output = String::new();

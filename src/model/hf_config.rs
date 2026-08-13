@@ -281,10 +281,14 @@ pub struct HfConfig {
     /// `index_skip_topk_offset`/`index_topk_freq`.
     #[serde(default)]
     pub indexer_types: Option<Vec<String>>,
-    /// Whether the MTP draft block reuses the main stack's DSA selection
-    /// instead of running its own indexer. Absent defaults to `false` in
-    /// [`DsaConfig`] — see that field's doc comment for why GGUF and HF
-    /// legitimately disagree here.
+    /// Whether the MTP draft block skips its own indexer and attends
+    /// densely over its own cache, instead of running its own indexer.
+    /// This is NOT "reuse the main stack's DSA selection" — see
+    /// [`DsaConfig::index_share_for_mtp_iteration`]'s doc comment for the
+    /// canonical explanation of why a transplant is impossible and what
+    /// "skip" actually means. Absent defaults to `false` in [`DsaConfig`]
+    /// — see that field's doc comment for why GGUF and HF legitimately
+    /// disagree here.
     #[serde(default)]
     pub index_share_for_mtp_iteration: Option<bool>,
 }
@@ -1897,8 +1901,11 @@ mod tests {
     }
 
     /// GLM-5.2's config.json declares index_share_for_mtp_iteration; it
-    /// governs whether the MTP draft block reuses the main stack's DSA
-    /// selection or runs its own indexer.
+    /// governs whether the MTP draft block skips its own indexer and
+    /// attends densely over its own cache, or runs its own indexer. See
+    /// [`DsaConfig::index_share_for_mtp_iteration`]'s doc comment for the
+    /// canonical explanation — it is a skip, not a transplant of the main
+    /// stack's selection.
     #[test]
     fn test_glm52_index_share_for_mtp_iteration_is_parsed() {
         let json = r#"{
