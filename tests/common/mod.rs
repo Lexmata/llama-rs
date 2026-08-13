@@ -1571,7 +1571,11 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
         )
         .metadata(
             format!("{arch}.block_count"),
-            MetadataValue::Uint32(N_LAYERS as u32),
+            MetadataValue::Uint32((N_LAYERS + 1) as u32),
+        )
+        .metadata(
+            format!("{arch}.nextn_predict_layers"),
+            MetadataValue::Uint32(1),
         )
         .metadata(
             format!("{arch}.attention.head_count"),
@@ -1719,7 +1723,13 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
         ));
     }
 
-    for l in 0..N_LAYERS {
+    // Emits the full tensor set for transformer block `l` (attention, DSA
+    // indexer, and either the dense or MoE FFN). Factored out so the GLM-5.2
+    // MTP block at index `mtp` (below) can be emitted with the identical
+    // tensor set the real GGUF carries for `blk.{mtp}` — including its own
+    // `indexer.*`, which the real checkpoint has for every block, MTP
+    // included.
+    let emit_block = |mut b: GgufBuilder, l: usize| -> GgufBuilder {
         let p = format!("blk.{l}");
         let seed = 100 * (l as u32 + 1);
         b = b.tensor(f32t(
@@ -1814,7 +1824,7 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
                 vec![DENSE_FFN as u64, HIDDEN as u64],
                 vals(DENSE_FFN * HIDDEN, seed + 22),
             ));
-            continue;
+            return b;
         }
 
         // MoE: router (+ noaux_tc correction bias), shared expert, fused
@@ -1859,7 +1869,46 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
             vec![EXPERT_FFN as u64, HIDDEN as u64, N_EXPERTS as u64],
             vals(EXPERT_FFN * HIDDEN * N_EXPERTS, seed + 52),
         ));
+        b
+    };
+
+    for l in 0..N_LAYERS {
+        b = emit_block(b, l);
     }
+
+    // GLM-shaped PARTIAL nextn block: eh_proj/enorm/hnorm/shared_head_norm
+    // plus a full block, but NO nextn.token_embd and NO nextn.shared_head.
+    // GLM-5.2 reuses the main token_embd/lm_head, so omitting them here is
+    // what exercises the sharing path rather than the own-tensor path. Do
+    // NOT "fix" this by adding them: a fixture that supplies its own copies
+    // makes the shared and own-tensor paths indistinguishable, which is the
+    // same class of mistake as IDX_DIM == QK_ROPE masking partial rope.
+    let mtp = N_LAYERS;
+    b = b.tensor(f32t(
+        format!("blk.{mtp}.nextn.enorm.weight"),
+        vec![HIDDEN as u64],
+        ones(HIDDEN),
+    ));
+    b = b.tensor(f32t(
+        format!("blk.{mtp}.nextn.hnorm.weight"),
+        vec![HIDDEN as u64],
+        ones(HIDDEN),
+    ));
+    b = b.tensor(f32t(
+        format!("blk.{mtp}.nextn.shared_head_norm.weight"),
+        vec![HIDDEN as u64],
+        ones(HIDDEN),
+    ));
+    // eh_proj: [2*HIDDEN, HIDDEN] column-major (GGUF Linear is [in, out];
+    // see the layout note at the top of this fixture).
+    b = b.tensor(f32t(
+        format!("blk.{mtp}.nextn.eh_proj.weight"),
+        vec![(2 * HIDDEN) as u64, HIDDEN as u64],
+        vals(2 * HIDDEN * HIDDEN, 900),
+    ));
+    // The MTP block's own transformer block (attention, indexer, MoE FFN) —
+    // the real GLM-5.2 GGUF carries `blk.78.indexer.*` for its MTP block too.
+    b = emit_block(b, mtp);
 
     b.write_to_file(&path)
         .expect("write runnable tiny glm-dsa gguf");

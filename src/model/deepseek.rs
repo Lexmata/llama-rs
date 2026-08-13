@@ -1026,42 +1026,53 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         let probed_eh = source.try_load_tensor(&format!("{np}.eh_proj.weight"));
         let probed_token_embd = source.try_load_tensor(&format!("{np}.token_embd.weight"));
         let probed_head = source.try_load_tensor(&format!("{np}.shared_head.weight"));
-        match (probed_eh, probed_token_embd, probed_head) {
-            (Some(eh_w), Some(token_embd_w), Some(head_w)) => {
+        match probed_eh {
+            None => {
+                // No fuse projection means there is no MTP head to build,
+                // whatever else the config claims.
+                if config.num_nextn_predict_layers > 0 {
+                    tracing::warn!(
+                        "config declares {} MTP head(s) but blk.{idx}.nextn.eh_proj is \
+                         absent; continuing without MTP",
+                        config.num_nextn_predict_layers
+                    );
+                }
+                None
+            }
+            Some(eh_w) => {
                 if config.num_nextn_predict_layers > 1 {
                     tracing::warn!(
                         "model declares {} MTP heads; only the first is used",
                         config.num_nextn_predict_layers
                     );
                 }
+                // A partial block is GLM-5.2's normal shape, not a broken
+                // conversion: its nextn block reuses the main token_embd and
+                // lm_head. Share them — `Tensor`/`Linear` are Arc-backed, so
+                // this is a refcount bump, not a copy of a vocab x hidden
+                // table (3.7 GB at GLM's 151k x 6144 in f32).
+                let (embd, head) = match (probed_token_embd, probed_head) {
+                    (Some(t), Some(h)) => (tensor_to_f32(t)?, Linear::new(h, None)?),
+                    _ => {
+                        tracing::debug!(
+                            "blk.{idx}.nextn omits token_embd/shared_head (GLM-5.2 shape); \
+                             sharing the main token_embd/lm_head"
+                        );
+                        (token_embd.clone(), lm_head.clone())
+                    }
+                };
                 Some(MtpHead {
                     enorm: RMSNorm::new(source.load_tensor(&format!("{np}.enorm.weight"))?, eps)?,
                     hnorm: RMSNorm::new(source.load_tensor(&format!("{np}.hnorm.weight"))?, eps)?,
                     eh_proj: Linear::new(eh_w, None)?,
-                    token_embd: tensor_to_f32(token_embd_w)?,
+                    token_embd: embd,
                     block: build_deepseek_layer(source, idx, &config, yarn)?,
                     head_norm: RMSNorm::new(
                         source.load_tensor(&format!("{np}.shared_head_norm.weight"))?,
                         eps,
                     )?,
-                    head: Linear::new(head_w, None)?,
+                    head,
                 })
-            }
-            _ => {
-                // `warn!`, not `info!`: for GLM-5.2 this is expected (its
-                // `nextn` block legitimately reuses the main token_embd/lm_head
-                // and so looks "incomplete"), but for a full-MTP model
-                // (DeepSeek/Kimi) an incomplete block means a truncated/broken
-                // conversion silently downgraded the user's MTP request — that
-                // should be visible, not buried at info level.
-                tracing::warn!(
-                    "config declares {} MTP head(s) but blk.{idx}.nextn is absent or \
-                     incomplete (GLM-5.2 ships eh_proj/enorm/hnorm/shared_head_norm but \
-                     reuses the main token_embd/lm_head; a full-MTP model here means a \
-                     truncated conversion); continuing without MTP",
-                    config.num_nextn_predict_layers
-                );
-                None
             }
         }
     } else {

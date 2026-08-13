@@ -435,3 +435,20 @@ fn glm_dsa_schedule_selecting_every_layer_still_sparsifies() {
         "with every layer scheduled, sparse attention must diverge from dense"
     );
 }
+
+/// GLM-5.2's nextn block ships eh_proj/enorm/hnorm/shared_head_norm but no
+/// nextn.token_embd and no nextn.shared_head — it reuses the main embedding
+/// and lm_head. The loader used to treat that as an incomplete block and
+/// return no MTP head at all, so GLM got no speculative decoding. It must
+/// load by sharing the model's own tensors.
+#[test]
+fn glm_partial_nextn_block_loads_mtp_head_by_sharing() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+    let model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    assert!(
+        model.has_mtp(),
+        "a partial nextn block must load an MTP head by sharing the main \
+         token_embd/lm_head, not be discarded as incomplete"
+    );
+}
