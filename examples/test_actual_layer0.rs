@@ -260,7 +260,7 @@ fn main() {
     );
     println!(
         "First 5: {:?}",
-        &manual_last[..5]
+        manual_last[..5]
             .iter()
             .map(|x| format!("{:.4}", x))
             .collect::<Vec<_>>()

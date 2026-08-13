@@ -202,7 +202,28 @@ impl ModelLoader {
         } else {
             0
         };
-        let num_layers = block_count - nextn_predict_layers;
+        // Both operands are independently-read metadata, so a malformed file
+        // can invert them. Unchecked, that panics in debug and yields a
+        // near-`usize::MAX` layer count in release; every other value here
+        // surfaces bad metadata as an error, so this does too.
+        let num_layers = block_count
+            .checked_sub(nextn_predict_layers)
+            .ok_or_else(|| ModelError::InvalidMetadata {
+                key: format!("{}.nextn_predict_layers", arch),
+                message: format!(
+                    "nextn_predict_layers ({nextn_predict_layers}) exceeds block_count \
+                     ({block_count})"
+                ),
+            })?;
+        if num_layers == 0 {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{}.block_count", arch),
+                message: format!(
+                    "model has no transformer layers (block_count {block_count} minus \
+                     nextn_predict_layers {nextn_predict_layers})"
+                ),
+            });
+        }
 
         // Mamba/Mamba2 have no attention heads; use SSM params or defaults
         let (num_heads, num_kv_heads, head_dim) =
@@ -543,15 +564,16 @@ impl ModelLoader {
             } else {
                 expert_weights_norm_raw.unwrap_or(!matches!(architecture, Architecture::Qwen2Moe))
             },
-            // TODO: mlp_only_layers / decoder_sparse_step are not yet read
-            // from GGUF metadata — HF's `to_model_config` (hf_config.rs)
-            // reads them from config.json for the same architectures, but
-            // the equivalent GGUF metadata key names for these (if any
-            // llama.cpp-style converter even emits them) haven't been
-            // pinned by inspection. Every non-MLA MoE GGUF layer is
-            // unconditionally MoE until this is filled in — do NOT invent
-            // key names without inspecting a real GGUF file first (clean
-            // room policy).
+            // Limitation, by design: `mlp_only_layers` and
+            // `decoder_sparse_step` are not read from GGUF metadata. HF's
+            // `to_model_config` (hf_config.rs) reads both from config.json for
+            // the same architectures, but no GGUF metadata key names for them
+            // have been pinned by inspection of a real file — the clean-room
+            // policy forbids inventing key names from a converter's source, so
+            // the defaults below (every non-MLA MoE layer is unconditionally
+            // MoE, no sparse stride) stand for GGUF-loaded models until a real
+            // GGUF that carries these fields is inspected. SafeTensors-loaded
+            // models of the same architectures get the real values.
             mlp_only_layers: Vec::new(),
             decoder_sparse_step: 1,
             key_length,
@@ -767,6 +789,20 @@ impl ModelLoader {
             let index_head_dim =
                 get_u32(&format!("{}.attention.indexer.key_length", arch))? as usize;
             let index_topk = get_u32(&format!("{}.attention.indexer.top_k", arch))? as usize;
+
+            // top-k 0 selects no positions at all, which makes every MLA
+            // attention output exactly zero (empty selection => kv_len 0 =>
+            // denom 0.0) and produces garbage logits with no error. The CLI
+            // rejects `--dsa-topk 0` for the same reason; a model file must
+            // not be able to smuggle the same value in behind that guard.
+            if index_topk == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{}.attention.indexer.top_k", arch),
+                    message: "indexer top-k must be at least 1 (top-k 0 would select no \
+                              positions at all, zeroing every attention output)"
+                        .into(),
+                });
+            }
 
             // The real GGUF carries a complete indexer weight set
             // (`blk.N.indexer.*`) for every transformer layer and no
@@ -2884,13 +2920,15 @@ mod tests {
             Tensor::zeros(vec![num_heads * head_dim, hidden], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.num_heads = num_heads;
-        config.num_kv_heads = kv_heads;
-        config.head_dim = head_dim;
-        config.key_length = head_dim;
-        config.value_length = head_dim;
-        config.hidden_size = hidden;
+        let config = ModelConfig {
+            num_heads,
+            num_kv_heads: kv_heads,
+            head_dim,
+            key_length: head_dim,
+            value_length: head_dim,
+            hidden_size: hidden,
+            ..Default::default()
+        };
 
         let source = MockSource {
             tensors,
@@ -2947,21 +2985,23 @@ mod tests {
             Tensor::zeros(vec![expert_ffn_dim, hidden], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 1,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 1.0,
-            scoring_func: ScoringFunc::Softmax,
-            topk_method: TopkMethod::Greedy,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 1,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 1.0,
+                scoring_func: ScoringFunc::Softmax,
+                topk_method: TopkMethod::Greedy,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {
@@ -3017,21 +3057,23 @@ mod tests {
             Tensor::zeros(vec![num_experts], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 1,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 2.826,
-            scoring_func: ScoringFunc::Sigmoid,
-            topk_method: TopkMethod::NoauxTc,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 1,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 2.826,
+                scoring_func: ScoringFunc::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {
@@ -3075,21 +3117,23 @@ mod tests {
         );
         // Deliberately no ffn_expert_bias tensor, and no shared expert tensors either.
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 0,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 2.826,
-            scoring_func: ScoringFunc::Sigmoid,
-            topk_method: TopkMethod::NoauxTc,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 0,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 2.826,
+                scoring_func: ScoringFunc::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {

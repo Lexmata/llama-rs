@@ -54,25 +54,25 @@ enum Commands {
         #[arg(short, long)]
         prompt: Option<String>,
 
-        /// Number of tokens to generate
-        #[arg(short, long, default_value = "128")]
-        n_predict: usize,
+        /// Number of tokens to generate [default: from config, else 512]
+        #[arg(short, long)]
+        n_predict: Option<usize>,
 
-        /// Temperature for sampling (0.0 = greedy)
-        #[arg(short, long, default_value = "0.8")]
-        temperature: f32,
+        /// Temperature for sampling (0.0 = greedy) [default: from config, else 0.7]
+        #[arg(short, long)]
+        temperature: Option<f32>,
 
-        /// Top-K sampling (0 = disabled)
-        #[arg(long, default_value = "40")]
-        top_k: usize,
+        /// Top-K sampling (0 = disabled) [default: from config, else 40]
+        #[arg(long)]
+        top_k: Option<usize>,
 
-        /// Top-P (nucleus) sampling
-        #[arg(long, default_value = "0.95")]
-        top_p: f32,
+        /// Top-P (nucleus) sampling [default: from config, else 0.95]
+        #[arg(long)]
+        top_p: Option<f32>,
 
-        /// Repetition penalty
-        #[arg(long, default_value = "1.1")]
-        repeat_penalty: f32,
+        /// Repetition penalty [default: from config, else 1.1]
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
 
         /// Random seed (optional)
         #[arg(long)]
@@ -99,7 +99,9 @@ enum Commands {
         dsa: DsaToggle,
 
         /// Override DSA's top-k selection size (default: from the model's
-        /// own metadata). Ignored when `--dsa off`.
+        /// own metadata). Must be at least 1 — `0` is rejected, since it
+        /// would select no positions at all; use `--dsa off` to disable DSA.
+        /// Ignored when `--dsa off`.
         #[arg(long, value_name = "N")]
         dsa_topk: Option<usize>,
 
@@ -194,25 +196,25 @@ enum Commands {
         #[arg(long)]
         system: Option<String>,
 
-        /// Maximum tokens to generate per response
-        #[arg(short, long, default_value = "512")]
-        n_predict: usize,
+        /// Maximum tokens to generate per response [default: from config, else 512]
+        #[arg(short, long)]
+        n_predict: Option<usize>,
 
-        /// Temperature for sampling
-        #[arg(short, long, default_value = "0.7")]
-        temperature: f32,
+        /// Temperature for sampling [default: from config, else 0.7]
+        #[arg(short, long)]
+        temperature: Option<f32>,
 
-        /// Top-K sampling
-        #[arg(long, default_value = "40")]
-        top_k: usize,
+        /// Top-K sampling [default: from config, else 40]
+        #[arg(long)]
+        top_k: Option<usize>,
 
-        /// Top-P (nucleus) sampling
-        #[arg(long, default_value = "0.9")]
-        top_p: f32,
+        /// Top-P (nucleus) sampling [default: from config, else 0.9]
+        #[arg(long)]
+        top_p: Option<f32>,
 
-        /// Repetition penalty
-        #[arg(long, default_value = "1.1")]
-        repeat_penalty: f32,
+        /// Repetition penalty [default: from config, else 1.1]
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
 
         /// Random seed (optional)
         #[arg(long)]
@@ -290,17 +292,17 @@ enum Commands {
         /// Path to the GGUF model file
         model: String,
 
-        /// Number of prompt tokens to process
-        #[arg(short = 'p', long, default_value = "512")]
-        n_prompt: usize,
+        /// Number of prompt tokens to process [default: from config, else 512]
+        #[arg(short = 'p', long)]
+        n_prompt: Option<usize>,
 
-        /// Number of tokens to generate
-        #[arg(short = 'n', long, default_value = "128")]
-        n_gen: usize,
+        /// Number of tokens to generate [default: from config, else 128]
+        #[arg(short = 'n', long)]
+        n_gen: Option<usize>,
 
-        /// Number of repetitions for averaging
-        #[arg(short, long, default_value = "3")]
-        repetitions: usize,
+        /// Number of repetitions for averaging [default: from config, else 3]
+        #[arg(short, long)]
+        repetitions: Option<usize>,
 
         /// Number of threads to use
         #[arg(long)]
@@ -788,11 +790,11 @@ fn main() {
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
-            config.max_tokens = cli_or_config(n_predict, 128, config.max_tokens);
-            config.temperature = cli_or_config_f32(temperature, 0.8, config.temperature);
-            config.top_k = cli_or_config(top_k, 40, config.top_k);
-            config.top_p = cli_or_config_f32(top_p, 0.95, config.top_p);
-            config.repeat_penalty = cli_or_config_f32(repeat_penalty, 1.1, config.repeat_penalty);
+            config.max_tokens = n_predict.unwrap_or(config.max_tokens);
+            config.temperature = temperature.unwrap_or(config.temperature);
+            config.top_k = top_k.unwrap_or(config.top_k);
+            config.top_p = top_p.unwrap_or(config.top_p);
+            config.repeat_penalty = repeat_penalty.unwrap_or(config.repeat_penalty);
             config.seed = seed.or(config.seed);
             config.use_gpu = gpu || config.use_gpu;
             config.tokenizer_path = tokenizer;
@@ -891,9 +893,9 @@ fn main() {
                     if let Err(e) = run_remote_chat(
                         &url,
                         system_prompt.as_deref(),
-                        cli_or_config(n_predict, 512, cfg.chat.max_tokens.unwrap_or(512)),
-                        cli_or_config_f32(temperature, 0.7, cfg.chat.temperature.unwrap_or(0.7)),
-                        cli_or_config_f32(top_p, 0.9, cfg.chat.top_p.unwrap_or(0.9)),
+                        n_predict.or(cfg.chat.max_tokens).unwrap_or(512),
+                        temperature.or(cfg.chat.temperature).unwrap_or(0.7),
+                        top_p.or(cfg.chat.top_p).unwrap_or(0.9),
                         api_key.as_deref(),
                     ) {
                         eprintln!("Error: {}", e);
@@ -918,12 +920,11 @@ fn main() {
                     })
                 });
                 let mut config = cfg.to_chat_engine_config(Some(&model));
-                config.max_tokens = cli_or_config(n_predict, 512, config.max_tokens);
-                config.temperature = cli_or_config_f32(temperature, 0.7, config.temperature);
-                config.top_k = cli_or_config(top_k, 40, config.top_k);
-                config.top_p = cli_or_config_f32(top_p, 0.9, config.top_p);
-                config.repeat_penalty =
-                    cli_or_config_f32(repeat_penalty, 1.1, config.repeat_penalty);
+                config.max_tokens = n_predict.unwrap_or(config.max_tokens);
+                config.temperature = temperature.unwrap_or(config.temperature);
+                config.top_k = top_k.unwrap_or(config.top_k);
+                config.top_p = top_p.unwrap_or(config.top_p);
+                config.repeat_penalty = repeat_penalty.unwrap_or(config.repeat_penalty);
                 config.seed = seed.or(config.seed);
                 config.use_gpu = gpu || config.use_gpu;
                 config.tokenizer_path = tokenizer;
@@ -1038,9 +1039,9 @@ fn main() {
         } => {
             if let Err(e) = run_benchmark(
                 &resolve_model_path(&model, &cfg),
-                cli_or_config(n_prompt, 512, cfg.bench.n_prompt),
-                cli_or_config(n_gen, 128, cfg.bench.n_gen),
-                cli_or_config(repetitions, 3, cfg.bench.repetitions),
+                n_prompt.unwrap_or(cfg.bench.n_prompt),
+                n_gen.unwrap_or(cfg.bench.n_gen),
+                repetitions.unwrap_or(cfg.bench.repetitions),
                 threads.or(cfg.bench.threads),
             ) {
                 eprintln!("Error: {}", e);
@@ -1223,24 +1224,12 @@ fn generate_manpages(output_dir: &str) -> Result<(), Box<dyn std::error::Error>>
 // Config merge helpers
 // ============================================================================
 
-/// If the CLI value equals clap's default, prefer the config file value.
-/// Otherwise the user explicitly passed it, so use the CLI value.
-fn cli_or_config<T: PartialEq>(cli_val: T, clap_default: T, config_val: T) -> T {
-    if cli_val == clap_default {
-        config_val
-    } else {
-        cli_val
-    }
-}
-
-/// Float variant (uses approximate equality for f32 defaults).
-fn cli_or_config_f32(cli_val: f32, clap_default: f32, config_val: f32) -> f32 {
-    if (cli_val - clap_default).abs() < f32::EPSILON {
-        config_val
-    } else {
-        cli_val
-    }
-}
+// Precedence is `Option::unwrap_or`/`or` at each use site: the flags carry no
+// clap `default_value`, so `Some` means the user actually typed it and always
+// wins, per `config.rs`'s documented "CLI arguments (always win)". The
+// previous helpers compared the parsed value against clap's default and
+// treated a match as "not passed", so `--top-k 40` (or any flag explicitly
+// set to its own default) silently lost to the config file.
 
 /// Resolve the model path: CLI positional arg wins, then config file, then empty.
 fn resolve_model_path(cli_model: &str, cfg: &Config) -> String {

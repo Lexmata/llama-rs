@@ -673,13 +673,18 @@ pub enum IndexerType {
 }
 
 /// DeepSeek Sparse Attention (DSA) "lightning indexer" configuration
-/// (GLM-5.2). Parsed but unused until the DSA forward path is wired up.
+/// (GLM-5.2).
 ///
-/// Every transformer layer computes and applies its own lightning indexer —
-/// confirmed by inspecting a real GLM-5.2 GGUF, where every `blk.N.indexer.*`
-/// tensor set is present for every layer `N` and no `indexer_types` /
-/// `topk_freq` / `skip_offset` sharing-schedule metadata exists. There is no
-/// full/shared indexer-sharing schedule in the GGUF representation.
+/// On the GGUF path every transformer layer computes and applies its own
+/// lightning indexer — confirmed by inspecting a real GLM-5.2 GGUF, where
+/// every `blk.N.indexer.*` tensor set is present for every layer `N` and no
+/// `indexer_types` / `topk_freq` / `skip_offset` sharing-schedule metadata
+/// exists. There is no full/shared indexer-sharing schedule in the GGUF
+/// representation, so the loader pins `freq: 1, offset: 0`.
+///
+/// An HF `config.json` DOES declare a schedule, and it is honored — see
+/// [`DsaConfig::layer_is_scheduled`]. The two formats therefore select
+/// different layers for the same model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DsaConfig {
     /// Number of indexer attention heads.
@@ -688,11 +693,21 @@ pub struct DsaConfig {
     pub index_head_dim: usize,
     /// Number of tokens selected by the indexer's top-k.
     pub index_topk: usize,
-    /// Frequency (in layers) at which top-k indexing is applied.
+    /// Indexing frequency in layers, as declared by an HF `config.json`;
+    /// `1` for GGUF-loaded models, which carry no such key. Read by the
+    /// forward path via [`DsaConfig::layer_is_scheduled`] on both the CPU
+    /// and CUDA backends.
     pub index_topk_freq: usize,
-    /// Number of leading layers to skip before top-k indexing kicks in.
+    /// Leading layers that stay dense before top-k indexing begins, as
+    /// declared by an HF `config.json`; `0` for GGUF-loaded models, which
+    /// carry no such key. Read by the forward path via
+    /// [`DsaConfig::layer_is_scheduled`] on both the CPU and CUDA backends.
     pub index_skip_topk_offset: usize,
-    /// Whether the indexer's RoPE uses interleaved (GPT-NeoX style) layout.
+    /// Advisory-only declaration of whether the indexer's RoPE uses an
+    /// interleaved (GPT-NeoX style) layout. The forward path MUST NOT read
+    /// this field: both the CPU and CUDA indexer RoPE implementations are
+    /// unconditionally interleaved (see `apply_partial_rope` and the
+    /// `dsa_rope` kernel).
     pub rope_interleave: bool,
     /// Advisory-only per-layer indexer variant (`Full` vs `Shared`), sourced
     /// from an HF `config.json`'s explicit `indexer_types` array when
@@ -701,6 +716,33 @@ pub struct DsaConfig {
     /// models). The forward path MUST NOT read this field: every layer
     /// computes and applies its own indexer regardless of this value.
     pub layer_types: Option<Vec<IndexerType>>,
+}
+
+impl DsaConfig {
+    /// Whether `layer_idx` runs the lightning indexer under this config's
+    /// declared schedule: the first `index_skip_topk_offset` layers stay
+    /// dense, then every `index_topk_freq`-th layer indexes.
+    ///
+    /// An HF `config.json` for GLM-5.2 supplies `index_topk_freq: 4` and
+    /// `index_skip_topk_offset: 1`, so honoring it is what matches the
+    /// reference model on the SafeTensors path. A GGUF carries no schedule
+    /// keys and the loader pins `freq: 1, offset: 0`, making this a no-op
+    /// there — every layer indexes, as the GGUF's own per-layer
+    /// `blk.N.indexer.*` weight sets imply. The two formats therefore
+    /// diverge for the same model; that follows from taking each format's
+    /// own declaration at face value rather than overriding one with the
+    /// other.
+    ///
+    /// Both the CPU and the fused CUDA path route through here, so a
+    /// non-scheduled layer takes the plain dense path on both.
+    pub fn layer_is_scheduled(&self, layer_idx: usize) -> bool {
+        // `freq` is clamped to >= 1 at both load paths, but `DsaConfig` is
+        // public and constructible by library users — a literal 0 would
+        // divide by zero here.
+        let freq = self.index_topk_freq.max(1);
+        layer_idx >= self.index_skip_topk_offset
+            && (layer_idx - self.index_skip_topk_offset).is_multiple_of(freq)
+    }
 }
 
 /// Activation function types
@@ -918,5 +960,63 @@ mod tests {
     #[test]
     fn hunyuan_ntk_alpha_rescale_is_noop_at_alpha_one() {
         assert_eq!(hunyuan_ntk_alpha_freq_base(10000.0, 1.0, 128), 10000.0);
+    }
+
+    fn dsa_cfg(freq: usize, skip: usize) -> DsaConfig {
+        DsaConfig {
+            index_n_heads: 4,
+            index_head_dim: 16,
+            index_topk: 8,
+            index_topk_freq: freq,
+            index_skip_topk_offset: skip,
+            rope_interleave: true,
+            layer_types: None,
+        }
+    }
+
+    /// GGUF's pinning (`freq: 1, offset: 0`) must select every layer — the
+    /// schedule gate has to stay a no-op on that path.
+    #[test]
+    fn dsa_schedule_freq_one_offset_zero_selects_every_layer() {
+        let cfg = dsa_cfg(1, 0);
+        assert!((0..16).all(|i| cfg.layer_is_scheduled(i)));
+    }
+
+    /// GLM-5.2's HF config (`freq: 4, offset: 1`): layers 1, 5, 9, ... index;
+    /// layer 0 is skipped by the offset and 2/3/4 by the frequency.
+    #[test]
+    fn dsa_schedule_honors_frequency_and_offset() {
+        let cfg = dsa_cfg(4, 1);
+        let selected: Vec<usize> = (0..14).filter(|&i| cfg.layer_is_scheduled(i)).collect();
+        assert_eq!(selected, vec![1, 5, 9, 13]);
+    }
+
+    /// The offset is a floor, not a modulus phase — layers below it are never
+    /// selected regardless of how the frequency divides them.
+    #[test]
+    fn dsa_schedule_skips_every_layer_below_the_offset() {
+        let cfg = dsa_cfg(2, 5);
+        assert!((0..5).all(|i| !cfg.layer_is_scheduled(i)));
+        assert!(cfg.layer_is_scheduled(5));
+    }
+
+    /// A frequency past the layer count still selects the FIRST eligible
+    /// layer — `(idx - offset) % freq == 0` holds there for every `freq`.
+    /// Emptying the schedule entirely takes an offset past the layer count,
+    /// not a large frequency.
+    #[test]
+    fn dsa_schedule_large_frequency_selects_only_the_first_eligible_layer() {
+        let cfg = dsa_cfg(1000, 0);
+        assert!((1..64).all(|i| !cfg.layer_is_scheduled(i)));
+        // Layer 0 is still selected: it is the first scheduled layer.
+        assert!(cfg.layer_is_scheduled(0));
+    }
+
+    /// `DsaConfig` is public, so a library user can construct `freq: 0`.
+    /// That must clamp rather than divide by zero.
+    #[test]
+    fn dsa_schedule_frequency_zero_clamps_instead_of_dividing_by_zero() {
+        let cfg = dsa_cfg(0, 0);
+        assert!((0..8).all(|i| cfg.layer_is_scheduled(i)));
     }
 }

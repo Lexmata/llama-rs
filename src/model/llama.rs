@@ -27,10 +27,12 @@ use super::{Architecture, InferenceContext, Model};
 /// stays dormant for single-token decode / resident models. A single relaxed
 /// atomic add per streamed layer during an already-expensive union-fetch is
 /// negligible. Test-only: defined (and incremented) only under
-/// `cfg(any(test, debug_assertions))`, so release builds carry no dead
-/// public symbol.
+/// `cfg(any(test, debug_assertions, feature = "diagnostics"))`, so a default
+/// release build carries no dead public symbol. The `diagnostics` feature is
+/// the escape hatch that lets a release-profile CI job run the test oracles
+/// that assert on this counter (see `tests/streaming_prefetch_wiring.rs`).
 #[doc(hidden)]
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -45,10 +47,12 @@ pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
 /// asserting on background-thread timing. Best-effort/advisory: a single
 /// relaxed atomic add per streamed layer, gated to test/debug builds.
 /// Test-only: defined (and incremented) only under
-/// `cfg(any(test, debug_assertions))`, so release builds carry no dead
-/// public symbol.
+/// `cfg(any(test, debug_assertions, feature = "diagnostics"))`, so a default
+/// release build carries no dead public symbol. The `diagnostics` feature is
+/// the escape hatch that lets a release-profile CI job run the test oracles
+/// that assert on this counter (see `tests/streaming_prefetch_wiring.rs`).
 #[doc(hidden)]
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub static PREFETCH_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -572,7 +576,7 @@ impl LlamaModel {
                 // byte-identical to per-token `forward` (Task 6). `qualifies_for_batched_prefill`
                 // is false for recurrent (Identity-FFN) and parallel-residual
                 // layers, so those never reach here.
-                #[cfg(any(test, debug_assertions))]
+                #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
                 BATCHED_PREFILL_LAYER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                 let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
@@ -636,7 +640,7 @@ impl LlamaModel {
                         for c in chunks.iter().skip(1) {
                             store.prefetch(sl_idx, c, Priority::Demand);
                         }
-                        #[cfg(any(test, debug_assertions))]
+                        #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
                         PREFETCH_INVOCATION_COUNT
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -710,7 +714,7 @@ impl LlamaModel {
                 let refs: Vec<&Tensor> = hiddens.iter().collect();
                 if let Ok(predicted) = self.layers[next].peek_routed_union(&refs, backend) {
                     store.prefetch(sl_idx, &predicted, Priority::Speculative);
-                    #[cfg(any(test, debug_assertions))]
+                    #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
                     PREFETCH_INVOCATION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }

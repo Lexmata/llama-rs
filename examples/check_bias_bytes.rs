@@ -99,7 +99,7 @@ fn main() {
             // Print first 10
             println!(
                 "First 10: {:?}",
-                &k_floats[..10.min(k_floats.len())]
+                k_floats[..10.min(k_floats.len())]
                     .iter()
                     .map(|x| format!("{:.4}", x))
                     .collect::<Vec<_>>()

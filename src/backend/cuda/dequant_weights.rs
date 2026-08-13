@@ -372,6 +372,20 @@ pub fn upload_deepseek_weights(
         up_linear(&mut up, &mla.kv_b_proj)?;
         up_linear(&mut up, &mla.o_proj)?;
 
+        // DSA lightning indexer (GLM-5.2 only; `None` on every plain
+        // DeepSeek/Kimi layer, so this block is inert there). The fused
+        // forward resolves these by GGUF name, exactly like the MLA weights.
+        if let Some(dsa) = &layer.dsa {
+            up_linear(&mut up, &dsa.attn_q_b)?;
+            up_linear(&mut up, &dsa.attn_k)?;
+            up(&dsa.k_norm.weight)?;
+            // The bias is what makes `norm_gpu` pick the LayerNorm kernel
+            // rather than RMSNorm for `k_norm` — the indexer's key norm is a
+            // true LayerNorm (mean/var + scale/shift).
+            up(&dsa.k_norm.bias)?;
+            up_linear(&mut up, &dsa.proj)?;
+        }
+
         match &layer.ffn {
             crate::model::deepseek::DeepSeekFfn::Dense(ffn) => {
                 up_linear(&mut up, &ffn.w_gate)?;

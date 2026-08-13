@@ -220,14 +220,14 @@ fn main() {
     println!("\n  RoPE first 10 values:");
     println!(
         "  Manual: {:?}",
-        &manual_rope_out[..10]
+        manual_rope_out[..10]
             .iter()
             .map(|x| format!("{:.4}", x))
             .collect::<Vec<_>>()
     );
     println!(
         "  Backend: {:?}",
-        &backend_rope_head0[..10]
+        backend_rope_head0[..10]
             .iter()
             .map(|x| format!("{:.4}", x))
             .collect::<Vec<_>>()

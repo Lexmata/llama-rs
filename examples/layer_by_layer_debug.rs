@@ -353,7 +353,7 @@ fn main() {
                     h_min,
                     h_max,
                     h_mean,
-                    &h[..5]
+                    h[..5]
                         .iter()
                         .map(|x| (*x * 10000.0).round() / 10000.0)
                         .collect::<Vec<_>>()
@@ -382,7 +382,7 @@ fn main() {
     );
     println!(
         "First 10: {:?}",
-        &normed_final[..10]
+        normed_final[..10]
             .iter()
             .map(|x| (*x * 10000.0).round() / 10000.0)
             .collect::<Vec<_>>()

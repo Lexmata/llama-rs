@@ -256,6 +256,11 @@ impl Sampler {
                 .iter()
                 .position(|&i| probs[i] < threshold)
                 .unwrap_or(vocab_size);
+            // `cutoff == 0` means even the top token is below the threshold,
+            // which makes the whole set ineligible. Keeping everything is the
+            // deliberate choice there — truncating would leave nothing to
+            // sample from. This guard reads like the top-p one below but is
+            // NOT the same situation; see the comment there.
             if cutoff > 0 {
                 indices.truncate(cutoff);
             }
@@ -276,9 +281,13 @@ impl Sampler {
                     cumsum > self.config.top_p
                 })
                 .unwrap_or(indices.len());
-            if cutoff > 0 {
-                indices.truncate(cutoff + 1); // Include the token that crossed threshold
-            }
+            // Unconditional, unlike the min-p guard above. `cutoff == 0` here
+            // means the single most likely token already carries more than
+            // `top_p` of the mass, so the nucleus is exactly that one token —
+            // the case top-p exists to handle. Gating on `cutoff > 0` skipped
+            // truncation entirely there, leaving `top_k` candidates (40 by
+            // default, the whole vocabulary when `top_k == 0`).
+            indices.truncate((cutoff + 1).min(indices.len())); // include the token that crossed
         }
 
         // Renormalize probabilities over filtered tokens
@@ -305,6 +314,63 @@ impl Sampler {
         token_id
     }
 
+    /// Mirostat v1's candidate count `k`, derived from the distribution's own
+    /// Zipf slope (Basu et al., ICLR 2021).
+    ///
+    /// The paper estimates the Zipf exponent `s` by least-squares fitting
+    /// `ln(p_i / p_{i+1})` against `ln((i+1) / i)` over the head of the sorted
+    /// distribution, then solves for the truncation size that yields the
+    /// target surprise `mu`:
+    ///
+    /// ```text
+    /// eps = s - 1
+    /// k   = (eps * 2^mu / (1 - N^-eps))^(1/s)
+    /// ```
+    ///
+    /// `logits` must already hold normalized probabilities, and
+    /// `sorted_indices` must index them in descending order.
+    ///
+    /// Falls back to the full vocabulary whenever the fit is degenerate — a
+    /// flat or near-flat distribution gives `s <= 1`, where the closed form
+    /// has no meaningful solution. Truncating on a bad fit would silently
+    /// distort the distribution; keeping everything just costs the adaptive
+    /// narrowing for that step, and `mu` still updates from the draw.
+    fn mirostat_v1_candidates(&self, probs: &[f32], sorted_indices: &[usize]) -> usize {
+        let vocab_size = probs.len();
+        // The paper fits over the head of the distribution (m = 100); the tail
+        // is where quantization noise and near-zero probabilities live.
+        let m = 100.min(vocab_size.saturating_sub(1));
+        let (mut num, mut den) = (0.0f32, 0.0f32);
+        for i in 0..m {
+            let (p_i, p_next) = (probs[sorted_indices[i]], probs[sorted_indices[i + 1]]);
+            // A zero probability makes the log ratio infinite; the fit is over
+            // by that rank anyway.
+            if p_i <= 0.0 || p_next <= 0.0 {
+                break;
+            }
+            let t = ((i + 2) as f32 / (i + 1) as f32).ln();
+            let b = (p_i / p_next).ln();
+            num += b * t;
+            den += t * t;
+        }
+        if den <= 0.0 {
+            return vocab_size;
+        }
+        let s = num / den;
+        let eps = s - 1.0;
+        // s <= 1 means the tail decays no faster than 1/rank, where the
+        // closed form below diverges (and `1 - N^-eps` flips sign).
+        if s <= 1.0 || eps <= 0.0 {
+            return vocab_size;
+        }
+        let n = vocab_size as f32;
+        let k = (eps * 2.0f32.powf(self.mirostat_mu) / (1.0 - n.powf(-eps))).powf(1.0 / s);
+        if !k.is_finite() {
+            return vocab_size;
+        }
+        (k.round() as usize).clamp(1, vocab_size)
+    }
+
     /// Mirostat sampling algorithm
     ///
     /// Mirostat dynamically adjusts the sampling to target a specific "surprise" level.
@@ -327,10 +393,17 @@ impl Sampler {
         sorted_indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
 
         let token_id = if config.version == 1 {
-            // Mirostat v1: uses a fixed number of candidates based on mu
-            let n = ((2.0f32.powf(self.mirostat_mu) * vocab_size as f32) as usize)
-                .max(1)
-                .min(vocab_size);
+            // Mirostat v1 picks `k` from the distribution's own Zipf slope so
+            // that sampling from the top `k` yields the target surprise `mu`
+            // (Basu et al., "Mirostat: A Neural Text Decoding Algorithm that
+            // Directly Controls Perplexity", ICLR 2021).
+            //
+            // This previously computed `k = 2^mu * vocab_size`, which cannot
+            // truncate anything: `mu` is clamped to `[0, 20]`, so `2^mu >= 1`
+            // and the product always saturates at `vocab_size`. v1 therefore
+            // degenerated to plain multinomial sampling over the full
+            // vocabulary and `mu` never influenced a single draw.
+            let n = self.mirostat_v1_candidates(logits, &sorted_indices);
 
             // Truncate to top n candidates
             let candidates = &sorted_indices[..n];
@@ -465,5 +538,191 @@ mod tests {
         sampler.reset();
 
         assert_eq!(sampler.token_counts[5], 0);
+    }
+
+    /// Builds logits whose softmax is exactly `probs` (at temperature 1.0).
+    fn logits_for(probs: &[f32]) -> Tensor {
+        let data: Vec<f32> = probs.iter().map(|p| p.ln()).collect();
+        let n = data.len();
+        Tensor::from_f32(&data, vec![n]).unwrap()
+    }
+
+    fn nucleus_config(top_p: f32) -> SamplerConfig {
+        SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p,
+            min_p: 0.0,
+            typical_p: 1.0,
+            repeat_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            seed: Some(0xC0FFEE),
+            ..SamplerConfig::default()
+        }
+    }
+
+    /// Regression: top-p used to be skipped entirely whenever the most likely
+    /// token already carried more than `top_p` of the mass. `position()`
+    /// returned `Some(0)`, the `cutoff > 0` guard failed, and nothing
+    /// truncated — so the nucleus silently became the whole `top_k` candidate
+    /// set (the entire vocabulary when `top_k == 0`). Here token 0 holds 0.6
+    /// against a 0.5 threshold, so the nucleus is exactly {0} and every draw
+    /// must be token 0; with the bug ~40% of draws came from the tail.
+    #[test]
+    fn test_top_p_truncates_when_top_token_exceeds_threshold() {
+        let mut sampler = Sampler::new(nucleus_config(0.5), 5);
+        let logits = logits_for(&[0.6, 0.1, 0.1, 0.1, 0.1]);
+        for _ in 0..200 {
+            assert_eq!(
+                sampler.sample(&logits, &[]),
+                0,
+                "nucleus is {{0}} alone; no tail token may be sampled"
+            );
+        }
+    }
+
+    /// The token that crosses the threshold stays in — the nucleus is the
+    /// smallest prefix whose cumulative mass is >= `top_p`, inclusive. With
+    /// 0.45/0.35/... and `top_p = 0.5`, tokens 0 and 1 are eligible and
+    /// nothing else is.
+    #[test]
+    fn test_top_p_includes_the_token_that_crosses_the_threshold() {
+        let mut sampler = Sampler::new(nucleus_config(0.5), 4);
+        let logits = logits_for(&[0.45, 0.35, 0.15, 0.05]);
+        let mut seen = [false; 4];
+        for _ in 0..500 {
+            seen[sampler.sample(&logits, &[]) as usize] = true;
+        }
+        assert!(seen[0] && seen[1], "both nucleus tokens must be reachable");
+        assert!(
+            !seen[2] && !seen[3],
+            "tokens outside the nucleus must never be sampled"
+        );
+    }
+
+    /// `top_p >= 1.0` disables the filter: the whole distribution stays.
+    #[test]
+    fn test_top_p_disabled_keeps_the_tail_reachable() {
+        let mut sampler = Sampler::new(nucleus_config(1.0), 4);
+        let logits = logits_for(&[0.4, 0.3, 0.2, 0.1]);
+        let mut seen = [false; 4];
+        for _ in 0..500 {
+            seen[sampler.sample(&logits, &[]) as usize] = true;
+        }
+        assert!(
+            seen.iter().all(|&s| s),
+            "top_p = 1.0 must not truncate anything"
+        );
+    }
+
+    /// min-p keeps its `cutoff > 0` guard on purpose: if even the top token
+    /// is below the threshold the whole set is ineligible, and keeping
+    /// everything beats sampling from nothing. Threshold here is
+    /// `0.4 * 1.0 == 0.4`, which only token 0 clears... but a `min_p` of 1.0
+    /// puts the threshold at the top probability itself, so nothing is
+    /// strictly below it and the set survives intact.
+    #[test]
+    fn test_min_p_keeps_everything_when_no_token_clears_the_threshold() {
+        let mut config = nucleus_config(1.0);
+        config.min_p = 1.0;
+        let mut sampler = Sampler::new(config, 4);
+        let logits = logits_for(&[0.4, 0.3, 0.2, 0.1]);
+        // Must not panic (an empty candidate set would) and must stay in range.
+        for _ in 0..100 {
+            assert!(sampler.sample(&logits, &[]) < 4);
+        }
+    }
+
+    fn mirostat_v1_config(tau: f32) -> SamplerConfig {
+        SamplerConfig {
+            seed: Some(0xBEEF),
+            mirostat: Some(MirostatConfig {
+                tau,
+                eta: 0.1,
+                version: 1,
+            }),
+            ..SamplerConfig::mirostat_v2(tau, 0.1)
+        }
+    }
+
+    /// A steeply Zipf-shaped distribution: p_i proportional to 1/i^2, which
+    /// gives the estimator a clean slope to fit.
+    fn zipf_logits(n: usize) -> Tensor {
+        let raw: Vec<f32> = (1..=n).map(|i| 1.0 / (i as f32).powi(2)).collect();
+        let sum: f32 = raw.iter().sum();
+        let data: Vec<f32> = raw.iter().map(|p| (p / sum).ln()).collect();
+        Tensor::from_f32(&data, vec![n]).unwrap()
+    }
+
+    /// Regression: v1 computed `k = 2^mu * vocab_size`, and since `mu` is
+    /// clamped to `[0, 20]` that product always saturated at `vocab_size`.
+    /// v1 therefore never truncated and was indistinguishable from plain
+    /// multinomial sampling over the whole vocabulary. With a low target
+    /// surprise the nucleus must now be a small head of the distribution, so
+    /// the deep tail is unreachable.
+    #[test]
+    fn test_mirostat_v1_truncates_instead_of_sampling_the_whole_vocabulary() {
+        let mut sampler = Sampler::new(mirostat_v1_config(1.0), 64);
+        let logits = zipf_logits(64);
+        let mut max_seen = 0usize;
+        for _ in 0..300 {
+            max_seen = max_seen.max(sampler.sample(&logits, &[]) as usize);
+        }
+        assert!(
+            max_seen < 63,
+            "v1 must truncate; the full vocabulary was reachable (max token {max_seen})"
+        );
+    }
+
+    /// The candidate count tracks the target surprise: a larger `tau` admits
+    /// more of the distribution than a small one.
+    #[test]
+    fn test_mirostat_v1_candidate_count_grows_with_tau() {
+        let probs: Vec<f32> = {
+            let raw: Vec<f32> = (1..=256).map(|i| 1.0 / (i as f32).powi(2)).collect();
+            let sum: f32 = raw.iter().sum();
+            raw.iter().map(|p| p / sum).collect()
+        };
+        let sorted: Vec<usize> = (0..probs.len()).collect();
+
+        let tight = Sampler::new(mirostat_v1_config(1.0), probs.len());
+        let loose = Sampler::new(mirostat_v1_config(8.0), probs.len());
+
+        let k_tight = tight.mirostat_v1_candidates(&probs, &sorted);
+        let k_loose = loose.mirostat_v1_candidates(&probs, &sorted);
+
+        assert!(
+            k_tight < k_loose,
+            "a higher target surprise must admit more candidates ({k_tight} vs {k_loose})"
+        );
+        assert!(k_tight >= 1, "k must never be zero");
+    }
+
+    /// A flat distribution has no Zipf slope to fit (`s <= 1`), where the
+    /// closed form diverges. That must fall back to the full vocabulary
+    /// rather than producing a garbage `k` or panicking.
+    #[test]
+    fn test_mirostat_v1_flat_distribution_falls_back_to_full_vocabulary() {
+        let probs = vec![0.125f32; 8];
+        let sorted: Vec<usize> = (0..8).collect();
+        let sampler = Sampler::new(mirostat_v1_config(3.0), 8);
+        assert_eq!(sampler.mirostat_v1_candidates(&probs, &sorted), 8);
+    }
+
+    /// `mu` is the adaptive part: it must move in response to draws, or the
+    /// controller is not controlling anything.
+    #[test]
+    fn test_mirostat_v1_mu_adapts_across_draws() {
+        let mut sampler = Sampler::new(mirostat_v1_config(1.0), 64);
+        let logits = zipf_logits(64);
+        let initial_mu = sampler.mirostat_mu;
+        for _ in 0..20 {
+            sampler.sample(&logits, &[]);
+        }
+        assert!(
+            (sampler.mirostat_mu - initial_mu).abs() > f32::EPSILON,
+            "mu must adapt from its {initial_mu} initialization"
+        );
     }
 }

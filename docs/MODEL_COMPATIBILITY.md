@@ -18,6 +18,7 @@ llama-rs currently supports models that use LLaMA-style tensor naming convention
 | DeepSeek V2 | ✅ Verified | MLA attention + MoE (softmax/greedy routing), YaRN RoPE. SafeTensors only, CPU. Verified with deepseek-v2-lite |
 | DeepSeek V3 / R1 | ✅ Verified | MLA + aux-loss-free MoE (sigmoid scoring, noaux_tc, e_score_correction_bias). SafeTensors only, CPU. Verified with Moonlight-16B-A3B (DeepseekV3ForCausalLM) |
 | Kimi K2.5 / Kimi-VL | ✅ Verified | DeepSeek-V3 text backbone under a wrapper config (`text_config` descent, `language_model.` tensor prefix); TikToken tokenizer; text-only inference (vision tower ignored). Verified end-to-end with Kimi-VL-A3B-Instruct; full K2.5 (1T params) is config-parse-validated only |
+| GLM-5.2 | ✅ Verified | DeepSeek-V3-shaped MLA + MoE with DSA (DeepSeek Sparse Attention) sparse selection over cached positions. DSA runs on both CPU and fused CUDA. GGUF and SafeTensors. Top-k selection runs on the host (shared selection code) for both backends; GPU vs CPU numeric output is close but not bit-identical. MTP not available on GPU path. Use `--dsa off` to force dense attention |
 | InternLM | 🔄 Untested | Uses LLaMA tensor names |
 | Baichuan | 🔄 Untested | Uses LLaMA tensor names |
 | Gemma2 | ❌ Not Supported | Different architecture with extra norm layers, logit softcapping |

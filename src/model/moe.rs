@@ -1338,9 +1338,7 @@ mod tests {
         // Top-2 per token i is therefore unambiguously {i+1, 0}.
         let hidden = 4usize;
         let mut router_w = vec![0f32; hidden * N_EXPERTS];
-        for d in 0..hidden {
-            router_w[0 * hidden + d] = 10.0; // expert 0: shared
-        }
+        router_w[..hidden].fill(10.0); // expert 0 (row 0): shared across tokens
         for i in 0..N_TOKENS {
             router_w[(i + 1) * hidden + i] = 100.0; // expert i+1: token-i-only
         }
@@ -1594,9 +1592,9 @@ mod tests {
         // {4,5,6} with a per-token-specific ORDER.
         let mut router_w = vec![-1.0f32; hidden * N_EXPERTS];
         // dim 0 (token A): e6=1.0 > e5=0.5 > e4=0.3  ⇒ order [6,5,4]
-        router_w[6 * hidden + 0] = 1.0;
-        router_w[5 * hidden + 0] = 0.5;
-        router_w[4 * hidden + 0] = 0.3;
+        router_w[6 * hidden] = 1.0;
+        router_w[5 * hidden] = 0.5;
+        router_w[4 * hidden] = 0.3;
         // dim 1 (token B): e4=1.0 > e5=0.5 > e6=0.3  ⇒ order [4,5,6]
         router_w[4 * hidden + 1] = 1.0;
         router_w[5 * hidden + 1] = 0.5;
@@ -1775,9 +1773,7 @@ mod tests {
         // --- (a) forward_batch == per-token forward, byte-identical ---
         // 4 one-hot tokens; router routes token i to {0 (pinned), i+2}.
         let mut router_w = vec![0f32; hidden * N_EXPERTS];
-        for d in 0..hidden {
-            router_w[0 * hidden + d] = 5.0; // expert 0: shared, pinned
-        }
+        router_w[..hidden].fill(5.0); // expert 0 (row 0): shared, pinned
         for i in 0..hidden {
             router_w[(i + 2) * hidden + i] = 10.0; // expert i+2: token-i-specific
         }

@@ -296,8 +296,27 @@ impl DeepSeekModel {
     /// loaded `DsaIndexer`); `Some(k)` sets/overrides the selection size
     /// (the `--dsa-topk` override). Has no effect on plain DeepSeek/Kimi-K2
     /// models, whose layers never carry a `DsaIndexer` to begin with.
+    /// Whether `layer_idx` runs the lightning indexer under the config's
+    /// declared schedule. See [`DsaConfig::layer_is_scheduled`] — the fused
+    /// CUDA path applies the same rule, so both backends skip the same
+    /// layers.
+    fn dsa_layer_is_scheduled(&self, layer_idx: usize) -> bool {
+        self.config
+            .dsa
+            .as_ref()
+            .is_some_and(|cfg| cfg.layer_is_scheduled(layer_idx))
+    }
+
     pub fn set_dsa_top_k(&mut self, top_k: Option<usize>) {
         self.dsa_top_k = top_k;
+    }
+
+    /// The DSA selection size in force for this model: `None` means dense
+    /// attention (either `--dsa off` or a model with no DSA config at all).
+    /// Read by the fused CUDA path, which must mirror the CPU path's
+    /// sparse/dense decision rather than silently running dense.
+    pub fn dsa_top_k(&self) -> Option<usize> {
+        self.dsa_top_k
     }
 
     /// Whether this model carries a loaded MTP head.
@@ -415,7 +434,7 @@ impl DeepSeekModel {
         // forward call below — all four coexist because they name distinct
         // fields.
         let dsa = match (&layer.dsa, self.dsa_top_k) {
-            (Some(indexer), Some(top_k)) => {
+            (Some(indexer), Some(top_k)) if self.dsa_layer_is_scheduled(layer_idx) => {
                 let key_cache = cache.dsa_key_cache[layer_idx].as_mut().ok_or_else(|| {
                     ModelError::ConfigError(format!(
                         "layer {layer_idx} has a loaded DSA indexer but no key cache was \
@@ -1273,6 +1292,26 @@ fn build_deepseek_layer(
                     // frequency and no YaRN context-extension ramp (see
                     // `dsa.rs`'s module doc).
                     let rope_dims = mla.qk_rope_head_dim;
+                    // The rotary slice is the LAST `rope_dims` of each
+                    // `index_head_dim`-wide row, at offset
+                    // `index_head_dim - rope_dims`. The two dims come from
+                    // unrelated metadata keys (`{arch}.rope.dimension_count`
+                    // vs `{arch}.attention.indexer.key_length`), so nothing
+                    // forces the relationship — and a `rope_dims` wider than
+                    // the row underflows that `usize` subtraction, panicking
+                    // in `apply_partial_rope` instead of surfacing a real
+                    // error. (The fused CUDA twin computes the same offset in
+                    // `int` and writes out of bounds; `validate_dsa_supported`
+                    // rejects it there.)
+                    if rope_dims > dsa_cfg.index_head_dim {
+                        return Err(ModelError::ConfigError(format!(
+                            "layer {layer_idx}: DSA indexer rope dimension count {rope_dims} \
+                             exceeds index_head_dim {}; the indexer's partial rope rotates \
+                             the last rope_dims of each index_head_dim-wide row, so it \
+                             cannot be wider than the row",
+                            dsa_cfg.index_head_dim
+                        )));
+                    }
                     let plain_yarn = crate::model::rope_yarn::YarnParams {
                         freq_base: config.rope_config.freq_base,
                         factor: 1.0,
@@ -1884,7 +1923,7 @@ mod tests {
         // Replacement: [4, hidden, e_inter/2] — neither axis is 2, numel is
         // unchanged (4 * hidden * (e_inter/2) == 2 * e_inter * hidden).
         assert!(
-            e_inter % 2 == 0,
+            e_inter.is_multiple_of(2),
             "test assumes an even expert_intermediate_size"
         );
         let bogus = const_tensor(vec![4, hidden, e_inter / 2], 0.02);
@@ -1898,6 +1937,93 @@ mod tests {
             msg.contains("neither axis"),
             "expected the A3 fused-count diagnostic: {msg}"
         );
+    }
+
+    /// Turns `mock_source()` into a DSA (GLM-5.2-shaped) source: a `DsaConfig`
+    /// with `index_head_dim = d_i`, plus the five `blk.N.indexer.*` tensors on
+    /// every layer. `index_n_heads` is fixed at 2 — only `d_i` matters for the
+    /// rope-width check under test.
+    fn dsa_mock_source(d_i: usize) -> MockSource {
+        let mut source = mock_source();
+        let hidden = source.config.hidden_size;
+        let h_i = 2usize;
+        source.config.dsa = Some(crate::model::config::DsaConfig {
+            index_n_heads: h_i,
+            index_head_dim: d_i,
+            index_topk: 4,
+            index_topk_freq: 1,
+            index_skip_topk_offset: 0,
+            rope_interleave: true,
+            layer_types: None,
+        });
+        // `q_lora_rank` is `None` in this config, so the indexer's query
+        // projection takes the hidden state's width; the CPU builder does not
+        // validate the indexer projection shapes at construction, and this test
+        // never runs a forward pass through them.
+        for layer in 0..source.config.num_layers {
+            let ip = format!("blk.{layer}.indexer");
+            source.tensors.insert(
+                format!("{ip}.attn_q_b.weight"),
+                const_tensor(vec![hidden, h_i * d_i], 0.01),
+            );
+            source.tensors.insert(
+                format!("{ip}.attn_k.weight"),
+                const_tensor(vec![hidden, d_i], 0.02),
+            );
+            source
+                .tensors
+                .insert(format!("{ip}.k_norm.weight"), const_tensor(vec![d_i], 1.0));
+            source
+                .tensors
+                .insert(format!("{ip}.k_norm.bias"), const_tensor(vec![d_i], 0.0));
+            source.tensors.insert(
+                format!("{ip}.proj.weight"),
+                const_tensor(vec![hidden, h_i], 0.03),
+            );
+        }
+        source
+    }
+
+    /// A2 (CPU half): the indexer's partial rope rotates the LAST `rope_dims`
+    /// of each `index_head_dim`-wide row, at offset `index_head_dim -
+    /// rope_dims`. With `rope_dims > index_head_dim` that `usize` subtraction
+    /// underflows, so `apply_partial_rope` panics (debug) or panics on the
+    /// following slice index (release) instead of surfacing an error. The two
+    /// dims come from unrelated metadata keys, so the builder must reject the
+    /// combination up front.
+    #[test]
+    fn dsa_rope_dims_wider_than_index_head_dim_is_a_config_error() {
+        let source = dsa_mock_source(1); // qk_rope_head_dim is 2 in this config
+        assert_eq!(
+            source.config.mla.qk_rope_head_dim, 2,
+            "test assumes the tiny config's rope dimension count"
+        );
+        let err = build_deepseek_model(&source).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rope dimension count") && msg.contains("index_head_dim"),
+            "expected the A2 rope-width diagnostic naming both dims: {msg}"
+        );
+        assert!(
+            matches!(err, ModelError::ConfigError(_)),
+            "must be a ConfigError, not a panic or a tensor-shape error: {err:?}"
+        );
+    }
+
+    /// The other side of the boundary: `rope_dims <= index_head_dim` builds,
+    /// including the `==` case (offset 0, whole row rotated). Pairs with the
+    /// rejection test so a `>=`/`>` slip cannot pass both.
+    #[test]
+    fn dsa_rope_dims_within_index_head_dim_builds() {
+        for d_i in [2usize, 4] {
+            let source = dsa_mock_source(d_i);
+            let model = build_deepseek_model(&source)
+                .unwrap_or_else(|e| panic!("d_i={d_i} must build: {e}"));
+            assert!(
+                model.layers().iter().all(|l| l.dsa.is_some()),
+                "d_i={d_i}: every layer must carry an indexer"
+            );
+        }
     }
 
     // -----------------------------------------------------------------
@@ -2259,5 +2385,19 @@ mod tests {
             }
             other => panic!("expected ModelError::ConfigError, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn dsa_top_k_getter_round_trips_the_runtime_override() {
+        let (mut model, _cfg) = tiny_deepseek_model();
+        assert_eq!(model.dsa_top_k(), None, "plain DeepSeek has no DSA config");
+        model.set_dsa_top_k(Some(7));
+        assert_eq!(
+            model.dsa_top_k(),
+            Some(7),
+            "the GPU path reads DSA state here"
+        );
+        model.set_dsa_top_k(None);
+        assert_eq!(model.dsa_top_k(), None, "--dsa off must be observable");
     }
 }

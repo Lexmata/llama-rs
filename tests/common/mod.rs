@@ -2,6 +2,13 @@
 //! Qwen3-MoE-shaped GGUF small enough to load and generate from in
 //! milliseconds, plus a greedy-decode helper with no sampling.
 
+// This module is compiled independently into every `tests/*.rs` binary that
+// declares `mod common;`, but each binary uses only the subset of fixtures it
+// needs. The unused remainder trips `dead_code` per-binary even though every
+// item is live in at least one consumer — the standard shared-test-module
+// false positive, silenced here rather than sprinkled per item.
+#![allow(dead_code)]
+
 use llama_rs::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
 
 /// Fixture shape (kept in sync with `write_tiny_moe_gguf`). Exposed so
@@ -139,7 +146,7 @@ fn write_moe_gguf_with_experts(num_experts: usize) -> (tempfile::TempDir, std::p
         "output_norm.weight",
         vec![HIDDEN as u64],
         GgmlType::F32,
-        f32_bytes(&vec![1.0f32; HIDDEN]),
+        f32_bytes(&[1.0f32; HIDDEN]),
     ));
     b = b.tensor(TensorToWrite::new(
         "output.weight",
@@ -154,7 +161,7 @@ fn write_moe_gguf_with_experts(num_experts: usize) -> (tempfile::TempDir, std::p
             format!("blk.{l}.attn_norm.weight"),
             vec![HIDDEN as u64],
             GgmlType::F32,
-            f32_bytes(&vec![1.0f32; HIDDEN]),
+            f32_bytes(&[1.0f32; HIDDEN]),
         ));
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.attn_q.weight"),
@@ -184,7 +191,7 @@ fn write_moe_gguf_with_experts(num_experts: usize) -> (tempfile::TempDir, std::p
             format!("blk.{l}.ffn_norm.weight"),
             vec![HIDDEN as u64],
             GgmlType::F32,
-            f32_bytes(&vec![1.0f32; HIDDEN]),
+            f32_bytes(&[1.0f32; HIDDEN]),
         ));
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.ffn_gate_inp.weight"),
@@ -891,7 +898,6 @@ pub fn greedy_tokens_bytes_safetensors(
     prompt: &[u32],
     n: usize,
 ) -> Vec<u8> {
-    use llama_rs::model::Model;
     use llama_rs::safetensors::SafeTensorsLoader;
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
@@ -935,8 +941,6 @@ pub fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
     prompt: &[u32],
     n: usize,
 ) -> Vec<u8> {
-    use llama_rs::model::Model;
-
     let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
         std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
     let mut ctx = model.create_context(backend.clone());
@@ -1235,6 +1239,18 @@ const GLM_INDEX_HEAD_DIM: usize = 8;
 /// requires a tokenizer for the SafeTensors path) still need to write a
 /// `tokenizer.json` into the returned directory themselves.
 pub fn write_tiny_glm_safetensors(index_topk: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_safetensors_scheduled(index_topk, 4, 1)
+}
+
+/// [`write_tiny_glm_safetensors`] with the indexer schedule chosen by the
+/// caller, so tests can pin which layers `DsaConfig::layer_is_scheduled`
+/// selects — including a frequency high enough that no layer indexes at all,
+/// which must be indistinguishable from running with DSA off.
+pub fn write_tiny_glm_safetensors_scheduled(
+    index_topk: usize,
+    index_topk_freq: usize,
+    index_skip_topk_offset: usize,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
 
     let config = serde_json::json!({
@@ -1270,8 +1286,8 @@ pub fn write_tiny_glm_safetensors(index_topk: usize) -> (tempfile::TempDir, std:
         "index_n_heads": GLM_INDEX_N_HEADS,
         "index_head_dim": GLM_INDEX_HEAD_DIM,
         "index_topk": index_topk,
-        "index_topk_freq": 4,
-        "index_skip_topk_offset": 1,
+        "index_topk_freq": index_topk_freq,
+        "index_skip_topk_offset": index_skip_topk_offset,
     });
 
     write_moe_safetensors_common(
@@ -1346,6 +1362,17 @@ pub const GLM_DSA_NEXTN_PREDICT_LAYERS: u32 = 1;
 /// Returns the owning `TempDir` (keep it alive for the file's lifetime) and
 /// the GGUF path.
 pub fn write_tiny_glm_dsa_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_dsa_gguf_with_layer_counts(GLM_DSA_BLOCK_COUNT, GLM_DSA_NEXTN_PREDICT_LAYERS)
+}
+
+/// [`write_tiny_glm_dsa_gguf`] with `block_count` and `nextn_predict_layers`
+/// chosen by the caller, so tests can write the malformed combinations the
+/// loader must reject (`nextn > block_count`, and the two equal, which leaves
+/// zero transformer layers).
+pub fn write_tiny_glm_dsa_gguf_with_layer_counts(
+    block_count: u32,
+    nextn_predict_layers: u32,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("tiny_glm_dsa.gguf");
 
@@ -1364,11 +1391,11 @@ pub fn write_tiny_glm_dsa_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
         )
         .metadata(
             format!("{arch}.block_count"),
-            MetadataValue::Uint32(GLM_DSA_BLOCK_COUNT),
+            MetadataValue::Uint32(block_count),
         )
         .metadata(
             format!("{arch}.nextn_predict_layers"),
-            MetadataValue::Uint32(GLM_DSA_NEXTN_PREDICT_LAYERS),
+            MetadataValue::Uint32(nextn_predict_layers),
         )
         .metadata(
             format!("{arch}.attention.head_count"),
@@ -1476,5 +1503,365 @@ pub fn write_tiny_glm_dsa_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
         );
 
     b.write_to_file(&path).expect("write tiny glm-dsa gguf");
+    (dir, path)
+}
+
+/// Runnable twin of [`write_tiny_glm_dsa_gguf`]: same `glm-dsa` metadata
+/// shape, but every tensor the DeepSeek/GLM layer builder loads is written,
+/// so the fixture can actually run a forward pass (CPU and the fused CUDA
+/// path). `index_topk` becomes `glm-dsa.attention.indexer.top_k`, so callers
+/// choose whether DSA is dense-equivalent (large) or genuinely sparse (small)
+/// for their prompt length.
+pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    const HIDDEN: usize = 32;
+    const N_LAYERS: usize = 4;
+    const N_HEADS: usize = 2;
+    const VOCAB: usize = 16;
+    const Q_LORA: usize = 16;
+    const KV_LORA: usize = 16;
+    const QK_ROPE: usize = 8;
+    const QK_NOPE: usize = 8; // key_length_mla (16) - rope.dimension_count (8)
+    const V_HEAD: usize = 16;
+    const N_EXPERTS: usize = 4;
+    const TOP_K: usize = 2;
+    const EXPERT_FFN: usize = 16;
+    const DENSE_FFN: usize = 24;
+    const FIRST_K_DENSE: usize = 1;
+    const IDX_HEADS: usize = 4;
+    // Deliberately WIDER than the indexer's rope width (`rope_dims` comes from
+    // `{arch}.rope.dimension_count` == QK_ROPE == 8), so the partial-rope
+    // offset `IDX_DIM - rope_dims` is non-zero end to end — 8 of 16 rotated
+    // here, mirroring the real model's 64 of 128. With IDX_DIM == QK_ROPE the
+    // offset is always 0 and no fixture-based test can distinguish partial rope
+    // from full rope.
+    const IDX_DIM: usize = 16;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("tiny_glm_dsa_full.gguf");
+    let arch = "glm-dsa";
+    let qk_head = QK_NOPE + QK_ROPE;
+
+    // Deterministic, non-uniform, small-magnitude values, decorrelated by
+    // `seed` (uniform weights tie logits and make greedy argmax
+    // nondeterministic under rayon reduction order).
+    fn vals(n: usize, seed: u32) -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| {
+                let x = (i as f32) * 0.7 + (seed as f32) * 1.3;
+                (0.02 * x.sin()).to_le_bytes()
+            })
+            .collect()
+    }
+    fn ones(n: usize) -> Vec<u8> {
+        (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect()
+    }
+    fn zeros(n: usize) -> Vec<u8> {
+        (0..n).flat_map(|_| 0.0f32.to_le_bytes()).collect()
+    }
+    let f32t = |name: String, dims: Vec<u64>, data: Vec<u8>| {
+        TensorToWrite::new(name, dims, GgmlType::F32, data)
+    };
+
+    let mut b = GgufBuilder::new()
+        .version(3)
+        .architecture(arch)
+        .metadata(
+            format!("{arch}.embedding_length"),
+            MetadataValue::Uint32(HIDDEN as u32),
+        )
+        .metadata(
+            format!("{arch}.block_count"),
+            MetadataValue::Uint32(N_LAYERS as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.head_count"),
+            MetadataValue::Uint32(N_HEADS as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.head_count_kv"),
+            MetadataValue::Uint32(N_HEADS as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.key_length"),
+            MetadataValue::Uint32((KV_LORA + QK_ROPE) as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.value_length"),
+            MetadataValue::Uint32(KV_LORA as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.key_length_mla"),
+            MetadataValue::Uint32((QK_NOPE + QK_ROPE) as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.value_length_mla"),
+            MetadataValue::Uint32(V_HEAD as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.q_lora_rank"),
+            MetadataValue::Uint32(Q_LORA as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.kv_lora_rank"),
+            MetadataValue::Uint32(KV_LORA as u32),
+        )
+        .metadata(
+            format!("{arch}.feed_forward_length"),
+            MetadataValue::Uint32(DENSE_FFN as u32),
+        )
+        .metadata(
+            format!("{arch}.vocab_size"),
+            MetadataValue::Uint32(VOCAB as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.layer_norm_rms_epsilon"),
+            MetadataValue::Float32(1e-5),
+        )
+        .metadata(
+            format!("{arch}.rope.freq_base"),
+            MetadataValue::Float32(10000.0),
+        )
+        .metadata(
+            format!("{arch}.rope.dimension_count"),
+            MetadataValue::Uint32(QK_ROPE as u32),
+        )
+        .metadata(
+            format!("{arch}.expert_count"),
+            MetadataValue::Uint32(N_EXPERTS as u32),
+        )
+        .metadata(
+            format!("{arch}.expert_used_count"),
+            MetadataValue::Uint32(TOP_K as u32),
+        )
+        .metadata(
+            format!("{arch}.expert_shared_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.expert_feed_forward_length"),
+            MetadataValue::Uint32(EXPERT_FFN as u32),
+        )
+        .metadata(
+            format!("{arch}.leading_dense_block_count"),
+            MetadataValue::Uint32(FIRST_K_DENSE as u32),
+        )
+        .metadata(
+            format!("{arch}.expert_gating_func"),
+            MetadataValue::Uint32(2),
+        )
+        .metadata(
+            format!("{arch}.expert_weights_scale"),
+            MetadataValue::Float32(2.5),
+        )
+        .metadata(
+            format!("{arch}.expert_weights_norm"),
+            MetadataValue::Bool(true),
+        )
+        .metadata(
+            format!("{arch}.expert_group_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.expert_group_used_count"),
+            MetadataValue::Uint32(1),
+        )
+        .metadata(
+            format!("{arch}.attention.indexer.head_count"),
+            MetadataValue::Uint32(IDX_HEADS as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.indexer.key_length"),
+            MetadataValue::Uint32(IDX_DIM as u32),
+        )
+        .metadata(
+            format!("{arch}.attention.indexer.top_k"),
+            MetadataValue::Uint32(index_topk as u32),
+        )
+        .metadata(
+            "tokenizer.ggml.tokens",
+            MetadataValue::Array(MetadataArray {
+                values: (0..VOCAB)
+                    .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                    .collect(),
+            }),
+        );
+
+    b = b.tensor(f32t(
+        "token_embd.weight".into(),
+        vec![HIDDEN as u64, VOCAB as u64],
+        vals(HIDDEN * VOCAB, 1),
+    ));
+    b = b.tensor(f32t(
+        "output_norm.weight".into(),
+        vec![HIDDEN as u64],
+        ones(HIDDEN),
+    ));
+    // Dominant column per output row keeps greedy argmax deterministic.
+    //
+    // Layout note: GGUF `Linear` weights declared `[in, out]` are COLUMN-MAJOR
+    // in memory (element (i, j) lives at `i + j * in_features`, per
+    // `backend::cpu::ops::vec_mat`). So `out[v * HIDDEN + 3]` below is element
+    // (i=3, j=v): hidden dim 3's weight for vocab entry `v`. The buffer is
+    // therefore written as VOCAB consecutive HIDDEN-wide columns — do NOT
+    // transpose it into VOCAB-wide rows.
+    {
+        let mut out: Vec<f32> = (0..HIDDEN * VOCAB)
+            .map(|i| 0.02 * ((i as f32) * 0.7 + 2.6).sin())
+            .collect();
+        for row in 0..VOCAB {
+            out[row * HIDDEN + 3] += 5.0 + row as f32 * 0.01;
+        }
+        let bytes = out.iter().flat_map(|f| f.to_le_bytes()).collect();
+        b = b.tensor(f32t(
+            "output.weight".into(),
+            vec![HIDDEN as u64, VOCAB as u64],
+            bytes,
+        ));
+    }
+
+    for l in 0..N_LAYERS {
+        let p = format!("blk.{l}");
+        let seed = 100 * (l as u32 + 1);
+        b = b.tensor(f32t(
+            format!("{p}.attn_norm.weight"),
+            vec![HIDDEN as u64],
+            ones(HIDDEN),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.ffn_norm.weight"),
+            vec![HIDDEN as u64],
+            ones(HIDDEN),
+        ));
+
+        // MLA: Q-LoRA triple + compressed KV + output.
+        b = b.tensor(f32t(
+            format!("{p}.attn_q_a.weight"),
+            vec![HIDDEN as u64, Q_LORA as u64],
+            vals(HIDDEN * Q_LORA, seed + 1),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.attn_q_a_norm.weight"),
+            vec![Q_LORA as u64],
+            ones(Q_LORA),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.attn_q_b.weight"),
+            vec![Q_LORA as u64, (N_HEADS * qk_head) as u64],
+            vals(Q_LORA * N_HEADS * qk_head, seed + 2),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.attn_kv_a_mqa.weight"),
+            vec![HIDDEN as u64, (KV_LORA + QK_ROPE) as u64],
+            vals(HIDDEN * (KV_LORA + QK_ROPE), seed + 3),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.attn_kv_a_norm.weight"),
+            vec![KV_LORA as u64],
+            ones(KV_LORA),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.attn_kv_b.weight"),
+            vec![KV_LORA as u64, (N_HEADS * (QK_NOPE + V_HEAD)) as u64],
+            vals(KV_LORA * N_HEADS * (QK_NOPE + V_HEAD), seed + 4),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.attn_output.weight"),
+            vec![(N_HEADS * V_HEAD) as u64, HIDDEN as u64],
+            vals(N_HEADS * V_HEAD * HIDDEN, seed + 5),
+        ));
+
+        // DSA lightning indexer (every glm-dsa block owns one).
+        let ip = format!("{p}.indexer");
+        b = b.tensor(f32t(
+            format!("{ip}.attn_q_b.weight"),
+            vec![Q_LORA as u64, (IDX_HEADS * IDX_DIM) as u64],
+            vals(Q_LORA * IDX_HEADS * IDX_DIM, seed + 10),
+        ));
+        b = b.tensor(f32t(
+            format!("{ip}.attn_k.weight"),
+            vec![HIDDEN as u64, IDX_DIM as u64],
+            vals(HIDDEN * IDX_DIM, seed + 11),
+        ));
+        b = b.tensor(f32t(
+            format!("{ip}.k_norm.weight"),
+            vec![IDX_DIM as u64],
+            ones(IDX_DIM),
+        ));
+        b = b.tensor(f32t(
+            format!("{ip}.k_norm.bias"),
+            vec![IDX_DIM as u64],
+            zeros(IDX_DIM),
+        ));
+        b = b.tensor(f32t(
+            format!("{ip}.proj.weight"),
+            vec![HIDDEN as u64, IDX_HEADS as u64],
+            vals(HIDDEN * IDX_HEADS, seed + 12),
+        ));
+
+        if l < FIRST_K_DENSE {
+            b = b.tensor(f32t(
+                format!("{p}.ffn_gate.weight"),
+                vec![HIDDEN as u64, DENSE_FFN as u64],
+                vals(HIDDEN * DENSE_FFN, seed + 20),
+            ));
+            b = b.tensor(f32t(
+                format!("{p}.ffn_up.weight"),
+                vec![HIDDEN as u64, DENSE_FFN as u64],
+                vals(HIDDEN * DENSE_FFN, seed + 21),
+            ));
+            b = b.tensor(f32t(
+                format!("{p}.ffn_down.weight"),
+                vec![DENSE_FFN as u64, HIDDEN as u64],
+                vals(DENSE_FFN * HIDDEN, seed + 22),
+            ));
+            continue;
+        }
+
+        // MoE: router (+ noaux_tc correction bias), shared expert, fused
+        // 3D routed expert banks (the loader splits them per expert).
+        b = b.tensor(f32t(
+            format!("{p}.ffn_gate_inp.weight"),
+            vec![HIDDEN as u64, N_EXPERTS as u64],
+            vals(HIDDEN * N_EXPERTS, seed + 30),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.exp_probs_b.bias"),
+            vec![N_EXPERTS as u64],
+            zeros(N_EXPERTS),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.ffn_gate_shexp.weight"),
+            vec![HIDDEN as u64, EXPERT_FFN as u64],
+            vals(HIDDEN * EXPERT_FFN, seed + 40),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.ffn_up_shexp.weight"),
+            vec![HIDDEN as u64, EXPERT_FFN as u64],
+            vals(HIDDEN * EXPERT_FFN, seed + 41),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.ffn_down_shexp.weight"),
+            vec![EXPERT_FFN as u64, HIDDEN as u64],
+            vals(EXPERT_FFN * HIDDEN, seed + 42),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.ffn_gate_exps.weight"),
+            vec![HIDDEN as u64, EXPERT_FFN as u64, N_EXPERTS as u64],
+            vals(HIDDEN * EXPERT_FFN * N_EXPERTS, seed + 50),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.ffn_up_exps.weight"),
+            vec![HIDDEN as u64, EXPERT_FFN as u64, N_EXPERTS as u64],
+            vals(HIDDEN * EXPERT_FFN * N_EXPERTS, seed + 51),
+        ));
+        b = b.tensor(f32t(
+            format!("{p}.ffn_down_exps.weight"),
+            vec![EXPERT_FFN as u64, HIDDEN as u64, N_EXPERTS as u64],
+            vals(EXPERT_FFN * HIDDEN * N_EXPERTS, seed + 52),
+        ));
+    }
+
+    b.write_to_file(&path)
+        .expect("write runnable tiny glm-dsa gguf");
     (dir, path)
 }

@@ -1963,6 +1963,158 @@ __global__ void turboquant_attention_2bit(
     }
 }
 
+// ---- GLM-5.2 DSA (DeepSeek Sparse Attention) ----
+
+// Partial interleaved RoPE over the LAST `rope_dims` of each `d_i`-wide row
+// (`num_rows` contiguous rows). Mirrors model::dsa::apply_partial_rope:
+// pairs (2i, 2i+1) with freq i, mscale 1.0 (the indexer uses a plain base
+// frequency, no YaRN ramp). One block per row.
+//
+// An ODD `rope_dims` leaves the unpaired trailing dimension unrotated:
+// interleaved rope rotates (2i, 2i+1) pairs, `inv_freq` is only `rope_dims/2`
+// long, and model::dsa's CPU twin (via apply_yarn_rope) does exactly the same,
+// so this is the parity-preserving behavior rather than an oversight. It is a
+// deliberate no-op on that one dimension, not a dropped write.
+__global__ void dsa_rope(
+    float* data,
+    const float* inv_freq,
+    int num_rows,
+    int d_i,
+    int rope_dims,
+    int position
+) {
+    int r = blockIdx.x;
+    if (r >= num_rows || threadIdx.x != 0) return;
+    if (rope_dims <= 0) return;
+    // `rope_dims > d_i` would make the offset below negative and this kernel
+    // would write *ahead* of `data` — out of bounds with no fault reported.
+    // Host-side validation (validate_dsa_supported) rejects that geometry
+    // before any device state exists; this is the belt-and-braces device guard.
+    if (rope_dims > d_i) return;
+    int half = rope_dims / 2;
+    float* row = data + (size_t)r * d_i + (d_i - rope_dims);
+    float pos = (float)position;
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta);
+        float s = sinf(theta);
+        float x0 = row[2 * i];
+        float x1 = row[2 * i + 1];
+        row[2 * i]     = x0 * c - x1 * s;
+        row[2 * i + 1] = x0 * s + x1 * c;
+    }
+}
+
+// Lightning-indexer score for every cached key position:
+//   I_s = sum_{j<h_i} w_j * ReLU(q_j . k_s)
+// `keys` is the MQA indexer key cache [max_seq, d_i] (one key per token,
+// shared across indexer heads); one thread per key position.
+__global__ void dsa_scores(
+    const float* q,
+    const float* keys,
+    const float* w,
+    float* scores,
+    int kv_len,
+    int h_i,
+    int d_i
+) {
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= kv_len) return;
+    const float* k = keys + (size_t)s * d_i;
+    float acc = 0.0f;
+    for (int j = 0; j < h_i; j++) {
+        const float* qj = q + (size_t)j * d_i;
+        float dot = 0.0f;
+        for (int d = 0; d < d_i; d++) {
+            dot += qj[d] * k[d];
+        }
+        acc += w[j] * fmaxf(dot, 0.0f);
+    }
+    scores[s] = acc;
+}
+
+// mla_attn restricted to the `sel_len` key positions listed in `sel`
+// (ascending, as produced by model::dsa::select_topk). With `sel` covering
+// every causal position this is bit-identical to mla_attn.
+//
+// Two degenerate inputs are handled defensively rather than trusted, because
+// both are silent on a GPU: an empty selection (`sel_len <= 0`) would divide by
+// a zero softmax denominator, and an out-of-range `sel[i]` would read (and
+// weight) memory past the end of the key/value caches. Neither is reachable
+// through dsa_select today — it early-returns to dense below top_k and
+// select_topk only ever emits in-range positions — so these guards cost one
+// comparison per selected position and never change a valid launch's result.
+__global__ void mla_attn_sparse(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* scores,   // [heads * max_seq] scratch
+    float* out,      // [heads * v_head]
+    const int* sel,
+    int sel_len,
+    float softmax_scale,
+    int heads,
+    int qk_head,
+    int v_head,
+    int max_seq
+) {
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    const float* qh = q + h * qk_head;
+    const float* kh = k_cache + (size_t)h * max_seq * qk_head;
+    float* sh = scores + (size_t)h * max_seq;
+    float* oh = out + h * v_head;
+
+    // Zero the output first so every bail-out below leaves a defined result
+    // (an empty or fully-invalid selection contributes nothing, which is the
+    // only safe interpretation of "attend to no positions").
+    for (int d = 0; d < v_head; d++) {
+        oh[d] = 0.0f;
+    }
+    if (sel_len <= 0) return;
+
+    float max_logit = -1e30f;
+    int valid = 0;
+    for (int i = 0; i < sel_len; i++) {
+        int p = sel[i];
+        if (p < 0 || p >= max_seq) {
+            // Out-of-range: park it at -inf so its softmax weight is exactly
+            // 0 and it never indexes the caches.
+            sh[i] = -MY_INFINITY;
+            continue;
+        }
+        const float* kt = kh + (size_t)p * qk_head;
+        float dot = 0.0f;
+        for (int d = 0; d < qk_head; d++) {
+            dot += qh[d] * kt[d];
+        }
+        dot *= softmax_scale;
+        sh[i] = dot;
+        if (dot > max_logit) max_logit = dot;
+        valid++;
+    }
+    if (valid == 0) return;
+
+    float denom = 0.0f;
+    for (int i = 0; i < sel_len; i++) {
+        sh[i] = expf(sh[i] - max_logit);
+        denom += sh[i];
+    }
+    // At least one entry is `expf(max_logit - max_logit) == 1`, so denom >= 1.
+    float inv = 1.0f / denom;
+
+    const float* vh = v_cache + (size_t)h * max_seq * v_head;
+    for (int i = 0; i < sel_len; i++) {
+        int p = sel[i];
+        if (p < 0 || p >= max_seq) continue;
+        float wgt = sh[i] * inv;
+        const float* vt = vh + (size_t)p * v_head;
+        for (int d = 0; d < v_head; d++) {
+            oh[d] += wgt * vt[d];
+        }
+    }
+}
+
 } // extern "C"
 "#;
 
@@ -2048,6 +2200,9 @@ pub struct CudaKernels {
     // DeepSeek MLA
     pub mla_rope_write: CudaFunction,
     pub mla_attn: CudaFunction,
+    pub dsa_rope: CudaFunction,
+    pub dsa_scores: CudaFunction,
+    pub mla_attn_sparse: CudaFunction,
     pub scale_add_f32: CudaFunction,
     // Mamba2
     pub mamba2_conv1d_silu: CudaFunction,
@@ -2142,6 +2297,9 @@ impl CudaKernels {
             deltanet_recurrent: load("deltanet_recurrent")?,
             mla_rope_write: load("mla_rope_write")?,
             mla_attn: load("mla_attn")?,
+            dsa_rope: load("dsa_rope")?,
+            dsa_scores: load("dsa_scores")?,
+            mla_attn_sparse: load("mla_attn_sparse")?,
             scale_add_f32: load("scale_add_f32")?,
             mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
             mamba2_recurrent: load("mamba2_recurrent")?,

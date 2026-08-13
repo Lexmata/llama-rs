@@ -59,9 +59,19 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install protobuf
 
+      # Not `choco install protoc -y`: the Chocolatey community feed returned
+      # 503 and the command still exited 0 having installed 0/0 packages, so
+      # the failure surfaced minutes later inside `cargo build` as "Could not
+      # find protoc". setup-protoc uses the protobuf GitHub releases, and the
+      # verify step makes a no-op install fail here rather than downstream.
       - name: Install protoc (Windows)
         if: runner.os == 'Windows'
-        run: choco install protoc -y
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify protoc
+        run: protoc --version
 
       - name: Verify Metal toolchain
         if: contains(matrix.features, 'metal')
@@ -209,8 +219,21 @@ jobs:
         with:
           key: windows-dx12
 
+      # `onnx` is a default feature, so `cargo build --features dx12` runs
+      # build.rs's prost codegen and needs protoc. This used to be
+      # `choco install protoc -y`, which sources the Chocolatey community
+      # feed — a 503 there made the step install 0/0 packages, exit 0, and
+      # hand the failure to `cargo build` four minutes later as a confusing
+      # "Could not find protoc". setup-protoc pulls from the protobuf
+      # GitHub releases instead, and the verify step below turns any future
+      # silent no-op into an immediate, obvious failure.
       - name: Install protoc
-        run: choco install protoc -y
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify protoc
+        run: protoc --version
 
       - name: Verify dxc
         run: dxc --version

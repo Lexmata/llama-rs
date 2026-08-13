@@ -326,14 +326,14 @@ fn main() {
     );
     println!(
         "  Sample [0:5]: {:?}",
-        &logits_v1[..5]
+        logits_v1[..5]
             .iter()
             .map(|x| format!("{:.2}", x))
             .collect::<Vec<_>>()
     );
     println!(
         "  Sample [16:20] (numeric): {:?}",
-        &logits_v1[16..20]
+        logits_v1[16..20]
             .iter()
             .map(|x| format!("{:.2}", x))
             .collect::<Vec<_>>()

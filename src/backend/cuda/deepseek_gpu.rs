@@ -11,6 +11,18 @@
 //! The CPU [`DeepSeekModel`] is kept inside for the embedding table, the
 //! routing weights/config, and layer metadata. MTP heads are not used on
 //! this path (the speculative loop stays on the CPU model).
+//!
+//! GLM-5.2's DSA sparse attention (see [`DsaGpu`]) rides on the same fused
+//! path: per DSA layer per token the indexer key is projected/normed/roped
+//! into a per-layer MQA key cache, every cached position is scored on-device,
+//! and top-k selection runs on the *host* through the same
+//! `model::dsa::select_topk` the CPU path uses, before the `mla_attn_sparse`
+//! kernel attends over the chosen positions. Sharing the selector means GPU
+//! and CPU selection agree whenever the score ordering is stable under float
+//! noise — the two paths compute the *scores* with different summation orders,
+//! so scores within ~1e-6 of each other around the top-k cutoff can still
+//! order differently. `--dsa off` and `seq_len <= top_k` route to the
+//! untouched dense `mla_attn` kernel.
 
 use std::sync::Arc;
 
@@ -55,6 +67,11 @@ struct LayerWeightNames {
     ffn_gate_shexp: String,
     ffn_up_shexp: String,
     ffn_down_shexp: String,
+    idx_q_b: String,
+    idx_k: String,
+    idx_k_norm: String,
+    idx_k_norm_bias: String,
+    idx_proj: String,
     expert_gate: Vec<String>,
     expert_up: Vec<String>,
     expert_down: Vec<String>,
@@ -95,11 +112,52 @@ impl LayerWeightNames {
             ffn_gate_shexp: format!("{p}.ffn_gate_shexp.weight"),
             ffn_up_shexp: format!("{p}.ffn_up_shexp.weight"),
             ffn_down_shexp: format!("{p}.ffn_down_shexp.weight"),
+            idx_q_b: format!("{p}.indexer.attn_q_b.weight"),
+            idx_k: format!("{p}.indexer.attn_k.weight"),
+            idx_k_norm: format!("{p}.indexer.k_norm.weight"),
+            idx_k_norm_bias: format!("{p}.indexer.k_norm.bias"),
+            idx_proj: format!("{p}.indexer.proj.weight"),
             expert_gate,
             expert_up,
             expert_down,
         }
     }
+}
+
+/// Device state for GLM-5.2's DSA sparse attention on the fused path.
+/// `None` for every model without a loaded indexer or with DSA switched off
+/// (`--dsa off`), in which case the forward is byte-for-byte the dense path.
+struct DsaGpu {
+    /// Indexer heads (`H_I`).
+    h_i: usize,
+    /// Per-head / per-key indexer dim (`d_I`).
+    d_i: usize,
+    /// Rotated dims at the end of each `d_I` row (`0` = rope disabled).
+    rope_dims: usize,
+    /// Selection size (`--dsa-topk`, else the model metadata's `index_topk`).
+    top_k: usize,
+    /// Plain-base indexer rope frequencies (no YaRN ramp), length rope_dims/2.
+    inv_freq: CudaSlice<f32>,
+    /// Per-layer MQA key cache `[max_seq, d_I]`; `None` for layers with no
+    /// indexer (e.g. an MTP `nextn` block) and for layers the config's
+    /// indexer schedule skips (`DsaConfig::layer_is_scheduled`), which is
+    /// how those layers fall through to dense attention.
+    key_caches: Vec<Option<CudaSlice<f32>>>,
+    /// Scratch: projected key, normed key, indexer query rows, head gates.
+    k: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    q: CudaSlice<f32>,
+    w: CudaSlice<f32>,
+    /// Device scores `[max_seq]` and selected positions `[max_seq]`.
+    scores: CudaSlice<f32>,
+    sel: CudaSlice<i32>,
+    /// Reused host buffers: score download + i32 selection upload, plus the
+    /// two `select_topk_into` working buffers. All pre-sized to `max_seq` so
+    /// the per-token hot path allocates nothing.
+    scores_host: Vec<f32>,
+    sel_host: Vec<i32>,
+    topk_scratch: Vec<u32>,
+    topk_out: Vec<u32>,
 }
 
 pub struct DeepSeekGpuInference {
@@ -154,6 +212,109 @@ pub struct DeepSeekGpuInference {
     ffn_accum: CudaSlice<f32>,
     scores_scratch: CudaSlice<f32>,
     logits_buf: CudaSlice<f32>,
+
+    /// DSA sparse-attention state (GLM-5.2). `None` = dense attention.
+    dsa: Option<DsaGpu>,
+}
+
+/// One layer's DSA-relevant shape, reduced to plain integers and a bool so
+/// [`validate_dsa_supported`] is exercisable without a CUDA device, a GGUF
+/// fixture, or a real `DsaIndexer`.
+struct DsaLayerShape {
+    /// `(index_n_heads, index_head_dim, rope_dims)`; `None` = no indexer on
+    /// this layer (e.g. an MTP `nextn` block).
+    indexer_dims: Option<(usize, usize, usize)>,
+    /// True when the layer takes the MLA Q-LoRA path
+    /// (`q_a_proj` → `q_a_norm` → `q_b_proj`) rather than a direct `q_proj`.
+    /// This is [`LayerMeta::has_q_lora`], whose name reads backwards from its
+    /// definition (`q_proj.is_none()`) — hence the explicit field name here.
+    uses_q_lora: bool,
+    /// True when this layer's indexer `k_norm.bias` tensor carries a name.
+    /// Meaningless (and ignored) when `indexer_dims` is `None`.
+    k_norm_bias_named: bool,
+}
+
+/// Rejects DSA models the fused GPU path cannot honor, before any device state
+/// is allocated. No-op for models without indexers.
+///
+/// Four things are checked, all of which would otherwise be silent corruption
+/// rather than an error:
+///
+/// 1. **Q-LoRA.** The indexer's query rows are `attn_q_b` applied to the
+///    *normalized Q-LoRA latent* (`qa_norm_buf`). A layer that projects Q
+///    directly from the hidden state never writes that buffer, so `dsa_select`
+///    would score keys against whatever a previous Q-LoRA layer left behind.
+///    The CPU builder rejects the same shape with a `ConfigError`.
+/// 2. **Uniform indexer geometry.** [`DsaGpu`]'s scratch and per-layer key
+///    caches are sized once from the first indexer's dims, so a later indexer
+///    with different dims would be scored with the wrong shapes into undersized
+///    buffers.
+/// 3. **A named `k_norm.bias`.** The indexer key is LayerNorm'd, not
+///    RMSNorm'd, and `norm_gpu` picks between the two purely on whether the
+///    bias name is present in the [`GpuWeightStore`] — while `upload_*`'s
+///    per-tensor closure silently skips any tensor with no name. An unnamed
+///    bias therefore degrades the indexer to RMSNorm (dropping the learned
+///    shift) with no error anywhere, producing quietly wrong indexer keys and
+///    hence a wrong selection. Not reachable through today's GGUF/SafeTensors
+///    loaders, which always name what they load; checked here so it stays
+///    unreachable.
+/// 4. **`rope_dims <= index_head_dim`.** The `dsa_rope` kernel addresses the
+///    rotary slice as `data + r * d_i + (d_i - rope_dims)`, with both operands
+///    `int`: a `rope_dims` wider than `d_i` makes that offset *negative* and
+///    the kernel writes outside the key/query buffers entirely — device memory
+///    corruption with no error reported anywhere. (The CPU twin,
+///    `DsaIndexer::apply_partial_rope`, computes the same offset on `usize`
+///    and underflow-panics instead; it rejects this shape at construction, see
+///    `model::deepseek`.) `rope_dims` and `index_head_dim` come from two
+///    unrelated metadata keys (`{arch}.rope.dimension_count` and
+///    `{arch}.attention.indexer.key_length`), so nothing else forces the
+///    relationship.
+fn validate_dsa_supported(
+    q_lora_rank: Option<usize>,
+    layers: &[DsaLayerShape],
+) -> BackendResult<()> {
+    let Some(first_dims) = layers.iter().find_map(|l| l.indexer_dims) else {
+        return Ok(()); // No indexers: nothing DSA-specific to honor.
+    };
+    if q_lora_rank.is_none() {
+        return Err(BackendError::Unsupported(
+            "DSA indexer requires the MLA layer's Q-LoRA path (q_lora_rank)".into(),
+        ));
+    }
+    for (idx, layer) in layers.iter().enumerate() {
+        let Some(dims) = layer.indexer_dims else {
+            continue;
+        };
+        let (_, d_i, rope_dims) = dims;
+        if rope_dims > d_i {
+            return Err(BackendError::Unsupported(format!(
+                "layer {idx}: DSA indexer rope_dims {rope_dims} exceeds index_head_dim \
+                 {d_i}; the partial-rope offset (index_head_dim - rope_dims) would be \
+                 negative and dsa_rope would write outside the indexer key/query buffers"
+            )));
+        }
+        if !layer.uses_q_lora {
+            return Err(BackendError::Unsupported(format!(
+                "layer {idx}: DSA indexer requires the MLA layer's Q-LoRA path \
+                 (q_a_proj/q_a_norm/q_b_proj), but this layer projects Q directly"
+            )));
+        }
+        if dims != first_dims {
+            return Err(BackendError::Unsupported(format!(
+                "layer {idx}: DSA indexer dims {dims:?} differ from the first indexer's \
+                 {first_dims:?} (index_n_heads, index_head_dim, rope_dims); per-layer \
+                 indexer geometry is not supported on the fused GPU path"
+            )));
+        }
+        if !layer.k_norm_bias_named {
+            return Err(BackendError::Unsupported(format!(
+                "layer {idx}: DSA indexer k_norm.bias has no tensor name, so it cannot be \
+                 uploaded or looked up; the indexer key would silently be RMSNorm'd instead \
+                 of LayerNorm'd"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl DeepSeekGpuInference {
@@ -266,6 +427,89 @@ impl DeepSeekGpuInference {
             None
         };
 
+        // DSA (GLM-5.2): active only when the model carries indexers AND the
+        // runtime top-k is set (`--dsa off` clears it).
+        let dsa = match (
+            model.dsa_top_k(),
+            model.layers().iter().find_map(|l| l.dsa.as_ref()),
+        ) {
+            (Some(top_k), Some(first)) if top_k > 0 => {
+                let (h_i, d_i) = (first.index_n_heads, first.index_head_dim);
+
+                validate_dsa_supported(
+                    cfg.mla.q_lora_rank,
+                    &model
+                        .layers()
+                        .iter()
+                        .zip(&layer_meta)
+                        .map(|(l, m)| DsaLayerShape {
+                            indexer_dims: l
+                                .dsa
+                                .as_ref()
+                                .map(|d| (d.index_n_heads, d.index_head_dim, d.rope_dims)),
+                            uses_q_lora: m.has_q_lora,
+                            k_norm_bias_named: l
+                                .dsa
+                                .as_ref()
+                                .is_some_and(|d| d.k_norm.bias.name().is_some()),
+                        })
+                        .collect::<Vec<_>>(),
+                )?;
+
+                let inv_freq = stream
+                    .clone_htod(&first.rope_inv_freq)
+                    .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?;
+                // A layer the config's indexer schedule skips gets no key
+                // cache, which makes `dsa_select` return `None` for it and
+                // take the dense path — the same rule the CPU path applies
+                // via `DeepSeekModel::dsa_layer_is_scheduled`, so both
+                // backends skip exactly the same layers. For a GGUF
+                // (`freq: 1, offset: 0`) this selects every layer, as
+                // before.
+                let key_caches = model
+                    .layers()
+                    .iter()
+                    .enumerate()
+                    .map(|(layer_idx, l)| match l.dsa {
+                        // `is_some_and`, matching the CPU path exactly: a
+                        // layer with a loaded indexer but no `config.dsa` is
+                        // inconsistent state, and both backends resolve it
+                        // the same way (dense) rather than disagreeing.
+                        Some(_)
+                            if cfg
+                                .dsa
+                                .as_ref()
+                                .is_some_and(|d| d.layer_is_scheduled(layer_idx)) =>
+                        {
+                            alloc(max_seq * d_i).map(Some)
+                        }
+                        _ => Ok(None),
+                    })
+                    .collect::<BackendResult<Vec<_>>>()?;
+                Some(DsaGpu {
+                    h_i,
+                    d_i,
+                    rope_dims: first.rope_dims,
+                    top_k,
+                    inv_freq,
+                    key_caches,
+                    k: alloc(d_i)?,
+                    k_norm: alloc(d_i)?,
+                    q: alloc(h_i * d_i)?,
+                    w: alloc(h_i)?,
+                    scores: alloc(max_seq)?,
+                    sel: stream
+                        .alloc_zeros::<i32>(max_seq)
+                        .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
+                    scores_host: vec![0.0; max_seq],
+                    sel_host: vec![0; max_seq],
+                    topk_scratch: Vec::with_capacity(max_seq),
+                    topk_out: Vec::with_capacity(max_seq),
+                })
+            }
+            _ => None,
+        };
+
         let this = Self {
             cfg: cfg.clone(),
             layer_meta,
@@ -300,6 +544,7 @@ impl DeepSeekGpuInference {
             ffn_accum: alloc(hidden_size)?,
             scores_scratch: alloc(heads * max_seq)?,
             logits_buf: alloc(cfg.vocab_size)?,
+            dsa,
             model,
         };
         eprintln!(
@@ -317,6 +562,155 @@ impl DeepSeekGpuInference {
     /// case it stays all-zero since `get_or_upload` is never called).
     pub fn vram_cache_stats(&self) -> crate::model::streaming::VramCacheStats {
         self.vram_cache.stats()
+    }
+
+    /// Compute this layer's DSA selection for `position`, writing the indexer
+    /// key into the layer's key cache and returning the number of selected
+    /// positions in `dsa.sel` (device-side, ascending), or `None` when
+    /// selection covers every cached position (`seq_len <= top_k`) — the
+    /// dense-equivalent case, which routes to the plain `mla_attn` kernel.
+    ///
+    /// ponytail: top-k runs on the host over a downloaded score buffer
+    /// (`seq_len` floats down, `top_k` ints up per DSA layer per token) so it
+    /// reuses `model::dsa::select_topk_into`, giving selection identical to the
+    /// CPU path whenever the score ordering is stable under float noise. It is
+    /// not identical *by construction*: the GPU and CPU score kernels reduce in
+    /// different orders, so a near-tie straddling the top-k cutoff can flip.
+    /// That is the one latent flakiness source in the
+    /// `gpu_and_cpu_sparse_selection_agree` test, which is why it asserts a
+    /// bounded divergence rather than exact index equality.
+    /// The O(seq_len * H_I * d_I) score FLOPs — the part
+    /// that actually scales — stay on the device. Upgrade path if the transfer
+    /// shows up in a profile at 100k+ context: a device-side top-k writing
+    /// `dsa.sel` directly, validated against `select_topk`.
+    fn dsa_select(&mut self, layer_idx: usize, position: usize) -> BackendResult<Option<usize>> {
+        let Some(dsa) = self.dsa.as_mut() else {
+            return Ok(None);
+        };
+        let Some(key_cache) = dsa.key_caches[layer_idx].as_mut() else {
+            return Ok(None);
+        };
+        let (h_i, d_i, rope_dims, top_k) = (dsa.h_i, dsa.d_i, dsa.rope_dims, dsa.top_k);
+        let seq_len = position + 1;
+
+        // --- indexer key for this position: attn_k -> LayerNorm -> rope ---
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].idx_k,
+            None,
+            &self.h_norm,
+            &mut dsa.k,
+        )?;
+        norm_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            d_i,
+            self.cfg.norm_eps,
+            &self.layer_names[layer_idx].idx_k_norm,
+            &self.layer_names[layer_idx].idx_k_norm_bias,
+            &dsa.k,
+            &mut dsa.k_norm,
+        )?;
+        let rope_cfg = |rows: usize| LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.dsa_rope,
+            rope_cfg(1),
+            &mut dsa.k_norm,
+            &dsa.inv_freq,
+            &1i32,
+            &(d_i as i32),
+            &(rope_dims as i32),
+            &(position as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_rope(key): {e}")))?;
+        self.stream
+            .memcpy_dtod(
+                &dsa.k_norm,
+                &mut key_cache.slice_mut(position * d_i..(position + 1) * d_i),
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("dsa key cache write: {e}")))?;
+
+        // Below top_k every position is selected: dense attention is
+        // mathematically identical, so skip scoring entirely (the CPU path
+        // scores and discards; the output is the same either way).
+        if seq_len <= top_k {
+            return Ok(None);
+        }
+
+        // --- indexer query rows + per-head gates, then score every key ---
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].idx_q_b,
+            None,
+            &self.qa_norm_buf,
+            &mut dsa.q,
+        )?;
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.dsa_rope,
+            rope_cfg(h_i),
+            &mut dsa.q,
+            &dsa.inv_freq,
+            &(h_i as i32),
+            &(d_i as i32),
+            &(rope_dims as i32),
+            &(position as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_rope(query): {e}")))?;
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].idx_proj,
+            None,
+            &self.h_norm,
+            &mut dsa.w,
+        )?;
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.dsa_scores,
+            LaunchConfig::for_num_elems(seq_len as u32),
+            &dsa.q,
+            &*key_cache,
+            &dsa.w,
+            &mut dsa.scores,
+            &(seq_len as i32),
+            &(h_i as i32),
+            &(d_i as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_scores: {e}")))?;
+
+        // --- host top-k (shared with the CPU path), then upload indices ---
+        self.stream
+            .memcpy_dtoh(
+                &dsa.scores.slice(0..seq_len),
+                &mut dsa.scores_host[..seq_len],
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("dsa score dl: {e}")))?;
+        crate::model::dsa::select_topk_into(
+            &dsa.scores_host[..seq_len],
+            top_k,
+            &mut dsa.topk_scratch,
+            &mut dsa.topk_out,
+        );
+        let n = dsa.topk_out.len();
+        for (dst, &src) in dsa.sel_host[..n].iter_mut().zip(dsa.topk_out.iter()) {
+            *dst = src as i32;
+        }
+        self.stream
+            .memcpy_htod(&dsa.sel_host[..n], &mut dsa.sel.slice_mut(0..n))
+            .map_err(|e| BackendError::OperationFailed(format!("dsa sel ul: {e}")))?;
+        Ok(Some(n))
     }
 
     fn process_token(&mut self, token_id: u32, need_logits: bool) -> BackendResult<Vec<f32>> {
@@ -463,6 +857,13 @@ impl DeepSeekGpuInference {
                 &mut self.kvb_buf,
             )?;
 
+            // DSA sparse selection (GLM-5.2 only; `None` everywhere else and
+            // below top_k, which is dense-equivalent). Runs here — after
+            // `qa_norm_buf` (the indexer shares the normalized Q-LoRA latent
+            // `attn_q_b` consumes) and `h_norm` (its `attn_k`/`proj` inputs)
+            // are filled, and before the block that borrows the KV caches.
+            let selection = self.dsa_select(layer_idx, position)?;
+
             // Rope + cache write, then attention.
             {
                 let config = LaunchConfig {
@@ -491,23 +892,52 @@ impl DeepSeekGpuInference {
                 )
                 .map_err(|e| BackendError::OperationFailed(format!("mla_rope_write: {e}")))?;
 
-                crate::launch_kernel!(
-                    self.stream,
-                    self.kernels.mla_attn,
-                    config,
-                    &self.q_buf,
-                    &self.k_caches[layer_idx],
-                    &self.v_caches[layer_idx],
-                    &mut self.scores_scratch,
-                    &mut self.attn_out,
-                    &meta_softmax_scale,
-                    &(position as i32),
-                    &(heads as i32),
-                    &(qk_head as i32),
-                    &(v_head as i32),
-                    &(self.max_seq as i32)
-                )
-                .map_err(|e| BackendError::OperationFailed(format!("mla_attn: {e}")))?;
+                // Matching on the pair keeps the "a selection implies DSA
+                // state" invariant unrepresentable rather than asserted: no
+                // `dsa` borrow, no sparse launch.
+                match (selection, self.dsa.as_ref()) {
+                    (Some(sel_len), Some(dsa)) => {
+                        crate::launch_kernel!(
+                            self.stream,
+                            self.kernels.mla_attn_sparse,
+                            config,
+                            &self.q_buf,
+                            &self.k_caches[layer_idx],
+                            &self.v_caches[layer_idx],
+                            &mut self.scores_scratch,
+                            &mut self.attn_out,
+                            &dsa.sel,
+                            &(sel_len as i32),
+                            &meta_softmax_scale,
+                            &(heads as i32),
+                            &(qk_head as i32),
+                            &(v_head as i32),
+                            &(self.max_seq as i32)
+                        )
+                        .map_err(|e| {
+                            BackendError::OperationFailed(format!("mla_attn_sparse: {e}"))
+                        })?;
+                    }
+                    _ => {
+                        crate::launch_kernel!(
+                            self.stream,
+                            self.kernels.mla_attn,
+                            config,
+                            &self.q_buf,
+                            &self.k_caches[layer_idx],
+                            &self.v_caches[layer_idx],
+                            &mut self.scores_scratch,
+                            &mut self.attn_out,
+                            &meta_softmax_scale,
+                            &(position as i32),
+                            &(heads as i32),
+                            &(qk_head as i32),
+                            &(v_head as i32),
+                            &(self.max_seq as i32)
+                        )
+                        .map_err(|e| BackendError::OperationFailed(format!("mla_attn: {e}")))?;
+                    }
+                }
             }
 
             linear_gpu(
@@ -779,5 +1209,159 @@ impl GpuInference for DeepSeekGpuInference {
 
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         Some(self.vram_cache_stats())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIMS: (usize, usize, usize) = (4, 32, 16);
+
+    fn dsa_layer() -> DsaLayerShape {
+        DsaLayerShape {
+            indexer_dims: Some(DIMS),
+            uses_q_lora: true,
+            k_norm_bias_named: true,
+        }
+    }
+
+    fn plain_layer() -> DsaLayerShape {
+        DsaLayerShape {
+            indexer_dims: None,
+            uses_q_lora: true,
+            k_norm_bias_named: false,
+        }
+    }
+
+    /// The happy path, and the anchor for the polarity check below: if the `!`
+    /// in `if !layer.uses_q_lora` were ever dropped, this valid model would be
+    /// rejected and this test would fail — which is the whole point of pairing
+    /// it with `rejects_a_dsa_layer_off_the_q_lora_path`.
+    #[test]
+    fn accepts_uniform_dsa_layers_on_the_q_lora_path() {
+        let layers = vec![dsa_layer(), dsa_layer(), plain_layer(), dsa_layer()];
+        validate_dsa_supported(Some(512), &layers).expect("uniform Q-LoRA DSA must be accepted");
+    }
+
+    /// A model with no indexers at all is not a DSA model; validation must not
+    /// impose the Q-LoRA requirement on it.
+    #[test]
+    fn accepts_a_model_without_indexers_even_without_q_lora() {
+        let layers = vec![plain_layer(), plain_layer()];
+        validate_dsa_supported(None, &layers).expect("no indexers means nothing to validate");
+    }
+
+    #[test]
+    fn rejects_dsa_without_a_model_level_q_lora_rank() {
+        let err = validate_dsa_supported(None, &[dsa_layer()])
+            .expect_err("DSA without q_lora_rank must be rejected");
+        assert!(
+            format!("{err}").contains("q_lora_rank"),
+            "error must name the missing config: {err}"
+        );
+    }
+
+    /// The inverse of `accepts_uniform_dsa_layers_on_the_q_lora_path`. Together
+    /// they pin the polarity of `uses_q_lora`: dropping the `!` flips both, so
+    /// no single-character inversion can leave the suite green while silently
+    /// accepting exactly the models the guard exists to reject.
+    #[test]
+    fn rejects_a_dsa_layer_off_the_q_lora_path() {
+        let layers = vec![
+            dsa_layer(),
+            DsaLayerShape {
+                indexer_dims: Some(DIMS),
+                uses_q_lora: false,
+                k_norm_bias_named: true,
+            },
+        ];
+        let err = validate_dsa_supported(Some(512), &layers)
+            .expect_err("an indexer on a direct-q_proj layer must be rejected");
+        let msg = format!("{err}");
+        assert!(msg.contains("layer 1"), "error must name the layer: {msg}");
+        assert!(
+            msg.contains("projects Q directly"),
+            "error must explain the cause: {msg}"
+        );
+    }
+
+    /// Each of the three dims independently, because the scratch is sized from
+    /// the first indexer and a mismatch in any one of them undersizes a buffer.
+    #[test]
+    fn rejects_divergent_indexer_dims_on_a_later_layer() {
+        let (h, d, r) = DIMS;
+        for (what, dims) in [
+            ("index_n_heads", (h + 1, d, r)),
+            ("index_head_dim", (h, d * 2, r)),
+            ("rope_dims", (h, d, r / 2)),
+        ] {
+            let layers = vec![
+                dsa_layer(),
+                DsaLayerShape {
+                    indexer_dims: Some(dims),
+                    uses_q_lora: true,
+                    k_norm_bias_named: true,
+                },
+            ];
+            let err = validate_dsa_supported(Some(512), &layers)
+                .expect_err(&format!("divergent {what} must be rejected"));
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("layer 1") && msg.contains("indexer dims"),
+                "error for divergent {what} must name the layer and the dims: {msg}"
+            );
+        }
+    }
+
+    /// A `rope_dims` wider than `index_head_dim` makes `dsa_rope`'s
+    /// `(d_i - rope_dims)` offset negative, so the kernel writes *ahead* of the
+    /// indexer key/query buffers — silent device memory corruption. Must be a
+    /// hard error before any device state is allocated.
+    #[test]
+    fn rejects_rope_dims_wider_than_index_head_dim() {
+        let (h, d, _) = DIMS;
+        let layers = vec![DsaLayerShape {
+            indexer_dims: Some((h, d, d + 1)),
+            uses_q_lora: true,
+            k_norm_bias_named: true,
+        }];
+        let err = validate_dsa_supported(Some(512), &layers)
+            .expect_err("rope_dims > index_head_dim must be rejected");
+        let msg = format!("{err}");
+        assert!(msg.contains("layer 0"), "error must name the layer: {msg}");
+        assert!(
+            msg.contains("rope_dims") && msg.contains("index_head_dim"),
+            "error must name both dims: {msg}"
+        );
+
+        // Caught on a *later* layer too, not just the one the geometry is
+        // sampled from (a uniform-but-invalid model must not slip past by
+        // matching `first_dims`).
+        let bad = DsaLayerShape {
+            indexer_dims: Some((h, d, d + 1)),
+            uses_q_lora: true,
+            k_norm_bias_named: true,
+        };
+        let err = validate_dsa_supported(Some(512), &[dsa_layer(), bad])
+            .expect_err("a later layer's oversized rope_dims must be rejected");
+        assert!(
+            format!("{err}").contains("layer 1"),
+            "error must name the offending layer: {err}"
+        );
+    }
+
+    /// The boundary: `rope_dims == index_head_dim` rotates the whole vector
+    /// (offset 0) and is legitimate — the guard must not be `>=`.
+    #[test]
+    fn accepts_rope_dims_equal_to_index_head_dim() {
+        let (h, d, _) = DIMS;
+        let layers = vec![DsaLayerShape {
+            indexer_dims: Some((h, d, d)),
+            uses_q_lora: true,
+            k_norm_bias_named: true,
+        }];
+        validate_dsa_supported(Some(512), &layers)
+            .expect("full-width rope (offset 0) must be accepted");
     }
 }
