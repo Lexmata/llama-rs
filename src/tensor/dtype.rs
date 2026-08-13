@@ -169,14 +169,32 @@ impl DType {
         self.block_bytes() * 8 / self.block_size()
     }
 
-    /// Calculate the byte size needed for a given number of elements
+    /// Calculate the byte size needed for a given number of elements.
+    ///
+    /// `n_elements` frequently derives from untrusted model file metadata
+    /// (GGUF/SafeTensors shapes, HuggingFace `config.json` fields) that
+    /// isn't otherwise bounded before reaching here. A plain `n_blocks *
+    /// block_bytes` wraps silently in a release build once the product
+    /// exceeds `usize::MAX`, turning a huge logical size into a small one —
+    /// the caller then allocates an undersized buffer and indexes it by the
+    /// large logical shape (CWE-190, integer-overflow-to-out-of-bounds).
+    ///
+    /// This saturates at `usize::MAX` instead of wrapping. Saturation is
+    /// safe here because every caller of this function uses the result
+    /// either as an allocation size (which will fail loudly — abort/panic
+    /// on an allocation request that large — rather than silently
+    /// undersizing) or as an "expected size" compared against an actual
+    /// buffer length (`data.len() != expected_size`,
+    /// `offset + required_size > storage.len()`), and no real buffer is
+    /// `usize::MAX` bytes long, so the comparison fails and surfaces as an
+    /// error instead of an undersized allocation.
     pub const fn size_for_elements(&self, n_elements: usize) -> usize {
         let block_size = self.block_size();
         let block_bytes = self.block_bytes();
-        // For quantized types, elements must be a multiple of block_size
-        // We round up to handle partial blocks
+        // For quantized types, elements must be a multiple of block_size.
+        // We round up to handle partial blocks.
         let n_blocks = n_elements.div_ceil(block_size);
-        n_blocks * block_bytes
+        n_blocks.saturating_mul(block_bytes)
     }
 }
 
@@ -234,6 +252,46 @@ mod tests {
         // Q4K: 144 bytes per 256 elements
         assert_eq!(DType::Q4K.size_for_elements(256), 144);
         assert_eq!(DType::Q4K.size_for_elements(512), 288);
+    }
+
+    #[test]
+    fn test_size_for_elements_saturates_on_overflow() {
+        // `size_for_elements` is `n_blocks.saturating_mul(block_bytes)` where
+        // `n_blocks == n_elements.div_ceil(block_size)`, so the result is
+        // roughly `n_elements * (block_bytes / block_size)`.
+        //
+        // That ratio decides whether overflow is even reachable:
+        //
+        // * Non-quantized types have `block_size == 1` and `block_bytes` of 4
+        //   or 8, so the ratio exceeds 1 and a large element count DOES
+        //   overflow. Saturating is what stops it wrapping to a small value
+        //   that would then under-allocate a buffer indexed by the full
+        //   logical extent.
+        // * Every quantized type stores FEWER bytes than it has elements
+        //   (Q4_0 is 18 bytes per 32, Q4K is 144 per 256), so the ratio is
+        //   below 1 and the product cannot overflow for any `usize` input.
+        //
+        // So the guard is load-bearing only for the non-quantized types. The
+        // quantized cases are asserted here as exact values rather than as
+        // saturation, because asserting saturation for them would be
+        // asserting something that can never happen — a test that passes for
+        // the wrong reason.
+        assert_eq!(DType::F64.size_for_elements(usize::MAX), usize::MAX);
+        assert_eq!(DType::F32.size_for_elements(usize::MAX), usize::MAX);
+
+        // Quantized: no overflow, so the real (large but exact) value.
+        assert_eq!(
+            DType::Q4_0.size_for_elements(usize::MAX),
+            usize::MAX.div_ceil(32) * 18
+        );
+        assert_eq!(
+            DType::Q4K.size_for_elements(usize::MAX),
+            usize::MAX.div_ceil(256) * 144
+        );
+
+        // And the ordinary path still computes what it always did.
+        assert_eq!(DType::F32.size_for_elements(10), 40);
+        assert_eq!(DType::Q4_0.size_for_elements(32), 18);
     }
 
     #[test]

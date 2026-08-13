@@ -509,12 +509,13 @@ fn run_tiny_glm_mtp(share: bool, top_k: usize) -> (Vec<u32>, llama_rs::model::de
     let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
     let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
     model.set_dsa_top_k(Some(top_k));
-    model
-        .config_mut()
+    let mut dsa = model
+        .config()
         .dsa
-        .as_mut()
-        .expect("the glm-dsa fixture must carry a DsaConfig")
-        .index_share_for_mtp_iteration = share;
+        .clone()
+        .expect("the glm-dsa fixture must carry a DsaConfig");
+    dsa.index_share_for_mtp_iteration = share;
+    model.set_dsa_config(Some(dsa));
 
     let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
         std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
@@ -685,14 +686,15 @@ fn mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer() {
          revisited"
     );
     {
-        let dsa = model
-            .config_mut()
+        let mut dsa = model
+            .config()
             .dsa
-            .as_mut()
+            .clone()
             .expect("the glm-dsa fixture must carry a DsaConfig");
         dsa.index_share_for_mtp_iteration = false;
         dsa.index_topk_freq = 2;
         dsa.index_skip_topk_offset = 1;
+        model.set_dsa_config(Some(dsa));
     }
 
     let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =

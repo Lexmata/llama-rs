@@ -463,23 +463,9 @@ impl DeepSeekModel {
         &self.config
     }
 
-    /// Mutable config access, mirroring `set_dsa_top_k`'s runtime-override
-    /// pattern for fields that don't warrant a dedicated setter (tests flip
-    /// `dsa.index_share_for_mtp_iteration` this way rather than needing a
-    /// full model rebuild per setting).
-    ///
-    /// For tests and post-load config tweaks only. Nothing validates that a
-    /// caller's edit stays consistent with `self.layers` — desyncing
-    /// `num_layers`/`hidden_size`/etc. from the built layers is possible and
-    /// unchecked, so this is deliberately hidden from the public API docs.
-    #[doc(hidden)]
-    pub fn config_mut(&mut self) -> &mut ModelConfig {
-        &mut self.config
-    }
-
     /// Narrow setter for `config.dsa`, for tests that only need to flip DSA
     /// fields (e.g. `index_share_for_mtp_iteration`) without the desync risk
-    /// of `config_mut`'s unrestricted access to the rest of `ModelConfig`
+    /// of unrestricted mutable access to the rest of `ModelConfig`
     /// (`num_layers`, `hidden_size`, etc., which must stay consistent with
     /// `self.layers`).
     pub fn set_dsa_config(&mut self, dsa: Option<DsaConfig>) {
