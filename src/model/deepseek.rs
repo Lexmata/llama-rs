@@ -186,14 +186,24 @@ impl MtpHead {
     ///
     /// `dsa_top_k` mirrors `DeepSeekModel::dsa_top_k()` (the `--dsa off`
     /// bypass: `None` forces dense regardless of `self.block.dsa`).
+    /// `mtp_layer_scheduled` is
+    /// `DsaConfig::layer_is_scheduled(config.num_layers)` — the MTP/`nextn`
+    /// block is stored at `blk.{num_layers}` (both the real GLM-5.2 GGUF's
+    /// `blk.78` with `num_layers == 78`, and this crate's own fixture), so
+    /// that is its index into the same freq/offset schedule every other
+    /// layer uses. Real HF GLM-5.2 (`freq: 4, offset: 3`) computes
+    /// `(78-3) % 4 == 3 != 0`, so the real model's own-indexing path is
+    /// dense; the GGUF pinning (`freq: 1, offset: 0`) always selects it,
+    /// matching that a real GGUF ships `blk.78.indexer.*` weights at all.
     /// `index_share_for_mtp` and `shared_selection` together carry
     /// `DsaConfig::index_share_for_mtp_iteration` and the main stack's
     /// selection at this position: they are two separate parameters, not one
-    /// `Option`, because "sharing is off" (index the draft block normally)
-    /// and "sharing is on but the main stack computed nothing here" (go
-    /// dense, do NOT fall back to self-indexing) both would otherwise
-    /// present as `shared_selection: None` — a single `Option<&[u32]>`
-    /// cannot carry both meanings, and the two require opposite behavior.
+    /// `Option`, because "sharing is off" (index the draft block normally,
+    /// subject to `mtp_layer_scheduled`) and "sharing is on but the main
+    /// stack computed nothing here" (go dense, do NOT fall back to
+    /// self-indexing) both would otherwise present as `shared_selection:
+    /// None` — a single `Option<&[u32]>` cannot carry both meanings, and the
+    /// two require opposite behavior.
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
@@ -205,6 +215,7 @@ impl MtpHead {
         hidden_size: usize,
         norm_eps: f32,
         dsa_top_k: Option<usize>,
+        mtp_layer_scheduled: bool,
         index_share_for_mtp: bool,
         shared_selection: Option<&[u32]>,
     ) -> ModelResult<(Tensor, Tensor)> {
@@ -253,7 +264,7 @@ impl MtpHead {
         let own_indexing = !index_share_for_mtp;
         let (dsa, selection_override): (DsaLayerArgs<'_>, Option<&[u32]>) = if own_indexing {
             match (&self.block.dsa, dsa_top_k) {
-                (Some(indexer), Some(top_k)) => {
+                (Some(indexer), Some(top_k)) if mtp_layer_scheduled => {
                     let key_cache = cache.dsa_key_cache[0].as_mut().ok_or_else(|| {
                         ModelError::ConfigError(
                             "MTP draft block has a loaded DSA indexer but no key \
@@ -270,13 +281,14 @@ impl MtpHead {
                     })?;
                     // Fires exactly when the draft block is about to run its
                     // own indexer: this arm is reached only when sharing is
-                    // off, the block carries a loaded indexer, and the
-                    // `--dsa off` bypass isn't in force — the same
-                    // conditions under which `forward_deepseek_layer`'s
-                    // own-compute branch unconditionally calls
-                    // `indexer.write_key` a few lines below (reached because
-                    // `selection_override` is `None` here and `dsa` is
-                    // `Some`).
+                    // off, the block carries a loaded indexer, the
+                    // `--dsa off` bypass isn't in force, and the MTP block's
+                    // schedule index (`num_layers`) is actually scheduled —
+                    // the same conditions under which
+                    // `forward_deepseek_layer`'s own-compute branch
+                    // unconditionally calls `indexer.write_key` a few lines
+                    // below (reached because `selection_override` is `None`
+                    // here and `dsa` is `Some`).
                     #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
                     MTP_INDEXER_INVOCATION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     (Some((indexer, key_cache, scratch, top_k)), None)
@@ -837,6 +849,16 @@ impl DeepSeekModel {
             .dsa
             .as_ref()
             .is_some_and(|d| d.index_share_for_mtp_iteration);
+        // The MTP/`nextn` block is stored at `blk.{num_layers}` (the real
+        // GLM-5.2 GGUF's `blk.78` with `num_layers == 78`, and this crate's
+        // own fixture) — that is its index into the same freq/offset
+        // schedule every other layer's own-indexing uses, when sharing is
+        // off. Real HF GLM-5.2 (`freq: 4, offset: 3`) does not select index
+        // 78 (`(78-3) % 4 == 3`), so the real model's draft block goes
+        // dense on the own-indexing path; the GGUF pinning (`freq: 1,
+        // offset: 0`) always selects it, consistent with a real GGUF
+        // shipping `blk.78.indexer.*` weights at all.
+        let mtp_layer_scheduled = self.dsa_layer_is_scheduled(self.config.num_layers);
 
         let argmax = |t: &Tensor| -> ModelResult<u32> {
             let d = t.as_f32()?;
@@ -899,6 +921,7 @@ impl DeepSeekModel {
                 hidden_size,
                 eps,
                 self.dsa_top_k,
+                mtp_layer_scheduled,
                 index_share_for_mtp,
                 shared_selection,
             )?;

@@ -597,6 +597,84 @@ fn mtp_index_share_off_runs_the_draft_block_indexer() {
     );
 }
 
+/// Sharing off means "index yourself, subject to the normal schedule" — not
+/// "index yourself unconditionally". The MTP/`nextn` block is stored at
+/// `blk.{num_layers}` (4 in this fixture), so that is its index into the
+/// same freq/offset schedule every other layer's own-indexing honors. A
+/// schedule that does not select that index (here: `freq: 2, offset: 1`
+/// selects 1, 3, 5, ... — never 4, since 4 is even and `(4-1) % 2 == 1`)
+/// must leave the draft block dense, exactly like an unscheduled
+/// main-stack layer, or "sharing off" would silently mean "always index
+/// yourself" regardless of the schedule the format declared. Pinned on the
+/// invocation counter, the same oracle
+/// `mtp_index_share_off_runs_the_draft_block_indexer` uses just above — an
+/// output-equality check cannot tell "went dense" from "indexed and landed
+/// on the same selection anyway".
+#[test]
+fn mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer() {
+    use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
+    use std::sync::atomic::Ordering;
+
+    let _guard = MTP_INDEXER_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let top_k = 2usize;
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(top_k);
+    let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+    let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    model.set_dsa_top_k(Some(top_k));
+    assert_eq!(
+        model.config().num_layers,
+        4,
+        "this test's freq/offset choice is picked specifically to exclude \
+         index 4 — if the fixture's layer count ever changes, this must be \
+         revisited"
+    );
+    {
+        let dsa = model
+            .config_mut()
+            .dsa
+            .as_mut()
+            .expect("the glm-dsa fixture must carry a DsaConfig");
+        dsa.index_share_for_mtp_iteration = false;
+        dsa.index_topk_freq = 2;
+        dsa.index_skip_topk_offset = 1;
+    }
+
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+    let mut cache = model.create_mla_cache();
+    let mut sampler = llama_rs::sampling::Sampler::new(
+        llama_rs::sampling::SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        },
+        model.config().vocab_size,
+    );
+
+    let before = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
+    let (_out, stats) = model
+        .generate_mtp(
+            MTP_DSA_PROMPT,
+            &mut cache,
+            backend.as_ref(),
+            MTP_DSA_MAX_TOKENS,
+            u32::MAX,
+            &mut sampler,
+        )
+        .expect("MTP speculative decode must succeed");
+    let after = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
+
+    assert!(stats.drafted > 0, "the head must actually draft");
+    assert_eq!(
+        after, before,
+        "sharing off but the schedule excludes the MTP block's own index: \
+         the draft block must stay dense, not invoke its own indexer"
+    );
+}
+
 /// Sharing changes WHERE the selection comes from, never what the model
 /// emits: both settings must produce the identical token sequence as plain
 /// decode. Run with a top_k small enough that DSA genuinely sparsifies, so
