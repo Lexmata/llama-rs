@@ -208,7 +208,7 @@ enum Commands {
         #[arg(long)]
         top_k: Option<usize>,
 
-        /// Top-P (nucleus) sampling [default: from config, else 0.9]
+        /// Top-P (nucleus) sampling [default: from config, else 0.95]
         #[arg(long)]
         top_p: Option<f32>,
 
@@ -895,7 +895,13 @@ fn main() {
                         system_prompt.as_deref(),
                         n_predict.or(cfg.chat.max_tokens).unwrap_or(512),
                         temperature.or(cfg.chat.temperature).unwrap_or(0.7),
-                        top_p.or(cfg.chat.top_p).unwrap_or(0.9),
+                        // Same resolution the LOCAL chat path uses, rather
+                        // than a hardcoded 0.9: `to_chat_engine_config` layers
+                        // `[chat]` over `[generation]`, whose default is 0.95.
+                        // Hardcoding here meant `chat --server` silently used a
+                        // different nucleus than `chat` against the same config
+                        // — a divergence a user could not predict or see.
+                        top_p.or(cfg.chat.top_p).unwrap_or(cfg.generation.top_p),
                         api_key.as_deref(),
                     ) {
                         eprintln!("Error: {}", e);
@@ -2321,7 +2327,7 @@ fn run_models_command(action: ModelAction) -> Result<(), Box<dyn std::error::Err
 /// Handle RAG subcommands
 #[cfg(feature = "rag")]
 fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> {
-    use llama_rs::rag::{RagConfig, RagContextBuilder, RagStore, example_config};
+    use llama_rs::rag::{RagConfig, RagStore, example_config};
 
     // Create tokio runtime for async operations
     let rt = tokio::runtime::Runtime::new()?;
@@ -2366,174 +2372,76 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
         RagAction::Index {
             path,
             config,
-            database_url,
-            table,
-            chunk_size,
-            chunk_overlap,
+            database_url: _,
+            table: _,
+            chunk_size: _,
+            chunk_overlap: _,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{NewDocument, TextChunker};
-                use std::path::Path;
+                // Load config first so config-file/CLI mistakes are still
+                // reported before the embedding-model error below.
+                let _cfg = RagConfig::load(config.as_deref())?;
 
-                // Load config
-                let mut cfg = RagConfig::load(config.as_deref())?;
-
-                // Apply CLI overrides
-                if let Some(url) = database_url {
-                    cfg.database.connection_string = url;
-                }
-                if let Some(t) = table {
-                    cfg.embeddings.table_name = t;
-                }
-
-                println!("Indexing documents from: {}", path);
-
-                let store = RagStore::connect(cfg).await?;
-
-                let chunker = TextChunker::new(chunk_size).with_overlap(chunk_overlap);
-                let path = Path::new(&path);
-
-                let mut total_chunks = 0;
-
-                if path.is_file() {
-                    let content = std::fs::read_to_string(path)?;
-                    let chunks = chunker.chunk(&content);
-
-                    for chunk in chunks {
-                        let embedding = vec![0.0f32; store.config().embedding_dim()];
-
-                        let doc = NewDocument {
-                            content: chunk,
-                            embedding,
-                            metadata: Some(serde_json::json!({
-                                "source": path.to_string_lossy()
-                            })),
-                        };
-
-                        store.insert(doc).await?;
-                        total_chunks += 1;
-                    }
-                } else if path.is_dir() {
-                    for entry in std::fs::read_dir(path)? {
-                        let entry = entry?;
-                        let file_path = entry.path();
-
-                        if file_path.is_file()
-                            && let Ok(content) = std::fs::read_to_string(&file_path) {
-                                let chunks = chunker.chunk(&content);
-
-                                for chunk in chunks {
-                                    let embedding = vec![0.0f32; store.config().embedding_dim()];
-
-                                    let doc = NewDocument {
-                                        content: chunk,
-                                        embedding,
-                                        metadata: Some(serde_json::json!({
-                                            "source": file_path.to_string_lossy()
-                                        })),
-                                    };
-
-                                    store.insert(doc).await?;
-                                    total_chunks += 1;
-                                }
-                            }
-                    }
-                }
-
-                println!("\nIndexed {} chunks", total_chunks);
-                println!("\nNote: Using placeholder embeddings. For production, integrate a real embedding model.");
-
-                Ok::<_, Box<dyn std::error::Error>>(())
+                // `rag index` has no embedding model wired in: this command
+                // does not accept a `--model` argument, so there is no
+                // EmbeddingGenerator (src/rag/embedding.rs) available to turn
+                // chunk text into a real vector. Storing placeholder zero
+                // vectors would make every future `rag search` against this
+                // table compare a query against rows that are all
+                // indistinguishable from one another — not a degraded
+                // index, a meaningless one. Refuse to run rather than write
+                // data that looks indexed but is not.
+                Err::<(), Box<dyn std::error::Error>>(
+                    llama_rs::rag::RagError::EmbeddingError(format!(
+                        "rag index cannot generate embeddings for '{}': no embedding model is \
+                         wired into this command (it takes no --model argument). Indexing with \
+                         placeholder zero vectors would make every later `rag search` result \
+                         meaningless. Load a real EmbeddingGenerator (see \
+                         src/rag/embedding.rs) and pass it into this command before indexing.",
+                        path
+                    ))
+                    .into(),
+                )
             })?;
         }
 
         RagAction::Search {
             query,
             config,
-            database_url,
-            table,
-            limit,
-            filters,
+            database_url: _,
+            table: _,
+            limit: _,
+            filters: _,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::MetadataFilter;
+                // Load config first so config-file mistakes are still
+                // reported before the embedding-model error below.
+                let _cfg = RagConfig::load(config.as_deref())?;
 
-                // Load config
-                let mut cfg = RagConfig::load(config.as_deref())?;
-
-                // Apply CLI overrides
-                if let Some(url) = database_url {
-                    cfg.database.connection_string = url;
-                }
-                if let Some(t) = table {
-                    cfg.embeddings.table_name = t;
-                }
-                if let Some(l) = limit {
-                    cfg.search.max_results = l;
-                }
-
-                // Parse filters
-                let filter = if filters.is_empty() {
-                    None
-                } else {
-                    let parsed: Result<Vec<MetadataFilter>, _> =
-                        filters.iter().map(|f| MetadataFilter::parse(f)).collect();
-
-                    match parsed {
-                        Ok(fs) if fs.len() == 1 => Some(fs.into_iter().next().unwrap()),
-                        Ok(fs) => Some(MetadataFilter::and(fs)),
-                        Err(e) => {
-                            eprintln!("Error parsing filter: {}", e);
-                            return Err(e.into());
-                        }
-                    }
-                };
-
-                println!("Searching for: \"{}\"", query);
-                if !filters.is_empty() {
-                    println!("Filters: {:?}", filters);
-                }
-                println!();
-
-                let store = RagStore::connect(cfg).await?;
-
-                // Generate query embedding (placeholder)
-                let query_embedding = vec![0.0f32; store.config().embedding_dim()];
-
-                let results = store
-                    .search_with_filter(&query_embedding, limit, filter)
-                    .await?;
-
-                if results.is_empty() {
-                    println!("No results found.");
-                } else {
-                    println!("Found {} results:\n", results.len());
-
-                    for (i, doc) in results.iter().enumerate() {
-                        let score = doc.score.map(|s| format!("{:.4}", s)).unwrap_or_default();
-                        let preview: String = doc.content.chars().take(200).collect();
-
-                        println!("{}. [{}] {}", i + 1, score, preview);
-                        if let Some(meta) = &doc.metadata {
-                            println!(
-                                "   Metadata: {}",
-                                serde_json::to_string_pretty(meta).unwrap_or_default()
-                            );
-                        }
-                        println!();
-                    }
-
-                    // Show context builder example
-                    let context = RagContextBuilder::new(results).with_scores(true).build();
-
-                    println!("--- Combined Context ---");
-                    println!("{}", &context[..context.len().min(500)]);
-                    if context.len() > 500 {
-                        println!("... (truncated)");
-                    }
-                }
-
-                Ok::<_, Box<dyn std::error::Error>>(())
+                // `rag search` has no embedding model wired in: this command
+                // does not accept a `--model` argument, so there is no
+                // EmbeddingGenerator (src/rag/embedding.rs) available to turn
+                // the query text into a real vector. Comparing pgvector
+                // distances against a placeholder zero vector produces
+                // numbers that look like similarity scores but are
+                // meaningless and arbitrary — every stored row is equally
+                // (non-)close to the origin, not to the actual query.
+                // Refuse to run rather than print results a user could
+                // mistake for real search hits. Fail before even connecting
+                // to the store, since there is nothing useful to look up
+                // without a real query vector.
+                Err::<(), Box<dyn std::error::Error>>(
+                    llama_rs::rag::RagError::EmbeddingError(format!(
+                        "rag search cannot generate an embedding for query '{}': no embedding \
+                         model is wired into this command (it takes no --model argument). \
+                         Comparing against a placeholder zero vector would produce distances \
+                         that look like similarity scores but are meaningless. Load a real \
+                         EmbeddingGenerator (see src/rag/embedding.rs) and pass it into this \
+                         command before searching.",
+                        query
+                    ))
+                    .into(),
+                )
             })?;
         }
 
