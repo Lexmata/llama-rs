@@ -1028,36 +1028,63 @@ fn gpu_batched_prefill_equals_sequential_prefill() {
 
     let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    // 5 tokens: large enough that an off-by-one in a batched causal boundary
+    // is actually visible (a reviewer of this oracle noted T=2 catches less
+    // than T=4+ — too few rows and a wrong attend-range can coincide with
+    // the right one).
     const PROMPT: &[u32] = &[3, 4, 5, 6, 7];
     const PROBE: u32 = 8;
 
-    let mut sequential = build_gpu_fixture(&path, None);
-    for &t in PROMPT {
-        sequential
-            .prefill_token(t)
-            .expect("sequential prefill must succeed");
+    // Per-length probing, not just a single probe after the full N-token
+    // prefill.
+    //
+    // WHY: a probe only after the full prefill is the cheapest check of the
+    // common case (kept below, as the len == PROMPT.len() iteration), but
+    // it has a blind spot for intermediate causal masking. Task 3 batches
+    // attention by writing every row's KV first, then having each row
+    // attend over 0..=pos+i; an off-by-one there (row 2 wrongly attending
+    // over row 3's already-written, "future" KV, say) is the single most
+    // likely bug in the whole milestone. That bug corrupts an
+    // INTERMEDIATE row's own attention output while leaving the FINAL
+    // row's KV content — and hence a full-prefix-only probe — completely
+    // unaffected. Probing after every intermediate prefill length forces
+    // each row's own KV write to be exercised and observed on its own, by
+    // making that row the last (and only fully-visible) row of its own
+    // batched call. Do not simplify this back to a single full-prefix
+    // probe on the grounds that it looks redundant with the loop's last
+    // iteration — it is not: it is the only thing here that would catch
+    // Task 3's most likely failure mode.
+    for len in 1..=PROMPT.len() {
+        let prefix = &PROMPT[..len];
+
+        let mut sequential = build_gpu_fixture(&path, None);
+        for &t in prefix {
+            sequential
+                .prefill_token(t)
+                .expect("sequential prefill must succeed");
+        }
+        let seq_probe_logits = sequential
+            .forward(PROBE)
+            .expect("probe forward after sequential prefill must succeed");
+
+        let mut batched = build_gpu_fixture(&path, None);
+        let mask = RowMask {
+            logits: RowSelect::None,
+            hidden: RowSelect::None,
+        };
+        batched
+            .process_tokens(prefix, mask)
+            .expect("batched prefill must succeed");
+        let batched_probe_logits = batched
+            .forward(PROBE)
+            .expect("probe forward after batched prefill must succeed");
+
+        assert_eq!(
+            batched_probe_logits, seq_probe_logits,
+            "prefill length {len}: a batched {len}-token prefill must leave \
+             the model in the same state as {len} sequential forwards"
+        );
     }
-    let seq_probe_logits = sequential
-        .forward(PROBE)
-        .expect("probe forward after sequential prefill must succeed");
-
-    let mut batched = build_gpu_fixture(&path, None);
-    let mask = RowMask {
-        logits: RowSelect::None,
-        hidden: RowSelect::None,
-    };
-    batched
-        .process_tokens(PROMPT, mask)
-        .expect("batched N-token prefill must succeed");
-    let batched_probe_logits = batched
-        .forward(PROBE)
-        .expect("probe forward after batched prefill must succeed");
-
-    assert_eq!(
-        batched_probe_logits, seq_probe_logits,
-        "an N-token batched prefill must leave the model in the same state as \
-         N sequential forwards"
-    );
 }
 
 /// [`llama_rs::model::FORWARD_BATCH_PASS_COUNT`] must advance by exactly the
