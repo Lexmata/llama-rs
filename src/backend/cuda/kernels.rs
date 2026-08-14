@@ -2115,6 +2115,441 @@ __global__ void mla_attn_sparse(
     }
 }
 
+// ============================================================================
+// Row-batched variants (GLM-5.2 phase 6d, Task 2)
+//
+// Each kernel processes `n_rows` rows out of a row-major-by-row buffer (row
+// `i` at offset `i * n`, never interleaved — see `deepseek_gpu.rs`'s T-row
+// scratch buffers). The row a given block handles comes from `blockIdx.y`
+// (`blockIdx.x` already indexes within a row), guarded by
+// `if (row >= n_rows) return;` so a grid sized larger than the actual row
+// count cannot write out of bounds.
+//
+// `x_row_offset`/`out_row_offset` (norm/matmul kernels) let one launch either
+// batch all T rows of two T-wide buffers in lockstep (offsets 0, n_rows = T)
+// or process exactly one row `r` of a T-wide input against a single-row-sized
+// scratch output at offset 0 (`x_row_offset = r, out_row_offset = 0,
+// n_rows = 1`) — the shape the still-per-row DSA/attention/MoE stages need
+// (Tasks 3-5 batch those; this task only widens their inputs/outputs).
+// add/mul/silu use one `row_offset` since every caller keeps their operand
+// buffers row-aligned. Weights, norm weight/bias, and matmul/bias operands
+// are shared across rows and are never row-indexed.
+//
+// Each kernel is REQUIRED to be byte-identical to its single-row twin at
+// n_rows == 1 (offsets 0) — see `gpu_batched_t1_is_byte_identical_to_single_token`
+// in tests/glm_dsa_gpu.rs, the regression net for this entire refactor.
+
+__global__ void add_f32_rows(const float* a, const float* b, float* out,
+                              int n, int row_offset, int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    int base = (row_offset + row) * n;
+    out[base + idx] = a[base + idx] + b[base + idx];
+}
+
+// Broadcasts a shared (non-row-indexed) `bias[n]` onto `n_rows` rows read
+// from `out_in` at `in_row_offset` and written to `out` at `out_row_offset`.
+// The two offsets are independent (not one shared `row_offset`) because the
+// caller writes into a small freshly-allocated `out` scratch buffer sized
+// only `n * n_rows` — its own row 0 is `in_row_offset`'s row, not row
+// `in_row_offset` of some larger buffer.
+__global__ void add_bias_rows(const float* out_in, const float* bias,
+                               float* out, int n, int in_row_offset,
+                               int out_row_offset, int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    out[(out_row_offset + row) * n + idx] =
+        out_in[(in_row_offset + row) * n + idx] + bias[idx];
+}
+
+__global__ void mul_f32_rows(const float* a, const float* b, float* out,
+                              int n, int row_offset, int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    int base = (row_offset + row) * n;
+    out[base + idx] = a[base + idx] * b[base + idx];
+}
+
+// `x_row_offset`/`out_row_offset` are independent for the same reason as
+// `add_bias_rows`: [`silu_gpu_rows`] writes into a small freshly-allocated
+// `out` temp buffer (sized `n * n_rows`, its own row 0 at `out_row_offset`)
+// while reading `x` — the real, possibly larger, T-wide buffer — starting at
+// `x_row_offset`.
+__global__ void silu_f32_rows(const float* x, float* out, int n,
+                               int x_row_offset, int out_row_offset,
+                               int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float val = x[(x_row_offset + row) * n + idx];
+    out[(out_row_offset + row) * n + idx] = val / (1.0f + expf(-val));
+}
+
+__global__ void rms_norm_fused_rows(const float* x, const float* weight,
+                                     float* out, float eps, int n,
+                                     int x_row_offset, int out_row_offset,
+                                     int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    const float* xr = x + (x_row_offset + row) * n;
+    float* outr = out + (out_row_offset + row) * n;
+
+    extern __shared__ float sdata[];
+    int tid = threadIdx.x;
+    int stride = blockDim.x;
+
+    float local_sum = 0.0f;
+    for (int i = tid; i < n; i += stride) {
+        float v = xr[i];
+        local_sum += v * v;
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float rms = sqrtf(sdata[0] / (float)n + eps);
+        sdata[0] = 1.0f / rms;
+    }
+    __syncthreads();
+
+    float rms_inv = sdata[0];
+    for (int i = tid; i < n; i += stride) {
+        outr[i] = xr[i] * rms_inv * weight[i];
+    }
+}
+
+__global__ void layer_norm_fused_rows(const float* x, const float* weight,
+                                       const float* bias, float* out,
+                                       float eps, int n,
+                                       int x_row_offset, int out_row_offset,
+                                       int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    const float* xr = x + (x_row_offset + row) * n;
+    float* outr = out + (out_row_offset + row) * n;
+
+    extern __shared__ float sdata[];
+    int tid = threadIdx.x;
+    int stride = blockDim.x;
+
+    float local_sum = 0.0f;
+    for (int i = tid; i < n; i += stride) {
+        local_sum += xr[i];
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    float mean = sdata[0] / (float)n;
+    __syncthreads();
+
+    float local_var = 0.0f;
+    for (int i = tid; i < n; i += stride) {
+        float d = xr[i] - mean;
+        local_var += d * d;
+    }
+    sdata[tid] = local_var;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        sdata[0] = 1.0f / sqrtf(sdata[0] / (float)n + eps);
+    }
+    __syncthreads();
+
+    float inv_std = sdata[0];
+    for (int i = tid; i < n; i += stride) {
+        outr[i] = (xr[i] - mean) * inv_std * weight[i] + bias[i];
+    }
+}
+
+__global__ void vec_mat_f32_rows(const float* vec, const float* mat, float* out,
+                                  int k, int n,
+                                  int x_row_offset, int out_row_offset,
+                                  int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    float sum = 0.0f;
+    for (int i = 0; i < k; i++) {
+        sum += vecr[i] * mat[i + col * k];
+    }
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q4k_rows(const unsigned char* weight, const float* vec,
+                                  float* out, int k, int n,
+                                  int x_row_offset, int out_row_offset,
+                                  int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 256;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 144;
+
+        unsigned short d_bits = block[0] | (block[1] << 8);
+        unsigned short dmin_bits = block[2] | (block[3] << 8);
+        float d = half_to_float(d_bits);
+        float dmin = half_to_float(dmin_bits);
+
+        float scales[8], mins[8];
+        for (int j = 0; j < 4; j++) {
+            scales[j] = (float)(block[4 + j] & 0x3F);
+            mins[j] = (float)(block[4 + j + 4] & 0x3F);
+        }
+        for (int j = 4; j < 8; j++) {
+            scales[j] = (float)((block[4 + j + 4] & 0x0F) | ((block[4 + j - 4] >> 6) << 4));
+            mins[j] = (float)(((block[4 + j + 4] >> 4) & 0x0F) | ((block[4 + j] >> 6) << 4));
+        }
+
+        const unsigned char* qs = block + 16;
+        int vec_base = block_idx * 256;
+        int qs_idx = 0;
+        int is = 0;
+
+        for (int group = 0; group < 4; group++) {
+            float d1 = d * scales[is];
+            float m1 = dmin * mins[is];
+            float d2 = d * scales[is + 1];
+            float m2 = dmin * mins[is + 1];
+
+            for (int l = 0; l < 32; l++) {
+                float q = (float)(qs[qs_idx + l] & 0x0F);
+                float val = d1 * q - m1;
+                sum += vecr[vec_base] * val;
+                vec_base++;
+            }
+
+            for (int l = 0; l < 32; l++) {
+                float q = (float)((qs[qs_idx + l] >> 4) & 0x0F);
+                float val = d2 * q - m2;
+                sum += vecr[vec_base] * val;
+                vec_base++;
+            }
+
+            qs_idx += 32;
+            is += 2;
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q8_0_rows(const unsigned char* weight, const float* vec,
+                                   float* out, int k, int n,
+                                   int x_row_offset, int out_row_offset,
+                                   int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 32;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 34;
+
+        unsigned short d_bits = block[0] | (block[1] << 8);
+        float d = half_to_float(d_bits);
+
+        const signed char* qs = (const signed char*)(block + 2);
+        int vec_base = block_idx * 32;
+
+        for (int i = 0; i < 32; i++) {
+            float val = d * (float)qs[i];
+            sum += vecr[vec_base + i] * val;
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q4_0_rows(const unsigned char* weight, const float* vec,
+                                   float* out, int k, int n,
+                                   int x_row_offset, int out_row_offset,
+                                   int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 32;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 18;
+
+        unsigned short d_bits = block[0] | (block[1] << 8);
+        float d = half_to_float(d_bits);
+
+        const unsigned char* qs = block + 2;
+        int vec_base = block_idx * 32;
+
+        for (int i = 0; i < 16; i++) {
+            unsigned char byte = qs[i];
+            float q_lo = (float)((byte & 0x0F) - 8);
+            float q_hi = (float)(((byte >> 4) & 0x0F) - 8);
+
+            sum += vecr[vec_base + i] * (d * q_lo);
+            sum += vecr[vec_base + i + 16] * (d * q_hi);
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q6k_rows(const unsigned char* weight, const float* vec,
+                                  float* out, int k, int n,
+                                  int x_row_offset, int out_row_offset,
+                                  int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 256;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 210;
+
+        unsigned short d_bits = block[208] | (block[209] << 8);
+        float d = half_to_float(d_bits);
+
+        int vec_base = block_idx * 256;
+
+        for (int ng = 0; ng < 2; ng++) {
+            int ql_base = ng * 64;
+            int qh_base = 128 + ng * 32;
+            int sc_base = 192 + ng * 8;
+            int o_base = ng * 128;
+
+            for (int l = 0; l < 32; l++) {
+                int is_idx = l / 16;
+
+                int q1 = ((block[ql_base + l] & 0x0F) | ((block[qh_base + l] & 0x03) << 4)) - 32;
+                int q2 = ((block[ql_base + l + 32] & 0x0F) | (((block[qh_base + l] >> 2) & 0x03) << 4)) - 32;
+                int q3 = ((block[ql_base + l] >> 4) | (((block[qh_base + l] >> 4) & 0x03) << 4)) - 32;
+                int q4 = ((block[ql_base + l + 32] >> 4) | (((block[qh_base + l] >> 6) & 0x03) << 4)) - 32;
+
+                float sc1 = d * (float)((signed char)block[sc_base + is_idx]);
+                float sc2 = d * (float)((signed char)block[sc_base + is_idx + 2]);
+                float sc3 = d * (float)((signed char)block[sc_base + is_idx + 4]);
+                float sc4 = d * (float)((signed char)block[sc_base + is_idx + 6]);
+
+                sum += vecr[vec_base + o_base + l]      * (sc1 * (float)q1);
+                sum += vecr[vec_base + o_base + l + 32]  * (sc2 * (float)q2);
+                sum += vecr[vec_base + o_base + l + 64]  * (sc3 * (float)q3);
+                sum += vecr[vec_base + o_base + l + 96]  * (sc4 * (float)q4);
+            }
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q5k_rows(const unsigned char* weight, const float* vec,
+                                  float* out, int k, int n,
+                                  int x_row_offset, int out_row_offset,
+                                  int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 256;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 176;
+
+        unsigned short d_bits = block[0] | (block[1] << 8);
+        unsigned short dmin_bits = block[2] | (block[3] << 8);
+        float d = half_to_float(d_bits);
+        float dmin = half_to_float(dmin_bits);
+
+        float scales[8], mins[8];
+        for (int j = 0; j < 4; j++) {
+            scales[j] = (float)(block[4 + j] & 0x3F);
+            mins[j] = (float)(block[4 + j + 4] & 0x3F);
+        }
+        for (int j = 4; j < 8; j++) {
+            scales[j] = (float)((block[4 + j + 4] & 0x0F) | ((block[4 + j - 4] >> 6) << 4));
+            mins[j] = (float)(((block[4 + j + 4] >> 4) & 0x0F) | ((block[4 + j] >> 6) << 4));
+        }
+
+        const unsigned char* qh = block + 16;
+        const unsigned char* qs = block + 48;
+
+        int vec_base = block_idx * 256;
+        int qs_idx = 0;
+        int is = 0;
+        unsigned char u1 = 1;
+        unsigned char u2 = 2;
+
+        for (int group = 0; group < 4; group++) {
+            float d1 = d * scales[is];
+            float m1 = dmin * mins[is];
+            float d2 = d * scales[is + 1];
+            float m2 = dmin * mins[is + 1];
+
+            for (int l = 0; l < 32; l++) {
+                float lo4 = (float)(qs[qs_idx + l] & 0x0F);
+                float hi5 = (qh[l] & u1) ? 16.0f : 0.0f;
+                sum += vecr[vec_base] * (d1 * (lo4 + hi5) - m1);
+                vec_base++;
+            }
+
+            for (int l = 0; l < 32; l++) {
+                float hi4 = (float)((qs[qs_idx + l] >> 4) & 0x0F);
+                float hi5 = (qh[l] & u2) ? 16.0f : 0.0f;
+                sum += vecr[vec_base] * (d2 * (hi4 + hi5) - m2);
+                vec_base++;
+            }
+
+            qs_idx += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
 } // extern "C"
 "#;
 
@@ -2211,6 +2646,20 @@ pub struct CudaKernels {
 
     // MoE accumulation
     pub scaled_add_f32: CudaFunction,
+
+    // Row-batched variants (GLM-5.2 phase 6d, Task 2)
+    pub add_f32_rows: CudaFunction,
+    pub add_bias_rows: CudaFunction,
+    pub mul_f32_rows: CudaFunction,
+    pub silu_f32_rows: CudaFunction,
+    pub rms_norm_fused_rows: CudaFunction,
+    pub layer_norm_fused_rows: CudaFunction,
+    pub vec_mat_f32_rows: CudaFunction,
+    pub vec_mat_q4k_rows: CudaFunction,
+    pub vec_mat_q8_0_rows: CudaFunction,
+    pub vec_mat_q4_0_rows: CudaFunction,
+    pub vec_mat_q6k_rows: CudaFunction,
+    pub vec_mat_q5k_rows: CudaFunction,
 }
 
 impl CudaKernels {
@@ -2304,6 +2753,18 @@ impl CudaKernels {
             mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
             mamba2_recurrent: load("mamba2_recurrent")?,
             mamba2_group_norm: load("mamba2_group_norm")?,
+            add_f32_rows: load("add_f32_rows")?,
+            add_bias_rows: load("add_bias_rows")?,
+            mul_f32_rows: load("mul_f32_rows")?,
+            silu_f32_rows: load("silu_f32_rows")?,
+            rms_norm_fused_rows: load("rms_norm_fused_rows")?,
+            layer_norm_fused_rows: load("layer_norm_fused_rows")?,
+            vec_mat_f32_rows: load("vec_mat_f32_rows")?,
+            vec_mat_q4k_rows: load("vec_mat_q4k_rows")?,
+            vec_mat_q8_0_rows: load("vec_mat_q8_0_rows")?,
+            vec_mat_q4_0_rows: load("vec_mat_q4_0_rows")?,
+            vec_mat_q6k_rows: load("vec_mat_q6k_rows")?,
+            vec_mat_q5k_rows: load("vec_mat_q5k_rows")?,
         })
     }
 }
