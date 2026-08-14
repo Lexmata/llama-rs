@@ -675,16 +675,16 @@ pub enum IndexerType {
 /// DeepSeek Sparse Attention (DSA) "lightning indexer" configuration
 /// (GLM-5.2).
 ///
-/// On the GGUF path every transformer layer computes and applies its own
-/// lightning indexer — confirmed by inspecting a real GLM-5.2 GGUF, where
-/// every `blk.N.indexer.*` tensor set is present for every layer `N` and no
-/// `indexer_types` / `topk_freq` / `skip_offset` sharing-schedule metadata
-/// exists. There is no full/shared indexer-sharing schedule in the GGUF
-/// representation, so the loader pins `freq: 1, offset: 0`.
-///
-/// An HF `config.json` DOES declare a schedule, and it is honored — see
-/// [`DsaConfig::layer_is_scheduled`]. The two formats therefore select
-/// different layers for the same model.
+/// A real GLM-5.2 GGUF ships a complete `blk.N.indexer.*` tensor set for
+/// every layer `N`, but carries none of the schedule metadata
+/// (`indexer_types` / `index_topk_freq` / `index_skip_topk_offset`) that the
+/// published `zai-org/GLM-5.2` `config.json` declares — the conversion drops
+/// those keys. Weights being present for every layer says nothing about
+/// which layers the reference model actually runs the indexer on, so the
+/// GGUF loader pins the published schedule values explicitly rather than
+/// inferring "every layer indexes" from the weight set. Both formats
+/// therefore produce the same schedule for the same model; see
+/// [`DsaConfig::layer_is_scheduled`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DsaConfig {
     /// Number of indexer attention heads.
@@ -693,27 +693,39 @@ pub struct DsaConfig {
     pub index_head_dim: usize,
     /// Number of tokens selected by the indexer's top-k.
     pub index_topk: usize,
-    /// Indexing frequency in layers, as declared by an HF `config.json`;
-    /// `1` for GGUF-loaded models, which carry no such key. Read by the
+    /// Indexing frequency in layers (HF `index_topk_freq`). Read by the
     /// forward path via [`DsaConfig::layer_is_scheduled`] on both the CPU
     /// and CUDA backends.
     ///
     /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
     /// field; a missing key defaults to `0`, which `layer_is_scheduled`
-    /// clamps to `1` — the same "every layer indexes" behavior GGUF loading
-    /// pins explicitly.
+    /// clamps to `1` ("every layer past the offset indexes").
     #[serde(default)]
     pub index_topk_freq: usize,
-    /// Leading layers that stay dense before top-k indexing begins, as
-    /// declared by an HF `config.json`; `0` for GGUF-loaded models, which
-    /// carry no such key. Read by the forward path via
+    /// Phase offset, in layers, applied on top of `first_k_dense_replace`
+    /// before the every-`index_topk_freq`-th cadence starts (HF
+    /// `index_skip_topk_offset`). Read by the forward path via
     /// [`DsaConfig::layer_is_scheduled`] on both the CPU and CUDA backends.
     ///
     /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
-    /// field; a missing key defaults to `0`, matching the GGUF-style "no
-    /// skip" behavior.
+    /// field; a missing key defaults to `0` (no extra phase shift).
     #[serde(default)]
     pub index_skip_topk_offset: usize,
+    /// Mirror of [`DeepSeekMoeConfig::first_k_dense_replace`] (HF
+    /// `first_k_dense_replace`, GGUF `*.leading_dense_block_count`): the
+    /// count of leading dense-FFN layers, each of which also carries a full
+    /// indexer. It is duplicated here — rather than read off the MoE config
+    /// at the call site — because it is a *term of the indexer schedule*
+    /// (see [`DsaConfig::layer_is_scheduled`]), and both backends query that
+    /// schedule through a `&DsaConfig` alone. Every construction site must
+    /// set it from the same value it sets
+    /// `DeepSeekMoeConfig::first_k_dense_replace` from.
+    ///
+    /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
+    /// field; a missing key defaults to `0`, which degenerates the schedule
+    /// to the pre-CAI-41 offset/frequency-only form.
+    #[serde(default)]
+    pub first_k_dense_replace: usize,
     /// Advisory-only declaration of whether the indexer's RoPE uses an
     /// interleaved (GPT-NeoX style) layout. The forward path MUST NOT read
     /// this field: both the CPU and CUDA indexer RoPE implementations are
@@ -765,12 +777,18 @@ pub struct DsaConfig {
     /// ("the draft block indexes itself" — see above).
     #[serde(default)]
     pub index_share_for_mtp_iteration: bool,
-    /// Advisory-only per-layer indexer variant (`Full` vs `Shared`), sourced
+    /// Authoritative per-layer indexer variant (`Full` vs `Shared`), sourced
     /// from an HF `config.json`'s explicit `indexer_types` array when
     /// present. This is HF-side metadata that the GGUF conversion does not
-    /// carry — `None` when absent (including always for GGUF-loaded
-    /// models). The forward path MUST NOT read this field: every layer
-    /// computes and applies its own indexer regardless of this value.
+    /// carry — `None` when absent (including always for GGUF-loaded models,
+    /// which fall back to the closed-form schedule).
+    ///
+    /// When present this array DECIDES: it is the model's own unambiguous
+    /// statement of which layers compute a selection, so
+    /// [`DsaConfig::layer_is_scheduled`] consults it before the closed form.
+    /// The two are expected to agree (they do for real GLM-5.2 —
+    /// [`DsaConfig::schedule_disagreements`] is run at HF load time and
+    /// warns if they ever do not).
     ///
     /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
     /// field; a missing key defaults to `None`, matching the GGUF/absent
@@ -780,32 +798,86 @@ pub struct DsaConfig {
 }
 
 impl DsaConfig {
-    /// Whether `layer_idx` runs the lightning indexer under this config's
-    /// declared schedule: the first `index_skip_topk_offset` layers stay
-    /// dense, then every `index_topk_freq`-th layer indexes.
+    /// Whether `layer_idx` COMPUTES a lightning-indexer selection
+    /// (`IndexerType::Full`). A layer for which this is `false`
+    /// (`IndexerType::Shared`) does not compute one — it reuses the most
+    /// recent `Full` layer's selection instead of attending densely; see
+    /// `forward_deepseek_layer`.
     ///
-    /// An HF `config.json` for GLM-5.2 supplies `index_topk_freq: 4` and
-    /// `index_skip_topk_offset: 3`, so honoring it is what matches the
-    /// reference model on the SafeTensors path. A GGUF carries no schedule
-    /// keys and the loader pins `freq: 1, offset: 0`, making this a no-op
-    /// there — every layer indexes, as the GGUF's own per-layer
-    /// `blk.N.indexer.*` weight sets imply. The two formats therefore
-    /// diverge for the same model; that follows from taking each format's
-    /// own declaration at face value rather than overriding one with the
-    /// other.
+    /// The explicit [`Self::layer_types`] array decides when present: it is
+    /// the model's own per-layer statement, so nothing is inferred where it
+    /// exists. The closed form below is the fallback for indices the array
+    /// does not cover — the whole stack on the GGUF path (no `indexer_types`
+    /// key survives conversion), and the MTP/`nextn` block, which sits at
+    /// index `num_layers`, one past the end of an array sized
+    /// `num_hidden_layers`.
     ///
-    /// (The fixture in `write_tiny_glm_safetensors` uses `offset: 1` for a
-    /// 4-layer toy model; do not read fixture values as the real model's.)
+    /// Closed form, which reproduces real GLM-5.2's 78-entry
+    /// `indexer_types` array exactly (`first_k_dense_replace: 3`,
+    /// `index_skip_topk_offset: 3`, `index_topk_freq: 4` -> full at
+    /// 0,1,2,6,10,...,74):
     ///
-    /// Both the CPU and the fused CUDA path route through here, so a
-    /// non-scheduled layer takes the plain dense path on both.
+    /// ```text
+    /// full(i) <=> i < first_k_dense_replace
+    ///          || (i >= start && (i - start) % freq == 0),
+    ///     where start = first_k_dense_replace + index_skip_topk_offset
+    /// ```
+    ///
+    /// i.e. every leading dense-FFN layer carries a full indexer, then the
+    /// cadence resumes every `freq`-th layer from `start`. Omitting the
+    /// `first_k_dense_replace` term (as this method did before CAI-41)
+    /// phase-shifts the cadence by exactly that many layers and agrees with
+    /// the real array on ZERO layers.
+    ///
+    /// Both the CPU and the fused CUDA path route through here, so both pick
+    /// the same `Full` layers.
     pub fn layer_is_scheduled(&self, layer_idx: usize) -> bool {
+        if let Some(kind) = self
+            .layer_types
+            .as_ref()
+            .and_then(|types| types.get(layer_idx))
+        {
+            return matches!(kind, IndexerType::Full);
+        }
+        self.closed_form_layer_is_scheduled(layer_idx)
+    }
+
+    /// The closed-form half of [`Self::layer_is_scheduled`], without the
+    /// [`Self::layer_types`] override. Public so a load-time consistency
+    /// check ([`Self::schedule_disagreements`]) can compare the two.
+    pub fn closed_form_layer_is_scheduled(&self, layer_idx: usize) -> bool {
+        if layer_idx < self.first_k_dense_replace {
+            return true;
+        }
         // `freq` is clamped to >= 1 at both load paths, but `DsaConfig` is
         // public and constructible by library users — a literal 0 would
         // divide by zero here.
         let freq = self.index_topk_freq.max(1);
-        layer_idx >= self.index_skip_topk_offset
-            && (layer_idx - self.index_skip_topk_offset).is_multiple_of(freq)
+        let start = self.first_k_dense_replace + self.index_skip_topk_offset;
+        layer_idx >= start && (layer_idx - start).is_multiple_of(freq)
+    }
+
+    /// Layer indices where the explicit [`Self::layer_types`] array and the
+    /// closed-form schedule disagree. Empty when the array is absent (there
+    /// is nothing to compare) and, for real GLM-5.2, when it is present.
+    ///
+    /// A non-empty result is not an error — the array wins either way — but
+    /// it means this config's freq/offset/`first_k_dense_replace` triple
+    /// does not describe its own layer list, so a GGUF of the same model
+    /// (which has only the closed form to go on) would run a different
+    /// schedule. The HF load path logs it for exactly that reason.
+    pub fn schedule_disagreements(&self) -> Vec<usize> {
+        let Some(types) = self.layer_types.as_ref() else {
+            return Vec::new();
+        };
+        types
+            .iter()
+            .enumerate()
+            .filter(|(idx, kind)| {
+                matches!(kind, IndexerType::Full) != self.closed_form_layer_is_scheduled(*idx)
+            })
+            .map(|(idx, _)| idx)
+            .collect()
     }
 }
 
@@ -845,6 +917,7 @@ mod tests {
             index_topk: 2048,
             index_topk_freq: 4,
             index_skip_topk_offset: 3,
+            first_k_dense_replace: 3,
             rope_interleave: true,
             index_share_for_mtp_iteration: false,
             layer_types: Some(vec![
@@ -1028,20 +1101,129 @@ mod tests {
     }
 
     fn dsa_cfg(freq: usize, skip: usize) -> DsaConfig {
+        dsa_cfg_dense_prefix(freq, skip, 0)
+    }
+
+    fn dsa_cfg_dense_prefix(freq: usize, skip: usize, first_k_dense: usize) -> DsaConfig {
         DsaConfig {
             index_n_heads: 4,
             index_head_dim: 16,
             index_topk: 8,
             index_topk_freq: freq,
             index_skip_topk_offset: skip,
+            first_k_dense_replace: first_k_dense,
             rope_interleave: true,
             index_share_for_mtp_iteration: false,
             layer_types: None,
         }
     }
 
-    /// GGUF's pinning (`freq: 1, offset: 0`) must select every layer — the
-    /// schedule gate has to stay a no-op on that path.
+    /// Real `zai-org/GLM-5.2` schedule keys.
+    const GLM52_LAYERS: usize = 78;
+    const GLM52_FIRST_K_DENSE: usize = 3;
+    const GLM52_SKIP_OFFSET: usize = 3;
+    const GLM52_TOPK_FREQ: usize = 4;
+
+    /// Ground truth: the `full` entries of real GLM-5.2's 78-entry
+    /// `indexer_types` array, read off the published `config.json`. The
+    /// closed form must reproduce this list exactly — it is what CAI-41
+    /// fixed, and the pre-fix rule (`i >= offset && (i - offset) % freq`,
+    /// which yields 3, 7, 11, ...) agreed with it on zero layers.
+    const GLM52_FULL_LAYERS: &[usize] = &[
+        0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74,
+    ];
+
+    fn glm52_dsa_cfg() -> DsaConfig {
+        dsa_cfg_dense_prefix(GLM52_TOPK_FREQ, GLM52_SKIP_OFFSET, GLM52_FIRST_K_DENSE)
+    }
+
+    #[test]
+    fn dsa_schedule_closed_form_reproduces_real_glm52_indexer_types() {
+        let cfg = glm52_dsa_cfg();
+        let selected: Vec<usize> = (0..GLM52_LAYERS)
+            .filter(|&i| cfg.layer_is_scheduled(i))
+            .collect();
+        assert_eq!(selected, GLM52_FULL_LAYERS);
+    }
+
+    /// The explicit array wins over the closed form wherever they differ.
+    #[test]
+    fn dsa_schedule_layer_types_array_overrides_the_formula() {
+        let mut cfg = glm52_dsa_cfg();
+        // Invert the real schedule: every layer the formula calls Full is
+        // Shared here, and vice versa. If the array were still advisory,
+        // `layer_is_scheduled` would answer with the formula's list.
+        let inverted: Vec<IndexerType> = (0..GLM52_LAYERS)
+            .map(|i| {
+                if cfg.closed_form_layer_is_scheduled(i) {
+                    IndexerType::Shared
+                } else {
+                    IndexerType::Full
+                }
+            })
+            .collect();
+        cfg.layer_types = Some(inverted);
+
+        let selected: Vec<usize> = (0..GLM52_LAYERS)
+            .filter(|&i| cfg.layer_is_scheduled(i))
+            .collect();
+        let expected: Vec<usize> = (0..GLM52_LAYERS)
+            .filter(|i| !GLM52_FULL_LAYERS.contains(i))
+            .collect();
+        assert_eq!(selected, expected);
+        assert_eq!(
+            cfg.schedule_disagreements().len(),
+            GLM52_LAYERS,
+            "an inverted array disagrees with the formula on every layer"
+        );
+    }
+
+    /// The real model's array and its freq/offset/dense-prefix triple
+    /// describe the same schedule, so a GGUF (formula only) and the HF
+    /// checkpoint (array) select identical layers.
+    #[test]
+    fn dsa_schedule_real_glm52_array_and_formula_agree() {
+        let mut cfg = glm52_dsa_cfg();
+        cfg.layer_types = Some(
+            (0..GLM52_LAYERS)
+                .map(|i| {
+                    if GLM52_FULL_LAYERS.contains(&i) {
+                        IndexerType::Full
+                    } else {
+                        IndexerType::Shared
+                    }
+                })
+                .collect(),
+        );
+        assert!(cfg.schedule_disagreements().is_empty());
+    }
+
+    /// Indices past the end of the array (the MTP/`nextn` block lives at
+    /// `num_layers`) fall back to the closed form rather than reading as
+    /// "not Full" off a missing entry.
+    #[test]
+    fn dsa_schedule_index_past_the_array_falls_back_to_the_formula() {
+        let mut cfg = glm52_dsa_cfg();
+        cfg.layer_types = Some(vec![IndexerType::Shared; GLM52_LAYERS]);
+        assert!(!cfg.layer_is_scheduled(GLM52_LAYERS - 1));
+        assert_eq!(
+            cfg.layer_is_scheduled(GLM52_LAYERS),
+            cfg.closed_form_layer_is_scheduled(GLM52_LAYERS)
+        );
+    }
+
+    /// Every leading dense-FFN layer carries a full indexer, whatever the
+    /// offset says — that term is what the pre-CAI-41 rule dropped.
+    #[test]
+    fn dsa_schedule_selects_every_leading_dense_layer() {
+        let cfg = dsa_cfg_dense_prefix(4, 1000, 3);
+        assert!((0..3).all(|i| cfg.layer_is_scheduled(i)));
+        assert!((3..64).all(|i| !cfg.layer_is_scheduled(i)));
+    }
+
+    /// `freq: 1, offset: 0, first_k_dense_replace: 0` must select every
+    /// layer — the degenerate "no schedule at all" configuration, which is
+    /// what a model with none of the schedule keys collapses to.
     #[test]
     fn dsa_schedule_freq_one_offset_zero_selects_every_layer() {
         let cfg = dsa_cfg(1, 0);

@@ -18,7 +18,14 @@
 //!   produces at this scale, even though the underlying logits genuinely
 //!   differ — so the direct numeric comparison is the sound assertion here.
 //!
-//! ## Index-sharing coverage requires `--features diagnostics`
+//! ## Index-sharing and selection-reuse coverage requires `--features diagnostics`
+//!
+//! `glm_dsa_shared_layers_reuse_exactly_and_never_a_stale_selection` is the
+//! only test here that can distinguish a `Shared` layer reusing the previous
+//! `Full` layer's selection from one that recomputes a selection of its own,
+//! and the only one that can catch a selection leaking across token
+//! positions — it reads `DSA_SELECTION_REUSE_COUNT`, gated like the MTP
+//! counter below.
 //!
 //! `mtp_index_share_on_skips_the_draft_block_indexer`,
 //! `mtp_index_share_off_runs_the_draft_block_indexer`, and
@@ -109,24 +116,56 @@ fn run_tiny_glm(dsa: bool, top_k: usize, prompt: &str) -> String {
 
 #[test]
 fn glm_dsa_matches_dense_when_seq_len_below_topk() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // top_k larger than the prompt => every position selected => must equal dense.
     let dsa = run_tiny_glm(true, 64, "hello world");
     let dense = run_tiny_glm(false, 64, "hello world");
     assert_eq!(dsa, dense, "below top_k, DSA must be identical to dense");
 }
 
-/// [`load_tiny_glm_model`] with the indexer schedule chosen by the caller.
+/// [`load_tiny_glm_model`] with the whole indexer schedule chosen by the
+/// caller: frequency, offset, dense-prefix term, and (optionally) an
+/// explicit per-layer `indexer_types` array.
+///
+/// Frequency and offset come from the fixture's own config.json;
+/// `first_k_dense_replace` and `layer_types` are patched onto the loaded
+/// `DsaConfig` afterwards, so a test can pick a dense-prefix term for the
+/// SCHEDULE that differs from the fixture's FFN layout (the fixture's
+/// leading dense-FFN layer count is baked into its tensor set and cannot be
+/// varied per test).
+fn load_tiny_glm_model_scheduled_full(
+    index_topk: usize,
+    dsa_top_k: Option<usize>,
+    freq: usize,
+    skip: usize,
+    first_k_dense_replace: usize,
+    layer_types: Option<Vec<llama_rs::model::IndexerType>>,
+) -> llama_rs::model::deepseek::DeepSeekModel {
+    let (_dir, path) = common::write_tiny_glm_safetensors_scheduled(index_topk, freq, skip);
+    let loader = llama_rs::safetensors::SafeTensorsLoader::load(&path).unwrap();
+    let mut model = llama_rs::model::glm::build_glm_model(&loader).unwrap();
+    let mut dsa = model
+        .config()
+        .dsa
+        .clone()
+        .expect("the tiny GLM fixture must carry a DsaConfig");
+    dsa.first_k_dense_replace = first_k_dense_replace;
+    dsa.layer_types = layer_types;
+    model.set_dsa_config(Some(dsa));
+    model.set_dsa_top_k(dsa_top_k);
+    model
+}
+
+/// [`load_tiny_glm_model_scheduled_full`] with no dense-indexer prefix and
+/// no explicit array — a pure frequency/offset schedule.
 fn load_tiny_glm_model_scheduled(
     index_topk: usize,
     dsa_top_k: Option<usize>,
     freq: usize,
     skip: usize,
 ) -> llama_rs::model::deepseek::DeepSeekModel {
-    let (_dir, path) = common::write_tiny_glm_safetensors_scheduled(index_topk, freq, skip);
-    let loader = llama_rs::safetensors::SafeTensorsLoader::load(&path).unwrap();
-    let mut model = llama_rs::model::glm::build_glm_model(&loader).unwrap();
-    model.set_dsa_top_k(dsa_top_k);
-    model
+    load_tiny_glm_model_scheduled_full(index_topk, dsa_top_k, freq, skip, 0, None)
 }
 
 /// Loads the tiny GLM fixture directly (bypassing `Engine`/the tokenizer,
@@ -237,6 +276,8 @@ fn run_real_glm52(dsa_enabled: bool, dsa_top_k: Option<usize>) -> String {
 /// baseline half of the dense-equality oracle (test B).
 #[test]
 fn glm52_real_dsa_off_baseline_greedy_decode() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(_path) = glm52_gguf_path() else {
         return;
     };
@@ -257,6 +298,8 @@ fn glm52_real_dsa_off_baseline_greedy_decode() {
 /// covers everything.
 #[test]
 fn glm52_real_dsa_on_matches_dense_below_topk() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(_path) = glm52_gguf_path() else {
         return;
     };
@@ -286,6 +329,8 @@ fn glm52_real_dsa_on_matches_dense_below_topk() {
 #[test]
 #[ignore = "best-effort: three full streamed loads of the real 800GB checkpoint; run manually, see doc comment"]
 fn glm52_real_dsa_sparse_topk_is_deterministic() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(_path) = glm52_gguf_path() else {
         return;
     };
@@ -302,6 +347,8 @@ fn glm52_real_dsa_sparse_topk_is_deterministic() {
 
 #[test]
 fn glm_dsa_sparsifies_above_topk() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use llama_rs::model::Model;
 
     let top_k = 2usize;
@@ -371,6 +418,8 @@ fn gguf_cpu_logits(path: &std::path::Path, prompt: &[u32], dsa_top_k: Option<usi
 /// strictly stronger than a tolerance.
 #[test]
 fn tiny_glm_dsa_gguf_loads_and_matches_dense_below_topk() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
 
     let dsa_on = gguf_cpu_logits(&path, GGUF_PROMPT_IDS, Some(64));
@@ -388,6 +437,8 @@ fn tiny_glm_dsa_gguf_loads_and_matches_dense_below_topk() {
 /// by an oracle that can only ever check "something came out".
 #[test]
 fn tiny_glm_dsa_gguf_decodes_through_engine() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
 
     let out = llama_rs::Engine::load(llama_rs::EngineConfig {
@@ -404,18 +455,25 @@ fn tiny_glm_dsa_gguf_decodes_through_engine() {
     assert!(!out.is_empty(), "Engine DSA decode produced no output");
 }
 
-/// The indexer schedule an HF `config.json` declares is honored: with a skip
-/// offset past the layer count, `DsaConfig::layer_is_scheduled` selects no
-/// layer, so every layer takes the dense path and the result must be
-/// numerically identical to running with DSA off — even at a `top_k` small
-/// enough that an ungated model provably diverges (that divergence is what
+/// The indexer schedule an HF `config.json` declares is honored: with no
+/// dense-indexer prefix and a skip offset past the layer count,
+/// `DsaConfig::layer_is_scheduled` selects no layer, so no layer computes a
+/// selection AND none is ever carried for a later layer to reuse — every
+/// layer attends densely and the result must be numerically identical to
+/// running with DSA off, even at a `top_k` small enough that an ungated
+/// model provably diverges (that divergence is what
 /// `glm_dsa_sparsifies_above_topk` pins).
 ///
 /// The offset, not the frequency, is what empties the schedule: any
 /// frequency still selects the first eligible layer, since
-/// `(idx - offset) % freq == 0` holds there for every `freq`.
+/// `(idx - start) % freq == 0` holds there for every `freq`. (And only with
+/// `first_k_dense_replace: 0` — every leading dense-FFN layer carries a full
+/// indexer regardless of the offset, which is what
+/// `glm_dsa_schedule_dense_prefix_layers_always_index` covers.)
 #[test]
 fn glm_dsa_schedule_selecting_no_layer_is_identical_to_dense() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use llama_rs::model::Model;
 
     let top_k = 2usize;
@@ -440,10 +498,13 @@ fn glm_dsa_schedule_selecting_no_layer_is_identical_to_dense() {
 }
 
 /// The complement: a schedule that DOES select layers still sparsifies, so
-/// the gate cannot be silently disabling DSA everywhere. `freq: 1, skip: 0`
-/// is the GGUF pinning, where every layer indexes.
+/// the gate cannot be silently disabling DSA everywhere. `freq: 1, skip: 0,
+/// first_k_dense_replace: 0` is the degenerate schedule where every layer
+/// computes its own selection.
 #[test]
 fn glm_dsa_schedule_selecting_every_layer_still_sparsifies() {
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use llama_rs::model::Model;
 
     let top_k = 2usize;
@@ -463,6 +524,259 @@ fn glm_dsa_schedule_selecting_every_layer_still_sparsifies() {
         sparse_logits.as_f32().unwrap(),
         dense_logits.as_f32().unwrap(),
         "with every layer scheduled, sparse attention must diverge from dense"
+    );
+}
+
+// ============================================================================
+// CAI-41: `Shared` layers reuse the most recent `Full` layer's selection.
+//
+// The reference computes a selection only on `IndexerType::Full` layers;
+// every `Shared` layer that follows attends over that same selection.
+// Recomputing per layer would select different keys and diverge from the
+// reference; attending densely (what this shipped as before CAI-41) diverges
+// even further. Reuse ACROSS LAYERS is well-defined because a selection is a
+// list of POSITIONS and every main-stack layer's K/V cache is indexed by that
+// same position space — this is NOT the cross-CACHE transplant removed in
+// CAI-31, which named rows of the MTP draft block's private cache that the
+// main stack had never written.
+// ============================================================================
+
+/// The tiny SafeTensors fixture's transformer-layer count. The schedules in
+/// the tests below are chosen against this number; if it changes they must
+/// be recomputed, so assert it rather than letting a resized fixture quietly
+/// turn these into vacuous runs.
+const TINY_GLM_LAYERS: usize = 4;
+
+/// A `Shared` layer must attend over the previous `Full` layer's selection —
+/// neither densely (the pre-CAI-41 behavior) nor over a selection of its own.
+///
+/// Three models over the same fixture, prompt and `top_k`:
+///
+/// * `reuse` — `first_k_dense_replace: 1, offset: 1, freq: 4` on 4 layers,
+///   so `Full` = {0, 2} and `Shared` = {1, 3}.
+/// * `all_full` — every layer computes its own selection.
+/// * `dense` — DSA off.
+///
+/// The reuse model must differ from BOTH. Differing from `dense` alone would
+/// also hold if `Shared` layers recomputed; differing from `all_full` alone
+/// would also hold if they went dense. Only reuse differs from both, which
+/// is why neither comparison is dropped.
+#[test]
+fn glm_dsa_shared_layers_reuse_rather_than_recompute_or_go_dense() {
+    use llama_rs::model::Model;
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let top_k = 2usize;
+    let prompt: Vec<u32> = vec![3, 4, 5, 4, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4, 5];
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+
+    let logits = |model: llama_rs::model::deepseek::DeepSeekModel| {
+        assert_eq!(
+            model.config().num_layers,
+            TINY_GLM_LAYERS,
+            "the schedules in this test are computed for {TINY_GLM_LAYERS} layers"
+        );
+        let mut ctx = model.create_context(backend.clone());
+        model
+            .forward(&prompt, &mut ctx)
+            .unwrap()
+            .as_f32()
+            .unwrap()
+            .to_vec()
+    };
+
+    // Full = {0, 2} (layer 0 by the dense prefix, layer 2 by the cadence
+    // starting at first_k_dense_replace + offset = 2); Shared = {1, 3}.
+    let reuse = logits(load_tiny_glm_model_scheduled_full(
+        top_k,
+        Some(top_k),
+        4,
+        1,
+        1,
+        None,
+    ));
+    let all_full = logits(load_tiny_glm_model_scheduled(top_k, Some(top_k), 1, 0));
+    let dense = logits(load_tiny_glm_model_scheduled(top_k, None, 1, 0));
+
+    assert_ne!(
+        reuse, dense,
+        "Shared layers must attend over the carried selection, not densely"
+    );
+    assert_ne!(
+        reuse, all_full,
+        "Shared layers must reuse the previous Full layer's selection, not \
+         compute one of their own"
+    );
+}
+
+/// Every leading dense-FFN layer carries a full indexer regardless of the
+/// skip offset — the `first_k_dense_replace` term the pre-CAI-41 rule
+/// dropped. With an offset past the layer count, layer 0 is therefore still
+/// `Full`, and layers 1..3 reuse its selection, so the run must NOT collapse
+/// to dense (which is exactly what `glm_dsa_schedule_selecting_no_layer_is_identical_to_dense`
+/// shows the same offset produces once the dense prefix is zero).
+#[test]
+fn glm_dsa_schedule_dense_prefix_layers_always_index() {
+    use llama_rs::model::Model;
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let top_k = 2usize;
+    let prompt: Vec<u32> = vec![3, 4, 5, 4, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4, 5];
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+
+    let prefixed = load_tiny_glm_model_scheduled_full(top_k, Some(top_k), 4, 1000, 1, None);
+    assert!(
+        prefixed
+            .config()
+            .dsa
+            .as_ref()
+            .expect("fixture carries a DsaConfig")
+            .layer_is_scheduled(0),
+        "the leading dense-FFN layer must be scheduled despite the offset"
+    );
+    let mut prefixed_ctx = prefixed.create_context(backend.clone());
+    let prefixed_logits = prefixed.forward(&prompt, &mut prefixed_ctx).unwrap();
+
+    let dense = load_tiny_glm_model_scheduled_full(top_k, None, 4, 1000, 1, None);
+    let mut dense_ctx = dense.create_context(backend);
+    let dense_logits = dense.forward(&prompt, &mut dense_ctx).unwrap();
+
+    assert_ne!(
+        prefixed_logits.as_f32().unwrap(),
+        dense_logits.as_f32().unwrap(),
+        "layer 0 must index and layers 1..3 must reuse its selection"
+    );
+}
+
+/// The explicit `indexer_types` array decides where it exists — the
+/// closed-form freq/offset/dense-prefix rule is only the fallback. Pinned at
+/// the forward-path level (not just on `DsaConfig`) so a regression that
+/// reads the formula and ignores the array cannot pass.
+///
+/// Both directions are checked: an all-`Shared` array against a formula that
+/// selects every layer must collapse to dense, and an all-`Full` array
+/// against a formula that selects nothing must sparsify.
+#[test]
+fn glm_dsa_layer_types_array_overrides_the_formula_in_the_forward_path() {
+    use llama_rs::model::{IndexerType, Model};
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let top_k = 2usize;
+    let prompt: Vec<u32> = vec![3, 4, 5, 4, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4, 5];
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+
+    let logits = |model: llama_rs::model::deepseek::DeepSeekModel| {
+        let mut ctx = model.create_context(backend.clone());
+        model
+            .forward(&prompt, &mut ctx)
+            .unwrap()
+            .as_f32()
+            .unwrap()
+            .to_vec()
+    };
+
+    let dense = logits(load_tiny_glm_model_scheduled(top_k, None, 1, 0));
+
+    // Formula says every layer is Full; the array says none is. No layer
+    // computes a selection and none is ever carried => dense.
+    let all_shared = logits(load_tiny_glm_model_scheduled_full(
+        top_k,
+        Some(top_k),
+        1,
+        0,
+        0,
+        Some(vec![IndexerType::Shared; TINY_GLM_LAYERS]),
+    ));
+    assert_eq!(
+        all_shared, dense,
+        "an all-Shared indexer_types array must override a formula that \
+         selects every layer"
+    );
+
+    // Formula says no layer is Full (offset past the layer count); the array
+    // says all of them are.
+    let all_full = logits(load_tiny_glm_model_scheduled_full(
+        top_k,
+        Some(top_k),
+        1,
+        1000,
+        0,
+        Some(vec![IndexerType::Full; TINY_GLM_LAYERS]),
+    ));
+    assert_ne!(
+        all_full, dense,
+        "an all-Full indexer_types array must override a formula that selects \
+         no layer"
+    );
+}
+
+/// Exact reuse accounting: `Shared` layers reuse, and a selection NEVER
+/// survives the position it was computed at.
+///
+/// Schedule: `first_k_dense_replace: 0, offset: 1, freq: 4` on 4 layers =>
+/// `Full` = {1}, `Shared` = {0, 2, 3}. Layer 0 runs BEFORE any `Full` layer
+/// of its own token, so it has nothing to reuse and must attend densely;
+/// layers 2 and 3 must reuse layer 1's selection.
+///
+/// With `top_k = 2` and a 15-token prompt, positions 0 and 1 are at or below
+/// `top_k` (selection covers everything, so the `Full` layer carries `None`)
+/// and positions 2..=14 — 13 of them — carry a real selection. Expected
+/// reuse events: 2 per such position (layers 2 and 3) = 26.
+///
+/// A stale selection leaking across tokens would show up as exactly 12 extra
+/// events (layer 0 at positions 3..=14, where a previous position's
+/// selection would still be lying around) for 38; `Shared` layers going
+/// dense would show 0. The assertion is an exact equality precisely so that
+/// neither failure mode can hide — a `> 0` check would pass on a stale leak.
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
+#[test]
+fn glm_dsa_shared_layers_reuse_exactly_and_never_a_stale_selection() {
+    use llama_rs::model::{DSA_SELECTION_REUSE_COUNT, Model};
+    use std::sync::atomic::Ordering;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let top_k = 2usize;
+    let prompt: Vec<u32> = vec![3, 4, 5, 4, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4, 5];
+    let positions_with_a_selection = prompt.len() - top_k;
+    let shared_layers_after_the_full_one = 2usize;
+
+    let model = load_tiny_glm_model_scheduled_full(top_k, Some(top_k), 4, 1, 0, None);
+    assert_eq!(
+        model.config().num_layers,
+        TINY_GLM_LAYERS,
+        "this test's schedule is computed for {TINY_GLM_LAYERS} layers"
+    );
+    let dsa = model
+        .config()
+        .dsa
+        .as_ref()
+        .expect("fixture carries a DsaConfig");
+    let full: Vec<usize> = (0..TINY_GLM_LAYERS)
+        .filter(|&i| dsa.layer_is_scheduled(i))
+        .collect();
+    assert_eq!(full, vec![1], "schedule must be Full = {{1}}");
+
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+    let mut ctx = model.create_context(backend);
+
+    let before = DSA_SELECTION_REUSE_COUNT.load(Ordering::Relaxed);
+    model.forward(&prompt, &mut ctx).unwrap();
+    let after = DSA_SELECTION_REUSE_COUNT.load(Ordering::Relaxed);
+
+    assert_eq!(
+        after - before,
+        positions_with_a_selection * shared_layers_after_the_full_one,
+        "expected layers 2 and 3 to reuse layer 1's selection at each of the \
+         {positions_with_a_selection} positions past top_k, and layer 0 — \
+         which precedes every Full layer of its own token — to reuse nothing"
     );
 }
 
@@ -581,26 +895,32 @@ fn run_tiny_glm_plain(top_k: usize) -> Vec<u32> {
     out
 }
 
-/// Serializes every test in this file that calls `generate_mtp`.
-/// `MTP_INDEXER_INVOCATION_COUNT` is a single process-global atomic, and
-/// cargo runs tests within one binary concurrently by default — without
-/// this, any two tests that draft would race each other's counts. This bit
-/// us in practice: the counter-only lock this replaced covered the three
+/// Serializes every test in this file that runs a CPU forward pass with DSA
+/// enabled — `generate_mtp` callers and plain `Model::forward` callers
+/// alike.
+///
+/// `MTP_INDEXER_INVOCATION_COUNT` and `DSA_SELECTION_REUSE_COUNT` are
+/// single process-global atomics, and cargo runs tests within one binary
+/// concurrently by default — without this, any two tests that draft (or that
+/// run a schedule with `Shared` layers) would race each other's counts. This
+/// bit us in practice: the counter-only lock this replaced covered the three
 /// counter-asserting tests but not `mtp_is_exact_under_both_index_share_settings`,
 /// which also drafts with sharing off (and so also increments the counter)
 /// but took no lock, letting its increments land inside another test's
-/// before/after window. Every `generate_mtp`-calling test below takes this
-/// guard now, not just the ones that read the counter.
+/// before/after window.
 ///
-/// Gated like `MTP_INDEXER_INVOCATION_COUNT` itself: an integration test
-/// compiles the lib WITHOUT `cfg(test)`, so in a plain `--release` build
-/// (no `debug_assertions`, no `diagnostics` feature) the counter symbol
-/// does not exist at all, and there is nothing left to race — only the
-/// three counter-asserting tests below need this lock unconditionally
-/// compiled in; the exactness test takes it too, but only where it exists
-/// (see its `#[cfg(...)] let _guard` below).
+/// **If you add a test to this file that runs a DSA-enabled forward, take
+/// this guard** — the counter assertions are exact deltas, so a single
+/// unlocked increment from a neighbouring test makes them flaky.
+///
+/// Gated like the counters themselves: an integration test compiles the lib
+/// WITHOUT `cfg(test)`, so in a plain `--release` build (no
+/// `debug_assertions`, no `diagnostics` feature) the counter symbols do not
+/// exist at all and there is nothing left to race — tests that take the lock
+/// only to protect someone else's count do so under `#[cfg(...)] let
+/// _guard`, which compiles to nothing there.
 #[cfg(any(debug_assertions, feature = "diagnostics"))]
-static MTP_RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DSA_RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// With sharing ON the draft block must not run its own indexer at all — it
 /// goes dense over its own cache instead. Asserted on the invocation
@@ -613,7 +933,7 @@ fn mtp_index_share_on_skips_the_draft_block_indexer() {
     use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
     use std::sync::atomic::Ordering;
 
-    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
     let (_out, stats) = run_tiny_glm_mtp(/* share */ true, /* top_k */ 2);
     let after = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
@@ -638,7 +958,7 @@ fn mtp_index_share_off_runs_the_draft_block_indexer() {
     use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
     use std::sync::atomic::Ordering;
 
-    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
     let (_out, stats) = run_tiny_glm_mtp(/* share */ false, /* top_k */ 2);
     let after = MTP_INDEXER_INVOCATION_COUNT.load(Ordering::Relaxed);
@@ -655,12 +975,15 @@ fn mtp_index_share_off_runs_the_draft_block_indexer() {
 /// Sharing off means "index yourself, subject to the normal schedule" — not
 /// "index yourself unconditionally". The MTP/`nextn` block is stored at
 /// `blk.{num_layers}` (4 in this fixture), so that is its index into the
-/// same freq/offset schedule every other layer's own-indexing honors. A
-/// schedule that does not select that index (here: `freq: 2, offset: 1`
-/// selects 1, 3, 5, ... — never 4, since 4 is even and `(4-1) % 2 == 1`)
-/// must leave the draft block dense, exactly like an unscheduled
-/// main-stack layer, or "sharing off" would silently mean "always index
-/// yourself" regardless of the schedule the format declared. Pinned on the
+/// same schedule every other layer's own-indexing honors. A schedule that
+/// does not select that index (here: `first_k_dense_replace: 0, offset: 1,
+/// freq: 2` selects 1, 3, 5, ... — never 4, since 4 is even and
+/// `(4-1) % 2 == 1`) must leave the draft block dense, exactly like a
+/// main-stack layer that computes no selection, or "sharing off" would
+/// silently mean "always index yourself" regardless of the schedule the
+/// format declared. The dense-prefix term is zeroed explicitly: the fixture
+/// declares `leading_dense_block_count: 1`, which would shift the cadence's
+/// start to 2 and land right back on index 4. Pinned on the
 /// invocation counter, the same oracle
 /// `mtp_index_share_off_runs_the_draft_block_indexer` uses just above — an
 /// output-equality check cannot tell "went dense" from "indexed and landed
@@ -671,7 +994,7 @@ fn mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer() {
     use llama_rs::model::MTP_INDEXER_INVOCATION_COUNT;
     use std::sync::atomic::Ordering;
 
-    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let top_k = 2usize;
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(top_k);
@@ -694,6 +1017,11 @@ fn mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer() {
         dsa.index_share_for_mtp_iteration = false;
         dsa.index_topk_freq = 2;
         dsa.index_skip_topk_offset = 1;
+        dsa.first_k_dense_replace = 0;
+        assert!(
+            !dsa.layer_is_scheduled(4),
+            "this test needs the MTP block's index excluded from the schedule"
+        );
         model.set_dsa_config(Some(dsa));
     }
 
@@ -738,7 +1066,7 @@ fn mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer() {
 /// small enough that DSA genuinely sparsifies on the main stack, so this
 /// isn't vacuously true from every position being selected anyway.
 ///
-/// Takes `MTP_RUN_LOCK` too (not just the three counter tests above): this
+/// Takes `DSA_RUN_LOCK` too (not just the three counter tests above): this
 /// test calls `run_tiny_glm_mtp(false, 2)`, which also increments
 /// `MTP_INDEXER_INVOCATION_COUNT` under `debug_assertions`/`diagnostics`
 /// builds, and running concurrently with a counter-asserting test would
@@ -746,7 +1074,7 @@ fn mtp_index_share_off_stays_dense_when_schedule_excludes_the_mtp_layer() {
 #[test]
 fn mtp_is_exact_under_both_index_share_settings() {
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
-    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let plain = run_tiny_glm_plain(/* top_k */ 2);
     let (shared, _) = run_tiny_glm_mtp(true, 2);
@@ -770,14 +1098,14 @@ fn mtp_is_exact_under_both_index_share_settings() {
 /// coherent (`accepted <= drafted` — the shared policy increments `accepted`
 /// only inside the branch that already incremented `drafted`).
 ///
-/// Takes `MTP_RUN_LOCK` per this file's convention for every
+/// Takes `DSA_RUN_LOCK` per this file's convention for every
 /// `generate_mtp`-calling test, even though `run_tiny_glm_mtp(true, ..)`
 /// cannot itself increment `MTP_INDEXER_INVOCATION_COUNT` (sharing on skips
 /// the draft block's indexer).
 #[test]
 fn mtp_generate_matches_plain_decode_and_actually_drafts() {
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
-    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let plain = run_tiny_glm_plain(/* top_k */ 2);
     let (spec, stats) = run_tiny_glm_mtp(true, 2);
@@ -821,7 +1149,7 @@ fn mtp_generate_matches_plain_decode_and_actually_drafts() {
 #[test]
 fn mtp_generate_wires_draft_and_verify_time() {
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
-    let _guard = MTP_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (_out, stats) = run_tiny_glm_mtp(true, 2);
     assert!(

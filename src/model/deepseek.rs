@@ -33,7 +33,9 @@ use crate::tensor::{DType, Tensor};
 
 /// Borrowed indexer + its per-sequence key cache/scratch + the runtime
 /// top_k, for one layer's DSA engagement in `forward_deepseek_layer`.
-/// `None` means the layer runs fully dense. Factored into an alias purely
+/// `None` means the layer computes no selection of its own — it either
+/// reuses the carried one (a `Shared` layer) or runs dense (nothing to
+/// carry). Factored into an alias purely
 /// to satisfy `clippy::type_complexity` — the four-tuple itself is exactly
 /// what `forward_deepseek_layer` and its two callers (`forward_layer`,
 /// `MtpHead::forward`) already agreed on before this alias existed.
@@ -147,6 +149,24 @@ impl MlaKvCache {
 pub static MTP_INDEXER_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Counts main-stack layers that ATTENDED OVER A REUSED SELECTION: an
+/// `IndexerType::Shared` layer that ran sparse attention over the selection
+/// a preceding `Full` layer computed for this same token. Not incremented
+/// when the carried selection is `None` (below `top_k`, `--dsa off`, or no
+/// `Full` layer has run yet at this position) — those layers attend densely,
+/// which is a different behavior and must stay distinguishable.
+///
+/// Exists for the same reason as `MTP_INDEXER_INVOCATION_COUNT`: an
+/// output-only oracle cannot tell "reused the previous Full layer's
+/// selection" apart from "recomputed a selection that happened to match" or,
+/// worse, from a stale selection leaking in from an earlier position — the
+/// logits differ in all three cases but not in a direction any assertion can
+/// name. `#[doc(hidden)]`, same cfg gate as the counter above.
+#[doc(hidden)]
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+pub static DSA_SELECTION_REUSE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// DeepSeek V3 multi-token-prediction head: predicts token t+2 from the
 /// main model's final hidden state at t and the embedding of token t+1
 /// (paper: h' = Block(eh_proj([enorm(emb(t+1)); hnorm(h_t)])), logits =
@@ -184,11 +204,15 @@ impl MtpHead {
     /// `DsaConfig::layer_is_scheduled(config.num_layers)` — the MTP/`nextn`
     /// block is stored at `blk.{num_layers}` (both the real GLM-5.2 GGUF's
     /// `blk.78` with `num_layers == 78`, and this crate's own fixture), so
-    /// that is its index into the same freq/offset schedule every other
-    /// layer uses. Real HF GLM-5.2 (`freq: 4, offset: 3`) computes
-    /// `(78-3) % 4 == 3 != 0`, so the real model's own-indexing path is
-    /// dense; the GGUF pinning (`freq: 1, offset: 0`) always selects it,
-    /// matching that a real GGUF ships `blk.78.indexer.*` weights at all.
+    /// that is its index into the same schedule every other layer uses. It
+    /// sits one past the end of `indexer_types` (78 entries for 78 main
+    /// layers), so it resolves through the closed form: real GLM-5.2
+    /// (`first_k_dense_replace: 3`, `offset: 3`, `freq: 4`) starts the
+    /// cadence at layer 6 and `(78-6) % 4 == 0`, so the block IS scheduled
+    /// on the own-indexing path — consistent with a real GGUF shipping
+    /// `blk.78.indexer.*` weights at all. Moot for the published
+    /// checkpoint, which sets `index_share_for_mtp_iteration: true` and so
+    /// never takes the own-indexing path.
     /// `index_share_for_mtp` carries `DsaConfig::index_share_for_mtp_iteration`:
     /// when set, the draft block skips its own indexer and attends densely
     /// over its own cache — see the comment at its use below for why this is
@@ -293,6 +317,13 @@ impl MtpHead {
             None
         };
 
+        // The draft block's own selection slot, scoped to this call. It is
+        // deliberately NOT the main stack's: those indices name rows of the
+        // main stack's caches, which this private single-layer cache never
+        // wrote (see the comment above, and CAI-31). The block either
+        // computes its own selection into this slot (`own_indexing`) or
+        // attends densely; nothing crosses the cache boundary either way.
+        let mut carried_selection: Option<Vec<u32>> = None;
         forward_deepseek_layer(
             &self.block,
             &mut x,
@@ -303,6 +334,7 @@ impl MtpHead {
             hidden_size,
             norm_eps,
             dsa,
+            &mut carried_selection,
         )?;
 
         let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -399,10 +431,12 @@ impl DeepSeekModel {
         })
     }
 
-    /// Whether `layer_idx` runs the lightning indexer under the config's
-    /// declared schedule. See [`DsaConfig::layer_is_scheduled`] — the fused
-    /// CUDA path applies the same rule, so both backends skip the same
-    /// layers.
+    /// Whether `layer_idx` COMPUTES a lightning-indexer selection
+    /// (`IndexerType::Full`). See [`DsaConfig::layer_is_scheduled`] — the
+    /// fused CUDA path applies the same rule, so both backends compute on
+    /// the same layers. A `false` here does not mean "dense": on the CPU
+    /// path the layer attends over the most recent `Full` layer's selection
+    /// for this token (see `forward_deepseek_layer`).
     fn dsa_layer_is_scheduled(&self, layer_idx: usize) -> bool {
         self.config
             .dsa
@@ -535,6 +569,16 @@ impl DeepSeekModel {
     ///
     /// `position` is the slot in the cache to write (and the position
     /// argument passed to YaRN).
+    ///
+    /// `carried_selection` is the DSA selection in force for THIS token,
+    /// owned by the caller's per-token loop (see `final_hidden_with_mla_cache`
+    /// / `forward_capture`): scheduled (`Full`) layers overwrite it,
+    /// unscheduled (`Shared`) layers attend over it. Holding it in the
+    /// caller's loop body rather than on `MlaKvCache` is what makes a stale
+    /// selection from an earlier token structurally impossible — the value
+    /// is created fresh for each token and dropped at the end of that
+    /// token's layer loop, so there is nothing to reset and no state that
+    /// outlives the position it was computed at.
     fn forward_layer(
         &self,
         layer_idx: usize,
@@ -542,6 +586,7 @@ impl DeepSeekModel {
         cache: &mut MlaKvCache,
         position: usize,
         backend: &dyn Backend,
+        carried_selection: &mut Option<Vec<u32>>,
     ) -> ModelResult<()> {
         let layer = &self.layers[layer_idx];
         // DSA only engages when BOTH the layer carries a loaded indexer AND
@@ -551,8 +596,9 @@ impl DeepSeekModel {
         // `dsa_scratch` here, `k_cache[layer_idx]`/`v_cache[layer_idx]` in the
         // forward call below — all four coexist because they name distinct
         // fields.
+        let scheduled = self.dsa_layer_is_scheduled(layer_idx);
         let dsa = match (&layer.dsa, self.dsa_top_k) {
-            (Some(indexer), Some(top_k)) if self.dsa_layer_is_scheduled(layer_idx) => {
+            (Some(indexer), Some(top_k)) if scheduled => {
                 let key_cache = cache.dsa_key_cache[layer_idx].as_mut().ok_or_else(|| {
                     ModelError::ConfigError(format!(
                         "layer {layer_idx} has a loaded DSA indexer but no key cache was \
@@ -569,6 +615,14 @@ impl DeepSeekModel {
             }
             _ => None,
         };
+        // A scheduled (`Full`) layer that is nonetheless not running an
+        // indexer — no indexer tensors loaded for it, or `--dsa off` — must
+        // still clear the carried selection. Otherwise it would silently
+        // pass an earlier `Full` layer's selection down the stack while
+        // claiming to be the layer that defines it.
+        if scheduled && dsa.is_none() {
+            *carried_selection = None;
+        }
         forward_deepseek_layer(
             layer,
             hidden,
@@ -579,6 +633,7 @@ impl DeepSeekModel {
             self.config.hidden_size,
             self.config.norm_eps,
             dsa,
+            carried_selection,
         )
     }
 }
@@ -588,15 +643,32 @@ impl DeepSeekModel {
 /// single-layer cache).
 ///
 /// `dsa`: `Some((indexer, dsa_key_cache, scratch, top_k))` computes the DSA
-/// lightning indexer's per-position key + score, top-k-selects, and
-/// restricts MLA attention to that selection; `None` keeps MLA fully dense
-/// (`selection: None`), byte-identical to before DSA existed. This is the
-/// sole selection mechanism — there is no way to hand this function a
-/// selection computed elsewhere. A DSA selection is a set of row indices
-/// into the specific KV cache the indexer scored, so it cannot be
-/// transplanted from a different cache (see `MtpHead::forward`'s comment,
-/// which is why the MTP draft block's `index_share_for_mtp_iteration` path
-/// passes `dsa: None` — dense, not a borrowed selection).
+/// lightning indexer's per-position key + score and top-k-selects — this is
+/// an `IndexerType::Full` layer. `None` computes nothing.
+///
+/// `carried_selection` is the selection in force for the current token,
+/// owned by the caller's per-token layer loop. A `Full` layer OVERWRITES it
+/// with what it just computed; every following layer until the next `Full`
+/// one (`dsa: None`) attends over whatever it holds. That is the
+/// reference's `Full`/`Shared` behavior: `Shared` layers reuse the most
+/// recent `Full` layer's selection rather than recomputing (which would
+/// select different keys per layer) and rather than going dense.
+///
+/// Reusing indices ACROSS LAYERS of the main stack is well-defined because
+/// a DSA selection is a list of POSITIONS and every main-stack layer's
+/// k_cache/v_cache is indexed by that same position space, all of them
+/// written up to `position` for the current token.
+///
+/// This is emphatically NOT the cross-CACHE transplant removed in CAI-31.
+/// There, the MTP draft block has its own private single-layer cache,
+/// written only at drafted positions, so main-stack indices named rows that
+/// cache had never written — see `MtpHead::forward`, which passes a slot of
+/// its own that the main stack never touches. Same word ("share"), different
+/// situation: across layers of one cache-position space is sound; across two
+/// different caches is not.
+///
+/// `carried_selection: &mut None` for a caller that wants plain dense
+/// behavior throughout, byte-identical to before DSA existed.
 #[allow(clippy::too_many_arguments)]
 fn forward_deepseek_layer(
     layer: &DeepSeekLayer,
@@ -608,7 +680,12 @@ fn forward_deepseek_layer(
     hidden_size: usize,
     norm_eps: f32,
     dsa: DsaLayerArgs<'_>,
+    carried_selection: &mut Option<Vec<u32>>,
 ) -> ModelResult<()> {
+    // Captured before `dsa` is consumed below: distinguishes a `Shared`
+    // layer (no indexer args) from a `Full` one for the reuse counter.
+    #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+    let dsa_is_none = dsa.is_none();
     {
         // ---- Attention block: norm -> MLA -> residual ----
         let mut h_norm = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -624,8 +701,8 @@ fn forward_deepseek_layer(
         // than paying for a no-op selection; behavior is bit-identical
         // either way since `MlaLayer::forward` treats `Some(0..=position)`
         // and `None` the same mathematically.
-        let selection: Option<Vec<u32>> = match dsa {
-            Some((indexer, dsa_key_cache, scratch, top_k)) => {
+        if let Some((indexer, dsa_key_cache, scratch, top_k)) = dsa {
+            let computed: Option<Vec<u32>> = {
                 indexer.write_key(&h_norm, position, dsa_key_cache, scratch, backend)?;
 
                 let q_lora_rank = layer.mla.mla.q_lora_rank.ok_or_else(|| {
@@ -674,9 +751,24 @@ fn forward_deepseek_layer(
                 } else {
                     Some(select_topk(scores, top_k))
                 }
-            }
-            None => None,
-        };
+            };
+            // A `Full` layer replaces the carried selection unconditionally,
+            // including with `None` (below top_k): its answer is the one the
+            // following `Shared` layers must attend over, and leaving an
+            // older selection standing there would be exactly the stale-reuse
+            // bug this design has to rule out.
+            *carried_selection = computed;
+        }
+
+        // `Full` layer: the selection just computed. `Shared` layer: the one
+        // the most recent `Full` layer of this same token computed. `None`
+        // (dense) when no `Full` layer has run yet at this position, when the
+        // last one selected everything (below top_k), or when DSA is off.
+        let selection = carried_selection.as_deref();
+        #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+        if dsa_is_none && selection.is_some() {
+            DSA_SELECTION_REUSE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
 
         let mut attn_out = Tensor::zeros(vec![hidden_size], DType::F32);
         layer.mla.forward(
@@ -687,7 +779,7 @@ fn forward_deepseek_layer(
             position,
             backend,
             norm_eps,
-            selection.as_deref(),
+            selection,
         )?;
 
         {
@@ -746,8 +838,19 @@ impl DeepSeekModel {
         for (offset, &token) in tokens.iter().enumerate() {
             let position = cache.seq_len + offset;
             let mut hidden = self.embed_token(token)?;
+            // Fresh per token: see `forward_layer`'s doc — the DSA selection
+            // is only meaningful at the position it was computed at, so it
+            // must not outlive this iteration.
+            let mut carried_selection: Option<Vec<u32>> = None;
             for layer_idx in 0..self.config.num_layers {
-                self.forward_layer(layer_idx, &mut hidden, cache, position, backend)?;
+                self.forward_layer(
+                    layer_idx,
+                    &mut hidden,
+                    cache,
+                    position,
+                    backend,
+                    &mut carried_selection,
+                )?;
             }
             let mut normed = Tensor::zeros(vec![self.config.hidden_size], DType::F32);
             self.output_norm
@@ -872,11 +975,10 @@ impl<'a> CpuMtpDriver<'a> {
         }
         // The MTP/`nextn` block is stored at `blk.{num_layers}` (the real
         // GLM-5.2 GGUF's `blk.78` with `num_layers == 78`, and this crate's
-        // own fixture) — that is its index into the same freq/offset
-        // schedule every other layer's own-indexing uses, when sharing is
-        // off. See `MtpHead::forward`'s doc for why real GLM-5.2's freq 4 /
-        // offset 3 leaves index `num_layers` unscheduled (dense on the
-        // own-indexing path), while the GGUF pinning always selects it.
+        // own fixture) — that is its index into the same schedule every
+        // other layer's own-indexing uses, when sharing is off. It falls
+        // past the end of any `indexer_types` array, so it resolves through
+        // the closed form; see `MtpHead::forward`'s doc.
         let mtp_layer_scheduled = model.dsa_layer_is_scheduled(model.config.num_layers);
 
         Ok(Self {
@@ -1047,9 +1149,20 @@ impl DeepSeekModel {
         for (offset, &token) in tokens.iter().enumerate() {
             let position = cache.seq_len + offset;
             let mut hidden = self.embed_token(token)?;
+            // Fresh per token: see `forward_layer`'s doc — the DSA selection
+            // is only meaningful at the position it was computed at, so it
+            // must not outlive this iteration.
+            let mut carried_selection: Option<Vec<u32>> = None;
 
             for layer_idx in 0..self.config.num_layers {
-                self.forward_layer(layer_idx, &mut hidden, cache, position, backend)?;
+                self.forward_layer(
+                    layer_idx,
+                    &mut hidden,
+                    cache,
+                    position,
+                    backend,
+                    &mut carried_selection,
+                )?;
             }
 
             last_hidden = hidden;
@@ -2257,6 +2370,7 @@ mod tests {
             index_topk: 4,
             index_topk_freq: 1,
             index_skip_topk_offset: 0,
+            first_k_dense_replace: 0,
             rope_interleave: true,
             index_share_for_mtp_iteration: false,
             layer_types: None,

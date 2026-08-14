@@ -944,13 +944,13 @@ impl HfConfig {
                 )));
             }
 
-            // Per-layer indexer variant: advisory-only HF metadata. When the
-            // config.json ships an explicit `indexer_types` array, parse and
-            // validate it; otherwise `None` — we do not guess a sharing
-            // schedule. Every layer computes and applies its own indexer
-            // regardless of this value (confirmed against a real GLM-5.2
-            // GGUF: every layer carries a complete `blk.N.indexer.*` tensor
-            // set and the GGUF has no sharing-schedule metadata at all).
+            // Per-layer indexer variant. When the config.json ships an
+            // explicit `indexer_types` array it is authoritative — it is the
+            // model's own unambiguous statement of which layers compute a
+            // selection, and `DsaConfig::layer_is_scheduled` consults it
+            // ahead of the closed-form freq/offset/dense-prefix rule.
+            // `None` when absent (the GGUF path), where only the closed form
+            // is available.
             let layer_types: Option<Vec<IndexerType>> = if let Some(types) = &self.indexer_types {
                 if types.len() != config.num_layers {
                     return Err(ModelError::ConfigError(format!(
@@ -975,16 +975,45 @@ impl HfConfig {
                 None
             };
 
-            config.dsa = Some(DsaConfig {
+            let dsa = DsaConfig {
                 index_n_heads,
                 index_head_dim,
                 index_topk,
                 index_topk_freq,
                 index_skip_topk_offset,
+                // Same expression the `DeepSeekMoeConfig` above is built
+                // from, so the schedule's copy can never disagree with the
+                // MoE config's.
+                first_k_dense_replace: self.first_k_dense_replace.unwrap_or(0),
                 rope_interleave,
                 index_share_for_mtp_iteration,
                 layer_types,
-            });
+            };
+
+            // Load-time consistency check (chosen over a `debug_assert!`:
+            // this runs in release too, and a mismatch is a property of the
+            // checkpoint, not of our code — aborting on it would refuse to
+            // load a model we can still run correctly, since the array
+            // wins). It matters because the GGUF conversion of the same
+            // model keeps only the closed form: a disagreement here means
+            // the two formats would select different layers.
+            let disagreements = dsa.schedule_disagreements();
+            if !disagreements.is_empty() {
+                tracing::warn!(
+                    "indexer_types disagrees with the closed-form DSA schedule \
+                     (first_k_dense_replace={}, index_skip_topk_offset={}, \
+                     index_topk_freq={}) on {} layer(s), first at {:?}; the \
+                     explicit array wins, but a GGUF of this model would run \
+                     the closed-form schedule instead",
+                    dsa.first_k_dense_replace,
+                    dsa.index_skip_topk_offset,
+                    dsa.index_topk_freq,
+                    disagreements.len(),
+                    &disagreements[..disagreements.len().min(8)],
+                );
+            }
+
+            config.dsa = Some(dsa);
         }
 
         // Hunyuan-v1-MoE: softmax-gated MoE, no bias, no expert grouping.

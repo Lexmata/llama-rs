@@ -47,7 +47,7 @@ pub use config::{
     TopkMethod,
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
-pub use deepseek::MTP_INDEXER_INVOCATION_COUNT;
+pub use deepseek::{DSA_SELECTION_REUSE_COUNT, MTP_INDEXER_INVOCATION_COUNT};
 pub use deltanet::{
     DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
     RecurrentState,

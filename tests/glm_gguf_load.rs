@@ -30,6 +30,20 @@ fn glm_dsa_synthetic_gguf_metadata_maps_correctly() {
         (dsa.index_n_heads, dsa.index_head_dim, dsa.index_topk),
         (32, 128, 2048)
     );
+    // The GGUF conversion drops the schedule keys, so the loader pins the
+    // published `zai-org/GLM-5.2` values for the `glm-dsa` architecture (see
+    // loader.rs). Pinned here so the GGUF and SafeTensors paths cannot drift
+    // apart again — before CAI-41 this path used `freq: 1, offset: 0`, which
+    // made every layer compute its own selection.
+    assert_eq!(
+        (dsa.index_topk_freq, dsa.index_skip_topk_offset),
+        (4, 3),
+        "glm-dsa GGUFs must carry the published GLM-5.2 indexer schedule"
+    );
+    assert_eq!(
+        dsa.first_k_dense_replace, cfg.deepseek_moe.first_k_dense_replace,
+        "the schedule's dense-prefix term must mirror leading_dense_block_count"
+    );
 }
 
 /// `indexer.top_k == 0` must be rejected at load. It is not merely useless:
@@ -127,15 +141,30 @@ fn glm_gguf_metadata_maps_like_safetensors() {
     );
     assert!(
         dsa.layer_types.is_none(),
-        "GGUF carries no indexer sharing schedule; layer_types must be None"
+        "GGUF carries no indexer_types array; layer_types must be None"
+    );
+    // The closed-form schedule the loader pins must reproduce the published
+    // config.json's `indexer_types` array for this exact checkpoint — that
+    // is the point of pinning it, since the array itself does not survive
+    // conversion.
+    let full: Vec<usize> = (0..cfg.num_layers)
+        .filter(|&i| dsa.layer_is_scheduled(i))
+        .collect();
+    assert_eq!(
+        full,
+        vec![
+            0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74
+        ],
+        "the GGUF schedule must match GLM-5.2's published indexer_types"
     );
 }
 
 /// The real GLM-5.2 GGUF carries a complete indexer weight set
 /// (`blk.N.indexer.*`) for every transformer layer (0..79, including the MTP
-/// block) and no `indexer_types`/`topk_freq`/`skip_offset` metadata keys.
-/// There is no full/shared sharing schedule to synthesize: every layer
-/// computes its own index and attends sparsely.
+/// block) but none of the `indexer_types`/`topk_freq`/`skip_offset` metadata
+/// keys — the conversion drops them. Weights on every layer do NOT imply
+/// every layer runs the indexer, which is why the loader pins the published
+/// schedule instead of inferring one from the weight set.
 #[test]
 fn glm_gguf_every_layer_carries_its_own_indexer_and_no_schedule() {
     let Some(path) = glm52_gguf_path() else {
@@ -158,15 +187,15 @@ fn glm_gguf_every_layer_carries_its_own_indexer_and_no_schedule() {
     let dsa = cfg.dsa.as_ref().expect("GLM GGUF must produce DsaConfig");
     assert!(
         dsa.layer_types.is_none(),
-        "GGUF carries no indexer schedule; layer_types must be None"
+        "GGUF carries no indexer_types array; layer_types must be None"
     );
 }
 
 /// A GGUF carries no index_share key and ships blk.N.indexer.* for every
 /// layer INCLUDING the MTP block — the representation says the draft block
-/// can index itself. The loader pins sharing off, mirroring how it pins
-/// freq: 1 / offset: 0 for the schedule. HF and GGUF therefore differ for
-/// the same model; that is deliberate (see DsaConfig::layer_is_scheduled).
+/// can index itself, so the loader pins sharing off (unlike the published
+/// config.json, which sets it on). The schedule keys, by contrast, are
+/// pinned FROM that config.json, since nothing in the GGUF carries them.
 #[test]
 fn glm_dsa_gguf_pins_index_share_off() {
     let (_dir, path) = common::write_tiny_glm_dsa_gguf();

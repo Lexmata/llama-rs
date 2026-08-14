@@ -836,20 +836,39 @@ impl ModelLoader {
                 });
             }
 
-            // The real GGUF carries a complete indexer weight set
-            // (`blk.N.indexer.*`) for every transformer layer and no
-            // `indexer_types`/topk-frequency/skip-offset metadata: every
-            // layer computes and applies its own indexer, so there is no
-            // full/shared sharing schedule to record. This also pins
-            // `index_share_for_mtp_iteration` off for the same
-            // self-indexing reason: the MTP block carries its own
-            // `indexer.*` weights here too.
+            // The GGUF conversion drops every DSA schedule key: a real
+            // GLM-5.2 GGUF has no `indexer_types`, no topk-frequency and no
+            // skip-offset metadata, only a complete `blk.N.indexer.*`
+            // weight set for every layer. Carrying weights for every layer
+            // does NOT mean every layer runs the indexer, so these values
+            // cannot be inferred from the file — they are pinned here from
+            // the published `zai-org/GLM-5.2` `config.json`
+            // (`index_topk_freq: 4`, `index_skip_topk_offset: 3`), which is
+            // model-specific knowledge deliberately encoded for the
+            // `glm-dsa` architecture. Pinning `freq: 1, offset: 0` instead
+            // (what this did before CAI-41) makes every layer compute its
+            // own selection, which selects different keys per layer and
+            // diverges from the reference model — and made the GGUF and
+            // SafeTensors paths disagree for the same checkpoint, which
+            // matters because the real-model parity capstone runs on the
+            // GGUF.
+            //
+            // `leading_dense_block_count` IS carried, and is already read
+            // into `deepseek_moe.first_k_dense_replace` above; the schedule
+            // needs the same number (see `DsaConfig::layer_is_scheduled`).
+            //
+            // `index_share_for_mtp_iteration` stays off: the MTP block
+            // carries its own `blk.{num_layers}.indexer.*` weights here, so
+            // that block can index itself.
+            const GLM52_INDEX_TOPK_FREQ: usize = 4;
+            const GLM52_INDEX_SKIP_TOPK_OFFSET: usize = 3;
             config.dsa = Some(DsaConfig {
                 index_n_heads,
                 index_head_dim,
                 index_topk,
-                index_topk_freq: 1,
-                index_skip_topk_offset: 0,
+                index_topk_freq: GLM52_INDEX_TOPK_FREQ,
+                index_skip_topk_offset: GLM52_INDEX_SKIP_TOPK_OFFSET,
+                first_k_dense_replace: config.deepseek_moe.first_k_dense_replace,
                 rope_interleave: true,
                 index_share_for_mtp_iteration: false,
                 layer_types: None,
