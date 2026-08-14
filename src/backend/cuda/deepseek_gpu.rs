@@ -56,6 +56,56 @@ struct LayerMeta {
     softmax_scale: f32,
 }
 
+/// Which per-row outputs a caller wants materialized and copied back.
+///
+/// MTP verify needs logits for every row (to check the draft against the
+/// main model's own choice) but the hidden state only for the LAST row
+/// (to draft the next speculation from). A `bool` cannot say that, and
+/// materializing both for every row is a D2H copy per row per step that
+/// the policy never reads — see `SpeculativeBackend::forward_batch`'s
+/// doc, which records this as a known cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowMask {
+    /// Rows whose logits are wanted. `All` for verify, `Last` for decode.
+    pub logits: RowSelect,
+    /// Rows whose final pre-`output_norm` hidden state is wanted.
+    pub hidden: RowSelect,
+}
+
+/// Which rows of a [`RowMask`] field are wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSelect {
+    /// No row wants this output.
+    None,
+    /// Only the last row wants this output.
+    Last,
+    /// Every row wants this output.
+    All,
+}
+
+impl RowSelect {
+    /// Whether row `row` of `len` total rows wants this output.
+    fn wants(self, row: usize, len: usize) -> bool {
+        match self {
+            RowSelect::None => false,
+            RowSelect::Last => row + 1 == len,
+            RowSelect::All => true,
+        }
+    }
+}
+
+/// One input row's materialized outputs, per the [`RowMask`] that produced
+/// them. A row the mask excluded carries `None` — not an empty `Vec`, which
+/// would be indistinguishable from a real (zero-length) result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowOutput {
+    /// This row's output logits, if [`RowMask::logits`] wanted them.
+    pub logits: Option<Vec<f32>>,
+    /// This row's final pre-`output_norm` hidden state, if
+    /// [`RowMask::hidden`] wanted it.
+    pub hidden: Option<Vec<f32>>,
+}
+
 /// Static GPU weight-tensor names for one layer, precomputed once in
 /// [`DeepSeekGpuInference::from_model`] so the per-token hot path
 /// (`process_token`) indexes strings instead of rebuilding them via `format!`
@@ -783,6 +833,67 @@ impl DeepSeekGpuInference {
         Ok(Some(n))
     }
 
+    /// Batched multi-token entry point on the fused CUDA path.
+    ///
+    /// **Loop body for now** (GLM-5.2 phase 6d, Task 1): this loops the
+    /// existing private [`Self::process_token`] once per row, collecting
+    /// each row's requested outputs per `mask`, in input order.
+    /// `process_token` itself is untouched — its ~500-line body, its 34
+    /// kernel launch sites, its 26 scratch buffers are exactly what Tasks
+    /// 2-6 convert to process all `T` rows in one launch each. Nothing here
+    /// depends on `process_token`'s internals beyond its existing
+    /// `(token_id, need_logits) -> BackendResult<Vec<f32>>` signature, so
+    /// swapping its body for a real batched implementation does not change
+    /// this method's contract.
+    ///
+    /// A row's hidden state is captured from `self.hidden` right after that
+    /// row's call to `process_token` returns: `process_token` only ever
+    /// writes the post-`output_norm` result into `self.h_norm`, never back
+    /// into `self.hidden`, so `self.hidden` still holds that row's final
+    /// pre-`output_norm` hidden state at that point regardless of whether
+    /// `need_logits` was set for it.
+    ///
+    /// Every call here advances [`crate::model::FORWARD_BATCH_PASS_COUNT`]
+    /// by exactly the number of rows processed, because the loop body makes
+    /// one underlying model pass per row. That is the expected, CORRECT
+    /// reading under this task's loop body — see
+    /// `gpu_batched_pass_count_matches_loop_body` in `tests/glm_dsa_gpu.rs`.
+    /// Once Task 6 replaces the loop with a real batched kernel launch, the
+    /// same `tokens.len() == 3` call advances the counter by 1 instead of 3;
+    /// that flip, not this baseline, is the deliverable of the whole
+    /// refactor.
+    pub fn process_tokens(
+        &mut self,
+        tokens: &[u32],
+        mask: RowMask,
+    ) -> BackendResult<Vec<RowOutput>> {
+        let len = tokens.len();
+        let mut outputs = Vec::with_capacity(len);
+        for (row, &token_id) in tokens.iter().enumerate() {
+            let want_logits = mask.logits.wants(row, len);
+            let want_hidden = mask.hidden.wants(row, len);
+
+            #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+            crate::model::FORWARD_BATCH_PASS_COUNT
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+            let logits = self.process_token(token_id, want_logits)?;
+            let hidden =
+                if want_hidden {
+                    Some(self.stream.clone_dtoh(&self.hidden).map_err(|e| {
+                        BackendError::OperationFailed(format!("row hidden dl: {e}"))
+                    })?)
+                } else {
+                    None
+                };
+            outputs.push(RowOutput {
+                logits: want_logits.then_some(logits),
+                hidden,
+            });
+        }
+        Ok(outputs)
+    }
+
     fn process_token(&mut self, token_id: u32, need_logits: bool) -> BackendResult<Vec<f32>> {
         if self.pos >= self.max_seq {
             return Err(BackendError::OperationFailed(format!(
@@ -1297,11 +1408,23 @@ fn swiglu_ffn(
 
 impl GpuInference for DeepSeekGpuInference {
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
-        self.process_token(token_id, true)
+        let mask = RowMask {
+            logits: RowSelect::Last,
+            hidden: RowSelect::None,
+        };
+        let row = self
+            .process_tokens(&[token_id], mask)?
+            .pop()
+            .expect("process_tokens returns one row per input token");
+        Ok(row.logits.expect("RowSelect::Last must materialize logits"))
     }
 
     fn prefill_token(&mut self, token_id: u32) -> BackendResult<()> {
-        self.process_token(token_id, false).map(|_| ())
+        let mask = RowMask {
+            logits: RowSelect::None,
+            hidden: RowSelect::None,
+        };
+        self.process_tokens(&[token_id], mask).map(|_| ())
     }
 
     fn reset(&mut self) {

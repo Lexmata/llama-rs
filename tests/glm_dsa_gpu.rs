@@ -21,6 +21,17 @@
 //!
 //! A plain `--features cuda` run reports the rest of the file passing while
 //! silently compiling out every check that the GPU reuses selections at all.
+//!
+//! ## `process_tokens` batching oracles (GLM-5.2 phase 6d)
+//!
+//! `gpu_batched_*` are the equivalence oracles (and the pass-count check)
+//! for the multi-token batching refactor. Run just these with:
+//!
+//!   `cargo test --release --features cuda,diagnostics --test glm_dsa_gpu gpu_batched_`
+//!
+//! The pass-count test additionally needs `debug_assertions` or
+//! `--features diagnostics` to exist at all (same gate as the DSA reuse
+//! counter above).
 
 #![cfg(feature = "cuda")]
 
@@ -868,6 +879,226 @@ fn gpu_shared_layers_reuse_exactly_and_never_a_stale_selection() {
         cpu_reuse, gpu_reuse,
         "the two backends must reuse selections on the same layers at the same \
          positions — that agreement is the entire premise of the fused DSA path"
+    );
+}
+
+// ============================================================================
+// GLM-5.2 phase 6d, Task 1: `process_tokens` equivalence oracles.
+//
+// These guard the whole T-row batching refactor (Tasks 2-6 rewrite every
+// kernel launch site in `process_token` to process T rows instead of 1).
+// Written FIRST, against today's loop-body `process_tokens`, when they are
+// trivially true — that is the point: they must stay true as each stage of
+// the refactor converts `process_token`'s internals, so a wrong row index
+// shows up here as a byte-level mismatch rather than a silent quality
+// regression. What proves batching actually happened is the pass-count test
+// below, not these — see its doc comment.
+// ============================================================================
+
+/// Builds a fresh `DeepSeekGpuInference` from the tiny GLM-DSA fixture at
+/// `path`, with `dsa_top_k` applied the same way `EngineConfig` resolves
+/// `--dsa`/`--dsa-topk` (`None` = dense bypass). Each call reloads and
+/// rebuilds the model from scratch, since `DeepSeekGpuInference::from_model`
+/// takes ownership of it and every test below needs independent engine
+/// instances starting from the same position-0 state.
+fn build_gpu_fixture(
+    path: &std::path::Path,
+    dsa_top_k: Option<usize>,
+) -> llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference {
+    use llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference;
+
+    let loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
+    let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    model.set_dsa_top_k(dsa_top_k);
+    DeepSeekGpuInference::from_model(model, 64, None, None)
+        .expect("fused GPU path must build from the fixture")
+}
+
+/// T=1 through the batched entry point must be byte-identical to the
+/// single-token path. This is the regression net for the whole T-row
+/// refactor: it is written before any batching exists (when it is
+/// trivially true) and must stay true as each stage is converted.
+///
+/// Exact `assert_eq!` on the logits, not a tolerance: same kernels, same
+/// order, same data — any difference is a bug, and a tolerance would hide
+/// precisely the row-indexing errors this whole oracle suite exists to
+/// catch.
+#[test]
+fn gpu_batched_t1_is_byte_identical_to_single_token() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    const TOKEN: u32 = 3;
+
+    let mut single = build_gpu_fixture(&path, None);
+    let single_logits = single
+        .forward(TOKEN)
+        .expect("single-token forward must succeed");
+
+    let mut batched = build_gpu_fixture(&path, None);
+    let mask = RowMask {
+        logits: RowSelect::All,
+        hidden: RowSelect::None,
+    };
+    let mut rows = batched
+        .process_tokens(&[TOKEN], mask)
+        .expect("batched T=1 call must succeed");
+    assert_eq!(rows.len(), 1);
+    let batched_logits = rows
+        .pop()
+        .unwrap()
+        .logits
+        .expect("RowSelect::All must materialize row 0's logits");
+
+    assert_eq!(
+        batched_logits, single_logits,
+        "T=1 batched must be byte-identical to the single-token path"
+    );
+}
+
+/// T=2 must be byte-identical to two sequential single-token forwards over
+/// the same tokens from the same starting position. If this breaks, the
+/// batched attention's causal masking is wrong — row 1 must attend over row
+/// 0's freshly written KV, exactly as the sequential path does.
+///
+/// Exact `assert_eq!` on the logits, not a tolerance — see the module doc
+/// above.
+#[test]
+fn gpu_batched_t2_equals_two_sequential_forwards() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    const PREFIX: &[u32] = &[3, 4];
+    const PAIR: [u32; 2] = [5, 6];
+
+    let mut sequential = build_gpu_fixture(&path, None);
+    for &t in PREFIX {
+        sequential.prefill_token(t).expect("prefill must succeed");
+    }
+    let seq_logits_0 = sequential
+        .forward(PAIR[0])
+        .expect("first sequential forward must succeed");
+    let seq_logits_1 = sequential
+        .forward(PAIR[1])
+        .expect("second sequential forward must succeed");
+
+    let mut batched = build_gpu_fixture(&path, None);
+    for &t in PREFIX {
+        batched.prefill_token(t).expect("prefill must succeed");
+    }
+    let mask = RowMask {
+        logits: RowSelect::All,
+        hidden: RowSelect::None,
+    };
+    let rows = batched
+        .process_tokens(&PAIR, mask)
+        .expect("batched T=2 call must succeed");
+    assert_eq!(rows.len(), 2);
+    let batched_logits_0 = rows[0].logits.clone().expect("row 0 logits");
+    let batched_logits_1 = rows[1].logits.clone().expect("row 1 logits");
+
+    assert_eq!(
+        batched_logits_0, seq_logits_0,
+        "row 0 of a T=2 batched call must match the first sequential forward"
+    );
+    assert_eq!(
+        batched_logits_1, seq_logits_1,
+        "row 1 of a T=2 batched call must match the second sequential forward; \
+         a mismatch here means row 1 attended over the wrong (or missing) KV \
+         for row 0"
+    );
+}
+
+/// T=N prefill must be byte-identical to N sequential forwards. This is the
+/// prefill correctness claim, and the reason the refactor has value
+/// independent of MTP.
+///
+/// Neither prefill path materializes logits (that would defeat the point of
+/// prefill), so equivalence is asserted indirectly: a probe token forwarded
+/// after each prefill must produce identical logits, which is only possible
+/// if both prefills left the KV cache and `pos` in the same state.
+#[test]
+fn gpu_batched_prefill_equals_sequential_prefill() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    const PROMPT: &[u32] = &[3, 4, 5, 6, 7];
+    const PROBE: u32 = 8;
+
+    let mut sequential = build_gpu_fixture(&path, None);
+    for &t in PROMPT {
+        sequential
+            .prefill_token(t)
+            .expect("sequential prefill must succeed");
+    }
+    let seq_probe_logits = sequential
+        .forward(PROBE)
+        .expect("probe forward after sequential prefill must succeed");
+
+    let mut batched = build_gpu_fixture(&path, None);
+    let mask = RowMask {
+        logits: RowSelect::None,
+        hidden: RowSelect::None,
+    };
+    batched
+        .process_tokens(PROMPT, mask)
+        .expect("batched N-token prefill must succeed");
+    let batched_probe_logits = batched
+        .forward(PROBE)
+        .expect("probe forward after batched prefill must succeed");
+
+    assert_eq!(
+        batched_probe_logits, seq_probe_logits,
+        "an N-token batched prefill must leave the model in the same state as \
+         N sequential forwards"
+    );
+}
+
+/// [`llama_rs::model::FORWARD_BATCH_PASS_COUNT`] must advance by exactly the
+/// row count under THIS task's loop body: `process_tokens` loops
+/// `process_token` once per row, so one underlying model pass happens per
+/// row and a T=3 call advances the counter by 3.
+///
+/// This assertion is EXPECTED TO CHANGE, and its changing is success, not a
+/// regression: once Task 6 replaces the loop with a real batched kernel
+/// launch, this exact same T=3 call will advance the counter by 1 instead
+/// of 3, because batching means one underlying model pass handles all 3
+/// rows. That flip — not the equivalence oracles above, which stay green
+/// throughout — is the entire measurable deliverable of the phase 6d GPU
+/// refactor. A future reader updating this test's asserted delta from 3 to
+/// 1 at Task 6 is closing out the milestone, not fixing a bug.
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
+#[test]
+fn gpu_batched_pass_count_matches_loop_body_advances_by_row_count() {
+    use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
+    use llama_rs::model::FORWARD_BATCH_PASS_COUNT;
+    use std::sync::atomic::Ordering;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    let mut gpu = build_gpu_fixture(&path, None);
+
+    let before = FORWARD_BATCH_PASS_COUNT.load(Ordering::Relaxed);
+    let mask = RowMask {
+        logits: RowSelect::All,
+        hidden: RowSelect::None,
+    };
+    gpu.process_tokens(&[3, 4, 5], mask)
+        .expect("T=3 batched call must succeed");
+    let after = FORWARD_BATCH_PASS_COUNT.load(Ordering::Relaxed);
+
+    assert_eq!(
+        after - before,
+        3,
+        "loop-body process_tokens must make exactly one underlying model \
+         pass per row (3 rows in, 3 passes); once Task 6 batches for real \
+         this becomes 1 and that change IS the milestone, not a regression"
     );
 }
 
