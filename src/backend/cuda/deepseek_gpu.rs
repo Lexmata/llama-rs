@@ -23,6 +23,12 @@
 //! so scores within ~1e-6 of each other around the top-k cutoff can still
 //! order differently. `--dsa off` and `seq_len <= top_k` route to the
 //! untouched dense `mla_attn` kernel.
+//!
+//! Only `IndexerType::Full` layers compute a selection
+//! ([`crate::model::DsaConfig::layer_is_scheduled`]); the `Shared` layers
+//! after one attend over the selection it produced, exactly as the CPU path
+//! does (`model::deepseek::forward_deepseek_layer`). See
+//! [`DeepSeekGpuInference::dsa_layer_role`].
 
 use std::sync::Arc;
 
@@ -138,11 +144,21 @@ struct DsaGpu {
     top_k: usize,
     /// Plain-base indexer rope frequencies (no YaRN ramp), length rope_dims/2.
     inv_freq: CudaSlice<f32>,
-    /// Per-layer MQA key cache `[max_seq, d_I]`; `None` for layers with no
-    /// indexer (e.g. an MTP `nextn` block) and for layers the config's
-    /// indexer schedule skips (`DsaConfig::layer_is_scheduled`), which is
-    /// how those layers fall through to dense attention.
+    /// Per-layer MQA key cache `[max_seq, d_I]`. `Some` exactly for the
+    /// layers that COMPUTE a selection — an `IndexerType::Full` layer
+    /// (`DsaConfig::layer_is_scheduled`) that also carries loaded indexer
+    /// weights. `None` for a `Shared` layer, which attends over the carried
+    /// selection instead and so writes no indexer key of its own, and for a
+    /// layer with no indexer at all (e.g. an MTP `nextn` block).
     key_caches: Vec<Option<CudaSlice<f32>>>,
+    /// Per-layer `DsaConfig::layer_is_scheduled`, i.e. `IndexerType::Full`.
+    /// Distinct from `key_caches[i].is_some()` in exactly one case: a
+    /// scheduled layer with no loaded indexer weights. That layer computes
+    /// nothing, but it must still CLEAR the carried selection rather than
+    /// pass an earlier `Full` layer's down the stack while claiming to be
+    /// the layer that defines it — the same distinction
+    /// `DeepSeekModel::forward_layer` draws on the CPU path.
+    scheduled: Vec<bool>,
     /// Scratch: projected key, normed key, indexer query rows, head gates.
     k: CudaSlice<f32>,
     k_norm: CudaSlice<f32>,
@@ -215,6 +231,28 @@ pub struct DeepSeekGpuInference {
 
     /// DSA sparse-attention state (GLM-5.2). `None` = dense attention.
     dsa: Option<DsaGpu>,
+}
+
+/// What one layer does with the DSA selection carried through a single
+/// token's layer loop. Mirrors the three cases `DeepSeekModel::forward_layer`
+/// distinguishes on the CPU path; naming them keeps the "a `Shared` layer is
+/// not a dense layer" distinction explicit rather than implied by a `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DsaLayerRole {
+    /// `IndexerType::Full` with loaded indexer weights: runs the indexer and
+    /// OVERWRITES the carried selection with its answer — including with
+    /// `None` when `seq_len <= top_k`, which is dense-equivalent.
+    Computes,
+    /// `IndexerType::Full` but nothing to compute with: DSA is off, or the
+    /// layer carries no indexer weights. Clears the carried selection, so a
+    /// preceding `Full` layer's answer cannot slide past the layer that was
+    /// supposed to replace it.
+    ClearsCarried,
+    /// `IndexerType::Shared`: attends over whatever the most recent `Full`
+    /// layer of this same token selected. Dense only when there is nothing
+    /// carried (no `Full` layer has run yet at this position, or the last
+    /// one was below `top_k`).
+    ReusesCarried,
 }
 
 /// One layer's DSA-relevant shape, reduced to plain integers and a bool so
@@ -459,13 +497,20 @@ impl DeepSeekGpuInference {
                 let inv_freq = stream
                     .clone_htod(&first.rope_inv_freq)
                     .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?;
-                // A layer the config's indexer schedule skips gets no key
-                // cache, which makes `dsa_select` return `None` for it and
-                // take the dense path — the same rule the CPU path applies
-                // via `DeepSeekModel::dsa_layer_is_scheduled`, so both
-                // backends skip exactly the same layers. For a GGUF
-                // (`freq: 1, offset: 0`) this selects every layer, as
-                // before.
+                // Only an `IndexerType::Full` layer gets a key cache: it is
+                // the layer that computes a selection, and the `Shared`
+                // layers after it reuse that selection rather than indexing
+                // (or attending densely) on their own. Same rule the CPU
+                // path applies via `DeepSeekModel::dsa_layer_is_scheduled`,
+                // so both backends compute on exactly the same layers — the
+                // premise of the whole fused DSA path.
+                let scheduled: Vec<bool> = (0..model.layers().len())
+                    .map(|layer_idx| {
+                        cfg.dsa
+                            .as_ref()
+                            .is_some_and(|d| d.layer_is_scheduled(layer_idx))
+                    })
+                    .collect();
                 let key_caches = model
                     .layers()
                     .iter()
@@ -475,14 +520,7 @@ impl DeepSeekGpuInference {
                         // layer with a loaded indexer but no `config.dsa` is
                         // inconsistent state, and both backends resolve it
                         // the same way (dense) rather than disagreeing.
-                        Some(_)
-                            if cfg
-                                .dsa
-                                .as_ref()
-                                .is_some_and(|d| d.layer_is_scheduled(layer_idx)) =>
-                        {
-                            alloc(max_seq * d_i).map(Some)
-                        }
+                        Some(_) if scheduled[layer_idx] => alloc(max_seq * d_i).map(Some),
                         _ => Ok(None),
                     })
                     .collect::<BackendResult<Vec<_>>>()?;
@@ -493,6 +531,7 @@ impl DeepSeekGpuInference {
                     top_k,
                     inv_freq,
                     key_caches,
+                    scheduled,
                     k: alloc(d_i)?,
                     k_norm: alloc(d_i)?,
                     q: alloc(h_i * d_i)?,
@@ -564,11 +603,35 @@ impl DeepSeekGpuInference {
         self.vram_cache.stats()
     }
 
+    /// Which of the three DSA roles `layer_idx` plays for the carried
+    /// selection. See [`DsaLayerRole`]; the CPU twin is the `scheduled` /
+    /// `dsa` pair in `DeepSeekModel::forward_layer`, and this must agree with
+    /// it layer for layer or the two backends attend over different
+    /// positions.
+    fn dsa_layer_role(&self, layer_idx: usize) -> DsaLayerRole {
+        match self.dsa.as_ref() {
+            // A key cache exists exactly for scheduled layers with loaded
+            // indexer weights (see the `key_caches` field).
+            Some(dsa) if dsa.key_caches[layer_idx].is_some() => DsaLayerRole::Computes,
+            Some(dsa) if dsa.scheduled[layer_idx] => DsaLayerRole::ClearsCarried,
+            Some(_) => DsaLayerRole::ReusesCarried,
+            // No DSA state at all (`--dsa off`, or a model with no indexers):
+            // nothing is ever carried, so every layer is dense either way.
+            // `ClearsCarried` is the honest answer — it is what the CPU path
+            // does for `dsa_top_k == None`.
+            None => DsaLayerRole::ClearsCarried,
+        }
+    }
+
     /// Compute this layer's DSA selection for `position`, writing the indexer
     /// key into the layer's key cache and returning the number of selected
     /// positions in `dsa.sel` (device-side, ascending), or `None` when
     /// selection covers every cached position (`seq_len <= top_k`) — the
     /// dense-equivalent case, which routes to the plain `mla_attn` kernel.
+    ///
+    /// Callers must only invoke this for [`DsaLayerRole::Computes`] layers;
+    /// it returns `None` for any other layer, which the caller would be
+    /// unable to tell apart from the dense-equivalent case above.
     ///
     /// ponytail: top-k runs on the host over a downloaded score buffer
     /// (`seq_len` floats down, `top_k` ints up per DSA layer per token) so it
@@ -762,6 +825,17 @@ impl DeepSeekGpuInference {
             .memcpy_htod(emb.as_f32()?, &mut self.hidden)
             .map_err(|e| BackendError::OperationFailed(format!("embed upload: {e}")))?;
 
+        // The DSA selection in force for THIS token, carried across layers:
+        // `Full` layers overwrite it, `Shared` layers attend over it. It is a
+        // local of this call, created fresh per token and dropped at the end
+        // of the loop, so a selection computed at an earlier position cannot
+        // survive to be reused at a later one — the same structural guarantee
+        // the CPU path gets from owning the slot in its per-token layer loop.
+        // The device-side `dsa.sel` buffer it names DOES persist, but it is
+        // only ever read when this local is `Some`, which requires a
+        // `Computes` layer to have written it during this very iteration.
+        let mut carried_selection: Option<usize> = None;
+
         for layer_idx in 0..num_layers {
             let meta_q_lora = self.layer_meta[layer_idx].has_q_lora;
             let meta_is_moe = self.layer_meta[layer_idx].is_moe;
@@ -862,7 +936,31 @@ impl DeepSeekGpuInference {
             // `qa_norm_buf` (the indexer shares the normalized Q-LoRA latent
             // `attn_q_b` consumes) and `h_norm` (its `attn_k`/`proj` inputs)
             // are filled, and before the block that borrows the KV caches.
-            let selection = self.dsa_select(layer_idx, position)?;
+            //
+            // Only `Full` layers index; `Shared` layers attend over what the
+            // most recent `Full` layer of this token selected. Recomputing
+            // per layer would select different keys and diverge from the
+            // reference model, and sending those layers to the dense kernel
+            // (what this path did before CAI-41) diverges further still.
+            match self.dsa_layer_role(layer_idx) {
+                DsaLayerRole::Computes => {
+                    carried_selection = self.dsa_select(layer_idx, position)?;
+                }
+                DsaLayerRole::ClearsCarried => carried_selection = None,
+                DsaLayerRole::ReusesCarried => {
+                    // Leaves `carried_selection` exactly as it stands; the
+                    // only work is telling the diagnostics counter apart
+                    // from a dense layer, which the logits cannot.
+                    #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+                    {
+                        if carried_selection.is_some() {
+                            crate::model::DSA_SELECTION_REUSE_COUNT
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            let selection = carried_selection;
 
             // Rope + cache write, then attention.
             {

@@ -3,6 +3,24 @@
 //!
 //! Every test is `#[cfg(feature = "cuda")]` and needs a real device; run with
 //! `cargo test --release --features cuda --test glm_dsa_gpu`.
+//!
+//! ## Selection-reuse coverage requires `--features diagnostics`
+//!
+//! `gpu_shared_layers_reuse_exactly_and_never_a_stale_selection` is the only
+//! test here that can tell a `Shared` layer reusing the previous `Full`
+//! layer's selection apart from one that recomputes, goes dense, or picks up
+//! a selection left over from an earlier token — the logit vector moves in
+//! all four cases, but not in a direction any assertion can name. It reads
+//! `DSA_SELECTION_REUSE_COUNT`, a counter that does not exist in the
+//! compiled lib unless `debug_assertions` or the `diagnostics` feature is
+//! active (an integration test compiles the lib WITHOUT `cfg(test)`, so the
+//! `#[cfg(any(debug_assertions, feature = "diagnostics"))]` gate on the test
+//! is load-bearing for linking — do not remove it). Run this file as:
+//!
+//!   `cargo test --release --features cuda,diagnostics --test glm_dsa_gpu`
+//!
+//! A plain `--features cuda` run reports the rest of the file passing while
+//! silently compiling out every check that the GPU reuses selections at all.
 
 #![cfg(feature = "cuda")]
 
@@ -467,6 +485,7 @@ fn mla_attn_sparse_handles_empty_and_out_of_range_selections() {
 /// would go unnoticed here.
 #[test]
 fn gpu_glm_dsa_forward_runs_with_indexer_weights_uploaded() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
 
     // Sanity: the store must actually carry the indexer weights. Uses the
@@ -520,6 +539,13 @@ fn run_gpu_fixture(
     .generate(prompt, 6)
     .expect("GPU greedy decode must succeed")
 }
+
+/// Serializes every test that runs a DSA forward on either backend.
+/// `DSA_SELECTION_REUSE_COUNT` is process-global and
+/// `gpu_shared_layers_reuse_exactly_and_never_a_stale_selection` asserts an
+/// exact delta, so a concurrent forward in another test thread would make it
+/// flaky. Same convention as `tests/glm_dsa.rs`'s `DSA_RUN_LOCK`.
+static DSA_RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const GPU_PROMPT: &str = "<tok3><tok4><tok5><tok6><tok7><tok8><tok9><tok3>";
 
@@ -594,6 +620,7 @@ fn l2(a: &[f32], b: &[f32]) -> f32 {
 /// `assert_eq!` on the logits is valid and strictly stronger than a tolerance.
 #[test]
 fn gpu_dsa_matches_gpu_dense_below_topk() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
     let dsa_on = dsa_logits(&path, GPU_PROMPT_IDS, true, Some(64));
     let dense = dsa_logits(&path, GPU_PROMPT_IDS, true, None);
@@ -607,6 +634,7 @@ fn gpu_dsa_matches_gpu_dense_below_topk() {
 /// decoded-text oracle here would pass vacuously against a dense forward.
 #[test]
 fn gpu_dsa_sparsifies_above_topk() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
     let dense = dsa_logits(&path, GPU_PROMPT_IDS, true, None);
     let sparse = dsa_logits(&path, GPU_PROMPT_IDS, true, Some(2));
@@ -650,7 +678,9 @@ fn gpu_dsa_sparsifies_above_topk() {
 /// same weights) — a selection mismatch blows this out immediately.
 #[test]
 fn gpu_and_cpu_sparse_selection_agree() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    assert_shared_layers_present(&path);
     let dense_gap = l2(
         &dsa_logits(&path, GPU_PROMPT_IDS, true, None),
         &dsa_logits(&path, GPU_PROMPT_IDS, false, None),
@@ -675,6 +705,143 @@ fn gpu_and_cpu_sparse_selection_agree() {
     assert!(
         cpu_prune > 1e-3,
         "CPU sparse must differ from CPU dense for this comparison to mean anything (gap {cpu_prune})"
+    );
+}
+
+/// Fails unless the fixture at `path` actually schedules some layers `Shared`.
+///
+/// `gpu_and_cpu_sparse_selection_agree` is the oracle for GPU/CPU selection
+/// parity, and since CAI-41 the two backends can only disagree on a `Shared`
+/// layer — a `Full` layer runs the same host `select_topk` on both. If the
+/// fixture's schedule ever drifted to all-`Full` (a change to
+/// `leading_dense_block_count`, or to the GGUF loader's pinned
+/// freq/offset), that test would keep passing while covering none of the
+/// reuse path. It is the schedule, not the tensor set, that decides: the
+/// fixture ships `blk.N.indexer.*` for every layer.
+fn assert_shared_layers_present(path: &std::path::Path) {
+    let loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
+    let model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    let cfg = model.config();
+    let dsa = cfg.dsa.as_ref().expect("fixture must carry a DsaConfig");
+    let shared: Vec<usize> = (0..cfg.num_layers)
+        .filter(|&i| !dsa.layer_is_scheduled(i))
+        .collect();
+    assert!(
+        !shared.is_empty(),
+        "this fixture's schedule makes every layer Full, so nothing here \
+         exercises the Shared-layer selection-reuse path the GPU/CPU parity \
+         claim rests on; adjust the fixture or the pinned schedule"
+    );
+}
+
+/// The GPU must REUSE the most recent `Full` layer's selection on `Shared`
+/// layers — not recompute, not go dense — and must never carry a selection
+/// from one token's position into the next. This is the GPU twin of
+/// `tests/glm_dsa.rs::glm_dsa_shared_layers_reuse_exactly_and_never_a_stale_selection`,
+/// and it exists because no logit-level oracle can name the difference.
+///
+/// The fixture's own pinned schedule puts the single `Full` layer at index 0,
+/// which cannot detect a stale carry (nothing precedes it). So the loaded
+/// `DsaConfig` is patched to `freq: 4, skip: 1, first_k_dense_replace: 0` —
+/// `Full = {1}`, `Shared = {0, 2, 3}` over the fixture's 4 layers — putting a
+/// `Shared` layer BEFORE the `Full` one. Layer 0 then has nothing to reuse at
+/// any position unless a previous token's selection leaked.
+///
+/// With `top_k = 2` and an 8-token prompt, positions 0 and 1 are at or below
+/// `top_k`, so layer 1 carries `None` there and layers 2/3 attend densely.
+/// Positions 2..=7 — 6 of them — carry a real selection, giving 2 reuse
+/// events each: **12**.
+///
+/// Each competing behavior lands on a different number, which is why this is
+/// an exact equality and not a `> 0`:
+/// * `Shared` layers routed to the dense kernel (the pre-CAI-41 GPU path): 0.
+/// * A selection surviving into the next token: layer 0 also reuses at
+///   positions 3..=7, for 17.
+/// * `Shared` layers recomputing their own selection: 0 (they would take the
+///   `Computes` branch, which never increments).
+///
+/// The same count is asserted on the CPU backend from the same patched
+/// config, so the two backends are pinned to the same reuse schedule, not
+/// merely each to a self-consistent one.
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
+#[test]
+fn gpu_shared_layers_reuse_exactly_and_never_a_stale_selection() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference;
+    use llama_rs::model::{DSA_SELECTION_REUSE_COUNT, Model};
+    use std::sync::atomic::Ordering;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const TOP_K: usize = 2;
+    const EXPECTED_REUSE: usize = 12;
+
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(TOP_K);
+
+    // `Full = {1}` over the fixture's 4 layers, so a Shared layer precedes
+    // the Full one and a stale carry is observable.
+    let patched = || {
+        let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+        let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+        let mut dsa = model
+            .config()
+            .dsa
+            .clone()
+            .expect("fixture must carry a DsaConfig");
+        dsa.index_topk_freq = 4;
+        dsa.index_skip_topk_offset = 1;
+        dsa.first_k_dense_replace = 0;
+        dsa.layer_types = None;
+        model.set_dsa_config(Some(dsa));
+        model.set_dsa_top_k(Some(TOP_K));
+        model
+    };
+
+    {
+        let model = patched();
+        let cfg = model.config();
+        let dsa = cfg.dsa.as_ref().unwrap();
+        let full: Vec<usize> = (0..cfg.num_layers)
+            .filter(|&i| dsa.layer_is_scheduled(i))
+            .collect();
+        assert_eq!(
+            full,
+            vec![1],
+            "this test's expected reuse count is computed for Full = {{1}} over \
+             {} layers",
+            cfg.num_layers
+        );
+    }
+
+    let before = DSA_SELECTION_REUSE_COUNT.load(Ordering::Relaxed);
+    let mut gpu = DeepSeekGpuInference::from_model(patched(), 64, None, None)
+        .expect("fused GPU path must build from the patched fixture");
+    let (last, prefix) = GPU_PROMPT_IDS.split_last().expect("prompt is non-empty");
+    for &t in prefix {
+        gpu.prefill_token(t).expect("GPU prefill must succeed");
+    }
+    gpu.forward(*last).expect("GPU forward must produce logits");
+    let gpu_reuse = DSA_SELECTION_REUSE_COUNT.load(Ordering::Relaxed) - before;
+    assert_eq!(
+        gpu_reuse, EXPECTED_REUSE,
+        "GPU Shared layers must attend over the preceding Full layer's \
+         selection at each of the 6 positions past top_k (0 means they went \
+         dense; 17 means a selection leaked into the next token)"
+    );
+
+    let model = patched();
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+    let mut ctx = model.create_context(backend);
+    let before = DSA_SELECTION_REUSE_COUNT.load(Ordering::Relaxed);
+    model
+        .forward(GPU_PROMPT_IDS, &mut ctx)
+        .expect("CPU forward must succeed");
+    let cpu_reuse = DSA_SELECTION_REUSE_COUNT.load(Ordering::Relaxed) - before;
+    assert_eq!(
+        cpu_reuse, gpu_reuse,
+        "the two backends must reuse selections on the same layers at the same \
+         positions — that agreement is the entire premise of the fused DSA path"
     );
 }
 
