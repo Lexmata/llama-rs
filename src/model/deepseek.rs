@@ -524,7 +524,15 @@ impl DeepSeekModel {
         );
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if let Some(indexer) = &layer.dsa {
-                cache.enable_dsa_layer(layer_idx, indexer.index_head_dim);
+                // Only a scheduled (`Full`) layer ever writes its own
+                // indexer key cache (see `forward_layer`'s `scheduled` gate,
+                // which is the only place `dsa_key_cache[layer_idx]` is
+                // read); a `Shared` layer reuses the previous `Full` layer's
+                // selection and never touches its own slot, so allocating
+                // one for it would just be dead memory.
+                if self.dsa_layer_is_scheduled(layer_idx) {
+                    cache.enable_dsa_layer(layer_idx, indexer.index_head_dim);
+                }
                 // All DSA layers share the same indexer dims, so one scratch
                 // instance serves them all — allocate it once, on first sight.
                 if cache.dsa_scratch.is_none() {

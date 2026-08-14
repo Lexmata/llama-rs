@@ -685,10 +685,31 @@ fn gpu_and_cpu_sparse_selection_agree() {
         &dsa_logits(&path, GPU_PROMPT_IDS, true, None),
         &dsa_logits(&path, GPU_PROMPT_IDS, false, None),
     );
+    // `assert_shared_layers_present` only proves the fixture SCHEDULES some
+    // layers `Shared`; it would still pass if `top_k` exceeded the prompt
+    // length, making every selection `None` and reuse a no-op. Bracket the
+    // sparse forwards with the reuse counter so engagement, not just
+    // scheduling, is pinned. Gated the same as the counter itself: an
+    // integration test compiles the lib without `cfg(test)`, so this only
+    // exists under `debug_assertions` or `--features diagnostics`.
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let reuse_before =
+        llama_rs::model::DSA_SELECTION_REUSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let sparse_gap = l2(
         &dsa_logits(&path, GPU_PROMPT_IDS, true, Some(2)),
         &dsa_logits(&path, GPU_PROMPT_IDS, false, Some(2)),
     );
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    {
+        let reuse_after =
+            llama_rs::model::DSA_SELECTION_REUSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            reuse_after > reuse_before,
+            "the fixture schedules Shared layers, but neither backend actually \
+             reused a selection during these forwards — top_k may exceed the \
+             prompt length, making every selection None with nothing to reuse"
+        );
+    }
     assert!(
         sparse_gap <= dense_gap * 10.0 + 1e-3,
         "sparse GPU/CPU gap {sparse_gap} vastly exceeds the dense gap {dense_gap}: \
@@ -718,6 +739,11 @@ fn gpu_and_cpu_sparse_selection_agree() {
 /// freq/offset), that test would keep passing while covering none of the
 /// reuse path. It is the schedule, not the tensor set, that decides: the
 /// fixture ships `blk.N.indexer.*` for every layer.
+///
+/// This only proves the schedule HAS `Shared` layers, not that either
+/// backend actually reused a selection at runtime (`top_k` could exceed the
+/// prompt length and make every selection `None`) — the caller pairs this
+/// with a `DSA_SELECTION_REUSE_COUNT` delta check for that.
 fn assert_shared_layers_present(path: &std::path::Path) {
     let loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
     let model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");

@@ -1206,10 +1206,12 @@ mod tests {
         let mut cfg = glm52_dsa_cfg();
         cfg.layer_types = Some(vec![IndexerType::Shared; GLM52_LAYERS]);
         assert!(!cfg.layer_is_scheduled(GLM52_LAYERS - 1));
-        assert_eq!(
-            cfg.layer_is_scheduled(GLM52_LAYERS),
-            cfg.closed_form_layer_is_scheduled(GLM52_LAYERS)
-        );
+        // GLM-5.2's formula (fkdr: 3, offset: 3, freq: 4) schedules layer 78:
+        // 78 >= 3 + 3 and (78 - 6) % 4 == 0. Asserted as a literal, not by
+        // comparing against `closed_form_layer_is_scheduled` directly — that
+        // would just be testing the dispatch against the branch it dispatches
+        // to, which can co-vary with a bug in the same direction.
+        assert!(cfg.layer_is_scheduled(GLM52_LAYERS));
     }
 
     /// Every leading dense-FFN layer carries a full indexer, whatever the

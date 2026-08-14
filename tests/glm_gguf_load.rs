@@ -191,15 +191,17 @@ fn glm_gguf_every_layer_carries_its_own_indexer_and_no_schedule() {
     );
 }
 
-/// A GGUF carries no index_share key and ships blk.N.indexer.* for every
-/// layer INCLUDING the MTP block — the representation says the draft block
-/// can index itself, so the loader pins sharing off (unlike the published
-/// config.json, which sets it on). The schedule keys, by contrast, are
-/// pinned FROM that config.json, since nothing in the GGUF carries them.
+/// A GGUF carries no index_share key, and it ships blk.N.indexer.* for every
+/// layer INCLUDING the MTP block regardless of whether the reference model
+/// shares its selection there — weight presence can't distinguish "shares
+/// the main model's last selection" from "runs its own indexer", so the
+/// loader does not infer this from the file. It pins `true` from the same
+/// published `zai-org/GLM-5.2` config.json the schedule keys are pinned
+/// from, since that config is the only place this actually comes from.
 #[test]
-fn glm_dsa_gguf_pins_index_share_off() {
+fn glm_dsa_gguf_pins_index_share_on() {
     let (_dir, path) = common::write_tiny_glm_dsa_gguf();
     let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
     let dsa = loader.config().dsa.as_ref().unwrap();
-    assert!(!dsa.index_share_for_mtp_iteration);
+    assert!(dsa.index_share_for_mtp_iteration);
 }

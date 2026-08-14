@@ -836,41 +836,78 @@ impl ModelLoader {
                 });
             }
 
-            // The GGUF conversion drops every DSA schedule key: a real
-            // GLM-5.2 GGUF has no `indexer_types`, no topk-frequency and no
-            // skip-offset metadata, only a complete `blk.N.indexer.*`
-            // weight set for every layer. Carrying weights for every layer
-            // does NOT mean every layer runs the indexer, so these values
-            // cannot be inferred from the file — they are pinned here from
-            // the published `zai-org/GLM-5.2` `config.json`
-            // (`index_topk_freq: 4`, `index_skip_topk_offset: 3`), which is
-            // model-specific knowledge deliberately encoded for the
-            // `glm-dsa` architecture. Pinning `freq: 1, offset: 0` instead
-            // (what this did before CAI-41) makes every layer compute its
-            // own selection, which selects different keys per layer and
-            // diverges from the reference model — and made the GGUF and
-            // SafeTensors paths disagree for the same checkpoint, which
-            // matters because the real-model parity capstone runs on the
-            // GGUF.
+            // Every real GLM-5.2 GGUF seen so far (unsloth/GLM-5.2-GGUF)
+            // drops the DSA schedule keys: no `indexer_types`, no
+            // topk-frequency and no skip-offset metadata, only a complete
+            // `blk.N.indexer.*` weight set for every layer. Carrying weights
+            // for every layer does NOT mean every layer runs the indexer, so
+            // when the keys are absent the schedule cannot be inferred from
+            // the file at all — it falls back to the published
+            // `zai-org/GLM-5.2` `config.json` (`index_topk_freq: 4`,
+            // `index_skip_topk_offset: 3`), which is model-specific
+            // knowledge deliberately encoded for the `glm-dsa` architecture.
+            // Falling back to `freq: 1, offset: 0` instead (what this did
+            // before CAI-41) makes every layer compute its own selection,
+            // which selects different keys per layer and diverges from the
+            // reference model — and made the GGUF and SafeTensors paths
+            // disagree for the same checkpoint, which matters because the
+            // real-model parity capstone runs on the GGUF.
+            //
+            // A future conversion COULD start emitting these keys (or a
+            // differently-cadenced `glm-dsa` checkpoint could ship one), so
+            // they are attempted first and the GLM-5.2 pin is only the
+            // fallback, not an override — silently forcing GLM-5.2's
+            // schedule onto a file with a different cadence would produce
+            // wrong attention, not merely extra work, with nothing in the
+            // file to contradict it.
             //
             // `leading_dense_block_count` IS carried, and is already read
             // into `deepseek_moe.first_k_dense_replace` above; the schedule
             // needs the same number (see `DsaConfig::layer_is_scheduled`).
-            //
-            // `index_share_for_mtp_iteration` stays off: the MTP block
-            // carries its own `blk.{num_layers}.indexer.*` weights here, so
-            // that block can index itself.
-            const GLM52_INDEX_TOPK_FREQ: usize = 4;
-            const GLM52_INDEX_SKIP_TOPK_OFFSET: usize = 3;
+            const GLM52_INDEX_TOPK_FREQ: u32 = 4;
+            const GLM52_INDEX_SKIP_TOPK_OFFSET: u32 = 3;
+            let index_topk_freq = gguf
+                .data
+                .get_u32(&format!("{}.attention.indexer.topk_frequency", arch));
+            let index_skip_topk_offset = gguf
+                .data
+                .get_u32(&format!("{}.attention.indexer.skip_topk_offset", arch));
+            if index_topk_freq.is_none() || index_skip_topk_offset.is_none() {
+                tracing::warn!(
+                    "GGUF carries no `{arch}.attention.indexer.topk_frequency` / \
+                     `.skip_topk_offset` metadata; falling back to GLM-5.2's \
+                     published schedule (index_topk_freq: {GLM52_INDEX_TOPK_FREQ}, \
+                     index_skip_topk_offset: {GLM52_INDEX_SKIP_TOPK_OFFSET}) — a \
+                     different `glm-dsa` checkpoint with a different indexer \
+                     cadence will silently get the wrong schedule"
+                );
+            }
+            let index_topk_freq = index_topk_freq.unwrap_or(GLM52_INDEX_TOPK_FREQ) as usize;
+            let index_skip_topk_offset =
+                index_skip_topk_offset.unwrap_or(GLM52_INDEX_SKIP_TOPK_OFFSET) as usize;
+
+            // `index_share_for_mtp_iteration` is pinned `true` from the same
+            // published `zai-org/GLM-5.2` `config.json` as the freq/offset
+            // values above — not inferred from whether the MTP block's
+            // `blk.{num_layers}.indexer.*` weights are present. Those
+            // weights are present either way (the GGUF always carries a
+            // complete indexer for the MTP block), so their presence can't
+            // distinguish "shares the main model's last selection" from
+            // "runs its own indexer"; only the published config says which
+            // one GLM-5.2 actually does. Output is unaffected regardless —
+            // MTP is exact, every emitted token is the main model's own, so
+            // a different draft path only changes the acceptance count —
+            // but the schedule should still say what the reference model
+            // does, not what happens to compile.
             config.dsa = Some(DsaConfig {
                 index_n_heads,
                 index_head_dim,
                 index_topk,
-                index_topk_freq: GLM52_INDEX_TOPK_FREQ,
-                index_skip_topk_offset: GLM52_INDEX_SKIP_TOPK_OFFSET,
+                index_topk_freq,
+                index_skip_topk_offset,
                 first_k_dense_replace: config.deepseek_moe.first_k_dense_replace,
                 rope_interleave: true,
-                index_share_for_mtp_iteration: false,
+                index_share_for_mtp_iteration: true,
                 layer_types: None,
             });
         }

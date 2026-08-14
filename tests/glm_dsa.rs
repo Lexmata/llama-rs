@@ -547,8 +547,9 @@ fn glm_dsa_schedule_selecting_every_layer_still_sparsifies() {
 /// turn these into vacuous runs.
 const TINY_GLM_LAYERS: usize = 4;
 
-/// A `Shared` layer must attend over the previous `Full` layer's selection —
-/// neither densely (the pre-CAI-41 behavior) nor over a selection of its own.
+/// A smoke check that a partial schedule (some layers `Full`, some
+/// `Shared`) produces attention that is neither fully dense nor the
+/// all-`Full` degenerate case.
 ///
 /// Three models over the same fixture, prompt and `top_k`:
 ///
@@ -557,12 +558,16 @@ const TINY_GLM_LAYERS: usize = 4;
 /// * `all_full` — every layer computes its own selection.
 /// * `dense` — DSA off.
 ///
-/// The reuse model must differ from BOTH. Differing from `dense` alone would
-/// also hold if `Shared` layers recomputed; differing from `all_full` alone
-/// would also hold if they went dense. Only reuse differs from both, which
-/// is why neither comparison is dropped.
+/// This does NOT pin *what* `Shared` layers do with their attention — under
+/// the pre-CAI-41 behavior (`Shared` layers routed to dense attention),
+/// layers 0 and 2 in `reuse` still run sparse selection, which is enough on
+/// its own to make both comparisons hold. So this test would still pass with
+/// the reuse feature entirely reverted; it is not evidence that reuse
+/// happened. `glm_dsa_shared_layers_reuse_exactly_and_never_a_stale_selection`
+/// below is the actual oracle for that — it pins an exact reuse count via
+/// `DSA_SELECTION_REUSE_COUNT` and is the test to trust for the reuse claim.
 #[test]
-fn glm_dsa_shared_layers_reuse_rather_than_recompute_or_go_dense() {
+fn glm_dsa_partial_schedule_is_neither_dense_nor_all_full() {
     use llama_rs::model::Model;
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
     let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -648,7 +653,8 @@ fn glm_dsa_schedule_dense_prefix_layers_always_index() {
     assert_ne!(
         prefixed_logits.as_f32().unwrap(),
         dense_logits.as_f32().unwrap(),
-        "layer 0 must index and layers 1..3 must reuse its selection"
+        "layer 0 must be scheduled despite the offset (checked above); this \
+         asserts that scheduling it actually changes attention"
     );
 }
 
