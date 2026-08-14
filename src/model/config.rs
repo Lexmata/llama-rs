@@ -664,8 +664,15 @@ pub struct DeepSeekMoeConfig {
     pub topk_group: usize,
 }
 
-/// DSA "lightning indexer" layer variant (GLM-5.2). `Full` layers compute
-/// the full indexer projection; `Shared` layers reuse a shared indexer.
+/// DSA "lightning indexer" layer variant (GLM-5.2), per the IndexCache/
+/// IndexShare paper (arXiv 2603.12201 §3): `Full` retains its indexer,
+/// computes a fresh index set over all preceding tokens, and performs sparse
+/// core attention on the selected subset — "identical to standard DSA".
+/// `Shared` has **no indexer at all**; it inherits the index set from the
+/// nearest preceding `Full` layer (`f(l) = max{j < l : c_j = Full}`) and
+/// applies sparse core attention with those inherited indices — it does not
+/// attend densely and does not recompute. The first layer is always `Full`,
+/// to seed the initial indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexerType {
     Full,
@@ -679,11 +686,14 @@ pub enum IndexerType {
 /// every layer `N`, but carries none of the schedule metadata
 /// (`indexer_types` / `index_topk_freq` / `index_skip_topk_offset`) that the
 /// published `zai-org/GLM-5.2` `config.json` declares — the conversion drops
-/// those keys. Weights being present for every layer says nothing about
-/// which layers the reference model actually runs the indexer on, so the
-/// GGUF loader pins the published schedule values explicitly rather than
-/// inferring "every layer indexes" from the weight set. Both formats
-/// therefore produce the same schedule for the same model; see
+/// those keys. In the reference design a `Shared` layer has no indexer at
+/// all (arXiv 2603.12201 §3); weights being present for every layer in the
+/// GGUF is a conversion artifact of the format, not evidence that every
+/// layer indexes in the reference model. The GGUF loader pins the published
+/// schedule values explicitly rather than inferring "every layer indexes"
+/// from the weight set — that exact inference was made once and shipped as
+/// a bug (see the loader's `.attention.indexer.*` fallback comment). Both
+/// formats therefore produce the same schedule for the same model; see
 /// [`DsaConfig::layer_is_scheduled`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DsaConfig {
@@ -786,9 +796,13 @@ pub struct DsaConfig {
     /// When present this array DECIDES: it is the model's own unambiguous
     /// statement of which layers compute a selection, so
     /// [`DsaConfig::layer_is_scheduled`] consults it before the closed form.
-    /// The two are expected to agree (they do for real GLM-5.2 —
-    /// [`DsaConfig::schedule_disagreements`] is run at HF load time and
-    /// warns if they ever do not).
+    /// It is also the output of a per-checkpoint greedy search (arXiv
+    /// 2603.12201 §3.1, Algorithm 1) over which layers keep `Full` indexers,
+    /// not a value derivable from architecture constants alone — see the
+    /// closed-form doc on [`DsaConfig::layer_is_scheduled`] for what that
+    /// means for the fallback below. The two are expected to agree (they do
+    /// for real GLM-5.2 — [`DsaConfig::schedule_disagreements`] is run at HF
+    /// load time and warns if they ever do not).
     ///
     /// `#[serde(default)]`: older persisted `DsaConfig` blobs predate this
     /// field; a missing key defaults to `None`, matching the GGUF/absent
@@ -799,10 +813,16 @@ pub struct DsaConfig {
 
 impl DsaConfig {
     /// Whether `layer_idx` COMPUTES a lightning-indexer selection
-    /// (`IndexerType::Full`). A layer for which this is `false`
-    /// (`IndexerType::Shared`) does not compute one — it reuses the most
-    /// recent `Full` layer's selection instead of attending densely; see
-    /// `forward_deepseek_layer`.
+    /// (`IndexerType::Full`). Per arXiv 2603.12201 §3: a `Full` layer
+    /// retains its indexer, computes a fresh index set over all preceding
+    /// tokens, and performs sparse core attention on that selection —
+    /// "identical to standard DSA". A layer for which this is `false`
+    /// (`IndexerType::Shared`) has no indexer at all; it inherits the index
+    /// set from the nearest preceding `Full` layer
+    /// (`f(l) = max{j < l : c_j = Full}`) and applies sparse core attention
+    /// with those inherited indices — it does not attend densely and does
+    /// not recompute; see `forward_deepseek_layer`. The first layer is
+    /// always `Full`, to seed the initial indices.
     ///
     /// The explicit [`Self::layer_types`] array decides when present: it is
     /// the model's own per-layer statement, so nothing is inferred where it
@@ -828,6 +848,19 @@ impl DsaConfig {
     /// `first_k_dense_replace` term (as this method did before CAI-41)
     /// phase-shifts the cadence by exactly that many layers and agrees with
     /// the real array on ZERO layers.
+    ///
+    /// IMPORTANT — this closed form is a FIT to GLM-5.2's checkpoint, not a
+    /// rule the architecture implies. Per arXiv 2603.12201 §3.1 (Algorithm
+    /// 1), the `Full`/`Shared` pattern `c` is chosen by an LM-loss-guided
+    /// greedy search over a calibration set, and §3.1.1 ("Why Uniform
+    /// Interleaving Is Suboptimal") argues a uniform cadence "may remove a
+    /// critical indexer while retaining a redundant one, leading to
+    /// noticeable quality degradation". The freq/offset/`first_k_dense_replace`
+    /// triple above only reproduces the search *result* published for
+    /// GLM-5.2 — do not assume it is correct for another DSA checkpoint
+    /// with its own searched pattern; that checkpoint's own `indexer_types`
+    /// array (via [`Self::layer_types`]), where available, is what actually
+    /// describes it.
     ///
     /// Both the CPU and the fused CUDA path route through here, so both pick
     /// the same `Full` layers.

@@ -839,19 +839,30 @@ impl ModelLoader {
             // Every real GLM-5.2 GGUF seen so far (unsloth/GLM-5.2-GGUF)
             // drops the DSA schedule keys: no `indexer_types`, no
             // topk-frequency and no skip-offset metadata, only a complete
-            // `blk.N.indexer.*` weight set for every layer. Carrying weights
-            // for every layer does NOT mean every layer runs the indexer, so
-            // when the keys are absent the schedule cannot be inferred from
-            // the file at all — it falls back to the published
-            // `zai-org/GLM-5.2` `config.json` (`index_topk_freq: 4`,
-            // `index_skip_topk_offset: 3`), which is model-specific
-            // knowledge deliberately encoded for the `glm-dsa` architecture.
-            // Falling back to `freq: 1, offset: 0` instead (what this did
-            // before CAI-41) makes every layer compute its own selection,
-            // which selects different keys per layer and diverges from the
-            // reference model — and made the GGUF and SafeTensors paths
-            // disagree for the same checkpoint, which matters because the
-            // real-model parity capstone runs on the GGUF.
+            // `blk.N.indexer.*` weight set for every layer. That complete
+            // weight set is a conversion artifact of the GGUF format, not
+            // evidence about the reference schedule: per arXiv 2603.12201
+            // §3, a `Shared` layer has NO indexer at all in the reference
+            // design, so "every layer carries indexer weights" cannot mean
+            // "every layer runs the indexer" — that exact inference was made
+            // once for this codebase and shipped as a bug (every layer was
+            // sent through its own indexer instead of inheriting the
+            // preceding `Full` layer's selection). So when the schedule keys
+            // are absent, the schedule cannot be read off the file at all —
+            // it falls back to the published `zai-org/GLM-5.2` `config.json`
+            // (`index_topk_freq: 4`, `index_skip_topk_offset: 3`), which is
+            // model-specific knowledge deliberately encoded for the
+            // `glm-dsa` architecture. That published pattern is itself the
+            // result of a per-checkpoint greedy search (arXiv 2603.12201
+            // §3.1), not a formula GLM-5.2 derives from its own architecture,
+            // so it is pinned here as GLM-5.2-specific fact, not generalized
+            // to other `glm-dsa`-tagged checkpoints. Falling back to
+            // `freq: 1, offset: 0` instead (what this did before CAI-41)
+            // makes every layer compute its own selection, which selects
+            // different keys per layer and diverges from the reference
+            // model — and made the GGUF and SafeTensors paths disagree for
+            // the same checkpoint, which matters because the real-model
+            // parity capstone runs on the GGUF.
             //
             // A future conversion COULD start emitting these keys (or a
             // differently-cadenced `glm-dsa` checkpoint could ship one), so

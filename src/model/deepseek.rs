@@ -434,9 +434,11 @@ impl DeepSeekModel {
     /// Whether `layer_idx` COMPUTES a lightning-indexer selection
     /// (`IndexerType::Full`). See [`DsaConfig::layer_is_scheduled`] — the
     /// fused CUDA path applies the same rule, so both backends compute on
-    /// the same layers. A `false` here does not mean "dense": on the CPU
-    /// path the layer attends over the most recent `Full` layer's selection
-    /// for this token (see `forward_deepseek_layer`).
+    /// the same layers. A `false` here does not mean "dense": per arXiv
+    /// 2603.12201 §3, a `Shared` layer has no indexer of its own and instead
+    /// attends over the most recent `Full` layer's selection for this token
+    /// (see `forward_deepseek_layer`) — sparse attention with inherited
+    /// indices, not dense attention.
     fn dsa_layer_is_scheduled(&self, layer_idx: usize) -> bool {
         self.config
             .dsa
@@ -657,10 +659,17 @@ impl DeepSeekModel {
 /// `carried_selection` is the selection in force for the current token,
 /// owned by the caller's per-token layer loop. A `Full` layer OVERWRITES it
 /// with what it just computed; every following layer until the next `Full`
-/// one (`dsa: None`) attends over whatever it holds. That is the
-/// reference's `Full`/`Shared` behavior: `Shared` layers reuse the most
-/// recent `Full` layer's selection rather than recomputing (which would
-/// select different keys per layer) and rather than going dense.
+/// one (`dsa: None`) attends over whatever it holds. That is the reference's
+/// `Full`/`Shared` behavior per arXiv 2603.12201 §3: `Full` "retains its
+/// indexer, computes fresh T_t^(l) over all preceding tokens, and performs
+/// sparse core attention on the selected subset, identical to standard
+/// DSA"; `Shared` "has no indexer... it inherits the index set from the
+/// nearest preceding F layer, i.e. T_t^(l) <- T_t^(f(l)) where
+/// f(l) = max{j < l : c_j = F}, and directly applies sparse core attention
+/// using those inherited indices" — reusing the most recent `Full` layer's
+/// selection rather than recomputing (which would select different keys per
+/// layer, per §3.1.1) and rather than going dense. The first layer is
+/// always `Full`, to seed the initial indices.
 ///
 /// Reusing indices ACROSS LAYERS of the main stack is well-defined because
 /// a DSA selection is a list of POSITIONS and every main-stack layer's

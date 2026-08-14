@@ -98,8 +98,10 @@ cost sub-quadratic. Per query position `t`:
    required, not an optimization.
 5. **Bypass.** When `seq_len ≤ topk`, skip the indexer and run dense MLA
    attention. This is numerically identical (all keys selected) and is the
-   test oracle (§Testing). `index_skip_topk_offset` (3) — the first layers
-   that never sparsify — is honored here.
+   test oracle (§Testing). `index_skip_topk_offset` (3) is a phase offset
+   added to `first_k_dense_replace`: layers 0-2 sparsify as the dense-FFN
+   prefix, then every `index_topk_freq`-th layer starting at
+   `first_k_dense_replace + index_skip_topk_offset` is `Full`.
 
 Interface: `attn_indexer` produces `Selection { per_query_key_indices }`;
 attention consumes a `Selection` (or `None` = dense). The selection is

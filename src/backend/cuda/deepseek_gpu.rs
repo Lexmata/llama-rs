@@ -25,9 +25,15 @@
 //! untouched dense `mla_attn` kernel.
 //!
 //! Only `IndexerType::Full` layers compute a selection
-//! ([`crate::model::DsaConfig::layer_is_scheduled`]); the `Shared` layers
-//! after one attend over the selection it produced, exactly as the CPU path
-//! does (`model::deepseek::forward_deepseek_layer`). See
+//! ([`crate::model::DsaConfig::layer_is_scheduled`]); per arXiv 2603.12201
+//! §3, a `Full` layer "retains its indexer, computes fresh T_t^(l)... and
+//! performs sparse core attention on the selected subset, identical to
+//! standard DSA", while a `Shared` layer "has no indexer" and "inherits the
+//! index set from the nearest preceding F layer" (f(l) = max{j < l :
+//! c_j = F}), applying sparse core attention with those inherited indices —
+//! not densely, and not recomputed. The `Shared` layers after one attend
+//! over the selection it produced, exactly as the CPU path does
+//! (`model::deepseek::forward_deepseek_layer`). See
 //! [`DeepSeekGpuInference::dsa_layer_role`].
 
 use std::sync::Arc;
@@ -248,10 +254,11 @@ enum DsaLayerRole {
     /// preceding `Full` layer's answer cannot slide past the layer that was
     /// supposed to replace it.
     ClearsCarried,
-    /// `IndexerType::Shared`: attends over whatever the most recent `Full`
-    /// layer of this same token selected. Dense only when there is nothing
-    /// carried (no `Full` layer has run yet at this position, or the last
-    /// one was below `top_k`).
+    /// `IndexerType::Shared`: has no indexer of its own (arXiv 2603.12201
+    /// §3) and attends over whatever the most recent `Full` layer of this
+    /// same token selected. Dense only when there is nothing carried (no
+    /// `Full` layer has run yet at this position, or the last one was below
+    /// `top_k`).
     ReusesCarried,
 }
 

@@ -973,3 +973,162 @@ fn glm52_real_gpu_sparse_topk_is_deterministic() {
         "sparse streamed GPU decode must be deterministic"
     );
 }
+
+/// Prompt logits for the real GLM-5.2 checkpoint through a streamed load —
+/// CPU or fused GPU — with DSA forced sparse at `dsa_top_k`, well under the
+/// checkpoint's own `index_topk: 2048` metadata value, so selection actually
+/// prunes and the `Shared`-layer reuse path in `forward_deepseek_layer` /
+/// `DeepSeekGpuInference` engages across the real 78-layer schedule (`Full`
+/// at 0,1,2,6,10,...,74 per `.notes/CAI-41-facts.md`), not just the 4-layer
+/// synthetic fixture `gpu_and_cpu_sparse_selection_agree` exercises.
+///
+/// Uses `Engine::load` (not the direct `ModelLoader`/`build_glm_model` path
+/// `dsa_logits` uses for the tiny fixture) because only `Engine` wires up
+/// the streamed `ExpertStore` this checkpoint needs to fit in host/device
+/// memory at all.
+fn run_real_glm52_logits(use_gpu: bool, dsa_top_k: usize) -> Vec<f32> {
+    use llama_rs::model::streaming::{CacheMode, StreamingConfig};
+    let path = glm52_gguf_path().expect("caller must check glm52_gguf_path() first");
+    let available = llama_rs::model::streaming::available_ram_bytes();
+    let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+        model_path: path,
+        temperature: 0.0,
+        max_tokens: 1,
+        max_context_len: Some(256),
+        use_gpu,
+        dsa_enabled: true,
+        dsa_top_k: Some(dsa_top_k),
+        streaming: Some(StreamingConfig {
+            enabled: true,
+            cache: CacheMode::Lru,
+            // Same `/4` budget as `run_real_glm52_gpu`, for the same reason:
+            // on this unified-memory host `available_ram_bytes()` reports
+            // the same physical pool the GPU allocates from, so this must
+            // leave headroom under the CPU path too, not just the GPU one.
+            budget_bytes: Some(available / 4),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .expect("real GLM-5.2 Q8_0 must load on the streamed path");
+
+    let formatted = engine.chat_template().wrap_prompt(GLM52_PROMPT);
+    let tokens = engine
+        .tokenizer()
+        .encode(&formatted, engine.add_bos())
+        .expect("prompt must tokenize");
+    assert!(
+        tokens.len() > dsa_top_k,
+        "prompt must tokenize to more than dsa_top_k ({dsa_top_k}) tokens for \
+         sparsity to actually prune anything; got {} tokens",
+        tokens.len()
+    );
+
+    let mut ctx = engine.create_inference_context();
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let reuse_before =
+        llama_rs::model::DSA_SELECTION_REUSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let logits = engine
+        .model()
+        .forward(&tokens, &mut ctx)
+        .expect("prompt forward must produce logits");
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    {
+        let reuse_after =
+            llama_rs::model::DSA_SELECTION_REUSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            reuse_after > reuse_before,
+            "{} backend never reused a Full layer's selection on a Shared \
+             layer at dsa_top_k={dsa_top_k} against the real schedule (57 of \
+             78 layers are Shared) — the sparse/reuse path this test exists \
+             to measure did not actually engage",
+            if use_gpu { "GPU" } else { "CPU" }
+        );
+    }
+    logits.as_f32().expect("logits are f32").to_vec()
+}
+
+/// Quantifies whether DSA index reuse amplifies CPU/fused-GPU selection
+/// divergence at PRODUCTION depth — real GLM-5.2 weights, the real 78-layer
+/// schedule (21 `Full` / 57 `Shared`) — rather than only the 4-layer
+/// synthetic fixture `gpu_and_cpu_sparse_selection_agree` exercises there
+/// (measured gap on that fixture: L2 ~4.8e-6 against a ~0.21 "mutation"
+/// signal, i.e. a genuine selection difference reads more than five orders
+/// of magnitude larger than the two score kernels' summation-order noise).
+///
+/// The open risk this closes: reuse means one `Full` layer's near-tied
+/// top-k selection propagates UNCHANGED to every `Shared` layer that
+/// inherits it, instead of each layer re-rolling its own selection
+/// independently. A borderline CPU/GPU disagreement at a single `Full`
+/// layer is therefore no longer a one-layer event — on the real schedule it
+/// rides through however many `Shared` layers follow before the next `Full`
+/// one (up to 3, at this cadence). If reuse AMPLIFIES rather than merely
+/// propagates a disagreement, the real checkpoint's CPU/GPU gap should be
+/// dramatically larger, relative to logit scale, than the fixture's.
+///
+/// This cannot pair a live dense-vs-dense reading from the real checkpoint
+/// the way `gpu_and_cpu_sparse_selection_agree` does for the fixture: that
+/// test reloads the (instant, tiny-fixture-sized) GGUF four times to get
+/// `dense_gap` and `sparse_gap` from both backends, and neither the CPU nor
+/// the fused-GPU model exposes a way to change `dsa_top_k` after
+/// `Engine::load` (`DeepSeekGpuInference`'s `top_k` is fixed into `DsaGpu`
+/// at construction), so a live dense pairing here would cost two MORE
+/// streamed loads of a 747 GB checkpoint on top of the two this test
+/// already spends. That is not a cost to add just to build the tolerance
+/// this test asserts, so the bound below is reasoned from the fixture's
+/// already-measured noise order and a plain float32-accumulation argument,
+/// not from a paired live measurement — see the reasoning inline at the
+/// assertion.
+#[test]
+#[ignore = "two streamed loads (CPU + fused GPU) of the real 747 GB checkpoint; run on a CUDA host with the full checkpoint present"]
+fn glm52_real_cpu_gpu_sparse_selection_agree() {
+    let Some(_p) = glm52_gguf_path() else { return };
+    let _guard = GLM52_GPU_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Well under the checkpoint's own `index_topk: 2048`, so selection
+    // genuinely prunes rather than degenerating to the dense-equivalent
+    // `seq_len <= top_k` case (see `run_real_glm52_logits`'s length assert).
+    const REAL_DSA_TOP_K: usize = 4;
+
+    let cpu_logits = run_real_glm52_logits(false, REAL_DSA_TOP_K);
+    let gpu_logits = run_real_glm52_logits(true, REAL_DSA_TOP_K);
+
+    let gap = l2(&cpu_logits, &gpu_logits);
+    let max_abs = cpu_logits
+        .iter()
+        .zip(&gpu_logits)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let norm = cpu_logits.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let rel_gap = gap / norm.max(1e-12);
+    eprintln!(
+        "[glm52-real-dsa-parity] top_k={REAL_DSA_TOP_K} vocab={} L2 gap={gap:.6e} \
+         max_abs={max_abs:.6e} ||cpu logits||={norm:.6e} relative L2={rel_gap:.6e}",
+        cpu_logits.len()
+    );
+
+    // Bound reasoning, no live dense floor available (see the doc comment
+    // above for why): float32 summation-order noise across a reduction of
+    // n terms accumulates roughly like sqrt(n) * f32::EPSILON under a
+    // random-walk model of rounding error. The DSA score and MLA attention
+    // reductions here sum at most a few thousand terms (index_topk = 2048,
+    // hidden-size-scale dot products) per layer across 78 layers, which
+    // puts a purely numerical relative gap many orders of magnitude below
+    // 1% — consistent with the fixture's directly-measured ~1e-6-scale
+    // dense_gap. A genuine selection DISAGREEMENT, by contrast, means the
+    // two backends attended to a different subset of real tokens — an O(1)
+    // relative change to that layer's attention output and everything
+    // downstream of it, the same order the fixture's ~0.21 mutation signal
+    // reflects. 5% relative L2 sits comfortably above any plausible
+    // float-noise floor and comfortably below what a genuine
+    // reuse-amplified disagreement would produce, without being tuned to a
+    // number this test cannot independently measure on the real checkpoint.
+    const REL_GAP_BOUND: f32 = 0.05;
+    assert!(
+        rel_gap <= REL_GAP_BOUND,
+        "CPU/GPU relative logit L2 divergence {rel_gap:.6e} exceeds \
+         {REL_GAP_BOUND}: index reuse across the real 78-layer schedule may \
+         be amplifying a borderline top-k disagreement rather than merely \
+         propagating it (read this against gpu_and_cpu_sparse_selection_agree's \
+         fixture-level ~4.8e-6 noise floor / ~0.21 genuine-difference signal)"
+    );
+}
