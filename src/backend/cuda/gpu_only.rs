@@ -640,6 +640,163 @@ pub(crate) fn silu_gpu(
     silu_gpu_rows(kernels, stream, n, 0, 1, x)
 }
 
+/// Row-batched twin of `mla_rope_write` (GLM-5.2 phase 6d, Task 3): RoPE
+/// `q_pe`/`k_pe` in place and write the K/V cache rows for `n_rows` rows
+/// starting at `row_offset`. Every row's causal position comes from
+/// `positions[row_offset + row]` — a DEVICE ARRAY, never a scalar base plus
+/// row — because rows write disjoint cache slots at their own absolute
+/// position with no ordering constraint between them (see the kernel doc
+/// comment in `kernels.rs`). At `row_offset = 0, n_rows = 1` this must stay
+/// byte-identical to the single-row `mla_rope_write` kernel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mla_rope_write_gpu_rows(
+    kernels: &CudaKernels,
+    stream: &Arc<CudaStream>,
+    q: &mut CudaSlice<f32>,
+    kva: &CudaSlice<f32>,
+    kvb: &CudaSlice<f32>,
+    k_cache: &mut CudaSlice<f32>,
+    v_cache: &mut CudaSlice<f32>,
+    inv_freq: &CudaSlice<f32>,
+    mscale: f32,
+    positions: &CudaSlice<i32>,
+    heads: usize,
+    qk_nope: usize,
+    qk_rope: usize,
+    v_head: usize,
+    max_seq: usize,
+    kv_lora: usize,
+    row_offset: usize,
+    n_rows: usize,
+) -> BackendResult<()> {
+    let config = LaunchConfig {
+        grid_dim: (heads as u32, n_rows as u32, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    crate::launch_kernel!(
+        stream,
+        kernels.mla_rope_write_rows,
+        config,
+        q,
+        kva,
+        kvb,
+        k_cache,
+        v_cache,
+        inv_freq,
+        &mscale,
+        positions,
+        &(heads as i32),
+        &(qk_nope as i32),
+        &(qk_rope as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &(kv_lora as i32),
+        &(row_offset as i32),
+        &(n_rows as i32)
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("mla_rope_write_rows: {e}")))
+}
+
+/// Row-batched twin of `mla_attn` (dense causal attention) — see
+/// [`mla_rope_write_gpu_rows`] for the row/offset/position-array contract.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mla_attn_gpu_rows(
+    kernels: &CudaKernels,
+    stream: &Arc<CudaStream>,
+    q: &CudaSlice<f32>,
+    k_cache: &CudaSlice<f32>,
+    v_cache: &CudaSlice<f32>,
+    scores: &mut CudaSlice<f32>,
+    out: &mut CudaSlice<f32>,
+    positions: &CudaSlice<i32>,
+    softmax_scale: f32,
+    heads: usize,
+    qk_head: usize,
+    v_head: usize,
+    max_seq: usize,
+    row_offset: usize,
+    n_rows: usize,
+) -> BackendResult<()> {
+    let config = LaunchConfig {
+        grid_dim: (heads as u32, n_rows as u32, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    crate::launch_kernel!(
+        stream,
+        kernels.mla_attn_rows,
+        config,
+        q,
+        k_cache,
+        v_cache,
+        scores,
+        out,
+        positions,
+        &softmax_scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &(row_offset as i32),
+        &(n_rows as i32)
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("mla_attn_rows: {e}")))
+}
+
+/// Row-batched twin of `mla_attn_sparse` (DSA sparse causal attention) — see
+/// [`mla_rope_write_gpu_rows`] for the row/offset contract. `sel` is
+/// `DsaGpu::sel` unsliced (row `r` at `r * max_seq`), and `sel_lens` holds
+/// each row's selection length at `sel_lens[row_offset + row]`: the
+/// device-array twin of the scalar `sel_len` the single-row
+/// `mla_attn_sparse` kernel takes, needed because different rows in one
+/// batched launch can carry different selection lengths (or none at all).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mla_attn_sparse_gpu_rows(
+    kernels: &CudaKernels,
+    stream: &Arc<CudaStream>,
+    q: &CudaSlice<f32>,
+    k_cache: &CudaSlice<f32>,
+    v_cache: &CudaSlice<f32>,
+    scores: &mut CudaSlice<f32>,
+    out: &mut CudaSlice<f32>,
+    sel: &CudaSlice<i32>,
+    sel_lens: &CudaSlice<i32>,
+    softmax_scale: f32,
+    heads: usize,
+    qk_head: usize,
+    v_head: usize,
+    max_seq: usize,
+    row_offset: usize,
+    n_rows: usize,
+) -> BackendResult<()> {
+    let config = LaunchConfig {
+        grid_dim: (heads as u32, n_rows as u32, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    crate::launch_kernel!(
+        stream,
+        kernels.mla_attn_sparse_rows,
+        config,
+        q,
+        k_cache,
+        v_cache,
+        scores,
+        out,
+        sel,
+        sel_lens,
+        &softmax_scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &(row_offset as i32),
+        &(n_rows as i32)
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("mla_attn_sparse_rows: {e}")))
+}
+
 /// In-place GELU (tanh approximation, i.e. gelu_pytorch_tanh) — Gemma's FFN gate
 /// activation. Matches the CPU `gelu` path.
 fn gelu_gpu(

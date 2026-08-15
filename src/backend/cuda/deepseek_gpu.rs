@@ -45,7 +45,10 @@ use crate::model::deepseek::{DeepSeekFfn, DeepSeekModel};
 use crate::model::streaming::{ExpertStore, VramExpertCache};
 
 use super::dequant_weights::{GpuWeightStore, upload_deepseek_weights};
-use super::gpu_only::{add_gpu_rows, linear_gpu_rows, mul_gpu_rows, norm_gpu_rows, silu_gpu_rows};
+use super::gpu_only::{
+    add_gpu_rows, linear_gpu_rows, mla_attn_gpu_rows, mla_attn_sparse_gpu_rows,
+    mla_rope_write_gpu_rows, mul_gpu_rows, norm_gpu_rows, silu_gpu_rows,
+};
 use super::kernels::CudaKernels;
 use super::vram_uploader::{ExpertVramNames, StagingRing};
 
@@ -307,6 +310,23 @@ pub struct DeepSeekGpuInference {
     ffn_accum: CudaSlice<f32>,
     scores_scratch: CudaSlice<f32>,
     logits_buf: CudaSlice<f32>,
+
+    /// Per-row absolute causal position for the batched attention kernels
+    /// (GLM-5.2 phase 6d, Task 3): `positions[row] = start_pos + row`,
+    /// uploaded once per `process_tokens` call (identical for every layer,
+    /// unlike `sel_lens_buf` below) and read by `mla_rope_write_rows`/
+    /// `mla_attn_rows` as a DEVICE ARRAY — never a scalar base — so that
+    /// causality rests on each row's own position, not a shared/derived
+    /// bound. Sized `MAX_BATCH_ROWS`, not `max_seq`: one entry per row in
+    /// this batch, not one per cached position.
+    positions_buf: CudaSlice<i32>,
+    /// Per-row DSA selection length for `mla_attn_sparse_rows`, indexed the
+    /// same way as `positions_buf`. Unlike `positions_buf` this is
+    /// re-uploaded every layer: which rows are sparse (and how long their
+    /// selections are) is a per-layer, per-row fact (`carried_selection`),
+    /// not a per-token constant. Entries for rows attending densely this
+    /// layer are never read (the dense run uses `mla_attn_rows` instead).
+    sel_lens_buf: CudaSlice<i32>,
 
     /// DSA sparse-attention state (GLM-5.2). `None` = dense attention.
     dsa: Option<DsaGpu>,
@@ -670,13 +690,18 @@ impl DeepSeekGpuInference {
             ffn_accum: alloc(MAX_BATCH_ROWS * hidden_size)?,
             // `heads * max_seq` f32s per row: at GLM-5.2 scale this buffer
             // alone grows roughly 50 MB -> ~400 MB from the 8x widening.
-            // Attention stays a per-row loop until Task 3 batches it, so
-            // 7/8 of that is unused until then — kept anyway (rather than
-            // sized to the narrower single-row need) because Task 3 needs
-            // exactly this T-wide shape imminently and a second resize
-            // would just be more churn.
+            // Task 3 batches attention across all `t` rows per launch (one
+            // dense run + one sparse run, worst case), so this is fully
+            // used on a T-row call rather than sized to a narrower
+            // single-row need.
             scores_scratch: alloc(MAX_BATCH_ROWS * heads * max_seq)?,
             logits_buf: alloc(MAX_BATCH_ROWS * cfg.vocab_size)?,
+            positions_buf: stream
+                .alloc_zeros::<i32>(MAX_BATCH_ROWS)
+                .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
+            sel_lens_buf: stream
+                .alloc_zeros::<i32>(MAX_BATCH_ROWS)
+                .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
             dsa,
             model,
         };
@@ -916,22 +941,27 @@ impl DeepSeekGpuInference {
     /// `*_rows` helpers in `gpu_only.rs` (row `i` of every T-wide scratch
     /// buffer lives at offset `i * dim`, row-major by row — see the
     /// `MAX_BATCH_ROWS` scratch fields on [`DeepSeekGpuInference`]).
-    /// Attention (rope-write + `mla_attn`/`mla_attn_sparse`), DSA selection,
-    /// and MoE routing/FFN stay per-row loops — they have cross-row semantics
-    /// (causal masking, per-row selection, expert union) that Tasks 3, 4 and
-    /// 5 own; this task only widens what they read from and write into.
+    ///
+    /// Task 3 batches rope-write and dense/sparse attend the same way (one
+    /// launch per layer for rope-write; one launch per contiguous
+    /// dense/sparse run for attend — see the attention block below for why
+    /// attend can't always be exactly one launch). DSA selection and MoE
+    /// routing/FFN stay per-row loops — they have cross-row semantics
+    /// (per-row top-k selection, expert union) that Tasks 4 and 5 own; this
+    /// task only widens what they read from and write into.
     ///
     /// [`crate::model::FORWARD_BATCH_PASS_COUNT`] still advances by exactly
     /// the row count, NOT by 1 — see
     /// `gpu_batched_pass_count_matches_loop_body_advances_by_row_count` in
     /// `tests/glm_dsa_gpu.rs`. This is a deliberate reporting convention this
     /// task keeps, not a description this task's own kernel work still
-    /// satisfies literally: the norm/linear/add stages above already run as
-    /// one batched launch per layer, so "one pass per row" is no longer true
-    /// of most of what `process_tokens` does. The counter reports rows until
-    /// Task 6 — a single batched kernel launch covering attention/DSA/MoE too
-    /// — flips it to 1; that flip, not anything in this task, is what makes
-    /// the counter's meaning ("one launch = one pass") true again.
+    /// satisfies literally: the norm/linear/add/attention stages above
+    /// already run as one (or a small constant number of) batched launches
+    /// per layer, so "one pass per row" is no longer true of most of what
+    /// `process_tokens` does. The counter reports rows until Task 6 — a
+    /// single batched kernel launch covering DSA/MoE too — flips it to 1;
+    /// that flip, not anything in this task, is what makes the counter's
+    /// meaning ("one launch = one pass") true again.
     pub fn process_tokens(
         &mut self,
         tokens: &[u32],
@@ -1010,6 +1040,17 @@ impl DeepSeekGpuInference {
                 )
                 .map_err(|e| BackendError::OperationFailed(format!("embed upload: {e}")))?;
         }
+
+        // Per-row absolute causal position, uploaded ONCE for the whole
+        // call (not per layer): `position = start_pos + row` never changes
+        // across layers, unlike the DSA selection below. Read by
+        // `mla_rope_write_rows`/`mla_attn_rows` as a device array — see
+        // `positions_buf`'s field doc for why this must not collapse into a
+        // scalar base plus row.
+        let positions_host: Vec<i32> = (0..t).map(|row| (start_pos + row) as i32).collect();
+        self.stream
+            .memcpy_htod(&positions_host, &mut self.positions_buf.slice_mut(0..t))
+            .map_err(|e| BackendError::OperationFailed(format!("positions upload: {e}")))?;
 
         // The DSA selection LENGTH in force for each row, carried across
         // layers independently per row: `Full` layers overwrite a row's
@@ -1160,31 +1201,12 @@ impl DeepSeekGpuInference {
                 &mut self.kvb_buf,
             )?;
 
-            // ---- Attention: per-row DSA select + rope-write ----
+            // ---- Attention: per-row DSA select ----
             //
-            // GLM-5.2 phase 6d, Task 3, Step 1: this used to be ONE per-row
-            // loop that interleaved rope-write and attend for row r before
-            // moving to row r+1. That interleaving was never load-bearing:
-            // causality is enforced entirely by each row's own `position`
-            // argument to `mla_attn`/`mla_attn_sparse` (which attends over
-            // `0..=position`, or — for the sparse path — over a selection
-            // `dsa_select` built from `seq_len = position + 1` candidates),
-            // not by write ordering. Keys a later row's rope-write drops into
-            // the cache are simply never read by an earlier row's causal
-            // bound. So hoisting every row's rope-write ahead of every row's
-            // attend is a pure reordering — see the Task 3 brief — which is
-            // why this is split into two loops with NO kernel changes
-            // (kernel batching is Step 2/3).
-            //
-            // DSA selection (`carried_selection`) still has to happen in
-            // THIS loop, before rope-write: `dsa_select` scores against the
-            // key cache as of `seq_len = position + 1` positions, i.e.
-            // BEFORE this row's own key is written, matching the CPU
-            // reference and the pre-split behavior exactly.
-            //
-            // `row` is used for far more than indexing `carried_selection`
-            // below (buffer byte offsets, the absolute `position`, kernel
-            // args), so an iterator/enumerate rewrite would not be clearer.
+            // Stays a per-row loop (Task 4 owns batching this): `dsa_select`
+            // round-trips scores to the host for `select_topk_into` and
+            // writes row `row`'s answer into `dsa.sel` at that row's offset,
+            // one row at a time, before this row's own key is written.
             #[allow(clippy::needless_range_loop)]
             for row in 0..t {
                 let position = start_pos + row;
@@ -1208,115 +1230,123 @@ impl DeepSeekGpuInference {
                         }
                     }
                 }
-
-                let rope_config = LaunchConfig {
-                    grid_dim: (heads as u32, 1, 1),
-                    block_dim: (1, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                let q_off = row * heads * qk_head;
-                let kva_off = row * (kv_lora + qk_rope);
-                let kvb_off = row * heads * (qk_nope + v_head);
-
-                crate::launch_kernel!(
-                    self.stream,
-                    self.kernels.mla_rope_write,
-                    rope_config,
-                    &mut self.q_buf.slice_mut(q_off..q_off + heads * qk_head),
-                    &self.kva_buf.slice(kva_off..kva_off + kv_lora + qk_rope),
-                    &self
-                        .kvb_buf
-                        .slice(kvb_off..kvb_off + heads * (qk_nope + v_head)),
-                    &mut self.k_caches[layer_idx],
-                    &mut self.v_caches[layer_idx],
-                    &self.inv_freq,
-                    &meta_mscale,
-                    &(position as i32),
-                    &(heads as i32),
-                    &(qk_nope as i32),
-                    &(qk_rope as i32),
-                    &(v_head as i32),
-                    &(self.max_seq as i32),
-                    &(kv_lora as i32)
-                )
-                .map_err(|e| BackendError::OperationFailed(format!("mla_rope_write: {e}")))?;
             }
 
-            // ---- Attention: per-row attend ----
+            // ---- Attention: batched rope-write ----
             //
-            // See the Step 1 note above: every row's key/value has already
-            // been written to the cache by the loop above, so this loop only
-            // dispatches dense-vs-sparse attention per row from the
-            // selection each row already computed.
-            #[allow(clippy::needless_range_loop)]
-            for row in 0..t {
-                let position = start_pos + row;
-                let selection = carried_selection[row];
+            // GLM-5.2 phase 6d, Task 3: unlike DSA selection above and
+            // attend below, rope-write has no cross-row branching — every
+            // row rotates its own q_pe/k_pe and writes its own cache slot at
+            // its own `position`, with no ordering constraint between rows
+            // (see the Task 3 brief). So this is ONE launch across all `t`
+            // rows, with each row's causal position coming from
+            // `positions_buf` (a device array, not a scalar base — see that
+            // field's doc comment for the failure mode this avoids).
+            mla_rope_write_gpu_rows(
+                &self.kernels,
+                &self.stream,
+                &mut self.q_buf,
+                &self.kva_buf,
+                &self.kvb_buf,
+                &mut self.k_caches[layer_idx],
+                &mut self.v_caches[layer_idx],
+                &self.inv_freq,
+                meta_mscale,
+                &self.positions_buf,
+                heads,
+                qk_nope,
+                qk_rope,
+                v_head,
+                self.max_seq,
+                kv_lora,
+                0,
+                t,
+            )?;
 
-                let config = LaunchConfig {
-                    grid_dim: (heads as u32, 1, 1),
-                    block_dim: (1, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                let q_off = row * heads * qk_head;
-                let attn_out_off = row * heads * v_head;
-                let scores_off = row * heads * self.max_seq;
+            // ---- Attention: batched dense/sparse attend ----
+            //
+            // Every row's key/value is in the cache now, so this only
+            // dispatches attention. `mla_attn_rows` (dense) and
+            // `mla_attn_sparse_rows` (sparse) are different kernels, so one
+            // launch cannot mix dense and sparse rows; instead, rows are
+            // grouped into maximal contiguous runs sharing the same
+            // dense-vs-sparse branch and each run gets ONE launch — not one
+            // launch per row as before Task 3. In practice there is at most
+            // one dense run followed by one sparse run per layer (a DSA-off
+            // model clears every row, giving one all-dense run; a DSA-on
+            // model's `seq_len <= top_k` dense fallback is monotonic in
+            // `position`), but the grouping loop below does not assume
+            // that — it groups by whatever `carried_selection` actually
+            // says, so a hypothetical non-monotonic mix still gets correct
+            // (if less efficient) per-run batching rather than silently
+            // misattending.
+            if self.dsa.is_some() {
+                let sel_lens_host: Vec<i32> = carried_selection
+                    .iter()
+                    .map(|s| s.unwrap_or(0) as i32)
+                    .collect();
+                self.stream
+                    .memcpy_htod(&sel_lens_host, &mut self.sel_lens_buf.slice_mut(0..t))
+                    .map_err(|e| BackendError::OperationFailed(format!("sel_lens upload: {e}")))?;
+            }
+
+            let mut row = 0;
+            while row < t {
+                let is_sparse = carried_selection[row].is_some() && self.dsa.is_some();
+                let mut run_len = 1;
+                while row + run_len < t
+                    && (carried_selection[row + run_len].is_some() && self.dsa.is_some())
+                        == is_sparse
+                {
+                    run_len += 1;
+                }
 
                 // Matching on the pair keeps the "a selection implies DSA
                 // state" invariant unrepresentable rather than asserted: no
                 // `dsa` borrow, no sparse launch.
-                match (selection, self.dsa.as_ref()) {
-                    (Some(sel_len), Some(dsa)) => {
-                        crate::launch_kernel!(
-                            self.stream,
-                            self.kernels.mla_attn_sparse,
-                            config,
-                            &self.q_buf.slice(q_off..q_off + heads * qk_head),
+                match (is_sparse, self.dsa.as_ref()) {
+                    (true, Some(dsa)) => {
+                        mla_attn_sparse_gpu_rows(
+                            &self.kernels,
+                            &self.stream,
+                            &self.q_buf,
                             &self.k_caches[layer_idx],
                             &self.v_caches[layer_idx],
-                            &mut self
-                                .scores_scratch
-                                .slice_mut(scores_off..scores_off + heads * self.max_seq),
-                            &mut self
-                                .attn_out
-                                .slice_mut(attn_out_off..attn_out_off + heads * v_head),
-                            &dsa.sel
-                                .slice(row * self.max_seq..row * self.max_seq + sel_len),
-                            &(sel_len as i32),
-                            &meta_softmax_scale,
-                            &(heads as i32),
-                            &(qk_head as i32),
-                            &(v_head as i32),
-                            &(self.max_seq as i32)
-                        )
-                        .map_err(|e| {
-                            BackendError::OperationFailed(format!("mla_attn_sparse: {e}"))
-                        })?;
+                            &mut self.scores_scratch,
+                            &mut self.attn_out,
+                            &dsa.sel,
+                            &self.sel_lens_buf,
+                            meta_softmax_scale,
+                            heads,
+                            qk_head,
+                            v_head,
+                            self.max_seq,
+                            row,
+                            run_len,
+                        )?;
                     }
                     _ => {
-                        crate::launch_kernel!(
-                            self.stream,
-                            self.kernels.mla_attn,
-                            config,
-                            &self.q_buf.slice(q_off..q_off + heads * qk_head),
+                        mla_attn_gpu_rows(
+                            &self.kernels,
+                            &self.stream,
+                            &self.q_buf,
                             &self.k_caches[layer_idx],
                             &self.v_caches[layer_idx],
-                            &mut self
-                                .scores_scratch
-                                .slice_mut(scores_off..scores_off + heads * self.max_seq),
-                            &mut self
-                                .attn_out
-                                .slice_mut(attn_out_off..attn_out_off + heads * v_head),
-                            &meta_softmax_scale,
-                            &(position as i32),
-                            &(heads as i32),
-                            &(qk_head as i32),
-                            &(v_head as i32),
-                            &(self.max_seq as i32)
-                        )
-                        .map_err(|e| BackendError::OperationFailed(format!("mla_attn: {e}")))?;
+                            &mut self.scores_scratch,
+                            &mut self.attn_out,
+                            &self.positions_buf,
+                            meta_softmax_scale,
+                            heads,
+                            qk_head,
+                            v_head,
+                            self.max_seq,
+                            row,
+                            run_len,
+                        )?;
                     }
                 }
+
+                row += run_len;
             }
 
             // ---- Attention: batched output projection + residual add ----

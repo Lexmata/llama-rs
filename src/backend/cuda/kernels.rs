@@ -2513,6 +2513,238 @@ __global__ void vec_mat_q5k_rows(const unsigned char* weight, const float* vec,
     out[(out_row_offset + row) * n + col] = sum;
 }
 
+// ============================================================================
+// Row-batched MLA attention (GLM-5.2 phase 6d, Task 3)
+// ============================================================================
+//
+// One launch covers `n_rows` rows of the T-wide `q`/`kva`/`kvb`/`scores`/`out`
+// buffers (row `i` at offset `i * <stride>`, same row-major-by-row layout as
+// the Task 2 kernels above), all sharing one `row_offset` since every caller
+// keeps operand buffers row-aligned (the `add_f32_rows` convention, not the
+// `x_row_offset`/`out_row_offset` split used where input and output buffers
+// differ in size). `blockIdx.y` selects the row, `blockIdx.x` the head,
+// guarded by `if (row >= n_rows) return;` / `if (h >= heads) return;` so an
+// oversized grid cannot write out of bounds.
+//
+// Positions and (for the sparse kernel) selection lengths are passed as
+// DEVICE ARRAYS indexed by `row_offset + row`, never a scalar base plus row:
+// causal masking rests entirely on each row's own absolute position
+// (`deepseek_gpu.rs` — the fused forward's causal bound is `position`, not
+// write ordering), so a shared/derived bound would let every row but the
+// last attend past its own position while staying finite and plausible —
+// the exact silent-wrong-output failure mode this design guards against.
+//
+// Each kernel is REQUIRED to be byte-identical to its single-row-loop twin
+// (`mla_rope_write`/`mla_attn`/`mla_attn_sparse`) at `n_rows == 1,
+// row_offset == 0` — enforced by the `*_matches_*_at_one_row` tests in
+// tests/glm_dsa_gpu.rs, following the pattern of
+// `rms_norm_fused_rows_matches_rms_norm_fused_at_one_row`.
+__global__ void mla_rope_write_rows(
+    float* q,
+    const float* kva,
+    const float* kvb,
+    float* k_cache,
+    float* v_cache,
+    const float* inv_freq,
+    float mscale,
+    const int* positions,
+    int heads,
+    int qk_nope,
+    int qk_rope,
+    int v_head,
+    int max_seq,
+    int kv_lora,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    int actual_row = row_offset + row;
+    int qk_head = qk_nope + qk_rope;
+    int half = qk_rope / 2;
+    int position = positions[actual_row];
+    float pos = (float)position;
+
+    // Rope q_pe in place.
+    float* qpe = q + (size_t)actual_row * heads * qk_head + h * qk_head + qk_nope;
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta) * mscale;
+        float s = sinf(theta) * mscale;
+        float x0 = qpe[2 * i];
+        float x1 = qpe[2 * i + 1];
+        qpe[2 * i] = x0 * c - x1 * s;
+        qpe[2 * i + 1] = x0 * s + x1 * c;
+    }
+
+    // K row: [k_nope | rope(k_pe)].
+    float* krow = k_cache + ((size_t)h * max_seq + position) * qk_head;
+    const float* kvb_row = kvb + (size_t)actual_row * heads * (qk_nope + v_head);
+    const float* knope = kvb_row + h * (qk_nope + v_head);
+    for (int d = 0; d < qk_nope; d++) {
+        krow[d] = knope[d];
+    }
+    const float* kpe = kva + (size_t)actual_row * (kv_lora + qk_rope) + kv_lora;
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta) * mscale;
+        float s = sinf(theta) * mscale;
+        float x0 = kpe[2 * i];
+        float x1 = kpe[2 * i + 1];
+        krow[qk_nope + 2 * i] = x0 * c - x1 * s;
+        krow[qk_nope + 2 * i + 1] = x0 * s + x1 * c;
+    }
+
+    // V row.
+    float* vrow = v_cache + ((size_t)h * max_seq + position) * v_head;
+    const float* v = kvb_row + h * (qk_nope + v_head) + qk_nope;
+    for (int d = 0; d < v_head; d++) {
+        vrow[d] = v[d];
+    }
+}
+
+// Row-batched twin of `mla_attn` — see the section banner above for the
+// shared row/offset/position-array contract.
+__global__ void mla_attn_rows(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* scores,   // [n_rows_total * heads * max_seq] scratch
+    float* out,      // [n_rows_total * heads * v_head]
+    const int* positions,
+    float softmax_scale,
+    int heads,
+    int qk_head,
+    int v_head,
+    int max_seq,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    int actual_row = row_offset + row;
+    int position = positions[actual_row];
+    int kv_len = position + 1;
+    const float* qh = q + (size_t)actual_row * heads * qk_head + h * qk_head;
+    const float* kh = k_cache + (size_t)h * max_seq * qk_head;
+    float* sh = scores + (size_t)actual_row * heads * max_seq + h * max_seq;
+
+    float max_logit = -1e30f;
+    for (int t = 0; t < kv_len; t++) {
+        const float* kt = kh + (size_t)t * qk_head;
+        float dot = 0.0f;
+        for (int d = 0; d < qk_head; d++) {
+            dot += qh[d] * kt[d];
+        }
+        dot *= softmax_scale;
+        sh[t] = dot;
+        if (dot > max_logit) max_logit = dot;
+    }
+    float denom = 0.0f;
+    for (int t = 0; t < kv_len; t++) {
+        sh[t] = expf(sh[t] - max_logit);
+        denom += sh[t];
+    }
+    float inv = 1.0f / denom;
+
+    const float* vh = v_cache + (size_t)h * max_seq * v_head;
+    float* oh = out + (size_t)actual_row * heads * v_head + h * v_head;
+    for (int d = 0; d < v_head; d++) {
+        oh[d] = 0.0f;
+    }
+    for (int t = 0; t < kv_len; t++) {
+        float w = sh[t] * inv;
+        const float* vt = vh + (size_t)t * v_head;
+        for (int d = 0; d < v_head; d++) {
+            oh[d] += w * vt[d];
+        }
+    }
+}
+
+// Row-batched twin of `mla_attn_sparse` — see the section banner above for
+// the shared row/offset/position-array contract. `sel` is `dsa.sel`
+// unsliced ([MAX_BATCH_ROWS * max_seq], row `r` at `r * max_seq` — the same
+// buffer and layout `dsa_select` already writes), and `sel_lens[actual_row]`
+// is that row's selection length (the device-array twin of the scalar
+// `sel_len` the single-row `mla_attn_sparse` takes).
+__global__ void mla_attn_sparse_rows(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* scores,   // [n_rows_total * heads * max_seq] scratch
+    float* out,      // [n_rows_total * heads * v_head]
+    const int* sel,       // [n_rows_total * max_seq], row `r` at `r * max_seq`
+    const int* sel_lens,  // per-row selection length, indexed by actual_row
+    float softmax_scale,
+    int heads,
+    int qk_head,
+    int v_head,
+    int max_seq,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    int actual_row = row_offset + row;
+    int sel_len = sel_lens[actual_row];
+    const int* sel_r = sel + (size_t)actual_row * max_seq;
+    const float* qh = q + (size_t)actual_row * heads * qk_head + h * qk_head;
+    const float* kh = k_cache + (size_t)h * max_seq * qk_head;
+    float* sh = scores + (size_t)actual_row * heads * max_seq + h * max_seq;
+    float* oh = out + (size_t)actual_row * heads * v_head + h * v_head;
+
+    // Zero the output first so every bail-out below leaves a defined result,
+    // matching `mla_attn_sparse`'s own defensive-degenerate-input handling.
+    for (int d = 0; d < v_head; d++) {
+        oh[d] = 0.0f;
+    }
+    if (sel_len <= 0) return;
+
+    float max_logit = -1e30f;
+    int valid = 0;
+    for (int i = 0; i < sel_len; i++) {
+        int p = sel_r[i];
+        if (p < 0 || p >= max_seq) {
+            sh[i] = -MY_INFINITY;
+            continue;
+        }
+        const float* kt = kh + (size_t)p * qk_head;
+        float dot = 0.0f;
+        for (int d = 0; d < qk_head; d++) {
+            dot += qh[d] * kt[d];
+        }
+        dot *= softmax_scale;
+        sh[i] = dot;
+        if (dot > max_logit) max_logit = dot;
+        valid++;
+    }
+    if (valid == 0) return;
+
+    float denom = 0.0f;
+    for (int i = 0; i < sel_len; i++) {
+        sh[i] = expf(sh[i] - max_logit);
+        denom += sh[i];
+    }
+    float inv = 1.0f / denom;
+
+    const float* vh = v_cache + (size_t)h * max_seq * v_head;
+    for (int i = 0; i < sel_len; i++) {
+        int p = sel_r[i];
+        if (p < 0 || p >= max_seq) continue;
+        float wgt = sh[i] * inv;
+        const float* vt = vh + (size_t)p * v_head;
+        for (int d = 0; d < v_head; d++) {
+            oh[d] += wgt * vt[d];
+        }
+    }
+}
+
 } // extern "C"
 "#;
 
@@ -2600,6 +2832,10 @@ pub struct CudaKernels {
     pub dsa_rope: CudaFunction,
     pub dsa_scores: CudaFunction,
     pub mla_attn_sparse: CudaFunction,
+    // GLM-5.2 phase 6d, Task 3: row-batched MLA attention.
+    pub mla_rope_write_rows: CudaFunction,
+    pub mla_attn_rows: CudaFunction,
+    pub mla_attn_sparse_rows: CudaFunction,
     pub scale_add_f32: CudaFunction,
     // Mamba2
     pub mamba2_conv1d_silu: CudaFunction,
@@ -2710,6 +2946,9 @@ impl CudaKernels {
             dsa_rope: load("dsa_rope")?,
             dsa_scores: load("dsa_scores")?,
             mla_attn_sparse: load("mla_attn_sparse")?,
+            mla_rope_write_rows: load("mla_rope_write_rows")?,
+            mla_attn_rows: load("mla_attn_rows")?,
+            mla_attn_sparse_rows: load("mla_attn_sparse_rows")?,
             scale_add_f32: load("scale_add_f32")?,
             mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
             mamba2_recurrent: load("mamba2_recurrent")?,

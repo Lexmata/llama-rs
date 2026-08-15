@@ -614,6 +614,607 @@ fn mla_attn_sparse_handles_empty_and_out_of_range_selections() {
     );
 }
 
+/// GLM-5.2 phase 6d, Task 3: byte-identity check for `mla_rope_write_rows`
+/// at `n_rows == 1`, launched directly with no `process_tokens` in between —
+/// same enforcement mechanism as
+/// `rms_norm_fused_rows_matches_rms_norm_fused_at_one_row` in Task 2. Fails
+/// if `mla_rope_write_rows`'s per-row indexing (`actual_row = row_offset +
+/// row`) drifts from the plain kernel's implicit row-0-only addressing, or
+/// if the rotation/cache-write arithmetic itself changes.
+#[test]
+fn mla_rope_write_rows_matches_mla_rope_write_at_one_row() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (heads, qk_nope, qk_rope, v_head, max_seq, kv_lora, position) =
+        (3usize, 5usize, 4usize, 6usize, 16usize, 8usize, 7usize);
+    let qk_head = qk_nope + qk_rope;
+    let mscale = 1.07f32;
+
+    let q0: Vec<f32> = (0..heads * qk_head)
+        .map(|i| ((i as f32) * 0.11).sin())
+        .collect();
+    let kva: Vec<f32> = (0..kv_lora + qk_rope)
+        .map(|i| ((i as f32) * 0.23).cos())
+        .collect();
+    let kvb: Vec<f32> = (0..heads * (qk_nope + v_head))
+        .map(|i| ((i as f32) * 0.31).sin())
+        .collect();
+    let inv_freq: Vec<f32> = (0..qk_rope / 2)
+        .map(|i| 1.0 / 10000f32.powf(2.0 * i as f32 / qk_rope as f32))
+        .collect();
+
+    let d_inv_freq = stream.clone_htod(&inv_freq).unwrap();
+
+    // Plain kernel: what the per-row loop launched before Task 3.
+    let mut d_q_plain = stream.clone_htod(&q0).unwrap();
+    let d_kva = stream.clone_htod(&kva).unwrap();
+    let d_kvb = stream.clone_htod(&kvb).unwrap();
+    let mut d_kc_plain = stream
+        .alloc_zeros::<f32>(heads * max_seq * qk_head)
+        .unwrap();
+    let mut d_vc_plain = stream.alloc_zeros::<f32>(heads * max_seq * v_head).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_rope_write,
+        cfg,
+        &mut d_q_plain,
+        &d_kva,
+        &d_kvb,
+        &mut d_kc_plain,
+        &mut d_vc_plain,
+        &d_inv_freq,
+        &mscale,
+        &(position as i32),
+        &(heads as i32),
+        &(qk_nope as i32),
+        &(qk_rope as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &(kv_lora as i32)
+    )
+    .unwrap();
+
+    // Row-batched kernel at n_rows == 1, row_offset == 0, position from a
+    // device array — the exact shape a real `process_tokens` call launches.
+    let mut d_q_rows = stream.clone_htod(&q0).unwrap();
+    let mut d_kc_rows = stream
+        .alloc_zeros::<f32>(heads * max_seq * qk_head)
+        .unwrap();
+    let mut d_vc_rows = stream.alloc_zeros::<f32>(heads * max_seq * v_head).unwrap();
+    let d_positions = stream.clone_htod(&[position as i32]).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_rope_write_rows,
+        cfg,
+        &mut d_q_rows,
+        &d_kva,
+        &d_kvb,
+        &mut d_kc_rows,
+        &mut d_vc_rows,
+        &d_inv_freq,
+        &mscale,
+        &d_positions,
+        &(heads as i32),
+        &(qk_nope as i32),
+        &(qk_rope as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &(kv_lora as i32),
+        &0i32,
+        &1i32
+    )
+    .unwrap();
+
+    assert_eq!(
+        stream.clone_dtoh(&d_q_plain).unwrap(),
+        stream.clone_dtoh(&d_q_rows).unwrap(),
+        "mla_rope_write_rows(.., 0, 1) must roundtrip q identically to mla_rope_write"
+    );
+    assert_eq!(
+        stream.clone_dtoh(&d_kc_plain).unwrap(),
+        stream.clone_dtoh(&d_kc_rows).unwrap(),
+        "mla_rope_write_rows(.., 0, 1) must write the K cache identically to mla_rope_write"
+    );
+    assert_eq!(
+        stream.clone_dtoh(&d_vc_plain).unwrap(),
+        stream.clone_dtoh(&d_vc_rows).unwrap(),
+        "mla_rope_write_rows(.., 0, 1) must write the V cache identically to mla_rope_write"
+    );
+}
+
+/// See [`mla_rope_write_rows_matches_mla_rope_write_at_one_row`] — same
+/// kernel-vs-kernel check, for `mla_attn_rows` against dense `mla_attn`.
+#[test]
+fn mla_attn_rows_matches_mla_attn_at_one_row() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (heads, qk_head, v_head, max_seq, position) = (2usize, 16usize, 16usize, 32usize, 11usize);
+    let q: Vec<f32> = (0..heads * qk_head)
+        .map(|i| ((i as f32) * 0.13).sin())
+        .collect();
+    let k: Vec<f32> = (0..heads * max_seq * qk_head)
+        .map(|i| ((i as f32) * 0.07).cos())
+        .collect();
+    let v: Vec<f32> = (0..heads * max_seq * v_head)
+        .map(|i| ((i as f32) * 0.017).sin())
+        .collect();
+    let scale = 1.0f32 / (qk_head as f32).sqrt();
+
+    let d_q = stream.clone_htod(&q).unwrap();
+    let d_k = stream.clone_htod(&k).unwrap();
+    let d_v = stream.clone_htod(&v).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+
+    let mut d_scores_plain = stream.alloc_zeros::<f32>(heads * max_seq).unwrap();
+    let mut d_out_plain = stream.alloc_zeros::<f32>(heads * v_head).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_attn,
+        cfg,
+        &d_q,
+        &d_k,
+        &d_v,
+        &mut d_scores_plain,
+        &mut d_out_plain,
+        &scale,
+        &(position as i32),
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32)
+    )
+    .unwrap();
+
+    let mut d_scores_rows = stream.alloc_zeros::<f32>(heads * max_seq).unwrap();
+    let mut d_out_rows = stream.alloc_zeros::<f32>(heads * v_head).unwrap();
+    let d_positions = stream.clone_htod(&[position as i32]).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_attn_rows,
+        cfg,
+        &d_q,
+        &d_k,
+        &d_v,
+        &mut d_scores_rows,
+        &mut d_out_rows,
+        &d_positions,
+        &scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &0i32,
+        &1i32
+    )
+    .unwrap();
+
+    assert_eq!(
+        stream.clone_dtoh(&d_out_plain).unwrap(),
+        stream.clone_dtoh(&d_out_rows).unwrap(),
+        "mla_attn_rows(.., 0, 1) must be byte-identical to mla_attn"
+    );
+}
+
+/// See [`mla_rope_write_rows_matches_mla_rope_write_at_one_row`] — same
+/// kernel-vs-kernel check, for `mla_attn_sparse_rows` against
+/// `mla_attn_sparse`.
+#[test]
+fn mla_attn_sparse_rows_matches_mla_attn_sparse_at_one_row() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (heads, qk_head, v_head, max_seq) = (2usize, 16usize, 16usize, 32usize);
+    let q: Vec<f32> = (0..heads * qk_head)
+        .map(|i| ((i as f32) * 0.13).sin())
+        .collect();
+    let k: Vec<f32> = (0..heads * max_seq * qk_head)
+        .map(|i| ((i as f32) * 0.07).cos())
+        .collect();
+    let v: Vec<f32> = (0..heads * max_seq * v_head)
+        .map(|i| ((i as f32) * 0.017).sin())
+        .collect();
+    let scale = 1.0f32 / (qk_head as f32).sqrt();
+    let sel: Vec<i32> = vec![0, 2, 3, 5, 9];
+    let sel_len = sel.len();
+
+    let d_q = stream.clone_htod(&q).unwrap();
+    let d_k = stream.clone_htod(&k).unwrap();
+    let d_v = stream.clone_htod(&v).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+
+    // Plain kernel: `sel` sliced to exactly `sel_len` and passed as a scalar.
+    let d_sel_plain = stream.clone_htod(&sel).unwrap();
+    let mut d_scores_plain = stream.alloc_zeros::<f32>(heads * max_seq).unwrap();
+    let mut d_out_plain = stream.alloc_zeros::<f32>(heads * v_head).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_attn_sparse,
+        cfg,
+        &d_q,
+        &d_k,
+        &d_v,
+        &mut d_scores_plain,
+        &mut d_out_plain,
+        &d_sel_plain,
+        &(sel_len as i32),
+        &scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32)
+    )
+    .unwrap();
+
+    // Row-batched kernel: `sel` unsliced (row 0 at offset 0, same buffer
+    // `DsaGpu::sel` uses), `sel_len` from a device array rather than a
+    // scalar kernel argument.
+    let mut sel_padded = vec![0i32; max_seq];
+    sel_padded[..sel_len].copy_from_slice(&sel);
+    let d_sel_rows = stream.clone_htod(&sel_padded).unwrap();
+    let d_sel_lens = stream.clone_htod(&[sel_len as i32]).unwrap();
+    let mut d_scores_rows = stream.alloc_zeros::<f32>(heads * max_seq).unwrap();
+    let mut d_out_rows = stream.alloc_zeros::<f32>(heads * v_head).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_attn_sparse_rows,
+        cfg,
+        &d_q,
+        &d_k,
+        &d_v,
+        &mut d_scores_rows,
+        &mut d_out_rows,
+        &d_sel_rows,
+        &d_sel_lens,
+        &scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &0i32,
+        &1i32
+    )
+    .unwrap();
+
+    assert_eq!(
+        stream.clone_dtoh(&d_out_plain).unwrap(),
+        stream.clone_dtoh(&d_out_rows).unwrap(),
+        "mla_attn_sparse_rows(.., 0, 1) must be byte-identical to mla_attn_sparse"
+    );
+}
+
+/// GLM-5.2 phase 6d, Task 3 — the failure mode named in the task brief: a
+/// batched `mla_attn_rows`/`mla_rope_write_rows` that attended using a
+/// SHARED bound (e.g. every row using `positions[0]`, or `start_pos +
+/// n_rows - 1`) instead of each row's OWN `positions[row_offset + row]`
+/// would make every row but the last attend past its own position — finite,
+/// plausible output, silently wrong. This only shows up with `n_rows > 1`
+/// AND rows whose positions genuinely differ, which is exactly what this
+/// test builds: two rows at far-apart positions (2 and 11), with the K/V
+/// cache populated at every position up to 11 with clearly distinct,
+/// nonzero values, so attending over the wrong number of positions changes
+/// the softmax result rather than coincidentally matching.
+///
+/// The reference for each row is the plain single-row `mla_rope_write` +
+/// `mla_attn` launched with THAT row's own position — the same per-row loop
+/// `process_tokens` ran before Task 3 batched it. Confirmed to catch the
+/// described bug: temporarily hardcoding `mla_attn_rows` to read
+/// `positions[row_offset]` for every row (ignoring `row`) turns this test
+/// red; reverting turns it back green.
+#[test]
+fn mla_rope_write_rows_and_mla_attn_rows_use_per_row_positions_not_a_shared_base() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (heads, qk_nope, qk_rope, v_head, max_seq, kv_lora) =
+        (2usize, 5usize, 4usize, 6usize, 32usize, 8usize);
+    let qk_head = qk_nope + qk_rope;
+    let mscale = 1.0f32;
+    let positions = [2usize, 11usize];
+    let scale = 1.0f32 / (qk_head as f32).sqrt();
+
+    let inv_freq: Vec<f32> = (0..qk_rope / 2)
+        .map(|i| 1.0 / 10000f32.powf(2.0 * i as f32 / qk_rope as f32))
+        .collect();
+    let d_inv_freq = stream.clone_htod(&inv_freq).unwrap();
+
+    // Two rows' worth of q/kva/kvb inputs, deliberately distinct per row so a
+    // row-index mixup (not just a position mixup) would also be caught.
+    let q_rows: Vec<f32> = (0..2 * heads * qk_head)
+        .map(|i| ((i as f32) * 0.11 + 0.4).sin())
+        .collect();
+    let kva_rows: Vec<f32> = (0..2 * (kv_lora + qk_rope))
+        .map(|i| ((i as f32) * 0.23 + 1.1).cos())
+        .collect();
+    let kvb_rows: Vec<f32> = (0..2 * heads * (qk_nope + v_head))
+        .map(|i| ((i as f32) * 0.31 + 0.7).sin())
+        .collect();
+
+    let rope_cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+
+    // --- Reference: per-row loop with the plain scalar kernels, each row
+    // using its OWN position — what process_tokens did before Task 3.
+    let mut ref_q = stream.clone_htod(&q_rows).unwrap();
+    let mut ref_kc = stream
+        .alloc_zeros::<f32>(heads * max_seq * qk_head)
+        .unwrap();
+    let mut ref_vc = stream.alloc_zeros::<f32>(heads * max_seq * v_head).unwrap();
+    // Seed the cache at every OTHER position too, so a wider-than-correct
+    // causal window (the bug this test guards) reads real, nonzero, and
+    // distinguishable data rather than the zero-initialized fill.
+    let filler_k: Vec<f32> = (0..heads * max_seq * qk_head)
+        .map(|i| ((i as f32) * 0.019 + 2.3).sin())
+        .collect();
+    let filler_v: Vec<f32> = (0..heads * max_seq * v_head)
+        .map(|i| ((i as f32) * 0.029 + 3.1).cos())
+        .collect();
+    stream.memcpy_htod(&filler_k, &mut ref_kc).unwrap();
+    stream.memcpy_htod(&filler_v, &mut ref_vc).unwrap();
+    let ref_kva = stream.clone_htod(&kva_rows).unwrap();
+    let ref_kvb = stream.clone_htod(&kvb_rows).unwrap();
+
+    let mut ref_out = vec![0f32; 2 * heads * v_head];
+    for (row, &position) in positions.iter().enumerate() {
+        let q_off = row * heads * qk_head;
+        let kva_off = row * (kv_lora + qk_rope);
+        let kvb_off = row * heads * (qk_nope + v_head);
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.mla_rope_write,
+            rope_cfg,
+            &mut ref_q.slice_mut(q_off..q_off + heads * qk_head),
+            &ref_kva.slice(kva_off..kva_off + kv_lora + qk_rope),
+            &ref_kvb.slice(kvb_off..kvb_off + heads * (qk_nope + v_head)),
+            &mut ref_kc,
+            &mut ref_vc,
+            &d_inv_freq,
+            &mscale,
+            &(position as i32),
+            &(heads as i32),
+            &(qk_nope as i32),
+            &(qk_rope as i32),
+            &(v_head as i32),
+            &(max_seq as i32),
+            &(kv_lora as i32)
+        )
+        .unwrap();
+
+        let mut d_scores = stream.alloc_zeros::<f32>(heads * max_seq).unwrap();
+        let mut d_out = stream.alloc_zeros::<f32>(heads * v_head).unwrap();
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.mla_attn,
+            rope_cfg,
+            &ref_q.slice(q_off..q_off + heads * qk_head),
+            &ref_kc,
+            &ref_vc,
+            &mut d_scores,
+            &mut d_out,
+            &scale,
+            &(position as i32),
+            &(heads as i32),
+            &(qk_head as i32),
+            &(v_head as i32),
+            &(max_seq as i32)
+        )
+        .unwrap();
+        let out = stream.clone_dtoh(&d_out).unwrap();
+        ref_out[row * heads * v_head..(row + 1) * heads * v_head].copy_from_slice(&out);
+    }
+
+    // --- Batched: ONE mla_rope_write_rows + ONE mla_attn_rows launch over
+    // both rows, positions supplied as a device array.
+    let mut batched_q = stream.clone_htod(&q_rows).unwrap();
+    let d_kva_rows = stream.clone_htod(&kva_rows).unwrap();
+    let d_kvb_rows = stream.clone_htod(&kvb_rows).unwrap();
+    let mut batched_kc = stream
+        .alloc_zeros::<f32>(heads * max_seq * qk_head)
+        .unwrap();
+    let mut batched_vc = stream.alloc_zeros::<f32>(heads * max_seq * v_head).unwrap();
+    stream.memcpy_htod(&filler_k, &mut batched_kc).unwrap();
+    stream.memcpy_htod(&filler_v, &mut batched_vc).unwrap();
+    let d_positions = stream
+        .clone_htod(&positions.iter().map(|&p| p as i32).collect::<Vec<_>>())
+        .unwrap();
+
+    let batched_rope_cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 2, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_rope_write_rows,
+        batched_rope_cfg,
+        &mut batched_q,
+        &d_kva_rows,
+        &d_kvb_rows,
+        &mut batched_kc,
+        &mut batched_vc,
+        &d_inv_freq,
+        &mscale,
+        &d_positions,
+        &(heads as i32),
+        &(qk_nope as i32),
+        &(qk_rope as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &(kv_lora as i32),
+        &0i32,
+        &2i32
+    )
+    .unwrap();
+
+    let mut batched_scores = stream.alloc_zeros::<f32>(2 * heads * max_seq).unwrap();
+    let mut batched_out = stream.alloc_zeros::<f32>(2 * heads * v_head).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_attn_rows,
+        batched_rope_cfg,
+        &batched_q,
+        &batched_kc,
+        &batched_vc,
+        &mut batched_scores,
+        &mut batched_out,
+        &d_positions,
+        &scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &0i32,
+        &2i32
+    )
+    .unwrap();
+
+    let batched = stream.clone_dtoh(&batched_out).unwrap();
+    assert_eq!(
+        batched, ref_out,
+        "mla_attn_rows/mla_rope_write_rows must use each row's OWN position \
+         from the device array, not a shared/derived bound — a row 0 result \
+         that used row 1's (later) position would still be finite but wrong"
+    );
+}
+
+/// Same failure mode as
+/// [`mla_rope_write_rows_and_mla_attn_rows_use_per_row_positions_not_a_shared_base`]
+/// but for the sparse path: a batched `mla_attn_sparse_rows` that read a
+/// single shared `sel_len` (or a single row's slice of `sel`) for every row
+/// instead of `sel_lens[row_offset + row]` / row `row`'s own slice of `sel`
+/// would make one row attend over the wrong selection — finite, plausible,
+/// silently wrong. Two rows here carry deliberately different selections
+/// (different lengths AND different indices) over a cache populated at
+/// every position with distinct nonzero values, so a row using the other
+/// row's selection changes the result rather than coincidentally matching.
+#[test]
+fn mla_attn_sparse_rows_uses_per_row_selections_not_a_shared_one() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (heads, qk_head, v_head, max_seq) = (2usize, 16usize, 16usize, 32usize);
+    let scale = 1.0f32 / (qk_head as f32).sqrt();
+    let sels: [Vec<i32>; 2] = [vec![0, 2, 5], vec![1, 3, 4, 7, 9]];
+
+    let q_rows: Vec<f32> = (0..2 * heads * qk_head)
+        .map(|i| ((i as f32) * 0.13 + 0.4).sin())
+        .collect();
+    let k: Vec<f32> = (0..heads * max_seq * qk_head)
+        .map(|i| ((i as f32) * 0.07).cos())
+        .collect();
+    let v: Vec<f32> = (0..heads * max_seq * v_head)
+        .map(|i| ((i as f32) * 0.017).sin())
+        .collect();
+
+    let d_q = stream.clone_htod(&q_rows).unwrap();
+    let d_k = stream.clone_htod(&k).unwrap();
+    let d_v = stream.clone_htod(&v).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+
+    // --- Reference: per-row loop with the plain scalar kernel, each row
+    // using its OWN selection.
+    let mut ref_out = vec![0f32; 2 * heads * v_head];
+    for (row, sel) in sels.iter().enumerate() {
+        let q_off = row * heads * qk_head;
+        let d_sel = stream.clone_htod(sel).unwrap();
+        let mut d_scores = stream.alloc_zeros::<f32>(heads * max_seq).unwrap();
+        let mut d_out = stream.alloc_zeros::<f32>(heads * v_head).unwrap();
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.mla_attn_sparse,
+            cfg,
+            &d_q.slice(q_off..q_off + heads * qk_head),
+            &d_k,
+            &d_v,
+            &mut d_scores,
+            &mut d_out,
+            &d_sel,
+            &(sel.len() as i32),
+            &scale,
+            &(heads as i32),
+            &(qk_head as i32),
+            &(v_head as i32),
+            &(max_seq as i32)
+        )
+        .unwrap();
+        let out = stream.clone_dtoh(&d_out).unwrap();
+        ref_out[row * heads * v_head..(row + 1) * heads * v_head].copy_from_slice(&out);
+    }
+
+    // --- Batched: ONE mla_attn_sparse_rows launch over both rows. `sel` is
+    // the unsliced [n_rows * max_seq] buffer (row r at r * max_seq, matching
+    // `DsaGpu::sel`'s layout), `sel_lens` a device array of the two lengths.
+    let mut sel_padded = vec![0i32; 2 * max_seq];
+    for (row, sel) in sels.iter().enumerate() {
+        sel_padded[row * max_seq..row * max_seq + sel.len()].copy_from_slice(sel);
+    }
+    let d_sel_rows = stream.clone_htod(&sel_padded).unwrap();
+    let d_sel_lens = stream
+        .clone_htod(&sels.iter().map(|s| s.len() as i32).collect::<Vec<_>>())
+        .unwrap();
+    let batched_cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 2, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut batched_scores = stream.alloc_zeros::<f32>(2 * heads * max_seq).unwrap();
+    let mut batched_out = stream.alloc_zeros::<f32>(2 * heads * v_head).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_attn_sparse_rows,
+        batched_cfg,
+        &d_q,
+        &d_k,
+        &d_v,
+        &mut batched_scores,
+        &mut batched_out,
+        &d_sel_rows,
+        &d_sel_lens,
+        &scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &0i32,
+        &2i32
+    )
+    .unwrap();
+
+    let batched = stream.clone_dtoh(&batched_out).unwrap();
+    assert_eq!(
+        batched, ref_out,
+        "mla_attn_sparse_rows must use each row's OWN sel/sel_len, not a \
+         shared one — a row using the other row's selection would still be \
+         finite but wrong"
+    );
+}
+
 /// The fused GPU path must find every DSA indexer tensor in the weight store.
 /// Proven indirectly but decisively: with DSA enabled, a GPU forward on the
 /// runnable GLM-DSA fixture must succeed and produce finite logits — a
