@@ -1160,15 +1160,27 @@ impl DeepSeekGpuInference {
                 &mut self.kvb_buf,
             )?;
 
-            // ---- Attention: per-row DSA select + rope-write + attend ----
+            // ---- Attention: per-row DSA select + rope-write ----
             //
-            // Causal masking, per-row DSA selection, and the KV cache write
-            // ordering all have cross-row semantics (row r's attention reads
-            // positions 0..=start_pos+r, which includes rows 0..r's KV
-            // freshly written earlier in THIS loop) — Task 3/4 territory, so
-            // this stays a per-row loop over the now-T-wide q_buf/kva_buf/
-            // kvb_buf/attn_out/scores_scratch, each row indexed by a
-            // `.slice()`/`.slice_mut()` view at that row's offset.
+            // GLM-5.2 phase 6d, Task 3, Step 1: this used to be ONE per-row
+            // loop that interleaved rope-write and attend for row r before
+            // moving to row r+1. That interleaving was never load-bearing:
+            // causality is enforced entirely by each row's own `position`
+            // argument to `mla_attn`/`mla_attn_sparse` (which attends over
+            // `0..=position`, or — for the sparse path — over a selection
+            // `dsa_select` built from `seq_len = position + 1` candidates),
+            // not by write ordering. Keys a later row's rope-write drops into
+            // the cache are simply never read by an earlier row's causal
+            // bound. So hoisting every row's rope-write ahead of every row's
+            // attend is a pure reordering — see the Task 3 brief — which is
+            // why this is split into two loops with NO kernel changes
+            // (kernel batching is Step 2/3).
+            //
+            // DSA selection (`carried_selection`) still has to happen in
+            // THIS loop, before rope-write: `dsa_select` scores against the
+            // key cache as of `seq_len = position + 1` positions, i.e.
+            // BEFORE this row's own key is written, matching the CPU
+            // reference and the pre-split behavior exactly.
             //
             // `row` is used for far more than indexing `carried_selection`
             // below (buffer byte offsets, the absolute `position`, kernel
@@ -1196,9 +1208,8 @@ impl DeepSeekGpuInference {
                         }
                     }
                 }
-                let selection = carried_selection[row];
 
-                let config = LaunchConfig {
+                let rope_config = LaunchConfig {
                     grid_dim: (heads as u32, 1, 1),
                     block_dim: (1, 1, 1),
                     shared_mem_bytes: 0,
@@ -1206,13 +1217,11 @@ impl DeepSeekGpuInference {
                 let q_off = row * heads * qk_head;
                 let kva_off = row * (kv_lora + qk_rope);
                 let kvb_off = row * heads * (qk_nope + v_head);
-                let attn_out_off = row * heads * v_head;
-                let scores_off = row * heads * self.max_seq;
 
                 crate::launch_kernel!(
                     self.stream,
                     self.kernels.mla_rope_write,
-                    config,
+                    rope_config,
                     &mut self.q_buf.slice_mut(q_off..q_off + heads * qk_head),
                     &self.kva_buf.slice(kva_off..kva_off + kv_lora + qk_rope),
                     &self
@@ -1231,6 +1240,27 @@ impl DeepSeekGpuInference {
                     &(kv_lora as i32)
                 )
                 .map_err(|e| BackendError::OperationFailed(format!("mla_rope_write: {e}")))?;
+            }
+
+            // ---- Attention: per-row attend ----
+            //
+            // See the Step 1 note above: every row's key/value has already
+            // been written to the cache by the loop above, so this loop only
+            // dispatches dense-vs-sparse attention per row from the
+            // selection each row already computed.
+            #[allow(clippy::needless_range_loop)]
+            for row in 0..t {
+                let position = start_pos + row;
+                let selection = carried_selection[row];
+
+                let config = LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let q_off = row * heads * qk_head;
+                let attn_out_off = row * heads * v_head;
+                let scores_off = row * heads * self.max_seq;
 
                 // Matching on the pair keeps the "a selection implies DSA
                 // state" invariant unrepresentable rather than asserted: no
