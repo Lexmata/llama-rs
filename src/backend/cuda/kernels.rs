@@ -167,56 +167,13 @@ __global__ void rms_norm_fused(const float* x, const float* weight,
     }
 }
 
-// Fused Layer Normalization — single kernel.
-// out[i] = (x[i] - mean) / sqrt(var + eps) * weight[i] + bias[i]
-__global__ void layer_norm_fused(const float* x, const float* weight,
-                                  const float* bias, float* out, float eps, int n) {
-    extern __shared__ float sdata[];
-
-    int tid = threadIdx.x;
-    int stride = blockDim.x;
-
-    // Step 1: Compute mean
-    float local_sum = 0.0f;
-    for (int i = tid; i < n; i += stride) {
-        local_sum += x[i];
-    }
-    sdata[tid] = local_sum;
-    __syncthreads();
-
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
-        __syncthreads();
-    }
-    float mean = sdata[0] / (float)n;
-    __syncthreads();
-
-    // Step 2: Compute variance
-    float local_var = 0.0f;
-    for (int i = tid; i < n; i += stride) {
-        float d = x[i] - mean;
-        local_var += d * d;
-    }
-    sdata[tid] = local_var;
-    __syncthreads();
-
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        sdata[0] = 1.0f / sqrtf(sdata[0] / (float)n + eps);
-    }
-    __syncthreads();
-
-    float inv_std = sdata[0];
-
-    // Step 3: Normalize and scale
-    for (int i = tid; i < n; i += stride) {
-        out[i] = (x[i] - mean) * inv_std * weight[i] + bias[i];
-    }
-}
+// Fused Layer Normalization used to live here as a single-row kernel. It is
+// now dead code: `layer_norm_gpu` (the only Rust caller) was rewritten to
+// call `layer_norm_fused_rows` directly (n_rows == 1) rather than this
+// kernel, so nothing loads or launches it — GLM-5.2 phase 6d, Task 2's
+// "exactly one implementation" property would otherwise be diluted by an
+// unreachable copy sitting next to the one `norm_gpu_rows` actually calls.
+// See `layer_norm_fused_rows` in the row-batched section below.
 
 // GELU activation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
 __global__ void gelu_inplace(float* data, int n) {
@@ -2136,8 +2093,14 @@ __global__ void mla_attn_sparse(
 // are shared across rows and are never row-indexed.
 //
 // Each kernel is REQUIRED to be byte-identical to its single-row twin at
-// n_rows == 1 (offsets 0) — see `gpu_batched_t1_is_byte_identical_to_single_token`
-// in tests/glm_dsa_gpu.rs, the regression net for this entire refactor.
+// n_rows == 1 (offsets 0) — enforced directly by
+// `rms_norm_fused_rows_matches_rms_norm_fused_at_one_row` and
+// `vec_mat_f32_rows_matches_vec_mat_f32_at_one_row` in tests/glm_dsa_gpu.rs,
+// which launch the plain and the `_rows` kernel independently and compare.
+// (`gpu_batched_t1_is_byte_identical_to_single_token` looks like it checks
+// this too, but both its sides bottom out in the same `process_tokens` call
+// — it is a real smoke check on the public T=1 path, not a kernel-arithmetic
+// regression net.)
 
 __global__ void add_f32_rows(const float* a, const float* b, float* out,
                               int n, int row_offset, int n_rows) {
@@ -2570,7 +2533,6 @@ pub struct CudaKernels {
     pub rms_norm_scale: CudaFunction,
     // Normalization (fused single-pass)
     pub rms_norm_fused: CudaFunction,
-    pub layer_norm_fused: CudaFunction,
 
     // Activations (in-place)
     pub gelu_inplace: CudaFunction,
@@ -2708,7 +2670,6 @@ impl CudaKernels {
             rms_norm_sum_sq: load("rms_norm_sum_sq")?,
             rms_norm_scale: load("rms_norm_scale")?,
             rms_norm_fused: load("rms_norm_fused")?,
-            layer_norm_fused: load("layer_norm_fused")?,
             gelu_inplace: load("gelu_inplace")?,
             softmax_max: load("softmax_max")?,
             softmax_exp_sum: load("softmax_exp_sum")?,

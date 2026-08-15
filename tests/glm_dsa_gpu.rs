@@ -107,6 +107,138 @@ fn dsa_scores_kernel_matches_cpu_reference() {
     }
 }
 
+/// GLM-5.2 phase 6d, Task 2: byte-identity check for the `_rows` kernels at
+/// `n_rows == 1`, launched directly against `CudaKernels` with no
+/// `process_tokens` in between.
+///
+/// This is the enforcement mechanism the "every kernel is required to be
+/// byte-identical to its single-row twin at n_rows == 1" doc comments
+/// actually rest on — NOT `gpu_batched_t1_is_byte_identical_to_single_token`
+/// below, whose two sides (`process_tokens(&[TOKEN], ..)` and
+/// `GpuInference::forward(TOKEN)`) both bottom out in the exact same
+/// `process_tokens` call. That test is a real (if weak) smoke check that the
+/// public T=1 path doesn't panic or return the wrong shape, but it re-runs
+/// identical code on both sides and so cannot detect a change to a kernel's
+/// arithmetic — only a test that launches the plain and the `_rows` kernel
+/// independently, as this one does, can.
+#[test]
+fn rms_norm_fused_rows_matches_rms_norm_fused_at_one_row() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let n = 37usize;
+    let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.19).sin()).collect();
+    let weight: Vec<f32> = (0..n).map(|i| 1.0 + (i as f32) * 0.01).collect();
+    let eps = 1e-5f32;
+
+    let d_x = stream.clone_htod(&x).unwrap();
+    let d_weight = stream.clone_htod(&weight).unwrap();
+
+    // The plain kernel: what `GpuOnlyInference` (Qwen3Next/Gemma/etc.) and
+    // `mod.rs`'s CudaBackend still launch directly.
+    let mut d_out_plain = stream.alloc_zeros::<f32>(n).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 256 * 4,
+    };
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.rms_norm_fused,
+        cfg,
+        &d_x,
+        &d_weight,
+        &mut d_out_plain,
+        &eps,
+        &(n as i32)
+    )
+    .unwrap();
+
+    // The row-batched kernel at n_rows == 1, offsets 0 — the exact shape
+    // `rms_norm_gpu` (the single-row wrapper) launches.
+    let mut d_out_rows = stream.alloc_zeros::<f32>(n).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.rms_norm_fused_rows,
+        cfg,
+        &d_x,
+        &d_weight,
+        &mut d_out_rows,
+        &eps,
+        &(n as i32),
+        &0i32,
+        &0i32,
+        &1i32
+    )
+    .unwrap();
+
+    let plain = stream.clone_dtoh(&d_out_plain).unwrap();
+    let rows = stream.clone_dtoh(&d_out_rows).unwrap();
+    assert_eq!(
+        plain, rows,
+        "rms_norm_fused_rows(.., 0, 0, 1) must be byte-identical to rms_norm_fused"
+    );
+}
+
+/// See [`rms_norm_fused_rows_matches_rms_norm_fused_at_one_row`] — same
+/// direct kernel-vs-kernel check, for the matmul side of `linear_gpu_rows`.
+#[test]
+fn vec_mat_f32_rows_matches_vec_mat_f32_at_one_row() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (k, n) = (23usize, 17usize);
+    let vec: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.31).cos()).collect();
+    // Column-major [k, n], matching `vec_mat_f32`'s documented layout.
+    let mat: Vec<f32> = (0..k * n).map(|i| ((i as f32) * 0.07).sin()).collect();
+
+    let d_vec = stream.clone_htod(&vec).unwrap();
+    let d_mat = stream.clone_htod(&mat).unwrap();
+
+    let mut d_out_plain = stream.alloc_zeros::<f32>(n).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (n.div_ceil(256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.vec_mat_f32,
+        cfg,
+        &d_vec,
+        &d_mat,
+        &mut d_out_plain,
+        &(k as i32),
+        &(n as i32)
+    )
+    .unwrap();
+
+    let mut d_out_rows = stream.alloc_zeros::<f32>(n).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.vec_mat_f32_rows,
+        cfg,
+        &d_vec,
+        &d_mat,
+        &mut d_out_rows,
+        &(k as i32),
+        &(n as i32),
+        &0i32,
+        &0i32,
+        &1i32
+    )
+    .unwrap();
+
+    let plain = stream.clone_dtoh(&d_out_plain).unwrap();
+    let rows = stream.clone_dtoh(&d_out_rows).unwrap();
+    assert_eq!(
+        plain, rows,
+        "vec_mat_f32_rows(.., 0, 0, 1) must be byte-identical to vec_mat_f32"
+    );
+}
+
 #[test]
 fn dsa_rope_kernel_matches_cpu_interleaved_partial_rope() {
     let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
@@ -1085,6 +1217,108 @@ fn gpu_batched_prefill_equals_sequential_prefill() {
              the model in the same state as {len} sequential forwards"
         );
     }
+}
+
+/// The other three `gpu_batched_*` oracles all build their fixture with
+/// `dsa_top_k = None`, which makes `dsa_layer_role` return `ClearsCarried`
+/// for every layer — so NONE of them ever exercise `DsaLayerRole::Computes`
+/// followed by `DsaLayerRole::ReusesCarried` at T > 1. The one test that does
+/// exercise Shared-layer reuse
+/// (`gpu_shared_layers_reuse_exactly_and_never_a_stale_selection`) is
+/// single-token. So nothing in this file caught `DsaGpu::sel` being left
+/// single-row while every OTHER per-token DSA scratch buffer correctly
+/// stayed single-row: `sel` is not scratch produced and consumed within one
+/// `dsa_select` call like `k`/`k_norm`/`q`/`w`/`scores` are — a `Computes`
+/// layer writes it, and a LATER `Shared` layer in the same token's layer
+/// loop reads it back for that SAME row. At T > 1, if `sel` isn't itself
+/// T-wide (row `r`'s selection at row `r`'s offset), the per-row DSA/
+/// attention loop overwrites the shared buffer once per row per `Computes`
+/// layer, so by the time a `Shared` layer reads it every row sees whichever
+/// row was processed LAST that layer — row 0 can end up attending over row
+/// T-1's selected positions, which may not even be visible yet (KV for later
+/// rows hasn't been written this iteration). Wrong output, no crash.
+///
+/// Uses the same Full={1}/Shared={0,2,3} patch as
+/// `gpu_shared_layers_reuse_exactly_and_never_a_stale_selection` (a Shared
+/// layer precedes the Full one, so layers 2/3 attend over whatever layer 1
+/// selected THIS token) and prefills past `top_k` so both rows of the T=2
+/// pair carry a real (non-dense-equivalent) selection rather than the
+/// `seq_len <= top_k` bypass.
+#[test]
+fn gpu_batched_shared_layer_reuse_at_t2_matches_sequential() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::{DeepSeekGpuInference, RowMask, RowSelect};
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const TOP_K: usize = 1;
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(TOP_K);
+
+    let patched = || {
+        let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+        let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+        let mut dsa = model
+            .config()
+            .dsa
+            .clone()
+            .expect("fixture must carry a DsaConfig");
+        dsa.index_topk_freq = 4;
+        dsa.index_skip_topk_offset = 1;
+        dsa.first_k_dense_replace = 0;
+        dsa.layer_types = None;
+        model.set_dsa_config(Some(dsa));
+        model.set_dsa_top_k(Some(TOP_K));
+        model
+    };
+
+    // Positions 0..5 during prefill; the T=2 pair lands at positions 6 and
+    // 7 — both strictly above TOP_K, so both rows compute (not skip) a real
+    // selection at the `Computes` layer, over a wide enough candidate pool
+    // (7 and 8 positions respectively) that TOP_K = 1 forces a single
+    // highest-scoring pick per row, maximizing the chance the two rows'
+    // selections genuinely differ.
+    const PREFIX: &[u32] = &[3, 4, 5, 6, 7, 8];
+    const PAIR: [u32; 2] = [9, 10];
+
+    let mut sequential = DeepSeekGpuInference::from_model(patched(), 64, None, None)
+        .expect("fused GPU path must build from the patched fixture");
+    for &t in PREFIX {
+        sequential.prefill_token(t).expect("prefill must succeed");
+    }
+    let seq_logits_0 = sequential
+        .forward(PAIR[0])
+        .expect("first sequential forward must succeed");
+    let seq_logits_1 = sequential
+        .forward(PAIR[1])
+        .expect("second sequential forward must succeed");
+
+    let mut batched = DeepSeekGpuInference::from_model(patched(), 64, None, None)
+        .expect("fused GPU path must build from the patched fixture");
+    for &t in PREFIX {
+        batched.prefill_token(t).expect("prefill must succeed");
+    }
+    let mask = RowMask {
+        logits: RowSelect::All,
+        hidden: RowSelect::None,
+    };
+    let rows = batched
+        .process_tokens(&PAIR, mask)
+        .expect("batched T=2 call must succeed");
+    assert_eq!(rows.len(), 2);
+    let batched_logits_0 = rows[0].logits.clone().expect("row 0 logits");
+    let batched_logits_1 = rows[1].logits.clone().expect("row 1 logits");
+
+    assert_eq!(
+        batched_logits_0, seq_logits_0,
+        "row 0 of a T=2 batched call on a Shared-layer fixture must match the \
+         first sequential forward; a mismatch means row 0's Shared layer \
+         attended over a DIFFERENT row's DSA selection — dsa.sel is \
+         cross-layer per-row state, not scratch, and must be indexed by row"
+    );
+    assert_eq!(
+        batched_logits_1, seq_logits_1,
+        "row 1 of a T=2 batched call on a Shared-layer fixture must match the \
+         second sequential forward"
+    );
 }
 
 /// [`llama_rs::model::FORWARD_BATCH_PASS_COUNT`] must advance by exactly the

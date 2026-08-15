@@ -234,8 +234,17 @@ struct DsaGpu {
     k_norm: CudaSlice<f32>,
     q: CudaSlice<f32>,
     w: CudaSlice<f32>,
-    /// Device scores `[max_seq]` and selected positions `[max_seq]`.
+    /// Device scores `[max_seq]` — pure scratch, produced and consumed
+    /// inside one `dsa_select` call for one row, so single-row-sized is
+    /// correct (see `dsa_select`'s doc comment).
     scores: CudaSlice<f32>,
+    /// Selected positions, `[MAX_BATCH_ROWS * max_seq]`, row `r` at offset
+    /// `r * max_seq`. Unlike `k`/`k_norm`/`q`/`w`/`scores` above, this is NOT
+    /// scratch local to one `dsa_select` call: a `Computes` layer writes row
+    /// `r`'s selection here, and the NEXT layer (if `Shared`) reads it back
+    /// for that same row `r` — cross-layer, per-row state that must survive
+    /// between `dsa_select` and the attention kernel launch for every row in
+    /// the batch, not just the last one written. GLM-5.2 phase 6d, Task 2.
     sel: CudaSlice<i32>,
     /// Reused host buffers: score download + i32 selection upload, plus the
     /// two `select_topk_into` working buffers. All pre-sized to `max_seq` so
@@ -609,7 +618,7 @@ impl DeepSeekGpuInference {
                     w: alloc(h_i)?,
                     scores: alloc(max_seq)?,
                     sel: stream
-                        .alloc_zeros::<i32>(max_seq)
+                        .alloc_zeros::<i32>(MAX_BATCH_ROWS * max_seq)
                         .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
                     scores_host: vec![0.0; max_seq],
                     sel_host: vec![0; max_seq],
@@ -659,6 +668,13 @@ impl DeepSeekGpuInference {
             ffn_act: alloc(MAX_BATCH_ROWS * ffn_inter)?,
             ffn_down: alloc(MAX_BATCH_ROWS * hidden_size)?,
             ffn_accum: alloc(MAX_BATCH_ROWS * hidden_size)?,
+            // `heads * max_seq` f32s per row: at GLM-5.2 scale this buffer
+            // alone grows roughly 50 MB -> ~400 MB from the 8x widening.
+            // Attention stays a per-row loop until Task 3 batches it, so
+            // 7/8 of that is unused until then — kept anyway (rather than
+            // sized to the narrower single-row need) because Task 3 needs
+            // exactly this T-wide shape imminently and a second resize
+            // would just be more churn.
             scores_scratch: alloc(MAX_BATCH_ROWS * heads * max_seq)?,
             logits_buf: alloc(MAX_BATCH_ROWS * cfg.vocab_size)?,
             dsa,
@@ -702,17 +718,25 @@ impl DeepSeekGpuInference {
     }
 
     /// Compute this layer's DSA selection for row `row` at `position`,
-    /// writing the indexer key into the layer's key cache and returning the
-    /// number of selected positions in `dsa.sel` (device-side, ascending), or
-    /// `None` when selection covers every cached position (`seq_len <=
-    /// top_k`) — the dense-equivalent case, which routes to the plain
-    /// `mla_attn` kernel.
+    /// writing the indexer key into the layer's key cache and the selected
+    /// positions (device-side, ascending) into row `row`'s slice of
+    /// `dsa.sel`, and returning how many positions that is — or `None` when
+    /// selection covers every cached position (`seq_len <= top_k`) — the
+    /// dense-equivalent case, which routes to the plain `mla_attn` kernel.
     ///
     /// `row` indexes into the T-row-wide `h_norm`/`qa_norm_buf` scratch (Task
-    /// 2); `dsa`'s own `k`/`k_norm`/`q`/`w`/`scores` scratch stays single-row
-    /// (Tasks 3-4 own batching DSA itself), so every read from those T-wide
-    /// buffers below passes `row` as the input row offset while the DSA
-    /// scratch output stays at offset 0.
+    /// 2). `dsa`'s OWN `k`/`k_norm`/`q`/`w`/`scores` scratch stays
+    /// single-row: each is fully produced and consumed within this one call
+    /// (Tasks 3-4 own batching DSA's internals), so every read from the
+    /// T-wide `h_norm`/`qa_norm_buf` inputs passes `row` as the offset while
+    /// those five buffers stay at offset 0.
+    ///
+    /// `dsa.sel` is the one exception, and is NOT scratch in that sense: a
+    /// `Shared` layer at a LATER point in the same token's layer loop reads
+    /// row `row`'s selection back (see `DsaLayerRole::ReusesCarried`), so it
+    /// must be written at row `row`'s offset, not offset 0 — writing it at
+    /// offset 0 like the other five would let every row's `Shared`-layer
+    /// attention silently read whichever row was written to `sel` last.
     ///
     /// Callers must only invoke this for [`DsaLayerRole::Computes`] layers;
     /// it returns `None` for any other layer, which the caller would be
@@ -872,8 +896,15 @@ impl DeepSeekGpuInference {
         for (dst, &src) in dsa.sel_host[..n].iter_mut().zip(dsa.topk_out.iter()) {
             *dst = src as i32;
         }
+        // Row `row`'s slice of the T-wide `sel` buffer — this is cross-layer
+        // state (a `Shared` layer at this same row reads it back later), not
+        // scratch, so it must land at THIS row's offset, not offset 0.
+        let sel_off = row * self.max_seq;
         self.stream
-            .memcpy_htod(&dsa.sel_host[..n], &mut dsa.sel.slice_mut(0..n))
+            .memcpy_htod(
+                &dsa.sel_host[..n],
+                &mut dsa.sel.slice_mut(sel_off..sel_off + n),
+            )
             .map_err(|e| BackendError::OperationFailed(format!("dsa sel ul: {e}")))?;
         Ok(Some(n))
     }
@@ -891,11 +922,16 @@ impl DeepSeekGpuInference {
     /// 5 own; this task only widens what they read from and write into.
     ///
     /// [`crate::model::FORWARD_BATCH_PASS_COUNT`] still advances by exactly
-    /// the row count, NOT by 1 — see `gpu_batched_pass_count_matches_loop_body`
-    /// in `tests/glm_dsa_gpu.rs`. That is correct at this stage: the counter
-    /// tracks underlying model passes, and Task 6 (a single batched kernel
-    /// launch end to end) is what collapses T passes into 1, not this task's
-    /// kernel-level batching.
+    /// the row count, NOT by 1 — see
+    /// `gpu_batched_pass_count_matches_loop_body_advances_by_row_count` in
+    /// `tests/glm_dsa_gpu.rs`. This is a deliberate reporting convention this
+    /// task keeps, not a description this task's own kernel work still
+    /// satisfies literally: the norm/linear/add stages above already run as
+    /// one batched launch per layer, so "one pass per row" is no longer true
+    /// of most of what `process_tokens` does. The counter reports rows until
+    /// Task 6 — a single batched kernel launch covering attention/DSA/MoE too
+    /// — flips it to 1; that flip, not anything in this task, is what makes
+    /// the counter's meaning ("one launch = one pass") true again.
     pub fn process_tokens(
         &mut self,
         tokens: &[u32],
@@ -920,6 +956,26 @@ impl DeepSeekGpuInference {
 
         #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
         crate::model::FORWARD_BATCH_PASS_COUNT.fetch_add(t, std::sync::atomic::Ordering::Relaxed);
+
+        if let Some(store) = self.expert_store.as_ref() {
+            // Designate the hottest experts (spec §3 heat-pin sub-tier) once
+            // per batch call, not once per row per MoE layer: `heat_snapshot`
+            // takes a mutex and fully sorts a multi-thousand-entry heat map,
+            // so re-running it ~90 layers * T times per call (as a per-row,
+            // per-layer placement would) is both a real cost and a behavior
+            // change from the single-token path — it would re-snapshot the
+            // heat map mid-token and shift eviction decisions relative to
+            // what the loop-body baseline did. Take a bounded top slice —
+            // heat_snapshot is already sorted hottest-first — so the mark
+            // cost stays O(k), not O(all experts).
+            let hot: Vec<(usize, usize)> = store
+                .heat_snapshot()
+                .into_iter()
+                .take(256)
+                .map(|(key, _heat)| key)
+                .collect();
+            self.vram_cache.mark_hot(&hot);
+        }
 
         // Read the scalar config fields we need into `Copy` locals instead of
         // cloning the whole `ModelConfig` every call (AGENTS.md: hot paths
@@ -955,11 +1011,22 @@ impl DeepSeekGpuInference {
                 .map_err(|e| BackendError::OperationFailed(format!("embed upload: {e}")))?;
         }
 
-        // The DSA selection in force for each row, carried across layers
-        // independently per row: `Full` layers overwrite a row's entry,
-        // `Shared` layers attend over it. Each row is its own token walking
-        // the same per-layer indexer/Shared rules the single-token path
-        // applied — rows never share a carried selection with each other.
+        // The DSA selection LENGTH in force for each row, carried across
+        // layers independently per row: `Full` layers overwrite a row's
+        // entry, `Shared` layers attend over it. Each row is its own token
+        // walking the same per-layer indexer/Shared rules the single-token
+        // path applied.
+        //
+        // This local only tracks the length. The actual selected positions
+        // live in the device-side `DsaGpu::sel` buffer, which — unlike this
+        // local and unlike DSA's other scratch (`k`/`k_norm`/`q`/`w`/
+        // `scores`) — is T-wide and DOES persist row `r`'s selection across
+        // the gap between the `Computes` layer that writes it and a later
+        // `Shared` layer that reads it back for that SAME row. Getting that
+        // wrong (e.g. treating `sel` as if it held only the most recently
+        // written row) makes row 0 attend over a different row's selected
+        // positions — see `dsa_select`'s doc comment and the
+        // `gpu_batched_shared_layer_reuse_at_t2` oracle.
         let mut carried_selection: Vec<Option<usize>> = vec![None; t];
 
         for layer_idx in 0..num_layers {
@@ -1183,7 +1250,8 @@ impl DeepSeekGpuInference {
                             &mut self
                                 .attn_out
                                 .slice_mut(attn_out_off..attn_out_off + heads * v_head),
-                            &dsa.sel,
+                            &dsa.sel
+                                .slice(row * self.max_seq..row * self.max_seq + sel_len),
                             &(sel_len as i32),
                             &meta_softmax_scale,
                             &(heads as i32),
@@ -1295,20 +1363,6 @@ impl DeepSeekGpuInference {
 
                 let e_inter = expert_intermediate_size;
                 for row in 0..t {
-                    if let Some(store) = self.expert_store.as_ref() {
-                        // Designate the hottest experts (spec §3 heat-pin
-                        // sub-tier). Take a bounded top slice —
-                        // heat_snapshot is already sorted hottest-first — so
-                        // the mark cost stays O(k), not O(all experts).
-                        let hot: Vec<(usize, usize)> = store
-                            .heat_snapshot()
-                            .into_iter()
-                            .take(256)
-                            .map(|(key, _heat)| key)
-                            .collect();
-                        self.vram_cache.mark_hot(&hot);
-                    }
-
                     // Routing decision on CPU from row `row`'s (tiny) normed
                     // hidden slice.
                     let off = row * hidden_size;
