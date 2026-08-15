@@ -1026,7 +1026,7 @@ impl DeepSeekGpuInference {
         // wrong (e.g. treating `sel` as if it held only the most recently
         // written row) makes row 0 attend over a different row's selected
         // positions — see `dsa_select`'s doc comment and the
-        // `gpu_batched_shared_layer_reuse_at_t2` oracle.
+        // `gpu_batched_shared_layer_reuse_at_t2_matches_sequential` oracle.
         let mut carried_selection: Vec<Option<usize>> = vec![None; t];
 
         for layer_idx in 0..num_layers {

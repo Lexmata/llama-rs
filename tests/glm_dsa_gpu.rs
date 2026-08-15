@@ -1284,12 +1284,17 @@ fn gpu_batched_shared_layer_reuse_at_t2_matches_sequential() {
     for &t in PREFIX {
         sequential.prefill_token(t).expect("prefill must succeed");
     }
+    let seq_before =
+        llama_rs::model::DSA_SELECTION_REUSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let seq_logits_0 = sequential
         .forward(PAIR[0])
         .expect("first sequential forward must succeed");
     let seq_logits_1 = sequential
         .forward(PAIR[1])
         .expect("second sequential forward must succeed");
+    let seq_reuse = llama_rs::model::DSA_SELECTION_REUSE_COUNT
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - seq_before;
 
     let mut batched = DeepSeekGpuInference::from_model(patched(), 64, None, None)
         .expect("fused GPU path must build from the patched fixture");
@@ -1300,12 +1305,50 @@ fn gpu_batched_shared_layer_reuse_at_t2_matches_sequential() {
         logits: RowSelect::All,
         hidden: RowSelect::None,
     };
+    let batched_before =
+        llama_rs::model::DSA_SELECTION_REUSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     let rows = batched
         .process_tokens(&PAIR, mask)
         .expect("batched T=2 call must succeed");
+    let batched_reuse = llama_rs::model::DSA_SELECTION_REUSE_COUNT
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - batched_before;
     assert_eq!(rows.len(), 2);
     let batched_logits_0 = rows[0].logits.clone().expect("row 0 logits");
     let batched_logits_1 = rows[1].logits.clone().expect("row 1 logits");
+
+    // Guard the PRECONDITIONS, not just the conclusion. The equality
+    // assertions below can only catch a stale `dsa.sel` if this fixture
+    // actually exercises `Shared` layers that reuse a carried selection AND
+    // the two rows' selections genuinely differ. Both are properties of the
+    // fixture's numbers rather than of the code under test, so a later edit to
+    // PREFIX, PAIR, TOP_K, the DsaConfig patch, or the fixture weights could
+    // silently turn this test vacuous with nothing failing to warn anyone —
+    // which is exactly how the first draft of it passed against buggy code.
+    //
+    // If you change any of those, re-verify by reverting `dsa.sel` to a single
+    // `[max_seq]` buffer and confirming this test FAILS. Force a rebuild when
+    // you do (`touch` the sources); cargo's mtime fingerprinting has already
+    // produced one false pass here against a stale binary.
+    assert!(
+        seq_reuse > 0,
+        "fixture must produce Shared layers that reuse a carried selection, \
+         otherwise dsa.sel is never read back and this test proves nothing; \
+         check the DsaConfig patch still yields a Shared layer after a Full one"
+    );
+    assert_eq!(
+        batched_reuse, seq_reuse,
+        "the batched path must reuse carried selections exactly as often as \
+         the sequential path; a difference means the two paths disagree about \
+         which layers are Shared, so the logit comparison below would not be \
+         comparing like with like"
+    );
+    assert_ne!(
+        seq_logits_0, seq_logits_1,
+        "the two rows must produce different logits, otherwise row 0 reading \
+         row 1's selection would be undetectable and the assertions below would \
+         hold even with dsa.sel reverted to a single shared buffer"
+    );
 
     assert_eq!(
         batched_logits_0, seq_logits_0,
