@@ -2011,6 +2011,12 @@ __global__ void dsa_scores(
 // through dsa_select today — it early-returns to dense below top_k and
 // select_topk only ever emits in-range positions — so these guards cost one
 // comparison per selected position and never change a valid launch's result.
+// DO NOT DELETE — see the retention banner above `mla_rope_write`. This
+// kernel has no production launch site (`process_tokens` calls
+// `mla_attn_sparse_rows`), but it is the reference implementation
+// `mla_attn_sparse_rows_matches_mla_attn_sparse_at_one_row` measures the
+// batched twin against. The banner lives ~800 lines up, in a different
+// section, so it is repeated here where a top-down dead-code sweep reads.
 __global__ void mla_attn_sparse(
     const float* q,
     const float* k_cache,

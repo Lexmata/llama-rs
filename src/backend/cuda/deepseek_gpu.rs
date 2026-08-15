@@ -1280,6 +1280,7 @@ impl DeepSeekGpuInference {
             // says, so a hypothetical non-monotonic mix still gets correct
             // (if less efficient) per-run batching rather than silently
             // misattending.
+            //
             // Only reachable when at least one row actually computed/carried
             // a selection this layer — a DSA-on model still pays this upload
             // on every dense layer otherwise (M-3: gating on `self.dsa.
