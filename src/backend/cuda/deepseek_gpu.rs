@@ -1280,23 +1280,39 @@ impl DeepSeekGpuInference {
             // says, so a hypothetical non-monotonic mix still gets correct
             // (if less efficient) per-run batching rather than silently
             // misattending.
-            if self.dsa.is_some() {
-                let sel_lens_host: Vec<i32> = carried_selection
-                    .iter()
-                    .map(|s| s.unwrap_or(0) as i32)
-                    .collect();
+            // Only reachable when at least one row actually computed/carried
+            // a selection this layer — a DSA-on model still pays this upload
+            // on every dense layer otherwise (M-3: gating on `self.dsa.
+            // is_some()` alone is not enough, since `dsa` being `Some` says
+            // nothing about whether THIS layer's rows are sparse). This is
+            // also what makes "entries for dense rows are never read"
+            // (`sel_lens_buf`'s field doc) structurally true rather than
+            // true only by inspection of the run-scan below.
+            let any_sparse = carried_selection.iter().any(Option::is_some);
+            if any_sparse {
+                // Fixed-size, stack-allocated (M-2): a fresh `Vec` here would
+                // be a heap allocation per layer, ~90 times per token at
+                // GLM-5.2 depth — the same hot-path-allocations rule this
+                // file already follows for `hidden_size`/`heads`/etc. above.
+                let mut sel_lens_host = [0i32; MAX_BATCH_ROWS];
+                for (row, sel) in carried_selection.iter().enumerate() {
+                    sel_lens_host[row] = sel.unwrap_or(0) as i32;
+                }
                 self.stream
-                    .memcpy_htod(&sel_lens_host, &mut self.sel_lens_buf.slice_mut(0..t))
+                    .memcpy_htod(&sel_lens_host[..t], &mut self.sel_lens_buf.slice_mut(0..t))
                     .map_err(|e| BackendError::OperationFailed(format!("sel_lens upload: {e}")))?;
             }
 
+            // Hoisted out of the run-scan loop (M-4): `self.dsa.is_some()` is
+            // loop-invariant, so re-evaluating it every inner iteration was
+            // pointless work, not a correctness issue.
+            let dsa_on = self.dsa.is_some();
             let mut row = 0;
             while row < t {
-                let is_sparse = carried_selection[row].is_some() && self.dsa.is_some();
+                let is_sparse = carried_selection[row].is_some() && dsa_on;
                 let mut run_len = 1;
                 while row + run_len < t
-                    && (carried_selection[row + run_len].is_some() && self.dsa.is_some())
-                        == is_sparse
+                    && (carried_selection[row + run_len].is_some() && dsa_on) == is_sparse
                 {
                     run_len += 1;
                 }

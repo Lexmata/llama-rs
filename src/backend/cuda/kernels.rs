@@ -1207,6 +1207,16 @@ __global__ void mamba2_group_norm(
 // DeepSeek MLA: interleaved RoPE + KV cache row write
 // ============================================================================
 //
+// GLM-5.2 phase 6d, Task 3: `mla_rope_write`/`mla_attn`/`mla_attn_sparse`
+// below have no production launch site anymore — `process_tokens` calls
+// only their `_rows` twins (`mla_rope_write_rows`/`mla_attn_rows`/
+// `mla_attn_sparse_rows`, further down). DO NOT DELETE these three: they are
+// the reference implementation the `*_matches_*_at_one_row` kernel-vs-kernel
+// equality oracles in `tests/glm_dsa_gpu.rs` measure the `_rows` kernels
+// against. A dead-code sweep (or Task 6, which changes the batching again)
+// removing them would silently delete the ground truth those tests compare
+// to, not just unreachable code.
+//
 // One block per head, single thread (head dims are small; parallelism is
 // across heads — the proven deltanet/mamba2 pattern).
 //

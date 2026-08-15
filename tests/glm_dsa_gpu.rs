@@ -1096,6 +1096,95 @@ fn mla_rope_write_rows_and_mla_attn_rows_use_per_row_positions_not_a_shared_base
          from the device array, not a shared/derived bound — a row 0 result \
          that used row 1's (later) position would still be finite but wrong"
     );
+
+    // GLM-5.2 phase 6d, Task 3 review finding I-1: the launch above always
+    // uses `row_offset == 0`, at which `positions[row]` and
+    // `positions[row_offset + row]` are the SAME formula for every row (row
+    // == actual_row whenever row_offset == 0), so a `positions[row]` bug
+    // would be indistinguishable from correct code no matter how many rows
+    // that launch covers. Production reaches `row_offset != 0` whenever a
+    // layer's attend splits into a dense run followed by a sparse run
+    // (`process_tokens`'s run-grouping) — the second run starts at
+    // `row_offset > 0`. This rebuilds the same two-row cache one row-write
+    // call at a time — row 0 at `row_offset = 0` (already proven correct in
+    // isolation by the `_at_one_row` oracle above), row 1 at
+    // `row_offset = 1` (the one under test) — then attends row 1 ALONE at
+    // `row_offset = 1, n_rows = 1`. There, `row` (blockIdx.y) is 0 while the
+    // correct absolute row is 1: a kernel reading `positions[row]` would use
+    // row 0's position (2) instead of row 1's (11).
+    //
+    // Output/scores buffers here are sized for TWO rows even though only
+    // row 1 is launched: the kernel writes at `actual_row * stride`
+    // (`actual_row == 1`), so a single-row-sized buffer would have the
+    // write land past its end — a real bug in an earlier draft of this
+    // test that produced an all-zero `row1_out` (the write missed the
+    // buffer entirely) rather than a comparison failure.
+    let mut row1_q = stream.clone_htod(&q_rows).unwrap();
+    let mut row1_kc = stream
+        .alloc_zeros::<f32>(heads * max_seq * qk_head)
+        .unwrap();
+    let mut row1_vc = stream.alloc_zeros::<f32>(heads * max_seq * v_head).unwrap();
+    stream.memcpy_htod(&filler_k, &mut row1_kc).unwrap();
+    stream.memcpy_htod(&filler_v, &mut row1_vc).unwrap();
+    let row1_cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    for row_offset in 0..2usize {
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.mla_rope_write_rows,
+            row1_cfg,
+            &mut row1_q,
+            &d_kva_rows,
+            &d_kvb_rows,
+            &mut row1_kc,
+            &mut row1_vc,
+            &d_inv_freq,
+            &mscale,
+            &d_positions,
+            &(heads as i32),
+            &(qk_nope as i32),
+            &(qk_rope as i32),
+            &(v_head as i32),
+            &(max_seq as i32),
+            &(kv_lora as i32),
+            &(row_offset as i32),
+            &1i32
+        )
+        .unwrap();
+    }
+    let mut row1_scores = stream.alloc_zeros::<f32>(2 * heads * max_seq).unwrap();
+    let mut row1_out = stream.alloc_zeros::<f32>(2 * heads * v_head).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_attn_rows,
+        row1_cfg,
+        &row1_q,
+        &row1_kc,
+        &row1_vc,
+        &mut row1_scores,
+        &mut row1_out,
+        &d_positions,
+        &scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &1i32,
+        &1i32
+    )
+    .unwrap();
+    let row1_result = stream.clone_dtoh(&row1_out).unwrap();
+    assert_eq!(
+        row1_result[heads * v_head..2 * heads * v_head],
+        ref_out[heads * v_head..2 * heads * v_head],
+        "mla_rope_write_rows/mla_attn_rows launched at row_offset = 1, \
+         n_rows = 1 must reproduce row 1's reference output; a mismatch \
+         means the kernel indexed by `row` (blockIdx.y) instead of \
+         `row_offset + row` and silently read row 0's position/data instead"
+    );
 }
 
 /// Same failure mode as
@@ -1212,6 +1301,59 @@ fn mla_attn_sparse_rows_uses_per_row_selections_not_a_shared_one() {
         "mla_attn_sparse_rows must use each row's OWN sel/sel_len, not a \
          shared one — a row using the other row's selection would still be \
          finite but wrong"
+    );
+
+    // GLM-5.2 phase 6d, Task 3 review finding I-1: the launch above always
+    // uses `row_offset == 0`, so `sel_lens[row]`/`sel + row * max_seq`
+    // (ignoring `row_offset`) would happen to equal the correct
+    // `sel_lens[row_offset + row]`/`sel + (row_offset + row) * max_seq`
+    // there and go undetected. Production reaches `row_offset != 0` for the
+    // sparse run whenever a layer's attend splits into a dense run followed
+    // by a sparse run. This launches row 1 ALONE at `row_offset = 1,
+    // n_rows = 1`: `row` (blockIdx.y) is 0 while the correct absolute row
+    // is 1, so a kernel reading `sel_lens[row]`/`sel[row * max_seq + i]`
+    // would read row 0's (shorter, different-index) selection instead.
+    let row1_cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    // Sized for TWO rows even though only row 1 is launched: the kernel
+    // writes at `actual_row * stride` (`actual_row == 1` here), so a
+    // single-row-sized buffer would have the write land past its end
+    // rather than into `row1_out` — an earlier draft of this test had
+    // exactly that bug and produced an all-zero result instead of a
+    // comparison failure.
+    let mut row1_scores = stream.alloc_zeros::<f32>(2 * heads * max_seq).unwrap();
+    let mut row1_out = stream.alloc_zeros::<f32>(2 * heads * v_head).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.mla_attn_sparse_rows,
+        row1_cfg,
+        &d_q,
+        &d_k,
+        &d_v,
+        &mut row1_scores,
+        &mut row1_out,
+        &d_sel_rows,
+        &d_sel_lens,
+        &scale,
+        &(heads as i32),
+        &(qk_head as i32),
+        &(v_head as i32),
+        &(max_seq as i32),
+        &1i32,
+        &1i32
+    )
+    .unwrap();
+    let row1_result = stream.clone_dtoh(&row1_out).unwrap();
+    assert_eq!(
+        row1_result[heads * v_head..2 * heads * v_head],
+        ref_out[heads * v_head..2 * heads * v_head],
+        "mla_attn_sparse_rows launched at row_offset = 1, n_rows = 1 must \
+         reproduce row 1's reference output; a mismatch means the kernel \
+         indexed `sel`/`sel_lens` by `row` (blockIdx.y) instead of \
+         `row_offset + row` and silently read row 0's selection instead"
     );
 }
 
@@ -1962,6 +2104,120 @@ fn gpu_batched_shared_layer_reuse_at_t2_matches_sequential() {
         batched_logits_1, seq_logits_1,
         "row 1 of a T=2 batched call on a Shared-layer fixture must match the \
          second sequential forward"
+    );
+}
+
+/// GLM-5.2 phase 6d, Task 3 review finding I-1: the other `gpu_batched_*`
+/// oracles all build fixtures where every row of a T=2 call takes the SAME
+/// dense-vs-sparse branch (`dsa_top_k = None` -> every row dense;
+/// `gpu_batched_shared_layer_reuse_at_t2_matches_sequential` puts both rows
+/// above `top_k` -> both sparse). None of them exercise a layer where row 0
+/// takes the `seq_len <= top_k` dense bypass while row 1 computes a real
+/// selection in the SAME batched call — the one case where the run-grouping
+/// logic in `process_tokens` has to split a layer's attend into a dense run
+/// (row 0) and a sparse run (row 1, launched at `row_offset = 1`). A
+/// `sel_lens`/`sel`/`positions` indexing bug that reads row 0's data for row
+/// 1 (e.g. `sel_lens[row]` instead of `sel_lens[row_offset + row]`) would
+/// only surface here, since every other oracle only ever launches runs at
+/// `row_offset == 0`.
+///
+/// `TOP_K = 2`, `PREFIX = [3]` (one token, landing the pair at
+/// `start_pos = 1`): row 0's `seq_len = position + 1 = 2 <= TOP_K` is the
+/// documented dense-equivalent bypass in `dsa_select`; row 1's
+/// `seq_len = 3 > TOP_K` computes a real selection.
+#[test]
+fn gpu_batched_t2_mixed_dense_and_sparse_rows_matches_sequential() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const TOP_K: usize = 2;
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(TOP_K);
+
+    const PREFIX: &[u32] = &[3];
+    const PAIR: [u32; 2] = [9, 10];
+
+    // --- Control: DSA fully disabled, so both rows are unconditionally
+    // dense. This is the ground truth for "what row 0's bypassed dense
+    // attend should produce" and, separately, for proving row 1 genuinely
+    // diverges once it stops being bypassed.
+    let mut dense_control = build_gpu_fixture(&path, None);
+    for &t in PREFIX {
+        dense_control
+            .prefill_token(t)
+            .expect("prefill must succeed");
+    }
+    let dense_logits_0 = dense_control
+        .forward(PAIR[0])
+        .expect("dense control forward 0 must succeed");
+    let dense_logits_1 = dense_control
+        .forward(PAIR[1])
+        .expect("dense control forward 1 must succeed");
+
+    // --- Sequential, DSA engaged: row 0 must take the seq_len <= top_k
+    // bypass (bit-identical to the dense control); row 1 must compute a
+    // real, divergent selection.
+    let mut sequential = build_gpu_fixture(&path, Some(TOP_K));
+    for &t in PREFIX {
+        sequential.prefill_token(t).expect("prefill must succeed");
+    }
+    let seq_logits_0 = sequential
+        .forward(PAIR[0])
+        .expect("sequential forward 0 must succeed");
+    let seq_logits_1 = sequential
+        .forward(PAIR[1])
+        .expect("sequential forward 1 must succeed");
+
+    // Guard the PRECONDITIONS, not just the conclusion below — see the
+    // rationale in `gpu_batched_shared_layer_reuse_at_t2_matches_sequential`.
+    // If either of these fails, PREFIX/PAIR/TOP_K no longer force row 0
+    // dense and row 1 sparse in the same layer, and the batched-vs-
+    // sequential comparison below would not be exercising a mixed run at
+    // all.
+    assert_eq!(
+        seq_logits_0, dense_logits_0,
+        "row 0 at seq_len == TOP_K must take the documented dense-equivalent \
+         bypass in dsa_select and be bit-identical to DSA fully disabled; \
+         otherwise this test no longer forces row 0 dense"
+    );
+    let gap = l2(&seq_logits_1, &dense_logits_1);
+    assert!(
+        gap > 1e-3,
+        "row 1 at seq_len > TOP_K must compute a real selection and diverge \
+         from dense (l2 gap {gap}); otherwise this test no longer forces \
+         row 1 sparse"
+    );
+
+    // --- Batched T=2: same fixture, same dsa_top_k, ONE process_tokens
+    // call. Row 0 takes the dense run; row 1 the sparse run at
+    // `row_offset = 1` — the exact split review finding I-1 flagged as
+    // uncovered.
+    let mut batched = build_gpu_fixture(&path, Some(TOP_K));
+    for &t in PREFIX {
+        batched.prefill_token(t).expect("prefill must succeed");
+    }
+    let mask = RowMask {
+        logits: RowSelect::All,
+        hidden: RowSelect::None,
+    };
+    let rows = batched
+        .process_tokens(&PAIR, mask)
+        .expect("batched T=2 call must succeed");
+    assert_eq!(rows.len(), 2);
+    let batched_logits_0 = rows[0].logits.clone().expect("row 0 logits");
+    let batched_logits_1 = rows[1].logits.clone().expect("row 1 logits");
+
+    assert_eq!(
+        batched_logits_0, seq_logits_0,
+        "row 0 (dense run) of a mixed-branch batched T=2 call must match the \
+         sequential dense-bypass forward"
+    );
+    assert_eq!(
+        batched_logits_1, seq_logits_1,
+        "row 1 (sparse run, row_offset = 1) of a mixed-branch batched T=2 \
+         call must match the sequential real-selection forward — a mismatch \
+         here means the sparse run read row 0's sel/sel_len/position instead \
+         of row 1's own"
     );
 }
 
