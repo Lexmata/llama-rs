@@ -2677,12 +2677,22 @@ fn gpu_batched_t2_mixed_dense_and_sparse_rows_matches_sequential() {
 /// least two of the exposing row's real scores to be worse than the exposed
 /// one, and nothing in the harness can assert that.
 ///
-/// So [`dsa_row_pool_case`] is run TWICE, over independently-shaped fixtures:
+/// So [`dsa_row_pool_case`] is run TWICE, over differently-shaped fixtures:
 /// pools of 7/8 keys and pools of 9/10, at different positions, with
-/// different tokens. Two independent score-sign patterns make a simultaneous
-/// silent green far less likely than one. Both directions were confirmed RED
+/// different tokens. Two different score-sign patterns make a simultaneous
+/// silent green less likely than one. Both directions were confirmed RED
 /// for EACH case ON ITS OWN (with the other case removed) before being
 /// trusted:
+///
+/// The two cases are NOT independent in the respect that decides the
+/// over-slice direction: in both, the wrongly exposed slot is a fresh zero
+/// (see the `alloc_zeros` note below), so both rely on the same underlying
+/// mechanism — row 0's worst real score being negative. They differ in
+/// pool size, position, and token, not in that mechanism. Genuine
+/// independence would need a fixture where the exposed slot holds a stale
+/// REAL score, which this harness cannot produce without a prior batched
+/// call at a shorter length. The empirical RED confirmations are what makes
+/// the coverage real; do not read "two cases" as "two mechanisms".
 ///
 /// * slicing every row at `start_pos + t` fails the row 0 assertion;
 /// * slicing every row at `start_pos + 1` fails the row 1 assertion.
