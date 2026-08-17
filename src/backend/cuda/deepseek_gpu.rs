@@ -233,25 +233,35 @@ struct DsaGpu {
     /// `DeepSeekModel::forward_layer` draws on the CPU path.
     scheduled: Vec<bool>,
     /// Scratch: projected key, normed key, indexer query rows, head gates.
+    /// All T-wide as of Task 4 (`MAX_BATCH_ROWS * <per-row dim>`, row `r` at
+    /// `r * <per-row dim>`): the indexer now runs one launch set per LAYER
+    /// rather than per row, so every row's key/query/gates have to coexist
+    /// for the duration of a single `dsa_select_rows` call.
     k: CudaSlice<f32>,
     k_norm: CudaSlice<f32>,
     q: CudaSlice<f32>,
     w: CudaSlice<f32>,
-    /// Device scores `[max_seq]` — pure scratch, produced and consumed
-    /// inside one `dsa_select` call for one row, so single-row-sized is
-    /// correct (see `dsa_select`'s doc comment).
+    /// Device scores `[MAX_BATCH_ROWS * max_seq]`, row `r` at `r * max_seq`.
+    /// Still scratch — produced and consumed inside one `dsa_select_rows`
+    /// call — but T-wide so that all T rows' scores come back in ONE
+    /// `memcpy_dtoh`. That download is a stream synchronisation, not just a
+    /// transfer: one per row per `Computes` layer is what makes MTP-on-GPU
+    /// lose to plain decode (21 `Full` layers x T stalls on GLM-5.2).
     scores: CudaSlice<f32>,
     /// Selected positions, `[MAX_BATCH_ROWS * max_seq]`, row `r` at offset
     /// `r * max_seq`. Unlike `k`/`k_norm`/`q`/`w`/`scores` above, this is NOT
-    /// scratch local to one `dsa_select` call: a `Computes` layer writes row
+    /// scratch local to one `dsa_select_rows` call: a `Computes` layer writes row
     /// `r`'s selection here, and the NEXT layer (if `Shared`) reads it back
     /// for that same row `r` — cross-layer, per-row state that must survive
-    /// between `dsa_select` and the attention kernel launch for every row in
+    /// between `dsa_select_rows` and the attention kernel launch for every row in
     /// the batch, not just the last one written. GLM-5.2 phase 6d, Task 2.
     sel: CudaSlice<i32>,
     /// Reused host buffers: score download + i32 selection upload, plus the
-    /// two `select_topk_into` working buffers. All pre-sized to `max_seq` so
-    /// the per-token hot path allocates nothing.
+    /// two `select_topk_into` working buffers. Pre-sized so the per-token hot
+    /// path allocates nothing — `scores_host` mirrors the T-wide device
+    /// `scores` layout exactly (`MAX_BATCH_ROWS * max_seq`, row `r` at
+    /// `r * max_seq`); the other three are per-row working space reused
+    /// across rows, so they stay `max_seq`.
     scores_host: Vec<f32>,
     sel_host: Vec<i32>,
     topk_scratch: Vec<u32>,
@@ -380,7 +390,7 @@ struct DsaLayerShape {
 ///
 /// 1. **Q-LoRA.** The indexer's query rows are `attn_q_b` applied to the
 ///    *normalized Q-LoRA latent* (`qa_norm_buf`). A layer that projects Q
-///    directly from the hidden state never writes that buffer, so `dsa_select`
+///    directly from the hidden state never writes that buffer, so `dsa_select_rows`
 ///    would score keys against whatever a previous Q-LoRA layer left behind.
 ///    The CPU builder rejects the same shape with a `ConfigError`.
 /// 2. **Uniform indexer geometry.** [`DsaGpu`]'s scratch and per-layer key
@@ -632,15 +642,15 @@ impl DeepSeekGpuInference {
                     inv_freq,
                     key_caches,
                     scheduled,
-                    k: alloc(d_i)?,
-                    k_norm: alloc(d_i)?,
-                    q: alloc(h_i * d_i)?,
-                    w: alloc(h_i)?,
-                    scores: alloc(max_seq)?,
+                    k: alloc(MAX_BATCH_ROWS * d_i)?,
+                    k_norm: alloc(MAX_BATCH_ROWS * d_i)?,
+                    q: alloc(MAX_BATCH_ROWS * h_i * d_i)?,
+                    w: alloc(MAX_BATCH_ROWS * h_i)?,
+                    scores: alloc(MAX_BATCH_ROWS * max_seq)?,
                     sel: stream
                         .alloc_zeros::<i32>(MAX_BATCH_ROWS * max_seq)
                         .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
-                    scores_host: vec![0.0; max_seq],
+                    scores_host: vec![0.0; MAX_BATCH_ROWS * max_seq],
                     sel_host: vec![0; max_seq],
                     topk_scratch: Vec::with_capacity(max_seq),
                     topk_out: Vec::with_capacity(max_seq),
@@ -742,37 +752,55 @@ impl DeepSeekGpuInference {
         }
     }
 
-    /// Compute this layer's DSA selection for row `row` at `position`,
-    /// writing the indexer key into the layer's key cache and the selected
-    /// positions (device-side, ascending) into row `row`'s slice of
-    /// `dsa.sel`, and returning how many positions that is — or `None` when
-    /// selection covers every cached position (`seq_len <= top_k`) — the
-    /// dense-equivalent case, which routes to the plain `mla_attn` kernel.
+    /// Compute this layer's DSA selection for ALL `t` rows of the batch at
+    /// once, writing each row's indexer key into the layer's key cache and
+    /// its selected positions (device-side, ascending) into that row's slice
+    /// of `dsa.sel`, and recording how many positions that is in
+    /// `carried_selection[row]` — or `None` when selection covers every
+    /// cached position (`seq_len <= top_k`), the dense-equivalent case that
+    /// routes to the plain `mla_attn_rows` kernel.
     ///
-    /// `row` indexes into the T-row-wide `h_norm`/`qa_norm_buf` scratch (Task
-    /// 2). `dsa`'s OWN `k`/`k_norm`/`q`/`w`/`scores` scratch stays
-    /// single-row: each is fully produced and consumed within this one call
-    /// (Tasks 3-4 own batching DSA's internals), so every read from the
-    /// T-wide `h_norm`/`qa_norm_buf` inputs passes `row` as the offset while
-    /// those five buffers stay at offset 0.
+    /// Row `row` sits at absolute position `start_pos + row`, so its
+    /// candidate pool is `seq_len = start_pos + row + 1` keys — **one longer
+    /// for every successive row**. That is the single most dangerous fact in
+    /// this function: slicing all rows' scores at a common length would let
+    /// an earlier row select a position it cannot causally see, with finite,
+    /// plausible logits and no fault. Every per-row slice below is therefore
+    /// computed from that row's own `seq_len`, and the device kernels take
+    /// `positions_buf` as an array rather than a base.
     ///
-    /// `dsa.sel` is the one exception, and is NOT scratch in that sense: a
-    /// `Shared` layer at a LATER point in the same token's layer loop reads
-    /// row `row`'s selection back (see `DsaLayerRole::ReusesCarried`), so it
-    /// must be written at row `row`'s offset, not offset 0 — writing it at
-    /// offset 0 like the other five would let every row's `Shared`-layer
-    /// attention silently read whichever row was written to `sel` last.
+    /// GLM-5.2 phase 6d, Task 4: what used to be one launch set plus one
+    /// score download PER ROW is now one launch set per LAYER and exactly one
+    /// `memcpy_dtoh`. The download is the reason: it drains the CUDA stream,
+    /// so T rows meant T stalls per `Computes` layer (42 where 21 would do on
+    /// a T=2 GLM-5.2 call). All of `dsa`'s scratch (`k`/`k_norm`/`q`/`w`/
+    /// `scores`) is T-wide to make that possible, indexed row-major by row
+    /// like the rest of the forward's activation buffers.
+    ///
+    /// The selection UPLOAD deliberately stays one small `memcpy_htod` per
+    /// computing row rather than one big contiguous one: `dsa.sel`'s row
+    /// stride is `max_seq` while a row's selection is only `top_k` long, so a
+    /// single copy spanning rows would push `t * max_seq` ints across the bus
+    /// instead of `t * top_k` (~0.5 MB vs 16 KB per layer at a 128k context)
+    /// to save a transfer that is not a stream drain in the first place.
+    ///
+    /// `dsa.sel` is also the one buffer here that is NOT scratch: a `Shared`
+    /// layer at a LATER point in the same layer loop reads row `row`'s
+    /// selection back (see `DsaLayerRole::ReusesCarried`), so it must be
+    /// written at row `row`'s offset — writing every row at offset 0 would
+    /// let every row's `Shared`-layer attention read whichever row was
+    /// written last.
     ///
     /// Callers must only invoke this for [`DsaLayerRole::Computes`] layers;
-    /// it returns `None` for any other layer, which the caller would be
+    /// for any other layer it clears every row, which the caller would be
     /// unable to tell apart from the dense-equivalent case above.
     ///
-    /// ponytail: top-k runs on the host over a downloaded score buffer
-    /// (`seq_len` floats down, `top_k` ints up per DSA layer per token) so it
-    /// reuses `model::dsa::select_topk_into`, giving selection identical to the
-    /// CPU path whenever the score ordering is stable under float noise. It is
-    /// not identical *by construction*: the GPU and CPU score kernels reduce in
-    /// different orders, so a near-tie straddling the top-k cutoff can flip.
+    /// ponytail: top-k runs on the host over the downloaded score buffer
+    /// (`sum(seq_len)` floats down, `top_k` ints up per DSA layer per call) so
+    /// it reuses `model::dsa::select_topk_into`, giving selection identical to
+    /// the CPU path whenever the score ordering is stable under float noise. It
+    /// is not identical *by construction*: the GPU and CPU score kernels reduce
+    /// in different orders, so a near-tie straddling the top-k cutoff can flip.
     /// That is the one latent flakiness source in the
     /// `gpu_and_cpu_sparse_selection_agree` test, which is why it asserts a
     /// bounded divergence rather than exact index equality.
@@ -780,31 +808,39 @@ impl DeepSeekGpuInference {
     /// that actually scales — stay on the device. Upgrade path if the transfer
     /// shows up in a profile at 100k+ context: a device-side top-k writing
     /// `dsa.sel` directly, validated against `select_topk`.
-    fn dsa_select(
+    fn dsa_select_rows(
         &mut self,
         layer_idx: usize,
-        row: usize,
-        position: usize,
-    ) -> BackendResult<Option<usize>> {
+        start_pos: usize,
+        t: usize,
+        carried_selection: &mut [Option<usize>],
+    ) -> BackendResult<()> {
+        let max_seq = self.max_seq;
+        let clear = |carried: &mut [Option<usize>]| {
+            for c in carried[..t].iter_mut() {
+                *c = None;
+            }
+        };
         let Some(dsa) = self.dsa.as_mut() else {
-            return Ok(None);
+            clear(carried_selection);
+            return Ok(());
         };
         let Some(key_cache) = dsa.key_caches[layer_idx].as_mut() else {
-            return Ok(None);
+            clear(carried_selection);
+            return Ok(());
         };
         let (h_i, d_i, rope_dims, top_k) = (dsa.h_i, dsa.d_i, dsa.rope_dims, dsa.top_k);
-        let seq_len = position + 1;
 
-        // --- indexer key for this position: attn_k -> LayerNorm -> rope ---
+        // --- indexer key per row: attn_k -> LayerNorm -> rope -> key cache ---
         linear_gpu_rows(
             &self.kernels,
             &self.weights,
             &self.stream,
             &self.layer_names[layer_idx].idx_k,
             None,
-            row,
             0,
-            1,
+            0,
+            t,
             &self.h_norm,
             &mut dsa.k,
         )?;
@@ -818,120 +854,173 @@ impl DeepSeekGpuInference {
             &self.layer_names[layer_idx].idx_k_norm_bias,
             0,
             0,
-            1,
+            t,
             &dsa.k,
             &mut dsa.k_norm,
         )?;
-        let rope_cfg = |rows: usize| LaunchConfig {
-            grid_dim: (rows as u32, 1, 1),
+        let rope_cfg = |rows_per_token: usize| LaunchConfig {
+            grid_dim: (rows_per_token as u32, t as u32, 1),
             block_dim: (1, 1, 1),
             shared_mem_bytes: 0,
         };
         crate::launch_kernel!(
             self.stream,
-            self.kernels.dsa_rope,
+            self.kernels.dsa_rope_rows,
             rope_cfg(1),
             &mut dsa.k_norm,
             &dsa.inv_freq,
             &1i32,
             &(d_i as i32),
             &(rope_dims as i32),
-            &(position as i32)
+            &self.positions_buf,
+            &0i32,
+            &(t as i32)
         )
-        .map_err(|e| BackendError::OperationFailed(format!("dsa_rope(key): {e}")))?;
-        self.stream
-            .memcpy_dtod(
-                &dsa.k_norm,
-                &mut key_cache.slice_mut(position * d_i..(position + 1) * d_i),
-            )
-            .map_err(|e| BackendError::OperationFailed(format!("dsa key cache write: {e}")))?;
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_rope_rows(key): {e}")))?;
+        // Every row's key must be in the cache before ANY row is scored: row
+        // `r`'s candidate pool includes the keys of rows `< r` in this same
+        // batch, exactly as the sequential path had them written by earlier
+        // `process_token` calls. These are device-to-device copies on the
+        // same stream, so they cost no synchronisation.
+        for row in 0..t {
+            let position = start_pos + row;
+            self.stream
+                .memcpy_dtod(
+                    &dsa.k_norm.slice(row * d_i..(row + 1) * d_i),
+                    &mut key_cache.slice_mut(position * d_i..(position + 1) * d_i),
+                )
+                .map_err(|e| BackendError::OperationFailed(format!("dsa key cache write: {e}")))?;
+        }
 
         // Below top_k every position is selected: dense attention is
         // mathematically identical, so skip scoring entirely (the CPU path
-        // scores and discards; the output is the same either way).
-        if seq_len <= top_k {
-            return Ok(None);
+        // scores and discards; the output is the same either way). Positions
+        // increase with `row`, so the LAST row having a pool no bigger than
+        // `top_k` means every row does and there is nothing left to score.
+        if start_pos + t <= top_k {
+            clear(carried_selection);
+            return Ok(());
         }
 
         // --- indexer query rows + per-head gates, then score every key ---
+        //
+        // Rows whose own pool is `<= top_k` are still scored here (their
+        // `q`/`w`/`scores` rows are computed and then discarded on the host
+        // below, matching what the CPU path does). Launching only the
+        // suffix of scoring rows would save work on at most the first few
+        // positions of a sequence and would put a second, differently
+        // offset launch set in the hot path for the rest of it.
         linear_gpu_rows(
             &self.kernels,
             &self.weights,
             &self.stream,
             &self.layer_names[layer_idx].idx_q_b,
             None,
-            row,
             0,
-            1,
+            0,
+            t,
             &self.qa_norm_buf,
             &mut dsa.q,
         )?;
         crate::launch_kernel!(
             self.stream,
-            self.kernels.dsa_rope,
+            self.kernels.dsa_rope_rows,
             rope_cfg(h_i),
             &mut dsa.q,
             &dsa.inv_freq,
             &(h_i as i32),
             &(d_i as i32),
             &(rope_dims as i32),
-            &(position as i32)
+            &self.positions_buf,
+            &0i32,
+            &(t as i32)
         )
-        .map_err(|e| BackendError::OperationFailed(format!("dsa_rope(query): {e}")))?;
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_rope_rows(query): {e}")))?;
         linear_gpu_rows(
             &self.kernels,
             &self.weights,
             &self.stream,
             &self.layer_names[layer_idx].idx_proj,
             None,
-            row,
             0,
-            1,
+            0,
+            t,
             &self.h_norm,
             &mut dsa.w,
         )?;
+        // Grid x covers the LONGEST row's pool (the last row's); each row's
+        // own `kv_len` comes from `positions_buf` inside the kernel, so the
+        // extra threads on shorter rows return without writing.
+        let max_kv_len = start_pos + t;
         crate::launch_kernel!(
             self.stream,
-            self.kernels.dsa_scores,
-            LaunchConfig::for_num_elems(seq_len as u32),
+            self.kernels.dsa_scores_rows,
+            LaunchConfig {
+                grid_dim: (max_kv_len.div_ceil(256) as u32, t as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            },
             &dsa.q,
             &*key_cache,
             &dsa.w,
             &mut dsa.scores,
-            &(seq_len as i32),
+            &self.positions_buf,
             &(h_i as i32),
-            &(d_i as i32)
+            &(d_i as i32),
+            &(max_seq as i32),
+            &0i32,
+            &(t as i32)
         )
-        .map_err(|e| BackendError::OperationFailed(format!("dsa_scores: {e}")))?;
+        .map_err(|e| BackendError::OperationFailed(format!("dsa_scores_rows: {e}")))?;
 
-        // --- host top-k (shared with the CPU path), then upload indices ---
+        // --- ONE score download for the whole batch ---
+        //
+        // Rows are `max_seq` apart in both buffers, so the smallest
+        // contiguous range covering every row's live scores runs from row 0's
+        // offset to the end of the LAST row's own pool. Everything in between
+        // (each row's tail past its own `seq_len`) comes along for the ride
+        // and is never sliced.
+        let dl_len = (t - 1) * max_seq + max_kv_len;
         self.stream
-            .memcpy_dtoh(
-                &dsa.scores.slice(0..seq_len),
-                &mut dsa.scores_host[..seq_len],
-            )
+            .memcpy_dtoh(&dsa.scores.slice(0..dl_len), &mut dsa.scores_host[..dl_len])
             .map_err(|e| BackendError::OperationFailed(format!("dsa score dl: {e}")))?;
-        crate::model::dsa::select_topk_into(
-            &dsa.scores_host[..seq_len],
-            top_k,
-            &mut dsa.topk_scratch,
-            &mut dsa.topk_out,
-        );
-        let n = dsa.topk_out.len();
-        for (dst, &src) in dsa.sel_host[..n].iter_mut().zip(dsa.topk_out.iter()) {
-            *dst = src as i32;
+
+        // --- host top-k per row, over that row's OWN candidate pool ---
+        for (row, carried) in carried_selection[..t].iter_mut().enumerate() {
+            // `seq_len` grows by one per row. Using a shared length here —
+            // the last row's, say — is the silent-corruption bug this whole
+            // function is shaped to avoid: earlier rows would be handed
+            // scores for positions ahead of themselves.
+            let seq_len = start_pos + row + 1;
+            if seq_len <= top_k {
+                *carried = None;
+                continue;
+            }
+            let base = row * max_seq;
+            crate::model::dsa::select_topk_into(
+                &dsa.scores_host[base..base + seq_len],
+                top_k,
+                &mut dsa.topk_scratch,
+                &mut dsa.topk_out,
+            );
+            let n = dsa.topk_out.len();
+            for (dst, &src) in dsa.sel_host[..n].iter_mut().zip(dsa.topk_out.iter()) {
+                *dst = src as i32;
+            }
+            // Row `row`'s slice of the T-wide `sel` buffer — this is
+            // cross-layer state (a `Shared` layer at this same row reads it
+            // back later), not scratch, so it must land at THIS row's offset,
+            // not offset 0.
+            let sel_off = row * max_seq;
+            self.stream
+                .memcpy_htod(
+                    &dsa.sel_host[..n],
+                    &mut dsa.sel.slice_mut(sel_off..sel_off + n),
+                )
+                .map_err(|e| BackendError::OperationFailed(format!("dsa sel ul: {e}")))?;
+            *carried = Some(n);
         }
-        // Row `row`'s slice of the T-wide `sel` buffer — this is cross-layer
-        // state (a `Shared` layer at this same row reads it back later), not
-        // scratch, so it must land at THIS row's offset, not offset 0.
-        let sel_off = row * self.max_seq;
-        self.stream
-            .memcpy_htod(
-                &dsa.sel_host[..n],
-                &mut dsa.sel.slice_mut(sel_off..sel_off + n),
-            )
-            .map_err(|e| BackendError::OperationFailed(format!("dsa sel ul: {e}")))?;
-        Ok(Some(n))
+        Ok(())
     }
 
     /// Batched multi-token entry point on the fused CUDA path.
@@ -1066,7 +1155,7 @@ impl DeepSeekGpuInference {
         // `Shared` layer that reads it back for that SAME row. Getting that
         // wrong (e.g. treating `sel` as if it held only the most recently
         // written row) makes row 0 attend over a different row's selected
-        // positions — see `dsa_select`'s doc comment and the
+        // positions — see `dsa_select_rows`'s doc comment and the
         // `gpu_batched_shared_layer_reuse_at_t2_matches_sequential` oracle.
         let mut carried_selection: Vec<Option<usize>> = vec![None; t];
 
@@ -1201,29 +1290,27 @@ impl DeepSeekGpuInference {
                 &mut self.kvb_buf,
             )?;
 
-            // ---- Attention: per-row DSA select ----
+            // ---- Attention: batched DSA select ----
             //
-            // Stays a per-row loop (Task 4 owns batching this): `dsa_select`
-            // round-trips scores to the host for `select_topk_into` and
-            // writes row `row`'s answer into `dsa.sel` at that row's offset,
-            // one row at a time, before this row's own key is written.
-            #[allow(clippy::needless_range_loop)]
-            for row in 0..t {
-                let position = start_pos + row;
-
-                match self.dsa_layer_role(layer_idx) {
-                    DsaLayerRole::Computes => {
-                        carried_selection[row] = self.dsa_select(layer_idx, row, position)?;
-                    }
-                    DsaLayerRole::ClearsCarried => carried_selection[row] = None,
-                    DsaLayerRole::ReusesCarried => {
-                        // Leaves `carried_selection[row]` exactly as it
-                        // stands; the only work is telling the diagnostics
-                        // counter apart from a dense layer, which the logits
-                        // cannot.
-                        #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
-                        {
-                            if carried_selection[row].is_some() {
+            // GLM-5.2 phase 6d, Task 4: the three-role dispatch is unchanged,
+            // but the `Computes` arm is now ONE call covering every row —
+            // `dsa_select_rows` batches the indexer's launches and, more to
+            // the point, coalesces T score downloads into one, since each
+            // download drains the CUDA stream. The other two roles are pure
+            // host bookkeeping and stay a per-row loop.
+            match self.dsa_layer_role(layer_idx) {
+                DsaLayerRole::Computes => {
+                    self.dsa_select_rows(layer_idx, start_pos, t, &mut carried_selection)?;
+                }
+                DsaLayerRole::ClearsCarried => carried_selection[..t].fill(None),
+                DsaLayerRole::ReusesCarried => {
+                    // Leaves `carried_selection` exactly as it stands; the
+                    // only work is telling the diagnostics counter apart from
+                    // a dense layer, which the logits cannot.
+                    #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+                    {
+                        for carried in carried_selection[..t].iter() {
+                            if carried.is_some() {
                                 crate::model::DSA_SELECTION_REUSE_COUNT
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }

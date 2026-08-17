@@ -1942,6 +1942,14 @@ __global__ void turboquant_attention_2bit(
 // long, and model::dsa's CPU twin (via apply_yarn_rope) does exactly the same,
 // so this is the parity-preserving behavior rather than an oversight. It is a
 // deliberate no-op on that one dimension, not a dropped write.
+//
+// DO NOT DELETE — see the retention banner above `mla_rope_write`. Since
+// GLM-5.2 phase 6d Task 4 this kernel has no production launch site
+// (`dsa_select_rows` calls `dsa_rope_rows`), but it is the reference
+// implementation `dsa_rope_rows_matches_dsa_rope_at_one_row` measures the
+// batched twin against, and the CPU-parity tests
+// (`dsa_rope_kernel_matches_cpu_interleaved_partial_rope` and the two
+// degenerate-geometry tests) pin its arithmetic to `model::dsa`.
 __global__ void dsa_rope(
     float* data,
     const float* inv_freq,
@@ -1976,6 +1984,13 @@ __global__ void dsa_rope(
 //   I_s = sum_{j<h_i} w_j * ReLU(q_j . k_s)
 // `keys` is the MQA indexer key cache [max_seq, d_i] (one key per token,
 // shared across indexer heads); one thread per key position.
+//
+// DO NOT DELETE — see the retention banner above `mla_rope_write`. Since
+// GLM-5.2 phase 6d Task 4 this kernel has no production launch site
+// (`dsa_select_rows` calls `dsa_scores_rows`), but it is the reference
+// implementation `dsa_scores_rows_matches_dsa_scores_at_one_row` measures the
+// batched twin against, and `dsa_scores_kernel_matches_cpu_reference` pins its
+// arithmetic to the CPU indexer formula.
 __global__ void dsa_scores(
     const float* q,
     const float* keys,
@@ -2110,7 +2125,7 @@ __global__ void dsa_scores_rows(
 // both are silent on a GPU: an empty selection (`sel_len <= 0`) would divide by
 // a zero softmax denominator, and an out-of-range `sel[i]` would read (and
 // weight) memory past the end of the key/value caches. Neither is reachable
-// through dsa_select today — it early-returns to dense below top_k and
+// through dsa_select_rows today — it early-returns to dense below top_k and
 // select_topk only ever emits in-range positions — so these guards cost one
 // comparison per selected position and never change a valid launch's result.
 // DO NOT DELETE — see the retention banner above `mla_rope_write`. This
@@ -2786,7 +2801,7 @@ __global__ void mla_attn_rows(
 // Row-batched twin of `mla_attn_sparse` — see the section banner above for
 // the shared row/offset/position-array contract. `sel` is `dsa.sel`
 // unsliced ([MAX_BATCH_ROWS * max_seq], row `r` at `r * max_seq` — the same
-// buffer and layout `dsa_select` already writes), and `sel_lens[actual_row]`
+// buffer and layout `dsa_select_rows` already writes), and `sel_lens[actual_row]`
 // is that row's selection length (the device-array twin of the scalar
 // `sel_len` the single-row `mla_attn_sparse` takes).
 __global__ void mla_attn_sparse_rows(
