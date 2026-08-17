@@ -1526,30 +1526,45 @@ impl DeepSeekGpuInference {
                     .map_err(|e| BackendError::OperationFailed(format!("zero: {e}")))?;
 
                 let e_inter = expert_intermediate_size;
-                for row in 0..t {
-                    // Routing decision on CPU from row `row`'s (tiny) normed
-                    // hidden slice.
-                    let off = row * hidden_size;
-                    let h_cpu = self
-                        .stream
-                        .clone_dtoh(&self.h_norm.slice(off..off + hidden_size))
-                        .map_err(|e| BackendError::OperationFailed(format!("route dl: {e}")))?;
-                    let (idx, w) = {
-                        let DeepSeekFfn::Moe(moe) = &self.model.layers()[layer_idx].ffn else {
-                            return Err(BackendError::OperationFailed(
-                                "layer meta says MoE but layer is dense".into(),
-                            ));
-                        };
-                        moe.select_experts(&h_cpu)
-                            .map_err(|e| BackendError::OperationFailed(format!("route: {e}")))?
-                    };
 
+                // ONE download for the whole batch's routing decision, not one
+                // per row. `clone_dtoh` is a stream synchronisation, not just a
+                // transfer: it drains every kernel queued for this layer before
+                // returning. GLM-5.2 has ~75 MoE layers, so a per-row download
+                // costs `75 * T` full pipeline drains per call — the same
+                // argument Task 4 applied to the DSA score download, over 3.5x
+                // as many layers. The rows' normed hidden states are contiguous
+                // (row `r` at `r * hidden_size`), so one copy covers them all
+                // and each row reads back its own disjoint slice.
+                let h_all = self
+                    .stream
+                    .clone_dtoh(&self.h_norm.slice(0..t * hidden_size))
+                    .map_err(|e| BackendError::OperationFailed(format!("route dl: {e}")))?;
+                // `select_experts` itself is unchanged and still runs once per
+                // row over that row's own slice — routing stays host-side and
+                // shared with the CPU path by design.
+                let routes: Vec<(Vec<usize>, Vec<f32>)> = {
+                    let DeepSeekFfn::Moe(moe) = &self.model.layers()[layer_idx].ffn else {
+                        return Err(BackendError::OperationFailed(
+                            "layer meta says MoE but layer is dense".into(),
+                        ));
+                    };
+                    (0..t)
+                        .map(|row| {
+                            let off = row * hidden_size;
+                            moe.select_experts(&h_all[off..off + hidden_size])
+                                .map_err(|e| BackendError::OperationFailed(format!("route: {e}")))
+                        })
+                        .collect::<BackendResult<Vec<_>>>()?
+                };
+
+                for (row, (idx, w)) in routes.iter().enumerate() {
                     if let Some(store) = self.expert_store.clone() {
                         // Streamed path (spec §3): source each selected
                         // expert's bytes from the RAM store (NVMe → page
                         // cache → RAM), upload-on-miss into the VRAM cache,
                         // resolve swiglu from the cached VRAM handle.
-                        let cached = store.get_many(layer_idx, &idx).map_err(|e| {
+                        let cached = store.get_many(layer_idx, idx).map_err(|e| {
                             BackendError::OperationFailed(format!("stream get_many: {e}"))
                         })?;
                         for ((&e, &we), c) in idx.iter().zip(w.iter()).zip(cached.iter()) {
