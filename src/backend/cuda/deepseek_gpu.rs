@@ -2,8 +2,9 @@
 //!
 //! Activations stay resident on the device across all layers; per token the
 //! only host↔device traffic is the embedding upload (hidden floats), one
-//! small normed-hidden download per MoE layer for the routing decision
-//! (top-k over ≤ a few hundred experts is trivial CPU work), and the final
+//! small normed-hidden download per MoE layer for the routing decision —
+//! one per LAYER, covering every row of the batch, not one per row (top-k
+//! over ≤ a few hundred experts is trivial CPU work) — and the final
 //! logits download. All matmuls run against the [`GpuWeightStore`] by
 //! tensor name; MLA rope/cache/attention run in dedicated kernels
 //! (`mla_rope_write`, `mla_attn`).
@@ -55,15 +56,41 @@ use super::vram_uploader::{ExpertVramNames, StagingRing};
 /// Maximum rows a single [`DeepSeekGpuInference::process_tokens`] call may
 /// process.
 ///
-/// PROVISIONAL — Task 5 re-derives this from the expert budget and adjusts.
-/// A T-row MoE union can pull up to `T * top_k` distinct experts, and the
-/// batch must chunk to fit `ExpertStore::validate_budget`'s existing floor
-/// rather than the floor growing with T. Until that analysis exists, 8 gives
-/// MTP's T=2 wide headroom while keeping the scratch buffers at a bounded 8x
-/// their single-row size.
+/// Derived (GLM-5.2 phase 6d, Task 5), against the two things T actually
+/// costs: streamed-expert budget pressure and per-row scratch VRAM.
 ///
-/// Being wrong here cannot cause incorrect output — only oversized buffers
-/// (wasted VRAM) or unnecessary chunking (slower prefill).
+/// **Budget.** A T-row MoE union pulls up to `T * top_k` distinct experts
+/// (GLM-5.2 `top_k = 8`, so T=8 → 64). That does NOT raise
+/// `ExpertStore::validate_budget`'s floor, which stays `top_k * largest
+/// expert * 2` and must, since raising it with T would invalidate every
+/// existing `--streaming-budget`. `chunk_union_by_budget` splits the union
+/// to fit instead, and its worst case is bounded: the pinned tier may grow
+/// only to `budget - working_set_floor(1)`, so the LRU headroom it packs
+/// against is never below `2 * largest_expert` — at least two experts per
+/// chunk, hence at most `T * top_k / 2` = 32 chunks per MoE layer at T=8 on
+/// a minimum-legal budget, and 4 chunks on a budget that is merely at the
+/// `top_k` floor with nothing pinned. Chunk count changes only how the same
+/// `T * top_k` expert applications are GROUPED into `get_many` calls; it
+/// changes neither the set of experts applied nor the per-row reduce order,
+/// which the indexed `expert_slots` fill makes independent of fetch order.
+///
+/// **Scratch VRAM.** Every `MAX_BATCH_ROWS *` buffer below scales linearly
+/// in T. At GLM-5.2's shape (hidden 6144, 64 heads, qk_head 256, v_head 256,
+/// vocab 154880, `top_k` 8) the position-independent per-row cost is ~1.4 MB
+/// (of which `logits_buf` is ~0.6 MB and the new `expert_slots` ~0.2 MB) and
+/// the position-dependent part — dominated by `scores_scratch`, `heads *
+/// max_seq` f32 per row — is ~264 bytes per row per context position. At a
+/// 128K context that is ~36 MB per row, so T=8 costs ~290 MB of scratch.
+/// That is a rounding error against the ~21.5 GB device-resident dense core
+/// and the multi-GB VRAM expert cache, so there is no reason to trade batch
+/// width for it.
+///
+/// 8 therefore stands: it gives MTP's T=2 wide headroom, gives prefill a
+/// batch width worth having, and costs bounded chunking plus ~290 MB.
+///
+/// Being wrong here still cannot cause incorrect output — only oversized
+/// buffers (wasted VRAM) or unnecessary chunking (slower prefill). Task 5's
+/// union does not change that: see `expert_slots`.
 pub const MAX_BATCH_ROWS: usize = 8;
 
 struct LayerMeta {
@@ -318,6 +345,23 @@ pub struct DeepSeekGpuInference {
     ffn_act: CudaSlice<f32>,
     ffn_down: CudaSlice<f32>,
     ffn_accum: CudaSlice<f32>,
+    /// Per-(row, selected-position) routed-expert output slots for the
+    /// STREAMED MoE path, `[MAX_BATCH_ROWS * top_k, hidden_size]`, slot
+    /// `(row, position)` at `(row * top_k + position) * hidden_size`.
+    ///
+    /// Unioning the fetch across rows means an expert arrives when its
+    /// budget chunk happens to be fetched, which is not any row's selection
+    /// order. Accumulating into `ffn_accum` as experts arrive would therefore
+    /// reorder every row's float reduce and silently perturb the output.
+    /// Writing into an INDEXED slot instead makes fill order irrelevant —
+    /// the same property `model::moe::fill_union_expert_slots` relies on on
+    /// the CPU side — so the reduce below can still run strictly in each
+    /// row's own selection order.
+    ///
+    /// The resident (non-streaming) path never fetches, applies experts in
+    /// selection order already, and so keeps accumulating straight out of
+    /// `ffn_down` without touching this buffer.
+    expert_slots: CudaSlice<f32>,
     scores_scratch: CudaSlice<f32>,
     logits_buf: CudaSlice<f32>,
 
@@ -698,6 +742,11 @@ impl DeepSeekGpuInference {
             ffn_act: alloc(MAX_BATCH_ROWS * ffn_inter)?,
             ffn_down: alloc(MAX_BATCH_ROWS * hidden_size)?,
             ffn_accum: alloc(MAX_BATCH_ROWS * hidden_size)?,
+            // Only the streamed path writes here, but allocating it
+            // unconditionally keeps the buffer's size a pure function of the
+            // config (a dense model has `num_experts_per_token == 0`, so this
+            // collapses to the `alloc` minimum).
+            expert_slots: alloc(MAX_BATCH_ROWS * cfg.num_experts_per_token * hidden_size)?,
             // `heads * max_seq` f32s per row: at GLM-5.2 scale this buffer
             // alone grows roughly 50 MB -> ~400 MB from the 8x widening.
             // Task 3 batches attention across all `t` rows per launch (one
@@ -1087,6 +1136,14 @@ impl DeepSeekGpuInference {
             // what the loop-body baseline did. Take a bounded top slice —
             // heat_snapshot is already sorted hottest-first — so the mark
             // cost stays O(k), not O(all experts).
+            //
+            // The hot set is derived from the STORE's global heat map, not
+            // from any row's routing, so it is inherently the union across
+            // rows (indeed across the whole run so far) and Task 5's per-layer
+            // union changes nothing here. This matters because a hot set
+            // narrowed to, say, row 0's experts would still produce correct
+            // output — the VRAM cache is transparent — while silently
+            // degrading the eviction policy, which no oracle can catch.
             let hot: Vec<(usize, usize)> = store
                 .heat_snapshot()
                 .into_iter()
@@ -1112,6 +1169,9 @@ impl DeepSeekGpuInference {
         let intermediate_size = self.cfg.intermediate_size;
         let expert_intermediate_size = self.cfg.expert_intermediate_size;
         let n_shared_experts = self.cfg.deepseek_moe.n_shared_experts;
+        // Row stride of `expert_slots`: slot `(row, position)` lives at
+        // `row * top_k + position`.
+        let top_k = self.cfg.num_experts_per_token;
         let num_layers = self.cfg.num_layers;
 
         // Embedding lookup on CPU (row copy) per row, uploaded into row `r`'s
@@ -1512,15 +1572,18 @@ impl DeepSeekGpuInference {
                     &self.layer_names[layer_idx].ffn_down,
                     intermediate_size,
                     0,
+                    0,
                     t,
                 )?;
                 self.stream
                     .memcpy_dtod(&self.ffn_down, &mut self.ffn_accum)
                     .map_err(|e| BackendError::OperationFailed(format!("ffn copy: {e}")))?;
             } else {
-                // MoE routing/expert selection differs per row (Task 5
-                // territory), so this stays a per-row loop reading/writing
-                // row `r`'s slice of the (now T-wide) h_norm/ffn_accum.
+                // MoE routing differs per row, so expert application stays a
+                // per-(row, position) loop reading row `r`'s slice of the
+                // T-wide `h_norm` and accumulating into row `r`'s slice of
+                // `ffn_accum`. What IS shared across rows is the streamed
+                // FETCH — see the union below.
                 self.stream
                     .memset_zeros(&mut self.ffn_accum)
                     .map_err(|e| BackendError::OperationFailed(format!("zero: {e}")))?;
@@ -1558,16 +1621,46 @@ impl DeepSeekGpuInference {
                         .collect::<BackendResult<Vec<_>>>()?
                 };
 
-                for (row, (idx, w)) in routes.iter().enumerate() {
-                    if let Some(store) = self.expert_store.clone() {
-                        // Streamed path (spec §3): source each selected
-                        // expert's bytes from the RAM store (NVMe → page
-                        // cache → RAM), upload-on-miss into the VRAM cache,
-                        // resolve swiglu from the cached VRAM handle.
-                        let cached = store.get_many(layer_idx, idx).map_err(|e| {
+                if let Some(store) = self.expert_store.clone() {
+                    // Streamed path (spec §3): source each selected expert's
+                    // bytes from the RAM store (NVMe → page cache → RAM),
+                    // upload-on-miss into the VRAM cache, resolve swiglu from
+                    // the cached VRAM handle.
+                    //
+                    // The fetch is UNIONED across the batch's rows: two rows of
+                    // an MTP verify (or of a prefill chunk) routing to the same
+                    // expert used to pull it twice, and at prefill widths that
+                    // dominates. Union dedup is a fetch-order and fetch-count
+                    // change ONLY — see the slot-fill note below for why it
+                    // cannot move the math.
+                    let mut seen = std::collections::HashSet::new();
+                    let mut union: Vec<usize> = Vec::new();
+                    for (idx, _) in routes.iter() {
+                        if idx.len() > top_k {
+                            return Err(BackendError::OperationFailed(format!(
+                                "routing returned {} experts, above top_k {top_k}",
+                                idx.len()
+                            )));
+                        }
+                        for &e in idx {
+                            if seen.insert(e) {
+                                union.push(e);
+                            }
+                        }
+                    }
+
+                    // Fetch in budget-sized chunks and drop each chunk's `Arc`s
+                    // before the next `get_many`, exactly as the CPU reference
+                    // `model::moe::fill_union_expert_slots` does. Holding the
+                    // whole union alive would defeat `chunk_union_by_budget`,
+                    // which packs against the LRU tier's HEADROOM precisely
+                    // because externally-referenced victims cannot be reclaimed
+                    // (`store.rs`'s `chunk_union_by_budget` comment).
+                    for chunk in store.chunk_union_by_budget(layer_idx, &union) {
+                        let cached = store.get_many(layer_idx, &chunk).map_err(|e| {
                             BackendError::OperationFailed(format!("stream get_many: {e}"))
                         })?;
-                        for ((&e, &we), c) in idx.iter().zip(w.iter()).zip(cached.iter()) {
+                        for (&e, c) in chunk.iter().zip(cached.iter()) {
                             let key = (layer_idx, e);
                             let handle = {
                                 let mut uploader = match self.upload_ring.as_mut() {
@@ -1587,26 +1680,58 @@ impl DeepSeekGpuInference {
                                         BackendError::OperationFailed(format!("vram cache: {e}"))
                                     })?
                             };
-                            swiglu_ffn(
-                                &self.kernels,
-                                &self.weights,
-                                &self.stream,
-                                &self.h_norm,
-                                &mut self.ffn_gate,
-                                &mut self.ffn_up,
-                                &mut self.ffn_act,
-                                &mut self.ffn_down,
-                                &handle.gate,
-                                &handle.up,
-                                &handle.down,
-                                e_inter,
-                                row,
-                                1,
-                            )?;
-                            self.scale_add(we, row, hidden_size)?;
+                            // Apply this expert to EVERY (row, position) that
+                            // routes to it, writing each result into that
+                            // pair's own indexed slot rather than accumulating
+                            // it into `ffn_accum` as it arrives. Slot writes
+                            // are indexed, so the chunk order the budget
+                            // happens to produce cannot reorder any row's
+                            // reduce — the reduce below runs in selection
+                            // order per row, bit-identically to the pre-union
+                            // per-row loop.
+                            for (row, (idx, _w)) in routes.iter().enumerate() {
+                                for (position, &id) in idx.iter().enumerate() {
+                                    if id != e {
+                                        continue;
+                                    }
+                                    swiglu_ffn(
+                                        &self.kernels,
+                                        &self.weights,
+                                        &self.stream,
+                                        &self.h_norm,
+                                        &mut self.ffn_gate,
+                                        &mut self.ffn_up,
+                                        &mut self.ffn_act,
+                                        &mut self.expert_slots,
+                                        &handle.gate,
+                                        &handle.up,
+                                        &handle.down,
+                                        e_inter,
+                                        row,
+                                        row * top_k + position,
+                                        1,
+                                    )?;
+                                }
+                            }
                         }
-                    } else {
-                        // Resident path (streaming off) — unchanged.
+                        // `cached` (and its `Arc`s) drop here, before the next
+                        // chunk's `get_many`.
+                    }
+
+                    // Reduce each row's slots in ITS OWN selection order with
+                    // ITS OWN gate weights. Both come from `routes[row]`, so a
+                    // row can never pick up another row's weights.
+                    for (row, (idx, w)) in routes.iter().enumerate() {
+                        for (position, (_id, &we)) in idx.iter().zip(w.iter()).enumerate() {
+                            let slot = row * top_k + position;
+                            self.scale_add_slot(we, row, slot, hidden_size)?;
+                        }
+                    }
+                } else {
+                    // Resident path (streaming off): nothing is fetched, so
+                    // there is nothing to dedup. Straight per-row, per-position
+                    // accumulation, unchanged.
+                    for (row, (idx, w)) in routes.iter().enumerate() {
                         for (&e, &we) in idx.iter().zip(w.iter()) {
                             swiglu_ffn(
                                 &self.kernels,
@@ -1622,13 +1747,22 @@ impl DeepSeekGpuInference {
                                 &self.layer_names[layer_idx].expert_down[e],
                                 e_inter,
                                 row,
+                                row,
                                 1,
                             )?;
                             self.scale_add(we, row, hidden_size)?;
                         }
                     }
-                    if n_shared_experts > 0 {
-                        let shexp_inter = n_shared_experts * e_inter;
+                }
+
+                // Shared expert last, per row — same position in each row's
+                // accumulation order as before (after that row's routed
+                // experts). Rows accumulate into disjoint `ffn_accum` slices,
+                // so hoisting this out of the routed loop cannot change any
+                // row's sum.
+                if n_shared_experts > 0 {
+                    let shexp_inter = n_shared_experts * e_inter;
+                    for row in 0..t {
                         swiglu_ffn(
                             &self.kernels,
                             &self.weights,
@@ -1642,6 +1776,7 @@ impl DeepSeekGpuInference {
                             &self.layer_names[layer_idx].ffn_up_shexp,
                             &self.layer_names[layer_idx].ffn_down_shexp,
                             shexp_inter,
+                            row,
                             row,
                             1,
                         )?;
@@ -1732,11 +1867,7 @@ impl DeepSeekGpuInference {
     /// `ffn_accum[row] += w * ffn_down[row]`.
     fn scale_add(&mut self, w: f32, row: usize, n: usize) -> BackendResult<()> {
         let off = row * n;
-        let config = LaunchConfig {
-            grid_dim: (n.div_ceil(256) as u32, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        let config = scale_add_config(n);
         crate::launch_kernel!(
             self.stream,
             self.kernels.scale_add_f32,
@@ -1748,18 +1879,57 @@ impl DeepSeekGpuInference {
         )
         .map_err(|e| BackendError::OperationFailed(format!("scale_add: {e}")))
     }
+
+    /// `ffn_accum[row] += w * expert_slots[slot]`.
+    ///
+    /// The streamed MoE path's reduce (see [`Self::expert_slots`]): the
+    /// destination row and the source slot are addressed independently so
+    /// that a row's positions can be summed in ITS OWN selection order
+    /// regardless of the chunk order the fetch happened to produce.
+    fn scale_add_slot(&mut self, w: f32, row: usize, slot: usize, n: usize) -> BackendResult<()> {
+        let dst = row * n;
+        let src = slot * n;
+        let config = scale_add_config(n);
+        crate::launch_kernel!(
+            self.stream,
+            self.kernels.scale_add_f32,
+            config,
+            &mut self.ffn_accum.slice_mut(dst..dst + n),
+            &self.expert_slots.slice(src..src + n),
+            &w,
+            &(n as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("scale_add slot: {e}")))
+    }
+}
+
+/// Launch geometry shared by both `scale_add*` variants, so the two cannot
+/// drift into launching the same kernel with different block sizes.
+fn scale_add_config(n: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (n.div_ceil(256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    }
 }
 
 /// gate/up/silu/mul/down into `ffn_down`, using the `ffn_gate/ffn_up/ffn_act`
 /// scratch buffers (sized for the largest intermediate; kernels launch at the
 /// actual `inter` size).
 ///
-/// `row_offset`/`n_rows` are applied uniformly to every buffer (`h_norm`
-/// through `ffn_down`) since every caller keeps them row-aligned: the batched
+/// `row_offset`/`n_rows` are applied uniformly to `h_norm` and the
+/// gate/up/act scratch since every caller keeps them row-aligned: the batched
 /// dense-FFN call passes `(0, t)` to process all T rows in lockstep, and the
 /// per-row MoE loop passes `(row, 1)` to process exactly one row — `row`'s
 /// own slice of the (still T-wide) `h_norm`, at `row`'s own offset in the
 /// scratch buffers (GLM-5.2 phase 6d, Task 2).
+///
+/// `out_row_offset` addresses the FINAL (down-projection) output separately,
+/// because the streamed MoE path sends each expert's result to a
+/// per-(row, position) slot in a `top_k`-times-wider buffer rather than to
+/// row `row` of `ffn_down` (GLM-5.2 phase 6d, Task 5). Every other caller
+/// passes `out_row_offset == row_offset`, which is exactly the previous
+/// single-offset behaviour.
 ///
 /// Free function taking the individual buffers (rather than `&mut self`) so the
 /// caller can pass a weight name borrowed from `self.layer_names` alongside the
@@ -1779,6 +1949,7 @@ fn swiglu_ffn(
     down_name: &str,
     inter: usize,
     row_offset: usize,
+    out_row_offset: usize,
     n_rows: usize,
 ) -> BackendResult<()> {
     linear_gpu_rows(
@@ -1792,7 +1963,15 @@ fn swiglu_ffn(
         kernels, stream, inter, row_offset, n_rows, ffn_gate, ffn_up, ffn_act,
     )?;
     linear_gpu_rows(
-        kernels, weights, stream, down_name, None, row_offset, row_offset, n_rows, ffn_act,
+        kernels,
+        weights,
+        stream,
+        down_name,
+        None,
+        row_offset,
+        out_row_offset,
+        n_rows,
+        ffn_act,
         ffn_down,
     )?;
     Ok(())

@@ -2890,6 +2890,183 @@ fn gpu_batched_pass_count_matches_loop_body_advances_by_row_count() {
     );
 }
 
+/// Builds the tiny GLM-DSA fixture on the fused GPU path with expert
+/// STREAMING enabled, returning the inference handle and the store whose
+/// `stats()` counts fetches.
+///
+/// `build_gpu_fixture` above deliberately passes no store, so every existing
+/// oracle in this file exercises the resident expert path. The union fetch
+/// only exists on the streamed path, so it needs its own fixture.
+fn build_streamed_gpu_fixture(
+    path: &std::path::Path,
+    budget_bytes: u64,
+) -> (
+    llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference,
+    std::sync::Arc<llama_rs::model::streaming::ExpertStore>,
+) {
+    use llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference;
+    use llama_rs::model::ModelSource;
+    use llama_rs::model::streaming::{CacheMode, StreamingConfig};
+
+    let mut loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
+    loader.set_streaming(StreamingConfig {
+        enabled: true,
+        cache: CacheMode::Lru,
+        budget_bytes: Some(budget_bytes),
+        ..Default::default()
+    });
+    let store = loader
+        .expert_store()
+        .expect("set_streaming(enabled) always constructs a store");
+    let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    model.set_dsa_top_k(None);
+    let gpu =
+        DeepSeekGpuInference::from_model(model, 64, Some(std::sync::Arc::clone(&store)), None)
+            .expect("fused GPU path must build from the streamed fixture");
+    (gpu, store)
+}
+
+/// `hits + misses` is exactly the number of `get_many`-driven expert
+/// accesses (see `StoreStats`), so it is the fetch counter the union is
+/// supposed to move.
+fn store_fetches(store: &llama_rs::model::streaming::ExpertStore) -> u64 {
+    let s = store.stats();
+    s.hits + s.misses
+}
+
+/// The streamed MoE path must (a) fetch each routed expert ONCE per layer
+/// per batch rather than once per row, and (b) still give every row its own
+/// experts scaled by its own gate weights, in its own selection order.
+///
+/// What would have to break for this to fail:
+///   - Dropping the union (fetching per row) makes the fetch-count assert
+///     fail: it would read the per-row total (12) rather than the unioned
+///     count (11).
+///   - Crossing gate weights between rows — the dangerous mutation, e.g.
+///     reducing row 1's slots with `routes[0]`'s weights — changes at least
+///     one row's logits and trips the byte-identity assert.
+///   - Indexing the expert-output slots by anything that collides across
+///     rows or positions (e.g. `position` instead of `row * top_k +
+///     position`) makes one row consume another's expert output and trips
+///     byte-identity.
+///
+/// The asserted fetch counts are also the fixture PRECONDITION, per the
+/// standing rule that a fixture must be shown to have the property the test
+/// needs. This fixture has 4 experts and `top_k = 2`, so a single MoE
+/// layer's two-row union is in [2, 4]: 2 iff the rows route identically, 4
+/// iff they are disjoint, 3 iff they overlap in exactly one expert and
+/// differ in the other. Across three MoE layers, 11 decomposes ONLY as
+/// 3 + 4 + 4 — so asserting 11 proves that at least one MoE layer routes the
+/// two rows to overlapping-but-not-identical expert sets, which is the only
+/// shape in which dedup is exercised at all. A total of 6 (all layers
+/// identical) or 12 (all layers disjoint) would leave dedup untested.
+///
+/// Arrival order is exercised even though this fixture cannot be made to
+/// split a union across `chunk_union_by_budget` chunks. It cannot because
+/// `validate_budget` rejects any budget below `top_k * largest_expert * 2`
+/// at build time, and that floor already buys headroom for 4 experts —
+/// which is the entire expert count here, so one chunk always suffices. It
+/// does not matter, because experts are applied in UNION order regardless of
+/// chunking, and union order is NOT any row's selection order: row 1's
+/// carried-over expert is applied before its newly-introduced one whichever
+/// order row 1 selected them in. A reduce that followed arrival order rather
+/// than the indexed slots would therefore already be caught here. The budget
+/// used is the exact floor, the tightest legal setting and so the one under
+/// the most eviction pressure.
+#[test]
+fn gpu_streamed_t2_unions_the_fetch_and_keeps_per_row_gate_weights() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    const PREFIX: &[u32] = &[3, 4];
+    const PAIR: [u32; 2] = [5, 6];
+    // 3 MoE layers x top_k 2. The fixture declares `block_count = 5` but the
+    // last block is the MTP `nextn` head, so the main model runs 4 blocks, of
+    // which `leading_dense_block_count = 1` is dense.
+    const MOE_LAYERS: u64 = 3;
+    const TOP_K: u64 = 2;
+    const PER_ROW_FETCHES: u64 = MOE_LAYERS * TOP_K;
+    /// Distinct experts fetched across all MoE layers once the two rows'
+    /// selections are unioned. See the doc comment for why 11 pins the
+    /// fixture's routing shape exactly.
+    const UNION_FETCHES: u64 = 11;
+
+    // `top_k (2) * largest expert (3 tensors x 32 hidden x 16 inter x 4
+    // bytes = 6144) * 2`. If the fixture's shape ever drifts, `build_model`
+    // rejects this budget with the exact required figure in the message.
+    const BUDGET: u64 = 2 * 6144 * 2;
+
+    let (mut sequential, seq_store) = build_streamed_gpu_fixture(&path, BUDGET);
+    for &t in PREFIX {
+        sequential.prefill_token(t).expect("prefill must succeed");
+    }
+    let seq_before = store_fetches(&seq_store);
+    let seq_logits_0 = sequential
+        .forward(PAIR[0])
+        .expect("first sequential streamed forward must succeed");
+    let seq_logits_1 = sequential
+        .forward(PAIR[1])
+        .expect("second sequential streamed forward must succeed");
+    let seq_fetches = store_fetches(&seq_store) - seq_before;
+
+    let (mut batched, bat_store) = build_streamed_gpu_fixture(&path, BUDGET);
+    for &t in PREFIX {
+        batched.prefill_token(t).expect("prefill must succeed");
+    }
+    let bat_before = store_fetches(&bat_store);
+    let rows = batched
+        .process_tokens(
+            &PAIR,
+            RowMask {
+                logits: RowSelect::All,
+                hidden: RowSelect::None,
+            },
+        )
+        .expect("batched T=2 streamed call must succeed");
+    let union_fetches = store_fetches(&bat_store) - bat_before;
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].logits.as_ref().expect("row 0 logits"),
+        &seq_logits_0,
+        "row 0 of a T=2 streamed batched call must be \
+             byte-identical to the first sequential streamed forward"
+    );
+    assert_eq!(
+        rows[1].logits.as_ref().expect("row 1 logits"),
+        &seq_logits_1,
+        "row 1 of a T=2 streamed batched call must be \
+             byte-identical to the second sequential streamed forward; a \
+             mismatch here means the union changed the math — most likely \
+             row 1 was reduced with row 0's gate weights, or the two rows \
+             collided in the expert-output slots"
+    );
+
+    assert_eq!(
+        seq_fetches,
+        2 * PER_ROW_FETCHES,
+        "precondition — two sequential single-row \
+             forwards must each fetch top_k experts at each of the three MoE \
+             layers, with no dedup available across separate calls"
+    );
+    assert_eq!(
+        union_fetches, UNION_FETCHES,
+        "the T=2 union must fetch {UNION_FETCHES} \
+             experts, not {seq_fetches}. That exact count also pins the \
+             fixture precondition this oracle needs — see the doc comment: \
+             a per-layer union of two rows of top_k 2 is in [2, 4], so 11 \
+             across three MoE layers decomposes only as 3+4+4, which means \
+             one layer routes the two rows to overlapping-but-different \
+             expert sets. {seq_fetches} would mean the union was dropped"
+    );
+    assert!(
+        union_fetches < seq_fetches,
+        "the whole point of the union is fetching less"
+    );
+}
+
 // ============================================================================
 // Real GLM-5.2 Q8_0 on a CUDA host (streamed GPU). ~747 GB / 17 shards; gated on
 // every shard being present so this file stays green elsewhere.
