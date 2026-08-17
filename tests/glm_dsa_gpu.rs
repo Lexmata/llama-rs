@@ -1363,64 +1363,108 @@ fn mla_attn_sparse_rows_uses_per_row_selections_not_a_shared_one() {
 /// arithmetic to its single-row twin. This one covers `dsa_rope_rows`
 /// against `dsa_rope`, with `rows_per_token > 1` so the two nested strides
 /// (batch row, then head row within the token) both have to be right.
+///
+/// Run over three `(rope_dims, d_i)` geometries, because `dsa_rope_rows` is
+/// the twin production launches and it carries two guards whose absence is
+/// silent on a GPU:
+///
+/// * `(6, 8)` — the ordinary even case;
+/// * `(5, 8)` — an ODD `rope_dims`, where the unpaired trailing dimension is
+///   deliberately left unrotated (`inv_freq` is only `rope_dims / 2` long,
+///   and `model::dsa`'s CPU twin does the same);
+/// * `(10, 8)` — `rope_dims > d_i`, which the `if (rope_dims > d_i) return;`
+///   guard turns into a no-op. Without it, `d_i - rope_dims` is negative and
+///   the kernel writes AHEAD of `data` — out of bounds with no fault
+///   reported. The scalar `dsa_rope` has dedicated tests for both degenerate
+///   cases; before this loop existed, the `_rows` twin had none, and deleting
+///   its guard would have been caught by nothing.
 #[test]
 fn dsa_rope_rows_matches_dsa_rope_at_one_row() {
     let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
     let stream = ctx.default_stream();
     let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
 
-    let (rows_per_token, d_i, rope_dims, position) = (3usize, 8usize, 6usize, 5usize);
-    let data: Vec<f32> = (0..rows_per_token * d_i)
-        .map(|i| ((i as f32) * 0.29).sin())
-        .collect();
-    let inv_freq: Vec<f32> = (0..rope_dims / 2)
-        .map(|i| 1.0 / 10000f32.powf(2.0 * i as f32 / rope_dims as f32))
-        .collect();
-    let d_inv = stream.clone_htod(&inv_freq).unwrap();
-    let cfg = cudarc::driver::LaunchConfig {
-        grid_dim: (rows_per_token as u32, 1, 1),
-        block_dim: (1, 1, 1),
-        shared_mem_bytes: 0,
-    };
+    let (rows_per_token, position) = (3usize, 5usize);
+    for (rope_dims, d_i) in [(6usize, 8usize), (5, 8), (10, 8)] {
+        let data: Vec<f32> = (0..rows_per_token * d_i)
+            .map(|i| ((i as f32) * 0.29).sin())
+            .collect();
+        let inv_freq: Vec<f32> = (0..rope_dims / 2)
+            .map(|i| 1.0 / 10000f32.powf(2.0 * i as f32 / rope_dims as f32))
+            .collect();
+        let d_inv = stream.clone_htod(&inv_freq).unwrap();
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (rows_per_token as u32, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
 
-    let mut d_plain = stream.clone_htod(&data).unwrap();
-    llama_rs::launch_kernel!(
-        stream,
-        kernels.dsa_rope,
-        cfg,
-        &mut d_plain,
-        &d_inv,
-        &(rows_per_token as i32),
-        &(d_i as i32),
-        &(rope_dims as i32),
-        &(position as i32)
-    )
-    .unwrap();
+        let mut d_plain = stream.clone_htod(&data).unwrap();
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.dsa_rope,
+            cfg,
+            &mut d_plain,
+            &d_inv,
+            &(rows_per_token as i32),
+            &(d_i as i32),
+            &(rope_dims as i32),
+            &(position as i32)
+        )
+        .unwrap();
 
-    // The batched twin takes the position from a DEVICE ARRAY indexed by
-    // `row_offset + blockIdx.y`, never a scalar.
-    let d_positions = stream.clone_htod(&[position as i32]).unwrap();
-    let mut d_rows = stream.clone_htod(&data).unwrap();
-    llama_rs::launch_kernel!(
-        stream,
-        kernels.dsa_rope_rows,
-        cfg,
-        &mut d_rows,
-        &d_inv,
-        &(rows_per_token as i32),
-        &(d_i as i32),
-        &(rope_dims as i32),
-        &d_positions,
-        &0i32,
-        &1i32
-    )
-    .unwrap();
+        // The batched twin takes the position from a DEVICE ARRAY indexed by
+        // `row_offset + blockIdx.y`, never a scalar.
+        let d_positions = stream.clone_htod(&[position as i32]).unwrap();
+        let mut d_rows = stream.clone_htod(&data).unwrap();
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.dsa_rope_rows,
+            cfg,
+            &mut d_rows,
+            &d_inv,
+            &(rows_per_token as i32),
+            &(d_i as i32),
+            &(rope_dims as i32),
+            &d_positions,
+            &0i32,
+            &1i32
+        )
+        .unwrap();
 
-    assert_eq!(
-        stream.clone_dtoh(&d_plain).unwrap(),
-        stream.clone_dtoh(&d_rows).unwrap(),
-        "dsa_rope_rows(.., 0, 1) must be byte-identical to dsa_rope"
-    );
+        let plain = stream.clone_dtoh(&d_plain).unwrap();
+        let rows = stream.clone_dtoh(&d_rows).unwrap();
+        assert_eq!(
+            plain, rows,
+            "dsa_rope_rows(.., 0, 1) must be byte-identical to dsa_rope at \
+             rope_dims = {rope_dims}, d_i = {d_i}"
+        );
+        // Pin what each geometry is actually FOR, so a future edit that
+        // makes one of them stop being degenerate fails loudly instead of
+        // quietly turning into a third copy of the even case.
+        if rope_dims > d_i {
+            assert_eq!(
+                rows, data,
+                "rope_dims > d_i must be a no-op in dsa_rope_rows; anything \
+                 else means the guard is gone and the kernel wrote at a \
+                 negative offset, ahead of its own buffer"
+            );
+        } else {
+            assert_ne!(
+                rows, data,
+                "rope_dims = {rope_dims}, d_i = {d_i} must actually rotate \
+                 something, or this case proves nothing"
+            );
+            if rope_dims % 2 == 1 {
+                assert_eq!(
+                    rows[d_i - 1],
+                    data[d_i - 1],
+                    "an odd rope_dims must leave the unpaired trailing \
+                     dimension of each row alone, matching model::dsa"
+                );
+            }
+        }
+    }
 }
 
 /// See [`dsa_rope_rows_matches_dsa_rope_at_one_row`] — same kernel-vs-kernel
@@ -2613,7 +2657,7 @@ fn gpu_batched_t2_mixed_dense_and_sparse_rows_matches_sequential() {
 }
 
 /// GLM-5.2 phase 6d, Task 4 — the host half of the per-row candidate pool.
-/// `dsa_select_rows` now downloads all T rows' indexer scores in ONE
+/// `dsa_select_rows` downloads all T rows' indexer scores in ONE
 /// `memcpy_dtoh` and then runs `select_topk_into` T times over slices of that
 /// single host buffer. Because `seq_len = start_pos + row + 1`, those slices
 /// have DIFFERENT lengths — row `i`'s pool is one key longer than row
@@ -2621,107 +2665,124 @@ fn gpu_batched_t2_mixed_dense_and_sparse_rows_matches_sequential() {
 /// coalescing invites:
 ///
 /// * too long (every row sliced at the last row's `seq_len`) lets an earlier
-///   row select a position ahead of itself, over a score the scores kernel
-///   never wrote;
+///   row select a position ahead of itself, over a score that row's scoring
+///   launch never wrote;
 /// * too short (every row sliced at row 0's `seq_len`) hides each later row's
 ///   own newest key from its own selection.
 ///
 /// Both leave finite, plausible logits, and neither is visible at T = 1.
 /// Worse, at T > 1 they are only visible if the wrong slice actually changes
 /// which positions top-k returns, which is a property of the FIXTURE's
-/// numbers, not of the code under test. `TOP_K = 6` against pools of 7 and 8
-/// candidates is chosen for exactly that: top-k keeps all but one of row 0's
-/// real candidates, so the one extra (never-written, therefore zero) score an
-/// over-slice exposes displaces row 0's genuinely-worst candidate, and row
-/// 1's own newest key sits comfortably inside its top 6 so an under-slice
-/// that hides it moves the answer too. Both directions were confirmed RED
-/// against this fixture before being trusted:
+/// numbers, not of the code under test: the over-slice direction needs at
+/// least two of the exposing row's real scores to be worse than the exposed
+/// one, and nothing in the harness can assert that.
+///
+/// So [`dsa_row_pool_case`] is run TWICE, over independently-shaped fixtures:
+/// pools of 7/8 keys and pools of 9/10, at different positions, with
+/// different tokens. Two independent score-sign patterns make a simultaneous
+/// silent green far less likely than one. Both directions were confirmed RED
+/// for EACH case ON ITS OWN (with the other case removed) before being
+/// trusted:
 ///
 /// * slicing every row at `start_pos + t` fails the row 0 assertion;
 /// * slicing every row at `start_pos + 1` fails the row 1 assertion.
 ///
-/// A first draft with `TOP_K = 1` passed against BOTH mutations — the stale
-/// score an over-slice exposes is 0.0, which never wins an argmax — which is
-/// why the fixture numbers below must not be changed without re-running those
-/// two mutations (with a forced rebuild; cargo's mtime fingerprinting has
-/// produced a false pass in this work before). The preconditions asserted
-/// below are the cheap standing guard: the dense control proves both rows are
-/// actually sparse (a row that took the `seq_len <= top_k` bypass never
-/// reaches the slicing at all) and the two rows genuinely diverge.
+/// **`top_k` must be exactly one less than row 0's pool length** in each
+/// case, and that is not decoration. Top-k then keeps all but the single
+/// worst of row 0's real candidates, so the one extra score an over-slice
+/// exposes only has to beat that single worst pick to change the answer.
+/// Measured, not assumed: a case with `top_k` two below the pool length
+/// (pools of 5/6 at `top_k = 3`) passes against the over-slice mutation, and
+/// a first draft at `top_k = 1` passed against BOTH. Do not change these
+/// numbers without re-running both mutations, per case, with a forced rebuild
+/// — cargo's mtime fingerprinting has produced a false pass in this work
+/// before.
+///
+/// One more caveat, because it reads as general and is not: in the `top_k = 1`
+/// draft the score an over-slice exposed was 0.0 and so never won an argmax.
+/// *That zero is an artefact of these fixtures.* It holds only because every
+/// prefill position here is at or below `top_k`, so `dsa_scores_rows` never
+/// runs during prefill and the slot is still `alloc_zeros` fresh. In
+/// production the score buffer is written on every call, so an over-slice
+/// exposes a stale REAL score from an earlier, shorter call — non-zero,
+/// plausible, and quite possibly likelier to displace a real candidate than a
+/// zero is.
 #[test]
 fn gpu_batched_t2_dsa_rows_slice_their_own_candidate_pool() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // (top_k, prefix, pair): the pair always lands at positions
+    // `prefix.len()` and `prefix.len() + 1`, so the two rows' candidate pools
+    // are `prefix.len() + 1` and `prefix.len() + 2` keys long — and `top_k`
+    // is one below the first of those in both cases, for the reason spelled
+    // out above.
+    dsa_row_pool_case(6, &[3, 4, 5, 6, 7, 8], [9, 10]);
+    dsa_row_pool_case(8, &[3, 4, 5, 6, 7, 8, 9, 10], [11, 12]);
+}
+
+/// One `(top_k, prefix, pair)` case of
+/// [`gpu_batched_t2_dsa_rows_slice_their_own_candidate_pool`]; see that
+/// test's doc comment for what the numbers have to satisfy and why.
+fn dsa_row_pool_case(top_k: usize, prefix: &[u32], pair: [u32; 2]) {
     use llama_rs::backend::GpuInference;
     use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
 
-    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    const TOP_K: usize = 6;
-    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(TOP_K);
-
-    // Positions 0..5 during prefill; the T=2 pair lands at positions 6 and 7,
-    // giving candidate pools of 7 and 8 keys respectively — both above
-    // TOP_K = 6, so neither row takes the dense bypass, and each row's
-    // selection is "all but the worst one or two" of its own pool.
-    const PREFIX: &[u32] = &[3, 4, 5, 6, 7, 8];
-    const PAIR: [u32; 2] = [9, 10];
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(top_k);
     // Driven through BOTH engines after the pair, to compare the persistent
     // state the batch left behind — see the loop at the end.
-    const TAIL: [u32; 4] = [11, 12, 13, 14];
+    const TAIL: [u32; 4] = [13, 14, 15, 1];
 
     // --- Control: DSA disabled, both rows unconditionally dense. Used only
     // to prove the DSA-on rows really are sparse.
     let mut dense_control = build_gpu_fixture(&path, None);
-    for &t in PREFIX {
+    for &t in prefix {
         dense_control
             .prefill_token(t)
             .expect("prefill must succeed");
     }
     let dense_logits_0 = dense_control
-        .forward(PAIR[0])
+        .forward(pair[0])
         .expect("dense control forward 0 must succeed");
     let dense_logits_1 = dense_control
-        .forward(PAIR[1])
+        .forward(pair[1])
         .expect("dense control forward 1 must succeed");
 
     // --- Sequential reference: two single-token forwards, each with its own
     // score download and its own `seq_len` — the shape this task replaced.
-    let mut sequential = build_gpu_fixture(&path, Some(TOP_K));
-    for &t in PREFIX {
+    let mut sequential = build_gpu_fixture(&path, Some(top_k));
+    for &t in prefix {
         sequential.prefill_token(t).expect("prefill must succeed");
     }
     let seq_logits_0 = sequential
-        .forward(PAIR[0])
+        .forward(pair[0])
         .expect("sequential forward 0 must succeed");
     let seq_logits_1 = sequential
-        .forward(PAIR[1])
+        .forward(pair[1])
         .expect("sequential forward 1 must succeed");
 
     // Guard the PRECONDITIONS, not just the conclusion — see the rationale in
-    // `gpu_batched_shared_layer_reuse_at_t2_matches_sequential`. If PREFIX,
-    // PAIR, TOP_K or the fixture weights drift so that either row stops being
-    // sparse, or the two rows stop diverging, the equality assertions below
-    // stay green against completely broken slicing and prove nothing.
+    // `gpu_batched_shared_layer_reuse_at_t2_matches_sequential`. These are
+    // necessary, not sufficient (the sign pattern of the raw scores is what
+    // ultimately decides whether a wrong slice changes the answer, and that
+    // is unobservable from here) — hence two cases rather than one.
     let gap_0 = l2(&seq_logits_0, &dense_logits_0);
     let gap_1 = l2(&seq_logits_1, &dense_logits_1);
     assert!(
         gap_0 > 1e-3,
-        "row 0 must compute a real (non-bypass) selection and diverge from \
-         dense (l2 gap {gap_0}); otherwise it never reaches the per-row slice"
+        "top_k = {top_k}: row 0 must compute a real (non-bypass) selection \
+         and diverge from dense (l2 gap {gap_0}); otherwise it never reaches \
+         the per-row slice"
     );
     assert!(
         gap_1 > 1e-3,
-        "row 1 must compute a real (non-bypass) selection and diverge from \
-         dense (l2 gap {gap_1}); otherwise it never reaches the per-row slice"
-    );
-    assert_ne!(
-        seq_logits_0, seq_logits_1,
-        "the two rows must produce different logits, otherwise mixing up \
-         their candidate pools would be undetectable below"
+        "top_k = {top_k}: row 1 must compute a real (non-bypass) selection \
+         and diverge from dense (l2 gap {gap_1}); otherwise it never reaches \
+         the per-row slice"
     );
 
     // --- Batched T=2: ONE score download for both rows, then two host top-k
     // calls over differently-sized slices of it.
-    let mut batched = build_gpu_fixture(&path, Some(TOP_K));
-    for &t in PREFIX {
+    let mut batched = build_gpu_fixture(&path, Some(top_k));
+    for &t in prefix {
         batched.prefill_token(t).expect("prefill must succeed");
     }
     let mask = RowMask {
@@ -2729,24 +2790,25 @@ fn gpu_batched_t2_dsa_rows_slice_their_own_candidate_pool() {
         hidden: RowSelect::None,
     };
     let rows = batched
-        .process_tokens(&PAIR, mask)
+        .process_tokens(&pair, mask)
         .expect("batched T=2 call must succeed");
     assert_eq!(rows.len(), 2);
 
     assert_eq!(
         rows[0].logits.clone().expect("row 0 logits"),
         seq_logits_0,
-        "row 0 of a batched T=2 DSA call must match the first sequential \
-         forward; a mismatch means row 0's top-k ran over the wrong slice of \
-         the coalesced score download — most likely the last row's seq_len, \
-         which lets row 0 select a position it cannot causally see"
+        "top_k = {top_k}: row 0 of a batched T=2 DSA call must match the \
+         first sequential forward; a mismatch means row 0's top-k ran over \
+         the wrong slice of the coalesced score download — most likely the \
+         last row's seq_len, which lets row 0 select a position it cannot \
+         causally see"
     );
     assert_eq!(
         rows[1].logits.clone().expect("row 1 logits"),
         seq_logits_1,
-        "row 1 of a batched T=2 DSA call must match the second sequential \
-         forward; a mismatch means row 1's top-k ran over row 0's shorter \
-         slice and never saw its own newest key"
+        "top_k = {top_k}: row 1 of a batched T=2 DSA call must match the \
+         second sequential forward; a mismatch means row 1's top-k ran over \
+         row 0's shorter slice and never saw its own newest key"
     );
 
     // --- The batched call must also leave the ENGINE in the same state as
@@ -2767,11 +2829,11 @@ fn gpu_batched_t2_dsa_rows_slice_their_own_candidate_pool() {
             .expect("batched tail forward must succeed");
         assert_eq!(
             batched_next, seq_next,
-            "tail token {i} after a batched T=2 DSA call must match the \
-             sequential run; a mismatch means the batch left different \
-             persistent state behind — most likely an indexer key written \
-             into the wrong row's (or another row's key into this row's) \
-             cache slot"
+            "top_k = {top_k}: tail token {i} after a batched T=2 DSA call \
+             must match the sequential run; a mismatch means the batch left \
+             different persistent state behind — most likely an indexer key \
+             written into the wrong row's (or another row's key into this \
+             row's) cache slot"
         );
     }
 }

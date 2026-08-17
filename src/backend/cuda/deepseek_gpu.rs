@@ -752,8 +752,9 @@ impl DeepSeekGpuInference {
         }
     }
 
-    /// Compute this layer's DSA selection for ALL `t` rows of the batch at
-    /// once, writing each row's indexer key into the layer's key cache and
+    /// Compute this layer's DSA selection for ALL `T = carried_selection.len()`
+    /// rows of the batch at once (the slice IS the row count — see the top of
+    /// the body), writing each row's indexer key into the layer's key cache and
     /// its selected positions (device-side, ascending) into that row's slice
     /// of `dsa.sel`, and recording how many positions that is in
     /// `carried_selection[row]` — or `None` when selection covers every
@@ -812,21 +813,20 @@ impl DeepSeekGpuInference {
         &mut self,
         layer_idx: usize,
         start_pos: usize,
-        t: usize,
         carried_selection: &mut [Option<usize>],
     ) -> BackendResult<()> {
+        // The row count is DERIVED from the output slice rather than passed
+        // alongside it: two sources of truth for `t` would panic on a short
+        // slice and silently leave rows unwritten on a long one, and every
+        // launch below is sized from it.
+        let t = carried_selection.len();
         let max_seq = self.max_seq;
-        let clear = |carried: &mut [Option<usize>]| {
-            for c in carried[..t].iter_mut() {
-                *c = None;
-            }
-        };
         let Some(dsa) = self.dsa.as_mut() else {
-            clear(carried_selection);
+            carried_selection.fill(None);
             return Ok(());
         };
         let Some(key_cache) = dsa.key_caches[layer_idx].as_mut() else {
-            clear(carried_selection);
+            carried_selection.fill(None);
             return Ok(());
         };
         let (h_i, d_i, rope_dims, top_k) = (dsa.h_i, dsa.d_i, dsa.rope_dims, dsa.top_k);
@@ -898,7 +898,7 @@ impl DeepSeekGpuInference {
         // increase with `row`, so the LAST row having a pool no bigger than
         // `top_k` means every row does and there is nothing left to score.
         if start_pos + t <= top_k {
-            clear(carried_selection);
+            carried_selection.fill(None);
             return Ok(());
         }
 
@@ -986,7 +986,7 @@ impl DeepSeekGpuInference {
             .map_err(|e| BackendError::OperationFailed(format!("dsa score dl: {e}")))?;
 
         // --- host top-k per row, over that row's OWN candidate pool ---
-        for (row, carried) in carried_selection[..t].iter_mut().enumerate() {
+        for (row, carried) in carried_selection.iter_mut().enumerate() {
             // `seq_len` grows by one per row. Using a shared length here —
             // the last row's, say — is the silent-corruption bug this whole
             // function is shaped to avoid: earlier rows would be handed
@@ -1300,16 +1300,16 @@ impl DeepSeekGpuInference {
             // host bookkeeping and stay a per-row loop.
             match self.dsa_layer_role(layer_idx) {
                 DsaLayerRole::Computes => {
-                    self.dsa_select_rows(layer_idx, start_pos, t, &mut carried_selection)?;
+                    self.dsa_select_rows(layer_idx, start_pos, &mut carried_selection)?;
                 }
-                DsaLayerRole::ClearsCarried => carried_selection[..t].fill(None),
+                DsaLayerRole::ClearsCarried => carried_selection.fill(None),
                 DsaLayerRole::ReusesCarried => {
                     // Leaves `carried_selection` exactly as it stands; the
                     // only work is telling the diagnostics counter apart from
                     // a dense layer, which the logits cannot.
                     #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
                     {
-                        for carried in carried_selection[..t].iter() {
+                        for carried in carried_selection.iter() {
                             if carried.is_some() {
                                 crate::model::DSA_SELECTION_REUSE_COUNT
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
