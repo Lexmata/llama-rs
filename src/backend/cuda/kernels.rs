@@ -2000,6 +2000,108 @@ __global__ void dsa_scores(
     scores[s] = acc;
 }
 
+// ============================================================================
+// Row-batched DSA indexer (GLM-5.2 phase 6d, Task 4)
+// ============================================================================
+//
+// Same contract as the row-batched MLA section further down: one launch covers
+// `n_rows` rows of the T-wide indexer scratch (row `i` at offset
+// `i * <stride>`, row-major by row), `blockIdx.y` selects the row, and the
+// absolute causal position of row `i` comes from `positions[row_offset + i]` —
+// a DEVICE ARRAY, never a scalar base plus row. That matters more here than
+// anywhere else in the forward: the indexer's candidate pool is
+// `positions[r] + 1` keys long, so it is one key LONGER for every successive
+// row of the batch. A shared bound would let an earlier row score (and then
+// select) keys belonging to positions it cannot causally see, which stays
+// finite and plausible in the logits.
+//
+// Both kernels are REQUIRED to be byte-identical to their single-row twins
+// (`dsa_rope`/`dsa_scores`) at `n_rows == 1, row_offset == 0`, enforced by
+// `dsa_rope_rows_matches_dsa_rope_at_one_row` and
+// `dsa_scores_rows_matches_dsa_scores_at_one_row` in tests/glm_dsa_gpu.rs.
+
+// Row-batched twin of `dsa_rope`. `data` holds `rows_per_token` consecutive
+// `d_i`-wide rows per batch row (1 for the indexer key, `h_i` for the indexer
+// query rows), so batch row `r` starts at `r * rows_per_token * d_i`.
+__global__ void dsa_rope_rows(
+    float* data,
+    const float* inv_freq,
+    int rows_per_token,
+    int d_i,
+    int rope_dims,
+    const int* positions,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int r = blockIdx.x;
+    if (r >= rows_per_token || threadIdx.x != 0) return;
+    if (rope_dims <= 0) return;
+    // Same belt-and-braces guard as `dsa_rope`: `rope_dims > d_i` would make
+    // the offset below negative and write *ahead* of `data`.
+    if (rope_dims > d_i) return;
+    int actual_row = row_offset + row;
+    int half = rope_dims / 2;
+    float* rowp = data
+        + (size_t)actual_row * rows_per_token * d_i
+        + (size_t)r * d_i
+        + (d_i - rope_dims);
+    float pos = (float)positions[actual_row];
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta);
+        float s = sinf(theta);
+        float x0 = rowp[2 * i];
+        float x1 = rowp[2 * i + 1];
+        rowp[2 * i]     = x0 * c - x1 * s;
+        rowp[2 * i + 1] = x0 * s + x1 * c;
+    }
+}
+
+// Row-batched twin of `dsa_scores`. `q` is [n_rows_total, h_i, d_i], `w` is
+// [n_rows_total, h_i] and `scores` is [n_rows_total, max_seq]; `keys` is the
+// single shared MQA indexer key cache, exactly as in the scalar kernel.
+//
+// The scalar kernel takes `kv_len` as an argument; here each row derives its
+// own from `positions[actual_row] + 1` (the causal window IS the candidate
+// pool) rather than taking a per-row array the host would have to upload.
+// Entries of `scores` past a row's own `kv_len` are left untouched — the host
+// slices each row's scores to that row's `kv_len` before running top-k, and
+// reading further would hand an earlier row positions it cannot see.
+__global__ void dsa_scores_rows(
+    const float* q,
+    const float* keys,
+    const float* w,
+    float* scores,
+    const int* positions,
+    int h_i,
+    int d_i,
+    int max_seq,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int actual_row = row_offset + row;
+    int kv_len = positions[actual_row] + 1;
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= kv_len) return;
+    const float* qr = q + (size_t)actual_row * h_i * d_i;
+    const float* wr = w + (size_t)actual_row * h_i;
+    const float* k = keys + (size_t)s * d_i;
+    float acc = 0.0f;
+    for (int j = 0; j < h_i; j++) {
+        const float* qj = qr + (size_t)j * d_i;
+        float dot = 0.0f;
+        for (int d = 0; d < d_i; d++) {
+            dot += qj[d] * k[d];
+        }
+        acc += wr[j] * fmaxf(dot, 0.0f);
+    }
+    scores[(size_t)actual_row * max_seq + s] = acc;
+}
+
 // mla_attn restricted to the `sel_len` key positions listed in `sel`
 // (ascending, as produced by model::dsa::select_topk). With `sel` covering
 // every causal position this is bit-identical to mla_attn.
@@ -2847,6 +2949,9 @@ pub struct CudaKernels {
     pub mla_attn: CudaFunction,
     pub dsa_rope: CudaFunction,
     pub dsa_scores: CudaFunction,
+    // GLM-5.2 phase 6d, Task 4: row-batched DSA indexer.
+    pub dsa_rope_rows: CudaFunction,
+    pub dsa_scores_rows: CudaFunction,
     pub mla_attn_sparse: CudaFunction,
     // GLM-5.2 phase 6d, Task 3: row-batched MLA attention.
     pub mla_rope_write_rows: CudaFunction,
@@ -2961,6 +3066,8 @@ impl CudaKernels {
             mla_attn: load("mla_attn")?,
             dsa_rope: load("dsa_rope")?,
             dsa_scores: load("dsa_scores")?,
+            dsa_rope_rows: load("dsa_rope_rows")?,
+            dsa_scores_rows: load("dsa_scores_rows")?,
             mla_attn_sparse: load("mla_attn_sparse")?,
             mla_rope_write_rows: load("mla_rope_write_rows")?,
             mla_attn_rows: load("mla_attn_rows")?,

@@ -1357,6 +1357,386 @@ fn mla_attn_sparse_rows_uses_per_row_selections_not_a_shared_one() {
     );
 }
 
+/// GLM-5.2 phase 6d, Task 4 — see
+/// [`rms_norm_fused_rows_matches_rms_norm_fused_at_one_row`] for why a
+/// kernel-vs-kernel check is the only thing that can pin a `_rows` kernel's
+/// arithmetic to its single-row twin. This one covers `dsa_rope_rows`
+/// against `dsa_rope`, with `rows_per_token > 1` so the two nested strides
+/// (batch row, then head row within the token) both have to be right.
+#[test]
+fn dsa_rope_rows_matches_dsa_rope_at_one_row() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (rows_per_token, d_i, rope_dims, position) = (3usize, 8usize, 6usize, 5usize);
+    let data: Vec<f32> = (0..rows_per_token * d_i)
+        .map(|i| ((i as f32) * 0.29).sin())
+        .collect();
+    let inv_freq: Vec<f32> = (0..rope_dims / 2)
+        .map(|i| 1.0 / 10000f32.powf(2.0 * i as f32 / rope_dims as f32))
+        .collect();
+    let d_inv = stream.clone_htod(&inv_freq).unwrap();
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (rows_per_token as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+
+    let mut d_plain = stream.clone_htod(&data).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_rope,
+        cfg,
+        &mut d_plain,
+        &d_inv,
+        &(rows_per_token as i32),
+        &(d_i as i32),
+        &(rope_dims as i32),
+        &(position as i32)
+    )
+    .unwrap();
+
+    // The batched twin takes the position from a DEVICE ARRAY indexed by
+    // `row_offset + blockIdx.y`, never a scalar.
+    let d_positions = stream.clone_htod(&[position as i32]).unwrap();
+    let mut d_rows = stream.clone_htod(&data).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_rope_rows,
+        cfg,
+        &mut d_rows,
+        &d_inv,
+        &(rows_per_token as i32),
+        &(d_i as i32),
+        &(rope_dims as i32),
+        &d_positions,
+        &0i32,
+        &1i32
+    )
+    .unwrap();
+
+    assert_eq!(
+        stream.clone_dtoh(&d_plain).unwrap(),
+        stream.clone_dtoh(&d_rows).unwrap(),
+        "dsa_rope_rows(.., 0, 1) must be byte-identical to dsa_rope"
+    );
+}
+
+/// See [`dsa_rope_rows_matches_dsa_rope_at_one_row`] — same kernel-vs-kernel
+/// check, for `dsa_scores_rows` against `dsa_scores`. The whole `max_seq`-wide
+/// score row is compared, not just the live prefix: both buffers start zeroed,
+/// so a batched kernel that wrote past its row's own `kv_len` would show up
+/// here rather than being masked by the host slice.
+#[test]
+fn dsa_scores_rows_matches_dsa_scores_at_one_row() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (h_i, d_i, max_seq, position) = (4usize, 8usize, 48usize, 20usize);
+    let kv_len = position + 1;
+    let q: Vec<f32> = (0..h_i * d_i).map(|i| ((i as f32) * 0.37).sin()).collect();
+    let keys: Vec<f32> = (0..max_seq * d_i)
+        .map(|i| ((i as f32) * 0.11).cos())
+        .collect();
+    // Mixed-sign gates so the ReLU and the gate sign both matter.
+    let w: Vec<f32> = (0..h_i)
+        .map(|j| if j % 2 == 0 { 1.5 } else { -0.75 })
+        .collect();
+
+    let d_q = stream.clone_htod(&q).unwrap();
+    let d_keys = stream.clone_htod(&keys).unwrap();
+    let d_w = stream.clone_htod(&w).unwrap();
+
+    let mut d_plain = stream.alloc_zeros::<f32>(max_seq).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_scores,
+        cudarc::driver::LaunchConfig::for_num_elems(kv_len as u32),
+        &d_q,
+        &d_keys,
+        &d_w,
+        &mut d_plain,
+        &(kv_len as i32),
+        &(h_i as i32),
+        &(d_i as i32)
+    )
+    .unwrap();
+
+    let d_positions = stream.clone_htod(&[position as i32]).unwrap();
+    let mut d_rows = stream.alloc_zeros::<f32>(max_seq).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_scores_rows,
+        cudarc::driver::LaunchConfig {
+            grid_dim: (kv_len.div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        &d_q,
+        &d_keys,
+        &d_w,
+        &mut d_rows,
+        &d_positions,
+        &(h_i as i32),
+        &(d_i as i32),
+        &(max_seq as i32),
+        &0i32,
+        &1i32
+    )
+    .unwrap();
+
+    assert_eq!(
+        stream.clone_dtoh(&d_plain).unwrap(),
+        stream.clone_dtoh(&d_rows).unwrap(),
+        "dsa_scores_rows(.., 0, 1) must be byte-identical to dsa_scores"
+    );
+}
+
+/// GLM-5.2 phase 6d, Task 4 — the failure mode the task brief names: in the
+/// indexer, EVERY row of a batch has a different candidate-pool length
+/// (`seq_len = position + 1`, and `position = start_pos + row`), so row `i`'s
+/// pool is exactly one key longer than row `i-1`'s. A batched scorer that
+/// used a shared `kv_len` (the last row's, say) would score keys an earlier
+/// row cannot causally see and hand them to top-k; one that indexed
+/// `q`/`w`/`scores`/`positions` by `blockIdx.y` instead of
+/// `row_offset + blockIdx.y` would score row 1 with row 0's query. Both are
+/// finite, plausible and silent.
+///
+/// Two rows at ADJACENT positions (7 and 8 — the MTP shape this refactor
+/// exists for, and the tightest case: a one-key difference in pool length).
+/// The reference for each row is the plain single-row `dsa_rope`/`dsa_scores`
+/// launched with THAT row's own data and `kv_len` — the per-row loop
+/// `dsa_select` ran before Task 4 batched it. Every buffer starts zeroed, so
+/// "row 0 scored one key too many" shows up as a nonzero where the reference
+/// has a zero, with no dependence on stale memory.
+///
+/// The `row_offset = 1, n_rows = 1` launches at the end are the complementary
+/// half: a `[row]`-instead-of-`[row_offset + row]` bug is invisible at offset
+/// 0 and only bites when a launch starts partway into the batch.
+#[test]
+fn dsa_rope_rows_and_dsa_scores_rows_use_per_row_pools_not_a_shared_one() {
+    let ctx = cudarc::driver::CudaContext::new(0).expect("CUDA device required");
+    let stream = ctx.default_stream();
+    let kernels = CudaKernels::new(Arc::clone(&ctx)).unwrap();
+
+    let (h_i, d_i, rope_dims, max_seq) = (3usize, 8usize, 6usize, 48usize);
+    const POSITIONS: [usize; 2] = [7, 8];
+    let n_rows = POSITIONS.len();
+
+    let q: Vec<f32> = (0..n_rows * h_i * d_i)
+        .map(|i| ((i as f32) * 0.23).sin())
+        .collect();
+    let w: Vec<f32> = (0..n_rows * h_i)
+        .map(|i| if i % 2 == 0 { 1.25 } else { -0.6 })
+        .collect();
+    let keys: Vec<f32> = (0..max_seq * d_i)
+        .map(|i| ((i as f32) * 0.09).cos())
+        .collect();
+    let inv_freq: Vec<f32> = (0..rope_dims / 2)
+        .map(|i| 1.0 / 10000f32.powf(2.0 * i as f32 / rope_dims as f32))
+        .collect();
+
+    let d_keys = stream.clone_htod(&keys).unwrap();
+    let d_w = stream.clone_htod(&w).unwrap();
+    let d_inv = stream.clone_htod(&inv_freq).unwrap();
+    let d_positions = stream.clone_htod(&POSITIONS.map(|p| p as i32)).unwrap();
+
+    // --- Reference: one scalar launch pair per row, each with that row's own
+    // query slice and its own position/kv_len.
+    let mut ref_roped = vec![0.0f32; n_rows * h_i * d_i];
+    let mut ref_scores = vec![0.0f32; n_rows * max_seq];
+    for (row, &position) in POSITIONS.iter().enumerate() {
+        let qlo = row * h_i * d_i;
+        let mut d_q_row = stream.clone_htod(&q[qlo..qlo + h_i * d_i]).unwrap();
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.dsa_rope,
+            cudarc::driver::LaunchConfig {
+                grid_dim: (h_i as u32, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            &mut d_q_row,
+            &d_inv,
+            &(h_i as i32),
+            &(d_i as i32),
+            &(rope_dims as i32),
+            &(position as i32)
+        )
+        .unwrap();
+        ref_roped[qlo..qlo + h_i * d_i].copy_from_slice(&stream.clone_dtoh(&d_q_row).unwrap());
+
+        let wlo = row * h_i;
+        let d_w_row = stream.clone_htod(&w[wlo..wlo + h_i]).unwrap();
+        let mut d_scores_row = stream.alloc_zeros::<f32>(max_seq).unwrap();
+        llama_rs::launch_kernel!(
+            stream,
+            kernels.dsa_scores,
+            cudarc::driver::LaunchConfig::for_num_elems((position + 1) as u32),
+            &d_q_row,
+            &d_keys,
+            &d_w_row,
+            &mut d_scores_row,
+            &((position + 1) as i32),
+            &(h_i as i32),
+            &(d_i as i32)
+        )
+        .unwrap();
+        ref_scores[row * max_seq..(row + 1) * max_seq]
+            .copy_from_slice(&stream.clone_dtoh(&d_scores_row).unwrap());
+    }
+
+    // Precondition: the two rows must genuinely differ, otherwise every
+    // assertion below would hold even for a kernel that scored both rows with
+    // row 0's query over row 1's pool.
+    assert_ne!(
+        ref_scores[..max_seq],
+        ref_scores[max_seq..],
+        "the fixture's two rows must produce different score rows, otherwise \
+         this test cannot tell per-row indexing from shared indexing"
+    );
+    assert_eq!(
+        ref_scores[POSITIONS[0] + 1],
+        0.0,
+        "row 0 must leave the key at row 1's position unscored — that is the \
+         one-key pool difference this test exists to police"
+    );
+    assert_ne!(
+        ref_scores[max_seq + POSITIONS[1]],
+        0.0,
+        "row 1 must score its own newest key, or the pool-length difference \
+         between the rows is not observable here"
+    );
+
+    // --- Batched: one launch pair covering both rows.
+    let mut d_q_all = stream.clone_htod(&q).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_rope_rows,
+        cudarc::driver::LaunchConfig {
+            grid_dim: (h_i as u32, n_rows as u32, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        &mut d_q_all,
+        &d_inv,
+        &(h_i as i32),
+        &(d_i as i32),
+        &(rope_dims as i32),
+        &d_positions,
+        &0i32,
+        &(n_rows as i32)
+    )
+    .unwrap();
+    assert_eq!(
+        stream.clone_dtoh(&d_q_all).unwrap(),
+        ref_roped,
+        "dsa_rope_rows must rotate each row at its OWN position; a shared \
+         position rotates row 0 by row 1's angle"
+    );
+
+    let mut d_scores_all = stream.alloc_zeros::<f32>(n_rows * max_seq).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_scores_rows,
+        cudarc::driver::LaunchConfig {
+            grid_dim: ((POSITIONS[1] + 1).div_ceil(256) as u32, n_rows as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        &d_q_all,
+        &d_keys,
+        &d_w,
+        &mut d_scores_all,
+        &d_positions,
+        &(h_i as i32),
+        &(d_i as i32),
+        &(max_seq as i32),
+        &0i32,
+        &(n_rows as i32)
+    )
+    .unwrap();
+    assert_eq!(
+        stream.clone_dtoh(&d_scores_all).unwrap(),
+        ref_scores,
+        "dsa_scores_rows must score each row over its OWN candidate pool \
+         (positions[row] + 1 keys) using its own query and gates"
+    );
+
+    // --- Complementary half: a launch that starts at row 1. At row_offset =
+    // 0 a `[row]`-instead-of-`[row_offset + row]` bug is indistinguishable
+    // from correct code, so the checks above cannot see it.
+    let mut d_q_off = stream.clone_htod(&q).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_rope_rows,
+        cudarc::driver::LaunchConfig {
+            grid_dim: (h_i as u32, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        &mut d_q_off,
+        &d_inv,
+        &(h_i as i32),
+        &(d_i as i32),
+        &(rope_dims as i32),
+        &d_positions,
+        &1i32,
+        &1i32
+    )
+    .unwrap();
+    let roped_off = stream.clone_dtoh(&d_q_off).unwrap();
+    assert_eq!(
+        roped_off[..h_i * d_i],
+        q[..h_i * d_i],
+        "dsa_rope_rows at row_offset = 1 must leave row 0 untouched; writing \
+         it means the kernel used `blockIdx.y` as the absolute row"
+    );
+    assert_eq!(
+        roped_off[h_i * d_i..],
+        ref_roped[h_i * d_i..],
+        "dsa_rope_rows at row_offset = 1, n_rows = 1 must reproduce row 1's \
+         reference — a mismatch means it rotated row 1's data by row 0's \
+         position, or rotated row 0's data instead"
+    );
+
+    let mut d_scores_off = stream.alloc_zeros::<f32>(n_rows * max_seq).unwrap();
+    llama_rs::launch_kernel!(
+        stream,
+        kernels.dsa_scores_rows,
+        cudarc::driver::LaunchConfig {
+            grid_dim: ((POSITIONS[1] + 1).div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        &d_q_all,
+        &d_keys,
+        &d_w,
+        &mut d_scores_off,
+        &d_positions,
+        &(h_i as i32),
+        &(d_i as i32),
+        &(max_seq as i32),
+        &1i32,
+        &1i32
+    )
+    .unwrap();
+    let scores_off = stream.clone_dtoh(&d_scores_off).unwrap();
+    assert!(
+        scores_off[..max_seq].iter().all(|&v| v == 0.0),
+        "dsa_scores_rows at row_offset = 1 must leave row 0's score row \
+         untouched; writing it means the kernel indexed by `blockIdx.y`"
+    );
+    assert_eq!(
+        scores_off[max_seq..],
+        ref_scores[max_seq..],
+        "dsa_scores_rows at row_offset = 1, n_rows = 1 must reproduce row 1's \
+         reference — a mismatch means it read row 0's query/gates/position"
+    );
+}
+
 /// The fused GPU path must find every DSA indexer tensor in the weight store.
 /// Proven indirectly but decisively: with DSA enabled, a GPU forward on the
 /// runnable GLM-DSA fixture must succeed and produce finite logits — a
