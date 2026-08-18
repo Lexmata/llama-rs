@@ -64,15 +64,26 @@ use super::vram_uploader::{ExpertVramNames, StagingRing};
 /// `ExpertStore::validate_budget`'s floor, which stays `top_k * largest
 /// expert * 2` and must, since raising it with T would invalidate every
 /// existing `--streaming-budget`. `chunk_union_by_budget` splits the union
-/// to fit instead, and its worst case is bounded: the pinned tier may grow
-/// only to `budget - working_set_floor(1)`, so the LRU headroom it packs
-/// against is never below `2 * largest_expert` — at least two experts per
-/// chunk, hence at most `T * top_k / 2` = 32 chunks per MoE layer at T=8 on
-/// a minimum-legal budget, and 4 chunks on a budget that is merely at the
-/// `top_k` floor with nothing pinned. Chunk count changes only how the same
-/// `T * top_k` expert applications are GROUPED into `get_many` calls; it
-/// changes neither the set of experts applied nor the per-row reduce order,
-/// which the indexed `expert_slots` fill makes independent of fetch order.
+/// to fit instead.
+///
+/// Its worst case is ONE expert per chunk, so `T * top_k` = 64 chunks per
+/// MoE layer at T=8. The packer's headroom is
+/// `(budget - pinned_bytes).max(max_expert)` (`store.rs`
+/// `chunk_union_by_budget`), and that `.max` is the binding term: it exists
+/// so a single expert larger than the remaining headroom still gets a chunk
+/// of its own instead of producing empty chunks forever. Once headroom
+/// collapses to `max_expert`, every expert of that size chunks alone. It is
+/// tempting to argue the floor is two experts per chunk — the pinned tier
+/// may only grow to `budget - working_set_floor(1)`, leaving `2 *
+/// largest_expert` of budget — but that bounds the PINNED tier's growth,
+/// not the packer's headroom, which is clamped independently and can sit at
+/// exactly `max_expert`. So the worst case is 64 chunks, not 32. A budget
+/// merely at the `top_k` floor with nothing pinned gives 4 chunks.
+///
+/// Chunk count changes only how the same `T * top_k` expert applications are
+/// GROUPED into `get_many` calls; it changes neither the set of experts
+/// applied nor the per-row reduce order, which the indexed `expert_slots`
+/// fill makes independent of fetch order.
 ///
 /// **Scratch VRAM.** Every `MAX_BATCH_ROWS *` buffer below scales linearly
 /// in T. At GLM-5.2's shape (hidden 6144, 64 heads, qk_head 256, v_head 256,
@@ -92,6 +103,28 @@ use super::vram_uploader::{ExpertVramNames, StagingRing};
 /// buffers (wasted VRAM) or unnecessary chunking (slower prefill). Task 5's
 /// union does not change that: see `expert_slots`.
 pub const MAX_BATCH_ROWS: usize = 8;
+
+/// Running total of DEDUPED streamed-MoE union sizes, summed over every MoE
+/// layer of every [`DeepSeekGpuInference::process_tokens`] call.
+///
+/// Exists because nothing else can see the dedup. The obvious candidate,
+/// `StoreStats::hits + misses`, is only conditionally blind to duplicate ids:
+/// `get_many_lru` dedupes misses internally, so a duplicate that is NOT
+/// already resident costs nothing and never shows up — but an already-resident
+/// duplicate does count a second hit, and `CacheMode::ViewOnly` counts every
+/// occurrence. A counter that reads differently depending on cache mode and
+/// residency cannot be asserted against, so the union length is recorded
+/// directly. Dropping the `seen` dedup moves this counter on the very first
+/// layer whose rows overlap.
+///
+/// Monotonic and never reset (same contract as
+/// `crate::model::FORWARD_BATCH_PASS_COUNT`): readers take a delta around the
+/// call under test. Gated to builds that can afford diagnostics — a
+/// `Relaxed` `fetch_add` per MoE layer is cheap but not free, and release
+/// inference has no use for it.
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
+pub static MOE_UNION_EXPERT_TOTAL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 struct LayerMeta {
     has_q_lora: bool,
@@ -361,6 +394,13 @@ pub struct DeepSeekGpuInference {
     /// The resident (non-streaming) path never fetches, applies experts in
     /// selection order already, and so keeps accumulating straight out of
     /// `ffn_down` without touching this buffer.
+    ///
+    /// Oracle:
+    /// `gpu_streamed_t2_reduces_slots_in_selection_order_not_arrival_order`
+    /// in `tests/glm_dsa_gpu.rs`, which needs a `top_k = 3` fixture — a
+    /// two-position reduce out of a zeroed `ffn_accum` is `0 + a + b`, and
+    /// IEEE-754 addition of two terms is commutative bit-for-bit, so at
+    /// `top_k = 2` an arrival-order reduce is genuinely indistinguishable.
     expert_slots: CudaSlice<f32>,
     scores_scratch: CudaSlice<f32>,
     logits_buf: CudaSlice<f32>,
@@ -1144,6 +1184,24 @@ impl DeepSeekGpuInference {
             // narrowed to, say, row 0's experts would still produce correct
             // output — the VRAM cache is transparent — while silently
             // degrading the eviction policy, which no oracle can catch.
+            //
+            // What Task 5's union DID change is how the heat map that feeds
+            // this snapshot gets WEIGHTED. Heat is bumped inside the store
+            // per `get_many` access, so before the union a duplicate expert
+            // shared by T rows was accessed (and heated) T times per layer;
+            // now it is fetched once and heated once. Duplicates therefore
+            // cool relative to row-unique experts, and eviction ordering
+            // shifts accordingly — most at prefill widths, where T=8
+            // collapses eight accesses into one. This does not affect
+            // output (the VRAM cache is transparent), only which experts
+            // survive eviction.
+            //
+            // Left as-is deliberately. The honest correction is to bump heat
+            // by the number of `(row, position)` pairs routing to each id,
+            // which the store cannot express today — `get_many` takes ids,
+            // not multiplicities — so fixing it is an `ExpertStore` API
+            // change and belongs in its own ticket, not smuggled in behind
+            // a batching refactor.
             let hot: Vec<(usize, usize)> = store
                 .heat_snapshot()
                 .into_iter()
@@ -1571,9 +1629,11 @@ impl DeepSeekGpuInference {
                     &self.layer_names[layer_idx].ffn_up,
                     &self.layer_names[layer_idx].ffn_down,
                     intermediate_size,
-                    0,
-                    0,
-                    t,
+                    RowSpan {
+                        in_row: 0,
+                        out_row: 0,
+                        n_rows: t,
+                    },
                 )?;
                 self.stream
                     .memcpy_dtod(&self.ffn_down, &mut self.ffn_accum)
@@ -1649,6 +1709,26 @@ impl DeepSeekGpuInference {
                         }
                     }
 
+                    // The oracle for the dedup itself — `StoreStats::hits +
+                    // misses` is only conditionally able to see it. See
+                    // `MOE_UNION_EXPERT_TOTAL`.
+                    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+                    MOE_UNION_EXPERT_TOTAL
+                        .fetch_add(union.len(), std::sync::atomic::Ordering::Relaxed);
+
+                    // Which `(row, position)` slots the fetch actually
+                    // filled. The CPU reference errors on a `None` slot
+                    // (`model::moe::reduce_routed_slots`) because a slot the
+                    // union failed to cover must never reduce as a silent
+                    // zero; on the GPU the slots are raw device memory with no
+                    // `None` to check, so the same invariant needs its own
+                    // witness. Unreachable by construction — `union` is built
+                    // from exactly these `(row, position)` pairs — which is
+                    // why it is an assert rather than an error return, and
+                    // why it costs nothing in release builds.
+                    #[cfg(debug_assertions)]
+                    let mut filled_slots = vec![false; t * top_k];
+
                     // Fetch in budget-sized chunks and drop each chunk's `Arc`s
                     // before the next `get_many`, exactly as the CPU reference
                     // `model::moe::fill_union_expert_slots` does. Holding the
@@ -1694,6 +1774,11 @@ impl DeepSeekGpuInference {
                                     if id != e {
                                         continue;
                                     }
+                                    let slot = row * top_k + position;
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        filled_slots[slot] = true;
+                                    }
                                     swiglu_ffn(
                                         &self.kernels,
                                         &self.weights,
@@ -1707,9 +1792,11 @@ impl DeepSeekGpuInference {
                                         &handle.up,
                                         &handle.down,
                                         e_inter,
-                                        row,
-                                        row * top_k + position,
-                                        1,
+                                        RowSpan {
+                                            in_row: row,
+                                            out_row: slot,
+                                            n_rows: 1,
+                                        },
                                     )?;
                                 }
                             }
@@ -1724,6 +1811,17 @@ impl DeepSeekGpuInference {
                     for (row, (idx, w)) in routes.iter().enumerate() {
                         for (position, (_id, &we)) in idx.iter().zip(w.iter()).enumerate() {
                             let slot = row * top_k + position;
+                            // `debug_assert!` would still TYPE-CHECK its
+                            // operand in release, where `filled_slots` does
+                            // not exist, so the whole statement is gated.
+                            #[cfg(debug_assertions)]
+                            assert!(
+                                filled_slots[slot],
+                                "layer {layer_idx}: expert slot {slot} (row {row}, \
+                                 position {position}) was never written by the union \
+                                 fetch; reducing it would fold stale device memory \
+                                 into row {row}'s FFN output"
+                            );
                             self.scale_add_slot(we, row, slot, hidden_size)?;
                         }
                     }
@@ -1746,9 +1844,11 @@ impl DeepSeekGpuInference {
                                 &self.layer_names[layer_idx].expert_up[e],
                                 &self.layer_names[layer_idx].expert_down[e],
                                 e_inter,
-                                row,
-                                row,
-                                1,
+                                RowSpan {
+                                    in_row: row,
+                                    out_row: row,
+                                    n_rows: 1,
+                                },
                             )?;
                             self.scale_add(we, row, hidden_size)?;
                         }
@@ -1776,9 +1876,11 @@ impl DeepSeekGpuInference {
                             &self.layer_names[layer_idx].ffn_up_shexp,
                             &self.layer_names[layer_idx].ffn_down_shexp,
                             shexp_inter,
-                            row,
-                            row,
-                            1,
+                            RowSpan {
+                                in_row: row,
+                                out_row: row,
+                                n_rows: 1,
+                            },
                         )?;
                         self.scale_add(1.0, row, hidden_size)?;
                     }
@@ -1917,20 +2019,35 @@ fn scale_add_config(n: usize) -> LaunchConfig {
 /// scratch buffers (sized for the largest intermediate; kernels launch at the
 /// actual `inter` size).
 ///
-/// `row_offset`/`n_rows` are applied uniformly to `h_norm` and the
-/// gate/up/act scratch since every caller keeps them row-aligned: the batched
-/// dense-FFN call passes `(0, t)` to process all T rows in lockstep, and the
-/// per-row MoE loop passes `(row, 1)` to process exactly one row — `row`'s
-/// own slice of the (still T-wide) `h_norm`, at `row`'s own offset in the
-/// scratch buffers (GLM-5.2 phase 6d, Task 2).
+/// The row window a [`swiglu_ffn`] call reads and where its output lands.
 ///
-/// `out_row_offset` addresses the FINAL (down-projection) output separately,
-/// because the streamed MoE path sends each expert's result to a
-/// per-(row, position) slot in a `top_k`-times-wider buffer rather than to
-/// row `row` of `ffn_down` (GLM-5.2 phase 6d, Task 5). Every other caller
-/// passes `out_row_offset == row_offset`, which is exactly the previous
-/// single-offset behaviour.
-///
+/// These three were adjacent bare `usize` parameters on a 15-argument
+/// function, so a streamed-MoE call site read `..., e_inter, row, row *
+/// top_k + position, 1)` — three unlabelled integers in a row, any
+/// transposition of which compiled silently and would have been caught only
+/// by an end-to-end logits oracle. Naming them makes the call sites
+/// self-describing (GLM-5.2 phase 6d, Task 5 fix round).
+#[derive(Copy, Clone)]
+struct RowSpan {
+    /// First row of `h_norm` — and, since every caller keeps them
+    /// row-aligned, of the gate/up/act scratch — to read. The batched
+    /// dense-FFN call passes `in_row: 0, n_rows: t` to run all T rows in
+    /// lockstep; the per-row MoE loop passes `in_row: row, n_rows: 1` to run
+    /// exactly one row over its own slice of the (still T-wide) `h_norm`
+    /// (GLM-5.2 phase 6d, Task 2).
+    in_row: usize,
+    /// First row of the FINAL (down-projection) destination to write,
+    /// addressed separately because the streamed MoE path sends each
+    /// expert's result to a per-`(row, position)` slot in a
+    /// `top_k`-times-wider buffer rather than to row `in_row` of `ffn_down`
+    /// (GLM-5.2 phase 6d, Task 5). Every other caller passes
+    /// `out_row == in_row`, which is exactly the pre-Task-5 single-offset
+    /// behaviour.
+    out_row: usize,
+    /// Number of consecutive rows processed in lockstep.
+    n_rows: usize,
+}
+
 /// Free function taking the individual buffers (rather than `&mut self`) so the
 /// caller can pass a weight name borrowed from `self.layer_names` alongside the
 /// disjoint `&mut` scratch-buffer borrows without borrowing all of `self`.
@@ -1948,31 +2065,25 @@ fn swiglu_ffn(
     up_name: &str,
     down_name: &str,
     inter: usize,
-    row_offset: usize,
-    out_row_offset: usize,
-    n_rows: usize,
+    span: RowSpan,
 ) -> BackendResult<()> {
-    linear_gpu_rows(
-        kernels, weights, stream, gate_name, None, row_offset, row_offset, n_rows, h_norm, ffn_gate,
-    )?;
-    linear_gpu_rows(
-        kernels, weights, stream, up_name, None, row_offset, row_offset, n_rows, h_norm, ffn_up,
-    )?;
-    silu_gpu_rows(kernels, stream, inter, row_offset, n_rows, ffn_gate)?;
-    mul_gpu_rows(
-        kernels, stream, inter, row_offset, n_rows, ffn_gate, ffn_up, ffn_act,
-    )?;
-    linear_gpu_rows(
-        kernels,
-        weights,
-        stream,
-        down_name,
-        None,
-        row_offset,
-        out_row_offset,
+    let RowSpan {
+        in_row,
+        out_row,
         n_rows,
-        ffn_act,
-        ffn_down,
+    } = span;
+    linear_gpu_rows(
+        kernels, weights, stream, gate_name, None, in_row, in_row, n_rows, h_norm, ffn_gate,
+    )?;
+    linear_gpu_rows(
+        kernels, weights, stream, up_name, None, in_row, in_row, n_rows, h_norm, ffn_up,
+    )?;
+    silu_gpu_rows(kernels, stream, inter, in_row, n_rows, ffn_gate)?;
+    mul_gpu_rows(
+        kernels, stream, inter, in_row, n_rows, ffn_gate, ffn_up, ffn_act,
+    )?;
+    linear_gpu_rows(
+        kernels, weights, stream, down_name, None, in_row, out_row, n_rows, ffn_act, ffn_down,
     )?;
     Ok(())
 }

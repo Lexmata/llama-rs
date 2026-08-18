@@ -1512,7 +1512,22 @@ pub fn write_tiny_glm_dsa_gguf_with_layer_counts(
 /// path). `index_topk` becomes `glm-dsa.attention.indexer.top_k`, so callers
 /// choose whether DSA is dense-equivalent (large) or genuinely sparse (small)
 /// for their prompt length.
+///
+/// MoE routing is top-2 over 4 experts. Callers that need a different
+/// `expert_used_count` — three positions per row is the smallest width at
+/// which a routed-expert reduce is associativity-sensitive, and so the
+/// smallest at which reduce ORDER is observable at all — use
+/// [`write_tiny_glm_dsa_gguf_full_expert_top_k`] directly.
 pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_dsa_gguf_full_expert_top_k(index_topk, 2)
+}
+
+/// [`write_tiny_glm_dsa_gguf_full`] with `glm-dsa.expert_used_count` under
+/// caller control. `expert_top_k` must not exceed the fixture's 4 experts.
+pub fn write_tiny_glm_dsa_gguf_full_expert_top_k(
+    index_topk: usize,
+    expert_top_k: usize,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     const HIDDEN: usize = 32;
     const N_LAYERS: usize = 4;
     const N_HEADS: usize = 2;
@@ -1523,7 +1538,6 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
     const QK_NOPE: usize = 8; // key_length_mla (16) - rope.dimension_count (8)
     const V_HEAD: usize = 16;
     const N_EXPERTS: usize = 4;
-    const TOP_K: usize = 2;
     const EXPERT_FFN: usize = 16;
     const DENSE_FFN: usize = 24;
     const FIRST_K_DENSE: usize = 1;
@@ -1535,6 +1549,11 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
     // offset is always 0 and no fixture-based test can distinguish partial rope
     // from full rope.
     const IDX_DIM: usize = 16;
+
+    assert!(
+        (1..=N_EXPERTS).contains(&expert_top_k),
+        "expert_top_k {expert_top_k} must be in 1..={N_EXPERTS}"
+    );
 
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("tiny_glm_dsa_full.gguf");
@@ -1635,7 +1654,7 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
         )
         .metadata(
             format!("{arch}.expert_used_count"),
-            MetadataValue::Uint32(TOP_K as u32),
+            MetadataValue::Uint32(expert_top_k as u32),
         )
         .metadata(
             format!("{arch}.expert_shared_count"),

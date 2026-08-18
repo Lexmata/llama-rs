@@ -2961,18 +2961,20 @@ fn store_fetches(store: &llama_rs::model::streaming::ExpertStore) -> u64 {
 /// shape in which dedup is exercised at all. A total of 6 (all layers
 /// identical) or 12 (all layers disjoint) would leave dedup untested.
 ///
-/// Arrival order is exercised even though this fixture cannot be made to
-/// split a union across `chunk_union_by_budget` chunks. It cannot because
-/// `validate_budget` rejects any budget below `top_k * largest_expert * 2`
-/// at build time, and that floor already buys headroom for 4 experts —
-/// which is the entire expert count here, so one chunk always suffices. It
-/// does not matter, because experts are applied in UNION order regardless of
-/// chunking, and union order is NOT any row's selection order: row 1's
-/// carried-over expert is applied before its newly-introduced one whichever
-/// order row 1 selected them in. A reduce that followed arrival order rather
-/// than the indexed slots would therefore already be caught here. The budget
-/// used is the exact floor, the tightest legal setting and so the one under
-/// the most eviction pressure.
+/// This fixture cannot be made to split a union across
+/// `chunk_union_by_budget` chunks: `validate_budget` rejects any budget below
+/// `top_k * largest_expert * 2` at build time, and that floor already buys
+/// headroom for 4 experts — the entire expert count here — so one chunk
+/// always suffices. The budget used is that exact floor, the tightest legal
+/// setting and so the one under the most eviction pressure.
+///
+/// It also cannot catch an ARRIVAL-ORDER reduce, and no `top_k = 2` fixture
+/// can: `ffn_accum` is zeroed at the top of every MoE layer, so a two-position
+/// reduce computes `0 + a + b`, IEEE-754 addition is commutative for two
+/// terms, and the shared expert is added last either way. Verified by running
+/// the mutation, not by argument. That property is covered by
+/// `gpu_streamed_t2_reduces_slots_in_selection_order_not_arrival_order`
+/// below, on a `top_k = 3` fixture.
 #[test]
 fn gpu_streamed_t2_unions_the_fetch_and_keeps_per_row_gate_weights() {
     use llama_rs::backend::GpuInference;
@@ -3011,11 +3013,37 @@ fn gpu_streamed_t2_unions_the_fetch_and_keeps_per_row_gate_weights() {
         .expect("second sequential streamed forward must succeed");
     let seq_fetches = store_fetches(&seq_store) - seq_before;
 
+    // Cross-oracle against the RESIDENT path, so the streamed reference above
+    // is not merely self-consistent. The resident path fetches nothing and
+    // pre-dates this task entirely; the streamed path reaches the same swiglu
+    // kernels with the same weights through a completely different sourcing
+    // route. Byte-identity, not a tolerance: same kernels, same accumulation
+    // order, same data.
+    let mut resident = build_gpu_fixture(&path, None);
+    for &t in PREFIX {
+        resident.prefill_token(t).expect("prefill must succeed");
+    }
+    let resident_logits_0 = resident
+        .forward(PAIR[0])
+        .expect("resident forward must succeed");
+    assert_eq!(
+        seq_logits_0, resident_logits_0,
+        "a single streamed forward must be byte-identical to the same forward \
+         on the resident expert path — streaming only changes where an \
+         expert's bytes come from, never the arithmetic"
+    );
+
     let (mut batched, bat_store) = build_streamed_gpu_fixture(&path, BUDGET);
     for &t in PREFIX {
         batched.prefill_token(t).expect("prefill must succeed");
     }
     let bat_before = store_fetches(&bat_store);
+    // Post-dedup union length, summed over the call's MoE layers. See
+    // `MOE_UNION_EXPERT_TOTAL`: this is the only counter that sees the dedup
+    // unconditionally, so it is what makes dropping `seen` a RED test.
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let union_len_before = llama_rs::backend::cuda::deepseek_gpu::MOE_UNION_EXPERT_TOTAL
+        .load(std::sync::atomic::Ordering::Relaxed);
     let rows = batched
         .process_tokens(
             &PAIR,
@@ -3026,6 +3054,21 @@ fn gpu_streamed_t2_unions_the_fetch_and_keeps_per_row_gate_weights() {
         )
         .expect("batched T=2 streamed call must succeed");
     let union_fetches = store_fetches(&bat_store) - bat_before;
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    {
+        let union_len = llama_rs::backend::cuda::deepseek_gpu::MOE_UNION_EXPERT_TOTAL
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - union_len_before;
+        assert_eq!(
+            union_len,
+            UNION_FETCHES as usize,
+            "the summed DEDUPED union length over the call's {MOE_LAYERS} MoE \
+             layers must be {UNION_FETCHES}; dropping the `seen` dedup makes \
+             it {}, the un-deduped per-row total, which is the mutation the \
+             fetch-count assert below cannot always see",
+            2 * PER_ROW_FETCHES
+        );
+    }
 
     assert_eq!(rows.len(), 2);
     assert_eq!(
@@ -3064,6 +3107,130 @@ fn gpu_streamed_t2_unions_the_fetch_and_keeps_per_row_gate_weights() {
     assert!(
         union_fetches < seq_fetches,
         "the whole point of the union is fetching less"
+    );
+}
+
+/// Each row's expert slots must be reduced in THAT ROW's selection order, not
+/// in the order the union fetch happened to deliver the experts.
+///
+/// Separate fixture because the `top_k = 2` oracle above provably cannot see
+/// this. `ffn_accum` is memset to zero at the top of every MoE layer, so a
+/// two-position reduce is `0 + a + b`; IEEE-754 addition of two terms is
+/// commutative bit-for-bit, and the shared expert is appended last in either
+/// order, so an arrival-order reduce produces an identical bit pattern. Three
+/// positions are associativity-sensitive — `(a + b) + c` and `(a + c) + b`
+/// differ in the last bits for generic inputs — which is the entire reason
+/// this fixture raises `expert_used_count` to 3.
+///
+/// The mutation this exists to catch: dropping the separate selection-order
+/// reduce pass and instead calling `scale_add_slot` from inside the apply loop
+/// as each expert arrives. Observed RED against this test (GLM-5.2 phase 6d,
+/// Task 5 fix round); observed GREEN against the `top_k = 2` oracle above,
+/// which is why that oracle's claim to cover arrival order was wrong and has
+/// been corrected.
+///
+/// Why the mutation bites here and not at T=1: the union is built row-major,
+/// so row 0's arrival order is always its own selection order and a
+/// single-row call can never diverge. Row 1's experts arrive in union order —
+/// the ones row 0 already introduced first, in ROW 0's order, then row 1's
+/// new ones — which is a different permutation from row 1's selection order
+/// unless the two happen to coincide. With 3 positions drawn from 4 experts
+/// across 3 MoE layers, they do not.
+///
+/// Preconditions, asserted rather than assumed: the summed deduped union
+/// length pins the routing shape. A per-layer two-row union of `top_k = 3`
+/// over 4 experts is 3 (identical sets) or 4 (differing sets), so the
+/// per-layer union is strictly smaller than the 6 a per-row fetch would pull
+/// either way, and the total across 3 layers lands in [9, 12].
+#[test]
+fn gpu_streamed_t2_reduces_slots_in_selection_order_not_arrival_order() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full_expert_top_k(64, 3);
+    const PREFIX: &[u32] = &[3, 4];
+    const PAIR: [u32; 2] = [5, 6];
+    const MOE_LAYERS: u64 = 3;
+    const TOP_K: u64 = 3;
+    // `top_k (3) * largest expert (3 tensors x 32 hidden x 16 inter x 4 bytes
+    // = 6144) * 2` — `ExpertStore::validate_budget`'s floor, which scales with
+    // `top_k` and so is larger here than in the oracle above.
+    const BUDGET: u64 = TOP_K * 6144 * 2;
+
+    let (mut sequential, seq_store) = build_streamed_gpu_fixture(&path, BUDGET);
+    for &t in PREFIX {
+        sequential.prefill_token(t).expect("prefill must succeed");
+    }
+    let seq_before = store_fetches(&seq_store);
+    let seq_logits_0 = sequential
+        .forward(PAIR[0])
+        .expect("first sequential streamed forward must succeed");
+    let seq_logits_1 = sequential
+        .forward(PAIR[1])
+        .expect("second sequential streamed forward must succeed");
+    let seq_fetches = store_fetches(&seq_store) - seq_before;
+    assert_eq!(
+        seq_fetches,
+        2 * MOE_LAYERS * TOP_K,
+        "precondition — each sequential single-row forward fetches top_k \
+         experts at each MoE layer, with no dedup available across calls"
+    );
+
+    let (mut batched, bat_store) = build_streamed_gpu_fixture(&path, BUDGET);
+    for &t in PREFIX {
+        batched.prefill_token(t).expect("prefill must succeed");
+    }
+    let bat_before = store_fetches(&bat_store);
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    let union_len_before = llama_rs::backend::cuda::deepseek_gpu::MOE_UNION_EXPERT_TOTAL
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let rows = batched
+        .process_tokens(
+            &PAIR,
+            RowMask {
+                logits: RowSelect::All,
+                hidden: RowSelect::None,
+            },
+        )
+        .expect("batched T=2 streamed call must succeed");
+    let union_fetches = store_fetches(&bat_store) - bat_before;
+    #[cfg(any(debug_assertions, feature = "diagnostics"))]
+    {
+        let union_len = llama_rs::backend::cuda::deepseek_gpu::MOE_UNION_EXPERT_TOTAL
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - union_len_before;
+        assert!(
+            (MOE_LAYERS * TOP_K..=MOE_LAYERS * (TOP_K + 1)).contains(&(union_len as u64)),
+            "precondition — the summed deduped union length over {MOE_LAYERS} \
+             MoE layers must land in [{}, {}] for a top-3-of-4 fixture; got \
+             {union_len}",
+            MOE_LAYERS * TOP_K,
+            MOE_LAYERS * (TOP_K + 1)
+        );
+    }
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].logits.as_ref().expect("row 0 logits"),
+        &seq_logits_0,
+        "row 0 of a T=2 streamed call must be byte-identical to the first \
+         sequential streamed forward"
+    );
+    assert_eq!(
+        rows[1].logits.as_ref().expect("row 1 logits"),
+        &seq_logits_1,
+        "row 1 of a T=2 streamed call must be byte-identical to the second \
+         sequential streamed forward. At top_k 3 this assert is also the \
+         arrival-order oracle: row 1's experts arrive in union order, which \
+         is not row 1's selection order, so reducing them as they arrive \
+         instead of through the indexed `expert_slots` changes row 1's last \
+         bits"
+    );
+    assert!(
+        union_fetches < seq_fetches,
+        "the union must still fetch strictly fewer experts than two \
+         per-row calls ({union_fetches} vs {seq_fetches})"
     );
 }
 
