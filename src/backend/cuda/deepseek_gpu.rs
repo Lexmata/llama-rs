@@ -10,8 +10,15 @@
 //! (`mla_rope_write`, `mla_attn`).
 //!
 //! The CPU [`DeepSeekModel`] is kept inside for the embedding table, the
-//! routing weights/config, and layer metadata. MTP heads are not used on
-//! this path (the speculative loop stays on the CPU model).
+//! routing weights/config, and layer metadata. A loaded MTP head is driven
+//! on this path too, through
+//! [`crate::model::speculative::SpeculativeBackend`]: the draft block is
+//! addressed as block index `num_layers` of the same per-block vectors the
+//! main stack uses (weight names, KV cache, DSA key cache), so it runs
+//! through the same `run_layer` body rather than a second implementation,
+//! and the draft/verify acceptance policy stays in
+//! [`crate::model::speculative::mtp_generate`] — shared with the CPU path
+//! so there is exactly one acceptance rule.
 //!
 //! GLM-5.2's DSA sparse attention (see [`DsaGpu`]) rides on the same fused
 //! path: per DSA layer per token the indexer key is projected/normed/roped
@@ -579,9 +586,33 @@ impl DeepSeekGpuInference {
                 .map_err(|e| BackendError::AllocationFailed(format!("{e}")))
         };
 
-        let mut k_caches = Vec::with_capacity(cfg.num_layers);
-        let mut v_caches = Vec::with_capacity(cfg.num_layers);
-        for _ in 0..cfg.num_layers {
+        // Every block this path can run, main stack first and the MTP draft
+        // block LAST when one is loaded — the draft block lives at
+        // `blk.{num_layers}` (`ModelConfig::num_nextn_predict_layers > 0`,
+        // set up by `build_deepseek_layer` at that very index), so appending
+        // it here makes its index into every per-block vector below equal
+        // `cfg.num_layers`. That is the same index
+        // `DsaConfig::layer_is_scheduled` is asked about for it, which is why
+        // the draft block can reuse the main per-layer machinery wholesale
+        // instead of getting a parallel copy of it.
+        //
+        // Gated on a LOADED head (`DeepSeekModel::mtp`), not on
+        // `num_nextn_predict_layers > 0`: a head the loader dropped (e.g.
+        // quantized below the MTP floor) is never drafted from, so a model
+        // that declares MTP but did not load it allocates nothing extra.
+        let blocks: Vec<&crate::model::deepseek::DeepSeekLayer> = model
+            .layers()
+            .iter()
+            .chain(model.mtp().map(|m| &m.block))
+            .collect();
+
+        // One K/V pair per block. The draft block's pair (Task 7, Step 2) is
+        // sized exactly as any single main layer's and is never written by
+        // the main stack: `process_tokens` only ever loops `0..num_layers`,
+        // and only `draft` addresses index `num_layers`.
+        let mut k_caches = Vec::with_capacity(blocks.len());
+        let mut v_caches = Vec::with_capacity(blocks.len());
+        for _ in 0..blocks.len() {
             k_caches.push(alloc(heads * max_seq * qk_head)?);
             v_caches.push(alloc(heads * max_seq * v_head)?);
         }
@@ -593,8 +624,7 @@ impl DeepSeekGpuInference {
             .clone_htod(&first_mla.rope_inv_freq)
             .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?;
 
-        let layer_meta: Vec<LayerMeta> = model
-            .layers()
+        let layer_meta: Vec<LayerMeta> = blocks
             .iter()
             .map(|l| LayerMeta {
                 has_q_lora: l.mla.q_proj.is_none(),
@@ -670,8 +700,7 @@ impl DeepSeekGpuInference {
 
                 validate_dsa_supported(
                     cfg.mla.q_lora_rank,
-                    &model
-                        .layers()
+                    &blocks
                         .iter()
                         .zip(&layer_meta)
                         .map(|(l, m)| DsaLayerShape {
@@ -698,24 +727,43 @@ impl DeepSeekGpuInference {
                 // path applies via `DeepSeekModel::dsa_layer_is_scheduled`,
                 // so both backends compute on exactly the same layers — the
                 // premise of the whole fused DSA path.
-                let scheduled: Vec<bool> = (0..model.layers().len())
+                let scheduled: Vec<bool> = (0..blocks.len())
                     .map(|layer_idx| {
                         cfg.dsa
                             .as_ref()
                             .is_some_and(|d| d.layer_is_scheduled(layer_idx))
                     })
                     .collect();
-                let key_caches = model
-                    .layers()
+                // `index_share_for_mtp_iteration` (CAI-31): when set, the
+                // draft block skips its own indexer and attends DENSELY over
+                // its own private cache — it is a skip, not a transplant of
+                // the main stack's selection (see `DsaConfig`'s field doc and
+                // `MtpHead::forward`). Withholding the draft block's indexer
+                // key cache is how that skip is expressed here: with no key
+                // cache but `scheduled` still true, `dsa_layer_role` answers
+                // `ClearsCarried`, which is the dense path. Allocating the
+                // cache anyway would leave `max_seq * d_i` f32 dead for the
+                // whole run on exactly the shape the published GLM-5.2
+                // checkpoint ships.
+                let index_share_for_mtp = cfg
+                    .dsa
+                    .as_ref()
+                    .is_some_and(|d| d.index_share_for_mtp_iteration);
+                let key_caches = blocks
                     .iter()
                     .enumerate()
-                    .map(|(layer_idx, l)| match l.dsa {
-                        // `is_some_and`, matching the CPU path exactly: a
-                        // layer with a loaded indexer but no `config.dsa` is
-                        // inconsistent state, and both backends resolve it
-                        // the same way (dense) rather than disagreeing.
-                        Some(_) if scheduled[layer_idx] => alloc(max_seq * d_i).map(Some),
-                        _ => Ok(None),
+                    .map(|(layer_idx, l)| {
+                        let shares = layer_idx == cfg.num_layers && index_share_for_mtp;
+                        match l.dsa {
+                            // `is_some_and`, matching the CPU path exactly: a
+                            // layer with a loaded indexer but no `config.dsa` is
+                            // inconsistent state, and both backends resolve it
+                            // the same way (dense) rather than disagreeing.
+                            Some(_) if scheduled[layer_idx] && !shares => {
+                                alloc(max_seq * d_i).map(Some)
+                            }
+                            _ => Ok(None),
+                        }
                     })
                     .collect::<BackendResult<Vec<_>>>()?;
                 Some(DsaGpu {

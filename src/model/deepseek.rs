@@ -469,6 +469,19 @@ impl DeepSeekModel {
         self.mtp.is_some()
     }
 
+    /// The loaded MTP draft head, if any.
+    ///
+    /// Exposed for the fused CUDA path, which has to upload the draft
+    /// block's weights and size a cache for it at construction time — it
+    /// cannot go through [`CpuMtpDriver`], which borrows a CPU
+    /// [`MlaKvCache`] the GPU path does not own. `None` for every model
+    /// without a head, including one whose head was dropped at load time
+    /// for being quantized below the MTP floor, so a caller that gates on
+    /// this never uploads weights for a head that will not be used.
+    pub fn mtp(&self) -> Option<&MtpHead> {
+        self.mtp.as_ref()
+    }
+
     /// Output projection (for GPU weight upload).
     pub fn lm_head(&self) -> &Linear {
         &self.lm_head
