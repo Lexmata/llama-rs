@@ -4061,3 +4061,115 @@ fn gpu_rejects_an_mtp_head_with_its_own_token_embd() {
          does support it, got: {msg}"
     );
 }
+
+/// The numerics oracle for `draft_head_step` — the only genuinely new
+/// computation this task adds, and the one every other MTP test in this file
+/// is blind to.
+///
+/// Why they are blind: `mtp_generate` is exact by construction (every emitted
+/// token is the main model's own sample; a draft only ever proposes), so
+/// `gpu_mtp_is_token_identical_to_plain_gpu_decode` and
+/// `gpu_mtp_streamed_experts_reach_the_draft_block` hold whatever `draft`
+/// returns. The acceptance counters are the only signal, and at vocab 16 a
+/// wrong draft still lands by chance about 1 step in 16. Nothing in that
+/// suite could distinguish a correct head from a scrambled one.
+///
+/// So: run `MtpHead::forward` on the CPU over the same fixture, from the SAME
+/// hidden state, the same token, and the same position, and compare the draft
+/// logits. Feeding the CPU's hidden state to both sides is deliberate — it
+/// cancels the main stack's own CPU/GPU float divergence out of the
+/// comparison, leaving only the head: `enorm`, `hnorm`, the concatenation
+/// ORDER the two halves are written in, `eh_proj`, the draft block, and
+/// `head_norm` + the head projection. Both drafts run at position
+/// `GPU_MTP_PROMPT.len()` against an untouched draft cache, so the two are
+/// comparable to float noise.
+///
+/// The half-swap this is aimed at is called out in `draft_head_step` itself:
+/// writing `enorm(emb)` into row 1 and `hnorm(h)` into row 0 of `mtp_fused`
+/// multiplies each half by the other's block of `eh_proj` and is otherwise
+/// silent. Measured: this comparison reports a relative L2 of 5.4e-7 clean and
+/// 4.3e-1 with the halves swapped, and every other MTP test in this file
+/// stayed GREEN under that same mutation.
+///
+/// `top_k = Some(2)` against the 15-token prompt so the draft block runs its
+/// own indexer over its own key cache rather than degenerating to dense —
+/// the selection path is part of the head's computation too.
+#[test]
+fn gpu_mtp_draft_logits_match_the_cpu_mtp_head() {
+    use llama_rs::model::deepseek::CpuMtpDriver;
+    use llama_rs::model::speculative::SpeculativeBackend;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const TOP_K: usize = 2;
+    /// The token the draft head is asked to predict FROM. Arbitrary, but not
+    /// one of the prompt's own ids, so an implementation that ignored `token`
+    /// and re-embedded the last prompt token would not accidentally agree.
+    const DRAFT_FROM: u32 = 12;
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(TOP_K);
+
+    let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+    let mut cpu_model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    cpu_model.set_dsa_top_k(Some(TOP_K));
+    let backend = llama_rs::backend::cpu::CpuBackend::default();
+    let mut cache = cpu_model.create_mla_cache();
+    let mut cpu = CpuMtpDriver::new(&cpu_model, &mut cache, &backend)
+        .expect("the fixture carries an MTP head");
+    let (_cpu_logits, cpu_hidden) = cpu
+        .prefill(GPU_MTP_PROMPT)
+        .expect("CPU prefill must succeed");
+
+    let mut gpu = build_gpu_fixture(&path, Some(TOP_K));
+    let (_gpu_logits, gpu_hidden) = gpu
+        .prefill(GPU_MTP_PROMPT)
+        .expect("GPU prefill must succeed");
+
+    // Sanity: the two backends really are running the same model, so a
+    // divergence below is the head and not a fixture mix-up. Loose on
+    // purpose — this is not the oracle, and the main stack's own CPU/GPU
+    // parity is pinned by `gpu_and_cpu_sparse_selection_agree`.
+    let hidden_gap = l2(
+        cpu_hidden.as_f32().expect("hidden is f32"),
+        gpu_hidden.as_f32().expect("hidden is f32"),
+    );
+    assert!(
+        hidden_gap < 1e-2,
+        "CPU and GPU prefill produced different hidden states (l2 {hidden_gap}); \
+         the draft comparison below would be measuring that instead of the head"
+    );
+
+    let cpu_draft = cpu
+        .draft(&cpu_hidden, DRAFT_FROM)
+        .expect("CPU draft must succeed");
+    let gpu_draft = gpu
+        .draft(&cpu_hidden, DRAFT_FROM)
+        .expect("GPU draft must succeed");
+
+    let cpu_draft = cpu_draft.as_f32().expect("draft logits are f32");
+    let gpu_draft = gpu_draft.as_f32().expect("draft logits are f32");
+    assert_eq!(
+        cpu_draft.len(),
+        gpu_draft.len(),
+        "both drafts must be one logit per vocab entry"
+    );
+    let gap = l2(cpu_draft, gpu_draft);
+    let norm = cpu_draft.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let rel_gap = gap / norm.max(1e-12);
+    eprintln!(
+        "[gpu-mtp-draft-parity] vocab={} L2 gap={gap:.6e} ||cpu draft||={norm:.6e} \
+         relative L2={rel_gap:.6e}",
+        cpu_draft.len()
+    );
+
+    // Measured floor 5.4e-7 (this comparison, clean), measured signal 4.3e-1
+    // (the half-swap mutation). 1e-3 sits three orders above the floor and
+    // two and a half below the signal, so it is not tuned to either.
+    const REL_GAP_BOUND: f32 = 1e-3;
+    assert!(
+        rel_gap <= REL_GAP_BOUND,
+        "GPU draft logits diverge from `MtpHead::forward` by relative L2 \
+         {rel_gap:.6e} (bound {REL_GAP_BOUND}). The two ran from the same \
+         hidden state at the same position, so this is the head itself: the \
+         `[enorm(emb) | hnorm(h)]` concatenation order, `eh_proj`, the draft \
+         block, or `head_norm`/head projection"
+    );
+}
