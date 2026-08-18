@@ -412,10 +412,18 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     /// is every GPU backend except a CUDA DeepSeek/GLM path with a loaded
     /// MTP head.
     ///
-    /// The engine's position is reset first when it holds a previous
-    /// sequence's state, mirroring what `Self::forward` does for the plain
-    /// path: `mtp_generate` prefills from position 0, so a leftover position
-    /// would make the prompt attend over another sequence's KV.
+    /// The engine's position is reset when it holds a previous sequence's
+    /// state, mirroring what `Self::forward` does for the plain path:
+    /// `mtp_generate` prefills from position 0, so a leftover position would
+    /// make the prompt attend over another sequence's KV.
+    ///
+    /// The reset happens only AFTER `as_speculative` has confirmed it will
+    /// return a driver. Returning `None` means "this backend cannot
+    /// speculate, run plain decode instead", and a `None` return that had
+    /// already discarded the engine's position would be a side effect on a
+    /// path the caller is entitled to treat as a no-op. Hence the two
+    /// `as_speculative` calls: the first is the question, the second takes
+    /// the borrow.
     fn mtp_generate(
         &self,
         prompt: &[u32],
@@ -432,10 +440,13 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
                 ))));
             }
         };
+        gpu.as_speculative()?;
         if gpu.position() > 0 {
             gpu.reset();
         }
-        let driver = gpu.as_speculative()?;
+        let driver = gpu
+            .as_speculative()
+            .expect("as_speculative answered Some a moment ago; reset() cannot revoke a head");
         Some(crate::model::speculative::mtp_generate(
             driver, prompt, max_tokens, eos_token, sampler,
         ))
