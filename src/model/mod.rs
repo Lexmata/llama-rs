@@ -490,9 +490,37 @@ pub trait Model: Send + Sync {
         self.config().vocab_size
     }
 
-    /// Downcast hook for DeepSeek-specific capabilities (MTP speculative
-    /// decoding). Default None; only DeepSeekModel overrides.
+    /// Downcast hook for DeepSeek-specific capabilities. Default None; only
+    /// DeepSeekModel overrides.
     fn as_deepseek(&self) -> Option<&deepseek::DeepSeekModel> {
+        None
+    }
+
+    /// Generate with MTP speculative decoding, or `None` when this
+    /// model/backend pair cannot: no loaded MTP head, or (on the CPU path) no
+    /// MLA cache in `ctx`.
+    ///
+    /// A "run it" hook rather than a `&mut dyn SpeculativeBackend`
+    /// accessor because the two implementors reach their driver differently
+    /// and neither can hand out a bare reference: the CPU path builds a
+    /// `CpuMtpDriver` borrowing `ctx`'s cache plus per-run state that must not
+    /// outlive one generation, and the GPU path's engine sits behind a
+    /// `Mutex` whose guard cannot be outlived by a reference into it. Both
+    /// still run the SAME acceptance policy —
+    /// [`speculative::mtp_generate`] — so this hook chooses a backend, never
+    /// a rule.
+    ///
+    /// `None` is the "fall back to plain decode" signal, not an error: `--mtp`
+    /// on a model without a head must still generate.
+    fn mtp_generate(
+        &self,
+        prompt: &[u32],
+        ctx: &mut InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<ModelResult<(Vec<u32>, speculative::MtpStats)>> {
+        let _ = (prompt, ctx, max_tokens, eos_token, sampler);
         None
     }
 

@@ -3554,3 +3554,437 @@ fn glm52_real_cpu_gpu_sparse_selection_agree() {
          fixture-level ~4.8e-6 noise floor / ~0.21 genuine-difference signal)"
     );
 }
+
+// ============================================================================
+// Task 7 (phase 6d): MTP speculative decoding on the fused GPU path.
+//
+// The acceptance policy is NOT under test here — it lives once, in
+// `speculative::mtp_generate`, and the CPU half already pins it
+// (`tests/glm_dsa.rs`). What is under test is this backend's five primitives:
+// that `forward_batch` really is one pass, that `draft` produces a usable
+// proposal from the draft block at `blk.{num_layers}`, and — the one the trait
+// doc says a GPU implementor cannot inherit for free — that `rollback` leaves
+// the device in a state a subsequent read cannot see through.
+// ============================================================================
+
+/// Long enough (well past the top_k these tests use) and non-repeating enough
+/// that the indexer's selection is genuinely sparse, so the draft block's own
+/// indexer and cache are actually exercised. Deliberately the same shape as
+/// `tests/glm_dsa.rs`'s `MTP_DSA_PROMPT`, which the CPU half uses for the same
+/// reason.
+const GPU_MTP_PROMPT: &[u32] = &[3, 4, 5, 4, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4, 5];
+const GPU_MTP_MAX_TOKENS: usize = 8;
+/// No EOS: the fixture's dominant `output.weight` column decides the argmax,
+/// and an id the model can actually emit would end runs at unpredictable
+/// lengths, making the sequence comparison depend on where EOS landed rather
+/// than on whether speculation was exact.
+const GPU_MTP_EOS: u32 = u32::MAX;
+/// Forwarded once after a run, and its logits compared between the
+/// speculative and plain paths. This — not the emitted token ids — is the
+/// oracle for `rollback`: see
+/// [`gpu_mtp_is_token_identical_to_plain_gpu_decode`].
+const GPU_MTP_PROBE: u32 = 11;
+
+/// Greedy, no repetition penalty: MTP's exactness property is only checkable
+/// under greedy decode (see the `--mtp` gate in `engine.rs`), and a
+/// repetition penalty would make the two paths' sampler inputs differ in ways
+/// unrelated to speculation.
+fn gpu_mtp_sampler(vocab_size: usize) -> llama_rs::sampling::Sampler {
+    llama_rs::sampling::Sampler::new(
+        llama_rs::sampling::SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        },
+        vocab_size,
+    )
+}
+
+/// One more `forward_batch` after a run, returning the probe's logits — a
+/// read of everything the run left on the device: the probe attends over
+/// every cached position at its own absolute position, so both the KV
+/// contents and `pos` itself feed into these numbers.
+fn gpu_probe_logits(
+    gpu: &mut llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference,
+) -> Vec<f32> {
+    use llama_rs::model::speculative::SpeculativeBackend;
+
+    let (logits, _hidden) = gpu
+        .forward_batch(&[GPU_MTP_PROBE])
+        .expect("probe forward must succeed")
+        .pop()
+        .expect("one row for one probe token");
+    logits.as_f32().expect("logits are f32").to_vec()
+}
+
+/// MTP speculative decode of [`GPU_MTP_PROMPT`] on the fused GPU path,
+/// through the shared `mtp_generate` policy.
+fn gpu_mtp_decode(
+    path: &std::path::Path,
+    top_k: Option<usize>,
+) -> (Vec<u32>, llama_rs::model::speculative::MtpStats) {
+    let mut gpu = build_gpu_fixture(path, top_k);
+    let vocab = 16;
+    let mut sampler = gpu_mtp_sampler(vocab);
+    llama_rs::model::speculative::mtp_generate(
+        &mut gpu,
+        GPU_MTP_PROMPT,
+        GPU_MTP_MAX_TOKENS,
+        GPU_MTP_EOS,
+        &mut sampler,
+    )
+    .expect("GPU MTP speculative decode must succeed")
+}
+
+/// Plain (non-speculative) greedy decode of [`GPU_MTP_PROMPT`] on the same
+/// path.
+///
+/// Deliberately mirrors `mtp_generate`'s own no-room-to-speculate branch
+/// step for step — prefill, sample, then one `forward_batch(&[next])` per
+/// token with the sampler seeing `prompt + generated` — so a divergence from
+/// the speculative run can only come from speculation itself, not from a
+/// different prefill split or a different repetition-penalty context.
+fn gpu_plain_decode(path: &std::path::Path, top_k: Option<usize>) -> Vec<u32> {
+    use llama_rs::model::speculative::SpeculativeBackend;
+
+    let mut gpu = build_gpu_fixture(path, top_k);
+    let vocab = 16;
+    let mut sampler = gpu_mtp_sampler(vocab);
+
+    let mut all_tokens = GPU_MTP_PROMPT.to_vec();
+    let (logits, _hidden) = gpu.prefill(GPU_MTP_PROMPT).expect("prefill must succeed");
+    let mut next = sampler.sample(&logits, &all_tokens);
+
+    let mut generated = Vec::with_capacity(GPU_MTP_MAX_TOKENS);
+    while generated.len() < GPU_MTP_MAX_TOKENS {
+        let steps = gpu
+            .forward_batch(&[next])
+            .expect("single-token forward_batch must succeed");
+        generated.push(next);
+        all_tokens.push(next);
+        let (l, _h) = steps.into_iter().last().expect("one row for one token");
+        next = sampler.sample(&l, &all_tokens);
+    }
+    generated
+}
+
+/// (a) + (b) + (c): greedy MTP on the fused GPU path must emit the exact
+/// token sequence plain GPU decode emits, speculation must actually fire, and
+/// at least one draft must actually be REJECTED so `rollback` runs.
+///
+/// `assert_eq!` on the ids, not a similarity check: greedy MTP is a pure
+/// speedup — every emitted token is the main model's own sample at that
+/// position, whether or not the draft agreed — so any divergence is a bug.
+///
+/// The `drafted > 0 && accepted > 0` pair is what stops that equality from
+/// passing trivially with speculation never firing (this branch's
+/// most-repeated failure mode), and `drafted > accepted` is what stops it from
+/// passing with every draft accepted, which would leave `rollback` — the one
+/// method the trait doc says a GPU implementor cannot inherit correctness for
+/// — unexercised. No special fixture is needed to force the rejections: the
+/// draft block has its own attention/FFN weights and its own private cache, so
+/// its proposal disagrees with the main stack's own next-token choice on most
+/// steps already (observed: 7 drafts, 2 accepted). That is asserted rather
+/// than assumed, so a fixture change that made every draft land fails loudly
+/// instead of silently dropping rollback coverage.
+///
+/// What this test does NOT cover is whether `rollback` actually cleaned up
+/// after those rejections, and that is measured rather than assumed: with
+/// `rollback` mutated to a no-op `Ok(())`, every assertion here still passed.
+/// The fixture plants a dominant `output.weight` column (see
+/// `tests/common/mod.rs`), so the greedy argmax turns only on the SIGN of one
+/// component of the normed hidden state and survives a wrong attended set —
+/// the same reason `gpu_dsa_matches_gpu_dense_below_topk` asserts on logits
+/// rather than on decoded text. The rollback oracle is therefore its own test,
+/// `gpu_mtp_rollback_makes_the_rejected_position_unreachable`, which stages a
+/// rejection directly instead of hoping an end-to-end run surfaces one.
+///
+/// `top_k = Some(2)` against a 15-token prompt so selection is genuinely
+/// sparse, which is the configuration in which the draft block runs its own
+/// indexer against its own key cache (the fixture's GGUF schedule makes
+/// `blk.4` a `Full` layer and leaves `index_share_for_mtp_iteration` false).
+#[test]
+fn gpu_mtp_is_token_identical_to_plain_gpu_decode() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const TOP_K: usize = 2;
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(TOP_K);
+
+    let (speculative, stats) = gpu_mtp_decode(&path, Some(TOP_K));
+    let plain = gpu_plain_decode(&path, Some(TOP_K));
+
+    assert!(
+        stats.drafted > 0,
+        "MTP never drafted, so nothing below proves anything about speculation"
+    );
+    assert!(
+        stats.accepted > 0,
+        "MTP drafted {} times but accepted none, so the accept path never ran",
+        stats.drafted
+    );
+    assert!(
+        stats.drafted > stats.accepted,
+        "every one of {} drafts was accepted, so `rollback` never ran — the \
+         fixture no longer mispredicts and this test has stopped covering the \
+         one method the trait doc says cannot be inherited for free",
+        stats.drafted
+    );
+    assert_eq!(
+        speculative, plain,
+        "greedy MTP on the GPU must be token-identical to plain GPU decode"
+    );
+}
+
+/// `--mtp --gpu` must reach the GPU driver through the engine, not fall back
+/// to plain decode.
+///
+/// The oracle is the OUTPUT rather than the note on stderr: a fallback would
+/// still produce text, so this asserts the speculative and plain engines agree
+/// while the counters (asserted above at the driver level) confirm the
+/// speculative one really speculated. What this test uniquely covers is the
+/// wiring — `Model::mtp_generate` -> `GpuInference::as_speculative` — which no
+/// driver-level test touches.
+#[test]
+fn gpu_mtp_routes_through_the_engine() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let cfg = |use_mtp: bool| llama_rs::EngineConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        temperature: 0.0,
+        max_tokens: 6,
+        max_context_len: Some(64),
+        use_gpu: true,
+        use_mtp,
+        dsa_enabled: true,
+        dsa_top_k: Some(2),
+        ..Default::default()
+    };
+
+    let plain = llama_rs::Engine::load(cfg(false))
+        .expect("tiny GLM-DSA must load on the fused GPU path")
+        .generate(GPU_PROMPT, 6)
+        .expect("plain GPU decode must succeed");
+    let speculative = llama_rs::Engine::load(cfg(true))
+        .expect("tiny GLM-DSA must load on the fused GPU path with --mtp")
+        .generate(GPU_PROMPT, 6)
+        .expect("GPU MTP decode must succeed");
+
+    assert_eq!(
+        speculative, plain,
+        "--mtp --gpu must produce exactly what --gpu produces"
+    );
+}
+
+/// `FORWARD_BATCH_PASS_COUNT` advances by exactly 1 per `forward_batch` call,
+/// not by `tokens.len()` — the requirement
+/// `SpeculativeBackend::forward_batch` states and asks every backend's suite
+/// to check. A loop-over-single-tokens implementation would advance it by 2
+/// on the two-token verify batch MTP actually issues.
+///
+/// Distinct from `gpu_batched_pass_count_advances_once_per_call`, which
+/// measures `process_tokens` directly: this measures the trait method the
+/// policy calls, so an implementation that satisfied the counter inside
+/// `process_tokens` but looped OUTSIDE it in `forward_batch` would still be
+/// caught.
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
+#[test]
+fn gpu_mtp_forward_batch_is_one_pass_per_call() {
+    use llama_rs::model::FORWARD_BATCH_PASS_COUNT;
+    use llama_rs::model::speculative::SpeculativeBackend;
+    use std::sync::atomic::Ordering;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    let mut gpu = build_gpu_fixture(&path, None);
+
+    let before = FORWARD_BATCH_PASS_COUNT.load(Ordering::Relaxed);
+    gpu.forward_batch(&[3, 4])
+        .expect("two-token verify batch must succeed");
+    let after = FORWARD_BATCH_PASS_COUNT.load(Ordering::Relaxed);
+
+    assert_eq!(
+        after - before,
+        1,
+        "a two-token forward_batch must be ONE pass; {} means it looped per token",
+        after - before
+    );
+}
+
+/// `rollback` past the start of the sequence is an error, not a silent
+/// saturation to 0. A `saturating_sub` here would let a policy bug rewind
+/// into a prompt the caller still believes is cached, and the next
+/// `process_tokens` would overwrite prompt KV with generated tokens — wrong
+/// output with nothing reported anywhere.
+#[test]
+fn gpu_mtp_rollback_past_the_start_is_an_error() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::model::speculative::SpeculativeBackend;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    let mut gpu = build_gpu_fixture(&path, None);
+    gpu.prefill_tokens(&[3, 4, 5])
+        .expect("prefill must succeed");
+
+    assert!(
+        gpu.rollback(3).is_ok(),
+        "rolling back exactly to the start must be allowed"
+    );
+    assert_eq!(gpu.position(), 0, "a full rollback must land at position 0");
+    let err = gpu
+        .rollback(1)
+        .expect_err("rolling back below position 0 must be rejected");
+    assert!(
+        format!("{err}").contains("exceeds the current position"),
+        "the error must name the overrun, got: {err}"
+    );
+}
+
+/// `rollback(1)` must make the rejected speculative position unreachable to
+/// every subsequent read — the requirement
+/// [`llama_rs::model::speculative::SpeculativeBackend::rollback`] states, and
+/// the one whose doc warns that the CPU implementor's free correctness "is a
+/// fact about the CPU cache's layout, not a property every implementor gets
+/// automatically".
+///
+/// Staged directly rather than harvested from a full speculative run, because
+/// an end-to-end MTP-vs-plain comparison cannot serve as this oracle — both
+/// reasons measured, not assumed:
+///
+///  * The tiny fixture's dominant `output.weight` column makes the greedy
+///    argmax turn on the sign of a single component, so it survives a wrong
+///    attended set: with `rollback` a no-op `Ok(())`,
+///    `gpu_mtp_is_token_identical_to_plain_gpu_decode` still passed.
+///  * `mtp_generate`'s `max_tokens` cut-off can COMMIT a position whose token
+///    it never emits (the accept branch pushes `draft` only while
+///    `generated.len() < max_tokens`), so the two paths legitimately finish at
+///    different positions for the same emitted tokens — observed 24 vs 23 —
+///    and their device states are then not comparable at all, rollback or no
+///    rollback.
+///
+/// So: one two-row verify batch whose second row is a "rejected" draft, then
+/// `rollback(1)`, then the real next token — against a reference that only
+/// ever wrote the real tokens. Both end at the same position, and one further
+/// token's logits are the read: it attends over every cached position at its
+/// own absolute position, so a `pos` left one too high, or a rejected row left
+/// where the probe can still reach it, both move these numbers.
+///
+/// Exact `assert_eq!` is valid rather than merely strict here:
+/// `gpu_batched_t2_equals_two_sequential_forwards` already pins that a T=2
+/// batched write is byte-identical to two sequential ones, so under a correct
+/// rollback the two caches hold bit-identical contents at every position — and
+/// a tolerance would hide exactly the small perturbation a partially
+/// overwritten row causes.
+///
+/// `top_k = Some(2)` against the 15-token prompt so selection is sparse, which
+/// puts the DSA indexer key cache and `DsaGpu::sel` in the read path too, not
+/// only the MLA KV.
+#[test]
+fn gpu_mtp_rollback_makes_the_rejected_position_unreachable() {
+    use llama_rs::backend::GpuInference;
+    use llama_rs::model::speculative::SpeculativeBackend;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const TOP_K: usize = 2;
+    /// The token the main model accepted at the first speculative position.
+    const KEPT: u32 = 6;
+    /// The drafted token at the second position, which is then rejected.
+    /// Deliberately far from `NEXT` in the fixture's embedding table so a
+    /// surviving row is not numerically close to the correct one.
+    const REJECTED: u32 = 13;
+    /// The token that actually belongs at the rolled-back position.
+    const NEXT: u32 = 7;
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(TOP_K);
+
+    let mut rolled_back = build_gpu_fixture(&path, Some(TOP_K));
+    rolled_back
+        .prefill(GPU_MTP_PROMPT)
+        .expect("prefill must succeed");
+    rolled_back
+        .forward_batch(&[KEPT, REJECTED])
+        .expect("two-row verify batch must succeed");
+    rolled_back.rollback(1).expect("rollback must succeed");
+    rolled_back
+        .forward_batch(&[NEXT])
+        .expect("post-rollback step must succeed");
+
+    let mut reference = build_gpu_fixture(&path, Some(TOP_K));
+    reference
+        .prefill(GPU_MTP_PROMPT)
+        .expect("prefill must succeed");
+    reference
+        .forward_batch(&[KEPT])
+        .expect("first step must succeed");
+    reference
+        .forward_batch(&[NEXT])
+        .expect("second step must succeed");
+
+    assert_eq!(
+        rolled_back.position(),
+        reference.position(),
+        "after rollback(1) the rejected position must be given back, so both \
+         runs sit at the same position"
+    );
+    assert_eq!(
+        gpu_probe_logits(&mut rolled_back),
+        gpu_probe_logits(&mut reference),
+        "the rejected draft must be invisible to a later read: identical \
+         positions and identical cache contents are the only way these logits \
+         can match"
+    );
+}
+
+/// MTP on the STREAMED expert path: the draft block's routed experts must be
+/// fetched from the `ExpertStore` under its own layer index and produce the
+/// same greedy stream as plain streamed decode.
+///
+/// A distinct path from the tests above, not a variation of them. The draft
+/// block registers its experts with the store at `layer_idx == num_layers`
+/// (`build_deepseek_layer` does it for the MTP block exactly as for any
+/// other), and `run_layer` fetches them with that same index — so a
+/// mismatch between the two (say, clamping the index to the main stack)
+/// would either error out of the store or, worse, silently apply layer 0's
+/// experts to the draft block. Neither shows up in a non-streaming test,
+/// where experts are resident and addressed by tensor NAME rather than by
+/// layer index.
+///
+/// The store's fetch counter is asserted to have moved so this cannot pass
+/// with the streamed path never engaged (the resident fallback would still
+/// produce correct output).
+#[test]
+fn gpu_mtp_streamed_experts_reach_the_draft_block() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    // `ExpertStore::validate_budget`'s floor, `top_k * largest_expert * 2`
+    // with `top_k = 2` and a 6144-byte expert — the same tightest-legal
+    // setting the other streamed oracles use.
+    const BUDGET: u64 = 2 * 6144 * 2;
+
+    let (mut gpu, store) = build_streamed_gpu_fixture(&path, BUDGET);
+    let before = store_fetches(&store);
+    let mut sampler = gpu_mtp_sampler(16);
+    let (speculative, stats) = llama_rs::model::speculative::mtp_generate(
+        &mut gpu,
+        GPU_MTP_PROMPT,
+        GPU_MTP_MAX_TOKENS,
+        GPU_MTP_EOS,
+        &mut sampler,
+    )
+    .expect("streamed GPU MTP decode must succeed");
+    let fetched = store_fetches(&store) - before;
+
+    // `build_streamed_gpu_fixture` sets `dsa_top_k` to `None`, so the plain
+    // reference must be built with the same setting or the two differ for a
+    // reason that has nothing to do with streaming.
+    let plain = gpu_plain_decode(&path, None);
+
+    assert!(
+        fetched > 0,
+        "no experts were fetched from the store, so the streamed path never ran"
+    );
+    assert!(stats.drafted > 0, "the draft head must actually draft");
+    assert_eq!(
+        speculative, plain,
+        "streamed MTP must be token-identical to plain decode; a divergence \
+         means the draft block reached the wrong layer's experts"
+    );
+}

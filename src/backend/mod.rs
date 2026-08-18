@@ -320,6 +320,22 @@ pub trait GpuInference: Send {
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         None
     }
+
+    /// This engine as an MTP [`crate::model::speculative::SpeculativeBackend`],
+    /// if it can draft.
+    ///
+    /// Default `None` — most GPU backends have no MTP head, and `--mtp` must
+    /// fall back to plain decode for them rather than fail. Only the CUDA
+    /// DeepSeek fused path (`DeepSeekGpuInference`) overrides it, and only
+    /// when a head is actually loaded.
+    ///
+    /// Returns a trait object rather than running the loop itself so the
+    /// draft/verify acceptance policy stays in
+    /// [`crate::model::speculative::mtp_generate`] — one rule for both
+    /// backends, which is the entire premise of the trait.
+    fn as_speculative(&mut self) -> Option<&mut dyn crate::model::speculative::SpeculativeBackend> {
+        None
+    }
 }
 
 /// Generic wrapper that adapts any [`GpuInference`] engine into a [`Model`].
@@ -389,5 +405,39 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     /// reach them through the `dyn Model` handle without downcasting.
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         self.gpu.lock().ok().and_then(|gpu| gpu.vram_cache_stats())
+    }
+
+    /// MTP speculative decoding driven by the wrapped engine's own
+    /// [`GpuInference::as_speculative`]. `None` when it cannot draft, which
+    /// is every GPU backend except a CUDA DeepSeek/GLM path with a loaded
+    /// MTP head.
+    ///
+    /// The engine's position is reset first when it holds a previous
+    /// sequence's state, mirroring what `Self::forward` does for the plain
+    /// path: `mtp_generate` prefills from position 0, so a leftover position
+    /// would make the prompt attend over another sequence's KV.
+    fn mtp_generate(
+        &self,
+        prompt: &[u32],
+        _ctx: &mut crate::model::InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<crate::model::ModelResult<(Vec<u32>, crate::model::speculative::MtpStats)>> {
+        let mut gpu = match self.gpu.lock() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                return Some(Err(crate::model::ModelError::ConfigError(format!(
+                    "GPU inference lock poisoned: {e}"
+                ))));
+            }
+        };
+        if gpu.position() > 0 {
+            gpu.reset();
+        }
+        let driver = gpu.as_speculative()?;
+        Some(crate::model::speculative::mtp_generate(
+            driver, prompt, max_tokens, eos_token, sampler,
+        ))
     }
 }

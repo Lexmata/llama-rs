@@ -1304,6 +1304,53 @@ impl Engine {
         self.expert_store.as_ref()
     }
 
+    /// Report an MTP run's counters and decode its tokens, shared by every
+    /// backend so `--mtp --gpu` and `--mtp` on CPU cannot drift in what they
+    /// print or how they trim.
+    fn finish_mtp(
+        &self,
+        generated: &[u32],
+        stats: crate::model::speculative::MtpStats,
+        eos: u32,
+    ) -> Result<String, EngineError> {
+        // eprintln (not tracing): the CLI installs no subscriber, and
+        // the acceptance rate is the user-facing point of --mtp.
+        //
+        // The timings ride on the same line because acceptance rate alone
+        // cannot answer whether MTP was a net win: a run at 90% acceptance
+        // still loses if the draft head cost more than the main-model pass
+        // it saved. Reported in milliseconds rather than `Duration`'s Debug
+        // form, which switches units between runs (`1.2ms` vs `450µs`) and
+        // so cannot be eyeballed or diffed across two runs.
+        eprintln!(
+            "MTP: drafted {} accepted {} ({:.0}% acceptance), \
+             draft {:.1}ms verify {:.1}ms",
+            stats.drafted,
+            stats.accepted,
+            100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
+            stats.draft_time.as_secs_f64() * 1000.0,
+            stats.verify_time.as_secs_f64() * 1000.0,
+        );
+        let end = generated
+            .iter()
+            .position(|&t| t == eos)
+            .unwrap_or(generated.len());
+        // Also honor stop patterns, same as the plain path — otherwise a
+        // model emitting a stop pattern under --mtp leaks chat scaffolding
+        // that the plain path would have trimmed, breaking the
+        // "token-identical to the plain path by design" property.
+        let decoded = self.tokenizer.decode(&generated[..end])?;
+        let mut trimmed = decoded.as_str();
+        for pattern in self.chat_template.stop_patterns() {
+            if let Some(idx) = trimmed.find(pattern) {
+                trimmed = &trimmed[..idx];
+                break;
+            }
+        }
+        // Match the plain path's trim (engine.rs returns output.trim()).
+        Ok(trimmed.trim().to_string())
+    }
+
     /// Generate text from a prompt.
     ///
     /// The prompt is automatically wrapped with the detected chat template
@@ -1324,8 +1371,10 @@ impl Engine {
 
     /// Model + backend selection for DeepSeek-family models. With `use_gpu`
     /// and the cuda feature, the model is consumed into the fused full-GPU
-    /// forward (resident activations, MLA kernels); MTP speculative decoding
-    /// is unavailable on the GPU path (the plain fused decode runs instead).
+    /// forward (resident activations, MLA kernels). MTP speculative decoding
+    /// runs on that path too, through `Model::mtp_generate` ->
+    /// `GpuInference::as_speculative` -> the shared
+    /// `speculative::mtp_generate` policy.
     fn select_deepseek_model(
         mut model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
@@ -1369,12 +1418,6 @@ impl Engine {
                 vram_budget,
             ) {
                 Ok(gpu) => {
-                    if engine_config.use_mtp {
-                        eprintln!(
-                            "note: --mtp is not available on the fused GPU path; \
-                             running plain GPU decoding"
-                        );
-                    }
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, model_config, architecture);
                     (
@@ -1432,72 +1475,29 @@ impl Engine {
                     "note: --mtp requires greedy decoding (temperature 0); \
                      running plain decode"
                 );
-            } else if let Some(ds) = self.model.as_deepseek() {
-                if !ds.has_mtp() {
-                    eprintln!(
-                        "note: --mtp requested but the loaded model has no MTP \
-                         head; running plain decode"
-                    );
-                } else if let Some(cache) = ctx.mla_cache.as_mut() {
-                    let eos = self.tokenizer.special_tokens.eos_token_id;
-                    let (generated, stats) = ds
-                        .generate_mtp(
-                            &tokens,
-                            cache,
-                            ctx.backend.as_ref(),
-                            max_tokens,
-                            eos,
-                            &mut sampler,
-                        )
-                        .map_err(EngineError::Model)?;
-                    // eprintln (not tracing): the CLI installs no subscriber, and
-                    // the acceptance rate is the user-facing point of --mtp.
-                    //
-                    // The timings ride on the same line because acceptance rate alone
-                    // cannot answer whether MTP was a net win: a run at 90% acceptance
-                    // still loses if the draft head cost more than the main-model pass
-                    // it saved. Reported in milliseconds rather than `Duration`'s Debug
-                    // form, which switches units between runs (`1.2ms` vs `450µs`) and
-                    // so cannot be eyeballed or diffed across two runs.
-                    eprintln!(
-                        "MTP: drafted {} accepted {} ({:.0}% acceptance), \
-                         draft {:.1}ms verify {:.1}ms",
-                        stats.drafted,
-                        stats.accepted,
-                        100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
-                        stats.draft_time.as_secs_f64() * 1000.0,
-                        stats.verify_time.as_secs_f64() * 1000.0,
-                    );
-                    let end = generated
-                        .iter()
-                        .position(|&t| t == eos)
-                        .unwrap_or(generated.len());
-                    // Also honor stop patterns, same as the plain path below —
-                    // otherwise a model emitting a stop pattern under --mtp
-                    // leaks chat scaffolding that the plain path would have
-                    // trimmed, breaking the "token-identical to the plain
-                    // path by design" comment this block used to make untrue.
-                    let decoded = self.tokenizer.decode(&generated[..end])?;
-                    let mut trimmed = decoded.as_str();
-                    for pattern in self.chat_template.stop_patterns() {
-                        if let Some(idx) = trimmed.find(pattern) {
-                            trimmed = &trimmed[..idx];
-                            break;
-                        }
-                    }
-                    // Match the plain path's trim (engine.rs returns output.trim()).
-                    return Ok(trimmed.trim().to_string());
-                } else {
-                    eprintln!(
-                        "note: --mtp requires an MLA cache; \
-                         running plain decode"
-                    );
-                }
             } else {
-                eprintln!(
-                    "note: --mtp requires a DeepSeek/GLM-5.2 model; \
-                     running plain decode"
-                );
+                let eos = self.tokenizer.special_tokens.eos_token_id;
+                // One hook for both backends (`Model::mtp_generate`): the CPU
+                // DeepSeek model drives `CpuMtpDriver`, the fused CUDA path
+                // drives `DeepSeekGpuInference` through
+                // `GpuInference::as_speculative`, and BOTH run the single
+                // acceptance policy in `speculative::mtp_generate`. `None`
+                // means "this model/backend pair cannot draft" — no head, or
+                // no MLA cache on the CPU path — and is a fall-back, not an
+                // error.
+                match self
+                    .model
+                    .mtp_generate(&tokens, &mut ctx, max_tokens, eos, &mut sampler)
+                {
+                    Some(run) => {
+                        let (generated, stats) = run.map_err(EngineError::Model)?;
+                        return self.finish_mtp(&generated, stats, eos);
+                    }
+                    None => eprintln!(
+                        "note: --mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
+                         head (and, on the CPU path, an MLA cache); running plain decode"
+                    ),
+                }
             }
         }
 

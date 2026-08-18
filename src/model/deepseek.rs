@@ -1138,6 +1138,32 @@ impl Model for DeepSeekModel {
     fn as_deepseek(&self) -> Option<&DeepSeekModel> {
         Some(self)
     }
+
+    /// CPU MTP speculative decoding, via [`CpuMtpDriver`]. `None` when this
+    /// model has no loaded MTP head, or when `ctx` carries no MLA cache to
+    /// drive it against — both are "fall back to plain decode", not errors.
+    fn mtp_generate(
+        &self,
+        prompt: &[u32],
+        ctx: &mut InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<ModelResult<(Vec<u32>, MtpStats)>> {
+        if !self.has_mtp() {
+            return None;
+        }
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.mla_cache.as_mut()?;
+        Some(self.generate_mtp(
+            prompt,
+            cache,
+            backend.as_ref(),
+            max_tokens,
+            eos_token,
+            sampler,
+        ))
+    }
 }
 
 impl DeepSeekModel {

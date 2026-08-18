@@ -50,7 +50,10 @@ use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig};
 
 use crate::backend::{BackendError, BackendResult, GpuInference};
 use crate::model::deepseek::{DeepSeekFfn, DeepSeekModel};
+use crate::model::speculative::SpeculativeBackend;
 use crate::model::streaming::{ExpertStore, VramExpertCache};
+use crate::model::{ModelError, ModelResult};
+use crate::tensor::Tensor;
 
 use super::dequant_weights::{GpuWeightStore, upload_deepseek_weights};
 use super::gpu_only::{
@@ -132,6 +135,55 @@ pub const MAX_BATCH_ROWS: usize = 8;
 #[cfg(any(debug_assertions, feature = "diagnostics"))]
 pub static MOE_UNION_EXPERT_TOTAL: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// The scalar shape constants one forward call's layer bodies need, read out
+/// of [`crate::model::ModelConfig`] once per call.
+///
+/// A `Copy` bundle rather than a dozen positional arguments: `run_layer`
+/// already takes four, and every one of these is the same for every layer of
+/// every row of a call. Reading them once per call (not once per layer) is
+/// the property the old inline locals had, and this preserves it while
+/// letting the layer body move out of `process_tokens`.
+#[derive(Debug, Clone, Copy)]
+struct LayerDims {
+    hidden_size: usize,
+    heads: usize,
+    qk_head: usize,
+    qk_nope: usize,
+    qk_rope: usize,
+    v_head: usize,
+    kv_lora: usize,
+    norm_eps: f32,
+    /// `0` when the model takes the direct `q_proj` path (no Q-LoRA), which
+    /// is also the only case where nothing reads it.
+    q_lora_rank: usize,
+    intermediate_size: usize,
+    expert_intermediate_size: usize,
+    n_shared_experts: usize,
+    /// Row stride of `expert_slots`: slot `(row, position)` lives at
+    /// `row * top_k + position`.
+    top_k: usize,
+}
+
+impl LayerDims {
+    fn from_config(cfg: &crate::model::ModelConfig) -> Self {
+        Self {
+            hidden_size: cfg.hidden_size,
+            heads: cfg.num_heads,
+            qk_head: cfg.mla.qk_head_dim(),
+            qk_nope: cfg.mla.qk_nope_head_dim,
+            qk_rope: cfg.mla.qk_rope_head_dim,
+            v_head: cfg.mla.v_head_dim,
+            kv_lora: cfg.mla.kv_lora_rank,
+            norm_eps: cfg.norm_eps,
+            q_lora_rank: cfg.mla.q_lora_rank.unwrap_or(0),
+            intermediate_size: cfg.intermediate_size,
+            expert_intermediate_size: cfg.expert_intermediate_size,
+            n_shared_experts: cfg.deepseek_moe.n_shared_experts,
+            top_k: cfg.num_experts_per_token,
+        }
+    }
+}
 
 struct LayerMeta {
     has_q_lora: bool,
@@ -268,6 +320,33 @@ impl LayerWeightNames {
             expert_down,
         }
     }
+}
+
+/// GPU weight-store names for the MTP draft head's non-block tensors.
+///
+/// `Some` exactly when [`DeepSeekModel::mtp`] is `Some`. The draft block's
+/// transformer weights, KV cache, and (when it indexes) DSA key cache are NOT
+/// here — they live at index `num_layers` of the same per-block vectors the
+/// main stack uses, which is what lets [`DeepSeekGpuInference::draft`] reuse
+/// [`DeepSeekGpuInference::run_layer`] rather than reimplement a layer. What
+/// is left over is exactly the head's own five tensors.
+///
+/// Names, not device slices: the two scratch buffers the head needs are
+/// direct fields of [`DeepSeekGpuInference`] instead, because a `&mut` to a
+/// buffer inside this `Option` cannot coexist with the `&` to the name beside
+/// it, while two distinct fields of `self` borrow disjointly.
+struct MtpNames {
+    /// `enorm(emb(token))` / `hnorm(hidden)` norm weights.
+    enorm: String,
+    hnorm: String,
+    /// `[enorm | hnorm] -> hidden_size` fusion projection.
+    eh_proj: String,
+    /// Pre-logits norm (`nextn.shared_head_norm`).
+    head_norm: String,
+    /// Draft logits projection. On GLM-5.2's partial-block shape this is
+    /// literally the main model's `output.weight` (the head is a clone of
+    /// `lm_head`), which is why nothing extra had to be uploaded for it.
+    head: String,
 }
 
 /// Device state for GLM-5.2's DSA sparse attention on the fused path.
@@ -431,6 +510,23 @@ pub struct DeepSeekGpuInference {
 
     /// DSA sparse-attention state (GLM-5.2). `None` = dense attention.
     dsa: Option<DsaGpu>,
+
+    /// MTP draft-head weight names. `None` = this model cannot draft, and
+    /// [`GpuInference::as_speculative`] answers `None` so `--mtp` falls back
+    /// to plain decode rather than half-running a head that is not there.
+    mtp: Option<MtpNames>,
+    /// `[2 * hidden_size]`: `enorm(emb(token))` in row 0 and
+    /// `hnorm(hidden)` in row 1, so `eh_proj` (whose input width IS
+    /// `2 * hidden_size`) reads the concatenation as one row without a
+    /// separate concat kernel or a host round-trip. Length 1 (the `alloc`
+    /// floor) when no MTP head is loaded.
+    mtp_fused: CudaSlice<f32>,
+    /// `[hidden_size]`: the main model's hidden state as handed to
+    /// [`crate::model::speculative::SpeculativeBackend::draft`]. A dedicated
+    /// buffer rather than `hidden_alt`, which the draft's own layer pass
+    /// overwrites on its first residual add — while `hnorm` still needs to
+    /// read this. Length 1 when no MTP head is loaded.
+    mtp_hidden_in: CudaSlice<f32>,
 }
 
 /// What one layer does with the DSA selection carried through a single
@@ -791,6 +887,39 @@ impl DeepSeekGpuInference {
             _ => None,
         };
 
+        // MTP draft head (Task 7). Names come off the LOADED tensors rather
+        // than being re-formatted from `blk.{num_layers}.nextn.*`: on
+        // GLM-5.2's partial-block shape the head is a clone of the main
+        // `lm_head`, so its name is `output.weight` and no formatted name
+        // would find it. Reading the name the uploader keyed on is the only
+        // way the two cannot drift.
+        let mtp = match model.mtp() {
+            None => None,
+            Some(head) => {
+                let name = |t: &crate::tensor::Tensor, what: &str| -> BackendResult<String> {
+                    t.name().map(str::to_string).ok_or_else(|| {
+                        BackendError::Unsupported(format!(
+                            "MTP draft head's {what} tensor has no name, so it cannot be \
+                             uploaded to or looked up in the GPU weight store"
+                        ))
+                    })
+                };
+                Some(MtpNames {
+                    enorm: name(&head.enorm.weight, "enorm")?,
+                    hnorm: name(&head.hnorm.weight, "hnorm")?,
+                    eh_proj: name(&head.eh_proj.weight, "eh_proj")?,
+                    head_norm: name(&head.head_norm.weight, "shared_head_norm")?,
+                    head: name(&head.head.weight, "shared_head")?,
+                })
+            }
+        };
+        // Zero-width (well, `alloc`-floor) when there is no head to draft
+        // with, so a non-MTP model pays nothing for these.
+        let (mtp_fused_len, mtp_hidden_len) = match mtp {
+            Some(_) => (2 * hidden_size, hidden_size),
+            None => (0, 0),
+        };
+
         let this = Self {
             cfg: cfg.clone(),
             layer_meta,
@@ -850,6 +979,9 @@ impl DeepSeekGpuInference {
                 .alloc_zeros::<i32>(MAX_BATCH_ROWS)
                 .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
             dsa,
+            mtp,
+            mtp_fused: alloc(mtp_fused_len)?,
+            mtp_hidden_in: alloc(mtp_hidden_len)?,
             model,
         };
         eprintln!(
@@ -1160,6 +1292,864 @@ impl DeepSeekGpuInference {
         Ok(())
     }
 
+    /// One MTP draft step on the device: predict the token after `token`,
+    /// given the MAIN model's final pre-`output_norm` hidden state at
+    /// `token`'s predecessor. Returns raw draft logits.
+    ///
+    /// The head is `eh_proj([enorm(emb(token)) | hnorm(hidden)])` fed through
+    /// the draft block, then `shared_head_norm` and the draft head's logits
+    /// projection — the same five tensors and the same order as
+    /// `MtpHead::forward` on the CPU path, with the block itself running
+    /// through [`Self::run_layer`] at block index `num_layers` so it is
+    /// literally the same layer implementation the main stack uses.
+    ///
+    /// Does NOT touch `self.pos`: `SpeculativeBackend::draft` requires the
+    /// draft not advance the position the next `forward_batch` writes at, and
+    /// the draft block's cache is indexed by the main model's current
+    /// position rather than a counter of its own — matching
+    /// `CpuMtpDriver::draft`, which re-points `mtp_cache.seq_len` at
+    /// `cache.seq_len` on every step for exactly that reason (after a
+    /// rejection the draft must re-target the corrected position, not march
+    /// past it).
+    fn draft_head_step(&mut self, hidden: &Tensor, token: u32) -> BackendResult<Vec<f32>> {
+        let dims = LayerDims::from_config(&self.cfg);
+        let hidden_size = dims.hidden_size;
+        let layer_idx = self.cfg.num_layers;
+        let position = self.pos;
+
+        if self.mtp.is_none() {
+            return Err(BackendError::Unsupported(
+                "MTP draft requested but this model carries no loaded MTP head".into(),
+            ));
+        }
+        if position >= self.max_seq {
+            return Err(BackendError::OperationFailed(format!(
+                "MTP draft at position {position} would exceed context length {}",
+                self.max_seq
+            )));
+        }
+        let h = hidden.as_f32()?;
+        if h.len() != hidden_size {
+            return Err(BackendError::OperationFailed(format!(
+                "MTP draft: hidden state is {} wide, expected hidden_size {hidden_size}",
+                h.len()
+            )));
+        }
+
+        self.stream
+            .memcpy_htod(h, &mut self.mtp_hidden_in.slice_mut(0..hidden_size))
+            .map_err(|e| BackendError::OperationFailed(format!("MTP hidden upload: {e}")))?;
+        let emb = self
+            .model
+            .embed_token_pub(token)
+            .map_err(|e| BackendError::OperationFailed(format!("MTP embed: {e}")))?;
+        self.stream
+            .memcpy_htod(emb.as_f32()?, &mut self.hidden.slice_mut(0..hidden_size))
+            .map_err(|e| BackendError::OperationFailed(format!("MTP embed upload: {e}")))?;
+        // Row 0's causal position for the draft block's kernels. Written
+        // fresh here rather than inherited from the last `process_tokens`
+        // call, whose `positions_buf[0]` is the FIRST verified row's
+        // position, not the draft's.
+        self.stream
+            .memcpy_htod(&[position as i32], &mut self.positions_buf.slice_mut(0..1))
+            .map_err(|e| BackendError::OperationFailed(format!("MTP positions upload: {e}")))?;
+
+        {
+            // Borrowing the names out of `self.mtp` while the buffers below
+            // are borrowed mutably works only because they are DISJOINT
+            // fields of `self` — see `MtpNames`'s doc.
+            let names = self
+                .mtp
+                .as_ref()
+                .ok_or_else(|| BackendError::Unsupported("MTP head vanished mid-draft".into()))?;
+            norm_gpu_rows(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                hidden_size,
+                dims.norm_eps,
+                &names.enorm,
+                "__no_bias__",
+                0,
+                0,
+                1,
+                &self.hidden,
+                &mut self.mtp_fused,
+            )?;
+            // `out_row_offset = 1` at row stride `hidden_size` puts this in
+            // the SECOND half of `mtp_fused`, which is the concatenation
+            // `eh_proj` expects — `[enorm(emb) | hnorm(h)]`, embedding first,
+            // matching `MtpHead::forward`'s `fused_in`. Swapping the halves
+            // would multiply each half by the other's weight block and is
+            // silent.
+            norm_gpu_rows(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                hidden_size,
+                dims.norm_eps,
+                &names.hnorm,
+                "__no_bias__",
+                0,
+                1,
+                1,
+                &self.mtp_hidden_in,
+                &mut self.mtp_fused,
+            )?;
+            linear_gpu_rows(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                &names.eh_proj,
+                None,
+                0,
+                0,
+                1,
+                &self.mtp_fused,
+                &mut self.hidden,
+            )?;
+        }
+
+        // The draft block's own selection slot, scoped to this call — never
+        // the main stack's. A DSA selection names rows of the specific KV
+        // cache its indexer scored, and the draft block's cache is private
+        // (CAI-31, and `DsaConfig::index_share_for_mtp_iteration`'s doc).
+        // `run_layer` derives its row count from this slice's length, so a
+        // draft is a one-row pass.
+        let mut carried_selection = [None; 1];
+        self.run_layer(layer_idx, dims, position, &mut carried_selection)?;
+
+        let names = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| BackendError::Unsupported("MTP head vanished mid-draft".into()))?;
+        norm_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            hidden_size,
+            dims.norm_eps,
+            &names.head_norm,
+            "__no_bias__",
+            0,
+            0,
+            1,
+            &self.hidden,
+            &mut self.h_norm,
+        )?;
+        linear_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &names.head,
+            None,
+            0,
+            0,
+            1,
+            &self.h_norm,
+            &mut self.logits_buf,
+        )?;
+        let vocab_size = self.cfg.vocab_size;
+        self.stream
+            .clone_dtoh(&self.logits_buf.slice(0..vocab_size))
+            .map_err(|e| BackendError::OperationFailed(format!("MTP draft logits dl: {e}")))
+    }
+
+    /// The transformer block at `layer_idx`, which for `layer_idx ==
+    /// num_layers` is the MTP draft block. It is deliberately NOT reachable
+    /// through `self.model.layers()`, which would panic on that index: the
+    /// draft block lives on `DeepSeekModel::mtp`, and the fused path merely
+    /// addresses it as one past the main stack (see `from_model`'s `blocks`).
+    fn block(&self, layer_idx: usize) -> BackendResult<&crate::model::deepseek::DeepSeekLayer> {
+        if let Some(layer) = self.model.layers().get(layer_idx) {
+            return Ok(layer);
+        }
+        if layer_idx == self.cfg.num_layers
+            && let Some(mtp) = self.model.mtp()
+        {
+            return Ok(&mtp.block);
+        }
+        Err(BackendError::OperationFailed(format!(
+            "no block at index {layer_idx} ({} main layers, MTP draft block {})",
+            self.cfg.num_layers,
+            if self.model.mtp().is_some() {
+                "loaded"
+            } else {
+                "absent"
+            },
+        )))
+    }
+
+    /// One block's forward over `n_rows` rows: attention (norm, Q/KV
+    /// projections, DSA selection, rope-write, dense/sparse attend, output
+    /// projection, residual) then FFN (norm, dense-or-MoE, residual). Rows
+    /// `0..n_rows` of every T-wide activation buffer are consumed and
+    /// produced in place, and `self.hidden` holds the block's output on
+    /// return (the two residual adds each swap `hidden`/`hidden_alt`, so the
+    /// count is even and `hidden` is the live buffer either way).
+    ///
+    /// Extracted from [`Self::process_tokens`]'s layer loop so the MTP draft
+    /// head can run its block (`layer_idx == num_layers`) through the SAME
+    /// body rather than a second implementation of it. That sharing is the
+    /// whole correctness argument for GPU MTP: the draft block is an ordinary
+    /// DeepSeek block with its own weights and caches, and every oracle that
+    /// pins the main stack's per-layer behavior therefore pins the draft
+    /// block's too. Nothing in here reads `self.pos` or
+    /// `FORWARD_BATCH_PASS_COUNT` — `start_pos` is a parameter and the
+    /// counter belongs to `process_tokens`, so a draft neither advances the
+    /// position the next verify writes at (which
+    /// `SpeculativeBackend::draft` forbids) nor inflates the batching
+    /// counter.
+    ///
+    /// `carried_selection` is the per-row DSA selection LENGTH in force,
+    /// carried across the caller's layer loop; its length IS the row count.
+    fn run_layer(
+        &mut self,
+        layer_idx: usize,
+        dims: LayerDims,
+        start_pos: usize,
+        carried_selection: &mut [Option<usize>],
+    ) -> BackendResult<()> {
+        let LayerDims {
+            hidden_size,
+            heads,
+            qk_head,
+            qk_nope,
+            qk_rope,
+            v_head,
+            kv_lora,
+            norm_eps,
+            q_lora_rank,
+            intermediate_size,
+            expert_intermediate_size,
+            n_shared_experts,
+            top_k,
+        } = dims;
+        let t = carried_selection.len();
+        let meta_q_lora = self.layer_meta[layer_idx].has_q_lora;
+        let meta_is_moe = self.layer_meta[layer_idx].is_moe;
+        let meta_mscale = self.layer_meta[layer_idx].cos_sin_mscale;
+        let meta_softmax_scale = self.layer_meta[layer_idx].softmax_scale;
+
+        // ---- Attention: batched norm + Q/KV projections (row-parallel, no cross-row dependency) ----
+        norm_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            hidden_size,
+            norm_eps,
+            &self.layer_names[layer_idx].attn_norm,
+            "__no_bias__",
+            0,
+            0,
+            t,
+            &self.hidden,
+            &mut self.h_norm,
+        )?;
+
+        if !meta_q_lora {
+            linear_gpu_rows(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                &self.layer_names[layer_idx].attn_q,
+                None,
+                0,
+                0,
+                t,
+                &self.h_norm,
+                &mut self.q_buf,
+            )?;
+        } else {
+            linear_gpu_rows(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                &self.layer_names[layer_idx].attn_q_a,
+                None,
+                0,
+                0,
+                t,
+                &self.h_norm,
+                &mut self.qa_buf,
+            )?;
+            norm_gpu_rows(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                q_lora_rank,
+                norm_eps,
+                &self.layer_names[layer_idx].attn_q_a_norm,
+                "__no_bias__",
+                0,
+                0,
+                t,
+                &self.qa_buf,
+                &mut self.qa_norm_buf,
+            )?;
+            linear_gpu_rows(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                &self.layer_names[layer_idx].attn_q_b,
+                None,
+                0,
+                0,
+                t,
+                &self.qa_norm_buf,
+                &mut self.q_buf,
+            )?;
+        }
+
+        linear_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].attn_kv_a_mqa,
+            None,
+            0,
+            0,
+            t,
+            &self.h_norm,
+            &mut self.kva_buf,
+        )?;
+        // c_kv = first kv_lora dims of each row; the two buffers have
+        // different row strides (kva_buf: kv_lora + qk_rope, ckv_buf:
+        // kv_lora), so this is a strided sub-range copy per row rather
+        // than a single whole-buffer memcpy or kernel launch — layout
+        // bookkeeping, not one of the linear/norm/add/activation stages
+        // this task batches.
+        for row in 0..t {
+            let src_off = row * (kv_lora + qk_rope);
+            let dst_off = row * kv_lora;
+            self.stream
+                .memcpy_dtod(
+                    &self.kva_buf.slice(src_off..src_off + kv_lora),
+                    &mut self.ckv_buf.slice_mut(dst_off..dst_off + kv_lora),
+                )
+                .map_err(|e| BackendError::OperationFailed(format!("ckv slice: {e}")))?;
+        }
+        norm_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            kv_lora,
+            norm_eps,
+            &self.layer_names[layer_idx].attn_kv_a_norm,
+            "__no_bias__",
+            0,
+            0,
+            t,
+            &self.ckv_buf,
+            &mut self.ckv_norm_buf,
+        )?;
+        linear_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].attn_kv_b,
+            None,
+            0,
+            0,
+            t,
+            &self.ckv_norm_buf,
+            &mut self.kvb_buf,
+        )?;
+
+        // ---- Attention: batched DSA select ----
+        //
+        // GLM-5.2 phase 6d, Task 4: the three-role dispatch is unchanged,
+        // but the `Computes` arm is now ONE call covering every row —
+        // `dsa_select_rows` batches the indexer's launches and, more to
+        // the point, coalesces T score downloads into one, since each
+        // download drains the CUDA stream. The other two roles are pure
+        // host bookkeeping and stay a per-row loop.
+        match self.dsa_layer_role(layer_idx) {
+            DsaLayerRole::Computes => {
+                self.dsa_select_rows(layer_idx, start_pos, carried_selection)?;
+            }
+            DsaLayerRole::ClearsCarried => carried_selection.fill(None),
+            DsaLayerRole::ReusesCarried => {
+                // Leaves `carried_selection` exactly as it stands; the
+                // only work is telling the diagnostics counter apart from
+                // a dense layer, which the logits cannot.
+                #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+                {
+                    for carried in carried_selection.iter() {
+                        if carried.is_some() {
+                            crate::model::DSA_SELECTION_REUSE_COUNT
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Attention: batched rope-write ----
+        //
+        // GLM-5.2 phase 6d, Task 3: unlike DSA selection above and
+        // attend below, rope-write has no cross-row branching — every
+        // row rotates its own q_pe/k_pe and writes its own cache slot at
+        // its own `position`, with no ordering constraint between rows
+        // (see the Task 3 brief). So this is ONE launch across all `t`
+        // rows, with each row's causal position coming from
+        // `positions_buf` (a device array, not a scalar base — see that
+        // field's doc comment for the failure mode this avoids).
+        mla_rope_write_gpu_rows(
+            &self.kernels,
+            &self.stream,
+            &mut self.q_buf,
+            &self.kva_buf,
+            &self.kvb_buf,
+            &mut self.k_caches[layer_idx],
+            &mut self.v_caches[layer_idx],
+            &self.inv_freq,
+            meta_mscale,
+            &self.positions_buf,
+            heads,
+            qk_nope,
+            qk_rope,
+            v_head,
+            self.max_seq,
+            kv_lora,
+            0,
+            t,
+        )?;
+
+        // ---- Attention: batched dense/sparse attend ----
+        //
+        // Every row's key/value is in the cache now, so this only
+        // dispatches attention. `mla_attn_rows` (dense) and
+        // `mla_attn_sparse_rows` (sparse) are different kernels, so one
+        // launch cannot mix dense and sparse rows; instead, rows are
+        // grouped into maximal contiguous runs sharing the same
+        // dense-vs-sparse branch and each run gets ONE launch — not one
+        // launch per row as before Task 3. In practice there is at most
+        // one dense run followed by one sparse run per layer (a DSA-off
+        // model clears every row, giving one all-dense run; a DSA-on
+        // model's `seq_len <= top_k` dense fallback is monotonic in
+        // `position`), but the grouping loop below does not assume
+        // that — it groups by whatever `carried_selection` actually
+        // says, so a hypothetical non-monotonic mix still gets correct
+        // (if less efficient) per-run batching rather than silently
+        // misattending.
+        //
+        // Only reachable when at least one row actually computed/carried
+        // a selection this layer — a DSA-on model still pays this upload
+        // on every dense layer otherwise (M-3: gating on `self.dsa.
+        // is_some()` alone is not enough, since `dsa` being `Some` says
+        // nothing about whether THIS layer's rows are sparse). This is
+        // also what makes "entries for dense rows are never read"
+        // (`sel_lens_buf`'s field doc) structurally true rather than
+        // true only by inspection of the run-scan below.
+        let any_sparse = carried_selection.iter().any(Option::is_some);
+        if any_sparse {
+            // Fixed-size, stack-allocated (M-2): a fresh `Vec` here would
+            // be a heap allocation per layer, ~90 times per token at
+            // GLM-5.2 depth — the same hot-path-allocations rule this
+            // file already follows for `hidden_size`/`heads`/etc. above.
+            let mut sel_lens_host = [0i32; MAX_BATCH_ROWS];
+            for (row, sel) in carried_selection.iter().enumerate() {
+                sel_lens_host[row] = sel.unwrap_or(0) as i32;
+            }
+            self.stream
+                .memcpy_htod(&sel_lens_host[..t], &mut self.sel_lens_buf.slice_mut(0..t))
+                .map_err(|e| BackendError::OperationFailed(format!("sel_lens upload: {e}")))?;
+        }
+
+        // Hoisted out of the run-scan loop (M-4): `self.dsa.is_some()` is
+        // loop-invariant, so re-evaluating it every inner iteration was
+        // pointless work, not a correctness issue.
+        let dsa_on = self.dsa.is_some();
+        let mut row = 0;
+        while row < t {
+            let is_sparse = carried_selection[row].is_some() && dsa_on;
+            let mut run_len = 1;
+            while row + run_len < t
+                && (carried_selection[row + run_len].is_some() && dsa_on) == is_sparse
+            {
+                run_len += 1;
+            }
+
+            // Matching on the pair keeps the "a selection implies DSA
+            // state" invariant unrepresentable rather than asserted: no
+            // `dsa` borrow, no sparse launch.
+            match (is_sparse, self.dsa.as_ref()) {
+                (true, Some(dsa)) => {
+                    mla_attn_sparse_gpu_rows(
+                        &self.kernels,
+                        &self.stream,
+                        &self.q_buf,
+                        &self.k_caches[layer_idx],
+                        &self.v_caches[layer_idx],
+                        &mut self.scores_scratch,
+                        &mut self.attn_out,
+                        &dsa.sel,
+                        &self.sel_lens_buf,
+                        meta_softmax_scale,
+                        heads,
+                        qk_head,
+                        v_head,
+                        self.max_seq,
+                        row,
+                        run_len,
+                    )?;
+                }
+                _ => {
+                    mla_attn_gpu_rows(
+                        &self.kernels,
+                        &self.stream,
+                        &self.q_buf,
+                        &self.k_caches[layer_idx],
+                        &self.v_caches[layer_idx],
+                        &mut self.scores_scratch,
+                        &mut self.attn_out,
+                        &self.positions_buf,
+                        meta_softmax_scale,
+                        heads,
+                        qk_head,
+                        v_head,
+                        self.max_seq,
+                        row,
+                        run_len,
+                    )?;
+                }
+            }
+
+            row += run_len;
+        }
+
+        // ---- Attention: batched output projection + residual add ----
+        linear_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &self.layer_names[layer_idx].attn_output,
+            None,
+            0,
+            0,
+            t,
+            &self.attn_out,
+            &mut self.proj_buf,
+        )?;
+        add_gpu_rows(
+            &self.kernels,
+            &self.stream,
+            hidden_size,
+            0,
+            t,
+            &self.hidden,
+            &self.proj_buf,
+            &mut self.hidden_alt,
+        )?;
+        std::mem::swap(&mut self.hidden, &mut self.hidden_alt);
+
+        // ---- FFN ----
+        norm_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            hidden_size,
+            norm_eps,
+            &self.layer_names[layer_idx].ffn_norm,
+            "__no_bias__",
+            0,
+            0,
+            t,
+            &self.hidden,
+            &mut self.h_norm,
+        )?;
+
+        if !meta_is_moe {
+            // Dense FFN has no cross-row dependency (same weights for
+            // every row): batch all T rows through swiglu in one call
+            // each, same as the projection stages above.
+            swiglu_ffn(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                &self.h_norm,
+                &mut self.ffn_gate,
+                &mut self.ffn_up,
+                &mut self.ffn_act,
+                &mut self.ffn_down,
+                &self.layer_names[layer_idx].ffn_gate,
+                &self.layer_names[layer_idx].ffn_up,
+                &self.layer_names[layer_idx].ffn_down,
+                intermediate_size,
+                RowSpan {
+                    in_row: 0,
+                    out_row: 0,
+                    n_rows: t,
+                },
+            )?;
+            self.stream
+                .memcpy_dtod(&self.ffn_down, &mut self.ffn_accum)
+                .map_err(|e| BackendError::OperationFailed(format!("ffn copy: {e}")))?;
+        } else {
+            // MoE routing differs per row, so expert application stays a
+            // per-(row, position) loop reading row `r`'s slice of the
+            // T-wide `h_norm` and accumulating into row `r`'s slice of
+            // `ffn_accum`. What IS shared across rows is the streamed
+            // FETCH — see the union below.
+            self.stream
+                .memset_zeros(&mut self.ffn_accum)
+                .map_err(|e| BackendError::OperationFailed(format!("zero: {e}")))?;
+
+            let e_inter = expert_intermediate_size;
+
+            // ONE download for the whole batch's routing decision, not one
+            // per row. `clone_dtoh` is a stream synchronisation, not just a
+            // transfer: it drains every kernel queued for this layer before
+            // returning. GLM-5.2 has ~75 MoE layers, so a per-row download
+            // costs `75 * T` full pipeline drains per call — the same
+            // argument Task 4 applied to the DSA score download, over 3.5x
+            // as many layers. The rows' normed hidden states are contiguous
+            // (row `r` at `r * hidden_size`), so one copy covers them all
+            // and each row reads back its own disjoint slice.
+            let h_all = self
+                .stream
+                .clone_dtoh(&self.h_norm.slice(0..t * hidden_size))
+                .map_err(|e| BackendError::OperationFailed(format!("route dl: {e}")))?;
+            // `select_experts` itself is unchanged and still runs once per
+            // row over that row's own slice — routing stays host-side and
+            // shared with the CPU path by design.
+            let routes: Vec<(Vec<usize>, Vec<f32>)> = {
+                // `self.block`, not `self.model.layers()[layer_idx]`: at
+                // `layer_idx == num_layers` this body is running the MTP
+                // draft block, which is not in `layers()` and would panic
+                // on the index.
+                let DeepSeekFfn::Moe(moe) = &self.block(layer_idx)?.ffn else {
+                    return Err(BackendError::OperationFailed(format!(
+                        "block {layer_idx}: layer meta says MoE but the block is dense"
+                    )));
+                };
+                (0..t)
+                    .map(|row| {
+                        let off = row * hidden_size;
+                        moe.select_experts(&h_all[off..off + hidden_size])
+                            .map_err(|e| BackendError::OperationFailed(format!("route: {e}")))
+                    })
+                    .collect::<BackendResult<Vec<_>>>()?
+            };
+
+            if let Some(store) = self.expert_store.clone() {
+                // Streamed path (spec §3): source each selected expert's
+                // bytes from the RAM store (NVMe → page cache → RAM),
+                // upload-on-miss into the VRAM cache, resolve swiglu from
+                // the cached VRAM handle.
+                //
+                // The fetch is UNIONED across the batch's rows: two rows of
+                // an MTP verify (or of a prefill chunk) routing to the same
+                // expert used to pull it twice, and at prefill widths that
+                // dominates. Union dedup is a fetch-order and fetch-count
+                // change ONLY — see the slot-fill note below for why it
+                // cannot move the math.
+                let mut seen = std::collections::HashSet::new();
+                let mut union: Vec<usize> = Vec::new();
+                for (idx, _) in routes.iter() {
+                    if idx.len() > top_k {
+                        return Err(BackendError::OperationFailed(format!(
+                            "routing returned {} experts, above top_k {top_k}",
+                            idx.len()
+                        )));
+                    }
+                    for &e in idx {
+                        if seen.insert(e) {
+                            union.push(e);
+                        }
+                    }
+                }
+
+                // The oracle for the dedup itself — `StoreStats::hits +
+                // misses` is only conditionally able to see it. See
+                // `MOE_UNION_EXPERT_TOTAL`.
+                #[cfg(any(debug_assertions, feature = "diagnostics"))]
+                MOE_UNION_EXPERT_TOTAL.fetch_add(union.len(), std::sync::atomic::Ordering::Relaxed);
+
+                // Which `(row, position)` slots the fetch actually
+                // filled. The CPU reference errors on a `None` slot
+                // (`model::moe::reduce_routed_slots`) because a slot the
+                // union failed to cover must never reduce as a silent
+                // zero; on the GPU the slots are raw device memory with no
+                // `None` to check, so the same invariant needs its own
+                // witness. Unreachable by construction — `union` is built
+                // from exactly these `(row, position)` pairs — which is
+                // why it is an assert rather than an error return, and
+                // why it costs nothing in release builds.
+                #[cfg(debug_assertions)]
+                let mut filled_slots = vec![false; t * top_k];
+
+                // Fetch in budget-sized chunks and drop each chunk's `Arc`s
+                // before the next `get_many`, exactly as the CPU reference
+                // `model::moe::fill_union_expert_slots` does. Holding the
+                // whole union alive would defeat `chunk_union_by_budget`,
+                // which packs against the LRU tier's HEADROOM precisely
+                // because externally-referenced victims cannot be reclaimed
+                // (`store.rs`'s `chunk_union_by_budget` comment).
+                for chunk in store.chunk_union_by_budget(layer_idx, &union) {
+                    let cached = store.get_many(layer_idx, &chunk).map_err(|e| {
+                        BackendError::OperationFailed(format!("stream get_many: {e}"))
+                    })?;
+                    for (&e, c) in chunk.iter().zip(cached.iter()) {
+                        let key = (layer_idx, e);
+                        let handle = {
+                            let mut uploader = match self.upload_ring.as_mut() {
+                                Some(ring) => super::vram_uploader::GpuExpertUploader::with_ring(
+                                    &mut self.weights,
+                                    ring,
+                                ),
+                                None => {
+                                    super::vram_uploader::GpuExpertUploader::new(&mut self.weights)
+                                }
+                            };
+                            self.vram_cache
+                                .get_or_upload(key, c.as_ref(), &mut uploader)
+                                .map_err(|e| {
+                                    BackendError::OperationFailed(format!("vram cache: {e}"))
+                                })?
+                        };
+                        // Apply this expert to EVERY (row, position) that
+                        // routes to it, writing each result into that
+                        // pair's own indexed slot rather than accumulating
+                        // it into `ffn_accum` as it arrives. Slot writes
+                        // are indexed, so the chunk order the budget
+                        // happens to produce cannot reorder any row's
+                        // reduce — the reduce below runs in selection
+                        // order per row, bit-identically to the pre-union
+                        // per-row loop.
+                        for (row, (idx, _w)) in routes.iter().enumerate() {
+                            for (position, &id) in idx.iter().enumerate() {
+                                if id != e {
+                                    continue;
+                                }
+                                let slot = row * top_k + position;
+                                #[cfg(debug_assertions)]
+                                {
+                                    filled_slots[slot] = true;
+                                }
+                                swiglu_ffn(
+                                    &self.kernels,
+                                    &self.weights,
+                                    &self.stream,
+                                    &self.h_norm,
+                                    &mut self.ffn_gate,
+                                    &mut self.ffn_up,
+                                    &mut self.ffn_act,
+                                    &mut self.expert_slots,
+                                    &handle.gate,
+                                    &handle.up,
+                                    &handle.down,
+                                    e_inter,
+                                    RowSpan {
+                                        in_row: row,
+                                        out_row: slot,
+                                        n_rows: 1,
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+                    // `cached` (and its `Arc`s) drop here, before the next
+                    // chunk's `get_many`.
+                }
+
+                // Reduce each row's slots in ITS OWN selection order with
+                // ITS OWN gate weights. Both come from `routes[row]`, so a
+                // row can never pick up another row's weights.
+                for (row, (idx, w)) in routes.iter().enumerate() {
+                    for (position, (_id, &we)) in idx.iter().zip(w.iter()).enumerate() {
+                        let slot = row * top_k + position;
+                        // `debug_assert!` would still TYPE-CHECK its
+                        // operand in release, where `filled_slots` does
+                        // not exist, so the whole statement is gated.
+                        #[cfg(debug_assertions)]
+                        assert!(
+                            filled_slots[slot],
+                            "layer {layer_idx}: expert slot {slot} (row {row}, \
+                             position {position}) was never written by the union \
+                             fetch; reducing it would fold stale device memory \
+                             into row {row}'s FFN output"
+                        );
+                        self.scale_add_slot(we, row, slot, hidden_size)?;
+                    }
+                }
+            } else {
+                // Resident path (streaming off): nothing is fetched, so
+                // there is nothing to dedup. Straight per-row, per-position
+                // accumulation, unchanged.
+                for (row, (idx, w)) in routes.iter().enumerate() {
+                    for (&e, &we) in idx.iter().zip(w.iter()) {
+                        swiglu_ffn(
+                            &self.kernels,
+                            &self.weights,
+                            &self.stream,
+                            &self.h_norm,
+                            &mut self.ffn_gate,
+                            &mut self.ffn_up,
+                            &mut self.ffn_act,
+                            &mut self.ffn_down,
+                            &self.layer_names[layer_idx].expert_gate[e],
+                            &self.layer_names[layer_idx].expert_up[e],
+                            &self.layer_names[layer_idx].expert_down[e],
+                            e_inter,
+                            RowSpan {
+                                in_row: row,
+                                out_row: row,
+                                n_rows: 1,
+                            },
+                        )?;
+                        self.scale_add(we, row, hidden_size)?;
+                    }
+                }
+            }
+
+            // Shared expert last, per row — same position in each row's
+            // accumulation order as before (after that row's routed
+            // experts). Rows accumulate into disjoint `ffn_accum` slices,
+            // so hoisting this out of the routed loop cannot change any
+            // row's sum.
+            if n_shared_experts > 0 {
+                let shexp_inter = n_shared_experts * e_inter;
+                for row in 0..t {
+                    swiglu_ffn(
+                        &self.kernels,
+                        &self.weights,
+                        &self.stream,
+                        &self.h_norm,
+                        &mut self.ffn_gate,
+                        &mut self.ffn_up,
+                        &mut self.ffn_act,
+                        &mut self.ffn_down,
+                        &self.layer_names[layer_idx].ffn_gate_shexp,
+                        &self.layer_names[layer_idx].ffn_up_shexp,
+                        &self.layer_names[layer_idx].ffn_down_shexp,
+                        shexp_inter,
+                        RowSpan {
+                            in_row: row,
+                            out_row: row,
+                            n_rows: 1,
+                        },
+                    )?;
+                    self.scale_add(1.0, row, hidden_size)?;
+                }
+            }
+        }
+
+        add_gpu_rows(
+            &self.kernels,
+            &self.stream,
+            hidden_size,
+            0,
+            t,
+            &self.hidden,
+            &self.ffn_accum,
+            &mut self.hidden_alt,
+        )?;
+        std::mem::swap(&mut self.hidden, &mut self.hidden_alt);
+        Ok(())
+    }
+
     /// Batched multi-token entry point on the fused CUDA path.
     ///
     /// GLM-5.2 phase 6d, Task 2: the linear/norm/add/activation stages below
@@ -1262,25 +2252,13 @@ impl DeepSeekGpuInference {
             self.vram_cache.mark_hot(&hot);
         }
 
-        // Read the scalar config fields we need into `Copy` locals instead of
-        // cloning the whole `ModelConfig` every call (AGENTS.md: hot paths
-        // avoid allocations). All fields below are `Copy`, so no borrow of
-        // `self` is held past this point.
-        let hidden_size = self.cfg.hidden_size;
-        let heads = self.cfg.num_heads;
-        let qk_head = self.cfg.mla.qk_head_dim();
-        let qk_nope = self.cfg.mla.qk_nope_head_dim;
-        let qk_rope = self.cfg.mla.qk_rope_head_dim;
-        let v_head = self.cfg.mla.v_head_dim;
-        let kv_lora = self.cfg.mla.kv_lora_rank;
-        let norm_eps = self.cfg.norm_eps;
-        let q_lora_rank = self.cfg.mla.q_lora_rank.unwrap_or(0);
-        let intermediate_size = self.cfg.intermediate_size;
-        let expert_intermediate_size = self.cfg.expert_intermediate_size;
-        let n_shared_experts = self.cfg.deepseek_moe.n_shared_experts;
-        // Row stride of `expert_slots`: slot `(row, position)` lives at
-        // `row * top_k + position`.
-        let top_k = self.cfg.num_experts_per_token;
+        // Read the scalar config fields the forward needs into one `Copy`
+        // bundle instead of cloning the whole `ModelConfig` every call
+        // (AGENTS.md: hot paths avoid allocations). Read ONCE per call, not
+        // once per layer, and passed by value into `run_layer`.
+        let dims = LayerDims::from_config(&self.cfg);
+        let hidden_size = dims.hidden_size;
+        let norm_eps = dims.norm_eps;
         let num_layers = self.cfg.num_layers;
 
         // Embedding lookup on CPU (row copy) per row, uploaded into row `r`'s
@@ -1329,626 +2307,7 @@ impl DeepSeekGpuInference {
         let mut carried_selection: Vec<Option<usize>> = vec![None; t];
 
         for layer_idx in 0..num_layers {
-            let meta_q_lora = self.layer_meta[layer_idx].has_q_lora;
-            let meta_is_moe = self.layer_meta[layer_idx].is_moe;
-            let meta_mscale = self.layer_meta[layer_idx].cos_sin_mscale;
-            let meta_softmax_scale = self.layer_meta[layer_idx].softmax_scale;
-
-            // ---- Attention: batched norm + Q/KV projections (row-parallel, no cross-row dependency) ----
-            norm_gpu_rows(
-                &self.kernels,
-                &self.weights,
-                &self.stream,
-                hidden_size,
-                norm_eps,
-                &self.layer_names[layer_idx].attn_norm,
-                "__no_bias__",
-                0,
-                0,
-                t,
-                &self.hidden,
-                &mut self.h_norm,
-            )?;
-
-            if !meta_q_lora {
-                linear_gpu_rows(
-                    &self.kernels,
-                    &self.weights,
-                    &self.stream,
-                    &self.layer_names[layer_idx].attn_q,
-                    None,
-                    0,
-                    0,
-                    t,
-                    &self.h_norm,
-                    &mut self.q_buf,
-                )?;
-            } else {
-                linear_gpu_rows(
-                    &self.kernels,
-                    &self.weights,
-                    &self.stream,
-                    &self.layer_names[layer_idx].attn_q_a,
-                    None,
-                    0,
-                    0,
-                    t,
-                    &self.h_norm,
-                    &mut self.qa_buf,
-                )?;
-                norm_gpu_rows(
-                    &self.kernels,
-                    &self.weights,
-                    &self.stream,
-                    q_lora_rank,
-                    norm_eps,
-                    &self.layer_names[layer_idx].attn_q_a_norm,
-                    "__no_bias__",
-                    0,
-                    0,
-                    t,
-                    &self.qa_buf,
-                    &mut self.qa_norm_buf,
-                )?;
-                linear_gpu_rows(
-                    &self.kernels,
-                    &self.weights,
-                    &self.stream,
-                    &self.layer_names[layer_idx].attn_q_b,
-                    None,
-                    0,
-                    0,
-                    t,
-                    &self.qa_norm_buf,
-                    &mut self.q_buf,
-                )?;
-            }
-
-            linear_gpu_rows(
-                &self.kernels,
-                &self.weights,
-                &self.stream,
-                &self.layer_names[layer_idx].attn_kv_a_mqa,
-                None,
-                0,
-                0,
-                t,
-                &self.h_norm,
-                &mut self.kva_buf,
-            )?;
-            // c_kv = first kv_lora dims of each row; the two buffers have
-            // different row strides (kva_buf: kv_lora + qk_rope, ckv_buf:
-            // kv_lora), so this is a strided sub-range copy per row rather
-            // than a single whole-buffer memcpy or kernel launch — layout
-            // bookkeeping, not one of the linear/norm/add/activation stages
-            // this task batches.
-            for row in 0..t {
-                let src_off = row * (kv_lora + qk_rope);
-                let dst_off = row * kv_lora;
-                self.stream
-                    .memcpy_dtod(
-                        &self.kva_buf.slice(src_off..src_off + kv_lora),
-                        &mut self.ckv_buf.slice_mut(dst_off..dst_off + kv_lora),
-                    )
-                    .map_err(|e| BackendError::OperationFailed(format!("ckv slice: {e}")))?;
-            }
-            norm_gpu_rows(
-                &self.kernels,
-                &self.weights,
-                &self.stream,
-                kv_lora,
-                norm_eps,
-                &self.layer_names[layer_idx].attn_kv_a_norm,
-                "__no_bias__",
-                0,
-                0,
-                t,
-                &self.ckv_buf,
-                &mut self.ckv_norm_buf,
-            )?;
-            linear_gpu_rows(
-                &self.kernels,
-                &self.weights,
-                &self.stream,
-                &self.layer_names[layer_idx].attn_kv_b,
-                None,
-                0,
-                0,
-                t,
-                &self.ckv_norm_buf,
-                &mut self.kvb_buf,
-            )?;
-
-            // ---- Attention: batched DSA select ----
-            //
-            // GLM-5.2 phase 6d, Task 4: the three-role dispatch is unchanged,
-            // but the `Computes` arm is now ONE call covering every row —
-            // `dsa_select_rows` batches the indexer's launches and, more to
-            // the point, coalesces T score downloads into one, since each
-            // download drains the CUDA stream. The other two roles are pure
-            // host bookkeeping and stay a per-row loop.
-            match self.dsa_layer_role(layer_idx) {
-                DsaLayerRole::Computes => {
-                    self.dsa_select_rows(layer_idx, start_pos, &mut carried_selection)?;
-                }
-                DsaLayerRole::ClearsCarried => carried_selection.fill(None),
-                DsaLayerRole::ReusesCarried => {
-                    // Leaves `carried_selection` exactly as it stands; the
-                    // only work is telling the diagnostics counter apart from
-                    // a dense layer, which the logits cannot.
-                    #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
-                    {
-                        for carried in carried_selection.iter() {
-                            if carried.is_some() {
-                                crate::model::DSA_SELECTION_REUSE_COUNT
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // ---- Attention: batched rope-write ----
-            //
-            // GLM-5.2 phase 6d, Task 3: unlike DSA selection above and
-            // attend below, rope-write has no cross-row branching — every
-            // row rotates its own q_pe/k_pe and writes its own cache slot at
-            // its own `position`, with no ordering constraint between rows
-            // (see the Task 3 brief). So this is ONE launch across all `t`
-            // rows, with each row's causal position coming from
-            // `positions_buf` (a device array, not a scalar base — see that
-            // field's doc comment for the failure mode this avoids).
-            mla_rope_write_gpu_rows(
-                &self.kernels,
-                &self.stream,
-                &mut self.q_buf,
-                &self.kva_buf,
-                &self.kvb_buf,
-                &mut self.k_caches[layer_idx],
-                &mut self.v_caches[layer_idx],
-                &self.inv_freq,
-                meta_mscale,
-                &self.positions_buf,
-                heads,
-                qk_nope,
-                qk_rope,
-                v_head,
-                self.max_seq,
-                kv_lora,
-                0,
-                t,
-            )?;
-
-            // ---- Attention: batched dense/sparse attend ----
-            //
-            // Every row's key/value is in the cache now, so this only
-            // dispatches attention. `mla_attn_rows` (dense) and
-            // `mla_attn_sparse_rows` (sparse) are different kernels, so one
-            // launch cannot mix dense and sparse rows; instead, rows are
-            // grouped into maximal contiguous runs sharing the same
-            // dense-vs-sparse branch and each run gets ONE launch — not one
-            // launch per row as before Task 3. In practice there is at most
-            // one dense run followed by one sparse run per layer (a DSA-off
-            // model clears every row, giving one all-dense run; a DSA-on
-            // model's `seq_len <= top_k` dense fallback is monotonic in
-            // `position`), but the grouping loop below does not assume
-            // that — it groups by whatever `carried_selection` actually
-            // says, so a hypothetical non-monotonic mix still gets correct
-            // (if less efficient) per-run batching rather than silently
-            // misattending.
-            //
-            // Only reachable when at least one row actually computed/carried
-            // a selection this layer — a DSA-on model still pays this upload
-            // on every dense layer otherwise (M-3: gating on `self.dsa.
-            // is_some()` alone is not enough, since `dsa` being `Some` says
-            // nothing about whether THIS layer's rows are sparse). This is
-            // also what makes "entries for dense rows are never read"
-            // (`sel_lens_buf`'s field doc) structurally true rather than
-            // true only by inspection of the run-scan below.
-            let any_sparse = carried_selection.iter().any(Option::is_some);
-            if any_sparse {
-                // Fixed-size, stack-allocated (M-2): a fresh `Vec` here would
-                // be a heap allocation per layer, ~90 times per token at
-                // GLM-5.2 depth — the same hot-path-allocations rule this
-                // file already follows for `hidden_size`/`heads`/etc. above.
-                let mut sel_lens_host = [0i32; MAX_BATCH_ROWS];
-                for (row, sel) in carried_selection.iter().enumerate() {
-                    sel_lens_host[row] = sel.unwrap_or(0) as i32;
-                }
-                self.stream
-                    .memcpy_htod(&sel_lens_host[..t], &mut self.sel_lens_buf.slice_mut(0..t))
-                    .map_err(|e| BackendError::OperationFailed(format!("sel_lens upload: {e}")))?;
-            }
-
-            // Hoisted out of the run-scan loop (M-4): `self.dsa.is_some()` is
-            // loop-invariant, so re-evaluating it every inner iteration was
-            // pointless work, not a correctness issue.
-            let dsa_on = self.dsa.is_some();
-            let mut row = 0;
-            while row < t {
-                let is_sparse = carried_selection[row].is_some() && dsa_on;
-                let mut run_len = 1;
-                while row + run_len < t
-                    && (carried_selection[row + run_len].is_some() && dsa_on) == is_sparse
-                {
-                    run_len += 1;
-                }
-
-                // Matching on the pair keeps the "a selection implies DSA
-                // state" invariant unrepresentable rather than asserted: no
-                // `dsa` borrow, no sparse launch.
-                match (is_sparse, self.dsa.as_ref()) {
-                    (true, Some(dsa)) => {
-                        mla_attn_sparse_gpu_rows(
-                            &self.kernels,
-                            &self.stream,
-                            &self.q_buf,
-                            &self.k_caches[layer_idx],
-                            &self.v_caches[layer_idx],
-                            &mut self.scores_scratch,
-                            &mut self.attn_out,
-                            &dsa.sel,
-                            &self.sel_lens_buf,
-                            meta_softmax_scale,
-                            heads,
-                            qk_head,
-                            v_head,
-                            self.max_seq,
-                            row,
-                            run_len,
-                        )?;
-                    }
-                    _ => {
-                        mla_attn_gpu_rows(
-                            &self.kernels,
-                            &self.stream,
-                            &self.q_buf,
-                            &self.k_caches[layer_idx],
-                            &self.v_caches[layer_idx],
-                            &mut self.scores_scratch,
-                            &mut self.attn_out,
-                            &self.positions_buf,
-                            meta_softmax_scale,
-                            heads,
-                            qk_head,
-                            v_head,
-                            self.max_seq,
-                            row,
-                            run_len,
-                        )?;
-                    }
-                }
-
-                row += run_len;
-            }
-
-            // ---- Attention: batched output projection + residual add ----
-            linear_gpu_rows(
-                &self.kernels,
-                &self.weights,
-                &self.stream,
-                &self.layer_names[layer_idx].attn_output,
-                None,
-                0,
-                0,
-                t,
-                &self.attn_out,
-                &mut self.proj_buf,
-            )?;
-            add_gpu_rows(
-                &self.kernels,
-                &self.stream,
-                hidden_size,
-                0,
-                t,
-                &self.hidden,
-                &self.proj_buf,
-                &mut self.hidden_alt,
-            )?;
-            std::mem::swap(&mut self.hidden, &mut self.hidden_alt);
-
-            // ---- FFN ----
-            norm_gpu_rows(
-                &self.kernels,
-                &self.weights,
-                &self.stream,
-                hidden_size,
-                norm_eps,
-                &self.layer_names[layer_idx].ffn_norm,
-                "__no_bias__",
-                0,
-                0,
-                t,
-                &self.hidden,
-                &mut self.h_norm,
-            )?;
-
-            if !meta_is_moe {
-                // Dense FFN has no cross-row dependency (same weights for
-                // every row): batch all T rows through swiglu in one call
-                // each, same as the projection stages above.
-                swiglu_ffn(
-                    &self.kernels,
-                    &self.weights,
-                    &self.stream,
-                    &self.h_norm,
-                    &mut self.ffn_gate,
-                    &mut self.ffn_up,
-                    &mut self.ffn_act,
-                    &mut self.ffn_down,
-                    &self.layer_names[layer_idx].ffn_gate,
-                    &self.layer_names[layer_idx].ffn_up,
-                    &self.layer_names[layer_idx].ffn_down,
-                    intermediate_size,
-                    RowSpan {
-                        in_row: 0,
-                        out_row: 0,
-                        n_rows: t,
-                    },
-                )?;
-                self.stream
-                    .memcpy_dtod(&self.ffn_down, &mut self.ffn_accum)
-                    .map_err(|e| BackendError::OperationFailed(format!("ffn copy: {e}")))?;
-            } else {
-                // MoE routing differs per row, so expert application stays a
-                // per-(row, position) loop reading row `r`'s slice of the
-                // T-wide `h_norm` and accumulating into row `r`'s slice of
-                // `ffn_accum`. What IS shared across rows is the streamed
-                // FETCH — see the union below.
-                self.stream
-                    .memset_zeros(&mut self.ffn_accum)
-                    .map_err(|e| BackendError::OperationFailed(format!("zero: {e}")))?;
-
-                let e_inter = expert_intermediate_size;
-
-                // ONE download for the whole batch's routing decision, not one
-                // per row. `clone_dtoh` is a stream synchronisation, not just a
-                // transfer: it drains every kernel queued for this layer before
-                // returning. GLM-5.2 has ~75 MoE layers, so a per-row download
-                // costs `75 * T` full pipeline drains per call — the same
-                // argument Task 4 applied to the DSA score download, over 3.5x
-                // as many layers. The rows' normed hidden states are contiguous
-                // (row `r` at `r * hidden_size`), so one copy covers them all
-                // and each row reads back its own disjoint slice.
-                let h_all = self
-                    .stream
-                    .clone_dtoh(&self.h_norm.slice(0..t * hidden_size))
-                    .map_err(|e| BackendError::OperationFailed(format!("route dl: {e}")))?;
-                // `select_experts` itself is unchanged and still runs once per
-                // row over that row's own slice — routing stays host-side and
-                // shared with the CPU path by design.
-                let routes: Vec<(Vec<usize>, Vec<f32>)> = {
-                    let DeepSeekFfn::Moe(moe) = &self.model.layers()[layer_idx].ffn else {
-                        return Err(BackendError::OperationFailed(
-                            "layer meta says MoE but layer is dense".into(),
-                        ));
-                    };
-                    (0..t)
-                        .map(|row| {
-                            let off = row * hidden_size;
-                            moe.select_experts(&h_all[off..off + hidden_size])
-                                .map_err(|e| BackendError::OperationFailed(format!("route: {e}")))
-                        })
-                        .collect::<BackendResult<Vec<_>>>()?
-                };
-
-                if let Some(store) = self.expert_store.clone() {
-                    // Streamed path (spec §3): source each selected expert's
-                    // bytes from the RAM store (NVMe → page cache → RAM),
-                    // upload-on-miss into the VRAM cache, resolve swiglu from
-                    // the cached VRAM handle.
-                    //
-                    // The fetch is UNIONED across the batch's rows: two rows of
-                    // an MTP verify (or of a prefill chunk) routing to the same
-                    // expert used to pull it twice, and at prefill widths that
-                    // dominates. Union dedup is a fetch-order and fetch-count
-                    // change ONLY — see the slot-fill note below for why it
-                    // cannot move the math.
-                    let mut seen = std::collections::HashSet::new();
-                    let mut union: Vec<usize> = Vec::new();
-                    for (idx, _) in routes.iter() {
-                        if idx.len() > top_k {
-                            return Err(BackendError::OperationFailed(format!(
-                                "routing returned {} experts, above top_k {top_k}",
-                                idx.len()
-                            )));
-                        }
-                        for &e in idx {
-                            if seen.insert(e) {
-                                union.push(e);
-                            }
-                        }
-                    }
-
-                    // The oracle for the dedup itself — `StoreStats::hits +
-                    // misses` is only conditionally able to see it. See
-                    // `MOE_UNION_EXPERT_TOTAL`.
-                    #[cfg(any(debug_assertions, feature = "diagnostics"))]
-                    MOE_UNION_EXPERT_TOTAL
-                        .fetch_add(union.len(), std::sync::atomic::Ordering::Relaxed);
-
-                    // Which `(row, position)` slots the fetch actually
-                    // filled. The CPU reference errors on a `None` slot
-                    // (`model::moe::reduce_routed_slots`) because a slot the
-                    // union failed to cover must never reduce as a silent
-                    // zero; on the GPU the slots are raw device memory with no
-                    // `None` to check, so the same invariant needs its own
-                    // witness. Unreachable by construction — `union` is built
-                    // from exactly these `(row, position)` pairs — which is
-                    // why it is an assert rather than an error return, and
-                    // why it costs nothing in release builds.
-                    #[cfg(debug_assertions)]
-                    let mut filled_slots = vec![false; t * top_k];
-
-                    // Fetch in budget-sized chunks and drop each chunk's `Arc`s
-                    // before the next `get_many`, exactly as the CPU reference
-                    // `model::moe::fill_union_expert_slots` does. Holding the
-                    // whole union alive would defeat `chunk_union_by_budget`,
-                    // which packs against the LRU tier's HEADROOM precisely
-                    // because externally-referenced victims cannot be reclaimed
-                    // (`store.rs`'s `chunk_union_by_budget` comment).
-                    for chunk in store.chunk_union_by_budget(layer_idx, &union) {
-                        let cached = store.get_many(layer_idx, &chunk).map_err(|e| {
-                            BackendError::OperationFailed(format!("stream get_many: {e}"))
-                        })?;
-                        for (&e, c) in chunk.iter().zip(cached.iter()) {
-                            let key = (layer_idx, e);
-                            let handle = {
-                                let mut uploader = match self.upload_ring.as_mut() {
-                                    Some(ring) => {
-                                        super::vram_uploader::GpuExpertUploader::with_ring(
-                                            &mut self.weights,
-                                            ring,
-                                        )
-                                    }
-                                    None => super::vram_uploader::GpuExpertUploader::new(
-                                        &mut self.weights,
-                                    ),
-                                };
-                                self.vram_cache
-                                    .get_or_upload(key, c.as_ref(), &mut uploader)
-                                    .map_err(|e| {
-                                        BackendError::OperationFailed(format!("vram cache: {e}"))
-                                    })?
-                            };
-                            // Apply this expert to EVERY (row, position) that
-                            // routes to it, writing each result into that
-                            // pair's own indexed slot rather than accumulating
-                            // it into `ffn_accum` as it arrives. Slot writes
-                            // are indexed, so the chunk order the budget
-                            // happens to produce cannot reorder any row's
-                            // reduce — the reduce below runs in selection
-                            // order per row, bit-identically to the pre-union
-                            // per-row loop.
-                            for (row, (idx, _w)) in routes.iter().enumerate() {
-                                for (position, &id) in idx.iter().enumerate() {
-                                    if id != e {
-                                        continue;
-                                    }
-                                    let slot = row * top_k + position;
-                                    #[cfg(debug_assertions)]
-                                    {
-                                        filled_slots[slot] = true;
-                                    }
-                                    swiglu_ffn(
-                                        &self.kernels,
-                                        &self.weights,
-                                        &self.stream,
-                                        &self.h_norm,
-                                        &mut self.ffn_gate,
-                                        &mut self.ffn_up,
-                                        &mut self.ffn_act,
-                                        &mut self.expert_slots,
-                                        &handle.gate,
-                                        &handle.up,
-                                        &handle.down,
-                                        e_inter,
-                                        RowSpan {
-                                            in_row: row,
-                                            out_row: slot,
-                                            n_rows: 1,
-                                        },
-                                    )?;
-                                }
-                            }
-                        }
-                        // `cached` (and its `Arc`s) drop here, before the next
-                        // chunk's `get_many`.
-                    }
-
-                    // Reduce each row's slots in ITS OWN selection order with
-                    // ITS OWN gate weights. Both come from `routes[row]`, so a
-                    // row can never pick up another row's weights.
-                    for (row, (idx, w)) in routes.iter().enumerate() {
-                        for (position, (_id, &we)) in idx.iter().zip(w.iter()).enumerate() {
-                            let slot = row * top_k + position;
-                            // `debug_assert!` would still TYPE-CHECK its
-                            // operand in release, where `filled_slots` does
-                            // not exist, so the whole statement is gated.
-                            #[cfg(debug_assertions)]
-                            assert!(
-                                filled_slots[slot],
-                                "layer {layer_idx}: expert slot {slot} (row {row}, \
-                                 position {position}) was never written by the union \
-                                 fetch; reducing it would fold stale device memory \
-                                 into row {row}'s FFN output"
-                            );
-                            self.scale_add_slot(we, row, slot, hidden_size)?;
-                        }
-                    }
-                } else {
-                    // Resident path (streaming off): nothing is fetched, so
-                    // there is nothing to dedup. Straight per-row, per-position
-                    // accumulation, unchanged.
-                    for (row, (idx, w)) in routes.iter().enumerate() {
-                        for (&e, &we) in idx.iter().zip(w.iter()) {
-                            swiglu_ffn(
-                                &self.kernels,
-                                &self.weights,
-                                &self.stream,
-                                &self.h_norm,
-                                &mut self.ffn_gate,
-                                &mut self.ffn_up,
-                                &mut self.ffn_act,
-                                &mut self.ffn_down,
-                                &self.layer_names[layer_idx].expert_gate[e],
-                                &self.layer_names[layer_idx].expert_up[e],
-                                &self.layer_names[layer_idx].expert_down[e],
-                                e_inter,
-                                RowSpan {
-                                    in_row: row,
-                                    out_row: row,
-                                    n_rows: 1,
-                                },
-                            )?;
-                            self.scale_add(we, row, hidden_size)?;
-                        }
-                    }
-                }
-
-                // Shared expert last, per row — same position in each row's
-                // accumulation order as before (after that row's routed
-                // experts). Rows accumulate into disjoint `ffn_accum` slices,
-                // so hoisting this out of the routed loop cannot change any
-                // row's sum.
-                if n_shared_experts > 0 {
-                    let shexp_inter = n_shared_experts * e_inter;
-                    for row in 0..t {
-                        swiglu_ffn(
-                            &self.kernels,
-                            &self.weights,
-                            &self.stream,
-                            &self.h_norm,
-                            &mut self.ffn_gate,
-                            &mut self.ffn_up,
-                            &mut self.ffn_act,
-                            &mut self.ffn_down,
-                            &self.layer_names[layer_idx].ffn_gate_shexp,
-                            &self.layer_names[layer_idx].ffn_up_shexp,
-                            &self.layer_names[layer_idx].ffn_down_shexp,
-                            shexp_inter,
-                            RowSpan {
-                                in_row: row,
-                                out_row: row,
-                                n_rows: 1,
-                            },
-                        )?;
-                        self.scale_add(1.0, row, hidden_size)?;
-                    }
-                }
-            }
-
-            add_gpu_rows(
-                &self.kernels,
-                &self.stream,
-                hidden_size,
-                0,
-                t,
-                &self.hidden,
-                &self.ffn_accum,
-                &mut self.hidden_alt,
-            )?;
-            std::mem::swap(&mut self.hidden, &mut self.hidden_alt);
+            self.run_layer(layer_idx, dims, start_pos, &mut carried_selection)?;
         }
 
         self.pos = start_pos + t;
@@ -2139,6 +2498,173 @@ fn swiglu_ffn(
     Ok(())
 }
 
+/// One [`RowOutput`] as the `(logits, hidden)` pair
+/// [`SpeculativeBackend`] deals in. Both must be present: the caller chose
+/// the [`RowMask`], so a `None` here is a mask/consumer disagreement, not a
+/// legitimately empty result, and returning a zero-length tensor instead
+/// would hand the policy a plausible-looking lie.
+fn row_output_to_tensors(row: RowOutput) -> ModelResult<(Tensor, Tensor)> {
+    let logits = row.logits.ok_or_else(|| {
+        ModelError::ConfigError(
+            "MTP: process_tokens returned a row without logits despite RowSelect::All".into(),
+        )
+    })?;
+    let hidden = row.hidden.ok_or_else(|| {
+        ModelError::ConfigError(
+            "MTP: process_tokens returned a row without a hidden state despite RowSelect::All"
+                .into(),
+        )
+    })?;
+    Ok((
+        Tensor::from_f32(&logits, vec![logits.len()])?,
+        Tensor::from_f32(&hidden, vec![hidden.len()])?,
+    ))
+}
+
+/// The fused CUDA path's half of MTP speculative decoding. The draft/verify
+/// ACCEPTANCE POLICY is not here and must not be duplicated here — it lives
+/// exactly once, in [`crate::model::speculative::mtp_generate`], shared with
+/// [`crate::model::deepseek::CpuMtpDriver`]. This impl supplies only the
+/// primitives that policy asks for.
+impl SpeculativeBackend for DeepSeekGpuInference {
+    /// Prompt through Task 6's batched prefill, then ONE more
+    /// `process_tokens` for the last position so its `(logits, hidden)` come
+    /// back. The split is because prefill deliberately materializes nothing
+    /// (`RowSelect::None`) — asking it for the last row's outputs would mean
+    /// either a mask that varies by chunk or a logits/hidden download on
+    /// every chunk of a long prompt.
+    fn prefill(&mut self, tokens: &[u32]) -> ModelResult<(Tensor, Tensor)> {
+        let (&last, prefix) = tokens
+            .split_last()
+            .ok_or_else(|| ModelError::ConfigError("empty prompt".into()))?;
+        GpuInference::prefill_tokens(self, prefix).map_err(ModelError::Backend)?;
+        let mask = RowMask {
+            logits: RowSelect::Last,
+            hidden: RowSelect::Last,
+        };
+        let row = self
+            .process_tokens(&[last], mask)
+            .map_err(ModelError::Backend)?
+            .pop()
+            .ok_or_else(|| {
+                ModelError::ConfigError(
+                    "MTP prefill: process_tokens(1 token) returned 0 rows".into(),
+                )
+            })?;
+        row_output_to_tensors(row)
+    }
+
+    /// One `process_tokens` call for the whole batch, which is what makes
+    /// `FORWARD_BATCH_PASS_COUNT` advance by exactly 1 per call rather than
+    /// by `tokens.len()` — see the trait's own requirement and
+    /// `gpu_batched_pass_count_advances_once_per_call`.
+    ///
+    /// `hidden: RowSelect::All`, not `Last`, even though `mtp_generate` only
+    /// ever reads the LAST row's hidden state (`h2`, to draft the next
+    /// speculation from) and discards `h1` unread. The trait returns a
+    /// `(logits, hidden)` pair PER ROW, so every row has to carry a real
+    /// hidden tensor: this backend has a `RowMask` that could express
+    /// "logits for both rows, hidden for one" — which is precisely the
+    /// follow-on the trait doc records — but the trait's signature cannot,
+    /// and the alternatives are worse. A zero-length tensor for `h1` is a
+    /// lie the type does not carry, and a signature redesign is a separate
+    /// ticket. So both rows are materialized and the cost is one extra
+    /// `hidden_size` D2H copy per verify step: measurable, not incorrect.
+    fn forward_batch(&mut self, tokens: &[u32]) -> ModelResult<Vec<(Tensor, Tensor)>> {
+        let mask = RowMask {
+            logits: RowSelect::All,
+            hidden: RowSelect::All,
+        };
+        self.process_tokens(tokens, mask)
+            .map_err(ModelError::Backend)?
+            .into_iter()
+            .map(row_output_to_tensors)
+            .collect()
+    }
+
+    fn draft(&mut self, hidden: &Tensor, token: u32) -> ModelResult<Tensor> {
+        let logits = self
+            .draft_head_step(hidden, token)
+            .map_err(ModelError::Backend)?;
+        Ok(Tensor::from_f32(&logits, vec![logits.len()])?)
+    }
+
+    /// Un-counting the positions is the whole rollback — but on this path
+    /// that is a conclusion, not an inheritance. The trait doc warns that the
+    /// CPU implementor's free correctness "is a fact about the CPU cache's
+    /// layout, not a property every implementor gets automatically". So here
+    /// is the property, per position-indexed buffer on the device: a
+    /// rolled-back slot is always WRITTEN before it is READ, so no subsequent
+    /// read can observe the rejected draft's leftovers and there is nothing
+    /// to zero.
+    ///
+    /// Let `p` be `self.pos` after this returns. Every read below is bounded
+    /// by a per-row causal position taken from `positions_buf`, which
+    /// `process_tokens` re-uploads from scratch every call
+    /// (`positions[row] = start_pos + row`, with `start_pos == p` on the next
+    /// call) — never from persistent state, and never as a scalar base the
+    /// kernels re-derive.
+    ///
+    /// 1. **`k_caches[l]` / `v_caches[l]`** (main MLA KV). Written by
+    ///    `mla_rope_write_rows`, one launch covering ALL `t` rows, which
+    ///    Task 3 deliberately hoisted ahead of every attend in the same layer
+    ///    body. Read by `mla_attn_rows` over `t in 0..=positions[row]` and by
+    ///    `mla_attn_sparse_rows` over the positions listed in `sel`. On the
+    ///    next call row `r` writes slot `p + r` and then reads only
+    ///    `0..=p + r`: slots below `p` were written by committed calls, slots
+    ///    `p..=p + r` by this call's own hoisted rope-write. Slots above
+    ///    `p + r` — which is where a rejected draft's row lives — are outside
+    ///    every read bound.
+    /// 2. **The per-`Full`-layer DSA indexer key cache**
+    ///    (`DsaGpu::key_caches[l]`). Written by `dsa_select_rows`, again for
+    ///    every row before ANY row is scored (same hoist, for the same
+    ///    reason: row `r`'s candidate pool includes rows `< r` of this
+    ///    batch). Read by `dsa_scores_rows`, whose thread for key `s` returns
+    ///    immediately unless `s < positions[row] + 1`. Identical bound,
+    ///    identical conclusion.
+    /// 3. **`DsaGpu::sel`** (selected positions). This one is indexed by ROW,
+    ///    not by position, so rolling `pos` back cannot strand anything in
+    ///    it; what matters is that its CONTENTS are never read stale. A row's
+    ///    `sel` slice is read by `mla_attn_sparse_rows` only when that row's
+    ///    `carried_selection` entry is `Some`, and `carried_selection` is a
+    ///    fresh host-side `vec![None; t]` per `process_tokens` call that only
+    ///    a `Computes` layer sets — and a `Computes` layer writes every row's
+    ///    `sel` slice in the same call, immediately before. So a read of
+    ///    `sel` is unreachable without a write to it earlier in the same
+    ///    call.
+    /// 4. **The draft block's caches** (`k_caches[num_layers]`,
+    ///    `v_caches[num_layers]`, `key_caches[num_layers]`). Same kernels,
+    ///    same bounds, one row: `draft_head_step` writes `positions_buf[0] =
+    ///    self.pos` and the block writes slot `self.pos` before reading
+    ///    `0..=self.pos`. Note also that the draft's write position is
+    ///    monotonically increasing across a run even WITH rollbacks — accept
+    ///    moves `pos` by `+2`, reject by `+2` then `-1` — so the draft cache
+    ///    never has a slot to strand in the first place. The write-before-read
+    ///    bound is what makes it correct; the monotonicity is why it would be
+    ///    correct even without it.
+    ///
+    /// Conclusion: no buffer needs explicit invalidation, and the reason is
+    /// the write-before-read ordering above rather than anything about how
+    /// the caches happen to be laid out. Do NOT "fix" this by memsetting
+    /// caches on rollback — that would cost a `heads * max_seq`-sized clear
+    /// per layer to restore a property the kernels' own causal bounds already
+    /// guarantee.
+    fn rollback(&mut self, n: usize) -> ModelResult<()> {
+        if n > self.pos {
+            return Err(ModelError::ConfigError(format!(
+                "MTP rollback of {n} positions exceeds the current position {}",
+                self.pos
+            )));
+        }
+        self.pos -= n;
+        Ok(())
+    }
+
+    fn positions_remaining(&self) -> usize {
+        self.max_seq.saturating_sub(self.pos)
+    }
+}
+
 impl GpuInference for DeepSeekGpuInference {
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         let mask = RowMask {
@@ -2181,6 +2707,14 @@ impl GpuInference for DeepSeekGpuInference {
 
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         Some(self.vram_cache_stats())
+    }
+
+    /// `Some` only with a loaded MTP head. Gating here rather than inside
+    /// [`SpeculativeBackend::draft`] is what lets the engine print an honest
+    /// "MTP unavailable, running plain decode" note instead of starting a
+    /// speculative run that fails on its first draft.
+    fn as_speculative(&mut self) -> Option<&mut dyn SpeculativeBackend> {
+        if self.mtp.is_some() { Some(self) } else { None }
     }
 }
 

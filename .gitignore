@@ -60,3 +60,4 @@ deploy/*.tar.gz
 .claude/
 .worktrees/
 docs/plans/
+docs/superpowers/
