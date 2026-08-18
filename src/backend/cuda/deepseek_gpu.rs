@@ -1041,6 +1041,21 @@ impl DeepSeekGpuInference {
         self.vram_cache.stats()
     }
 
+    /// How many transformer blocks this engine allocated per-block state for:
+    /// `num_layers`, plus one for the MTP draft block when a head is loaded.
+    ///
+    /// Exposed because Step 1's scope gate ("a model with no MTP head
+    /// allocates nothing extra") is otherwise unobservable: the extra block
+    /// shows up only as a longer `layer_meta` / `k_caches` / `v_caches` /
+    /// `key_caches`, and a regression that allocated it unconditionally would
+    /// waste `heads * max_seq * (qk_head + v_head)` floats per model with no
+    /// wrong answer anywhere. `layer_meta` is the right thing to measure
+    /// because every one of those vectors is built to `blocks.len()` in
+    /// `from_model`, so they cannot disagree.
+    pub fn device_block_count(&self) -> usize {
+        self.layer_meta.len()
+    }
+
     /// Which of the three DSA roles `layer_idx` plays for the carried
     /// selection. See [`DsaLayerRole`]; the CPU twin is the `scheduled` /
     /// `dsa` pair in `DeepSeekModel::forward_layer`, and this must agree with
@@ -2644,12 +2659,15 @@ impl SpeculativeBackend for DeepSeekGpuInference {
     /// read can observe the rejected draft's leftovers and there is nothing
     /// to zero.
     ///
-    /// Let `p` be `self.pos` after this returns. Every read below is bounded
-    /// by a per-row causal position taken from `positions_buf`, which
+    /// Let `p` be `self.pos` after this returns. Every DENSE read below is
+    /// bounded by a per-row causal position taken from `positions_buf`, which
     /// `process_tokens` re-uploads from scratch every call
     /// (`positions[row] = start_pos + row`, with `start_pos == p` on the next
     /// call) — never from persistent state, and never as a scalar base the
-    /// kernels re-derive.
+    /// kernels re-derive. The one SPARSE read, `mla_attn_sparse_rows`, is
+    /// bounded instead by `sel_lens[row]` and the contents of `sel`; item 3
+    /// supplies that argument separately rather than folding it into this
+    /// one.
     ///
     /// 1. **`k_caches[l]` / `v_caches[l]`** (main MLA KV). Written by
     ///    `mla_rope_write_rows`, one launch covering ALL `t` rows, which
@@ -2688,6 +2706,18 @@ impl SpeculativeBackend for DeepSeekGpuInference {
     ///    never has a slot to strand in the first place. The write-before-read
     ///    bound is what makes it correct; the monotonicity is why it would be
     ///    correct even without it.
+    ///
+    ///    Corollary, and a CPU-PARITY fact rather than a rollback fact — do
+    ///    not blur the two: because drafts land at `P`, `P+2`, `P+4` on a run
+    ///    of accepts, the draft block's cache is SPARSE. Its attend covers
+    ///    `0..=pos`, so it reads slots it never wrote; those hold zeros from
+    ///    `alloc_zeros`, and a zero K/V row contributes a fixed, content-free
+    ///    term rather than another position's leftovers. That matches what
+    ///    the CPU driver does with its private `mtp_cache`, which is equally
+    ///    sparse for the same reason (see `MtpHead::forward`'s cache
+    ///    handling) — so the two backends draft from the same thing. It is
+    ///    not an argument that rollback is safe; rollback safety is the
+    ///    write-before-read bound above.
     ///
     /// Conclusion: no buffer needs explicit invalidation, and the reason is
     /// the write-before-read ordering above rather than anything about how
