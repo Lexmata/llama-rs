@@ -294,6 +294,18 @@ pub trait GpuInference: Send {
     /// computing output logits. Used for prompt prefill.
     fn prefill_token(&mut self, token_id: u32) -> BackendResult<()>;
 
+    /// Prefill `tokens` (KV cache only, no logits). The default body is the
+    /// per-token loop every backend used before this method existed; a backend
+    /// that can process several rows in one pass overrides it. Batching prefill
+    /// is why the method exists, so an override must not reintroduce a
+    /// one-token-per-pass loop.
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> BackendResult<()> {
+        for &token in tokens {
+            self.prefill_token(token)?;
+        }
+        Ok(())
+    }
+
     /// Reset all state (KV caches, position counter) for a new sequence.
     fn reset(&mut self);
 
@@ -355,9 +367,7 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         }
 
         let last_idx = tokens.len() - 1;
-        for &token in &tokens[..last_idx] {
-            gpu.prefill_token(token)?;
-        }
+        gpu.prefill_tokens(&tokens[..last_idx])?;
 
         let logits_vec = gpu.forward(tokens[last_idx])?;
         ctx.position += tokens.len();

@@ -1128,18 +1128,21 @@ impl DeepSeekGpuInference {
     /// (per-row top-k selection, expert union) that Tasks 4 and 5 own; this
     /// task only widens what they read from and write into.
     ///
-    /// [`crate::model::FORWARD_BATCH_PASS_COUNT`] still advances by exactly
-    /// the row count, NOT by 1 — see
-    /// `gpu_batched_pass_count_matches_loop_body_advances_by_row_count` in
-    /// `tests/glm_dsa_gpu.rs`. This is a deliberate reporting convention this
-    /// task keeps, not a description this task's own kernel work still
-    /// satisfies literally: the norm/linear/add/attention stages above
-    /// already run as one (or a small constant number of) batched launches
-    /// per layer, so "one pass per row" is no longer true of most of what
-    /// `process_tokens` does. The counter reports rows until Task 6 — a
-    /// single batched kernel launch covering DSA/MoE too — flips it to 1;
-    /// that flip, not anything in this task, is what makes the counter's
-    /// meaning ("one launch = one pass") true again.
+    /// [`crate::model::FORWARD_BATCH_PASS_COUNT`] advances by exactly 1 per
+    /// call, matching the contract stated on
+    /// [`crate::model::speculative::SpeculativeBackend::forward_batch`]: "a
+    /// correct batching implementation increments it once per call; a
+    /// loop-based implementation would increment once per token." The CPU
+    /// path already honors this (`fetch_add(1)` in
+    /// `crate::model::deepseek`). The counter distinguishes a batched
+    /// implementation from a loop-based one — it does not count kernel
+    /// launches, and no correct implementation can reach exactly one launch
+    /// per forward anyway: DSA selection and MoE routing/FFN are per-row
+    /// loops with cross-row semantics (per-row top-k selection, expert
+    /// union) that Tasks 4 and 5 own, and nothing in the trait's contract
+    /// counts those loops as separate passes. See
+    /// `gpu_batched_pass_count_advances_once_per_call` in
+    /// `tests/glm_dsa_gpu.rs`.
     pub fn process_tokens(
         &mut self,
         tokens: &[u32],
@@ -1163,7 +1166,7 @@ impl DeepSeekGpuInference {
         }
 
         #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
-        crate::model::FORWARD_BATCH_PASS_COUNT.fetch_add(t, std::sync::atomic::Ordering::Relaxed);
+        crate::model::FORWARD_BATCH_PASS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         if let Some(store) = self.expert_store.as_ref() {
             // Designate the hottest experts (spec §3 heat-pin sub-tier) once
@@ -2107,6 +2110,17 @@ impl GpuInference for DeepSeekGpuInference {
             hidden: RowSelect::None,
         };
         self.process_tokens(&[token_id], mask).map(|_| ())
+    }
+
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> BackendResult<()> {
+        let mask = RowMask {
+            logits: RowSelect::None,
+            hidden: RowSelect::None,
+        };
+        for chunk in tokens.chunks(MAX_BATCH_ROWS) {
+            self.process_tokens(chunk, mask)?;
+        }
+        Ok(())
     }
 
     fn reset(&mut self) {

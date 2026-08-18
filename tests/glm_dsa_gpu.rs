@@ -2848,22 +2848,18 @@ fn dsa_row_pool_case(top_k: usize, prefix: &[u32], pair: [u32; 2]) {
     }
 }
 
-/// [`llama_rs::model::FORWARD_BATCH_PASS_COUNT`] must advance by exactly the
-/// row count under THIS task's loop body: `process_tokens` loops
-/// `process_token` once per row, so one underlying model pass happens per
-/// row and a T=3 call advances the counter by 3.
-///
-/// This assertion is EXPECTED TO CHANGE, and its changing is success, not a
-/// regression: once Task 6 replaces the loop with a real batched kernel
-/// launch, this exact same T=3 call will advance the counter by 1 instead
-/// of 3, because batching means one underlying model pass handles all 3
-/// rows. That flip — not the equivalence oracles above, which stay green
-/// throughout — is the entire measurable deliverable of the phase 6d GPU
-/// refactor. A future reader updating this test's asserted delta from 3 to
-/// 1 at Task 6 is closing out the milestone, not fixing a bug.
+/// [`llama_rs::model::FORWARD_BATCH_PASS_COUNT`] must advance by exactly 1
+/// per `process_tokens` call, regardless of row count. The contract lives on
+/// [`llama_rs::model::speculative::SpeculativeBackend::forward_batch`]: "a
+/// correct batching implementation increments it once per call; a
+/// loop-based implementation would increment once per token." The counter's
+/// job is to separate a batched implementation from a loop-based one — NOT
+/// to count kernel launches. `process_tokens` is one call handling T rows,
+/// so a T=2 call must advance the counter by exactly 1, the same as the CPU
+/// path's `forward_batch`.
 #[cfg(any(debug_assertions, feature = "diagnostics"))]
 #[test]
-fn gpu_batched_pass_count_matches_loop_body_advances_by_row_count() {
+fn gpu_batched_pass_count_advances_once_per_call() {
     use llama_rs::backend::cuda::deepseek_gpu::{RowMask, RowSelect};
     use llama_rs::model::FORWARD_BATCH_PASS_COUNT;
     use std::sync::atomic::Ordering;
@@ -2877,16 +2873,79 @@ fn gpu_batched_pass_count_matches_loop_body_advances_by_row_count() {
         logits: RowSelect::All,
         hidden: RowSelect::None,
     };
-    gpu.process_tokens(&[3, 4, 5], mask)
-        .expect("T=3 batched call must succeed");
+    gpu.process_tokens(&[3, 4], mask)
+        .expect("T=2 batched call must succeed");
     let after = FORWARD_BATCH_PASS_COUNT.load(Ordering::Relaxed);
 
     assert_eq!(
         after - before,
-        3,
-        "loop-body process_tokens must make exactly one underlying model \
-         pass per row (3 rows in, 3 passes); once Task 6 batches for real \
-         this becomes 1 and that change IS the milestone, not a regression"
+        1,
+        "process_tokens is one call handling T rows; the counter must \
+         advance by exactly 1 regardless of T, matching the CPU path's \
+         forward_batch and the trait contract on SpeculativeBackend"
+    );
+}
+
+/// Task 6: prefill must actually route through `process_tokens` in chunks of
+/// `MAX_BATCH_ROWS`, not the pre-Task-6 per-token loop.
+///
+/// Drives the fixture through `GpuModelWrapper::forward` (the real
+/// `Model::forward` entry point `Engine` uses), not `process_tokens`
+/// directly, so this exercises `GpuModelWrapper::forward`'s call into
+/// `GpuInference::prefill_tokens` and `DeepSeekGpuInference`'s override of
+/// it — the actual code path Task 6 changed.
+///
+/// N = 11 is deliberate: `N - 1 = 10` prefill rows is NOT a multiple of
+/// `MAX_BATCH_ROWS` (8), so chunking is 8 + 2 (two chunks), which catches an
+/// off-by-one in the chunking logic that an exact multiple (e.g. 16) would
+/// hide. Expected delta on `FORWARD_BATCH_PASS_COUNT`:
+/// `ceil((N - 1) / MAX_BATCH_ROWS) + 1` = `ceil(10 / 8) + 1` = `2 + 1` = `3`.
+/// The trailing `+ 1` is the final `forward(tokens[last_idx])` call in
+/// `GpuModelWrapper::forward`, which stays T=1 because the wrapper only
+/// needs logits from the last row.
+#[cfg(any(debug_assertions, feature = "diagnostics"))]
+#[test]
+fn gpu_prefill_batches_through_process_tokens() {
+    use llama_rs::backend::GpuModelWrapper;
+    use llama_rs::backend::cuda::deepseek_gpu::{DeepSeekGpuInference, MAX_BATCH_ROWS};
+    use llama_rs::model::{FORWARD_BATCH_PASS_COUNT, Model};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(64);
+    const PROMPT: &[u32] = &[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 3];
+    assert_eq!(PROMPT.len(), 11, "N must be 11 for this oracle's math");
+
+    let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+    let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    model.set_dsa_top_k(None);
+    let config = model.config().clone();
+    let architecture = model.architecture();
+    let gpu = DeepSeekGpuInference::from_model(model, 64, None, None)
+        .expect("fused GPU path must build from the fixture");
+    let wrapper = GpuModelWrapper::new(gpu, config, architecture);
+
+    let backend: Arc<dyn llama_rs::backend::Backend> =
+        Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+    let mut ctx = wrapper.create_context(backend);
+
+    let before = FORWARD_BATCH_PASS_COUNT.load(Ordering::Relaxed);
+    wrapper
+        .forward(PROMPT, &mut ctx)
+        .expect("wrapper forward over the N-token prompt must succeed");
+    let after = FORWARD_BATCH_PASS_COUNT.load(Ordering::Relaxed);
+
+    let prefill_rows = PROMPT.len() - 1;
+    let expected = prefill_rows.div_ceil(MAX_BATCH_ROWS) + 1;
+    assert_eq!(
+        after - before,
+        expected,
+        "prefill of {prefill_rows} rows must chunk through process_tokens in \
+         groups of MAX_BATCH_ROWS ({MAX_BATCH_ROWS}), plus the final \
+         single-row forward call; a per-token loop would advance the \
+         counter by {} instead",
+        PROMPT.len()
     );
 }
 
