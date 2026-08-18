@@ -1522,11 +1522,46 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
     write_tiny_glm_dsa_gguf_full_expert_top_k(index_topk, 2)
 }
 
+/// Which MTP/`nextn` shape [`write_tiny_glm_dsa_gguf_full_mtp_shape`] writes.
+///
+/// The three arms are not stylistic variants — they select three different
+/// code paths in `build_deepseek_model`'s nextn probe, and only the loader
+/// can tell them apart afterwards (the tables have identical dims and dtype;
+/// see `MtpHead::shares_main_token_embd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtpShape {
+    /// GLM-5.2's real partial-block shape: `enorm`/`hnorm`/`eh_proj`/
+    /// `shared_head_norm` plus a full block, and NO `nextn.token_embd` /
+    /// `nextn.shared_head`, so the head shares the main model's table and
+    /// `lm_head`. The default for every fixture caller.
+    SharedTables,
+    /// The full-MTP DeepSeek-V3/Kimi shape: the same partial-block tensors
+    /// PLUS the head's own `nextn.token_embd` and `nextn.shared_head`. Values
+    /// deliberately differ from the main tensors, so a consumer that
+    /// substitutes the main table computes something different — which is the
+    /// silent divergence the fused GPU path refuses to perform.
+    OwnTables,
+    /// No MTP at all: `nextn_predict_layers = 0`, `block_count = N_LAYERS`,
+    /// and no `blk.{N_LAYERS}` written. The scope gate every MTP allocation
+    /// is supposed to sit behind.
+    NoMtp,
+}
+
 /// [`write_tiny_glm_dsa_gguf_full`] with `glm-dsa.expert_used_count` under
 /// caller control. `expert_top_k` must not exceed the fixture's 4 experts.
 pub fn write_tiny_glm_dsa_gguf_full_expert_top_k(
     index_topk: usize,
     expert_top_k: usize,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_dsa_gguf_full_mtp_shape(index_topk, expert_top_k, MtpShape::SharedTables)
+}
+
+/// [`write_tiny_glm_dsa_gguf_full_expert_top_k`] with the MTP/`nextn` block's
+/// shape under caller control. See [`MtpShape`].
+pub fn write_tiny_glm_dsa_gguf_full_mtp_shape(
+    index_topk: usize,
+    expert_top_k: usize,
+    mtp_shape: MtpShape,
 ) -> (tempfile::TempDir, std::path::PathBuf) {
     const HIDDEN: usize = 32;
     const N_LAYERS: usize = 4;
@@ -1590,11 +1625,17 @@ pub fn write_tiny_glm_dsa_gguf_full_expert_top_k(
         )
         .metadata(
             format!("{arch}.block_count"),
-            MetadataValue::Uint32((N_LAYERS + 1) as u32),
+            MetadataValue::Uint32(match mtp_shape {
+                MtpShape::NoMtp => N_LAYERS as u32,
+                _ => (N_LAYERS + 1) as u32,
+            }),
         )
         .metadata(
             format!("{arch}.nextn_predict_layers"),
-            MetadataValue::Uint32(1),
+            MetadataValue::Uint32(match mtp_shape {
+                MtpShape::NoMtp => 0,
+                _ => 1,
+            }),
         )
         .metadata(
             format!("{arch}.attention.head_count"),
@@ -1899,9 +1940,17 @@ pub fn write_tiny_glm_dsa_gguf_full_expert_top_k(
     // plus a full block, but NO nextn.token_embd and NO nextn.shared_head.
     // GLM-5.2 reuses the main token_embd/lm_head, so omitting them here is
     // what exercises the sharing path rather than the own-tensor path. Do
-    // NOT "fix" this by adding them: a fixture that supplies its own copies
-    // makes the shared and own-tensor paths indistinguishable, which is the
-    // same class of mistake as IDX_DIM == QK_ROPE masking partial rope.
+    // NOT "fix" this by adding them for the default shape: a fixture that
+    // supplies its own copies makes the shared and own-tensor paths
+    // indistinguishable, which is the same class of mistake as
+    // IDX_DIM == QK_ROPE masking partial rope. `MtpShape::OwnTables` adds
+    // them deliberately, as a SEPARATE fixture, for the one test that needs
+    // the full-MTP shape.
+    if mtp_shape == MtpShape::NoMtp {
+        b.write_to_file(&path)
+            .expect("write runnable tiny glm-dsa gguf");
+        return (dir, path);
+    }
     let mtp = N_LAYERS;
     b = b.tensor(f32t(
         format!("blk.{mtp}.nextn.enorm.weight"),
@@ -1925,6 +1974,25 @@ pub fn write_tiny_glm_dsa_gguf_full_expert_top_k(
         vec![(2 * HIDDEN) as u64, HIDDEN as u64],
         vals(2 * HIDDEN * HIDDEN, 900),
     ));
+    if mtp_shape == MtpShape::OwnTables {
+        // Full-MTP (DeepSeek-V3/Kimi) shape: the head brings its own
+        // embedding table and its own output projection. Seeded differently
+        // from the main `token_embd` (seed 1) and `output.weight` on purpose
+        // — a consumer that silently substitutes the main tensors must
+        // compute something OTHER than what the CPU `MtpHead::forward`
+        // computes here, or the fixture proves nothing.
+        b = b.tensor(f32t(
+            format!("blk.{mtp}.nextn.token_embd.weight"),
+            vec![HIDDEN as u64, VOCAB as u64],
+            vals(HIDDEN * VOCAB, 901),
+        ));
+        b = b.tensor(f32t(
+            format!("blk.{mtp}.nextn.shared_head.weight"),
+            vec![HIDDEN as u64, VOCAB as u64],
+            vals(HIDDEN * VOCAB, 902),
+        ));
+    }
+
     // The MTP block's own transformer block (attention, indexer, MoE FFN) —
     // the real GLM-5.2 GGUF carries `blk.78.indexer.*` for its MTP block too.
     b = emit_block(b, mtp);

@@ -659,6 +659,46 @@ impl DeepSeekGpuInference {
         expert_store: Option<Arc<ExpertStore>>,
         vram_budget: Option<u64>,
     ) -> BackendResult<Self> {
+        // Supported-configuration boundary, not a stub. `draft_head_step`
+        // embeds the drafted token with `model.embed_token_pub`, i.e. the MAIN
+        // model's `token_embd` — correct for GLM-5.2's partial-block shape,
+        // where the head's table IS a clone of the main one, and wrong for a
+        // full-MTP DeepSeek-V3/Kimi block that ships its own
+        // `blk.<num_layers>.nextn.token_embd`.
+        //
+        // Rejecting rather than diverging, because the divergence is
+        // undetectable from the output: `mtp_generate` is exact by
+        // construction (every emitted token is the main model's own sample;
+        // drafts only ever propose), so drafting from the wrong embeddings
+        // changes nothing but the acceptance rate — `--mtp --gpu` would
+        // quietly become SLOWER than plain decode with no error anywhere.
+        //
+        // Rejecting rather than uploading, because `mtp.token_embd` is
+        // deliberately not sent to the device (see the MTP arm of
+        // `src/backend/cuda/dequant_weights.rs`), so nothing resident could
+        // satisfy the CPU semantics today, and a vocab x hidden f32 table is
+        // 3.7 GB at GLM's dimensions. Putting one on the device belongs to
+        // whichever ticket brings DeepSeek/Kimi GPU MTP up, not here.
+        //
+        // The flag comes from the loader because the two shapes are
+        // indistinguishable afterwards — same dims, same dtype, possibly the
+        // same values. See `MtpHead::shares_main_token_embd`.
+        //
+        // Checked before the CUDA context and the weight upload so an
+        // unsupported checkpoint fails in microseconds rather than after a
+        // multi-gigabyte transfer.
+        if model.mtp().is_some_and(|head| !head.shares_main_token_embd) {
+            return Err(BackendError::Unsupported(
+                "this checkpoint's MTP head carries its own token_embd \
+                 (blk.<num_layers>.nextn.token_embd, the full-MTP \
+                 DeepSeek-V3/Kimi shape); GPU MTP currently supports only the \
+                 GLM-style shape whose nextn block shares the main model's \
+                 token_embd, because the fused draft path embeds from the main \
+                 table. Run this model's MTP on the CPU path."
+                    .into(),
+            ));
+        }
+
         let ctx = cudarc::driver::CudaContext::new(0)
             .map_err(|e| BackendError::InitializationFailed(format!("CUDA init: {e}")))?;
         let stream = ctx.default_stream();
@@ -1339,6 +1379,12 @@ impl DeepSeekGpuInference {
         self.stream
             .memcpy_htod(h, &mut self.mtp_hidden_in.slice_mut(0..hidden_size))
             .map_err(|e| BackendError::OperationFailed(format!("MTP hidden upload: {e}")))?;
+        // The MAIN model's `token_embd`, which is the head's table only
+        // because `from_model` refuses to build for a head that carries its
+        // own — see the `shares_main_token_embd` guard there. Do not relax
+        // that guard without giving this call the head's own table: the
+        // difference is invisible in the emitted tokens and shows up only as
+        // a collapsed acceptance rate.
         let emb = self
             .model
             .embed_token_pub(token)

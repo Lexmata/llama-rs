@@ -429,6 +429,15 @@ pub fn upload_deepseek_weights(
 
     // The MTP draft head's own tensors (everything outside its transformer
     // block, which the loop above already covered).
+    //
+    // `mtp.token_embd` is deliberately NOT here. On GLM-5.2's shape it is a
+    // clone of the main `token_embd`, which the fused path reads host-side
+    // through `embed_token_pub` and never needs on the device; on a full-MTP
+    // shape it would be a distinct vocab x hidden table (3.7 GB f32 at GLM's
+    // dimensions) that no kernel here consumes. `DeepSeekGpuInference::
+    // from_model` rejects that second shape outright rather than letting the
+    // draft embed from the wrong table — see its `shares_main_token_embd`
+    // guard.
     if let Some(mtp) = model.mtp() {
         up(&mtp.enorm.weight)?;
         up(&mtp.hnorm.weight)?;

@@ -181,6 +181,25 @@ pub struct MtpHead {
     /// (DeepSeek/Kimi), or a clone of the main model's `token_embd` for
     /// GLM-5.2's partial-block shape. F32 `[vocab, hidden]` either way.
     pub token_embd: Tensor,
+    /// Whether [`Self::token_embd`] is a clone of the MAIN model's
+    /// `token_embd` (GLM-5.2's partial-block shape and the asymmetric
+    /// fallback) rather than the head's own table loaded from
+    /// `blk.{n}.nextn.token_embd` (full-MTP DeepSeek/Kimi).
+    ///
+    /// Recorded by the loader rather than recovered later, because the two
+    /// cases are indistinguishable after the fact: the tables have the same
+    /// shape and the same dtype, and on a checkpoint whose nextn table
+    /// happens to equal the main one they have the same VALUES too. Only the
+    /// loader knows which match arm it took.
+    ///
+    /// Consumers that can only serve the shared form must reject the
+    /// own-table form outright instead of quietly substituting the main
+    /// table — MTP's exactness property means a wrong draft embedding does
+    /// not change the emitted tokens at all, it only collapses the
+    /// acceptance rate, so a silent substitution is undetectable from the
+    /// output. The fused CUDA path does exactly that in
+    /// `DeepSeekGpuInference::from_model`.
+    pub shares_main_token_embd: bool,
     pub block: DeepSeekLayer,
     pub head_norm: RMSNorm,
     pub head: Linear,
@@ -1447,11 +1466,19 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                     // Arc-backed, so this is a refcount bump, not a copy of a
                     // vocab x hidden table (3.7 GB at GLM's 151k x 6144 in
                     // f32).
-                    let (embd, head, head_path) = match (probed_token_embd, probed_head) {
+                    // The fourth element records whether `embd` is the MAIN
+                    // model's table (shared) or the head's own, which no
+                    // later inspection can recover — see
+                    // `MtpHead::shares_main_token_embd`.
+                    let (embd, head, head_path, shares_main_token_embd) = match (
+                        probed_token_embd,
+                        probed_head,
+                    ) {
                         (Some(t), Some(h)) => (
                             tensor_to_f32(t)?,
                             Linear::new(h, None)?,
                             format!("{np}.shared_head.weight"),
+                            false,
                         ),
                         (None, None) => {
                             // GLM-5.2's real shape: the nextn block reuses the
@@ -1465,6 +1492,7 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                                 token_embd.clone(),
                                 lm_head.clone(),
                                 "output.weight (shared main lm_head)".to_string(),
+                                true,
                             )
                         }
                         (t, h) => {
@@ -1488,6 +1516,7 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                                 lm_head.clone(),
                                 "output.weight (shared main lm_head, asymmetric fallback)"
                                     .to_string(),
+                                true,
                             )
                         }
                     };
@@ -1526,6 +1555,7 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                             )?,
                             eh_proj: Linear::new(eh_w, None)?,
                             token_embd: embd,
+                            shares_main_token_embd,
                             block: build_deepseek_layer(source, idx, &config, yarn)?,
                             head_norm: RMSNorm::new(
                                 source.load_tensor(&format!("{np}.shared_head_norm.weight"))?,
@@ -2148,6 +2178,7 @@ mod tests {
                 vec![vocab, hidden],
             )
             .unwrap(),
+            shares_main_token_embd: false,
             block: mtp_block,
             head_norm: const_norm(hidden, 1.0),
             head: const_linear(vec![hidden, vocab], 0.02),

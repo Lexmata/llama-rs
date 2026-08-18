@@ -3988,3 +3988,76 @@ fn gpu_mtp_streamed_experts_reach_the_draft_block() {
          means the draft block reached the wrong layer's experts"
     );
 }
+
+/// A checkpoint whose MTP head carries its OWN `token_embd` must be rejected
+/// at construction, not served with the main model's table substituted.
+///
+/// `draft_head_step` embeds through `model.embed_token_pub` — the main
+/// model's table. That is correct for GLM-5.2, whose nextn block genuinely
+/// shares it, and wrong for the full-MTP DeepSeek-V3/Kimi shape, whose head
+/// ships `blk.<n>.nextn.token_embd`. The substitution is undetectable
+/// downstream: MTP's exactness property means the emitted tokens are
+/// identical either way and only the acceptance rate collapses, so `--mtp
+/// --gpu` would silently become slower than plain decode. Erroring at
+/// construction is a support boundary; serving it would be a silent
+/// divergence.
+///
+/// The `SharedTables` half of the assertion is what stops this from passing
+/// vacuously — if `from_model` rejected everything, or the fixture's
+/// `OwnTables` arm failed to load for some unrelated reason, the paired
+/// assertion catches it.
+#[test]
+fn gpu_rejects_an_mtp_head_with_its_own_token_embd() {
+    use llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference;
+
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // The tempdir is returned, not dropped: the built engine keeps the loaded
+    // `DeepSeekModel`, whose tensors are views into the fixture's mapping.
+    let build = |shape: common::MtpShape| {
+        let (dir, path) = common::write_tiny_glm_dsa_gguf_full_mtp_shape(2, 2, shape);
+        let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+        let mut model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+        model.set_dsa_top_k(Some(2));
+        let head_shares = model
+            .mtp()
+            .map(|head| head.shares_main_token_embd)
+            .expect("both shapes load an MTP head");
+        (
+            dir,
+            head_shares,
+            DeepSeekGpuInference::from_model(model, 64, None, None),
+        )
+    };
+
+    let (_shared_dir, shared_flag, shared) = build(common::MtpShape::SharedTables);
+    assert!(
+        shared_flag,
+        "the GLM-shaped fixture omits nextn.token_embd, so the loader must \
+         report the head as sharing the main table"
+    );
+    assert!(
+        shared.is_ok(),
+        "the GLM-shaped (shared-table) fixture must still build on the fused \
+         GPU path, or this test proves only that from_model rejects everything"
+    );
+
+    let (_own_dir, own_flag, own) = build(common::MtpShape::OwnTables);
+    assert!(
+        !own_flag,
+        "the full-MTP fixture ships nextn.token_embd, so the loader must \
+         report the head as carrying its own table — if this flips, the guard \
+         below is unreachable and GPU MTP would silently draft from the wrong \
+         embeddings"
+    );
+    let err = own.err().expect(
+        "a head with its own token_embd must be REJECTED, not served with the \
+         main model's table substituted: the substitution changes no emitted \
+         token, only the acceptance rate, so nothing downstream could catch it",
+    );
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("token_embd") && msg.contains("CPU path"),
+        "the error must name the unsupported tensor and point at the path that \
+         does support it, got: {msg}"
+    );
+}
