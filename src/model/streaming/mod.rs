@@ -67,6 +67,10 @@ pub(crate) enum FusedLayoutConvention {
     EitherAxis,
 }
 
+// ponytail: one parameter per piece of per-layer/per-tensor context the
+// loader already has in hand; a wrapper struct would just move these fields
+// one level out for its call sites. Revisit if the call sites converge on a
+// shared builder.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_streamed_layer(
     source: &dyn crate::model::loader::ModelSource,

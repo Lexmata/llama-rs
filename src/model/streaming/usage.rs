@@ -214,7 +214,7 @@ fn crc32_table() -> &'static [u32; 256] {
     TABLE.get_or_init(|| {
         let mut table = [0u32; 256];
         const POLY: u32 = 0xEDB88320;
-        for (i, slot) in table.iter_mut().enumerate() {
+        for (i, entry) in table.iter_mut().enumerate() {
             let mut crc = i as u32;
             for _ in 0..8 {
                 crc = if (crc & 1) != 0 {
@@ -223,7 +223,7 @@ fn crc32_table() -> &'static [u32; 256] {
                     crc >> 1
                 };
             }
-            *slot = crc;
+            *entry = crc;
         }
         table
     })

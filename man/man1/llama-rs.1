@@ -41,10 +41,6 @@ Run inference on a model. See \fBllama-rs-run\fR(1).
 .BR chat " " [\fIMODEL\fR]
 Interactive chat mode with local or remote model. See \fBllama-rs-chat\fR(1).
 .TP
-.BR serve " " \fIMODEL\fR
-Start HTTP server with OpenAI-compatible API. See \fBllama-rs-serve\fR(1).
-Requires the \fBserver\fR feature.
-.TP
 .BR quantize " " \fIINPUT\fR " " \fIOUTPUT\fR
 Quantize a model to a different format. See \fBllama-rs-quantize\fR(1).
 .TP
@@ -136,7 +132,7 @@ Connect to a remote server:
 Start HTTP server:
 .PP
 .RS
-.B llama-rs serve model.gguf --host 0.0.0.0 --port 8080
+.B llama-rs-server model.gguf --host 0.0.0.0 --port 8080
 .RE
 .PP
 Download a model from HuggingFace:
@@ -172,7 +168,7 @@ Error occurred (invalid arguments, model load failure, etc.).
 .BR llama-rs-info (1),
 .BR llama-rs-run (1),
 .BR llama-rs-chat (1),
-.BR llama-rs-serve (1),
+.BR llama-rs-server (1),
 .BR llama-rs-quantize (1),
 .BR llama-rs-bench (1),
 .BR llama-rs-embed (1),

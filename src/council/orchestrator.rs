@@ -224,7 +224,7 @@ async fn run_deliberation(
         // eligible for the check is round_idx where round_idx + 1 == min_rounds).
         let should_check = round_idx + 1 >= params.min_rounds;
         let converged = if should_check {
-            match check_convergence(&round, embedder.as_ref(), params.convergence_threshold) {
+            match check_convergence(&round, embedder.clone(), params.convergence_threshold).await {
                 Ok(outcome) => {
                     let _ = tx.send(CouncilEvent::ConvergenceCheck {
                         round: round_idx,
@@ -509,13 +509,24 @@ fn build_synthesis_messages(
     messages
 }
 
-fn check_convergence(
+/// Run the convergence check on the blocking pool.
+///
+/// Embedding is synchronous CPU-bound model inference; running it inline
+/// would stall the Tokio worker driving every other council's streams,
+/// so the answer texts are cloned out of `round` and the whole check is
+/// moved into `spawn_blocking` with a cloned `Arc` of the embedder.
+async fn check_convergence(
     round: &Round,
-    embedder: &dyn Embedder,
+    embedder: Arc<dyn Embedder>,
     threshold: f32,
 ) -> Result<ConvergenceOutcome, String> {
-    let texts: Vec<&str> = round.answers.values().map(|a| a.text.as_str()).collect();
-    convergence::check(embedder, &texts, threshold).map_err(|e| e.to_string())
+    let texts: Vec<String> = round.answers.values().map(|a| a.text.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        convergence::check(embedder.as_ref(), &refs, threshold).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("convergence task failed: {e}"))?
 }
 
 #[cfg(test)]

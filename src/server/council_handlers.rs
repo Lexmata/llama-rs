@@ -14,7 +14,8 @@
 //! [`embedder_key`] / [`agents_key`]). Two requests with different
 //! embedder or agent configs derive different keys and never share a
 //! cached instance; identical configs reuse the already-loaded models
-//! and live connections.
+//! and live connections. A cache-miss embedder load runs on the blocking
+//! pool so it can't stall a Tokio worker.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -75,8 +76,9 @@ fn embedder_key(cfg: &EmbedderConfig) -> u64 {
 }
 
 /// Stable per-process key for the config fields that fully determine the
-/// connected agent set. Any change to endpoint/model/role/timeout/api-key
-/// yields a different key and forces a fresh connect.
+/// connected agent set. Any change to endpoint/model/role/timeout, or to
+/// the *resolved* API key value (so rotating a key without renaming its
+/// env var still forces a fresh connect), yields a different key.
 fn agents_key(agents: &[AgentConfig]) -> u64 {
     let mut h = DefaultHasher::new();
     agents.len().hash(&mut h);
@@ -86,15 +88,17 @@ fn agents_key(agents: &[AgentConfig]) -> u64 {
         a.endpoint.hash(&mut h);
         a.model.hash(&mut h);
         a.timeout_ms.hash(&mut h);
-        a.api_key_env.hash(&mut h);
+        let api_key = a.api_key_env.as_ref().and_then(|k| std::env::var(k).ok());
+        api_key.hash(&mut h);
     }
     h.finish()
 }
 
 /// Return the cached embedder for `cfg`, loading and caching it on a
-/// miss. On a concurrent double-load the first insert wins and both
-/// callers receive the same `Arc`.
-fn get_or_load_embedder(cfg: &EmbedderConfig) -> Result<Arc<dyn Embedder>, Response> {
+/// miss. The load runs on the blocking pool so a multi-second GGUF read
+/// can't stall a Tokio worker. On a concurrent double-load the first
+/// insert wins and both callers receive the same `Arc`.
+async fn get_or_load_embedder(cfg: &EmbedderConfig) -> Result<Arc<dyn Embedder>, Response> {
     let key = embedder_key(cfg);
     // Fast path: cache hit. Drop the guard before doing any heavy work.
     let hit = embedder_cache().lock().unwrap().get(&key).cloned();
@@ -102,14 +106,15 @@ fn get_or_load_embedder(cfg: &EmbedderConfig) -> Result<Arc<dyn Embedder>, Respo
         return Ok(e);
     }
 
-    // Miss: load outside the lock (loading is heavy and blocking).
-    let loaded: Arc<dyn Embedder> = match cfg {
+    let cfg = cfg.clone();
+    let loaded: Arc<dyn Embedder> = tokio::task::spawn_blocking(move || match &cfg {
         EmbedderConfig::LocalGguf { path } => {
-            let e = LocalGgufEmbedder::load(path)
-                .map_err(|e| upstream_error(format!("embedder load: {e}")))?;
-            Arc::new(e)
+            LocalGgufEmbedder::load(path).map(|e| Arc::new(e) as Arc<dyn Embedder>)
         }
-    };
+    })
+    .await
+    .map_err(|e| upstream_error(format!("embedder load task: {e}")))?
+    .map_err(|e| upstream_error(format!("embedder load: {e}")))?;
 
     let mut guard = embedder_cache().lock().unwrap();
     let stored = guard.entry(key).or_insert_with(|| loaded.clone()).clone();
@@ -256,8 +261,7 @@ async fn build_council(req: &CouncilRequest) -> Result<(Council, Arc<dyn Embedde
         .map_err(|e| bad_request(format!("bad council config: {e}")))?;
 
     let (experts, synthesizer) = get_or_build_agents(&cfg).await?;
-
-    let embedder = get_or_load_embedder(&cfg.embedder)?;
+    let embedder = get_or_load_embedder(&cfg.embedder).await?;
 
     let council = Council::new(
         experts,
@@ -304,8 +308,8 @@ mod tests {
         let b = EmbedderConfig::LocalGguf {
             path: "/models/b.gguf".into(),
         };
-        assert_eq!(embedder_key(&a), embedder_key(&a2), "same path → same key");
-        assert_ne!(embedder_key(&a), embedder_key(&b), "diff path → diff key");
+        assert_eq!(embedder_key(&a), embedder_key(&a2), "same path -> same key");
+        assert_ne!(embedder_key(&a), embedder_key(&b), "diff path -> diff key");
     }
 
     #[test]
@@ -319,21 +323,56 @@ mod tests {
             v
         };
 
-        assert_eq!(agents_key(&set1), agents_key(&set1_dup), "identical → same");
+        assert_eq!(
+            agents_key(&set1),
+            agents_key(&set1_dup),
+            "identical -> same"
+        );
         assert_ne!(
             agents_key(&set1),
             agents_key(&set_endpoint),
-            "endpoint change → diff"
+            "endpoint change -> diff"
         );
         assert_ne!(
             agents_key(&set1),
             agents_key(&set_timeout),
-            "timeout change → diff"
+            "timeout change -> diff"
         );
     }
 
     #[test]
-    fn embedder_cache_hit_skips_reload() {
+    fn agents_key_is_order_sensitive() {
+        // Expert letters are assigned in config order, so a reordered
+        // expert set must not hit the same cache entry.
+        let set1 = vec![expert("grpc://a:1"), expert("grpc://b:1")];
+        let swapped = vec![expert("grpc://b:1"), expert("grpc://a:1")];
+        assert_ne!(agents_key(&set1), agents_key(&swapped));
+    }
+
+    #[test]
+    fn agents_key_tracks_resolved_api_key_value() {
+        // SAFETY: test-local env var, no other test in this binary reads it.
+        unsafe {
+            std::env::set_var("LLAMA_RS_TEST_AGENT_KEY", "secret-a");
+        }
+        let mut with_key = expert("grpc://a:1");
+        with_key.api_key_env = Some("LLAMA_RS_TEST_AGENT_KEY".to_string());
+        let before = agents_key(std::slice::from_ref(&with_key));
+
+        // Rotating the key's *value* (env var name unchanged) must still
+        // force a fresh connect rather than silently reusing a stale one.
+        unsafe {
+            std::env::set_var("LLAMA_RS_TEST_AGENT_KEY", "secret-b");
+        }
+        let after = agents_key(std::slice::from_ref(&with_key));
+        unsafe {
+            std::env::remove_var("LLAMA_RS_TEST_AGENT_KEY");
+        }
+        assert_ne!(before, after, "rotated key value must change the cache key");
+    }
+
+    #[tokio::test]
+    async fn embedder_cache_hit_skips_reload() {
         use crate::council::embedder::testing::MockEmbedder;
 
         // Unique path so this test's cache slot never collides with
@@ -347,7 +386,9 @@ mod tests {
 
         // If caching weren't wired, this would try to load the missing
         // GGUF path and return an error instead of the cached instance.
-        let got = get_or_load_embedder(&cfg).expect("cache hit must not reload");
+        let got = get_or_load_embedder(&cfg)
+            .await
+            .expect("cache hit must not reload");
         assert!(Arc::ptr_eq(&got, &mock), "must return the cached Arc");
     }
 

@@ -834,10 +834,11 @@ impl ExpertStoreInner {
         }
         let hot_heat = cache.heats.get(&hot_key).copied().unwrap_or(0.0);
         let cold_heat = cache.heats.get(&cold_key).copied().unwrap_or(0.0).max(1e-3);
-        // Negated `>=` (not rewritten as `<`) so a NaN heat fails the
-        // hysteresis check rather than silently passing it.
-        #[allow(clippy::neg_cmp_op_on_partial_ord)]
-        if !(hot_heat >= REPIN_HYSTERESIS * cold_heat) {
+        let threshold = REPIN_HYSTERESIS * cold_heat;
+        if !matches!(
+            hot_heat.partial_cmp(&threshold),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        ) {
             return false;
         }
 

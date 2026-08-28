@@ -1502,6 +1502,8 @@ impl Engine {
         }
 
         let mut output = String::new();
+        let stop_patterns = self.chat_template.stop_patterns();
+        let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
 
         for _ in 0..max_tokens {
             // Check if we hit EOS
@@ -1528,26 +1530,32 @@ impl Engine {
 
             // Decode token
             if let Ok(text) = self.tokenizer.decode(&[next_token]) {
-                // Check for stop patterns
-                let combined = format!("{}{}", output, text);
-                let stop = self
-                    .chat_template
-                    .stop_patterns()
-                    .iter()
-                    .any(|p| combined.contains(p));
-
-                if stop {
-                    // Add only the text before the stop pattern
-                    for pattern in self.chat_template.stop_patterns() {
-                        if let Some(idx) = combined.find(pattern) {
-                            output = combined[..idx].to_string();
-                            return Ok(output.trim().to_string());
-                        }
+                // Check for stop patterns. Prior iterations guarantee `output`
+                // holds no full pattern, so any new match must end in `text`:
+                // scanning the last `max_stop_len - 1` bytes of the old output
+                // plus the new text covers every possible match.
+                let prev_len = output.len();
+                output.push_str(&text);
+                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
+                // The byte-offset subtraction may land inside a multi-byte
+                // UTF-8 char; back up to a char boundary before slicing.
+                while !output.is_char_boundary(window_start) {
+                    window_start -= 1;
+                }
+                let window = &output[window_start..];
+                let mut stop_idx = None;
+                for pattern in stop_patterns {
+                    if let Some(idx) = window.find(pattern) {
+                        stop_idx = Some(window_start + idx);
+                        break;
                     }
-                    break;
                 }
 
-                output.push_str(&text);
+                if let Some(idx) = stop_idx {
+                    // Keep only the text before the stop pattern
+                    output.truncate(idx);
+                    return Ok(output.trim().to_string());
+                }
             }
 
             tokens.push(next_token);
@@ -1710,22 +1718,33 @@ impl<'a> Iterator for GenerationStream<'a> {
                     return self.next();
                 }
 
-                // Check stop patterns
-                let combined = format!("{}{}", self.accumulated, text);
-                for pattern in self.engine.chat_template.stop_patterns() {
-                    if combined.contains(pattern) {
+                // Check stop patterns. Prior iterations guarantee `accumulated`
+                // holds no full pattern, so any new match must end in `text`:
+                // scanning the last `max_stop_len - 1` bytes of the old
+                // accumulated text plus the new text covers every match.
+                let stop_patterns = self.engine.chat_template.stop_patterns();
+                let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+                let prev_len = self.accumulated.len();
+                self.accumulated.push_str(&text);
+                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
+                // The byte-offset subtraction may land inside a multi-byte
+                // UTF-8 char; back up to a char boundary before slicing.
+                while !self.accumulated.is_char_boundary(window_start) {
+                    window_start -= 1;
+                }
+                let window = &self.accumulated[window_start..];
+                for pattern in stop_patterns {
+                    if let Some(win_idx) = window.find(pattern) {
+                        let idx = window_start + win_idx;
                         self.done = true;
-                        if let Some(idx) = combined.find(pattern)
-                            && idx > self.accumulated.len()
-                        {
-                            let before = &combined[self.accumulated.len()..idx];
+                        if idx > prev_len {
+                            let before = &self.accumulated[prev_len..idx];
                             return Some(Ok(before.to_string()));
                         }
                         return None;
                     }
                 }
 
-                self.accumulated.push_str(&text);
                 Some(Ok(text))
             }
             Err(e) => {
@@ -2126,23 +2145,34 @@ impl<'a> Iterator for ChatStream<'a> {
 
         match self.chat_engine.engine.tokenizer.decode(&[next_token]) {
             Ok(text) => {
-                // Check stop patterns in accumulated + new text
-                let combined = format!("{}{}", self.accumulated, text);
-                for pattern in self.chat_engine.engine.chat_template.stop_patterns() {
-                    if combined.contains(pattern) {
+                // Check stop patterns in accumulated + new text. Prior
+                // iterations guarantee `accumulated` holds no full pattern,
+                // so any new match must end in `text`: scanning the last
+                // `max_stop_len - 1` bytes of the old accumulated text plus
+                // the new text covers every match.
+                let stop_patterns = self.chat_engine.engine.chat_template.stop_patterns();
+                let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+                let prev_len = self.accumulated.len();
+                self.accumulated.push_str(&text);
+                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
+                // The byte-offset subtraction may land inside a multi-byte
+                // UTF-8 char; back up to a char boundary before slicing.
+                while !self.accumulated.is_char_boundary(window_start) {
+                    window_start -= 1;
+                }
+                let window = &self.accumulated[window_start..];
+                for pattern in stop_patterns {
+                    if let Some(win_idx) = window.find(pattern) {
+                        let idx = window_start + win_idx;
                         self.done = true;
-                        if let Some(idx) = combined.find(pattern) {
-                            let before = &combined[self.accumulated.len()..idx];
-                            self.chat_engine.conversation_tokens.push(next_token);
-                            if !before.is_empty() {
-                                return Some(Ok(before.to_string()));
-                            }
+                        let before = &self.accumulated[prev_len..idx];
+                        self.chat_engine.conversation_tokens.push(next_token);
+                        if !before.is_empty() {
+                            return Some(Ok(before.to_string()));
                         }
                         return None;
                     }
                 }
-
-                self.accumulated.push_str(&text);
                 self.chat_engine.conversation_tokens.push(next_token);
                 self.remaining -= 1;
                 Some(Ok(text))

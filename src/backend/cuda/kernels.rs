@@ -94,36 +94,6 @@ __global__ void gelu_f32(const float* x, float* out, int n) {
 // Normalization
 // ============================================================================
 
-// RMS normalization - two-pass algorithm (legacy, kept for reference)
-__global__ void rms_norm_sum_sq(const float* x, float* sum_sq, int n) {
-    extern __shared__ float sdata[];
-    
-    int tid = threadIdx.x;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    sdata[tid] = (idx < n) ? x[idx] * x[idx] : 0.0f;
-    __syncthreads();
-    
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] += sdata[tid + s];
-        }
-        __syncthreads();
-    }
-    
-    if (tid == 0) {
-        atomicAdd(sum_sq, sdata[0]);
-    }
-}
-
-__global__ void rms_norm_scale(const float* x, const float* weight, float* out, 
-                                float rms_inv, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        out[idx] = x[idx] * rms_inv * weight[idx];
-    }
-}
-
 // Fused RMS normalization — single kernel, no CPU round-trip.
 // One block processes the entire vector.  Shared memory holds partial
 // sums-of-squares; after reduction we broadcast rms_inv and each
@@ -2893,9 +2863,6 @@ pub struct CudaKernels {
     pub silu_f32: CudaFunction,
     pub gelu_f32: CudaFunction,
 
-    // Normalization (legacy two-pass)
-    pub rms_norm_sum_sq: CudaFunction,
-    pub rms_norm_scale: CudaFunction,
     // Normalization (fused single-pass)
     pub rms_norm_fused: CudaFunction,
 
@@ -3039,8 +3006,6 @@ impl CudaKernels {
             scale_f32: load("scale_f32")?,
             silu_f32: load("silu_f32")?,
             gelu_f32: load("gelu_f32")?,
-            rms_norm_sum_sq: load("rms_norm_sum_sq")?,
-            rms_norm_scale: load("rms_norm_scale")?,
             rms_norm_fused: load("rms_norm_fused")?,
             gelu_inplace: load("gelu_inplace")?,
             softmax_max: load("softmax_max")?,

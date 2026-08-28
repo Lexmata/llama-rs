@@ -78,7 +78,7 @@ After installation, access documentation with:
 man llama-rs           # Main command overview
 man llama-rs-run       # Run inference
 man llama-rs-chat      # Interactive chat
-man llama-rs-serve     # HTTP server
+man llama-rs-server    # HTTP server
 man llama-rs-rag       # RAG operations
 ```
 
@@ -478,7 +478,7 @@ llama-rs rag search "How does authentication work?" --config rag.toml
 
 Run a multi-round debate across network-connected agents and synthesize a single final answer. Each round, every expert answers in parallel; refinement rounds feed peer answers (anonymized) back to each expert. The council stops early on convergence (cosine similarity over answer embeddings) or when the round cap is hit. A dedicated synthesizer produces the final response.
 
-Agents may be llama-rs servers over gRPC *or* any OpenAI-compatible HTTP endpoint — the existing `llama-rs serve` command works out of the box as a council agent.
+Agents may be llama-rs servers over gRPC *or* any OpenAI-compatible HTTP endpoint — the existing `llama-rs-server` binary works out of the box as a council agent.
 
 **Enable the feature:**
 
@@ -526,7 +526,7 @@ llama-rs council --config council.toml -p "Summarize this contract."
 llama-rs council --config council.toml -p "..." --transcript | jq .
 ```
 
-**HTTP (orchestrator mode):** With the council feature enabled, `llama-rs serve` exposes two extra endpoints:
+**HTTP (orchestrator mode):** With the council feature enabled, `llama-rs-server` exposes two extra endpoints:
 
 - `POST /v1/council/completions` — returns `{ "answer": "..." }` as JSON
 - `POST /v1/council/transcript` — SSE stream of structured events (`expert_token`, `round_completed`, `convergence_check`, `final_token`, ...)
@@ -621,7 +621,6 @@ Commands:
   info         Display model information
   run          Run inference on a model
   chat         Interactive chat mode
-  serve        Start HTTP server (with --features server)
   quantize     Quantize a model
   bench        Benchmark model performance
   embed        Extract embeddings
@@ -647,6 +646,8 @@ Run Options:
       --dsa <on|off>             Enable/disable DSA sparse attention for GLM-5.2 [default: on]
       --dsa-topk <N>             Override DSA top-k selection size (ignored when --dsa off)
 ```
+
+The HTTP server is a separate binary, `llama-rs-server <MODEL> [OPTIONS]` (requires `--features server`); see `man llama-rs-server`.
 
 `-n`/`--n-predict`, `-t`/`--temperature`, `--top-k`, `--top-p`, and `--repeat-penalty` take no CLI-level default — each is `Option<T>` in clap. The value actually used comes from this precedence: **CLI flag** (if passed) → **config file** (`[generation]` section, or `llama-rs init-config` for the template) → **built-in fallback** if no config file is loaded either. The built-in fallbacks are `n_predict` 512, `temperature` 0.7, `top_k` 40, `top_p` 0.95, `repeat_penalty` 1.1. `bench` follows the same precedence for its own options (`n_prompt` 512, `n_gen` 128, `repetitions` 3). There are no `-k` or `-s` short flags — `--top-k` and `--seed` are long-only.
 

@@ -104,7 +104,9 @@ impl HailoGpuInference {
         for (layer_idx, layer) in layers.into_iter().enumerate() {
             let attn = match &layer.attn_layer {
                 AttentionLayer::FullAttention(a) => a,
-                AttentionLayer::DeltaNet(_) | AttentionLayer::Mamba(_) => {
+                AttentionLayer::DeltaNet(_)
+                | AttentionLayer::Mamba(_)
+                | AttentionLayer::Mamba2(_) => {
                     return Err(BackendError::Unsupported(
                         "Hailo backend requires FullAttention layers".into(),
                     ));

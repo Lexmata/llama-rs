@@ -45,14 +45,8 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 
     let mut loader = ModelLoader::load(&config.model_path)?;
 
-    let ctx_override = if config.max_context_len > 0 {
-        Some(config.max_context_len)
-    } else {
-        std::env::var("CARDOZO_CONTEXT_SIZE")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-    };
-    if let Some(ctx_len) = ctx_override {
+    if config.max_context_len > 0 {
+        let ctx_len = config.max_context_len;
         let native = loader.config().max_seq_len;
         let clamped = ctx_len.min(native);
         loader.config_mut().max_seq_len = clamped;
