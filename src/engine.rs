@@ -22,8 +22,8 @@ use std::sync::Arc;
 use crate::backend::Backend;
 use crate::gguf::GgufFile;
 use crate::model::{
-    EmbeddingConfig, EmbeddingExtractor, InferenceContext, Model, ModelConfig, ModelLoader,
-    ModelSource, build_llama_model,
+    Architecture, EmbeddingConfig, EmbeddingExtractor, InferenceContext, Model, ModelConfig,
+    ModelLoader, ModelSource, build_llama_model,
 };
 use crate::safetensors::SafeTensorsLoader;
 use crate::sampling::{Sampler, SamplerConfig};
@@ -124,6 +124,21 @@ pub struct EngineConfig {
     /// config surface — set from CLI flags only.
     #[serde(skip)]
     pub streaming: Option<crate::model::streaming::StreamingConfig>,
+
+    /// Enable DSA (DeepSeek Sparse Attention) sparse selection for GLM-5.2
+    /// models. `true` (the default) engages sparse top-k attention whenever
+    /// the loaded model carries DSA indexer weights; `false` forces every
+    /// layer to dense attention regardless (the `--dsa off` CLI bypass).
+    /// Has no effect on non-GLM models (DeepSeek/Kimi-K2 never load a
+    /// `DsaIndexer` to begin with).
+    pub dsa_enabled: bool,
+
+    /// Override the DSA top-k selection size. `None` (the default) uses the
+    /// value from the model's own metadata (`DsaConfig::index_topk`); `Some`
+    /// overrides it (the `--dsa-topk` CLI flag). Ignored when `dsa_enabled`
+    /// is `false`. `Some(0)` is rejected by [`Engine::load`] — see
+    /// [`validate_dsa_top_k`].
+    pub dsa_top_k: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -144,6 +159,8 @@ impl Default for EngineConfig {
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
             streaming: None,
+            dsa_enabled: true,
+            dsa_top_k: None,
         }
     }
 }
@@ -468,6 +485,39 @@ fn reject_non_mla_gpu_streaming(config: &EngineConfig) -> Result<(), EngineError
     Ok(())
 }
 
+/// Reject a DSA top-k override of `0`.
+///
+/// `0` is not a synonym for "disable DSA" — it means two *different* wrong
+/// things depending on the backend, and neither is what a user typing
+/// `--dsa-topk 0` could plausibly want:
+///
+/// - CPU: `seq_len <= top_k` is false at every position, so `select_topk`
+///   returns an empty selection, `MlaLayer::attention` runs with `kv_len == 0`
+///   and a zero softmax denominator, and every layer's attention output is
+///   zeroed — silent garbage generation, no error.
+/// - Fused CUDA: `DeepSeekGpuInference::from_model`'s `top_k > 0` guard fails,
+///   so no `DsaGpu` is built and the model runs fully dense, silently ignoring
+///   the flag.
+///
+/// Checked here (in `Engine::load`, ahead of any model construction) rather
+/// than only at the CLI so the TOML-config route (`Config::dsa_top_k`) and
+/// library embedders are covered too: this is the single choke point through
+/// which every `set_dsa_top_k` call is reached. Gated on `dsa_enabled` because
+/// `--dsa off` already discards the override entirely, so `--dsa off
+/// --dsa-topk 0` is genuinely inert rather than wrong.
+fn validate_dsa_top_k(dsa_enabled: bool, dsa_top_k: Option<usize>) -> Result<(), EngineError> {
+    if dsa_enabled && dsa_top_k == Some(0) {
+        return Err(EngineError::Other(
+            "--dsa-topk must be at least 1; use `--dsa off` to disable DSA \
+             (top-k 0 would select no positions at all, zeroing every \
+             attention output on CPU and being ignored outright on the fused \
+             GPU path)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Load a model and create an inference engine.
     ///
@@ -487,6 +537,7 @@ impl Engine {
             config.streaming.as_ref(),
             gpu_streaming_supported(),
         )?;
+        validate_dsa_top_k(config.dsa_enabled, config.dsa_top_k)?;
 
         let path = std::path::Path::new(&config.model_path);
 
@@ -562,6 +613,9 @@ impl Engine {
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(bert_model),
             )
+        } else if arch == Architecture::GlmMoeDsa {
+            let ds_model = crate::model::glm::build_glm_model(&loader)?;
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -734,36 +788,42 @@ impl Engine {
         );
 
         // Build model using the shared format-independent builder.
-        // MLA architectures (DeepSeek V2/V3, Kimi K2) have their own model
-        // type with a compressed-shape KV cache; everything else goes
-        // through the LLaMA-shaped builder.
-        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture.uses_mla() {
-            // `build_deepseek_model` validates the streaming budget floor
-            // itself (it's a free function, bypassed by `ModelLoader::build_model`'s
-            // wrapper) -- do not duplicate that check here.
-            let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
-        } else {
-            reject_non_mla_gpu_streaming(&config)?;
-            let concrete_model = build_llama_model(&loader)?;
-            // `build_llama_model` is the same free function `ModelLoader::build_model`
-            // delegates to for GGUF, but its budget-floor check lives in that
-            // wrapper, not in the free function -- so the SafeTensors path (which
-            // calls the free function directly) must validate it here itself.
-            if let Some(store) = &expert_store {
-                store
-                    .validate_budget(model_config.num_experts_per_token)
-                    .map_err(crate::model::ModelError::ConfigError)?;
-            }
-            if config.use_gpu {
-                Self::select_gpu_model(concrete_model, &model_config, &config)
+        // MLA architectures (DeepSeek V2/V3, Kimi K2, GLM-5.2) have their own
+        // model type with a compressed-shape KV cache; everything else goes
+        // through the LLaMA-shaped builder. The free-function builders
+        // (`build_deepseek_model`/`build_glm_model`) validate the streaming
+        // budget floor themselves (they bypass `ModelLoader::build_model`'s
+        // wrapper), so the per-arm dispatch below does not duplicate that check.
+        // GLM currently delegates to `build_deepseek_model`; its dedicated arm
+        // is the seam where the DSA forward path diverges (milestone 6b).
+        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) =
+            if architecture == Architecture::GlmMoeDsa {
+                let ds_model = crate::model::glm::build_glm_model(&loader)?;
+                Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+            } else if architecture.uses_mla() {
+                let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
+                Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
             } else {
-                (
-                    Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    Box::new(concrete_model),
-                )
-            }
-        };
+                reject_non_mla_gpu_streaming(&config)?;
+                let concrete_model = build_llama_model(&loader)?;
+                // `build_llama_model` is the same free function `ModelLoader::build_model`
+                // delegates to for GGUF, but its budget-floor check lives in that
+                // wrapper, not in the free function -- so the SafeTensors path (which
+                // calls the free function directly) must validate it here itself.
+                if let Some(store) = &expert_store {
+                    store
+                        .validate_budget(model_config.num_experts_per_token)
+                        .map_err(crate::model::ModelError::ConfigError)?;
+                }
+                if config.use_gpu {
+                    Self::select_gpu_model(concrete_model, &model_config, &config)
+                } else {
+                    (
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(concrete_model),
+                    )
+                }
+            };
 
         // Auto-pin hottest experts from the usage file, now that the store's
         // layers are registered and the budget floor has been validated
@@ -1244,6 +1304,53 @@ impl Engine {
         self.expert_store.as_ref()
     }
 
+    /// Report an MTP run's counters and decode its tokens, shared by every
+    /// backend so `--mtp --gpu` and `--mtp` on CPU cannot drift in what they
+    /// print or how they trim.
+    fn finish_mtp(
+        &self,
+        generated: &[u32],
+        stats: crate::model::speculative::MtpStats,
+        eos: u32,
+    ) -> Result<String, EngineError> {
+        // eprintln (not tracing): the CLI installs no subscriber, and
+        // the acceptance rate is the user-facing point of --mtp.
+        //
+        // The timings ride on the same line because acceptance rate alone
+        // cannot answer whether MTP was a net win: a run at 90% acceptance
+        // still loses if the draft head cost more than the main-model pass
+        // it saved. Reported in milliseconds rather than `Duration`'s Debug
+        // form, which switches units between runs (`1.2ms` vs `450µs`) and
+        // so cannot be eyeballed or diffed across two runs.
+        eprintln!(
+            "MTP: drafted {} accepted {} ({:.0}% acceptance), \
+             draft {:.1}ms verify {:.1}ms",
+            stats.drafted,
+            stats.accepted,
+            100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
+            stats.draft_time.as_secs_f64() * 1000.0,
+            stats.verify_time.as_secs_f64() * 1000.0,
+        );
+        let end = generated
+            .iter()
+            .position(|&t| t == eos)
+            .unwrap_or(generated.len());
+        // Also honor stop patterns, same as the plain path — otherwise a
+        // model emitting a stop pattern under --mtp leaks chat scaffolding
+        // that the plain path would have trimmed, breaking the
+        // "token-identical to the plain path by design" property.
+        let decoded = self.tokenizer.decode(&generated[..end])?;
+        let mut trimmed = decoded.as_str();
+        for pattern in self.chat_template.stop_patterns() {
+            if let Some(idx) = trimmed.find(pattern) {
+                trimmed = &trimmed[..idx];
+                break;
+            }
+        }
+        // Match the plain path's trim (engine.rs returns output.trim()).
+        Ok(trimmed.trim().to_string())
+    }
+
     /// Generate text from a prompt.
     ///
     /// The prompt is automatically wrapped with the detected chat template
@@ -1264,14 +1371,26 @@ impl Engine {
 
     /// Model + backend selection for DeepSeek-family models. With `use_gpu`
     /// and the cuda feature, the model is consumed into the fused full-GPU
-    /// forward (resident activations, MLA kernels); MTP speculative decoding
-    /// is unavailable on the GPU path (the plain fused decode runs instead).
+    /// forward (resident activations, MLA kernels). MTP speculative decoding
+    /// runs on that path too, through `Model::mtp_generate` ->
+    /// `GpuInference::as_speculative` -> the shared
+    /// `speculative::mtp_generate` policy.
     fn select_deepseek_model(
-        model: crate::model::deepseek::DeepSeekModel,
+        mut model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
         expert_store: Option<&Arc<crate::model::streaming::ExpertStore>>,
     ) -> (Arc<dyn Backend>, Box<dyn Model>) {
+        // DSA (GLM-5.2 only; inert on plain DeepSeek/Kimi-K2 models, which
+        // never load a DsaIndexer): `dsa_enabled: false` forces dense
+        // attention regardless of loaded indexers; otherwise apply the
+        // `--dsa-topk` override on top of the model's own metadata default
+        // (already set by `DeepSeekModel::new`).
+        if !engine_config.dsa_enabled {
+            model.set_dsa_top_k(None);
+        } else if let Some(top_k) = engine_config.dsa_top_k {
+            model.set_dsa_top_k(Some(top_k));
+        }
         if !engine_config.use_gpu {
             return (
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
@@ -1299,12 +1418,6 @@ impl Engine {
                 vram_budget,
             ) {
                 Ok(gpu) => {
-                    if engine_config.use_mtp {
-                        eprintln!(
-                            "note: --mtp is not available on the fused GPU path; \
-                             running plain GPU decoding"
-                        );
-                    }
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, model_config, architecture);
                     (
@@ -1342,37 +1455,50 @@ impl Engine {
 
         // MTP speculative decoding: greedy-only, DeepSeek models with a
         // loaded MTP head. Token-identical to the plain path by design.
-        if self.engine_config.use_mtp
-            && self.sampler_config.temperature == 0.0
-            && let Some(ds) = self.model.as_deepseek()
-            && ds.has_mtp()
-            && let Some(cache) = ctx.mla_cache.as_mut()
-        {
-            let eos = self.tokenizer.special_tokens.eos_token_id;
-            let (generated, stats) = ds
-                .generate_mtp(
-                    &tokens,
-                    cache,
-                    ctx.backend.as_ref(),
-                    max_tokens,
-                    eos,
-                    &mut sampler,
-                )
-                .map_err(EngineError::Model)?;
-            // eprintln (not tracing): the CLI installs no subscriber, and
-            // the acceptance rate is the user-facing point of --mtp.
-            eprintln!(
-                "MTP: drafted {} accepted {} ({:.0}% acceptance)",
-                stats.drafted,
-                stats.accepted,
-                100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32
-            );
-            let end = generated
-                .iter()
-                .position(|&t| t == eos)
-                .unwrap_or(generated.len());
-            // Match the plain path's trim (engine.rs returns output.trim()).
-            return Ok(self.tokenizer.decode(&generated[..end])?.trim().to_string());
+        //
+        // Greedy-only, and deliberately not widened to sampling: MTP's
+        // acceptance rule (`speculative::mtp_generate`) is distributionally
+        // correct under sampling too — every emitted token still comes from
+        // the main model's own sample at that position — but MTP and plain
+        // decode draw from the sampler's RNG in a different order (MTP
+        // sometimes draws a bonus sample the plain path wouldn't have
+        // reached yet, or skips one the plain path would have drawn on a
+        // rejection). With a fixed seed the two paths produce different,
+        // equally valid sequences, which breaks "token-identical to plain
+        // decode" as an observable property — and that property is exactly
+        // what this project's MTP tests assert. Greedy is the only setting
+        // where there is no RNG draw order to diverge on, so it's the only
+        // setting where the identity is literally checkable.
+        if self.engine_config.use_mtp {
+            if self.sampler_config.temperature != 0.0 {
+                eprintln!(
+                    "note: --mtp requires greedy decoding (temperature 0); \
+                     running plain decode"
+                );
+            } else {
+                let eos = self.tokenizer.special_tokens.eos_token_id;
+                // One hook for both backends (`Model::mtp_generate`): the CPU
+                // DeepSeek model drives `CpuMtpDriver`, the fused CUDA path
+                // drives `DeepSeekGpuInference` through
+                // `GpuInference::as_speculative`, and BOTH run the single
+                // acceptance policy in `speculative::mtp_generate`. `None`
+                // means "this model/backend pair cannot draft" — no head, or
+                // no MLA cache on the CPU path — and is a fall-back, not an
+                // error.
+                match self
+                    .model
+                    .mtp_generate(&tokens, &mut ctx, max_tokens, eos, &mut sampler)
+                {
+                    Some(run) => {
+                        let (generated, stats) = run.map_err(EngineError::Model)?;
+                        return self.finish_mtp(&generated, stats, eos);
+                    }
+                    None => eprintln!(
+                        "note: --mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
+                         head (and, on the CPU path, an MLA cache); running plain decode"
+                    ),
+                }
+            }
         }
 
         let mut output = String::new();
@@ -2215,7 +2341,7 @@ mod tests {
             "output_norm.weight",
             vec![HIDDEN as u64],
             GgmlType::F32,
-            f32_bytes(&vec![1.0f32; HIDDEN]),
+            f32_bytes(&[1.0f32; HIDDEN]),
         ));
         b = b.tensor(TensorToWrite::new(
             "output.weight",
@@ -2230,7 +2356,7 @@ mod tests {
                 format!("blk.{l}.attn_norm.weight"),
                 vec![HIDDEN as u64],
                 GgmlType::F32,
-                f32_bytes(&vec![1.0f32; HIDDEN]),
+                f32_bytes(&[1.0f32; HIDDEN]),
             ));
             b = b.tensor(TensorToWrite::new(
                 format!("blk.{l}.attn_q.weight"),
@@ -2260,7 +2386,7 @@ mod tests {
                 format!("blk.{l}.ffn_norm.weight"),
                 vec![HIDDEN as u64],
                 GgmlType::F32,
-                f32_bytes(&vec![1.0f32; HIDDEN]),
+                f32_bytes(&[1.0f32; HIDDEN]),
             ));
             b = b.tensor(TensorToWrite::new(
                 format!("blk.{l}.ffn_gate_inp.weight"),
@@ -2359,7 +2485,7 @@ mod tests {
 mod phase5_guard_tests {
     use super::{
         EngineConfig, EngineError, gpu_streaming_supported, reject_non_mla_gpu_streaming,
-        validate_gpu_streaming,
+        validate_dsa_top_k, validate_gpu_streaming,
     };
     use crate::model::streaming::{CacheMode, StreamingConfig};
 
@@ -2463,5 +2589,38 @@ mod phase5_guard_tests {
             ..Default::default()
         };
         assert!(reject_non_mla_gpu_streaming(&cpu_stream).is_ok());
+    }
+
+    // --- validate_dsa_top_k (A1: `--dsa-topk 0` means two different things) ---
+
+    #[test]
+    fn dsa_top_k_zero_is_rejected() {
+        let err = validate_dsa_top_k(true, Some(0)).expect_err("top-k 0 must be rejected");
+        match err {
+            EngineError::Other(msg) => {
+                assert!(
+                    msg.contains("at least 1") && msg.contains("--dsa off"),
+                    "the error must state the minimum and point at the supported \
+                     way to disable DSA, got: {msg}"
+                );
+            }
+            other => panic!("expected Other, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dsa_top_k_zero_is_inert_when_dsa_is_off() {
+        // `--dsa off` discards the override before it can reach
+        // `set_dsa_top_k`, so 0 is genuinely harmless there.
+        assert!(validate_dsa_top_k(false, Some(0)).is_ok());
+    }
+
+    #[test]
+    fn dsa_top_k_accepts_one_and_unset() {
+        // 1 is the smallest meaningful selection (attend to a single position).
+        assert!(validate_dsa_top_k(true, Some(1)).is_ok());
+        assert!(validate_dsa_top_k(true, Some(2048)).is_ok());
+        // Unset: the model's own `index_topk` metadata wins.
+        assert!(validate_dsa_top_k(true, None).is_ok());
     }
 }

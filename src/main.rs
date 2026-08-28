@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use llama_rs::Model;
 use llama_rs::config::{Config, resolve_model_path};
 use llama_rs::engine::{ChatEngine, Engine, EngineConfig};
@@ -9,6 +9,15 @@ use llama_rs::gguf::{GgufFile, MetadataValue};
 #[cfg(feature = "huggingface")]
 use llama_rs::huggingface::{HfClient, RepoType, format_bytes};
 use llama_rs::model::ModelLoader;
+
+/// `--dsa on|off` toggle. A `ValueEnum` (rather than a free-form `String`)
+/// so the parser rejects unrecognized values — a mistyped `--dsa of` errors
+/// instead of silently enabling DSA.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, ValueEnum)]
+enum DsaToggle {
+    On,
+    Off,
+}
 
 #[derive(Parser)]
 #[command(name = "llama-rs")]
@@ -45,25 +54,25 @@ enum Commands {
         #[arg(short, long)]
         prompt: Option<String>,
 
-        /// Number of tokens to generate
-        #[arg(short, long, default_value = "128")]
-        n_predict: usize,
+        /// Number of tokens to generate [default: from config, else 512]
+        #[arg(short, long)]
+        n_predict: Option<usize>,
 
-        /// Temperature for sampling (0.0 = greedy)
-        #[arg(short, long, default_value = "0.8")]
-        temperature: f32,
+        /// Temperature for sampling (0.0 = greedy) [default: from config, else 0.7]
+        #[arg(short, long)]
+        temperature: Option<f32>,
 
-        /// Top-K sampling (0 = disabled)
-        #[arg(long, default_value = "40")]
-        top_k: usize,
+        /// Top-K sampling (0 = disabled) [default: from config, else 40]
+        #[arg(long)]
+        top_k: Option<usize>,
 
-        /// Top-P (nucleus) sampling
-        #[arg(long, default_value = "0.95")]
-        top_p: f32,
+        /// Top-P (nucleus) sampling [default: from config, else 0.95]
+        #[arg(long)]
+        top_p: Option<f32>,
 
-        /// Repetition penalty
-        #[arg(long, default_value = "1.1")]
-        repeat_penalty: f32,
+        /// Repetition penalty [default: from config, else 1.1]
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
 
         /// Random seed (optional)
         #[arg(long)]
@@ -81,6 +90,20 @@ enum Commands {
         /// greedy sampling only)
         #[arg(long)]
         mtp: bool,
+
+        /// Enable/disable DSA (DeepSeek Sparse Attention) sparse selection
+        /// for GLM-5.2 models. Default: on. Has no effect on non-GLM models.
+        /// Unrecognized values are rejected by the parser (not silently
+        /// treated as "on").
+        #[arg(long, default_value_t = DsaToggle::On, value_enum)]
+        dsa: DsaToggle,
+
+        /// Override DSA's top-k selection size (default: from the model's
+        /// own metadata). Must be at least 1 — `0` is rejected, since it
+        /// would select no positions at all; use `--dsa off` to disable DSA.
+        /// Ignored when `--dsa off`.
+        #[arg(long, value_name = "N")]
+        dsa_topk: Option<usize>,
 
         /// Use Hailo AI accelerator for inference
         #[arg(long)]
@@ -173,25 +196,25 @@ enum Commands {
         #[arg(long)]
         system: Option<String>,
 
-        /// Maximum tokens to generate per response
-        #[arg(short, long, default_value = "512")]
-        n_predict: usize,
+        /// Maximum tokens to generate per response [default: from config, else 512]
+        #[arg(short, long)]
+        n_predict: Option<usize>,
 
-        /// Temperature for sampling
-        #[arg(short, long, default_value = "0.7")]
-        temperature: f32,
+        /// Temperature for sampling [default: from config, else 0.7]
+        #[arg(short, long)]
+        temperature: Option<f32>,
 
-        /// Top-K sampling
-        #[arg(long, default_value = "40")]
-        top_k: usize,
+        /// Top-K sampling [default: from config, else 40]
+        #[arg(long)]
+        top_k: Option<usize>,
 
-        /// Top-P (nucleus) sampling
-        #[arg(long, default_value = "0.9")]
-        top_p: f32,
+        /// Top-P (nucleus) sampling [default: from config, else 0.95]
+        #[arg(long)]
+        top_p: Option<f32>,
 
-        /// Repetition penalty
-        #[arg(long, default_value = "1.1")]
-        repeat_penalty: f32,
+        /// Repetition penalty [default: from config, else 1.1]
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
 
         /// Random seed (optional)
         #[arg(long)]
@@ -243,17 +266,17 @@ enum Commands {
         /// Path to the GGUF model file
         model: String,
 
-        /// Number of prompt tokens to process
-        #[arg(short = 'p', long, default_value = "512")]
-        n_prompt: usize,
+        /// Number of prompt tokens to process [default: from config, else 512]
+        #[arg(short = 'p', long)]
+        n_prompt: Option<usize>,
 
-        /// Number of tokens to generate
-        #[arg(short = 'n', long, default_value = "128")]
-        n_gen: usize,
+        /// Number of tokens to generate [default: from config, else 128]
+        #[arg(short = 'n', long)]
+        n_gen: Option<usize>,
 
-        /// Number of repetitions for averaging
-        #[arg(short, long, default_value = "3")]
-        repetitions: usize,
+        /// Number of repetitions for averaging [default: from config, else 3]
+        #[arg(short, long)]
+        repetitions: Option<usize>,
 
         /// Number of threads to use
         #[arg(long)]
@@ -722,6 +745,8 @@ fn main() {
             gpu,
             ctx_len,
             mtp,
+            dsa,
+            dsa_topk,
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
@@ -739,16 +764,18 @@ fn main() {
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
-            config.max_tokens = cli_or_config(n_predict, 128, config.max_tokens);
-            config.temperature = cli_or_config_f32(temperature, 0.8, config.temperature);
-            config.top_k = cli_or_config(top_k, 40, config.top_k);
-            config.top_p = cli_or_config_f32(top_p, 0.95, config.top_p);
-            config.repeat_penalty = cli_or_config_f32(repeat_penalty, 1.1, config.repeat_penalty);
+            config.max_tokens = n_predict.unwrap_or(config.max_tokens);
+            config.temperature = temperature.unwrap_or(config.temperature);
+            config.top_k = top_k.unwrap_or(config.top_k);
+            config.top_p = top_p.unwrap_or(config.top_p);
+            config.repeat_penalty = repeat_penalty.unwrap_or(config.repeat_penalty);
             config.seed = seed.or(config.seed);
             config.use_gpu = gpu || config.use_gpu;
             config.tokenizer_path = tokenizer;
             config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
+            config.dsa_enabled = matches!(dsa, DsaToggle::On);
+            config.dsa_top_k = dsa_topk.or(config.dsa_top_k);
             let model_path = resolve_model_path(&model, &cfg);
             match llama_rs::model::streaming::streaming_config_from_flags(
                 streaming,
@@ -840,9 +867,15 @@ fn main() {
                     if let Err(e) = run_remote_chat(
                         &url,
                         system_prompt.as_deref(),
-                        cli_or_config(n_predict, 512, cfg.chat.max_tokens.unwrap_or(512)),
-                        cli_or_config_f32(temperature, 0.7, cfg.chat.temperature.unwrap_or(0.7)),
-                        cli_or_config_f32(top_p, 0.9, cfg.chat.top_p.unwrap_or(0.9)),
+                        n_predict.or(cfg.chat.max_tokens).unwrap_or(512),
+                        temperature.or(cfg.chat.temperature).unwrap_or(0.7),
+                        // Same resolution the LOCAL chat path uses, rather
+                        // than a hardcoded 0.9: `to_chat_engine_config` layers
+                        // `[chat]` over `[generation]`, whose default is 0.95.
+                        // Hardcoding here meant `chat --server` silently used a
+                        // different nucleus than `chat` against the same config
+                        // — a divergence a user could not predict or see.
+                        top_p.or(cfg.chat.top_p).unwrap_or(cfg.generation.top_p),
                         api_key.as_deref(),
                     ) {
                         eprintln!("Error: {}", e);
@@ -867,12 +900,11 @@ fn main() {
                     })
                 });
                 let mut config = cfg.to_chat_engine_config(Some(&model));
-                config.max_tokens = cli_or_config(n_predict, 512, config.max_tokens);
-                config.temperature = cli_or_config_f32(temperature, 0.7, config.temperature);
-                config.top_k = cli_or_config(top_k, 40, config.top_k);
-                config.top_p = cli_or_config_f32(top_p, 0.9, config.top_p);
-                config.repeat_penalty =
-                    cli_or_config_f32(repeat_penalty, 1.1, config.repeat_penalty);
+                config.max_tokens = n_predict.unwrap_or(config.max_tokens);
+                config.temperature = temperature.unwrap_or(config.temperature);
+                config.top_k = top_k.unwrap_or(config.top_k);
+                config.top_p = top_p.unwrap_or(config.top_p);
+                config.repeat_penalty = repeat_penalty.unwrap_or(config.repeat_penalty);
                 config.seed = seed.or(config.seed);
                 config.use_gpu = gpu || config.use_gpu;
                 config.tokenizer_path = tokenizer;
@@ -928,9 +960,9 @@ fn main() {
         } => {
             if let Err(e) = run_benchmark(
                 &resolve_model_path(&model, &cfg),
-                cli_or_config(n_prompt, 512, cfg.bench.n_prompt),
-                cli_or_config(n_gen, 128, cfg.bench.n_gen),
-                cli_or_config(repetitions, 3, cfg.bench.repetitions),
+                n_prompt.unwrap_or(cfg.bench.n_prompt),
+                n_gen.unwrap_or(cfg.bench.n_gen),
+                repetitions.unwrap_or(cfg.bench.repetitions),
                 threads.or(cfg.bench.threads),
             ) {
                 eprintln!("Error: {}", e);
@@ -1113,24 +1145,12 @@ fn generate_manpages(output_dir: &str) -> Result<(), Box<dyn std::error::Error>>
 // Config merge helpers
 // ============================================================================
 
-/// If the CLI value equals clap's default, prefer the config file value.
-/// Otherwise the user explicitly passed it, so use the CLI value.
-fn cli_or_config<T: PartialEq>(cli_val: T, clap_default: T, config_val: T) -> T {
-    if cli_val == clap_default {
-        config_val
-    } else {
-        cli_val
-    }
-}
-
-/// Float variant (uses approximate equality for f32 defaults).
-fn cli_or_config_f32(cli_val: f32, clap_default: f32, config_val: f32) -> f32 {
-    if (cli_val - clap_default).abs() < f32::EPSILON {
-        config_val
-    } else {
-        cli_val
-    }
-}
+// Precedence is `Option::unwrap_or`/`or` at each use site: the flags carry no
+// clap `default_value`, so `Some` means the user actually typed it and always
+// wins, per `config.rs`'s documented "CLI arguments (always win)". The
+// previous helpers compared the parsed value against clap's default and
+// treated a match as "not passed", so `--top-k 40` (or any flag explicitly
+// set to its own default) silently lost to the config file.
 
 fn run_inference(
     model_path: &str,
@@ -2187,7 +2207,7 @@ fn run_models_command(action: ModelAction) -> Result<(), Box<dyn std::error::Err
 /// Handle RAG subcommands
 #[cfg(feature = "rag")]
 fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> {
-    use llama_rs::rag::{RagConfig, RagContextBuilder, RagStore, example_config};
+    use llama_rs::rag::{RagConfig, RagStore, example_config};
 
     // Create tokio runtime for async operations
     let rt = tokio::runtime::Runtime::new()?;
@@ -2232,174 +2252,76 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
         RagAction::Index {
             path,
             config,
-            database_url,
-            table,
-            chunk_size,
-            chunk_overlap,
+            database_url: _,
+            table: _,
+            chunk_size: _,
+            chunk_overlap: _,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{NewDocument, TextChunker};
-                use std::path::Path;
+                // Load config first so config-file/CLI mistakes are still
+                // reported before the embedding-model error below.
+                let _cfg = RagConfig::load(config.as_deref())?;
 
-                // Load config
-                let mut cfg = RagConfig::load(config.as_deref())?;
-
-                // Apply CLI overrides
-                if let Some(url) = database_url {
-                    cfg.database.connection_string = url;
-                }
-                if let Some(t) = table {
-                    cfg.embeddings.table_name = t;
-                }
-
-                println!("Indexing documents from: {}", path);
-
-                let store = RagStore::connect(cfg).await?;
-
-                let chunker = TextChunker::new(chunk_size).with_overlap(chunk_overlap);
-                let path = Path::new(&path);
-
-                let mut total_chunks = 0;
-
-                if path.is_file() {
-                    let content = std::fs::read_to_string(path)?;
-                    let chunks = chunker.chunk(&content);
-
-                    for chunk in chunks {
-                        let embedding = vec![0.0f32; store.config().embedding_dim()];
-
-                        let doc = NewDocument {
-                            content: chunk,
-                            embedding,
-                            metadata: Some(serde_json::json!({
-                                "source": path.to_string_lossy()
-                            })),
-                        };
-
-                        store.insert(doc).await?;
-                        total_chunks += 1;
-                    }
-                } else if path.is_dir() {
-                    for entry in std::fs::read_dir(path)? {
-                        let entry = entry?;
-                        let file_path = entry.path();
-
-                        if file_path.is_file()
-                            && let Ok(content) = std::fs::read_to_string(&file_path) {
-                                let chunks = chunker.chunk(&content);
-
-                                for chunk in chunks {
-                                    let embedding = vec![0.0f32; store.config().embedding_dim()];
-
-                                    let doc = NewDocument {
-                                        content: chunk,
-                                        embedding,
-                                        metadata: Some(serde_json::json!({
-                                            "source": file_path.to_string_lossy()
-                                        })),
-                                    };
-
-                                    store.insert(doc).await?;
-                                    total_chunks += 1;
-                                }
-                            }
-                    }
-                }
-
-                println!("\nIndexed {} chunks", total_chunks);
-                println!("\nNote: Using placeholder embeddings. For production, integrate a real embedding model.");
-
-                Ok::<_, Box<dyn std::error::Error>>(())
+                // `rag index` has no embedding model wired in: this command
+                // does not accept a `--model` argument, so there is no
+                // EmbeddingGenerator (src/rag/embedding.rs) available to turn
+                // chunk text into a real vector. Storing placeholder zero
+                // vectors would make every future `rag search` against this
+                // table compare a query against rows that are all
+                // indistinguishable from one another — not a degraded
+                // index, a meaningless one. Refuse to run rather than write
+                // data that looks indexed but is not.
+                Err::<(), Box<dyn std::error::Error>>(
+                    llama_rs::rag::RagError::EmbeddingError(format!(
+                        "rag index cannot generate embeddings for '{}': no embedding model is \
+                         wired into this command (it takes no --model argument). Indexing with \
+                         placeholder zero vectors would make every later `rag search` result \
+                         meaningless. Load a real EmbeddingGenerator (see \
+                         src/rag/embedding.rs) and pass it into this command before indexing.",
+                        path
+                    ))
+                    .into(),
+                )
             })?;
         }
 
         RagAction::Search {
             query,
             config,
-            database_url,
-            table,
-            limit,
-            filters,
+            database_url: _,
+            table: _,
+            limit: _,
+            filters: _,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::MetadataFilter;
+                // Load config first so config-file mistakes are still
+                // reported before the embedding-model error below.
+                let _cfg = RagConfig::load(config.as_deref())?;
 
-                // Load config
-                let mut cfg = RagConfig::load(config.as_deref())?;
-
-                // Apply CLI overrides
-                if let Some(url) = database_url {
-                    cfg.database.connection_string = url;
-                }
-                if let Some(t) = table {
-                    cfg.embeddings.table_name = t;
-                }
-                if let Some(l) = limit {
-                    cfg.search.max_results = l;
-                }
-
-                // Parse filters
-                let filter = if filters.is_empty() {
-                    None
-                } else {
-                    let parsed: Result<Vec<MetadataFilter>, _> =
-                        filters.iter().map(|f| MetadataFilter::parse(f)).collect();
-
-                    match parsed {
-                        Ok(fs) if fs.len() == 1 => Some(fs.into_iter().next().unwrap()),
-                        Ok(fs) => Some(MetadataFilter::and(fs)),
-                        Err(e) => {
-                            eprintln!("Error parsing filter: {}", e);
-                            return Err(e.into());
-                        }
-                    }
-                };
-
-                println!("Searching for: \"{}\"", query);
-                if !filters.is_empty() {
-                    println!("Filters: {:?}", filters);
-                }
-                println!();
-
-                let store = RagStore::connect(cfg).await?;
-
-                // Generate query embedding (placeholder)
-                let query_embedding = vec![0.0f32; store.config().embedding_dim()];
-
-                let results = store
-                    .search_with_filter(&query_embedding, limit, filter)
-                    .await?;
-
-                if results.is_empty() {
-                    println!("No results found.");
-                } else {
-                    println!("Found {} results:\n", results.len());
-
-                    for (i, doc) in results.iter().enumerate() {
-                        let score = doc.score.map(|s| format!("{:.4}", s)).unwrap_or_default();
-                        let preview: String = doc.content.chars().take(200).collect();
-
-                        println!("{}. [{}] {}", i + 1, score, preview);
-                        if let Some(meta) = &doc.metadata {
-                            println!(
-                                "   Metadata: {}",
-                                serde_json::to_string_pretty(meta).unwrap_or_default()
-                            );
-                        }
-                        println!();
-                    }
-
-                    // Show context builder example
-                    let context = RagContextBuilder::new(results).with_scores(true).build();
-
-                    println!("--- Combined Context ---");
-                    println!("{}", &context[..context.len().min(500)]);
-                    if context.len() > 500 {
-                        println!("... (truncated)");
-                    }
-                }
-
-                Ok::<_, Box<dyn std::error::Error>>(())
+                // `rag search` has no embedding model wired in: this command
+                // does not accept a `--model` argument, so there is no
+                // EmbeddingGenerator (src/rag/embedding.rs) available to turn
+                // the query text into a real vector. Comparing pgvector
+                // distances against a placeholder zero vector produces
+                // numbers that look like similarity scores but are
+                // meaningless and arbitrary — every stored row is equally
+                // (non-)close to the origin, not to the actual query.
+                // Refuse to run rather than print results a user could
+                // mistake for real search hits. Fail before even connecting
+                // to the store, since there is nothing useful to look up
+                // without a real query vector.
+                Err::<(), Box<dyn std::error::Error>>(
+                    llama_rs::rag::RagError::EmbeddingError(format!(
+                        "rag search cannot generate an embedding for query '{}': no embedding \
+                         model is wired into this command (it takes no --model argument). \
+                         Comparing against a placeholder zero vector would produce distances \
+                         that look like similarity scores but are meaningless. Load a real \
+                         EmbeddingGenerator (see src/rag/embedding.rs) and pass it into this \
+                         command before searching.",
+                        query
+                    ))
+                    .into(),
+                )
             })?;
         }
 

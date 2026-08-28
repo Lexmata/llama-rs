@@ -49,6 +49,13 @@ cli = ["dep:clap", "dep:clap_mangen"]
 client = ["dep:reqwest"]
 cpu = []
 cuda = ["dep:cudarc"]
+# Compiles the `LlamaModel::forward` diagnostic counters
+# (`BATCHED_PREFILL_LAYER_COUNT`, `PREFETCH_INVOCATION_COUNT`) into a release
+# build, which otherwise only carries them under `debug_assertions`. Exists so
+# the streaming wiring test oracles can run in a release-profile CI job instead
+# of silently reporting "0 tests". NOT a default feature: it adds a relaxed
+# atomic increment per streamed layer in the forward loop.
+diagnostics = []
 vulkan = ["dep:ash", "dep:gpu-allocator"]
 vulkan-shaders = []  # Enable build-time shader compilation (requires glslc)
 metal = ["dep:metal", "dep:objc"]

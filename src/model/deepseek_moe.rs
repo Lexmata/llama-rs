@@ -862,9 +862,9 @@ mod tests {
         // order equals the logit order.
         let mut router_w = vec![-1.0f32; hidden * N_EXPERTS];
         // dim 0 (token A): e6=1.0 > e5=0.5 > e4=0.3  ⇒ order [6,5,4]
-        router_w[6 * hidden + 0] = 1.0;
-        router_w[5 * hidden + 0] = 0.5;
-        router_w[4 * hidden + 0] = 0.3;
+        router_w[6 * hidden] = 1.0;
+        router_w[5 * hidden] = 0.5;
+        router_w[4 * hidden] = 0.3;
         // dim 1 (token B): e4=1.0 > e5=0.5 > e6=0.3  ⇒ order [4,5,6]
         router_w[4 * hidden + 1] = 1.0;
         router_w[5 * hidden + 1] = 0.5;

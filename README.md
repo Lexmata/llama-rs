@@ -290,6 +290,7 @@ llama-rs info model.onnx
 | DeepSeek V2 | ✅ | MLA attention + MoE (softmax routing), YaRN; SafeTensors, CPU |
 | DeepSeek V3 / R1 | ✅ | MLA + aux-loss-free MoE (sigmoid, noaux_tc, correction bias); SafeTensors, CPU |
 | Kimi K2.5 / Kimi-VL | ✅ | DeepSeek-V3 text backbone via wrapper detection; TikToken tokenizer; text-only. Validated end-to-end on Kimi-VL-A3B; full K2.5 (1T) is config-validated only |
+| GLM-5.2 | ✅ | DeepSeek-V3-shaped MLA + MoE with DSA (DeepSeek Sparse Attention); CPU and fused CUDA. GGUF and SafeTensors. Use `--dsa off` to force dense attention; `--dsa-topk N` overrides the model's top-k |
 | CodeLlama | ✅ | LLaMA-based |
 | Yi | ✅ | LLaMA-based |
 
@@ -325,6 +326,7 @@ We're always looking to refine output quality and extend support to as many open
 | `server` | | HTTP server with OpenAI-compatible API |
 | `rag` | | RAG with PostgreSQL/pgvector vector store |
 | `distributed` | | Pipeline-parallel inference via gRPC |
+| `diagnostics` | | Keep streaming wiring test oracles runnable under `--release` (not a default; adds a relaxed atomic increment per streamed layer) |
 
 ## GPU Acceleration
 
@@ -380,6 +382,29 @@ Requires Vulkan SDK and a Vulkan-capable GPU.
 - DeltaNet recurrent layer kernels
 - MoE expert routing and dispatch
 - KV cache management on GPU
+- DSA (DeepSeek Sparse Attention) for GLM-5.2 models
+
+### DSA Sparse Attention (GLM-5.2)
+
+GLM-5.2 (`glm_moe_dsa` / `GlmMoeDsaForCausalLM`) runs DSA sparse attention on both the CPU and the fused CUDA path. DSA selects a top-k subset of positions to attend over, reducing quadratic attention cost on long contexts.
+
+`--dsa off` forces dense attention (every position) on both backends. `--dsa-topk N` overrides the model's own `index_topk` metadata. When sequence length is below the configured top-k, DSA is dense-equivalent on both backends (selection covers every cached position).
+
+Top-k selection runs on the host for both backends using the same selection code (`model::dsa::select_topk`), so GPU and CPU agree on the selected positions whenever the score ordering is stable under float noise. The GPU and CPU score kernels use different float reduction orders, so near-ties within ~1e-6 of each other around the top-k cutoff can legitimately order differently. GPU vs CPU numeric output is close but not bit-identical (a pre-existing property of the fused path).
+
+**Known limitation:** MTP (multi-token prediction) on GLM is not available on the GPU path.
+
+### MTP Speculative Decoding
+
+`--mtp` (on the `run` command) enables speculative decoding for DeepSeek V3-shaped and GLM-5.2 models that have a loaded MTP (multi-token prediction) head. It is **greedy-only**: at any non-zero `--temperature`, or when the loaded model has no MTP head, or when the required MLA cache isn't present, the engine prints a `note: ...` line and falls back to plain decoding rather than failing. It is also not available on the fused GPU path yet — passing `--gpu --mtp` together runs plain GPU decoding with a note, same as above.
+
+When MTP actually runs, the run summary reports acceptance rate and draft/verify timings, e.g.:
+
+```
+MTP: drafted 24 accepted 19 (79% acceptance), draft 3.2ms verify 11.4ms
+```
+
+Acceptance rate alone doesn't say whether MTP was a net win for a given model and hardware — a high acceptance rate can still lose if the draft head costs more than the main-model pass it saves. Whether `--mtp` is worth enabling for your workload is an open, measured question; there is no blanket performance claim here.
 
 ## RAG (Retrieval-Augmented Generation)
 
@@ -442,11 +467,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### CLI
 
 ```bash
-# Ingest documents
-llama-rs rag ingest --config rag.toml --source ./docs/
+# Index documents (positional path, not --source)
+llama-rs rag index ./docs/ --config rag.toml
 
-# Search
-llama-rs rag search --config rag.toml --query "How does authentication work?"
+# Search (positional query, not --query)
+llama-rs rag search "How does authentication work?" --config rag.toml
 ```
 
 ## Council of Experts
@@ -540,11 +565,13 @@ llama-rs run ./tinyllama-onnx/model.onnx -p "Hello!" -n 50
 ## Library Usage
 
 ```rust
+use std::sync::Arc;
+
 use llama_rs::{
     backend::cpu::CpuBackend,
     gguf::GgufFile,
-    model::{load_llama_model, InferenceContext},
-    sampling::Sampler,
+    model::{load_llama_model, InferenceContext, Model},
+    sampling::{Sampler, SamplerConfig},
     tokenizer::Tokenizer,
 };
 
@@ -553,22 +580,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = load_llama_model("model.gguf")?;
     let gguf = GgufFile::open("model.gguf")?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
-    
+
     // Setup inference
-    let backend = CpuBackend::new();
-    let mut ctx = InferenceContext::new(model.config(), Box::new(backend));
-    let sampler = Sampler::new(0.8, 40, 0.9); // temperature, top_k, top_p
-    
+    let backend: Arc<dyn llama_rs::backend::Backend> = Arc::new(CpuBackend::new());
+    let mut ctx = InferenceContext::new(model.config(), backend);
+    let sampler_config = SamplerConfig {
+        temperature: 0.8,
+        top_k: 40,
+        top_p: 0.9,
+        ..Default::default()
+    };
+    let mut sampler = Sampler::new(sampler_config, model.config().vocab_size);
+
     // Encode prompt
     let tokens = tokenizer.encode("Hello, world!", true)?;
-    
+
     // Generate
     let mut output_tokens = tokens.clone();
     for _ in 0..50 {
         let logits = model.forward(&output_tokens[output_tokens.len()-1..], &mut ctx)?;
         let next_token = sampler.sample(&logits, &output_tokens);
         output_tokens.push(next_token);
-        
+
         // Decode and print
         if let Ok(text) = tokenizer.decode(&[next_token]) {
             print!("{}", text);
@@ -599,17 +632,26 @@ Commands:
   help         Print help
 
 Run Options:
-  -p, --prompt <PROMPT>      Input prompt
-  -n, --max-tokens <N>       Maximum tokens to generate [default: 128]
-  -t, --temperature <T>      Sampling temperature [default: 0.8]
-  -k, --top-k <K>            Top-k sampling [default: 40]
-      --top-p <P>            Top-p (nucleus) sampling [default: 0.9]
-      --repeat-penalty <R>   Repetition penalty [default: 1.1]
-  -s, --seed <SEED>          Random seed for reproducibility
-      --gpu                  Use GPU acceleration (requires GPU feature)
+  -p, --prompt <PROMPT>          Input prompt
+  -n, --n-predict <N>            Tokens to generate
+  -t, --temperature <T>          Sampling temperature (0.0 = greedy)
+      --top-k <K>                Top-k sampling (0 = disabled)
+      --top-p <P>                Top-p (nucleus) sampling
+      --repeat-penalty <R>       Repetition penalty
+      --seed <SEED>              Random seed for reproducibility
+      --gpu                      Use GPU acceleration (requires GPU feature)
+      --mtp                      MTP speculative decoding (DeepSeek/GLM-5.2 models
+                                  with an MTP head; greedy sampling only — see
+                                  "MTP Speculative Decoding" below)
+      --dsa <on|off>             Enable/disable DSA sparse attention for GLM-5.2 [default: on]
+      --dsa-topk <N>             Override DSA top-k selection size (ignored when --dsa off)
 ```
 
 The HTTP server is a separate binary, `llama-rs-server <MODEL> [OPTIONS]` (requires `--features server`); see `man llama-rs-server`.
+
+`-n`/`--n-predict`, `-t`/`--temperature`, `--top-k`, `--top-p`, and `--repeat-penalty` take no CLI-level default — each is `Option<T>` in clap. The value actually used comes from this precedence: **CLI flag** (if passed) → **config file** (`[generation]` section, or `llama-rs init-config` for the template) → **built-in fallback** if no config file is loaded either. The built-in fallbacks are `n_predict` 512, `temperature` 0.7, `top_k` 40, `top_p` 0.95, `repeat_penalty` 1.1. `bench` follows the same precedence for its own options (`n_prompt` 512, `n_gen` 128, `repetitions` 3). There are no `-k` or `-s` short flags — `--top-k` and `--seed` are long-only.
+
+`chat` follows the same precedence with one exception: when connecting to a remote server with `--server` and no `[chat]` overrides in the config file, the built-in fallbacks are `n_predict` 512, `temperature` 0.7, `top_p` 0.9 (not 0.95) — a separate, narrower code path used only for remote chat.
 
 ## Performance
 

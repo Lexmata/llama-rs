@@ -152,6 +152,13 @@ impl MlaLayer {
     /// `v_cache[:, position, :]` and attends over `0..=position`).
     ///
     /// `hidden_in` is `[hidden_size]` and `out` is `[hidden_size]`.
+    ///
+    /// `selection`: when `None`, attention is dense over `0..=position`
+    /// (today's behavior, mathematically unchanged). When
+    /// `Some(sel)`, attention is restricted to exactly the cached positions
+    /// listed in `sel` (expected ascending, causal, `<= position`) — used by
+    /// DSA sparse attention. Softmax normalizes over the selected set only;
+    /// unselected cache rows are never read.
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
@@ -162,6 +169,7 @@ impl MlaLayer {
         position: usize,
         backend: &dyn Backend,
         norm_eps: f32,
+        selection: Option<&[u32]>,
     ) -> ModelResult<()> {
         let qk_nope = self.mla.qk_nope_head_dim;
         let qk_rope = self.mla.qk_rope_head_dim;
@@ -270,6 +278,7 @@ impl MlaLayer {
             num_heads,
             qk_head_dim,
             v_head_dim,
+            selection,
         )?;
 
         // -----------------------------------------------------------------
@@ -509,8 +518,30 @@ impl MlaLayer {
         num_heads: usize,
         qk_head_dim: usize,
         v_head_dim: usize,
+        selection: Option<&[u32]>,
     ) -> ModelResult<Tensor> {
-        let kv_len = position + 1;
+        // The set of cached positions to attend over, in ascending order.
+        // `None` reproduces today's dense causal iteration `0..=position`
+        // exactly (same values, same order) so the arithmetic below is
+        // byte-identical to the pre-selection code path. `Some(sel)`
+        // restricts attention to exactly those cached rows — unselected
+        // rows are never indexed into `k_data`/`v_data`.
+        //
+        // The dense (`None`) case is the hot path (called once per layer per
+        // token), so it must not materialize `0..=position` into a `Vec`.
+        // `pos_at` gives the i-th attended position without allocating:
+        // for the dense case that's simply `i` itself.
+        #[inline(always)]
+        fn pos_at(selection: Option<&[u32]>, i: usize) -> usize {
+            match selection {
+                Some(sel) => sel[i] as usize,
+                None => i,
+            }
+        }
+        let kv_len = match selection {
+            Some(sel) => sel.len(),
+            None => position + 1,
+        };
         let max_seq_k = k_cache.shape()[1];
         let max_seq_v = v_cache.shape()[1];
         let q_data = q.as_f32()?;
@@ -526,7 +557,8 @@ impl MlaLayer {
             let q_off = h * qk_head_dim;
             let k_head_base = h * max_seq_k * qk_head_dim;
             // Compute logits.
-            for (s, score) in scores.iter_mut().enumerate().take(kv_len) {
+            for (i, score) in scores.iter_mut().enumerate() {
+                let s = pos_at(selection, i);
                 let k_off = k_head_base + s * qk_head_dim;
                 let mut dot = 0.0_f32;
                 for d in 0..qk_head_dim {
@@ -534,7 +566,9 @@ impl MlaLayer {
                 }
                 *score = dot * self.softmax_scale;
             }
-            // Causal mask is implicit: we only iterate 0..=position.
+            // Causal mask is implicit: `pos_at` only ever yields cached,
+            // already-written slots (`0..=position` when dense, or the
+            // caller-provided causal subset when selecting).
             // Stable softmax.
             let mut max_logit = f32::NEG_INFINITY;
             for &s in scores.iter() {
@@ -551,13 +585,14 @@ impl MlaLayer {
             for s in scores.iter_mut() {
                 *s *= inv_denom;
             }
-            // Weighted sum: out[h, :] = sum_s scores[s] * v_cache[h, s, :].
+            // Weighted sum: out[h, :] = sum_i scores[i] * v_cache[h, pos_at(i), :].
             let v_head_base = h * max_seq_v * v_head_dim;
             let out_off = h * v_head_dim;
             for d in 0..v_head_dim {
                 out_data[out_off + d] = 0.0;
             }
-            for (s, &w) in scores.iter().enumerate().take(kv_len) {
+            for (i, &w) in scores.iter().enumerate() {
+                let s = pos_at(selection, i);
                 let v_off = v_head_base + s * v_head_dim;
                 for d in 0..v_head_dim {
                     out_data[out_off + d] += w * v_data[v_off + d];
@@ -700,7 +735,16 @@ mod tests {
         let mut out = Tensor::zeros(vec![hidden], DType::F32);
 
         layer
-            .forward(&x, &mut out, &mut k_cache, &mut v_cache, 0, &backend, 1e-6)
+            .forward(
+                &x,
+                &mut out,
+                &mut k_cache,
+                &mut v_cache,
+                0,
+                &backend,
+                1e-6,
+                None,
+            )
             .unwrap();
 
         assert_eq!(out.shape(), &[hidden]);
@@ -755,6 +799,7 @@ mod tests {
                 0,
                 &backend,
                 1e-6,
+                None,
             )
             .unwrap();
         layer
@@ -766,6 +811,7 @@ mod tests {
                 1,
                 &backend,
                 1e-6,
+                None,
             )
             .unwrap();
 
@@ -784,6 +830,250 @@ mod tests {
         // (Recompute to be safe — second call shouldn't have written to slot 0.)
         // Different inputs should produce different outputs.
         assert_ne!(out0.as_f32().unwrap(), out1.as_f32().unwrap());
+    }
+
+    #[test]
+    fn mla_selection_of_all_positions_is_bit_identical_to_dense() {
+        let (layer, mla) = tiny_mla();
+        let backend = CpuBackend::default();
+        let hidden = 16;
+        let max_seq = 4;
+        let num_heads = layer.num_heads;
+        let qk_head_dim = mla.qk_head_dim();
+        let v_head = mla.v_head_dim;
+
+        // Two independent cache sets so the dense and selection runs cannot
+        // interfere with each other.
+        let mut k_cache_dense = Tensor::zeros(vec![num_heads, max_seq, qk_head_dim], DType::F32);
+        let mut v_cache_dense = Tensor::zeros(vec![num_heads, max_seq, v_head], DType::F32);
+        let mut k_cache_sel = Tensor::zeros(vec![num_heads, max_seq, qk_head_dim], DType::F32);
+        let mut v_cache_sel = Tensor::zeros(vec![num_heads, max_seq, v_head], DType::F32);
+
+        let xs: Vec<Tensor> = (0..3)
+            .map(|t| {
+                Tensor::from_f32(
+                    &(0..hidden)
+                        .map(|i| 0.01 * (t as f32 + 1.0) * (i as f32))
+                        .collect::<Vec<f32>>(),
+                    vec![hidden],
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let mut out_dense = Tensor::zeros(vec![hidden], DType::F32);
+        let mut out_sel = Tensor::zeros(vec![hidden], DType::F32);
+
+        for (position, x) in xs.iter().enumerate() {
+            layer
+                .forward(
+                    x,
+                    &mut out_dense,
+                    &mut k_cache_dense,
+                    &mut v_cache_dense,
+                    position,
+                    &backend,
+                    1e-6,
+                    None,
+                )
+                .unwrap();
+            let sel: Vec<u32> = (0..=position as u32).collect();
+            layer
+                .forward(
+                    x,
+                    &mut out_sel,
+                    &mut k_cache_sel,
+                    &mut v_cache_sel,
+                    position,
+                    &backend,
+                    1e-6,
+                    Some(&sel),
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            out_dense.as_f32().unwrap(),
+            out_sel.as_f32().unwrap(),
+            "selection over all positions must be bit-identical to dense path"
+        );
+    }
+
+    #[test]
+    fn mla_selection_subset_ignores_unselected_positions() {
+        let (layer, mla) = tiny_mla();
+        let backend = CpuBackend::default();
+        let hidden = 16;
+        let max_seq = 4;
+        let num_heads = layer.num_heads;
+        let qk_head_dim = mla.qk_head_dim();
+        let v_head = mla.v_head_dim;
+
+        let mut k_cache = Tensor::zeros(vec![num_heads, max_seq, qk_head_dim], DType::F32);
+        let mut v_cache = Tensor::zeros(vec![num_heads, max_seq, v_head], DType::F32);
+
+        let xs: Vec<Tensor> = (0..4)
+            .map(|t| {
+                Tensor::from_f32(
+                    &(0..hidden)
+                        .map(|i| 0.01 * (t as f32 + 1.0) * (i as f32))
+                        .collect::<Vec<f32>>(),
+                    vec![hidden],
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut out = Tensor::zeros(vec![hidden], DType::F32);
+        for (position, x) in xs.iter().enumerate() {
+            layer
+                .forward(
+                    x,
+                    &mut out,
+                    &mut k_cache,
+                    &mut v_cache,
+                    position,
+                    &backend,
+                    1e-6,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Reference: attend over selection {0, 2} using the clean cache.
+        let selection: Vec<u32> = vec![0, 2];
+        let mut out_ref = Tensor::zeros(vec![hidden], DType::F32);
+        layer
+            .forward(
+                &xs[3],
+                &mut out_ref,
+                &mut k_cache,
+                &mut v_cache,
+                3,
+                &backend,
+                1e-6,
+                Some(&selection),
+            )
+            .unwrap();
+
+        // Poison the cache rows for positions NOT in the selection (1 and 3)
+        // with huge values, then re-run with the same selection. Position 3's
+        // own row is about to be overwritten anyway by this forward call's
+        // cache write, so poison position 1 (and rely on the write at
+        // position 3 to clobber whatever we poison there before the read).
+        {
+            let k_data = k_cache.as_f32_mut().unwrap();
+            for h in 0..num_heads {
+                let dst = h * max_seq * qk_head_dim + qk_head_dim;
+                for d in 0..qk_head_dim {
+                    k_data[dst + d] = 1e30;
+                }
+            }
+            let v_data = v_cache.as_f32_mut().unwrap();
+            for h in 0..num_heads {
+                let dst = h * max_seq * v_head + v_head;
+                for d in 0..v_head {
+                    v_data[dst + d] = 1e30;
+                }
+            }
+        }
+
+        let mut out_poisoned = Tensor::zeros(vec![hidden], DType::F32);
+        layer
+            .forward(
+                &xs[3],
+                &mut out_poisoned,
+                &mut k_cache,
+                &mut v_cache,
+                3,
+                &backend,
+                1e-6,
+                Some(&selection),
+            )
+            .unwrap();
+
+        assert_eq!(
+            out_ref.as_f32().unwrap(),
+            out_poisoned.as_f32().unwrap(),
+            "selection attention must be unaffected by poisoned unselected cache rows"
+        );
+    }
+
+    #[test]
+    fn mla_selection_single_position_attends_only_there() {
+        let (layer, mla) = tiny_mla();
+        let backend = CpuBackend::default();
+        let hidden = 16;
+        let max_seq = 4;
+        let num_heads = layer.num_heads;
+        let qk_head_dim = mla.qk_head_dim();
+        let v_head = mla.v_head_dim;
+
+        let mut k_cache = Tensor::zeros(vec![num_heads, max_seq, qk_head_dim], DType::F32);
+        let mut v_cache = Tensor::zeros(vec![num_heads, max_seq, v_head], DType::F32);
+
+        let xs: Vec<Tensor> = (0..3)
+            .map(|t| {
+                Tensor::from_f32(
+                    &(0..hidden)
+                        .map(|i| 0.01 * (t as f32 + 1.0) * (i as f32))
+                        .collect::<Vec<f32>>(),
+                    vec![hidden],
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut out = Tensor::zeros(vec![hidden], DType::F32);
+        for (position, x) in xs.iter().enumerate() {
+            layer
+                .forward(
+                    x,
+                    &mut out,
+                    &mut k_cache,
+                    &mut v_cache,
+                    position,
+                    &backend,
+                    1e-6,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Selection = [1]: softmax over a single element is exactly 1.0, so
+        // the output must equal o_proj(v_cache[:, 1, :]) exactly (no q/k
+        // dependence at all beyond selecting the row).
+        let selection: Vec<u32> = vec![1];
+        let mut out_sel = Tensor::zeros(vec![hidden], DType::F32);
+        layer
+            .forward(
+                &xs[2],
+                &mut out_sel,
+                &mut k_cache,
+                &mut v_cache,
+                2,
+                &backend,
+                1e-6,
+                Some(&selection),
+            )
+            .unwrap();
+
+        // Expected: o_proj(v_cache[:, 1, :]) — build v-only vector and run
+        // through the layer's o_proj directly.
+        let mut v_only = Tensor::zeros(vec![num_heads * v_head], DType::F32);
+        {
+            let v_data = v_cache.as_f32().unwrap();
+            let dst = v_only.as_f32_mut().unwrap();
+            for h in 0..num_heads {
+                let src = h * max_seq * v_head + v_head;
+                dst[h * v_head..(h + 1) * v_head].copy_from_slice(&v_data[src..src + v_head]);
+            }
+        }
+        let mut expected = Tensor::zeros(vec![hidden], DType::F32);
+        layer
+            .o_proj
+            .forward(&v_only, &mut expected, &backend)
+            .unwrap();
+
+        assert_eq!(out_sel.as_f32().unwrap(), expected.as_f32().unwrap());
     }
 
     #[test]
@@ -807,6 +1097,7 @@ mod tests {
                 /*position=*/ 2,
                 &backend,
                 1e-6,
+                None,
             )
             .unwrap_err();
         match err {

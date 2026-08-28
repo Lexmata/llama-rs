@@ -350,7 +350,16 @@ pub fn upload_deepseek_weights(
                      l: &crate::model::layers::Linear|
      -> BackendResult<()> { store_up(&l.weight) };
 
-    for layer in model.layers() {
+    // The main stack, then the MTP draft block when one is loaded. The
+    // draft block is stored at `blk.{num_layers}` and carries the identical
+    // tensor set any other block does (attention, indexer, FFN), so it
+    // uploads through the same loop rather than a parallel copy of it —
+    // `blk.{num_layers}.*` is simply the last name prefix the loop sees.
+    // Gated on a LOADED head, not on `num_nextn_predict_layers > 0`: a head
+    // dropped at load time (e.g. quantized below the MTP floor) will never
+    // be drafted from, and uploading its block would be pure wasted VRAM.
+    let mtp_block = model.mtp().map(|m| &m.block);
+    for layer in model.layers().iter().chain(mtp_block) {
         // Norm weights (F32, small) — needed by the fused GPU forward.
         up(&layer.input_layernorm.weight)?;
         up(&layer.post_attention_layernorm.weight)?;
@@ -371,6 +380,20 @@ pub fn upload_deepseek_weights(
         up_linear(&mut up, &mla.kv_a_proj_with_mqa)?;
         up_linear(&mut up, &mla.kv_b_proj)?;
         up_linear(&mut up, &mla.o_proj)?;
+
+        // DSA lightning indexer (GLM-5.2 only; `None` on every plain
+        // DeepSeek/Kimi layer, so this block is inert there). The fused
+        // forward resolves these by GGUF name, exactly like the MLA weights.
+        if let Some(dsa) = &layer.dsa {
+            up_linear(&mut up, &dsa.attn_q_b)?;
+            up_linear(&mut up, &dsa.attn_k)?;
+            up(&dsa.k_norm.weight)?;
+            // The bias is what makes `norm_gpu` pick the LayerNorm kernel
+            // rather than RMSNorm for `k_norm` — the indexer's key norm is a
+            // true LayerNorm (mean/var + scale/shift).
+            up(&dsa.k_norm.bias)?;
+            up_linear(&mut up, &dsa.proj)?;
+        }
 
         match &layer.ffn {
             crate::model::deepseek::DeepSeekFfn::Dense(ffn) => {
@@ -403,6 +426,33 @@ pub fn upload_deepseek_weights(
     }
     up_linear(&mut up, model.lm_head())?;
     up(&model.output_norm().weight)?;
+
+    // The MTP draft head's own tensors (everything outside its transformer
+    // block, which the loop above already covered).
+    //
+    // `mtp.token_embd` is deliberately NOT here. On GLM-5.2's shape it is a
+    // clone of the main `token_embd`, which the fused path reads host-side
+    // through `embed_token_pub` and never needs on the device; on a full-MTP
+    // shape it would be a distinct vocab x hidden table (3.7 GB f32 at GLM's
+    // dimensions) that no kernel here consumes. `DeepSeekGpuInference::
+    // from_model` rejects that second shape outright rather than letting the
+    // draft embed from the wrong table — see its `shares_main_token_embd`
+    // guard.
+    if let Some(mtp) = model.mtp() {
+        up(&mtp.enorm.weight)?;
+        up(&mtp.hnorm.weight)?;
+        up_linear(&mut up, &mtp.eh_proj)?;
+        up(&mtp.head_norm.weight)?;
+        // On GLM-5.2's partial-block shape `mtp.head` IS a clone of the main
+        // `lm_head` (same Arc, same `output.weight` name), already uploaded
+        // above; re-uploading it would put a second copy of a
+        // vocab x hidden matrix in VRAM under the same key. Only a
+        // full-MTP block's own `nextn.shared_head` needs uploading, and it
+        // is distinguishable by exactly this: a different tensor name.
+        if mtp.head.weight.name() != model.lm_head().weight.name() {
+            up_linear(&mut up, &mtp.head)?;
+        }
+    }
 
     Ok(store)
 }

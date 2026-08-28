@@ -15,8 +15,10 @@ mod config;
 pub mod deepseek;
 pub mod deepseek_moe;
 pub mod deltanet;
+pub mod dsa;
 pub mod embeddings;
 mod error;
+pub mod glm;
 pub mod hf_config;
 mod kv_quantized;
 pub mod kv_turboquant;
@@ -40,9 +42,12 @@ pub use cache::{
     CachedPrefix, PrefixId, PrefixSharing, PromptCache, PromptCacheConfig, PromptCacheStats,
 };
 pub use config::{
-    ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, MlaConfig,
-    ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod,
+    ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, DsaConfig,
+    IndexerType, MlaConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc,
+    TopkMethod,
 };
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+pub use deepseek::{DSA_SELECTION_REUSE_COUNT, MTP_INDEXER_INVOCATION_COUNT};
 pub use deltanet::{
     DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
     RecurrentState,
@@ -52,12 +57,13 @@ pub use embeddings::{
     cosine_similarity, dot_product, euclidean_distance, find_nearest,
 };
 pub use error::{ModelError, ModelResult};
+pub use glm::build_glm_model;
 pub use hf_config::{HfConfig, RopeScalingConfig};
 pub use kv_quantized::{KVCacheFormat, QuantizedKVCache};
 pub use kv_turboquant::TurboQuantKVCache;
 pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 pub use llama::LlamaModel;
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
 pub use loader::{ModelLoader, ModelSource, build_llama_model, load_llama_model};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
@@ -67,7 +73,12 @@ pub use moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
 pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
 };
-pub use speculative::{SpeculativeConfig, SpeculativeDecoder, SpeculativeMode, SpeculativeStats};
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+pub use speculative::FORWARD_BATCH_PASS_COUNT;
+pub use speculative::{
+    MtpStats, SpeculativeBackend, SpeculativeConfig, SpeculativeDecoder, SpeculativeMode,
+    SpeculativeStats, mtp_generate,
+};
 pub use turboquant::TurboQuantConfig;
 
 use std::sync::Arc;
@@ -479,9 +490,37 @@ pub trait Model: Send + Sync {
         self.config().vocab_size
     }
 
-    /// Downcast hook for DeepSeek-specific capabilities (MTP speculative
-    /// decoding). Default None; only DeepSeekModel overrides.
+    /// Downcast hook for DeepSeek-specific capabilities. Default None; only
+    /// DeepSeekModel overrides.
     fn as_deepseek(&self) -> Option<&deepseek::DeepSeekModel> {
+        None
+    }
+
+    /// Generate with MTP speculative decoding, or `None` when this
+    /// model/backend pair cannot: no loaded MTP head, or (on the CPU path) no
+    /// MLA cache in `ctx`.
+    ///
+    /// A "run it" hook rather than a `&mut dyn SpeculativeBackend`
+    /// accessor because the two implementors reach their driver differently
+    /// and neither can hand out a bare reference: the CPU path builds a
+    /// `CpuMtpDriver` borrowing `ctx`'s cache plus per-run state that must not
+    /// outlive one generation, and the GPU path's engine sits behind a
+    /// `Mutex` whose guard cannot be outlived by a reference into it. Both
+    /// still run the SAME acceptance policy —
+    /// [`speculative::mtp_generate`] — so this hook chooses a backend, never
+    /// a rule.
+    ///
+    /// `None` is the "fall back to plain decode" signal, not an error: `--mtp`
+    /// on a model without a head must still generate.
+    fn mtp_generate(
+        &self,
+        prompt: &[u32],
+        ctx: &mut InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<ModelResult<(Vec<u32>, speculative::MtpStats)>> {
+        let _ = (prompt, ctx, max_tokens, eos_token, sampler);
         None
     }
 

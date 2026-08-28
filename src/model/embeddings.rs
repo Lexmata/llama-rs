@@ -418,7 +418,7 @@ mod tests {
         impl Model for MockModel {
             fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
                 // vocab_size-length logits, all distinct from the hidden state.
-                Ok(Tensor::from_f32(&vec![0.5f32; 8], vec![8]).unwrap())
+                Ok(Tensor::from_f32(&[0.5f32; 8], vec![8]).unwrap())
             }
 
             fn hidden_states(

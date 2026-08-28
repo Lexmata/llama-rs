@@ -8,9 +8,31 @@
 //! Reference: "Fast Inference from Transformers via Speculative Decoding"
 //! https://arxiv.org/abs/2211.17192
 
+use crate::model::error::{ModelError, ModelResult};
 use crate::model::{InferenceContext, Model};
 use crate::sampling::Sampler;
 use crate::tensor::Tensor;
+
+/// Diagnostic counter: number of underlying model passes performed to satisfy
+/// [`SpeculativeBackend::forward_batch`] calls. Incremented once per
+/// `forward_batch` call, regardless of how many tokens that call processes
+/// (the whole point of batching: one pass per call, not per token).
+///
+/// Used by a backend's test suite to assert that the batching obligation is
+/// met: a loop-based implementation would increment once per token, a
+/// correct batching implementation increments once per call. This counter
+/// replaces the prose-only "must not loop" requirement with something
+/// measurable.
+///
+/// Test-only: defined (and incremented) only under
+/// `cfg(any(test, debug_assertions, feature = "diagnostics"))`, so a default
+/// release build carries no dead public symbol. The `diagnostics` feature is
+/// the escape hatch that lets a release-profile CI job run the test oracles
+/// that assert on this counter.
+#[doc(hidden)]
+#[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+pub static FORWARD_BATCH_PASS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Speculative decoding mode
 #[derive(Debug, Clone, Default)]
@@ -472,9 +494,322 @@ fn sample_adjusted_distribution(
     sampler.sample(&logits_tensor, context)
 }
 
+// ============================================================================
+// MTP (multi-token prediction) draft/verify policy — backend-agnostic.
+//
+// The acceptance rule lives here exactly once. A draft is accepted only when
+// it equals the token the MAIN model itself sampled, so every emitted token
+// comes from the main model's distribution — this holds under sampling, not
+// only greedy decoding. Two implementations of that rule would be two things
+// to keep in agreement, with tests on only one.
+//
+// This is deliberately separate from `SpeculativeDecoder` above: that drives
+// a whole second *model* as the drafter, whereas MTP's drafter is a single
+// extra block bolted onto the main model, sharing its embedding table and
+// (on the CPU path) its final hidden state. The two share the verify idea and
+// nothing else mechanical.
+// ============================================================================
+
+/// Counters from an MTP-speculative generation run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MtpStats {
+    /// Draft attempts. Incremented once per speculation, whether or not the
+    /// draft was ultimately accepted.
+    pub drafted: usize,
+    /// Drafts the main model agreed with. Always `<= drafted`.
+    pub accepted: usize,
+    /// Wall-clock spent in the draft head (including picking the draft token
+    /// out of its logits), and in main-model verification. The acceptance
+    /// rate alone cannot answer whether MTP is a net win — a head with 90%
+    /// acceptance still loses if drafting costs more than the pass it saves —
+    /// so these make that measurable. Only the speculative verify pass counts
+    /// toward `verify_time`: the prompt prefill and the non-speculative
+    /// fall-back steps are main-model work MTP neither adds nor avoids.
+    pub draft_time: std::time::Duration,
+    pub verify_time: std::time::Duration,
+}
+
+/// The primitives the MTP draft/verify policy needs from a backend.
+///
+/// Every method is deliberately backend-neutral: no KV-cache type, no
+/// per-layer DSA plumbing, no scheduling flags. An implementor resolves all
+/// of that internally. The CPU implementor is
+/// [`crate::model::deepseek::CpuMtpDriver`]; the fused CUDA path implements
+/// the same trait, which is what guarantees both backends decode under one
+/// acceptance rule rather than two that must be kept in agreement.
+pub trait SpeculativeBackend {
+    /// Consume the prompt, returning the last position's `(logits, hidden)`.
+    /// `hidden` is whatever state [`Self::draft`] needs to draft from — the
+    /// main model's final pre-output-norm hidden state on the CPU path — and
+    /// the policy only ever hands it straight back, never inspects it.
+    fn prefill(&mut self, tokens: &[u32]) -> ModelResult<(Tensor, Tensor)>;
+
+    /// Run the main model over `tokens` as ONE batch, returning
+    /// `(logits, hidden)` per row, in order, and advancing the backend by
+    /// `tokens.len()` positions. MTP verify passes two tokens; the whole
+    /// point is that this costs one pass, not `tokens.len()` passes.
+    ///
+    /// **Requirement on the implementor:** This method must execute exactly
+    /// ONE underlying model pass regardless of `tokens.len()`. An implementor
+    /// must not satisfy this by looping over single-token forward calls where
+    /// its hardware can batch. This obligation is enforced by the counter
+    /// [`FORWARD_BATCH_PASS_COUNT`]: a correct batching implementation
+    /// increments it once per call; a loop-based implementation would
+    /// increment once per token. A backend's test suite should assert that
+    /// `FORWARD_BATCH_PASS_COUNT` advances by 1 per `forward_batch` call,
+    /// not by `tokens.len()`.
+    ///
+    /// Known follow-on for a GPU implementor: this signature mandates that
+    /// BOTH `logits` and `hidden` be materialized and copied back for every
+    /// row, but the policy in `mtp_generate` only ever reads `hidden` off
+    /// the LAST row (`h2`, to draft the next speculation from) — `h1`'s
+    /// hidden state is discarded unread on the accept path. The design
+    /// spec had a `RowMask` for exactly this: verify needs logits for both
+    /// rows but hidden for only one. The trait cannot express that
+    /// distinction without a signature change; a fused CUDA path pays a
+    /// D2H copy of a hidden state per step that the policy never uses.
+    /// Not changed now — the CPU path doesn't care, and a speculative
+    /// signature redesign ahead of a concrete GPU need is worse than a
+    /// documented limitation.
+    fn forward_batch(&mut self, tokens: &[u32]) -> ModelResult<Vec<(Tensor, Tensor)>>;
+
+    /// One draft step from the MTP head: predict the token after `token`,
+    /// given the main model's `hidden` at `token`'s predecessor. Returns
+    /// draft logits. Must not advance the position the next
+    /// [`Self::forward_batch`] writes at — the draft head keeps its own
+    /// bookkeeping.
+    fn draft(&mut self, hidden: &Tensor, token: u32) -> ModelResult<Tensor>;
+
+    /// Discard the last `n` speculative positions after a rejection.
+    ///
+    /// Requirement on the implementor: after this returns, those `n`
+    /// positions must be unreachable to any subsequent read — the next
+    /// speculation will write over the same slots without first zeroing or
+    /// otherwise invalidating them. The CPU implementor satisfies this for
+    /// free (its next `forward_batch`/`draft` overwrites the same cache row
+    /// before anything reads it), but that is a fact about the CPU cache's
+    /// layout, not a property every implementor gets automatically — a GPU
+    /// implementor with different cache/read ordering must not inherit it
+    /// uncritically.
+    fn rollback(&mut self, n: usize) -> ModelResult<()>;
+
+    /// Remaining room before the context is full, in positions. When this
+    /// reaches `0`, [`mtp_generate`] stops cleanly and returns `Ok` with
+    /// whatever has been generated so far, rather than attempting one more
+    /// step and erroring out of context exhaustion mid-generation.
+    fn positions_remaining(&self) -> usize;
+}
+
+/// Greedy-equivalent index of the largest logit — how a draft token is picked
+/// out of the draft head's logits. Deliberately NOT the sampler: the draft is
+/// only a proposal, and running the sampler here would consume its RNG state
+/// on a token that may be thrown away, perturbing the verified stream.
+fn argmax_logit(logits: &Tensor) -> ModelResult<u32> {
+    let d = logits.as_f32()?;
+    Ok(d.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0))
+}
+
+/// MTP speculative decoding with draft length 1, over any
+/// [`SpeculativeBackend`].
+///
+/// Exactness property: emits the identical token sequence the same `sampler`
+/// would emit decoding one token at a time. The MTP head only proposes; a
+/// drafted token is emitted only after the MAIN model's own sample at that
+/// position turns out to equal it, so draft quality moves
+/// [`MtpStats::accepted`] and nothing else. Returns the generated tokens
+/// (prompt excluded) and the draft/accept counters.
+pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
+    driver: &mut B,
+    prompt: &[u32],
+    max_tokens: usize,
+    eos_token: u32,
+    sampler: &mut Sampler,
+) -> ModelResult<(Vec<u32>, MtpStats)> {
+    if prompt.is_empty() {
+        return Err(ModelError::ConfigError("empty prompt".into()));
+    }
+    // Context for the sampler's repetition penalty — must mirror the plain
+    // decode path exactly or outputs diverge. Note it tracks every token the
+    // main model committed to, prompt included, and a rejected draft is never
+    // pushed here.
+    let mut all_tokens = prompt.to_vec();
+    let (last_logits, mut hidden) = driver.prefill(prompt)?;
+    let mut next = sampler.sample(&last_logits, &all_tokens);
+
+    let mut generated = Vec::new();
+    let mut stats = MtpStats::default();
+
+    while generated.len() < max_tokens {
+        if next == eos_token {
+            generated.push(next);
+            break;
+        }
+        if driver.positions_remaining() == 0 {
+            // Context is exhausted: there is no position left for even a
+            // single plain step, let alone a two-position verify batch.
+            // Stop cleanly with whatever has been generated so far, rather
+            // than falling into the `< 2` branch below and having
+            // `forward_batch(&[next])` reject with `ContextLengthExceeded`
+            // — which would discard every token this run already produced.
+            break;
+        }
+        if driver.positions_remaining() < 2 {
+            // No room to speculate (verify needs two positions); finish with
+            // plain single-token steps rather than failing the whole run.
+            let steps = driver.forward_batch(&[next])?;
+            generated.push(next);
+            all_tokens.push(next);
+            let (l, h) = steps.into_iter().last().ok_or_else(|| {
+                ModelError::ConfigError("forward_batch(1 token) returned 0 rows, expected 1".into())
+            })?;
+            hidden = h;
+            next = sampler.sample(&l, &all_tokens);
+            continue;
+        }
+
+        // Draft t+2 from (hidden@next's predecessor, emb(next)).
+        let draft_start = std::time::Instant::now();
+        let draft_logits = driver.draft(&hidden, next)?;
+        let draft = argmax_logit(&draft_logits)?;
+        stats.draft_time += draft_start.elapsed();
+        stats.drafted += 1;
+
+        // One main pass over [next, draft] verifies the draft.
+        let verify_start = std::time::Instant::now();
+        let steps = driver.forward_batch(&[next, draft])?;
+        stats.verify_time += verify_start.elapsed();
+        if steps.len() != 2 {
+            return Err(ModelError::ConfigError(format!(
+                "forward_batch(2 tokens) returned {} rows, expected 2",
+                steps.len()
+            )));
+        }
+        let mut it = steps.into_iter();
+        let (l1, h1) = it.next().ok_or_else(|| {
+            ModelError::ConfigError("forward_batch(2 tokens) yielded no first row".into())
+        })?;
+        let (l2, h2) = it.next().ok_or_else(|| {
+            ModelError::ConfigError("forward_batch(2 tokens) yielded no second row".into())
+        })?;
+
+        generated.push(next);
+        all_tokens.push(next);
+        // THE acceptance rule. `verified` is the main model's own sample at
+        // the position the draft was predicting; the draft is emitted only if
+        // it agrees. Because the emitted token is `verified` either way, the
+        // output stream is the main model's regardless of the draft.
+        let verified = sampler.sample(&l1, &all_tokens);
+        if verified == draft {
+            stats.accepted += 1;
+            all_tokens.push(draft);
+            if generated.len() < max_tokens {
+                generated.push(draft);
+            }
+            if draft == eos_token {
+                break;
+            }
+            hidden = h2;
+            next = sampler.sample(&l2, &all_tokens);
+        } else {
+            // Reject: drop the speculative slot. The draft's position is
+            // freed, so the next iteration's draft naturally re-targets the
+            // same (now-corrected) position and overwrites the row — no
+            // invalidation needed. `verified` becomes the next token, so the
+            // rejection costs a position, not a token.
+            driver.rollback(1)?;
+            hidden = h1;
+            next = verified;
+        }
+    }
+
+    Ok((generated, stats))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sampling::SamplerConfig;
+    use crate::tensor::DType;
+
+    /// A minimal [`SpeculativeBackend`] whose only interesting behavior is
+    /// a hard position ceiling — `forward_batch`/`prefill` refuse once
+    /// `max_positions` would be exceeded, mirroring `forward_capture`'s
+    /// `ContextLengthExceeded`. Everything else (logits, hidden) is a fixed
+    /// dummy row over a 4-token vocab, since `mtp_generate`'s exhaustion
+    /// path under test doesn't care what token gets sampled, only that the
+    /// run ends `Ok` with whatever was generated so far.
+    struct ExhaustingMockDriver {
+        position: usize,
+        max_positions: usize,
+    }
+
+    impl ExhaustingMockDriver {
+        fn dummy_pair() -> (Tensor, Tensor) {
+            (
+                Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap(),
+                Tensor::zeros(vec![4], DType::F32),
+            )
+        }
+    }
+
+    impl SpeculativeBackend for ExhaustingMockDriver {
+        fn prefill(&mut self, tokens: &[u32]) -> ModelResult<(Tensor, Tensor)> {
+            self.position += tokens.len();
+            Ok(Self::dummy_pair())
+        }
+
+        fn forward_batch(&mut self, tokens: &[u32]) -> ModelResult<Vec<(Tensor, Tensor)>> {
+            if self.position + tokens.len() > self.max_positions {
+                return Err(ModelError::ConfigError("ContextLengthExceeded".into()));
+            }
+            self.position += tokens.len();
+            Ok((0..tokens.len()).map(|_| Self::dummy_pair()).collect())
+        }
+
+        fn draft(&mut self, _hidden: &Tensor, _token: u32) -> ModelResult<Tensor> {
+            Ok(Tensor::from_f32(&[0.0, 1.0, 0.0, 0.0], vec![4]).unwrap())
+        }
+
+        fn rollback(&mut self, n: usize) -> ModelResult<()> {
+            self.position = self.position.saturating_sub(n);
+            Ok(())
+        }
+
+        fn positions_remaining(&self) -> usize {
+            self.max_positions.saturating_sub(self.position)
+        }
+    }
+
+    /// I3: exhausting the context mid-generation must return `Ok` with
+    /// whatever tokens were produced so far, not `Err`. Before the fix,
+    /// `positions_remaining() == 0` fell into the `< 2` single-step
+    /// fallback, which called `forward_batch(&[next])` — one position past
+    /// `max_positions` — discarding every token already generated behind an
+    /// `Err`.
+    #[test]
+    fn mtp_generate_stops_cleanly_at_context_exhaustion() {
+        // Prompt fills 2 of 3 positions; only 1 remains, so
+        // `positions_remaining()` reaches 0 well before `max_tokens`.
+        let mut driver = ExhaustingMockDriver {
+            position: 0,
+            max_positions: 3,
+        };
+        let prompt = [0u32, 0u32];
+        let mut sampler = Sampler::new(SamplerConfig::greedy(), 4);
+
+        let result = mtp_generate(&mut driver, &prompt, 50, u32::MAX, &mut sampler);
+
+        let (tokens, _stats) = result
+            .expect("context exhaustion must return Ok with tokens generated so far, not Err");
+        assert!(
+            !tokens.is_empty(),
+            "at least the single remaining position's token must have been generated"
+        );
+    }
 
     #[test]
     fn test_speculative_config_default() {

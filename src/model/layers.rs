@@ -11,7 +11,7 @@ use super::error::{ModelError, ModelResult};
 ///
 /// GGUF convention: weight is stored as [in_features, out_features]
 /// This is transposed from the typical PyTorch convention [out_features, in_features]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Linear {
     /// Weight matrix [in_features, out_features] (GGUF convention)
     pub weight: Tensor,

@@ -50,17 +50,26 @@ fn add_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
         // SAFETY: has_avx2() confirmed AVX2 support above before this
         // #[target_feature(enable = "avx2")] call.
         unsafe { add_f32_avx2(a, b, out) };
+    } else {
+        add_f32_scalar(a, b, out);
     }
 
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { add_f32_neon(a, b, out) };
-        return;
     }
 
-    // Scalar fallback
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    add_f32_scalar(a, b, out);
+}
+
+/// Scalar reference for [`add_f32_simd`], and its fallback on x86_64 without
+/// AVX2. Always compiled (never `cfg`-gated) so it is both reachable on every
+/// target and directly unit-testable on SIMD-capable CI hardware.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn add_f32_scalar(a: &[f32], b: &[f32], out: &mut [f32]) {
     for ((o, &a_val), &b_val) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
         *o = a_val + b_val;
     }
@@ -96,25 +105,27 @@ unsafe fn add_f32_avx2(a: &[f32], b: &[f32], out: &mut [f32]) {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn add_f32_neon(a: &[f32], b: &[f32], out: &mut [f32]) {
-    use std::arch::aarch64::*;
+    unsafe {
+        use std::arch::aarch64::*;
 
-    let n = a.len();
-    let chunks = n / 4;
+        let n = a.len();
+        let chunks = n / 4;
 
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let out_ptr = out.as_mut_ptr();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let out_ptr = out.as_mut_ptr();
 
-    for i in 0..chunks {
-        let offset = i * 4;
-        let va = vld1q_f32(a_ptr.add(offset));
-        let vb = vld1q_f32(b_ptr.add(offset));
-        let vr = vaddq_f32(va, vb);
-        vst1q_f32(out_ptr.add(offset), vr);
-    }
+        for i in 0..chunks {
+            let offset = i * 4;
+            let va = vld1q_f32(a_ptr.add(offset));
+            let vb = vld1q_f32(b_ptr.add(offset));
+            let vr = vaddq_f32(va, vb);
+            vst1q_f32(out_ptr.add(offset), vr);
+        }
 
-    for i in (chunks * 4)..n {
-        *out.get_unchecked_mut(i) = *a.get_unchecked(i) + *b.get_unchecked(i);
+        for i in (chunks * 4)..n {
+            *out.get_unchecked_mut(i) = *a.get_unchecked(i) + *b.get_unchecked(i);
+        }
     }
 }
 
@@ -147,16 +158,25 @@ fn mul_f32_simd(a: &[f32], b: &[f32], out: &mut [f32]) {
         // SAFETY: has_avx2() confirmed AVX2 support above before this
         // #[target_feature(enable = "avx2")] call.
         unsafe { mul_f32_avx2(a, b, out) };
+    } else {
+        mul_f32_scalar(a, b, out);
     }
 
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { mul_f32_neon(a, b, out) };
-        return;
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mul_f32_scalar(a, b, out);
+}
+
+/// Scalar reference for [`mul_f32_simd`], and its fallback on x86_64 without
+/// AVX2. See [`add_f32_scalar`] for why this is never `cfg`-gated.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn mul_f32_scalar(a: &[f32], b: &[f32], out: &mut [f32]) {
     for ((o, &a_val), &b_val) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
         *o = a_val * b_val;
     }
@@ -191,25 +211,27 @@ unsafe fn mul_f32_avx2(a: &[f32], b: &[f32], out: &mut [f32]) {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn mul_f32_neon(a: &[f32], b: &[f32], out: &mut [f32]) {
-    use std::arch::aarch64::*;
+    unsafe {
+        use std::arch::aarch64::*;
 
-    let n = a.len();
-    let chunks = n / 4;
+        let n = a.len();
+        let chunks = n / 4;
 
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-    let out_ptr = out.as_mut_ptr();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let out_ptr = out.as_mut_ptr();
 
-    for i in 0..chunks {
-        let offset = i * 4;
-        let va = vld1q_f32(a_ptr.add(offset));
-        let vb = vld1q_f32(b_ptr.add(offset));
-        let vr = vmulq_f32(va, vb);
-        vst1q_f32(out_ptr.add(offset), vr);
-    }
+        for i in 0..chunks {
+            let offset = i * 4;
+            let va = vld1q_f32(a_ptr.add(offset));
+            let vb = vld1q_f32(b_ptr.add(offset));
+            let vr = vmulq_f32(va, vb);
+            vst1q_f32(out_ptr.add(offset), vr);
+        }
 
-    for i in (chunks * 4)..n {
-        *out.get_unchecked_mut(i) = *a.get_unchecked(i) * *b.get_unchecked(i);
+        for i in (chunks * 4)..n {
+            *out.get_unchecked_mut(i) = *a.get_unchecked(i) * *b.get_unchecked(i);
+        }
     }
 }
 
@@ -240,16 +262,25 @@ fn scale_f32_simd(a: &[f32], scalar: f32, out: &mut [f32]) {
         // SAFETY: has_avx2() confirmed AVX2 support above before this
         // #[target_feature(enable = "avx2")] call.
         unsafe { scale_f32_avx2(a, scalar, out) };
+    } else {
+        scale_f32_scalar(a, scalar, out);
     }
 
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64; these intrinsics are always available.
         unsafe { scale_f32_neon(a, scalar, out) };
-        return;
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    scale_f32_scalar(a, scalar, out);
+}
+
+/// Scalar reference for [`scale_f32_simd`], and its fallback on x86_64 without
+/// AVX2. See [`add_f32_scalar`] for why this is never `cfg`-gated.
+// Off x86_64 the SIMD arm is unconditional, so this is test-only there.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn scale_f32_scalar(a: &[f32], scalar: f32, out: &mut [f32]) {
     for (o, &a_val) in out.iter_mut().zip(a.iter()) {
         *o = a_val * scalar;
     }
@@ -283,24 +314,26 @@ unsafe fn scale_f32_avx2(a: &[f32], scalar: f32, out: &mut [f32]) {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn scale_f32_neon(a: &[f32], scalar: f32, out: &mut [f32]) {
-    use std::arch::aarch64::*;
+    unsafe {
+        use std::arch::aarch64::*;
 
-    let n = a.len();
-    let chunks = n / 4;
-    let vscalar = vdupq_n_f32(scalar);
+        let n = a.len();
+        let chunks = n / 4;
+        let vscalar = vdupq_n_f32(scalar);
 
-    let a_ptr = a.as_ptr();
-    let out_ptr = out.as_mut_ptr();
+        let a_ptr = a.as_ptr();
+        let out_ptr = out.as_mut_ptr();
 
-    for i in 0..chunks {
-        let offset = i * 4;
-        let va = vld1q_f32(a_ptr.add(offset));
-        let vr = vmulq_f32(va, vscalar);
-        vst1q_f32(out_ptr.add(offset), vr);
-    }
+        for i in 0..chunks {
+            let offset = i * 4;
+            let va = vld1q_f32(a_ptr.add(offset));
+            let vr = vmulq_f32(va, vscalar);
+            vst1q_f32(out_ptr.add(offset), vr);
+        }
 
-    for i in (chunks * 4)..n {
-        *out.get_unchecked_mut(i) = *a.get_unchecked(i) * scalar;
+        for i in (chunks * 4)..n {
+            *out.get_unchecked_mut(i) = *a.get_unchecked(i) * scalar;
+        }
     }
 }
 
@@ -1587,6 +1620,62 @@ fn check_dtype(t: &Tensor, expected: DType) -> BackendResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic probe vector spanning several SIMD chunks + a remainder.
+    fn simd_probe(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i as f32) * 0.41).cos() * 2.0 + 0.3)
+            .collect()
+    }
+
+    /// `add/mul/scale_f32_simd` have no `else` arm on x86_64, so on a host
+    /// without AVX2 the scalar helper is the only implementation that runs —
+    /// and before this fix there was none, leaving the output buffer at its
+    /// prior contents (silently wrong logits, no error). CI/dev hardware all
+    /// has SIMD, so the fallback is only reachable from a direct call: these
+    /// tests do that and pin it to the dispatcher's SIMD result.
+    #[test]
+    fn scalar_elementwise_fallbacks_match_the_simd_dispatchers() {
+        const N: usize = 37;
+        let (a, b) = (
+            simd_probe(N),
+            simd_probe(N).iter().rev().copied().collect::<Vec<_>>(),
+        );
+
+        // NaN, not 0.0: NaN is the sentinel a no-op dispatcher leaves behind,
+        // so prefilling with 0.0 would make the finiteness guard below pass
+        // for a dispatcher that wrote nothing at all.
+        let mut simd_add = vec![f32::NAN; N];
+        add_f32_simd(&a, &b, &mut simd_add);
+        let mut scalar_add = vec![f32::NAN; N];
+        add_f32_scalar(&a, &b, &mut scalar_add);
+        assert_eq!(scalar_add, simd_add, "add_f32_scalar must match SIMD");
+
+        let mut simd_mul = vec![f32::NAN; N];
+        mul_f32_simd(&a, &b, &mut simd_mul);
+        let mut scalar_mul = vec![f32::NAN; N];
+        mul_f32_scalar(&a, &b, &mut scalar_mul);
+        assert_eq!(scalar_mul, simd_mul, "mul_f32_scalar must match SIMD");
+
+        let mut simd_scale = vec![f32::NAN; N];
+        scale_f32_simd(&a, -1.75, &mut simd_scale);
+        let mut scalar_scale = vec![f32::NAN; N];
+        scale_f32_scalar(&a, -1.75, &mut scalar_scale);
+        assert_eq!(scalar_scale, simd_scale, "scale_f32_scalar must match SIMD");
+
+        // Regression guard for the silent no-op: every dispatcher must have
+        // written the whole buffer, never left the NaN sentinel behind.
+        for (name, v) in [
+            ("add", &simd_add),
+            ("mul", &simd_mul),
+            ("scale", &simd_scale),
+        ] {
+            assert!(
+                v.iter().all(|x| x.is_finite()),
+                "{name}_f32_simd left the output buffer unwritten"
+            );
+        }
+    }
 
     #[test]
     fn test_add() {

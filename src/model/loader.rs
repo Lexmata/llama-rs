@@ -12,8 +12,8 @@ use crate::tensor::{DType, Tensor};
 use super::Architecture;
 use super::bert::{BertLayer, BertModel};
 use super::config::{
-    ActivationType, DeepSeekMoeConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType,
-    ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
+    ActivationType, DeepSeekMoeConfig, DsaConfig, ModelConfig, RopeConfig, RopeScalingType,
+    RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
 };
 use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
@@ -144,7 +144,16 @@ impl ModelLoader {
 
     /// Parse model configuration from GGUF metadata
     fn parse_config(gguf: &GgufFile, architecture: &Architecture) -> ModelResult<ModelConfig> {
-        let arch = architecture.as_str();
+        // GLM-5.2's real GGUF (unsloth/GLM-5.2-GGUF) declares
+        // `general.architecture = "glm-dsa"` and namespaces every key under
+        // `glm-dsa.*` — that literal string, not `as_str()`'s HF-style
+        // `"glm_moe_dsa"` model_type, is what GGUF metadata keys are
+        // prefixed with (pinned by inspecting the real file).
+        let arch = if matches!(architecture, Architecture::GlmMoeDsa) {
+            "glm-dsa"
+        } else {
+            architecture.as_str()
+        };
 
         // Helper to get u32 metadata
         let get_u32 = |key: &str| -> ModelResult<u32> {
@@ -182,7 +191,39 @@ impl ModelLoader {
 
         let hidden_size = get_u32(&format!("{}.embedding_length", arch))? as usize;
 
-        let num_layers = get_u32(&format!("{}.block_count", arch))? as usize;
+        let block_count = get_u32(&format!("{}.block_count", arch))? as usize;
+        // GLM-5.2's `block_count` includes a trailing MTP ("nextn") block
+        // that is not a real transformer layer (verified: block_count=79,
+        // nextn_predict_layers=1 on the real GGUF → 78 transformer layers).
+        // That block is parked the same way DeepSeek's MTP head is (see
+        // `has_mtp` in deepseek.rs) rather than counted as layer 78.
+        let nextn_predict_layers = if matches!(architecture, Architecture::GlmMoeDsa) {
+            get_u32(&format!("{}.nextn_predict_layers", arch)).unwrap_or(0) as usize
+        } else {
+            0
+        };
+        // Both operands are independently-read metadata, so a malformed file
+        // can invert them. Unchecked, that panics in debug and yields a
+        // near-`usize::MAX` layer count in release; every other value here
+        // surfaces bad metadata as an error, so this does too.
+        let num_layers = block_count
+            .checked_sub(nextn_predict_layers)
+            .ok_or_else(|| ModelError::InvalidMetadata {
+                key: format!("{}.nextn_predict_layers", arch),
+                message: format!(
+                    "nextn_predict_layers ({nextn_predict_layers}) exceeds block_count \
+                     ({block_count})"
+                ),
+            })?;
+        if num_layers == 0 {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{}.block_count", arch),
+                message: format!(
+                    "model has no transformer layers (block_count {block_count} minus \
+                     nextn_predict_layers {nextn_predict_layers})"
+                ),
+            });
+        }
 
         // Mamba/Mamba2 have no attention heads; use SSM params or defaults
         let (num_heads, num_kv_heads, head_dim) =
@@ -407,8 +448,13 @@ impl ModelLoader {
                 scoring_func,
                 topk_method,
                 norm_topk_prob: norm_topk,
-                n_group: 1,
-                topk_group: 1,
+                // expert_group_count/expert_group_used_count (GLM-5.2's
+                // routing-group keys — DeepSeek V2/V3 GGUFs we've inspected
+                // don't carry these, so absent defaults to 1/1 = no
+                // grouping, matching prior behavior for those families).
+                n_group: get_u32(&format!("{}.expert_group_count", arch)).unwrap_or(1) as usize,
+                topk_group: get_u32(&format!("{}.expert_group_used_count", arch)).unwrap_or(1)
+                    as usize,
             };
             (mla, deepseek_moe)
         } else {
@@ -518,15 +564,16 @@ impl ModelLoader {
             } else {
                 expert_weights_norm_raw.unwrap_or(!matches!(architecture, Architecture::Qwen2Moe))
             },
-            // TODO: mlp_only_layers / decoder_sparse_step are not yet read
-            // from GGUF metadata — HF's `to_model_config` (hf_config.rs)
-            // reads them from config.json for the same architectures, but
-            // the equivalent GGUF metadata key names for these (if any
-            // llama.cpp-style converter even emits them) haven't been
-            // pinned by inspection. Every non-MLA MoE GGUF layer is
-            // unconditionally MoE until this is filled in — do NOT invent
-            // key names without inspecting a real GGUF file first (clean
-            // room policy).
+            // Limitation, by design: `mlp_only_layers` and
+            // `decoder_sparse_step` are not read from GGUF metadata. HF's
+            // `to_model_config` (hf_config.rs) reads both from config.json for
+            // the same architectures, but no GGUF metadata key names for them
+            // have been pinned by inspection of a real file — the clean-room
+            // policy forbids inventing key names from a converter's source, so
+            // the defaults below (every non-MLA MoE layer is unconditionally
+            // MoE, no sparse stride) stand for GGUF-loaded models until a real
+            // GGUF that carries these fields is inspected. SafeTensors-loaded
+            // models of the same architectures get the real values.
             mlp_only_layers: Vec::new(),
             decoder_sparse_step: 1,
             key_length,
@@ -555,7 +602,8 @@ impl ModelLoader {
             kv_source_layer: None,
             mla,
             deepseek_moe,
-            num_nextn_predict_layers: 0,
+            dsa: None,
+            num_nextn_predict_layers: nextn_predict_layers,
         };
 
         // Gemma 4: heterogeneous attention layers.
@@ -730,6 +778,149 @@ impl ModelLoader {
                 n_group: 1,
                 topk_group: 1,
             };
+        }
+
+        // GLM-5.2 DSA "lightning indexer" — layered on top of the
+        // DeepSeek-V3.2-shaped MLA + MoE base filled above. Keys pinned by
+        // inspecting the real unsloth/GLM-5.2-GGUF Q8_0 file.
+        if matches!(architecture, Architecture::GlmMoeDsa) {
+            let index_n_heads =
+                get_u32(&format!("{}.attention.indexer.head_count", arch))? as usize;
+            let index_head_dim =
+                get_u32(&format!("{}.attention.indexer.key_length", arch))? as usize;
+
+            // Same bound as the HF config.json path (hf_config.rs) — these
+            // two GGUF metadata values are just as attacker-controlled as
+            // their config.json counterparts and size the same per-layer
+            // `[max_seq_len, index_head_dim]` DSA indexer buffer, so an
+            // unbounded value lets a crafted GGUF request an arbitrarily
+            // large allocation (CWE-789) whose sizing multiplication can
+            // itself wrap in a release build (CWE-190). Real GLM-5.2 ships
+            // `index_head_dim: 128` / `index_n_heads: 32`; these ceilings
+            // give an 8x/128x margin over that so no real model can hit
+            // them.
+            const MAX_INDEX_HEAD_DIM: usize = 1024;
+            const MAX_INDEX_N_HEADS: usize = 4096;
+            if index_head_dim > MAX_INDEX_HEAD_DIM {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{}.attention.indexer.key_length", arch),
+                    message: format!(
+                        "index_head_dim {index_head_dim} exceeds supported maximum \
+                         {MAX_INDEX_HEAD_DIM}"
+                    ),
+                });
+            }
+            if index_n_heads > MAX_INDEX_N_HEADS {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{}.attention.indexer.head_count", arch),
+                    message: format!(
+                        "index_n_heads {index_n_heads} exceeds supported maximum \
+                         {MAX_INDEX_N_HEADS}"
+                    ),
+                });
+            }
+
+            let index_topk = get_u32(&format!("{}.attention.indexer.top_k", arch))? as usize;
+
+            // top-k 0 selects no positions at all, which makes every MLA
+            // attention output exactly zero (empty selection => kv_len 0 =>
+            // denom 0.0) and produces garbage logits with no error. The CLI
+            // rejects `--dsa-topk 0` for the same reason; a model file must
+            // not be able to smuggle the same value in behind that guard.
+            if index_topk == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{}.attention.indexer.top_k", arch),
+                    message: "indexer top-k must be at least 1 (top-k 0 would select no \
+                              positions at all, zeroing every attention output)"
+                        .into(),
+                });
+            }
+
+            // Every real GLM-5.2 GGUF seen so far (unsloth/GLM-5.2-GGUF)
+            // drops the DSA schedule keys: no `indexer_types`, no
+            // topk-frequency and no skip-offset metadata, only a complete
+            // `blk.N.indexer.*` weight set for every layer. That complete
+            // weight set is a conversion artifact of the GGUF format, not
+            // evidence about the reference schedule: per arXiv 2603.12201
+            // §3, a `Shared` layer has NO indexer at all in the reference
+            // design, so "every layer carries indexer weights" cannot mean
+            // "every layer runs the indexer" — that exact inference was made
+            // once for this codebase and shipped as a bug (every layer was
+            // sent through its own indexer instead of inheriting the
+            // preceding `Full` layer's selection). So when the schedule keys
+            // are absent, the schedule cannot be read off the file at all —
+            // it falls back to the published `zai-org/GLM-5.2` `config.json`
+            // (`index_topk_freq: 4`, `index_skip_topk_offset: 3`), which is
+            // model-specific knowledge deliberately encoded for the
+            // `glm-dsa` architecture. That published pattern is itself the
+            // result of a per-checkpoint greedy search (arXiv 2603.12201
+            // §3.1), not a formula GLM-5.2 derives from its own architecture,
+            // so it is pinned here as GLM-5.2-specific fact, not generalized
+            // to other `glm-dsa`-tagged checkpoints. Falling back to
+            // `freq: 1, offset: 0` instead (what this did before CAI-41)
+            // makes every layer compute its own selection, which selects
+            // different keys per layer and diverges from the reference
+            // model — and made the GGUF and SafeTensors paths disagree for
+            // the same checkpoint, which matters because the real-model
+            // parity capstone runs on the GGUF.
+            //
+            // A future conversion COULD start emitting these keys (or a
+            // differently-cadenced `glm-dsa` checkpoint could ship one), so
+            // they are attempted first and the GLM-5.2 pin is only the
+            // fallback, not an override — silently forcing GLM-5.2's
+            // schedule onto a file with a different cadence would produce
+            // wrong attention, not merely extra work, with nothing in the
+            // file to contradict it.
+            //
+            // `leading_dense_block_count` IS carried, and is already read
+            // into `deepseek_moe.first_k_dense_replace` above; the schedule
+            // needs the same number (see `DsaConfig::layer_is_scheduled`).
+            const GLM52_INDEX_TOPK_FREQ: u32 = 4;
+            const GLM52_INDEX_SKIP_TOPK_OFFSET: u32 = 3;
+            let index_topk_freq = gguf
+                .data
+                .get_u32(&format!("{}.attention.indexer.topk_frequency", arch));
+            let index_skip_topk_offset = gguf
+                .data
+                .get_u32(&format!("{}.attention.indexer.skip_topk_offset", arch));
+            if index_topk_freq.is_none() || index_skip_topk_offset.is_none() {
+                tracing::warn!(
+                    "GGUF carries no `{arch}.attention.indexer.topk_frequency` / \
+                     `.skip_topk_offset` metadata; falling back to GLM-5.2's \
+                     published schedule (index_topk_freq: {GLM52_INDEX_TOPK_FREQ}, \
+                     index_skip_topk_offset: {GLM52_INDEX_SKIP_TOPK_OFFSET}) — a \
+                     different `glm-dsa` checkpoint with a different indexer \
+                     cadence will silently get the wrong schedule"
+                );
+            }
+            let index_topk_freq = index_topk_freq.unwrap_or(GLM52_INDEX_TOPK_FREQ) as usize;
+            let index_skip_topk_offset =
+                index_skip_topk_offset.unwrap_or(GLM52_INDEX_SKIP_TOPK_OFFSET) as usize;
+
+            // `index_share_for_mtp_iteration` is pinned `true` from the same
+            // published `zai-org/GLM-5.2` `config.json` as the freq/offset
+            // values above — not inferred from whether the MTP block's
+            // `blk.{num_layers}.indexer.*` weights are present. Those
+            // weights are present either way (the GGUF always carries a
+            // complete indexer for the MTP block), so their presence can't
+            // distinguish "shares the main model's last selection" from
+            // "runs its own indexer"; only the published config says which
+            // one GLM-5.2 actually does. Output is unaffected regardless —
+            // MTP is exact, every emitted token is the main model's own, so
+            // a different draft path only changes the acceptance count —
+            // but the schedule should still say what the reference model
+            // does, not what happens to compile.
+            config.dsa = Some(DsaConfig {
+                index_n_heads,
+                index_head_dim,
+                index_topk,
+                index_topk_freq,
+                index_skip_topk_offset,
+                first_k_dense_replace: config.deepseek_moe.first_k_dense_replace,
+                rope_interleave: true,
+                index_share_for_mtp_iteration: true,
+                layer_types: None,
+            });
         }
 
         Ok(config)
@@ -2832,13 +3023,15 @@ mod tests {
             Tensor::zeros(vec![num_heads * head_dim, hidden], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.num_heads = num_heads;
-        config.num_kv_heads = kv_heads;
-        config.head_dim = head_dim;
-        config.key_length = head_dim;
-        config.value_length = head_dim;
-        config.hidden_size = hidden;
+        let config = ModelConfig {
+            num_heads,
+            num_kv_heads: kv_heads,
+            head_dim,
+            key_length: head_dim,
+            value_length: head_dim,
+            hidden_size: hidden,
+            ..Default::default()
+        };
 
         let source = MockSource {
             tensors,
@@ -2895,21 +3088,23 @@ mod tests {
             Tensor::zeros(vec![expert_ffn_dim, hidden], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 1,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 1.0,
-            scoring_func: ScoringFunc::Softmax,
-            topk_method: TopkMethod::Greedy,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 1,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 1.0,
+                scoring_func: ScoringFunc::Softmax,
+                topk_method: TopkMethod::Greedy,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {
@@ -2965,21 +3160,23 @@ mod tests {
             Tensor::zeros(vec![num_experts], DType::F32),
         );
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 1,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 2.826,
-            scoring_func: ScoringFunc::Sigmoid,
-            topk_method: TopkMethod::NoauxTc,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 1,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 2.826,
+                scoring_func: ScoringFunc::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {
@@ -3023,21 +3220,23 @@ mod tests {
         );
         // Deliberately no ffn_expert_bias tensor, and no shared expert tensors either.
 
-        let mut config = ModelConfig::default();
-        config.hidden_size = hidden;
-        config.num_experts = num_experts;
-        config.num_experts_per_token = 1;
-        config.expert_intermediate_size = expert_ffn_dim;
-        config.deepseek_moe = DeepSeekMoeConfig {
-            n_shared_experts: 0,
-            first_k_dense_replace: 0,
-            moe_layer_freq: 1,
-            routed_scaling_factor: 2.826,
-            scoring_func: ScoringFunc::Sigmoid,
-            topk_method: TopkMethod::NoauxTc,
-            norm_topk_prob: true,
-            n_group: 1,
-            topk_group: 1,
+        let config = ModelConfig {
+            hidden_size: hidden,
+            num_experts,
+            num_experts_per_token: 1,
+            expert_intermediate_size: expert_ffn_dim,
+            deepseek_moe: DeepSeekMoeConfig {
+                n_shared_experts: 0,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 2.826,
+                scoring_func: ScoringFunc::Sigmoid,
+                topk_method: TopkMethod::NoauxTc,
+                norm_topk_prob: true,
+                n_group: 1,
+                topk_group: 1,
+            },
+            ..Default::default()
         };
 
         let source = MockSource {
@@ -3396,5 +3595,92 @@ mod tests {
         let gguf = GgufFile::open(&path).unwrap();
         let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen3Moe).unwrap();
         assert!(!config.moe_renormalize_topk);
+    }
+
+    /// A crafted GGUF with an absurdly large `glm-dsa.attention.indexer.key_length`
+    /// (`index_head_dim`) must hard-error before it sizes the per-layer
+    /// `[max_seq_len, index_head_dim]` DSA indexer buffer, rather than
+    /// requesting a huge allocation (CWE-789) whose sizing multiplication
+    /// could itself wrap (CWE-190).
+    #[test]
+    fn test_gguf_glm52_dsa_index_head_dim_bound_errors() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("glm-dsa")
+            .metadata("glm-dsa.vocab_size", MetadataValue::Uint32(8))
+            .metadata("glm-dsa.embedding_length", MetadataValue::Uint32(8))
+            .metadata("glm-dsa.block_count", MetadataValue::Uint32(1))
+            .metadata("glm-dsa.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("glm-dsa.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("glm-dsa.feed_forward_length", MetadataValue::Uint32(16))
+            .metadata(
+                "glm-dsa.attention.indexer.head_count",
+                MetadataValue::Uint32(32),
+            )
+            .metadata(
+                "glm-dsa.attention.indexer.key_length",
+                MetadataValue::Uint32(100_000_000),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("glm-dsa.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::GlmMoeDsa).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index_head_dim") && msg.contains("exceeds supported maximum"),
+            "error must name index_head_dim and its ceiling, got: {msg}"
+        );
+    }
+
+    /// Same bound, but for `glm-dsa.attention.indexer.head_count`
+    /// (`index_n_heads`) instead of `key_length`.
+    #[test]
+    fn test_gguf_glm52_dsa_index_n_heads_bound_errors() {
+        use crate::gguf::GgufBuilder;
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("glm-dsa")
+            .metadata("glm-dsa.vocab_size", MetadataValue::Uint32(8))
+            .metadata("glm-dsa.embedding_length", MetadataValue::Uint32(8))
+            .metadata("glm-dsa.block_count", MetadataValue::Uint32(1))
+            .metadata("glm-dsa.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("glm-dsa.attention.head_count_kv", MetadataValue::Uint32(2))
+            .metadata("glm-dsa.feed_forward_length", MetadataValue::Uint32(16))
+            .metadata(
+                "glm-dsa.attention.indexer.head_count",
+                MetadataValue::Uint32(100_000_000),
+            )
+            .metadata(
+                "glm-dsa.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("glm-dsa.gguf");
+        b = b.tensor(crate::gguf::TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::GlmMoeDsa).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("index_n_heads") && msg.contains("exceeds supported maximum"),
+            "error must name index_n_heads and its ceiling, got: {msg}"
+        );
     }
 }

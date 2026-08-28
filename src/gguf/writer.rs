@@ -537,7 +537,10 @@ impl GgufBuilder {
                     writer.add_metadata(key.clone(), value.clone());
                 }
             }
-            writer.add_u16("split.no", no as u16);
+            // `split.no` is 0-indexed per the GGUF split convention (the first
+            // shard file `-00001-of-` carries `split.no=0`), while the filename
+            // number `no` is 1-indexed. Emit the 0-indexed value.
+            writer.add_u16("split.no", i as u16);
             writer.add_u16("split.count", count as u16);
             // Written identically into every shard so each file is
             // self-describing (useful for external tooling that only sees
