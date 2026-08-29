@@ -3886,6 +3886,10 @@ fn glm52_real_gpu_mtp_draft_does_not_pollute_routing_heat() {
     gpu.draft(&prompt_hidden, draft_tok)
         .expect("draft must succeed");
     let h1 = total_heat(&store);
+    // Exact equality is valid, not fragile: heat is written only as integer
+    // `+= 1.0` bumps (store.rs), so suppressing every bump leaves the sum
+    // bit-identical. If heat ever becomes fractional (decay/weighting mid-run),
+    // switch this to `(h1 - h0).abs() < 1e-6`.
     assert_eq!(
         h1, h0,
         "an MTP draft's streamed expert fetches must not change routing heat \

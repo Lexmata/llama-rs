@@ -1358,6 +1358,15 @@ impl ExpertStoreInner {
 
     /// `record_heat` is `false` for speculative (MTP-draft) fetches, which
     /// warm the cache but must not enter the learned usage profile (phase 7).
+    ///
+    /// POLARITY: this is the one place the flag inverts. Callers above the
+    /// store thread a `speculative: bool` (true = draft = suppress heat);
+    /// the two wrappers flip it here — `get_many` passes `record_heat = true`,
+    /// `get_many_speculative` passes `false`, i.e. `record_heat == !speculative`.
+    /// Keep the flip contained to these wrappers: do NOT rename this param to
+    /// `speculative` or thread `speculative` down into `get_many_lru`, or the
+    /// heat gate below silently inverts and every draft starts polluting the
+    /// usage profile — the exact bug phase 7 exists to prevent.
     fn get_many_inner(
         &self,
         layer_idx: usize,
@@ -2693,6 +2702,96 @@ mod tests {
             heats.get(&(0, 1)).copied(),
             Some(1.0),
             "a committed fetch after a speculative warm-up must earn heat"
+        );
+    }
+
+    #[test]
+    fn speculative_fetch_does_not_record_heat_in_view_only_mode(/* phase 7 */) {
+        // The ViewOnly path has its OWN two heat-bump sites (pinned-hit and
+        // the always-a-miss non-pinned access), separate from the LRU path
+        // the test above drives. Every non-pinned ViewOnly access is a
+        // disk-backed miss that bumps heat, so a draft over a ViewOnly store
+        // would add one heat point per draft-expert per token if the gate
+        // were missing here — this pins that gate.
+        let (_dir, f, specs) = test_fixture_n(2);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                // repin activates learning; it's inert in ViewOnly (no pinned
+                // tier to grow/swap) so it doesn't change what's exercised.
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        store.get_many(0, &[0]).unwrap(); // committed miss → heat 1.0
+        store.get_many_speculative(0, &[1]).unwrap(); // speculative miss → no heat
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 0)).copied(),
+            Some(1.0),
+            "a committed ViewOnly access must earn heat"
+        );
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            None,
+            "a speculative ViewOnly access must record no heat (its own \
+             miss-path gate, distinct from the LRU path)"
+        );
+    }
+
+    #[test]
+    fn speculative_fetch_does_not_record_heat_on_pinned_tier(/* phase 7 */) {
+        // The pinned-tier hit is a THIRD heat-bump site, distinct from the
+        // LRU entry/miss sites. A draft that routes to a pinned (hot) expert
+        // must not keep bumping its heat, or a hot expert would ride its own
+        // draft traffic even higher and never age out.
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Pin expert 0 so subsequent accesses take the pinned-hit branch.
+        store.pin_experts(&[(0, 0)], 1 << 20).unwrap();
+
+        // A committed pinned hit bumps heat.
+        store.get_many(0, &[0]).unwrap();
+        let after_committed = store
+            .heat_snapshot()
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+            .get(&(0, 0))
+            .copied();
+        assert_eq!(
+            after_committed,
+            Some(1.0),
+            "a committed pinned hit must earn heat"
+        );
+
+        // A speculative pinned hit must NOT raise it.
+        store.get_many_speculative(0, &[0]).unwrap();
+        let after_speculative = store
+            .heat_snapshot()
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+            .get(&(0, 0))
+            .copied();
+        assert_eq!(
+            after_speculative,
+            Some(1.0),
+            "a speculative pinned hit must leave the pinned expert's heat \
+             unchanged (pinned-tier gate, distinct from the LRU path)"
         );
     }
 

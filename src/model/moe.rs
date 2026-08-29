@@ -1888,4 +1888,59 @@ mod tests {
             "expected the fetch to reach the full shared budget at peak; peak={peak}"
         );
     }
+
+    /// Phase 7 (CAI-44) CPU-path seam: `ExpertBank::resolve_speculative` must
+    /// fetch through `get_many_speculative` (no heat) while `resolve` fetches
+    /// through `get_many` (heat). This is the exact line the MTP draft's CPU
+    /// chain (DeepSeekMoe::forward_speculative -> resolve_speculative) depends
+    /// on; the store-level unit tests cover the primitive, but nothing else
+    /// pins that the bank threads the speculative flag to the right store call.
+    #[test]
+    fn expert_bank_resolve_speculative_does_not_record_heat() {
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
+        };
+        use std::sync::Arc;
+
+        const N_EXPERTS: usize = 4;
+        let (_dir, f, specs) = test_fixture_n(N_EXPERTS);
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // repin > 0 activates the learning cache so heat is recorded.
+                repin: 1,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs);
+
+        let bank = ExpertBank::Streamed {
+            store: Arc::clone(&store),
+            layer_idx: 0,
+            num_experts: N_EXPERTS,
+        };
+
+        // Committed resolve records heat for expert 0.
+        let _ = bank.resolve(&[0]).unwrap();
+        // Speculative resolve of a different expert records none, and a
+        // speculative re-resolve of expert 0 leaves its heat untouched.
+        let _ = bank.resolve_speculative(&[1]).unwrap();
+        let _ = bank.resolve_speculative(&[0]).unwrap();
+
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 0)).copied(),
+            Some(1.0),
+            "resolve() must earn heat; a later resolve_speculative() of the \
+             same expert must not raise it"
+        );
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            None,
+            "an expert touched only by resolve_speculative() must record no heat"
+        );
+    }
 }

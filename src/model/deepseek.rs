@@ -737,7 +737,10 @@ fn forward_deepseek_layer(
     carried_selection: &mut Option<Vec<u32>>,
     // Phase 7: `true` only for the MTP draft block's forward, so a streamed
     // MoE fetch warms the cache without accumulating routing heat. The main
-    // stack always passes `false`.
+    // stack always passes `false`. (This is the 11th positional arg, under the
+    // pre-existing `#[allow(clippy::too_many_arguments)]`; if this list grows
+    // again, fold `dsa`/`carried_selection`/`speculative` into a
+    // `LayerForwardOpts` struct rather than adding a 12th param.)
     speculative: bool,
 ) -> ModelResult<()> {
     // Captured before `dsa` is consumed below: distinguishes a `Shared`
