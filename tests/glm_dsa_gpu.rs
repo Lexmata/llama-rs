@@ -3582,6 +3582,7 @@ const GLM52_MTP_MAX_TOKENS: usize = 32;
 fn build_real_streamed_gpu(
     max_seq: usize,
     budget_bytes: u64,
+    learning: bool,
 ) -> (
     llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference,
     std::sync::Arc<llama_rs::model::streaming::ExpertStore>,
@@ -3598,6 +3599,11 @@ fn build_real_streamed_gpu(
         enabled: true,
         cache: CacheMode::Lru,
         budget_bytes: Some(budget_bytes),
+        // `repin: 1` activates the learning cache (heat recording) without a
+        // usage-file path; the phase-7 heat test needs heat to actually be
+        // recorded for a committed fetch so it can prove a speculative one is
+        // NOT. Off (0) for the timing tests, which don't touch heat.
+        repin: usize::from(learning),
         ..Default::default()
     });
     let store = loader
@@ -3786,7 +3792,7 @@ fn glm52_real_gpu_batched_prefill_beats_the_token_loop() {
     // timed arms once the warm-up below has faulted it in — residency here
     // comes from the warm-up, not from an oversized budget.
     let available = llama_rs::model::streaming::available_ram_bytes();
-    let (mut gpu, _store, vocab) = build_real_streamed_gpu(PROMPT_LEN + 8, available / 4);
+    let (mut gpu, _store, vocab) = build_real_streamed_gpu(PROMPT_LEN + 8, available / 4, false);
     // Valid ids, non-constant so successive positions differ (a constant id
     // would let a degenerate cache path look artificially cheap). Kept well
     // inside vocab.
@@ -3831,6 +3837,73 @@ fn glm52_real_gpu_batched_prefill_beats_the_token_loop() {
          of Tasks 1-6",
         batched.as_secs_f64() * 1e3,
         looped.as_secs_f64() * 1e3,
+    );
+}
+
+/// Phase 7 (CAI-44) on the real weights: an MTP DRAFT's streamed expert
+/// fetches must NOT accumulate routing heat, while a COMMITTED forward does.
+/// A draft is speculative — a rejected draft's experts were only proposed —
+/// so counting them would bias the persisted usage profile (and auto-pinning)
+/// toward experts the main model never committed to.
+///
+/// Self-validating on one load: the committed `forward_batch` step is what
+/// proves heat recording is actually live here (`repin: 1` activates it), so
+/// the draft's zero-delta can't pass vacuously — if learning were off, the
+/// committed step's delta would be zero too and the test fails its own
+/// precondition.
+///
+/// Sequence on one streamed, learning-active load:
+///   prefill → snapshot h0
+///   draft(hidden, tok)      (speculative) → snapshot h1; assert h1 == h0
+///   forward_batch(&[tok])   (committed)   → snapshot h2; assert h2 total > h1
+#[test]
+#[ignore = "one streamed GPU load of the real 747 GB checkpoint; run on a CUDA host with the full checkpoint present"]
+fn glm52_real_gpu_mtp_draft_does_not_pollute_routing_heat() {
+    use llama_rs::model::speculative::SpeculativeBackend;
+
+    let Some(_p) = glm52_gguf_path() else { return };
+    let _guard = GLM52_GPU_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+
+    let available = llama_rs::model::streaming::available_ram_bytes();
+    // learning = true so committed fetches record heat (the whole point).
+    let (mut gpu, store, vocab) = build_real_streamed_gpu(64, available / 4, true);
+
+    // Total routing heat across all (layer, expert) entries — a scalar the
+    // draft must not move and the committed step must.
+    let total_heat = |s: &std::sync::Arc<llama_rs::model::streaming::ExpertStore>| -> f32 {
+        s.heat_snapshot().iter().map(|(_, h)| *h).sum()
+    };
+
+    // A short synthetic prompt of valid ids (the driver has no tokenizer;
+    // prefill only advances KV/routes experts, so the ids' meaning is
+    // irrelevant — see the prefill A/B test for the same rationale).
+    let prompt: Vec<u32> = (0..8u32).map(|i| (i * 7 + 13) % (vocab as u32)).collect();
+    let (_pl, prompt_hidden) = gpu.prefill(&prompt).expect("prefill must succeed");
+    let h0 = total_heat(&store);
+
+    // A speculative draft: fetches (warms the cache) but must NOT record heat.
+    let draft_tok: u32 = 5 % vocab as u32;
+    gpu.draft(&prompt_hidden, draft_tok)
+        .expect("draft must succeed");
+    let h1 = total_heat(&store);
+    assert_eq!(
+        h1, h0,
+        "an MTP draft's streamed expert fetches must not change routing heat \
+         (h0={h0}, h1={h1}); phase 7 regressed and speculative fetches are \
+         polluting the learned usage profile"
+    );
+
+    // A committed step over the same token: this DOES record heat, proving
+    // the store's learning cache is live so the draft's zero-delta above is
+    // a real result, not a vacuous one from heat recording being off.
+    gpu.forward_batch(&[draft_tok])
+        .expect("committed forward_batch must succeed");
+    let h2 = total_heat(&store);
+    assert!(
+        h2 > h1,
+        "a COMMITTED forward must record routing heat (h1={h1}, h2={h2}); if it \
+         doesn't, learning is inactive and the draft assertion above proved \
+         nothing"
     );
 }
 

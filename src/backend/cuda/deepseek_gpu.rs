@@ -439,6 +439,14 @@ pub struct DeepSeekGpuInference {
     max_seq: usize,
     pos: usize,
 
+    /// True only for the duration of a `draft_head_step`'s draft-block
+    /// `run_layer` (phase 7: MTP-aware heat exclusion). When set, the MoE
+    /// streaming fetch uses `ExpertStore::get_many_speculative` so a
+    /// speculative draft's experts warm the cache but do NOT accumulate
+    /// routing heat — a rejected draft must not pollute the persisted usage
+    /// profile with experts the main model never committed to.
+    drafting: bool,
+
     // Per-layer KV caches: K [heads, max_seq, qk_head], V [heads, max_seq, v_head].
     k_caches: Vec<CudaSlice<f32>>,
     v_caches: Vec<CudaSlice<f32>>,
@@ -972,6 +980,7 @@ impl DeepSeekGpuInference {
             upload_ring,
             max_seq,
             pos: 0,
+            drafting: false,
             k_caches,
             v_caches,
             inv_freq,
@@ -1478,7 +1487,13 @@ impl DeepSeekGpuInference {
         // `run_layer` derives its row count from this slice's length, so a
         // draft is a one-row pass.
         let mut carried_selection = [None; 1];
-        self.run_layer(layer_idx, dims, position, &mut carried_selection)?;
+        // Phase 7: mark this run_layer as speculative so its MoE expert fetch
+        // warms the cache without accumulating routing heat. Restored before
+        // the `?` so an error can't leave the engine stuck in drafting mode.
+        self.drafting = true;
+        let draft_layer = self.run_layer(layer_idx, dims, position, &mut carried_selection);
+        self.drafting = false;
+        draft_layer?;
 
         let names = self
             .mtp
@@ -1995,6 +2010,11 @@ impl DeepSeekGpuInference {
             };
 
             if let Some(store) = self.expert_store.clone() {
+                // Phase 7: a draft-block fetch (set by `draft_head_step`)
+                // warms the cache without earning routing heat. Captured as a
+                // local `Copy` bool up front so the mutable `self` borrows in
+                // the loop below don't conflict with reading the flag.
+                let speculative = self.drafting;
                 // Streamed path (spec §3): source each selected expert's
                 // bytes from the RAM store (NVMe → page cache → RAM),
                 // upload-on-miss into the VRAM cache, resolve swiglu from
@@ -2049,9 +2069,12 @@ impl DeepSeekGpuInference {
                 // because externally-referenced victims cannot be reclaimed
                 // (`store.rs`'s `chunk_union_by_budget` comment).
                 for chunk in store.chunk_union_by_budget(layer_idx, &union) {
-                    let cached = store.get_many(layer_idx, &chunk).map_err(|e| {
-                        BackendError::OperationFailed(format!("stream get_many: {e}"))
-                    })?;
+                    let cached = if speculative {
+                        store.get_many_speculative(layer_idx, &chunk)
+                    } else {
+                        store.get_many(layer_idx, &chunk)
+                    }
+                    .map_err(|e| BackendError::OperationFailed(format!("stream get_many: {e}")))?;
                     for (&e, c) in chunk.iter().zip(cached.iter()) {
                         let key = (layer_idx, e);
                         let handle = {

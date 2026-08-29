@@ -485,15 +485,39 @@ impl ExpertBank {
         &self,
         ids: &[usize],
     ) -> Result<ResolvedExperts<'_>, crate::backend::BackendError> {
+        self.resolve_inner(ids, false)
+    }
+
+    /// Like [`Self::resolve`], but a streamed fetch does NOT accumulate
+    /// routing heat (phase 7: MTP-aware heat exclusion). Used by the MTP
+    /// draft block, whose speculative expert accesses must warm the cache
+    /// without polluting the persisted usage profile. No effect on the
+    /// resident bank.
+    pub fn resolve_speculative(
+        &self,
+        ids: &[usize],
+    ) -> Result<ResolvedExperts<'_>, crate::backend::BackendError> {
+        self.resolve_inner(ids, true)
+    }
+
+    fn resolve_inner(
+        &self,
+        ids: &[usize],
+        speculative: bool,
+    ) -> Result<ResolvedExperts<'_>, crate::backend::BackendError> {
         match self {
             Self::Resident(v) => Ok(ResolvedExperts::Resident(v)),
             Self::Streamed {
                 store, layer_idx, ..
-            } => Ok(ResolvedExperts::Streamed(
-                store
-                    .get_many(*layer_idx, ids)
-                    .map_err(crate::backend::BackendError::Streaming)?,
-            )),
+            } => {
+                let fetched = if speculative {
+                    store.get_many_speculative(*layer_idx, ids)
+                } else {
+                    store.get_many(*layer_idx, ids)
+                }
+                .map_err(crate::backend::BackendError::Streaming)?;
+                Ok(ResolvedExperts::Streamed(fetched))
+            }
         }
     }
 }
