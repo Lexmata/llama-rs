@@ -140,17 +140,17 @@ impl DeepSeekMoeLayer {
     ///
     /// `x` is `[hidden_dim]`. Returns `[hidden_dim]`.
     pub fn forward(&self, x: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
-        self.forward_maybe_speculative(x, backend, false)
+        self.forward_inner(x, backend, false)
     }
 
     /// Like [`Self::forward`], but a streamed expert fetch does NOT accumulate
     /// routing heat (phase 7: MTP-aware heat exclusion). Used by the MTP draft
     /// block via `forward_deepseek_layer`.
     pub fn forward_speculative(&self, x: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
-        self.forward_maybe_speculative(x, backend, true)
+        self.forward_inner(x, backend, true)
     }
 
-    fn forward_maybe_speculative(
+    fn forward_inner(
         &self,
         x: &Tensor,
         backend: &dyn Backend,
@@ -164,7 +164,7 @@ impl DeepSeekMoeLayer {
             )));
         }
         let (topk_idx, topk_weight) = self.select_experts(x.as_f32()?)?;
-        self.forward_selected_maybe_speculative(x, &topk_idx, &topk_weight, backend, speculative)
+        self.forward_selected_inner(x, &topk_idx, &topk_weight, backend, speculative)
     }
 
     /// Routing decision only (steps 1–6 of the reference flow): returns the
@@ -277,13 +277,13 @@ impl DeepSeekMoeLayer {
         topk_weight: &[f32],
         backend: &dyn Backend,
     ) -> ModelResult<Tensor> {
-        self.forward_selected_maybe_speculative(x, topk_idx, topk_weight, backend, false)
+        self.forward_selected_inner(x, topk_idx, topk_weight, backend, false)
     }
 
     /// `forward_selected` with a `speculative` flag: when `true`, a streamed
     /// expert fetch warms the cache without accumulating routing heat (phase
     /// 7). `false` is the ordinary committed path (unchanged behavior).
-    fn forward_selected_maybe_speculative(
+    fn forward_selected_inner(
         &self,
         x: &Tensor,
         topk_idx: &[usize],
