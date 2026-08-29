@@ -140,6 +140,22 @@ impl DeepSeekMoeLayer {
     ///
     /// `x` is `[hidden_dim]`. Returns `[hidden_dim]`.
     pub fn forward(&self, x: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
+        self.forward_maybe_speculative(x, backend, false)
+    }
+
+    /// Like [`Self::forward`], but a streamed expert fetch does NOT accumulate
+    /// routing heat (phase 7: MTP-aware heat exclusion). Used by the MTP draft
+    /// block via `forward_deepseek_layer`.
+    pub fn forward_speculative(&self, x: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
+        self.forward_maybe_speculative(x, backend, true)
+    }
+
+    fn forward_maybe_speculative(
+        &self,
+        x: &Tensor,
+        backend: &dyn Backend,
+        speculative: bool,
+    ) -> ModelResult<Tensor> {
         if x.shape() != [self.hidden_dim] {
             return Err(ModelError::ConfigError(format!(
                 "DeepSeekMoeLayer expects [hidden_dim={}] input, got shape {:?}",
@@ -148,7 +164,7 @@ impl DeepSeekMoeLayer {
             )));
         }
         let (topk_idx, topk_weight) = self.select_experts(x.as_f32()?)?;
-        self.forward_selected(x, &topk_idx, &topk_weight, backend)
+        self.forward_selected_maybe_speculative(x, &topk_idx, &topk_weight, backend, speculative)
     }
 
     /// Routing decision only (steps 1–6 of the reference flow): returns the
@@ -261,6 +277,20 @@ impl DeepSeekMoeLayer {
         topk_weight: &[f32],
         backend: &dyn Backend,
     ) -> ModelResult<Tensor> {
+        self.forward_selected_maybe_speculative(x, topk_idx, topk_weight, backend, false)
+    }
+
+    /// `forward_selected` with a `speculative` flag: when `true`, a streamed
+    /// expert fetch warms the cache without accumulating routing heat (phase
+    /// 7). `false` is the ordinary committed path (unchanged behavior).
+    fn forward_selected_maybe_speculative(
+        &self,
+        x: &Tensor,
+        topk_idx: &[usize],
+        topk_weight: &[f32],
+        backend: &dyn Backend,
+        speculative: bool,
+    ) -> ModelResult<Tensor> {
         // -----------------------------------------------------------------
         // 7. Run picked experts and weighted-sum into the output.
         //
@@ -269,10 +299,12 @@ impl DeepSeekMoeLayer {
         // (spec Task 9). `fetched` keeps the streamed Arcs alive across the
         // loop below.
         // -----------------------------------------------------------------
-        let resolved = self
-            .routed_experts
-            .resolve(topk_idx)
-            .map_err(ModelError::Backend)?;
+        let resolved = if speculative {
+            self.routed_experts.resolve_speculative(topk_idx)
+        } else {
+            self.routed_experts.resolve(topk_idx)
+        }
+        .map_err(ModelError::Backend)?;
 
         let mut output_data = vec![0.0_f32; self.hidden_dim];
         for (position, (&id, &weight)) in topk_idx.iter().zip(topk_weight.iter()).enumerate() {

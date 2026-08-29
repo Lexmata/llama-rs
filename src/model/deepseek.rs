@@ -354,6 +354,9 @@ impl MtpHead {
             norm_eps,
             dsa,
             &mut carried_selection,
+            // Phase 7: this is the MTP draft block — its streamed experts must
+            // warm the cache without accumulating routing heat.
+            true,
         )?;
 
         let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -676,6 +679,8 @@ impl DeepSeekModel {
             self.config.norm_eps,
             dsa,
             carried_selection,
+            // Main stack: committed routing, records heat as usual.
+            false,
         )
     }
 }
@@ -730,6 +735,10 @@ fn forward_deepseek_layer(
     norm_eps: f32,
     dsa: DsaLayerArgs<'_>,
     carried_selection: &mut Option<Vec<u32>>,
+    // Phase 7: `true` only for the MTP draft block's forward, so a streamed
+    // MoE fetch warms the cache without accumulating routing heat. The main
+    // stack always passes `false`.
+    speculative: bool,
 ) -> ModelResult<()> {
     // Captured before `dsa` is consumed below: distinguishes a `Shared`
     // layer (no indexer args) from a `Full` one for the reuse counter.
@@ -853,7 +862,13 @@ fn forward_deepseek_layer(
                     .map_err(ModelError::Backend)?;
                 out
             }
-            DeepSeekFfn::Moe(moe) => moe.forward(&h_norm2, backend)?,
+            DeepSeekFfn::Moe(moe) => {
+                if speculative {
+                    moe.forward_speculative(&h_norm2, backend)?
+                } else {
+                    moe.forward(&h_norm2, backend)?
+                }
+            }
         };
 
         {

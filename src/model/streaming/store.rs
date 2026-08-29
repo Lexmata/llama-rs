@@ -553,6 +553,23 @@ impl ExpertStore {
         self.inner.get_many(layer_idx, expert_ids)
     }
 
+    /// Like [`Self::get_many`], but the accesses do NOT accumulate routing
+    /// heat (phase 7: MTP-aware heat exclusion). For SPECULATIVE fetches — the
+    /// MTP draft block's experts — which are only ever proposed, never
+    /// committed: counting a rejected draft's experts would bias the persisted
+    /// usage profile (and thus auto-pinning/repin) toward experts the main
+    /// model rejected. The fetch is otherwise identical — same cache hit/miss
+    /// accounting, same warming of the LRU tier — so a draft still populates
+    /// the cache for the committed pass that follows; only the heat write is
+    /// suppressed.
+    pub fn get_many_speculative(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.inner.get_many_speculative(layer_idx, expert_ids)
+    }
+
     /// Partition `ids` (the routed union for `layer_idx`) into groups whose
     /// combined on-disk expert bytes each fit within the streaming budget's
     /// CURRENT LRU headroom — `budget_bytes - pinned_bytes`, not `budget_bytes`
@@ -1325,6 +1342,28 @@ impl ExpertStoreInner {
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.get_many_inner(layer_idx, expert_ids, true)
+    }
+
+    /// Speculative (MTP-draft) fetch: identical to [`Self::get_many`] but does
+    /// not accumulate routing heat (phase 7). See the wrapper
+    /// [`ExpertStore::get_many_speculative`] for the rationale.
+    pub fn get_many_speculative(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.get_many_inner(layer_idx, expert_ids, false)
+    }
+
+    /// `record_heat` is `false` for speculative (MTP-draft) fetches, which
+    /// warm the cache but must not enter the learned usage profile (phase 7).
+    fn get_many_inner(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+        record_heat: bool,
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
         let specs = {
             let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
             layers
@@ -1357,7 +1396,7 @@ impl ExpertStoreInner {
                 if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
                     cache.stats.hits += 1;
                     cache.stats.pin_hits += 1;
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     out.push(pinned);
@@ -1373,7 +1412,7 @@ impl ExpertStoreInner {
                     .len
                     .saturating_add(spec.up.len)
                     .saturating_add(spec.down.len) as u64;
-                if self.learning_active {
+                if self.learning_active && record_heat {
                     *cache.heats.entry(key).or_insert(0.0) += 1.0;
                 }
                 out.push(view);
@@ -1381,16 +1420,18 @@ impl ExpertStoreInner {
             return Ok(out);
         }
 
-        self.get_many_lru(layer_idx, &specs, expert_ids)
+        self.get_many_lru(layer_idx, &specs, expert_ids, record_heat)
     }
 
     /// LRU cache path (1b): owned-buffer entries, budget-accounted, with
-    /// bounded-parallel miss fetching (spec §1).
+    /// bounded-parallel miss fetching (spec §1). `record_heat` is `false` for
+    /// speculative (MTP-draft) fetches (phase 7).
     fn get_many_lru(
         &self,
         layer_idx: usize,
         specs: &[ExpertSpec],
         expert_ids: &[usize],
+        record_heat: bool,
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
         // Look up what's already resident; collect misses (dedup'd for the
         // fetch, but results are assembled in full request order below,
@@ -1414,7 +1455,7 @@ impl ExpertStoreInner {
                     // live in `entries` — never touches LRU recency.
                     cache.stats.hits += 1;
                     cache.stats.pin_hits += 1;
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     results[i] = Some(pinned);
@@ -1427,7 +1468,7 @@ impl ExpertStoreInner {
                         cache.stats.prefetch_hits += 1;
                     }
                     cache.touch(key);
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     results[i] = Some(entry);
@@ -1494,7 +1535,7 @@ impl ExpertStoreInner {
                     // count as a pinned hit rather than an LRU insert.
                     cache.stats.hits += 1;
                     cache.stats.pin_hits += 1;
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     for (i, &e) in expert_ids.iter().enumerate() {
@@ -1515,7 +1556,7 @@ impl ExpertStoreInner {
                         cache.stats.prefetch_hits += 1;
                     }
                     cache.touch(key);
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     for (i, &e) in expert_ids.iter().enumerate() {
@@ -1539,7 +1580,7 @@ impl ExpertStoreInner {
                         .saturating_add(specs[e].down.len);
                     cache.stats.bytes_read += disk_bytes as u64;
                     cache.stats.resident_bytes += entry.bytes as u64;
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     cache.clock += 1;
@@ -2597,6 +2638,62 @@ mod tests {
         store.decay_heats();
         let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
         assert!((heats[&(0, 0)] - 1.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speculative_fetch_does_not_record_heat(/* phase 7: MTP-aware exclusion */) {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // Activate learning (repin > 0) so heat recording is on the
+                // hot path — otherwise both variants trivially skip it and
+                // the test proves nothing.
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // A committed fetch bumps heat (the phase-3 contract, unchanged).
+        store.get_many(0, &[0]).unwrap();
+        // A speculative (MTP draft) fetch must NOT bump heat: a rejected
+        // draft's experts were only proposed, never committed, so counting
+        // them would bias the persisted usage profile toward experts the
+        // main model rejected. It still FETCHES (warms the cache) — only the
+        // heat write is suppressed.
+        store.get_many_speculative(0, &[1]).unwrap();
+        // And a speculative RE-fetch of a committed expert must leave that
+        // expert's already-earned heat untouched, not add to it.
+        store.get_many_speculative(0, &[0]).unwrap();
+
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 0)).copied(),
+            Some(1.0),
+            "committed access earns heat 1.0; the later speculative re-fetch \
+             of the same expert must not raise it to 2.0"
+        );
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            None,
+            "an expert touched ONLY by a speculative fetch must have no heat \
+             entry at all — it never entered the learned usage profile"
+        );
+
+        // The speculative fetches still warmed the cache: expert 1 is now
+        // resident, so a subsequent committed fetch of it is a hit that DOES
+        // earn heat (drafting warms; committing learns).
+        store.get_many(0, &[1]).unwrap();
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            Some(1.0),
+            "a committed fetch after a speculative warm-up must earn heat"
+        );
     }
 
     #[test]
