@@ -3556,6 +3556,285 @@ fn glm52_real_cpu_gpu_sparse_selection_agree() {
 }
 
 // ============================================================================
+// Task 8 (phase 6d): real-model capstone. The whole batched-forward + GPU-MTP
+// branch exists to earn two claims on the real 747 GB GLM-5.2 Q8_0 weights:
+// greedy MTP is a pure speedup (token-identical to plain decode), and batched
+// prefill is not slower than the per-token loop it replaced. Both are gated on
+// the full checkpoint being present (`glm52_gguf_path`) and serialized by the
+// `GLM52_GPU_HEAVY` mutex, like every other real-model test in this file.
+// ============================================================================
+
+/// The MTP-vs-plain comparison horizon. `max_tokens = 32` (not the existing
+/// section's `GLM52_MAX_TOKENS = 6`): six tokens is too few for an acceptance
+/// rate to mean anything, and the acceptance number is half the point of this
+/// test. A separate constant so the phase-6c tests that depend on
+/// `GLM52_MAX_TOKENS = 6` are untouched.
+const GLM52_MTP_MAX_TOKENS: usize = 32;
+
+/// Builds the streamed fused-GPU driver for the real checkpoint directly —
+/// the same wiring `run_real_glm52_gpu` gets from `Engine::load`, but exposing
+/// the concrete `DeepSeekGpuInference` so the prefill A/B below can call
+/// `prefill_tokens` and `prefill_token` on it (neither is reachable through
+/// `Engine`). `max_seq` sizes the KV cache for the caller's prompt plus
+/// headroom; `budget_bytes` is the streaming expert-cache RAM budget the
+/// caller picks (see the unified-memory note in `run_real_glm52_gpu` for why
+/// it must stay a modest fraction of available RAM).
+fn build_real_streamed_gpu(
+    max_seq: usize,
+    budget_bytes: u64,
+) -> (
+    llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference,
+    std::sync::Arc<llama_rs::model::streaming::ExpertStore>,
+    usize,
+) {
+    use llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference;
+    use llama_rs::model::ModelSource;
+    use llama_rs::model::streaming::{CacheMode, StreamingConfig};
+
+    let path = glm52_gguf_path().expect("caller must check glm52_gguf_path() first");
+    let mut loader = llama_rs::model::ModelLoader::load(std::path::Path::new(&path))
+        .expect("real GLM-5.2 Q8_0 must load");
+    loader.set_streaming(StreamingConfig {
+        enabled: true,
+        cache: CacheMode::Lru,
+        budget_bytes: Some(budget_bytes),
+        ..Default::default()
+    });
+    let store = loader
+        .expert_store()
+        .expect("set_streaming(enabled) always constructs a store");
+    let model = llama_rs::model::build_glm_model(&loader).expect("real GLM-5.2 model must build");
+    let vocab = model.config().vocab_size;
+    let gpu =
+        DeepSeekGpuInference::from_model(model, max_seq, Some(std::sync::Arc::clone(&store)), None)
+            .expect("fused GPU path must build from the real streamed checkpoint");
+    (gpu, store, vocab)
+}
+
+/// Greedy plain decode of the same tokens through the same engine-wired model,
+/// mirroring `Engine::generate`'s plain branch (prefill via the model's own
+/// forward, then one `forward` per sampled token, the sampler seeing every
+/// committed token). Returns the emitted ids so they can be compared against
+/// the MTP run token-for-token.
+fn real_glm52_plain_decode(
+    engine: &llama_rs::Engine,
+    tokens: &[u32],
+    max_tokens: usize,
+) -> Vec<u32> {
+    let eos = engine.tokenizer().special_tokens.eos_token_id;
+    let mut sampler = gpu_mtp_sampler(engine.model_config().vocab_size);
+    let mut ctx = engine.create_inference_context();
+
+    let mut all = tokens.to_vec();
+    let logits = engine
+        .model()
+        .forward(tokens, &mut ctx)
+        .expect("real GLM-5.2 prompt forward must succeed");
+    let mut next = sampler.sample(&logits, &all);
+
+    let mut generated = Vec::new();
+    while generated.len() < max_tokens {
+        generated.push(next);
+        all.push(next);
+        if next == eos {
+            break;
+        }
+        let logits = engine
+            .model()
+            .forward(&[next], &mut ctx)
+            .expect("real GLM-5.2 decode step must succeed");
+        next = sampler.sample(&logits, &all);
+    }
+    generated
+}
+
+/// THE capstone assertion (spec oracle 7): on the real GLM-5.2 weights, greedy
+/// MTP produces exactly the tokens plain greedy decode does. MTP is a pure
+/// speedup — every emitted token is the main model's own sample; the draft
+/// only ever proposes — so any divergence on the real checkpoint is a bug,
+/// not a quality trade-off. This is the assertion the whole branch exists to
+/// earn, and the tiny fixture (with its dominant `output.weight` column)
+/// cannot: only the real weights exercise a genuine draft distribution.
+///
+/// Two streamed loads: one for the plain reference, one for MTP. They cannot
+/// share a load — the MTP path resets and advances the GPU engine's position,
+/// so a plain decode after it would attend over MTP's leftover KV.
+///
+/// Records `MtpStats` (drafted / accepted / acceptance rate / draft_time /
+/// verify_time) via eprintln for the report; the acceptance rate is NOT
+/// asserted — a low rate is a valid measured outcome, not a failure, and
+/// whether MTP is a net win on this hardware is reported in the commit body.
+#[test]
+#[ignore = "two streamed GPU loads of the real 747 GB checkpoint; run on a CUDA host with the full checkpoint present"]
+fn glm52_real_gpu_mtp_matches_plain_decode() {
+    let Some(_p) = glm52_gguf_path() else { return };
+    let _guard = GLM52_GPU_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+
+    use llama_rs::model::streaming::{CacheMode, StreamingConfig};
+    let path = glm52_gguf_path().expect("checked above");
+    let available = llama_rs::model::streaming::available_ram_bytes();
+    let engine_cfg = || llama_rs::EngineConfig {
+        model_path: path.clone(),
+        temperature: 0.0,
+        max_tokens: GLM52_MTP_MAX_TOKENS,
+        max_context_len: Some(256),
+        use_gpu: true,
+        use_mtp: true,
+        dsa_enabled: true,
+        dsa_top_k: None,
+        streaming: Some(StreamingConfig {
+            enabled: true,
+            cache: CacheMode::Lru,
+            budget_bytes: Some(available / 4),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // Load 1: plain greedy reference.
+    let plain_engine =
+        llama_rs::Engine::load(engine_cfg()).expect("real GLM-5.2 must load for plain decode");
+    let formatted = plain_engine.chat_template().wrap_prompt(GLM52_PROMPT);
+    let tokens = plain_engine
+        .tokenizer()
+        .encode(&formatted, plain_engine.add_bos())
+        .expect("prompt must tokenize");
+    let plain = real_glm52_plain_decode(&plain_engine, &tokens, GLM52_MTP_MAX_TOKENS);
+    assert!(!plain.is_empty(), "plain decode produced no tokens");
+    drop(plain_engine);
+
+    // Load 2: MTP through the production hook (`Model::mtp_generate` ->
+    // `as_speculative` -> `speculative::mtp_generate`), same tokens, same
+    // greedy sampler, same EOS.
+    let mtp_engine =
+        llama_rs::Engine::load(engine_cfg()).expect("real GLM-5.2 must load for MTP decode");
+    let eos = mtp_engine.tokenizer().special_tokens.eos_token_id;
+    let mut sampler = gpu_mtp_sampler(mtp_engine.model_config().vocab_size);
+    let mut ctx = mtp_engine.create_inference_context();
+    let (mtp_tokens, stats) = mtp_engine
+        .model()
+        .mtp_generate(&tokens, &mut ctx, GLM52_MTP_MAX_TOKENS, eos, &mut sampler)
+        .expect("--mtp --gpu on a GLM-5.2 checkpoint with an MTP head must run MTP, not fall back")
+        .expect("MTP decode on the real checkpoint must succeed");
+
+    let acceptance = 100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32;
+    eprintln!(
+        "[glm52-real-mtp] tokens={} drafted={} accepted={} ({acceptance:.1}% acceptance) \
+         draft_time={:.1}ms verify_time={:.1}ms",
+        mtp_tokens.len(),
+        stats.drafted,
+        stats.accepted,
+        stats.draft_time.as_secs_f64() * 1e3,
+        stats.verify_time.as_secs_f64() * 1e3,
+    );
+
+    assert_eq!(
+        mtp_tokens, plain,
+        "greedy MTP on the real GLM-5.2 weights must be token-identical to plain \
+         decode: MTP only ever proposes, the main model's sample is always what \
+         is emitted, so a divergence is a bug in the draft/verify/rollback path, \
+         not a sampling difference"
+    );
+}
+
+/// Prefill A/B on the real checkpoint: the batched `prefill_tokens` (Task 6's
+/// device path, `ceil(N / MAX_BATCH_ROWS)` `process_tokens` calls) against the
+/// per-token `prefill_token` loop it replaced, on ONE load. Both trait methods
+/// still exist, so this needs no revert build and no second 747 GB load — the
+/// per-token loop's body IS the old wrapper's body verbatim, so timing the two
+/// on the same loaded model isolates exactly the batching.
+///
+/// Asserts only `batched <= loop` (not slower); the magnitude is reported, not
+/// asserted, because a fixed speedup threshold would be a flaky timing test on
+/// a shared box. `PROMPT_LEN = 32` so `ceil(32 / 8) = 4` batched calls vs 32
+/// sequential ones is a real ratio. (The plan suggested ~512, but the real
+/// model is 747 GB and cannot be resident on this 121 GB box — it MUST stream,
+/// and a streamed prefill re-reads routed experts from disk per position once
+/// the working set exceeds the cache budget. At 512 the working set dwarfs the
+/// budget and the loop re-reads terabytes, so the number measures NVMe
+/// bandwidth, not batching, and takes over an hour. 32 keeps the working set
+/// inside `available / 4` so the warm-up below actually makes the timed arms
+/// cache-resident, the ratio stays real, and the run is tractable.)
+///
+/// Two things keep the comparison about batching rather than disk I/O:
+/// (1) a warm-up `prefill_tokens` pass (its time discarded) before the timed
+/// arms faults this 32-token span's routed experts into the cache, and
+/// (2) the `available / 4` budget holds that (small) working set resident
+/// across both timed arms, so the loop arm re-hits the cache rather than
+/// re-reading from disk. What is left is the per-position kernel-launch and
+/// dispatch overhead the batching collapses.
+///
+/// The prompt is a synthetic run of valid token ids (each `< vocab_size`), not
+/// a tokenized sentence: `prefill_token`/`prefill_tokens` only advance KV per
+/// position and never sample, so the ids' meaning is irrelevant and this keeps
+/// the timing free of tokenizer variance.
+#[test]
+#[ignore = "one streamed GPU load of the real 747 GB checkpoint; run on a CUDA host with the full checkpoint present"]
+fn glm52_real_gpu_batched_prefill_beats_the_token_loop() {
+    use llama_rs::backend::GpuInference;
+
+    let Some(_p) = glm52_gguf_path() else { return };
+    let _guard = GLM52_GPU_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+
+    const PROMPT_LEN: usize = 32;
+    // Streaming budget = `available / 4`, the same fraction `run_real_glm52_gpu`
+    // uses and for the same reason: on this UNIFIED-memory box the RAM expert
+    // budget draws from the same physical pool as the ~21.5 GB device-resident
+    // dense core and the fused path's VRAM expert cache, so a large fraction
+    // (e.g. 3/4) OOMs. A 128-token span's routed-expert working set is far
+    // smaller than this budget, so it still stays fully resident across both
+    // timed arms once the warm-up below has faulted it in — residency here
+    // comes from the warm-up, not from an oversized budget.
+    let available = llama_rs::model::streaming::available_ram_bytes();
+    let (mut gpu, _store, vocab) = build_real_streamed_gpu(PROMPT_LEN + 8, available / 4);
+    // Valid ids, non-constant so successive positions differ (a constant id
+    // would let a degenerate cache path look artificially cheap). Kept well
+    // inside vocab.
+    let prompt: Vec<u32> = (0..PROMPT_LEN as u32)
+        .map(|i| (i * 7 + 13) % (vocab as u32))
+        .collect();
+
+    // Warm-up: fault every expert this span routes to into the cache, so the
+    // two timed arms below measure batching, not first-touch disk reads. Its
+    // own time is discarded.
+    gpu.prefill_tokens(&prompt)
+        .expect("warm-up prefill of the real checkpoint must succeed");
+    gpu.reset();
+
+    // Batched arm: Task 6's `prefill_tokens`.
+    let batched_start = std::time::Instant::now();
+    gpu.prefill_tokens(&prompt)
+        .expect("batched prefill of the real checkpoint must succeed");
+    let batched = batched_start.elapsed();
+
+    // Same load, reset to position 0, then the per-token loop.
+    gpu.reset();
+    let loop_start = std::time::Instant::now();
+    for &t in &prompt {
+        gpu.prefill_token(t)
+            .expect("per-token prefill of the real checkpoint must succeed");
+    }
+    let looped = loop_start.elapsed();
+
+    eprintln!(
+        "[glm52-real-prefill] prompt_len={PROMPT_LEN} MAX_BATCH_ROWS=8 \
+         batched={:.1}ms loop={:.1}ms ratio={:.2}x",
+        batched.as_secs_f64() * 1e3,
+        looped.as_secs_f64() * 1e3,
+        looped.as_secs_f64() / batched.as_secs_f64().max(1e-9),
+    );
+
+    assert!(
+        batched <= looped,
+        "batched prefill ({:.1}ms) must not be slower than the per-token loop \
+         ({:.1}ms) it replaced — batching the T-row device forward is the point \
+         of Tasks 1-6",
+        batched.as_secs_f64() * 1e3,
+        looped.as_secs_f64() * 1e3,
+    );
+}
+
+// ============================================================================
 // Task 7 (phase 6d): MTP speculative decoding on the fused GPU path.
 //
 // The acceptance policy is NOT under test here — it lives once, in
