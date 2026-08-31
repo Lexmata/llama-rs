@@ -43,6 +43,10 @@ pub fn dtype_to_u32(dtype: DType) -> u32 {
         DType::IQ1M => 29,
         DType::TQ1_0 => 30,
         DType::TQ2_0 => 31,
+        // Appended, never inserted: these tags are the wire format, so
+        // renumbering an existing one would silently misread every tensor
+        // sent by a peer on the old numbering.
+        DType::FP8E4M3 => 32,
     }
 }
 
@@ -81,6 +85,7 @@ pub fn u32_to_dtype(val: u32) -> Result<DType, DistributedError> {
         29 => Ok(DType::IQ1M),
         30 => Ok(DType::TQ1_0),
         31 => Ok(DType::TQ2_0),
+        32 => Ok(DType::FP8E4M3),
         other => Err(DistributedError::TensorTransfer(format!(
             "unknown dtype discriminant: {}",
             other
@@ -151,6 +156,10 @@ mod tests {
             DType::IQ4XS,
             DType::IQ4NL,
             DType::IQ1S,
+            DType::IQ1M,
+            DType::TQ1_0,
+            DType::TQ2_0,
+            DType::FP8E4M3,
         ];
 
         for dt in dtypes {
@@ -158,6 +167,37 @@ mod tests {
             let decoded = u32_to_dtype(encoded).unwrap();
             assert_eq!(dt, decoded, "roundtrip failed for {:?}", dt);
         }
+    }
+
+    /// The list above is hand-maintained, so on its own it proves nothing
+    /// about a dtype nobody remembered to add -- it would pass unchanged if
+    /// a new variant were missing from both it and `u32_to_dtype`.
+    ///
+    /// Walk the tag space instead. `dtype_to_u32` is an exhaustive match, so
+    /// the compiler forces every variant to get a tag; this then forces
+    /// every one of those tags to decode back to itself, and pins the upper
+    /// bound so appending a variant without extending `u32_to_dtype` fails
+    /// here rather than at a peer.
+    #[test]
+    fn every_wire_tag_decodes_to_itself() {
+        const HIGHEST_TAG: u32 = 32; // DType::FP8E4M3
+
+        for tag in 0..=HIGHEST_TAG {
+            let dt =
+                u32_to_dtype(tag).unwrap_or_else(|e| panic!("tag {tag} has no decode arm: {e}"));
+            assert_eq!(
+                dtype_to_u32(dt),
+                tag,
+                "tag {tag} decoded to {dt:?}, which re-encodes differently"
+            );
+        }
+
+        assert!(
+            u32_to_dtype(HIGHEST_TAG + 1).is_err(),
+            "tag {} decodes, so HIGHEST_TAG is stale -- a variant was added \
+             to the wire format without updating this test",
+            HIGHEST_TAG + 1
+        );
     }
 
     #[test]

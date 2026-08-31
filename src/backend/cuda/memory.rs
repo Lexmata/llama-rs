@@ -184,6 +184,10 @@ fn quantized_bytes(numel: usize, dtype: DType) -> usize {
         DType::Q5K => (numel / 256) * 176,
         DType::Q6K => (numel / 256) * 210,
         DType::Q8K => (numel / 256) * 292,
+        // One byte per element; the block scales live in a separate
+        // companion tensor. Without this arm FP8 falls to the f32 guess
+        // below and over-reports by 4x.
+        DType::FP8E4M3 => numel,
         _ => numel * 4, // Assume f32 for unknown
     }
 }

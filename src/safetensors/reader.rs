@@ -77,11 +77,17 @@ impl SafeTensorsDtype {
             Self::BF16 => Some(crate::tensor::DType::BF16),
             Self::F16 => Some(crate::tensor::DType::F16),
             Self::F32 => Some(crate::tensor::DType::F32),
-            // FP8 stays out of the streaming layer on purpose: `TensorSpec`
-            // has no field that can carry a block-scale companion grid, and
-            // there is no `DType::FP8E4M3`. FP8 tensors are dequantized
-            // eagerly to BF16 by `safetensors::fp8` instead;
-            // `SafeTensorsLoader::set_streaming` warns when this bites.
+            // FP8 stays out of the streaming layer on purpose, and it is
+            // NOT because `DType::FP8E4M3` is missing -- that variant
+            // exists. `TensorSpec` addresses a tensor as (shard, offset,
+            // len), which is enough to slice the E4M3 element stream but
+            // not to find its `*.weight_scale_inv` companion; an element
+            // without its tile scale is unusable, so handing the streaming
+            // layer a spec here would yield silently garbage experts rather
+            // than an error. FP8 tensors are dequantized eagerly to BF16 by
+            // `safetensors::fp8` instead; `SafeTensorsLoader::set_streaming`
+            // warns when this bites. Revisit only when `TensorSpec` can
+            // carry the companion grid.
             Self::F8E4M3 => None,
             Self::F64 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::U8 | Self::Bool => {
                 None
@@ -640,6 +646,10 @@ mod tests {
         // Deliberately unstreamable: `TensorSpec` cannot carry a
         // block-scale companion grid, so FP8 must go through the eager
         // dequant path in `safetensors::fp8`.
+        // Not for want of a DType: `DType::FP8E4M3` exists. The refusal is
+        // about `TensorSpec` being unable to carry the block-scale
+        // companion, so this must stay None even though a mapping is now
+        // expressible.
         assert!(SafeTensorsDtype::F8E4M3.to_dtype().is_none());
     }
 
