@@ -245,6 +245,11 @@ fn from_st_dtype(d: crate::safetensors::SafeTensorsDtype) -> TensorDtype {
         S::I8 => TensorDtype::I8,
         S::U8 => TensorDtype::U8,
         S::Bool => TensorDtype::Bool,
+        // No first-class FP8 variant: `inspect` only reports dtypes, and
+        // the loader never carries F8_E4M3 into the tensor system (it
+        // dequantizes to BF16 at load). The wire tag is preserved verbatim
+        // so a report still names what is actually on disk.
+        S::F8E4M3 => TensorDtype::Other("F8_E4M3".into()),
     }
 }
 

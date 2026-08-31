@@ -25,6 +25,7 @@ use crate::model::streaming::{ExpertProj, ExpertStore, StreamingConfig, TensorSp
 use crate::model::{Architecture, ModelConfig, ModelError, ModelResult, ModelSource};
 use crate::tensor::Tensor;
 
+use super::fp8;
 use super::reader::{SafeTensorsDtype, bf16_to_f32, f16_to_f32};
 use super::{ShardedSafeTensors, TensorNameMapper};
 
@@ -48,6 +49,12 @@ pub struct SafeTensorsLoader {
     streaming: StreamingConfig,
     /// Expert store constructed by `set_streaming`, if streaming is enabled.
     expert_store: Option<Arc<ExpertStore>>,
+    /// `[block_rows, block_cols]` for block-scaled F8_E4M3 weights, from
+    /// `config.json`'s `quantization_config.weight_block_size` (defaulting
+    /// to `[128, 128]`). Threaded rather than hardcoded so a fixture can
+    /// exercise real multi-block indexing and partial tail tiles at
+    /// fixture scale.
+    fp8_block: [usize; 2],
 }
 
 impl SafeTensorsLoader {
@@ -72,6 +79,37 @@ impl SafeTensorsLoader {
             ModelError::ConfigError(format!("Failed to read {}: {e}", config_path.display()))
         })?;
         let hf_config = HfConfig::from_json(&config_str)?;
+
+        // 3b. Refuse an unsupported quantization scheme up front. Without
+        // this, a legitimate GLM-4.5-FP8 / GLM-4.6-FP8 checkpoint
+        // (llm-compressor / compressed-tensors, channel-wise `weight_scale`
+        // companions of shape [out, 1]) fails as a confusing per-tensor
+        // scale-grid shape mismatch tens of gigabytes into the load. The
+        // per-tensor `{name}_scale` probe in `fp8::load_fp8_tensor` stays
+        // as the backstop for a config that lies about itself.
+        let fp8_block = match hf_config.quantization_config.as_ref() {
+            Some(quant) => {
+                if let Some(method) = quant.quant_method.as_deref()
+                    && method != "fp8"
+                {
+                    return Err(ModelError::ConfigError(format!(
+                        "config.json declares quantization_config.quant_method=\"{method}\", \
+                         which is not supported; only DeepSeek-style block-scaled FP8 \
+                         (quant_method \"fp8\", fmt \"e4m3\", `*.weight_scale_inv` \
+                         companions) is implemented"
+                    )));
+                }
+                if let Some(fmt) = quant.fmt.as_deref()
+                    && fmt != "e4m3"
+                {
+                    return Err(ModelError::ConfigError(format!(
+                        "quantization_config.fmt=\"{fmt}\" is not supported (expected \"e4m3\")"
+                    )));
+                }
+                quant.weight_block()?
+            }
+            None => fp8::FP8_DEFAULT_BLOCK,
+        };
 
         // 4. Detect architecture from model_type
         let architecture = hf_config.architecture();
@@ -104,6 +142,7 @@ impl SafeTensorsLoader {
             architecture,
             streaming: StreamingConfig::default(),
             expert_store: None,
+            fp8_block,
         })
     }
 
@@ -112,6 +151,13 @@ impl SafeTensorsLoader {
     /// `Arc<ExpertStore>` over the already-retained `Arc<ShardedSafeTensors>`
     /// (no re-open, no extra mmap). Must be called before `build_model`.
     pub fn set_streaming(&mut self, config: StreamingConfig) {
+        if config.enabled && self.files.contains_dtype(SafeTensorsDtype::F8E4M3) {
+            tracing::warn!(
+                "checkpoint contains F8_E4M3 tensors; expert-weight streaming is \
+                 unavailable for FP8 (block-scale companions cannot be expressed by \
+                 TensorSpec) — these tensors are dequantized eagerly to BF16 instead"
+            );
+        }
         if config.enabled {
             let source = Arc::new(WeightSource::SafeTensors(Arc::clone(&self.files)));
             self.expert_store = Some(Arc::new(ExpertStore::new(source, config.clone())));
@@ -225,6 +271,24 @@ impl ModelSource for SafeTensorsLoader {
             .files
             .tensor_data(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
+
+        // Block-scaled FP8: dequantize to BF16 here, before anything
+        // touches `info.shape`. The grid must be built from the STORED
+        // PyTorch [out, in] header shape; the [in, out] swap below is
+        // metadata-only and applying it to the scale grid would transpose
+        // the grid and silently corrupt every weight. FP8 tensors are 2-D
+        // projections in every checkpoint inspected (embeddings and all
+        // layernorms stay BF16 even inside FP8 shards), so this
+        // deliberately bypasses the Gemma norm offset — which is a no-op
+        // anyway, see `needs_gemma_norm_offset`.
+        if info.dtype == SafeTensorsDtype::F8E4M3 {
+            let bf16 = fp8::load_fp8_tensor(&self.files, hf_name, info, data, self.fp8_block)
+                .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+            let shape = vec![info.shape[1], info.shape[0]];
+            let mut tensor = Tensor::new(bf16, shape, crate::tensor::DType::BF16)?;
+            tensor.set_name(name);
+            return Ok(tensor);
+        }
 
         // Keep 2D half-precision weights native: every matmul consumer
         // (Linear, MoeExpert) routes non-F32 dtypes through the
@@ -388,9 +452,16 @@ impl SafeTensorsLoader {
         let expert_size = out_dim * in_dim;
         let first_dtype = first_info.dtype;
 
-        // Raw bytes, expert-major; dtype preserved (see below).
+        // Raw bytes, expert-major; dtype preserved (see below). FP8
+        // experts are dequantized per expert to BF16 (2 bytes/element), so
+        // the capacity hint uses the OUTPUT element size.
+        let out_element_size = if first_dtype == SafeTensorsDtype::F8E4M3 {
+            2
+        } else {
+            first_dtype.element_size()
+        };
         let mut batched_data: Vec<u8> =
-            Vec::with_capacity(n_experts * expert_size * first_dtype.element_size());
+            Vec::with_capacity(n_experts * expert_size * out_element_size);
 
         // Load and concatenate all experts
         for expert_idx in 0..n_experts {
@@ -427,13 +498,26 @@ impl SafeTensorsLoader {
                     hf_name, info.dtype, first_dtype
                 )));
             }
-            batched_data.extend_from_slice(data);
+            if first_dtype == SafeTensorsDtype::F8E4M3 {
+                // Every FP8 expert carries its OWN independent scale grid,
+                // so the fused buffer cannot be dequantized after the fact
+                // with a single companion — it has to happen here, per
+                // expert, before the bytes are appended.
+                let dequantized =
+                    fp8::load_fp8_tensor(&self.files, &hf_name, info, data, self.fp8_block)
+                        .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+                batched_data.extend_from_slice(&dequantized);
+            } else {
+                batched_data.extend_from_slice(data);
+            }
         }
 
         let dtype = match first_dtype {
             SafeTensorsDtype::F32 => crate::tensor::DType::F32,
             SafeTensorsDtype::BF16 => crate::tensor::DType::BF16,
             SafeTensorsDtype::F16 => crate::tensor::DType::F16,
+            // Dequantized above, per expert.
+            SafeTensorsDtype::F8E4M3 => crate::tensor::DType::BF16,
             other => {
                 return Err(ModelError::ConfigError(format!(
                     "Unsupported expert dtype {other:?} for {internal_name}"

@@ -20,6 +20,12 @@ pub enum SafeTensorsDtype {
     I64,
     U8,
     Bool,
+    /// OCP E4M3FN 8-bit float, wire tag `"F8_E4M3"`. Carried by the
+    /// block-scaled FP8 checkpoints (DeepSeek-V3/V3.1/V3.2, Kimi-K2.x,
+    /// GLM-5.2-FP8), always paired with an F32 `*.weight_scale_inv`
+    /// companion — see `safetensors::fp8`. Never enters the tensor
+    /// system: the eager loader dequantizes it to BF16 at load time.
+    F8E4M3,
 }
 
 impl SafeTensorsDtype {
@@ -39,6 +45,11 @@ impl SafeTensorsDtype {
             "I64" => Ok(Self::I64),
             "U8" => Ok(Self::U8),
             "BOOL" => Ok(Self::Bool),
+            // Without this arm a single FP8 tensor aborts the whole
+            // `SafeTensorsFile::open` below (the `?` on line ~141 runs per
+            // header entry), which is what made every DeepSeek-V3-class
+            // checkpoint unopenable.
+            "F8_E4M3" => Ok(Self::F8E4M3),
             _ => Err(SafeTensorsError::UnsupportedDtype(s.to_string())),
         }
     }
@@ -49,18 +60,32 @@ impl SafeTensorsDtype {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::BF16 | Self::I16 => 2,
             Self::F64 | Self::I64 => 8,
-            Self::I8 | Self::U8 | Self::Bool => 1,
+            Self::I8 | Self::U8 | Self::Bool | Self::F8E4M3 => 1,
         }
     }
 
-    /// Map to the crate's DType. Only the dtypes streaming supports;
-    /// FP8 etc. return None (spec: phase 2 is BF16/F16/F32 only).
+    /// Map to the crate's DType. Only the dtypes the streaming layer can
+    /// address by (shard, offset, len) map to something; everything else
+    /// returns None, which is how `tensor_spec` refuses to hand the
+    /// streaming layer a tensor it cannot slice.
+    ///
+    /// Deliberately exhaustive rather than `_ => None`: a new wire dtype
+    /// must make an explicit decision here instead of silently inheriting
+    /// "unstreamable".
     pub fn to_dtype(&self) -> Option<crate::tensor::DType> {
         match self {
             Self::BF16 => Some(crate::tensor::DType::BF16),
             Self::F16 => Some(crate::tensor::DType::F16),
             Self::F32 => Some(crate::tensor::DType::F32),
-            _ => None,
+            // FP8 stays out of the streaming layer on purpose: `TensorSpec`
+            // has no field that can carry a block-scale companion grid, and
+            // there is no `DType::FP8E4M3`. FP8 tensors are dequantized
+            // eagerly to BF16 by `safetensors::fp8` instead;
+            // `SafeTensorsLoader::set_streaming` warns when this bites.
+            Self::F8E4M3 => None,
+            Self::F64 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::U8 | Self::Bool => {
+                None
+            }
         }
     }
 }
@@ -356,6 +381,18 @@ impl ShardedSafeTensors {
         self.tensor_to_shard.len()
     }
 
+    /// Whether any tensor in any shard is stored as `dtype`.
+    ///
+    /// Used by `SafeTensorsLoader::set_streaming` to explain why an FP8
+    /// checkpoint gets no expert streaming. Walks the per-shard maps
+    /// directly rather than going through `tensor_names()`, which clones
+    /// every key (91,991 `String`s on DeepSeek-V3).
+    pub fn contains_dtype(&self, dtype: SafeTensorsDtype) -> bool {
+        self.shards
+            .iter()
+            .any(|shard| shard.tensors.values().any(|info| info.dtype == dtype))
+    }
+
     pub fn shard_of(&self, name: &str) -> Option<usize> {
         self.tensor_to_shard.get(name).copied()
     }
@@ -461,6 +498,7 @@ pub(crate) fn write_test_safetensors(
             SafeTensorsDtype::I64 => "I64",
             SafeTensorsDtype::U8 => "U8",
             SafeTensorsDtype::Bool => "BOOL",
+            SafeTensorsDtype::F8E4M3 => "F8_E4M3",
         };
 
         header_obj[name] = serde_json::json!({
@@ -587,7 +625,64 @@ mod tests {
             SafeTensorsDtype::from_str("BOOL").unwrap(),
             SafeTensorsDtype::Bool
         );
+        assert_eq!(
+            SafeTensorsDtype::from_str("F8_E4M3").unwrap(),
+            SafeTensorsDtype::F8E4M3
+        );
         assert!(SafeTensorsDtype::from_str("INVALID").is_err());
+    }
+
+    #[test]
+    fn fp8_dtype_properties() {
+        // One byte per element, so `tensor_spec`'s shape/dtype byte-length
+        // check and `SafeTensorInfo::byte_size` both work unchanged.
+        assert_eq!(SafeTensorsDtype::F8E4M3.element_size(), 1);
+        // Deliberately unstreamable: `TensorSpec` cannot carry a
+        // block-scale companion grid, so FP8 must go through the eager
+        // dequant path in `safetensors::fp8`.
+        assert!(SafeTensorsDtype::F8E4M3.to_dtype().is_none());
+    }
+
+    /// Regression test for the core CAI-46 bug: `SafeTensorsFile::open`
+    /// parses dtypes with `?` inside its per-entry loop, so before
+    /// `F8_E4M3` was a known tag a SINGLE fp8 tensor aborted the whole
+    /// file open with `UnsupportedDtype` — i.e. every DeepSeek-V3-class
+    /// checkpoint was unopenable, not merely unloadable.
+    #[test]
+    fn open_accepts_fp8_tensors_and_their_scale_companions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_test_safetensors(
+            dir.path(),
+            &[
+                (
+                    "w.weight",
+                    vec![4, 4],
+                    SafeTensorsDtype::F8E4M3,
+                    vec![0x38u8; 16],
+                ),
+                (
+                    "w.weight_scale_inv",
+                    vec![1, 1],
+                    SafeTensorsDtype::F32,
+                    1.0f32.to_le_bytes().to_vec(),
+                ),
+                ("norm.weight", vec![4], SafeTensorsDtype::BF16, vec![0u8; 8]),
+            ],
+        );
+
+        let st = ShardedSafeTensors::open(dir.path()).unwrap();
+        let info = st.tensor_info("w.weight").unwrap();
+        assert_eq!(info.dtype, SafeTensorsDtype::F8E4M3);
+        assert_eq!(info.shape, vec![4, 4]);
+        assert_eq!(info.byte_size(), 16);
+        assert_eq!(st.tensor_data("w.weight").unwrap().len(), 16);
+        // ...but FP8 still gets no streaming spec.
+        assert!(st.tensor_spec("w.weight").is_none());
+        assert!(st.tensor_spec("norm.weight").is_some());
+
+        assert!(st.contains_dtype(SafeTensorsDtype::F8E4M3));
+        assert!(st.contains_dtype(SafeTensorsDtype::BF16));
+        assert!(!st.contains_dtype(SafeTensorsDtype::F16));
     }
 
     #[test]

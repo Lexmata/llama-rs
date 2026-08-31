@@ -291,6 +291,78 @@ pub struct HfConfig {
     /// disagree here.
     #[serde(default)]
     pub index_share_for_mtp_iteration: Option<bool>,
+
+    /// Weight-quantization block from `config.json`, when the checkpoint
+    /// carries one. See [`QuantizationConfig`].
+    #[serde(default)]
+    pub quantization_config: Option<QuantizationConfig>,
+}
+
+/// `quantization_config` from config.json.
+///
+/// The shape below is identical across DeepSeek-V3 / V3.1 / V3.2-Exp,
+/// Kimi-K2-Instruct and GLM-5.2-FP8:
+/// `{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic",
+/// "weight_block_size":[128,128]}`, with V3.1/V3.2 adding
+/// `"scale_fmt":"ue8m0"`.
+///
+/// Every field is optional and unknown fields are ignored, so a checkpoint
+/// using a different scheme entirely (AWQ, GPTQ, compressed-tensors) still
+/// deserializes — it just reports a `quant_method` the loader refuses by
+/// name rather than failing obscurely on the first quantized tensor.
+///
+/// `modules_to_not_convert` (GLM-5.2-FP8's per-module exclusion list) is
+/// deliberately NOT parsed: the per-tensor header dtype is authoritative
+/// and cannot drift from the actual bytes, whereas the list is
+/// model-specific and can. Quantization is decided strictly per tensor —
+/// DeepSeek-V3's shard 1 holds BF16 `embed_tokens` and layernorms
+/// alongside FP8 projections, so a config-driven "this model is FP8" flag
+/// would be flatly wrong.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct QuantizationConfig {
+    /// `"fp8"` for the DeepSeek-style block scheme. Anything else (`"awq"`,
+    /// `"gptq"`, `"compressed-tensors"`) is unsupported.
+    #[serde(default)]
+    pub quant_method: Option<String>,
+    /// Float format of the stored weights; `"e4m3"` is the only supported
+    /// value.
+    #[serde(default)]
+    pub fmt: Option<String>,
+    /// `"dynamic"` in every checkpoint inspected. Not consulted: this
+    /// engine quantizes no activations.
+    #[serde(default)]
+    pub activation_scheme: Option<String>,
+    /// `[block_rows, block_cols]` of the scale grid; `[128, 128]`
+    /// everywhere seen so far. See [`QuantizationConfig::weight_block`].
+    #[serde(default)]
+    pub weight_block_size: Option<Vec<usize>>,
+    /// `"ue8m0"` on V3.1/V3.2. Needs no code path: the scale tensor is
+    /// still F32 with the same grid shape, every value merely happens to
+    /// be an exact power of two. It is a constraint on the payload's
+    /// values, not on its storage format — do not add a u8 scale path.
+    #[serde(default)]
+    pub scale_fmt: Option<String>,
+}
+
+impl QuantizationConfig {
+    /// The `[block_rows, block_cols]` tile geometry, defaulting to
+    /// `[128, 128]` when `weight_block_size` is absent.
+    ///
+    /// Any other positive pair is accepted: the dequant code is fully
+    /// general over block geometry, so refusing a layout it handles
+    /// correctly would be arbitrary.
+    pub fn weight_block(&self) -> ModelResult<[usize; 2]> {
+        let Some(block) = self.weight_block_size.as_deref() else {
+            return Ok(crate::safetensors::fp8::FP8_DEFAULT_BLOCK);
+        };
+        match block {
+            [rows, cols] if *rows > 0 && *cols > 0 => Ok([*rows, *cols]),
+            other => Err(ModelError::ConfigError(format!(
+                "quantization_config.weight_block_size must be two positive \
+                 entries, got {other:?}"
+            ))),
+        }
+    }
 }
 
 /// RoPE scaling configuration from config.json
@@ -358,6 +430,19 @@ impl HfConfig {
                     .as_object_mut()
                     .unwrap()
                     .insert("tie_word_embeddings".into(), tie.clone());
+            }
+            // `quantization_config` is a whole-checkpoint property that
+            // lives at the top level, never inside `text_config`, so a
+            // multimodal wrapper (Kimi-VL and friends) would otherwise
+            // silently drop it and load FP8 weights with the wrong block
+            // geometry. `entry`, not `insert`: a text_config that does
+            // carry one wins.
+            if let Some(quant) = raw.get("quantization_config") {
+                merged
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("quantization_config")
+                    .or_insert_with(|| quant.clone());
             }
             merged
         } else {
@@ -2366,5 +2451,191 @@ mod tests {
             msg.contains("max_position_embeddings") && msg.contains("exceeds supported maximum"),
             "error must name max_position_embeddings and its ceiling, got: {msg}"
         );
+    }
+
+    /// The DeepSeek-V3 / Kimi-K2 / GLM-5.2-FP8 block, verbatim.
+    #[test]
+    fn test_quantization_config_fp8_block() {
+        let json = r#"{
+            "model_type": "deepseek_v3",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "quantization_config": {
+                "activation_scheme": "dynamic",
+                "fmt": "e4m3",
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128]
+            }
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let quant = hf.quantization_config.as_ref().unwrap();
+        assert_eq!(quant.quant_method.as_deref(), Some("fp8"));
+        assert_eq!(quant.fmt.as_deref(), Some("e4m3"));
+        assert_eq!(quant.activation_scheme.as_deref(), Some("dynamic"));
+        assert_eq!(quant.scale_fmt, None);
+        assert_eq!(quant.weight_block().unwrap(), [128, 128]);
+    }
+
+    /// V3.1/V3.2 add `scale_fmt: "ue8m0"`. It must parse and change
+    /// nothing: the companion is still F32 with the same grid shape.
+    #[test]
+    fn test_quantization_config_ue8m0_scale_fmt() {
+        let json = r#"{
+            "model_type": "deepseek_v3",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "quantization_config": {
+                "fmt": "e4m3",
+                "quant_method": "fp8",
+                "scale_fmt": "ue8m0",
+                "weight_block_size": [128, 128]
+            }
+        }"#;
+        let quant = HfConfig::from_json(json)
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.scale_fmt.as_deref(), Some("ue8m0"));
+        assert_eq!(quant.weight_block().unwrap(), [128, 128]);
+    }
+
+    #[test]
+    fn test_weight_block_default_and_rejections() {
+        let base = |extra: &str| {
+            format!(
+                r#"{{
+                "model_type": "deepseek_v3",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "quantization_config": {{ "quant_method": "fp8"{extra} }}
+            }}"#
+            )
+        };
+
+        // Absent -> [128, 128].
+        let quant = HfConfig::from_json(&base(""))
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.weight_block().unwrap(), [128, 128]);
+
+        // A non-128 geometry is accepted: the dequant code is fully general.
+        let quant = HfConfig::from_json(&base(r#", "weight_block_size": [3, 3]"#))
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.weight_block().unwrap(), [3, 3]);
+
+        // Wrong arity and zero extents are not.
+        for bad in [
+            r#", "weight_block_size": [64]"#,
+            r#", "weight_block_size": [0, 128]"#,
+        ] {
+            let quant = HfConfig::from_json(&base(bad))
+                .unwrap()
+                .quantization_config
+                .unwrap();
+            let msg = quant.weight_block().unwrap_err().to_string();
+            assert!(
+                msg.contains("weight_block_size"),
+                "error must name the offending key, got: {msg}"
+            );
+        }
+    }
+
+    /// A checkpoint with no `quantization_config` still parses, and the
+    /// field is `None` rather than a default that would be mistaken for a
+    /// declared FP8 scheme.
+    #[test]
+    fn test_absent_quantization_config() {
+        let json = r#"{
+            "model_type": "llama",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4
+        }"#;
+        assert!(
+            HfConfig::from_json(json)
+                .unwrap()
+                .quantization_config
+                .is_none()
+        );
+    }
+
+    /// `quantization_config` is a whole-checkpoint property living at the
+    /// TOP level, but `from_json` flattens `text_config` over the top level
+    /// for multimodal wrappers. Without the explicit hoist the block is
+    /// silently dropped and FP8 weights load with the wrong block geometry.
+    #[test]
+    fn test_quantization_config_survives_text_config_flattening() {
+        let json = r#"{
+            "model_type": "kimi_vl",
+            "quantization_config": {
+                "fmt": "e4m3",
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128]
+            },
+            "text_config": {
+                "model_type": "deepseek_v3",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4
+            }
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let quant = hf
+            .quantization_config
+            .as_ref()
+            .expect("top-level quantization_config must survive the text_config flattening");
+        assert_eq!(quant.quant_method.as_deref(), Some("fp8"));
+        assert_eq!(quant.weight_block().unwrap(), [128, 128]);
+    }
+
+    /// A nested block wins over the top-level one (the hoist uses `entry`,
+    /// not `insert`).
+    #[test]
+    fn test_text_config_quantization_config_wins() {
+        let json = r#"{
+            "model_type": "kimi_vl",
+            "quantization_config": { "quant_method": "fp8", "weight_block_size": [128, 128] },
+            "text_config": {
+                "model_type": "deepseek_v3",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "quantization_config": { "quant_method": "fp8", "weight_block_size": [64, 64] }
+            }
+        }"#;
+        let quant = HfConfig::from_json(json)
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.weight_block().unwrap(), [64, 64]);
+    }
+
+    /// A foreign scheme still deserializes; the loader refuses it by name
+    /// rather than the parser choking.
+    #[test]
+    fn test_foreign_quant_method_parses() {
+        let json = r#"{
+            "model_type": "glm4_moe",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "config_groups": {}
+            }
+        }"#;
+        let quant = HfConfig::from_json(json)
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.quant_method.as_deref(), Some("compressed-tensors"));
+        assert_eq!(quant.fmt, None);
     }
 }

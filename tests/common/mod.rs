@@ -301,6 +301,124 @@ fn st_bf16_bytes(vals: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// Per-expert projection dtype for a SafeTensors MoE fixture.
+///
+/// An enum rather than two bools: "F32 and FP8 at once" is not a thing,
+/// and the enum rules it out at compile time instead of needing a runtime
+/// assert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StExpertDtype {
+    /// The original DeepSeek-V2-Lite / Qwen3-MoE fixture convention.
+    Bf16,
+    /// GLM fixture.
+    F32,
+    /// DeepSeek-style block-scaled `F8_E4M3` with `*.weight_scale_inv`
+    /// companions, at [`ST_FP8_BLOCK`] geometry.
+    Fp8,
+}
+
+/// Scale-block geometry for the FP8 fixture.
+///
+/// Deliberately NOT 128x128: the SafeTensors fixtures are hidden=8 /
+/// expert_ffn=8, so a 128x128 block would give one degenerate 1x1 grid per
+/// tensor and exercise neither multi-block row-major indexing nor partial
+/// tail tiles. 3x3 over an 8-wide axis gives a 3x3 grid whose last row-
+/// and column-block is a real 2-wide tail. The loader reads this from
+/// `config.json`'s `quantization_config.weight_block_size`.
+pub const ST_FP8_BLOCK: [usize; 2] = [3, 3];
+
+/// E4M3 byte patterns whose decoded values are exact binary fractions.
+///
+/// Paired with the power-of-two scales below, every dequantized product is
+/// exactly representable and survives the loader's BF16 narrowing
+/// bit-for-bit — so FP8 fixture assertions can be exact equality rather
+/// than a tolerance.
+///
+/// SEVEN entries, and seven scale variants, deliberately: consecutive
+/// experts are seeded 1000 apart, and 1000 is 2^3 * 5^3, so a table length
+/// of 8 (or 5 scale variants) would make every expert's payload IDENTICAL
+/// to its neighbour's — which would quietly defeat the whole point of the
+/// per-expert scale-grid test. 7 divides neither.
+const ST_FP8_BYTES: [(u8, f32); 7] = [
+    (0x00, 0.0),
+    (0x38, 1.0),
+    (0xB8, -1.0),
+    (0x30, 0.5),
+    (0xB0, -0.5),
+    (0x3C, 1.5),
+    (0x34, 0.75),
+];
+
+/// Number of distinct per-tile scales. See [`ST_FP8_BYTES`] for why 7.
+const ST_FP8_SCALE_VARIANTS: usize = 7;
+
+/// Build a block-scaled FP8 tensor plus its `_scale_inv` companion.
+///
+/// `rows`/`cols` are the STORED PyTorch `[out_features, in_features]`
+/// dimensions. Returns `(fp8_bytes, scale_f32_le_bytes, scale_shape,
+/// exact_expected_values)`, where the expected values are in the same
+/// row-major order as the weight and are exact — an integration test can
+/// recompute them by calling this with the same arguments, without
+/// touching any crate-internal quantizer.
+///
+/// Scales are powers of two that vary with BOTH the tile index and
+/// `seed`, so a cross-expert scale bleed or a transposed grid read changes
+/// the values instead of going unnoticed. Magnitudes stay near the
+/// `st_gen_vals` range so an FP8 fixture is still safe to run a forward
+/// pass through.
+pub fn st_fp8_block_scaled(
+    rows: usize,
+    cols: usize,
+    block: [usize; 2],
+    seed: u32,
+) -> (Vec<u8>, Vec<u8>, Vec<usize>, Vec<f32>) {
+    let [block_rows, block_cols] = block;
+    assert!(block_rows > 0 && block_cols > 0 && rows > 0 && cols > 0);
+    let grid_rows = rows.div_ceil(block_rows);
+    let grid_cols = cols.div_ceil(block_cols);
+
+    let scales: Vec<f32> = (0..grid_rows * grid_cols)
+        .map(|i| 2f32.powi(-8 + ((i + seed as usize) % ST_FP8_SCALE_VARIANTS) as i32))
+        .collect();
+
+    let mut fp8 = Vec::with_capacity(rows * cols);
+    let mut expected = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            let (byte, value) = ST_FP8_BYTES[(r * cols + c + seed as usize) % ST_FP8_BYTES.len()];
+            fp8.push(byte);
+            expected.push(value * scales[(r / block_rows) * grid_cols + (c / block_cols)]);
+        }
+    }
+
+    let scale_bytes = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    (fp8, scale_bytes, vec![grid_rows, grid_cols], expected)
+}
+
+/// Emit one per-expert projection in `dtype`, plus its `_scale_inv`
+/// companion when the dtype is FP8.
+fn push_expert_projection(
+    entries: &mut Vec<StEntry>,
+    name: String,
+    rows: usize,
+    cols: usize,
+    vals: &[f32],
+    dtype: StExpertDtype,
+    seed: u32,
+) {
+    let shape = vec![rows, cols];
+    match dtype {
+        StExpertDtype::Bf16 => entries.push((name, shape, "BF16", st_bf16_bytes(vals))),
+        StExpertDtype::F32 => entries.push((name, shape, "F32", st_f32_bytes(vals))),
+        StExpertDtype::Fp8 => {
+            let (fp8_bytes, scale_bytes, scale_shape, _) =
+                st_fp8_block_scaled(rows, cols, ST_FP8_BLOCK, seed);
+            entries.push((format!("{name}_scale_inv"), scale_shape, "F32", scale_bytes));
+            entries.push((name, shape, "F8_E4M3", fp8_bytes));
+        }
+    }
+}
+
 /// Deterministic small-magnitude values, decorrelated per tensor via `seed`
 /// (same convention as `gen_vals` above) — keeps the forward pass finite
 /// regardless of how many layers/experts/tokens are chained.
@@ -316,9 +434,9 @@ fn st_gen_vals(n: usize, seed: u32) -> Vec<f32> {
 /// One tensor entry destined for the SafeTensors file: HF name, shape
 /// (as stored, PyTorch `[out, in]` convention for 2D weights), dtype tag,
 /// and raw little-endian bytes.
-type StEntry = (String, Vec<usize>, &'static str, Vec<u8>);
+pub type StEntry = (String, Vec<usize>, &'static str, Vec<u8>);
 
-fn write_mixed_safetensors(path: &std::path::Path, entries: &[StEntry]) {
+pub fn write_mixed_safetensors(path: &std::path::Path, entries: &[StEntry]) {
     let mut data_buf = Vec::new();
     let mut header = serde_json::Map::new();
 
@@ -590,9 +708,11 @@ pub struct MoeFixtureDims {
     /// tensor (GLM/DeepSeek-V3 aux-loss-free routing bias). `false` by
     /// default.
     pub score_correction_bias: bool,
-    /// Per-expert projection dtype: `true` emits F32 (GLM fixture), `false`
-    /// (default, every pre-existing fixture) keeps the original BF16.
-    pub experts_f32: bool,
+    /// Per-expert projection dtype. `Bf16` is the original DeepSeek-V2-Lite
+    /// / Qwen3-MoE convention, `F32` the GLM fixture, `Fp8` the
+    /// block-scaled FP8 fixture (which additionally emits a
+    /// `*.weight_scale_inv` companion per projection).
+    pub expert_dtype: StExpertDtype,
     /// `Some(col)` biases `lm_head.weight` so column `col` dominates every
     /// row (`+= 5.0 + row * 0.01`), making greedy-argmax decode
     /// deterministic under any f32 reduction order — needed by fixtures
@@ -628,7 +748,7 @@ fn write_moe_safetensors_common(
         dense_intermediate,
         n_shared_experts,
         score_correction_bias,
-        experts_f32,
+        expert_dtype,
         lm_head_dominant_col,
     } = dims;
     std::fs::write(
@@ -765,9 +885,11 @@ fn write_moe_safetensors_common(
         // Per-expert projections, distinct per-expert values (phase-1
         // fixture convention: seed the small-magnitude generator with
         // `e * 1000` so experts are distinguishable without blowing up the
-        // forward pass with raw weight magnitudes of that size). BF16 by
-        // default (existing DeepSeek-V2-Lite/Qwen3-MoE convention); F32 when
-        // `experts_f32` (GLM fixture).
+        // forward pass with raw weight magnitudes of that size). See
+        // `MoeFixtureDims::expert_dtype` for the dtype choice; the FP8 arm
+        // ignores the generated values and uses exactly-representable
+        // E4M3 patterns instead (see `st_fp8_block_scaled`), seeded the
+        // same way so experts stay distinguishable.
         for e in 0..num_experts {
             let expert_seed = seed + 10 + (e as u32) * 1000;
             let (gate_vals, up_vals, down_vals) = (
@@ -775,39 +897,33 @@ fn write_moe_safetensors_common(
                 st_gen_vals(expert_ffn * hidden, expert_seed + 1),
                 st_gen_vals(hidden * expert_ffn, expert_seed + 2),
             );
-            let (dtype, gate_bytes, up_bytes, down_bytes) = if experts_f32 {
-                (
-                    "F32",
-                    st_f32_bytes(&gate_vals),
-                    st_f32_bytes(&up_vals),
-                    st_f32_bytes(&down_vals),
-                )
-            } else {
-                (
-                    "BF16",
-                    st_bf16_bytes(&gate_vals),
-                    st_bf16_bytes(&up_vals),
-                    st_bf16_bytes(&down_vals),
-                )
-            };
-            entries.push((
+            push_expert_projection(
+                &mut entries,
                 format!("{p}.mlp.experts.{e}.gate_proj.weight"),
-                vec![expert_ffn, hidden],
-                dtype,
-                gate_bytes,
-            ));
-            entries.push((
+                expert_ffn,
+                hidden,
+                &gate_vals,
+                expert_dtype,
+                expert_seed,
+            );
+            push_expert_projection(
+                &mut entries,
                 format!("{p}.mlp.experts.{e}.up_proj.weight"),
-                vec![expert_ffn, hidden],
-                dtype,
-                up_bytes,
-            ));
-            entries.push((
+                expert_ffn,
+                hidden,
+                &up_vals,
+                expert_dtype,
+                expert_seed + 1,
+            );
+            push_expert_projection(
+                &mut entries,
                 format!("{p}.mlp.experts.{e}.down_proj.weight"),
-                vec![hidden, expert_ffn],
-                dtype,
-                down_bytes,
-            ));
+                hidden,
+                expert_ffn,
+                &down_vals,
+                expert_dtype,
+                expert_seed + 2,
+            );
         }
     }
 
@@ -863,7 +979,7 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             dense_intermediate: None,
             n_shared_experts: 0,
             score_correction_bias: false,
-            experts_f32: false,
+            expert_dtype: StExpertDtype::Bf16,
             lm_head_dominant_col: None,
         },
         AttnBlock::Mla {
@@ -877,6 +993,97 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
     );
     let path = dir.path().to_path_buf();
     (dir, path)
+}
+
+/// The same DeepSeek-V2-Lite-shaped fixture as
+/// [`write_tiny_moe_safetensors`], but with every per-expert projection
+/// stored as block-scaled `F8_E4M3` plus a `*.weight_scale_inv` companion,
+/// and a `quantization_config` declaring [`ST_FP8_BLOCK`].
+///
+/// Every expert carries its OWN scale grid (seeded distinctly), so a fused
+/// load that reused one expert's scales for another produces wrong values
+/// rather than passing by accident. Attention, norms, router and
+/// embeddings stay F32/BF16 — exactly like a real DeepSeek-V3 shard, where
+/// `embed_tokens` and the layernorms are BF16 alongside FP8 projections.
+pub fn write_tiny_fp8_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "deepseek_v2",
+        "hidden_size": ST_HIDDEN,
+        "intermediate_size": ST_HIDDEN * 2,
+        "num_hidden_layers": ST_N_LAYERS,
+        "num_attention_heads": ST_N_HEADS,
+        "num_key_value_heads": ST_N_HEADS,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": ST_VOCAB,
+        "kv_lora_rank": ST_KV_LORA,
+        "qk_nope_head_dim": ST_QK_NOPE,
+        "qk_rope_head_dim": ST_QK_ROPE,
+        "v_head_dim": ST_V_HEAD,
+        "moe_intermediate_size": ST_EXPERT_FFN,
+        "n_routed_experts": ST_NUM_EXPERTS,
+        "num_experts_per_tok": ST_TOP_K,
+        "n_shared_experts": 0,
+        "first_k_dense_replace": 0,
+        "moe_layer_freq": 1,
+        "scoring_func": "softmax",
+        "topk_method": "greedy",
+        "quantization_config": {
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "quant_method": "fp8",
+            "weight_block_size": ST_FP8_BLOCK,
+        },
+    });
+
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        MoeFixtureDims {
+            vocab: ST_VOCAB,
+            hidden: ST_HIDDEN,
+            n_layers: ST_N_LAYERS,
+            n_heads: ST_N_HEADS,
+            num_experts: ST_NUM_EXPERTS,
+            expert_ffn: ST_EXPERT_FFN,
+            dense_layers: Vec::new(),
+            dense_intermediate: None,
+            n_shared_experts: 0,
+            score_correction_bias: false,
+            expert_dtype: StExpertDtype::Fp8,
+            lm_head_dominant_col: None,
+        },
+        AttnBlock::Mla {
+            q_lora: None,
+            kv_lora: ST_KV_LORA,
+            qk_nope: ST_QK_NOPE,
+            qk_rope: ST_QK_ROPE,
+            v_head: ST_V_HEAD,
+            indexer: None,
+        },
+    );
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+/// The `(rows, cols, seed)` triple `write_tiny_fp8_moe_safetensors` used
+/// for one expert projection, so a test can recompute the exact expected
+/// values via `st_fp8_block_scaled` without duplicating the seeding rule.
+///
+/// `proj` is `"gate"`, `"up"` or `"down"`; the seed offsets mirror
+/// `write_moe_safetensors_common`'s per-expert loop.
+pub fn st_fp8_expert_params(layer: usize, expert: usize, proj: &str) -> (usize, usize, u32) {
+    // Mirrors `write_moe_safetensors_common`: per-layer seed
+    // `100 * (layer + 1)`, then `+ 10 + expert * 1000` per expert.
+    let expert_seed = 100 * (layer as u32 + 1) + 10 + (expert as u32) * 1000;
+    match proj {
+        "gate" => (ST_EXPERT_FFN, ST_HIDDEN, expert_seed),
+        "up" => (ST_EXPERT_FFN, ST_HIDDEN, expert_seed + 1),
+        "down" => (ST_HIDDEN, ST_EXPERT_FFN, expert_seed + 2),
+        other => panic!("unknown projection {other}"),
+    }
 }
 
 /// The exact floor `ExpertStore::validate_budget(top_k)` computes for this
@@ -1117,7 +1324,7 @@ pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::Path
             dense_intermediate: None,
             n_shared_experts: 0,
             score_correction_bias: false,
-            experts_f32: false,
+            expert_dtype: StExpertDtype::Bf16,
             lm_head_dominant_col: None,
         },
         AttnBlock::Direct {
@@ -1182,7 +1389,7 @@ pub fn write_tiny_qwen3_moe_safetensors_dense_layer0() -> (tempfile::TempDir, st
             dense_intermediate: None,
             n_shared_experts: 0,
             score_correction_bias: false,
-            experts_f32: false,
+            expert_dtype: StExpertDtype::Bf16,
             lm_head_dominant_col: None,
         },
         AttnBlock::Direct {
@@ -1304,7 +1511,7 @@ pub fn write_tiny_glm_safetensors_scheduled(
             dense_intermediate: Some(GLM_DENSE_FFN),
             n_shared_experts: GLM_N_SHARED_EXPERTS,
             score_correction_bias: true,
-            experts_f32: true,
+            expert_dtype: StExpertDtype::F32,
             lm_head_dominant_col: Some(3),
         },
         AttnBlock::Mla {
