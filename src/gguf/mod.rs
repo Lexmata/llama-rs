@@ -2,9 +2,9 @@
 
 mod constants;
 mod error;
-mod quantize;
+pub(crate) mod quantize;
 mod reader;
-mod split;
+pub(crate) mod split;
 mod types;
 mod writer;
 

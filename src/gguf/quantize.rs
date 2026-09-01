@@ -351,7 +351,10 @@ fn dequantize_to_f32(
 }
 
 /// Quantize F32 data to target format
-fn quantize_from_f32(data: &[f32], target: GgmlType) -> Result<Vec<u8>, GgufError> {
+/// `pub(crate)` so `crate::convert` can quantize a tensor it has already
+/// dequantized from the source, without going through `quantize_model`
+/// (which only accepts a whole GGUF file as input).
+pub(crate) fn quantize_from_f32(data: &[f32], target: GgmlType) -> Result<Vec<u8>, GgufError> {
     let n_elements = data.len();
     let block_size = target.block_size();
 

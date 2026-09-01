@@ -190,6 +190,41 @@ impl SafeTensorsLoader {
     /// (no re-open, no extra mmap). Must be called before `build_model`.
     /// Returns `Err` when streaming was requested for an FP8 checkpoint
     /// whose eager fallback would not fit in RAM -- see the guard below.
+    /// Internal (GGUF-style) names of every tensor this checkpoint holds,
+    /// in a stable order.
+    ///
+    /// The converter enumerates these rather than the HuggingFace names
+    /// because `load_tensor` is keyed on the internal name and already
+    /// applies the FP8 -> BF16 dequantization; a tensor the mapper cannot
+    /// place has no GGUF name to be written under and is skipped by the
+    /// caller with a warning rather than silently dropped here.
+    pub fn internal_tensor_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .files
+            .tensor_names()
+            .iter()
+            .filter_map(|hf| self.name_mapper.to_internal(hf))
+            .map(|s| s.to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// HuggingFace names with no internal mapping, so the caller can report
+    /// what it is not converting instead of silently producing a smaller
+    /// model.
+    pub fn unmapped_tensor_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .files
+            .tensor_names()
+            .into_iter()
+            .filter(|hf| self.name_mapper.to_internal(hf).is_none())
+            .collect();
+        names.sort();
+        names
+    }
+
     pub fn set_streaming(&mut self, mut config: StreamingConfig) -> ModelResult<()> {
         // Streaming addresses a tensor as (shard, offset, len), which can
         // slice an E4M3 element stream but cannot locate its
