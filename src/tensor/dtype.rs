@@ -3,7 +3,15 @@
 use crate::gguf::GgmlType;
 
 /// Data type for tensor elements
+///
+/// `#[non_exhaustive]`: new dtypes arrive whenever a checkpoint format
+/// adds one (FP8E4M3 was the most recent), and each addition would
+/// otherwise be a compile break for every downstream exhaustive match.
+/// Consumers outside this crate need a wildcard arm. Matches *inside* the
+/// crate are unaffected and stay exhaustively checked, which is what keeps
+/// `block_size`, `block_bytes`, `name` and the wire tag table honest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DType {
     // Floating point types
     F32,

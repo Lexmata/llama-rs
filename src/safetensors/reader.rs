@@ -8,7 +8,14 @@ use serde_json::Value;
 use super::{SafeTensorsError, SafeTensorsResult};
 
 /// SafeTensors data types
+///
+/// `#[non_exhaustive]` for the same reason as [`crate::tensor::DType`]: the
+/// set grows with the on-disk format (F8_E4M3 was the most recent), and a
+/// downstream exhaustive match should not break each time. In-crate matches
+/// stay exhaustive, which is what forces `element_size` and `to_dtype` to
+/// make a deliberate decision per wire dtype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SafeTensorsDtype {
     F32,
     F16,
