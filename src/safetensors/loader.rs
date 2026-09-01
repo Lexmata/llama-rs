@@ -405,7 +405,9 @@ impl ModelSource for SafeTensorsLoader {
                 // Parse F32 values from raw bytes. We avoid bytemuck::cast_slice
                 // because the data offset within the mmap may not be 4-byte aligned,
                 // causing an alignment panic.
-                data.chunks_exact(4)
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect()
             }

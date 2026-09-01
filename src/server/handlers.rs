@@ -129,6 +129,12 @@ fn now_secs() -> u64 {
 }
 
 /// Acquire a queue slot, returning 429 if full, then acquire the inference semaphore.
+// `Response` is axum's own type and is genuinely large, but it IS the error
+// here: these helpers return an already-rendered HTTP response for the
+// failure path. Boxing it to satisfy the lint would add an allocation on
+// every rejected request -- the hot path for the 429 this exists to send --
+// and every caller would have to unbox before returning it to axum.
+#[allow(clippy::result_large_err)]
 async fn acquire_inference_slot(
     state: &AppState,
 ) -> Result<(tokio::sync::OwnedSemaphorePermit, QueueGuard<'_>), Response> {
@@ -184,6 +190,12 @@ impl Drop for OwnedQueueGuard {
 /// the inference semaphore, returning an owned permit and an [`OwnedQueueGuard`]
 /// so both can be moved into a `'static` SSE stream that finishes generating
 /// after the handler has returned.
+// `Response` is axum's own type and is genuinely large, but it IS the error
+// here: these helpers return an already-rendered HTTP response for the
+// failure path. Boxing it to satisfy the lint would add an allocation on
+// every rejected request -- the hot path for the 429 this exists to send --
+// and every caller would have to unbox before returning it to axum.
+#[allow(clippy::result_large_err)]
 async fn acquire_inference_slot_owned(
     state: Arc<AppState>,
 ) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), Response> {
@@ -1095,6 +1107,12 @@ fn stop_boundary(buf: &str, stops: &[&str]) -> (usize, Option<usize>) {
 /// generation. The owned semaphore permit + queue guard travel inside the SSE
 /// stream state and are released when the stream ends (or is dropped on client
 /// disconnect, which also unblocks the worker via a failed `blocking_send`).
+// `Response` is axum's own type and is genuinely large, but it IS the error
+// here: these helpers return an already-rendered HTTP response for the
+// failure path. Boxing it to satisfy the lint would add an allocation on
+// every rejected request -- the hot path for the 429 this exists to send --
+// and every caller would have to unbox before returning it to axum.
+#[allow(clippy::result_large_err)]
 async fn stream_chat_completion(
     state: Arc<AppState>,
     request: ChatCompletionRequest,

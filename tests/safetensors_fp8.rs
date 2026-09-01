@@ -82,7 +82,9 @@ fn fp8_quant_config() -> serde_json::Value {
 
 fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
 }

@@ -487,7 +487,9 @@ impl ShardedSafeTensors {
 /// byte (a malformed input) is silently ignored, matching
 /// `cast_slice`'s behavior of operating only on whole elements.
 pub fn bf16_to_f32(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(2)
+    data.as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
 }
@@ -495,7 +497,9 @@ pub fn bf16_to_f32(data: &[u8]) -> Vec<f32> {
 /// Convert F16 bytes to F32 vec. See `bf16_to_f32` for the alignment
 /// rationale (A4).
 pub fn f16_to_f32(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(2)
+    data.as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
 }
@@ -779,7 +783,9 @@ mod tests {
         let data1 = st.tensor_data("tensor1").unwrap();
         // Convert bytes to f32 safely (handles potential alignment issues)
         let f32_data1: Vec<f32> = data1
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
         assert_eq!(f32_data1, tensor1_data);
@@ -794,7 +800,9 @@ mod tests {
         let data2 = st.tensor_data("tensor2").unwrap();
         // Convert bytes to f32 safely (handles potential alignment issues)
         let f32_data2: Vec<f32> = data2
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
         assert_eq!(f32_data2, tensor2_data);

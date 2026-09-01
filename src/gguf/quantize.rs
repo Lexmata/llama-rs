@@ -191,7 +191,10 @@ fn dequantize_to_f32(
             if data.len() < n_elements * 2 {
                 return Err(GgufError::InvalidData("BF16 data too short".into()));
             }
-            for (o, c) in output.iter_mut().zip(data.chunks_exact(2).take(n_elements)) {
+            for (o, c) in output
+                .iter_mut()
+                .zip(data.as_chunks::<2>().0.iter().take(n_elements))
+            {
                 let bits = u16::from_le_bytes([c[0], c[1]]);
                 *o = half::bf16::from_bits(bits).to_f32();
             }

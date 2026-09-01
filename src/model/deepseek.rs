@@ -1363,12 +1363,16 @@ fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
         DType::F32 => return Ok(t),
         DType::BF16 => t
             .data()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect(),
         DType::F16 => t
             .data()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect(),
         d if d.is_quantized() => {

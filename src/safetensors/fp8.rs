@@ -428,7 +428,7 @@ pub(crate) fn decode_and_validate_scales(
     }
 
     let mut scales = Vec::with_capacity(n_blocks);
-    for (idx, chunk) in scale_bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in scale_bytes.as_chunks::<4>().0.iter().enumerate() {
         let scale = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         // `scale < 0.0` is false for -0.0, contradicting the documented
         // "finite and non-negative"; use the sign bit. The upper bound
@@ -1116,7 +1116,9 @@ mod tests {
         assert_eq!(bytes.len(), weight.len() * 2);
 
         let decoded: Vec<f32> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
             .collect();
 
