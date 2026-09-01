@@ -627,3 +627,103 @@ async fn an_unrecognised_tensor_name_is_rejected_not_ignored() {
         "the error must name the tensor it could not place, got: {msg}"
     );
 }
+
+/// A repeated LoadLayers must REPLACE the shard's layers, not append to them.
+///
+/// The coordinator may retry after a transport error, and a fault-recovery
+/// path would re-send deliberately. Appending instead of replacing leaves two
+/// copies of every layer; `sort_by_key` interleaves them and `forward` runs
+/// each twice against a KV cache sized for one pass -- doubled computation and
+/// wrong output, with a plausible-looking `layers_loaded` in the response.
+#[tokio::test]
+async fn reloading_layers_replaces_them_rather_than_duplicating() {
+    let port = find_free_port();
+    let _server = start_shard("reload", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+
+    client
+        .configure(ConfigureRequest {
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 2,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 2,
+            use_gpu: false,
+        })
+        .await
+        .expect("configure must succeed");
+
+    for attempt in 1..=2 {
+        let stream = futures::stream::iter(vec![make_layer_data(0), make_layer_data(1)]);
+        client.load_layers(stream).await.expect("load must succeed");
+
+        // Health reports `state.layers.len()`, the shard's ACTUAL holdings.
+        // `LoadResponse.layers_loaded` is a per-call counter and reports 2 on
+        // both attempts whether or not the layers accumulated -- asserting on
+        // it cannot see this bug at all, which an earlier version of this test
+        // did, and which removing `state.layers.clear()` left passing.
+        let held = client
+            .health(HealthRequest {})
+            .await
+            .expect("health must respond")
+            .into_inner()
+            .layers_loaded;
+        assert_eq!(
+            held, 2,
+            "after attempt {attempt} the shard holds {held} layers; a reload \
+             must REPLACE its layers, not append to them"
+        );
+    }
+}
+
+/// A layer outside the shard's assigned range must be refused.
+///
+/// Accepting it puts a layer on this node that the pipeline expects another
+/// node to run, which double-executes it and skips nothing -- visible only as
+/// wrong output.
+#[tokio::test]
+async fn a_layer_outside_the_assigned_range_is_refused() {
+    let port = find_free_port();
+    let _server = start_shard("out-of-range", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+
+    client
+        .configure(ConfigureRequest {
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 4,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 2,
+            use_gpu: false,
+        })
+        .await
+        .expect("configure must succeed");
+
+    // Layer 3 belongs to some other shard.
+    let stream = futures::stream::iter(vec![make_layer_data(3)]);
+    let err = client
+        .load_layers(stream)
+        .await
+        .expect_err("a layer outside 0..2 must be refused");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("outside") && msg.contains('3'),
+        "the error must name the offending layer: {msg}"
+    );
+}

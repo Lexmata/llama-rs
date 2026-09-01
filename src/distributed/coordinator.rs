@@ -294,10 +294,25 @@ impl Coordinator {
         let num_layers = layers.len();
         let stream = futures::stream::iter(layers);
 
-        client
+        let response = client
             .load_layers(stream)
             .await
-            .map_err(|e| DistributedError::Shard(format!("failed to stream layers: {}", e)))?;
+            .map_err(|e| DistributedError::Shard(format!("failed to stream layers: {}", e)))?
+            .into_inner();
+
+        // The reported count was previously discarded. A shard that loaded
+        // fewer layers than were sent -- a truncated stream, a filter on the
+        // send side, a partially failed batch -- then passed setup cleanly,
+        // and `forward` later indexed a KV cache for a layer that was never
+        // built. Confirming the count here turns that into a setup error
+        // naming both numbers.
+        if response.layers_loaded as usize != num_layers {
+            return Err(DistributedError::Shard(format!(
+                "sent {num_layers} layers but the shard reports {} loaded; the \
+                 pipeline would run against a partial stage",
+                response.layers_loaded
+            )));
+        }
 
         tracing::info!("Streamed {} layers to shard", num_layers);
         Ok(())

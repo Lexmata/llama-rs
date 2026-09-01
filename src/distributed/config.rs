@@ -200,6 +200,36 @@ impl ClusterConfig {
                 });
             }
 
+            // The sum alone does not mean the model is covered. Two shards
+            // both assigned `0..16` of a 32-layer model sum to 32 and pass
+            // the check above, while layers 16..32 are never sent to anyone
+            // and layers 0..16 run twice. The coordinator then filters each
+            // shard's layers by range and streams whatever matches, so the
+            // result is a silently half-executed model rather than an error.
+            //
+            // Check actual coverage: sorted by start, the ranges must tile
+            // `0..num_layers` exactly.
+            let mut sorted = ranges.clone();
+            sorted.sort_by_key(|r| r.start);
+            let mut expected = 0usize;
+            for r in &sorted {
+                if r.start != expected {
+                    return Err(DistributedError::Config(format!(
+                        "manual layer assignments do not tile the model: expected a \
+                         range starting at {expected}, found {}..{}. Every layer must \
+                         be assigned to exactly one shard",
+                        r.start, r.end
+                    )));
+                }
+                expected = r.end;
+            }
+            if expected != num_layers {
+                return Err(DistributedError::Config(format!(
+                    "manual layer assignments cover 0..{expected} but the model has \
+                     {num_layers} layers"
+                )));
+            }
+
             return Ok(ranges);
         }
 
@@ -232,6 +262,81 @@ mod tests {
             layer_start: None,
             layer_end: None,
         }
+    }
+
+    fn manual(name: &str, start: usize, end: usize) -> ShardSpec {
+        ShardSpec {
+            name: name.into(),
+            address: format!("{name}:50051"),
+            layer_start: Some(start),
+            layer_end: Some(end),
+        }
+    }
+
+    /// Overlapping manual ranges must be refused.
+    ///
+    /// The sum check alone passes here -- two 16-layer ranges over a 32-layer
+    /// model total 32 -- while layers 16..32 are assigned to nobody and 0..16
+    /// run twice. The coordinator filters each shard's layers by its range and
+    /// streams the matches, so this produces a silently half-executed model
+    /// rather than any error.
+    #[test]
+    fn overlapping_manual_ranges_are_refused_despite_summing_correctly() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("a", 0, 16), manual("b", 0, 16)],
+            ..Default::default()
+        };
+        let err = config
+            .compute_layer_assignments(32)
+            .expect_err("overlapping ranges must not be accepted");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tile") || msg.contains("cover"),
+            "the error must say the assignments do not cover the model: {msg}"
+        );
+    }
+
+    /// A gap between ranges is the same failure with the opposite sign.
+    #[test]
+    fn a_gap_between_manual_ranges_is_refused() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            // 0..8 and 16..40 sum to 32, but 8..16 is assigned to nobody.
+            shards: vec![manual("a", 0, 8), manual("b", 16, 40)],
+            ..Default::default()
+        };
+        assert!(config.compute_layer_assignments(32).is_err());
+    }
+
+    /// Contiguous, in-order manual ranges must still work.
+    #[test]
+    fn manual_ranges_that_tile_the_model_are_accepted() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("a", 0, 10), manual("b", 10, 32)],
+            ..Default::default()
+        };
+        assert_eq!(
+            config.compute_layer_assignments(32).unwrap(),
+            vec![0..10, 10..32]
+        );
+    }
+
+    /// Out-of-order but non-overlapping ranges tile the model and must be
+    /// accepted -- shard order in the config is not layer order.
+    #[test]
+    fn manual_ranges_given_out_of_order_are_accepted() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("b", 10, 32), manual("a", 0, 10)],
+            ..Default::default()
+        };
+        assert_eq!(
+            config.compute_layer_assignments(32).unwrap(),
+            vec![10..32, 0..10],
+            "the returned order must still match shard order, not layer order"
+        );
     }
 
     #[test]

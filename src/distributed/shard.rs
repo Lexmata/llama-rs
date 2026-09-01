@@ -376,12 +376,33 @@ impl ShardService for ShardServer {
             ));
         }
 
+        // A LoadLayers call REPLACES this shard's layers; it does not add to
+        // them. Without this, a retry -- which the coordinator is free to do
+        // after a transport error, and which a fault-recovery path would do
+        // deliberately -- appends a second copy of every layer.
+        // `sort_by_key` then interleaves the duplicates and `forward` runs
+        // each layer twice against a KV cache sized for one pass: silently
+        // doubled computation and wrong output, with `layers_loaded`
+        // reporting a plausible number.
+        state.layers.clear();
+
         while let Some(layer_data) = stream
             .message()
             .await
             .map_err(|e| Status::internal(format!("stream error: {}", e)))?
         {
             let layer_idx = layer_data.layer_index as usize;
+
+            // A layer outside this shard's assigned range is a coordinator
+            // bug, and accepting it would put a layer here that the pipeline
+            // expects another node to run.
+            if !state.layer_range.contains(&layer_idx) {
+                return Err(Status::invalid_argument(format!(
+                    "layer {layer_idx} is outside this shard's assigned range \
+                     {}..{}",
+                    state.layer_range.start, state.layer_range.end
+                )));
+            }
 
             // Deserialize all tensors for this layer
             let mut tensors = std::collections::HashMap::new();
