@@ -135,11 +135,42 @@ pub(crate) fn fetch_shard(
     client: &HfClient,
     repo: &str,
     shard: &str,
+    expect: &crate::huggingface::FileIntegrity,
     show_progress: bool,
 ) -> Result<PathBuf, GgufError> {
     client
-        .download_file(repo, shard, show_progress)
+        .download_file_verified(repo, shard, expect, show_progress)
         .map_err(|e| GgufError::InvalidData(format!("cannot download {shard}: {e}")))
+}
+
+/// The repository's published size and sha256 for each file, by filename.
+///
+/// Fetched once and reused, because the listing is one request and the
+/// alternative -- asking per shard -- multiplies it by the shard count for no
+/// new information.
+///
+/// A repo whose listing cannot be read is not a failure: verification is
+/// skipped and the download proceeds on Content-Length alone, which is the
+/// behaviour this replaced. Refusing to convert because a metadata endpoint
+/// was unreachable would be worse than the check is valuable.
+fn published_integrity(
+    client: &HfClient,
+    repo: &str,
+) -> std::collections::HashMap<String, crate::huggingface::FileIntegrity> {
+    match client.list_files(repo) {
+        Ok(files) => files
+            .iter()
+            .filter(|f| f.is_file())
+            .map(|f| (f.filename().to_string(), f.integrity()))
+            .collect(),
+        Err(e) => {
+            eprintln!(
+                "warning: cannot list {repo} ({e}); downloaded shards will be checked \
+                 for length only, not content"
+            );
+            std::collections::HashMap::new()
+        }
+    }
 }
 
 /// Delete a fetched shard once nothing else needs it.
@@ -194,12 +225,14 @@ pub fn convert_from_hub(
         .ok_or_else(|| GgufError::InvalidData("scratch path has no parent".into()))?
         .to_path_buf();
 
+    let integrity = published_integrity(&client, repo);
     let source = HubShards {
         client,
         repo: repo.to_string(),
         shards,
         scratch: work_dir,
         progress: show_progress,
+        integrity,
     };
     convert_streaming(&source, out_path, opts, repo)
 }
@@ -236,6 +269,7 @@ pub struct HubShards {
     shards: Vec<String>,
     scratch: PathBuf,
     progress: bool,
+    integrity: std::collections::HashMap<String, crate::huggingface::FileIntegrity>,
 }
 
 impl ShardSource for HubShards {
@@ -249,7 +283,8 @@ impl ShardSource for HubShards {
         if self.progress {
             eprintln!("fetching {shard}");
         }
-        fetch_shard(&self.client, &self.repo, shard, self.progress)?;
+        let expect = self.integrity.get(shard).cloned().unwrap_or_default();
+        fetch_shard(&self.client, &self.repo, shard, &expect, self.progress)?;
         Ok(())
     }
     fn read_header(&self, shard: &str) -> Result<Vec<u8>, GgufError> {
