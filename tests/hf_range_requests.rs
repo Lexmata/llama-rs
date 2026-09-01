@@ -135,12 +135,27 @@ fn handle(mut stream: TcpStream, behaviour: Behaviour) -> Option<String> {
 fn with_endpoint<T>(addr: &str, f: impl FnOnce() -> T) -> T {
     use std::sync::Mutex;
     static LOCK: Mutex<()> = Mutex::new(());
+
+    /// Clears the variable even if `f` panics.
+    ///
+    /// Without this, a panic inside the closure leaves `HF_ENDPOINT` pointing
+    /// at a dead port, and every later test in this file fails against that
+    /// instead of its own server -- which buries the real failure under a
+    /// pile of unrelated ones.
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            // SAFETY: the LOCK guard outlives this, so no other test thread
+            // is touching HF_ENDPOINT.
+            unsafe { std::env::remove_var("HF_ENDPOINT") };
+        }
+    }
+
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized by LOCK; no other thread reads HF_ENDPOINT here.
     unsafe { std::env::set_var("HF_ENDPOINT", addr) };
-    let out = f();
-    unsafe { std::env::remove_var("HF_ENDPOINT") };
-    out
+    let _clear = Clear;
+    f()
 }
 
 #[test]

@@ -22,12 +22,31 @@ use super::plan::{SourceTensor, header_range, parse_safetensors_header};
 use crate::gguf::GgufError;
 use crate::huggingface::HfClient;
 
-/// SafeTensors files in a repository, in a deterministic order.
+/// SafeTensors files belonging to a repository, in conversion order.
 ///
-/// Prefers `model.safetensors.index.json`'s shard list when present, since
-/// that is the checkpoint's own statement of what belongs to it; falls back
-/// to whatever `.safetensors` files the tree lists.
+/// Prefers `model.safetensors.index.json`'s shard list, because that is the
+/// checkpoint's own statement of what belongs to it. A repo can contain
+/// `.safetensors` files that are not part of the base checkpoint at all --
+/// an adapter, an alternate-precision variant, a leftover from someone
+/// else's conversion -- and treating those as input shards downloads them,
+/// header-scans them, and feeds their tensor names to the mapper. At best
+/// that is wasted bandwidth; at worst a name collides and another
+/// checkpoint's data enters the plan.
+///
+/// Falls back to listing `.safetensors` in the tree when there is no index,
+/// which is how a single-file checkpoint is laid out.
 pub(crate) fn discover_shards(client: &HfClient, repo: &str) -> Result<Vec<String>, GgufError> {
+    // The index is small; fetching it is far cheaper than being wrong about
+    // which multi-gigabyte files to pull.
+    if let Ok(path) = client.download_file(repo, "model.safetensors.index.json", false)
+        && let Ok(text) = std::fs::read_to_string(&path)
+    {
+        let named = shards_from_index_json(&text)?;
+        if !named.is_empty() {
+            return Ok(named);
+        }
+    }
+
     let files = client
         .list_files(repo)
         .map_err(|e| GgufError::InvalidData(format!("cannot list {repo}: {e}")))?;
@@ -50,28 +69,30 @@ pub(crate) fn discover_shards(client: &HfClient, repo: &str) -> Result<Vec<Strin
     Ok(shards)
 }
 
-/// Read every shard's tensor table without downloading any weight data.
+/// The distinct shard filenames a `model.safetensors.index.json` names.
 ///
-/// Two range requests per shard: eight bytes for the header length, then the
-/// header itself. On a 163-shard checkpoint that is a few megabytes instead
-/// of 756 gigabytes.
-pub(crate) fn fetch_shard_tables(
-    client: &HfClient,
-    repo: &str,
-    shards: &[String],
-) -> Result<Vec<SourceTensor>, GgufError> {
-    let mut all = Vec::new();
-    for shard in shards {
-        let prefix = client.download_range(repo, shard, 0, 7).map_err(|e| {
-            GgufError::InvalidData(format!("{shard}: cannot read header length: {e}"))
+/// Split out from the download so the selection logic is testable without a
+/// network, which is the part that can actually be wrong.
+pub(crate) fn shards_from_index_json(text: &str) -> Result<Vec<String>, GgufError> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        GgufError::InvalidData(format!("model.safetensors.index.json is malformed: {e}"))
+    })?;
+    let map = value
+        .get("weight_map")
+        .and_then(|m| m.as_object())
+        .ok_or_else(|| {
+            GgufError::InvalidData(
+                "model.safetensors.index.json has no weight_map object".to_string(),
+            )
         })?;
-        let (start, end) = header_range(&prefix)?;
-        let header = client
-            .download_range(repo, shard, start, end)
-            .map_err(|e| GgufError::InvalidData(format!("{shard}: cannot read header: {e}")))?;
-        all.extend(parse_safetensors_header(&header, shard)?);
-    }
-    Ok(all)
+
+    let mut shards: Vec<String> = map
+        .values()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    shards.sort();
+    shards.dedup();
+    Ok(shards)
 }
 
 /// Check that no input shard is needed after the loop has moved past it.
@@ -322,16 +343,20 @@ fn narrow_index_to(
 struct IndexGuard<'a> {
     work_dir: &'a Path,
     original: Option<String>,
+    /// Set false if restoration fails, so the caller can report it rather
+    /// than the failure living only in a stderr line.
+    ok: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl Drop for IndexGuard<'_> {
     fn drop(&mut self) {
-        restore_index(self.work_dir, self.original.as_deref());
+        self.ok
+            .set(restore_index(self.work_dir, self.original.as_deref()));
     }
 }
 
 /// Restore whatever index was there before, or remove ours if there was none.
-fn restore_index(work_dir: &Path, original: Option<&str>) {
+fn restore_index(work_dir: &Path, original: Option<&str>) -> bool {
     let path = work_dir.join("model.safetensors.index.json");
     let result = match original {
         Some(text) => std::fs::write(&path, text),
@@ -339,10 +364,14 @@ fn restore_index(work_dir: &Path, original: Option<&str>) {
     };
     if let Err(e) = result {
         eprintln!(
-            "warning: could not restore {} ({e}); the conversion is unaffected",
+            "warning: could not restore {} ({e}); the CONVERSION is unaffected, but \
+             the source directory has been left with a narrowed index and needs \
+             fixing before anything else reads it",
             path.display()
         );
+        return false;
     }
+    true
 }
 
 /// Convert one input shard at a time, holding at most one resident.
@@ -411,9 +440,11 @@ pub fn convert_streaming(
     let mut unmapped: Vec<String> = unmappable;
     // Installed before the first narrowing, so the user's index comes back
     // whether the loop finishes, returns early, or unwinds.
+    let index_ok = std::rc::Rc::new(std::cell::Cell::new(true));
     let _index_guard = IndexGuard {
         work_dir,
         original: original_index.clone(),
+        ok: std::rc::Rc::clone(&index_ok),
     };
 
     let mut shard_metadata: Vec<(String, crate::gguf::MetadataValue)> = Vec::new();
@@ -465,6 +496,10 @@ pub fn convert_streaming(
         }
     }
 
+    // Drop the guard here rather than at end of scope, so its outcome is
+    // known before the summary that reports it is built.
+    drop(_index_guard);
+
     unmapped.sort();
     unmapped.dedup();
     Ok(super::run::ConvertSummary {
@@ -472,6 +507,7 @@ pub fn convert_streaming(
         shards_skipped: skipped,
         tensors: plan.tensors.len(),
         unmapped,
+        index_restored: index_ok.get(),
     })
 }
 
@@ -561,6 +597,46 @@ mod tests {
             shape: vec![256, 4],
             shard: shard.to_string(),
         }
+    }
+
+    /// The index names what belongs to the checkpoint. A repo can hold
+    /// `.safetensors` files that are not part of it -- an adapter, an
+    /// alternate-precision variant -- and treating those as shards feeds
+    /// another checkpoint's tensors into the plan.
+    #[test]
+    fn the_index_decides_which_files_are_shards() {
+        let text = r#"{
+            "metadata": {"total_size": 123},
+            "weight_map": {
+                "a.weight": "model-00001-of-00002.safetensors",
+                "b.weight": "model-00002-of-00002.safetensors",
+                "c.weight": "model-00001-of-00002.safetensors"
+            }
+        }"#;
+        let got = shards_from_index_json(text).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                "model-00001-of-00002.safetensors".to_string(),
+                "model-00002-of-00002.safetensors".to_string()
+            ],
+            "duplicates must collapse and order must be deterministic"
+        );
+        // An adapter sitting in the same repo is not in the weight_map and
+        // must not appear here.
+        assert!(!got.iter().any(|s| s.contains("adapter")));
+    }
+
+    #[test]
+    fn a_malformed_index_is_refused_not_guessed() {
+        assert!(shards_from_index_json("not json").is_err());
+        assert!(shards_from_index_json(r#"{"no_weight_map": {}}"#).is_err());
+        // A present-but-empty weight_map yields nothing, which the caller
+        // treats as "fall back to listing" rather than as an error.
+        assert_eq!(
+            shards_from_index_json(r#"{"weight_map": {}}"#).unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

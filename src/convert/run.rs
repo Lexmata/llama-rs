@@ -48,6 +48,14 @@ pub struct ConvertSummary {
     pub shards_written: usize,
     pub shards_skipped: usize,
     pub tensors: usize,
+    /// False when the source checkpoint's `model.safetensors.index.json`
+    /// could not be put back after the streaming loop narrowed it.
+    ///
+    /// A field rather than only a stderr warning: the conversion output is
+    /// still correct, so the process exits zero, and a line nobody was
+    /// watching during a multi-hour run is not enough notice that the INPUT
+    /// directory was left modified.
+    pub index_restored: bool,
     /// Tensors present in the source that have no GGUF name and were not
     /// written. Reported rather than silently dropped.
     pub unmapped: Vec<String>,
@@ -161,6 +169,9 @@ pub fn convert_directory(
         shards_skipped: skipped,
         tensors: plan.tensors.len(),
         unmapped,
+        // Local conversion never narrows an index, so there is nothing to
+        // restore and nothing that can have failed.
+        index_restored: true,
     })
 }
 

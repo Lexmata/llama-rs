@@ -361,6 +361,12 @@ fn write_two_shard_checkpoint(dir: &std::path::Path) -> Vec<String> {
 fn streaming_conversion_produces_a_complete_split_gguf() {
     let src = tempfile::TempDir::new().unwrap();
     let shards = write_two_shard_checkpoint(src.path());
+    // Captured before conversion so the restoration assertion compares against
+    // the real original, not against whatever the loop happened to leave behind.
+    let original_index: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(src.path().join("model.safetensors.index.json")).unwrap(),
+    )
+    .unwrap();
     let out_dir = tempfile::TempDir::new().unwrap();
     let out = out_dir.path().join("streamed.gguf");
 
@@ -397,15 +403,50 @@ fn streaming_conversion_produces_a_complete_split_gguf() {
         );
     }
 
-    // The source index must be left as it was found.
+    // Every assertion above is structural: a streaming loop that wrote zeros,
+    // or that wrote shard A's tensor under shard B's name, passes all of them.
+    // `model.norm.weight` comes from the SECOND shard and is 1-D, so the
+    // planner routes it to F32 and the comparison against the fixture's own
+    // seeding rule is exact.
+    let info = gguf
+        .data
+        .get_tensor("output_norm.weight")
+        .expect("output_norm.weight missing");
+    assert_eq!(
+        info.dtype,
+        llama_rs::gguf::GgmlType::F32,
+        "a 1-D norm should take the F32 path"
+    );
+    let got: Vec<f32> = gguf
+        .tensor_data("output_norm.weight")
+        .expect("no data for output_norm.weight")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    // The fixture seeds this tensor as `i * 0.001 + 3.0`, stored as BF16.
+    // Recomputed here rather than copied, so a change to the fixture's rule
+    // that the converter does not follow shows up as a failure.
+    let expected: Vec<f32> = (0..32)
+        .map(|i| half::bf16::from_f32(i as f32 * 0.001 + 3.0).to_f32())
+        .collect();
+    assert_eq!(got, expected, "the second shard's values did not survive");
+
+    // The source index must be left exactly as it was found -- not merely the
+    // same number of entries, which a loop that restored a same-sized but
+    // wrong map would also satisfy.
     let restored: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(src.path().join("model.safetensors.index.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
-        restored["weight_map"].as_object().unwrap().len(),
-        4,
-        "the loop must restore the full index it narrowed"
+        restored, original_index,
+        "the loop must restore the full index it narrowed, byte for byte"
+    );
+    assert!(
+        summary.index_restored,
+        "the summary must report the restoration that in fact happened"
     );
 }
 
@@ -478,6 +519,19 @@ fn streaming_holds_at_most_one_input_shard() {
                 .filter(|s| self.dir.join(s).exists())
                 .count()
         }
+        /// Record the current residency.
+        ///
+        /// Called from every trait method, not just `ensure_local`: sampling
+        /// only where shards arrive would miss a shard that stays resident
+        /// because `release` was never called for it, which is exactly the
+        /// regression this test is here to catch.
+        fn sample(&self) {
+            let now = self.resident();
+            let mut peak = self.peak.borrow_mut();
+            if now > *peak {
+                *peak = now;
+            }
+        }
     }
     impl llama_rs::convert::hub::ShardSource for Observing {
         fn shards(&self) -> &[String] {
@@ -491,20 +545,19 @@ fn streaming_holds_at_most_one_input_shard() {
             if !dst.exists() {
                 std::fs::copy(self.vault.join(shard), &dst).unwrap();
             }
-            let now = self.resident();
-            let mut peak = self.peak.borrow_mut();
-            if now > *peak {
-                *peak = now;
-            }
+            self.sample();
             Ok(())
         }
         fn read_header(&self, shard: &str) -> Result<Vec<u8>, llama_rs::gguf::GgufError> {
             // From the vault: reading a header must not make a shard
             // resident, which is the property under test.
-            llama_rs::convert::hub::read_header_from_file(&self.vault.join(shard))
+            let out = llama_rs::convert::hub::read_header_from_file(&self.vault.join(shard));
+            self.sample();
+            out
         }
         fn release(&self, shard: &str) {
             let _ = std::fs::remove_file(self.dir.join(shard));
+            self.sample();
         }
     }
 

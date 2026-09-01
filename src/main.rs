@@ -3121,6 +3121,13 @@ fn run_convert(
         "Converted {} tensor(s) into {} shard(s) ({} already done)",
         summary.tensors, summary.shards_written, summary.shards_skipped
     );
+    if !summary.index_restored {
+        eprintln!(
+            "warning: the source checkpoint's model.safetensors.index.json was \
+             narrowed during conversion and could not be restored; fix it before \
+             anything else reads that directory"
+        );
+    }
     if !summary.unmapped.is_empty() {
         eprintln!(
             "warning: {} source tensor(s) had no GGUF name and were NOT written:",
