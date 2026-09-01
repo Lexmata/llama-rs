@@ -167,6 +167,74 @@ pub(crate) fn plan_output_shards(
     })
 }
 
+/// Partition the output by INPUT shard: output shard *i* holds exactly the
+/// tensors that came from input shard *i*.
+///
+/// This is what makes streaming possible. The byte-cap partition
+/// ([`plan_output_shards`]) can put one output shard's tensors across several
+/// input shards, which means every input shard has to be resident before any
+/// output shard can be finished. Aligning the two lets the converter hold one
+/// input shard at a time: fetch it, write the matching output shard, drop it.
+///
+/// The cost is that output shard sizes follow the source's, so
+/// `--max-shard-size` does not apply. HuggingFace shards are already sized
+/// for this (~5 GB), so in practice the partition is a reasonable one.
+///
+/// `shard_order` fixes the output numbering; tensors are emitted in that
+/// order regardless of how they arrive.
+pub(crate) fn plan_by_input_shard(
+    tensors: Vec<SourceTensor>,
+    shard_order: &[String],
+    default: GgmlType,
+) -> Result<ConversionPlan, GgufError> {
+    if tensors.is_empty() {
+        return Err(GgufError::InvalidData(
+            "checkpoint declares no tensors".to_string(),
+        ));
+    }
+
+    let index_of = |shard: &str| -> Result<usize, GgufError> {
+        shard_order.iter().position(|s| s == shard).ok_or_else(|| {
+            GgufError::InvalidData(format!(
+                "tensor references input shard {shard}, which is not in the \
+                     shard list -- the header scan and the file listing disagree"
+            ))
+        })
+    };
+
+    let mut planned = Vec::with_capacity(tensors.len());
+    for source in tensors {
+        let out_shard = index_of(&source.shard)?;
+        let target = resolve_target_type(&source.name, &source.shape, default);
+        let bytes = quantized_bytes(source.numel(), target)?;
+        planned.push(PlannedTensor {
+            source,
+            target,
+            bytes,
+            out_shard,
+        });
+    }
+    // Emit in output-shard order so the writer walks them sequentially.
+    planned.sort_by(|a, b| {
+        a.out_shard
+            .cmp(&b.out_shard)
+            .then_with(|| a.source.name.cmp(&b.source.name))
+    });
+
+    // An input shard with no convertible tensors would leave an empty output
+    // shard, which the reader rejects. Renumber to close the gap.
+    let mut seen: Vec<usize> = planned.iter().map(|p| p.out_shard).collect();
+    seen.dedup();
+    for p in planned.iter_mut() {
+        p.out_shard = seen.iter().position(|s| *s == p.out_shard).unwrap();
+    }
+
+    Ok(ConversionPlan {
+        shard_count: seen.len(),
+        tensors: planned,
+    })
+}
+
 /// Parse a SafeTensors header into [`SourceTensor`]s.
 ///
 /// `header_json` is the JSON blob that follows the 8-byte length prefix. The

@@ -164,6 +164,40 @@ pub fn convert_directory(
     })
 }
 
+/// Convert using a plan the caller already built, writing only `shard_idx`.
+///
+/// The streaming driver needs this because it holds one input shard at a
+/// time: it cannot call [`convert_directory`], which enumerates the whole
+/// checkpoint. The plan comes from the header scan, so it describes tensors
+/// that are not resident yet -- only the ones for `shard_idx` are touched.
+pub(crate) fn write_planned_shard(
+    loader: &SafeTensorsLoader,
+    plan: &ConversionPlan,
+    shard_idx: usize,
+    out_path: &Path,
+    metadata: &[(String, MetadataValue)],
+) -> Result<(), GgufError> {
+    write_shard(loader, plan, shard_idx, out_path, metadata)
+}
+
+/// Architecture + tokenizer metadata for a checkpoint, for shard 0.
+pub(crate) fn checkpoint_metadata(
+    loader: &SafeTensorsLoader,
+    src_dir: &Path,
+) -> Result<Vec<(String, MetadataValue)>, GgufError> {
+    let arch = arch_key_prefix(&loader.architecture());
+    let mut metadata = model_config_to_metadata(loader.config(), arch);
+    match load_source_tokenizer(src_dir)? {
+        Some(tok) => metadata.extend(tok.to_gguf_metadata()),
+        None => eprintln!(
+            "warning: {} has no tokenizer.json; the output GGUF will carry no \
+             tokenizer and will need --tokenizer to run",
+            src_dir.display()
+        ),
+    }
+    Ok(metadata)
+}
+
 /// Write one output shard.
 ///
 /// Mirrors `GgufBuilder::write_to_file_split`'s per-shard conventions
@@ -278,9 +312,14 @@ fn write_shard(
             )));
         }
 
+        // The LOADED tensor's shape, not the plan's. The plan may have been
+        // built from SafeTensors headers, which store `[out, in]`, while the
+        // loader swaps 2-D weights to GGML's `[in, out]`. Writing the header
+        // order would transpose every matrix -- and a transposed tensor loads
+        // without complaint and produces garbage.
         writer.add_tensor(crate::gguf::TensorToWrite::new(
             planned.source.name.clone(),
-            planned.source.shape.iter().map(|d| *d as u64).collect(),
+            tensor.shape().iter().map(|d| *d as u64).collect(),
             planned.target,
             bytes,
         ));

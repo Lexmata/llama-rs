@@ -67,8 +67,7 @@ enum Commands {
         max_shard_size: Option<String>,
 
         /// Where to put downloaded shards when SOURCE is a repo id.
-        /// Needs room for the whole checkpoint -- streaming conversion is
-        /// not implemented yet.
+        /// Needs room for one input shard, not the whole checkpoint.
         #[arg(long)]
         scratch: Option<String>,
 
@@ -3056,11 +3055,10 @@ fn run_convert(
                 .join("llama-rs-convert-scratch")
         });
         eprintln!(
-            "note: fetching {source} into {} first -- streaming conversion is not \
-             implemented, so this needs room for the whole checkpoint",
+            "streaming {source} through {} -- one input shard resident at a time",
             scratch.display()
         );
-        llama_rs::convert::hub::fetch_convert_release(source, out_path, &scratch, &opts, true)?
+        llama_rs::convert::hub::convert_from_hub(source, out_path, &scratch, &opts, true)?
     };
 
     println!(

@@ -256,3 +256,273 @@ fn the_convert_subcommand_rejects_an_unknown_quantization() {
         "error must name the bad value and the valid ones: {stderr}"
     );
 }
+
+/// Build a two-shard BF16 checkpoint with a real `index.json`.
+///
+/// The existing fixtures write a single `model.safetensors` with no index, so
+/// nothing exercised the multi-shard path -- which is the only path where
+/// streaming means anything.
+fn write_two_shard_checkpoint(dir: &std::path::Path) -> Vec<String> {
+    use common::StEntry;
+
+    const HIDDEN: usize = 32;
+    const VOCAB: usize = 64;
+
+    let bf16 = |vals: &[f32]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+            .collect()
+    };
+    let ramp =
+        |n: usize, off: f32| -> Vec<f32> { (0..n).map(|i| (i as f32) * 0.001 + off).collect() };
+
+    let shard_a = "model-00001-of-00002.safetensors";
+    let shard_b = "model-00002-of-00002.safetensors";
+
+    let a: Vec<StEntry> = vec![
+        (
+            "model.embed_tokens.weight".to_string(),
+            vec![VOCAB, HIDDEN],
+            "BF16",
+            bf16(&ramp(VOCAB * HIDDEN, 0.0)),
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            vec![HIDDEN, HIDDEN],
+            "BF16",
+            bf16(&ramp(HIDDEN * HIDDEN, 1.0)),
+        ),
+    ];
+    let b: Vec<StEntry> = vec![
+        (
+            "model.layers.0.self_attn.o_proj.weight".to_string(),
+            vec![HIDDEN, HIDDEN],
+            "BF16",
+            bf16(&ramp(HIDDEN * HIDDEN, 2.0)),
+        ),
+        (
+            "model.norm.weight".to_string(),
+            vec![HIDDEN],
+            "BF16",
+            bf16(&ramp(HIDDEN, 3.0)),
+        ),
+    ];
+
+    common::write_mixed_safetensors(&dir.join(shard_a), &a);
+    common::write_mixed_safetensors(&dir.join(shard_b), &b);
+
+    let mut weight_map = serde_json::Map::new();
+    for (n, ..) in &a {
+        weight_map.insert(n.clone(), serde_json::Value::String(shard_a.to_string()));
+    }
+    for (n, ..) in &b {
+        weight_map.insert(n.clone(), serde_json::Value::String(shard_b.to_string()));
+    }
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::json!({ "weight_map": weight_map }).to_string(),
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::json!({
+            "model_type": "llama",
+            "vocab_size": VOCAB,
+            "hidden_size": HIDDEN,
+            "intermediate_size": HIDDEN * 2,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-6
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    vec![shard_a.to_string(), shard_b.to_string()]
+}
+
+/// Streaming conversion: one input shard resident at a time.
+///
+/// The output partition follows the input's, so output shard *i* is written
+/// from input shard *i* alone. This is the property the converter exists for
+/// -- a 756 GB checkpoint on a machine with room for 5 GB of it.
+#[test]
+fn streaming_conversion_produces_a_complete_split_gguf() {
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("streamed.gguf");
+
+    let source = llama_rs::convert::hub::LocalShards {
+        dir: src.path().to_path_buf(),
+        shards: shards.clone(),
+    };
+    let summary = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out,
+        &ConvertOptions::default(),
+        "test/two-shard",
+    )
+    .expect("streaming conversion must succeed");
+
+    assert_eq!(
+        summary.shards_written, 2,
+        "output shards must follow the two input shards"
+    );
+    assert_eq!(summary.tensors, 4, "all four tensors must be converted");
+
+    // The whole split set must open and expose every tensor.
+    let gguf = GgufFile::open(out_dir.path()).expect("the split output must open");
+    assert_eq!(gguf.data.tensors.len(), 4);
+    for name in [
+        "token_embd.weight",
+        "blk.0.attn_q.weight",
+        "blk.0.attn_output.weight",
+        "output_norm.weight",
+    ] {
+        assert!(
+            gguf.data.get_tensor(name).is_some(),
+            "{name} missing from the streamed output"
+        );
+    }
+
+    // The source index must be left as it was found.
+    let restored: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(src.path().join("model.safetensors.index.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        restored["weight_map"].as_object().unwrap().len(),
+        4,
+        "the loop must restore the full index it narrowed"
+    );
+}
+
+/// Resume must work per input shard, not restart the download.
+#[test]
+fn streaming_conversion_resumes_per_shard() {
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("streamed.gguf");
+    let source = llama_rs::convert::hub::LocalShards {
+        dir: src.path().to_path_buf(),
+        shards,
+    };
+
+    let first = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out,
+        &ConvertOptions::default(),
+        "test/two-shard",
+    )
+    .unwrap();
+    assert_eq!(first.shards_written, 2);
+
+    let second = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out,
+        &ConvertOptions::default(),
+        "test/two-shard",
+    )
+    .unwrap();
+    assert_eq!(second.shards_written, 0, "resume rewrote finished shards");
+    assert_eq!(second.shards_skipped, 2);
+}
+
+/// The disk bound itself, asserted rather than described.
+///
+/// Every other streaming test checks the OUTPUT is right, which a
+/// fetch-everything implementation would also satisfy. This one observes
+/// residency: a source that physically moves shards in and out of the work
+/// directory and records the high-water mark. If the loop ever needs two at
+/// once, the count exceeds one and the test fails -- which is exactly what
+/// the previous fetch-then-convert version did.
+#[test]
+fn streaming_holds_at_most_one_input_shard() {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+
+    // Move the shard files aside; the source restores them one at a time.
+    let vault = tempfile::TempDir::new().unwrap();
+    for s in &shards {
+        std::fs::rename(src.path().join(s), vault.path().join(s)).unwrap();
+    }
+
+    struct Observing {
+        dir: PathBuf,
+        vault: PathBuf,
+        shards: Vec<String>,
+        peak: RefCell<usize>,
+    }
+    impl Observing {
+        fn resident(&self) -> usize {
+            self.shards
+                .iter()
+                .filter(|s| self.dir.join(s).exists())
+                .count()
+        }
+    }
+    impl llama_rs::convert::hub::ShardSource for Observing {
+        fn shards(&self) -> &[String] {
+            &self.shards
+        }
+        fn work_dir(&self) -> &Path {
+            &self.dir
+        }
+        fn ensure_local(&self, shard: &str) -> Result<(), llama_rs::gguf::GgufError> {
+            let dst = self.dir.join(shard);
+            if !dst.exists() {
+                std::fs::copy(self.vault.join(shard), &dst).unwrap();
+            }
+            let now = self.resident();
+            let mut peak = self.peak.borrow_mut();
+            if now > *peak {
+                *peak = now;
+            }
+            Ok(())
+        }
+        fn read_header(&self, shard: &str) -> Result<Vec<u8>, llama_rs::gguf::GgufError> {
+            // From the vault: reading a header must not make a shard
+            // resident, which is the property under test.
+            llama_rs::convert::hub::read_header_from_file(&self.vault.join(shard))
+        }
+        fn release(&self, shard: &str) {
+            let _ = std::fs::remove_file(self.dir.join(shard));
+        }
+    }
+
+    let source = Observing {
+        dir: src.path().to_path_buf(),
+        vault: vault.path().to_path_buf(),
+        shards: shards.clone(),
+        peak: RefCell::new(0),
+    };
+
+    let summary = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out_path_in(&src),
+        &ConvertOptions::default(),
+        "test/observed",
+    )
+    .expect("streaming conversion must succeed while shards come and go");
+
+    assert_eq!(summary.shards_written, 2);
+    assert_eq!(
+        *source.peak.borrow(),
+        1,
+        "at most one input shard may be resident; peak was {}",
+        source.peak.borrow()
+    );
+}
+
+/// Output beside the source, so the observing test does not need a third dir.
+fn out_path_in(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("observed-out").join("model.gguf")
+}
