@@ -148,6 +148,12 @@ enum Commands {
         #[arg(long)]
         tokenizer: Option<String>,
 
+        /// Run pipeline-parallel across the shards in this cluster TOML.
+        /// MODEL is the checkpoint on this node; with `local_load = true`
+        /// in the TOML, every shard reads its own copy at the same path.
+        #[arg(long, value_name = "CLUSTER_TOML")]
+        distributed: Option<String>,
+
         /// KV cache type: f32 (default), turboquant2 (2-bit MSE), turboquant3 (3-bit MSE),
         /// turboquant2-qjl (2-bit with QJL correction), turboquant3-qjl (3-bit with QJL)
         #[arg(long, default_value = "f32")]
@@ -802,6 +808,7 @@ fn main() {
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
+            distributed,
             kv_cache_type,
             streaming,
             streaming_budget,
@@ -824,6 +831,7 @@ fn main() {
             config.seed = seed.or(config.seed);
             config.use_gpu = gpu || config.use_gpu;
             config.tokenizer_path = tokenizer;
+            config.distributed_cluster = distributed;
             config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
             config.dsa_enabled = matches!(dsa, DsaToggle::On);
@@ -1209,6 +1217,23 @@ fn run_inference(
     prompt: Option<&str>,
     config: EngineConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // A distributed model bridges into async with `block_in_place` on every
+    // forward, which needs a multi-thread runtime worker underneath it. Enter
+    // one here and re-enter this function inside it; the second pass finds a
+    // runtime and proceeds normally.
+    if config.distributed_cluster.is_some() && tokio::runtime::Handle::try_current().is_err() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let owned_path = model_path.to_string();
+        let owned_prompt = prompt.map(str::to_string);
+        return rt.block_on(async move {
+            tokio::task::block_in_place(move || {
+                run_inference(&owned_path, owned_prompt.as_deref(), config)
+            })
+        });
+    }
+
     if let Ok(gguf) = GgufFile::open(model_path)
         && let Some(arch_str) = gguf.data.get_string("general.architecture")
     {

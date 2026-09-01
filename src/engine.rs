@@ -125,6 +125,13 @@ pub struct EngineConfig {
     #[serde(skip)]
     pub streaming: Option<crate::model::streaming::StreamingConfig>,
 
+    /// Path to a cluster TOML. When set, the model runs pipeline-parallel
+    /// across the shards it names instead of locally; `model_path` is the
+    /// checkpoint on THIS node, and with `local_load` every shard reads its
+    /// own copy at the same path. CLI-only (`run --distributed`).
+    #[serde(skip)]
+    pub distributed_cluster: Option<String>,
+
     /// Enable DSA (DeepSeek Sparse Attention) sparse selection for GLM-5.2
     /// models. `true` (the default) engages sparse top-k attention whenever
     /// the loaded model carries DSA indexer weights; `false` forces every
@@ -159,6 +166,7 @@ impl Default for EngineConfig {
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
             streaming: None,
+            distributed_cluster: None,
             dsa_enabled: true,
             dsa_top_k: None,
         }
@@ -558,6 +566,111 @@ impl Engine {
         }
     }
 
+    /// Build an engine whose model runs across a cluster.
+    ///
+    /// The tokenizer and chat template come from the local GGUF exactly as in
+    /// the single-node path; only the model differs. With `local_load` the
+    /// coordinator's resident footprint is the embedding, final norm and
+    /// output projection -- the checkpoint never has to fit here. Without it
+    /// the legacy `setup` path streams every tensor from this node, which
+    /// works for dense models that fit and nothing else.
+    ///
+    /// Requires a multi-thread tokio runtime on the calling thread:
+    /// `DistributedModel::forward` bridges into async with `block_in_place`,
+    /// and so does cluster setup here.
+    #[cfg(feature = "distributed")]
+    fn load_distributed(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::{ClusterConfig, Coordinator};
+
+        let mut cluster = ClusterConfig::from_file(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        // The CLI's model argument is the checkpoint; the TOML's model_path
+        // is the same thing and must not silently win over it.
+        if !cluster.model_path.is_empty() && cluster.model_path != config.model_path {
+            tracing::warn!(
+                "cluster config names {} but the model argument is {}; using the argument",
+                cluster.model_path,
+                config.model_path
+            );
+        }
+        cluster.model_path = config.model_path.clone();
+        cluster.use_gpu = config.use_gpu;
+        if let Some(n) = config.max_context_len {
+            cluster.max_seq_len = n;
+        }
+
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+            EngineError::Other("distributed inference requires a multi-thread tokio runtime".into())
+        })?;
+        let coordinator = Coordinator::new(cluster.clone());
+        let model = tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                if cluster.local_load {
+                    coordinator.setup_local().await
+                } else {
+                    coordinator.setup().await
+                }
+            })
+        })
+        .map_err(|e| EngineError::Other(format!("cluster setup failed: {e}")))?;
+
+        let model_config = model.config().clone();
+        tracing::info!(
+            "Distributed model: {} layers across {} shards ({} load)",
+            model_config.num_layers,
+            cluster.shards.len(),
+            if cluster.local_load {
+                "local"
+            } else {
+                "streamed"
+            }
+        );
+
+        let chat_template = ChatTemplate::detect(&gguf);
+        let add_bos = gguf
+            .data
+            .get_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(tokenizer.has_explicit_bos);
+        let sampler_config = SamplerConfig {
+            temperature: config.temperature,
+            top_k: config.top_k,
+            top_p: config.top_p,
+            repeat_penalty: config.repeat_penalty,
+            seed: config.seed,
+            ..Default::default()
+        };
+
+        Ok(Self {
+            gguf: Some(gguf),
+            model: Box::new(model),
+            tokenizer,
+            config: model_config,
+            backend: Arc::new(crate::backend::cpu::CpuBackend::new()),
+            sampler_config,
+            chat_template,
+            add_bos,
+            engine_config: config,
+            expert_store: None,
+        })
+    }
+
+    #[cfg(not(feature = "distributed"))]
+    fn load_distributed(
+        _config: EngineConfig,
+        _gguf: GgufFile,
+        _tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        Err(EngineError::Other(format!(
+            "--distributed {cluster_path} requires a build with --features distributed"
+        )))
+    }
+
     /// Load from a GGUF model file (existing path).
     fn load_gguf(mut config: EngineConfig) -> Result<Self, EngineError> {
         tracing::info!("Loading GGUF model from: {}", config.model_path);
@@ -579,6 +692,10 @@ impl Engine {
             Tokenizer::from_gguf(&gguf)?
         };
         tracing::info!("Vocabulary size: {}", tokenizer.vocab_size);
+
+        if let Some(cluster_path) = config.distributed_cluster.clone() {
+            return Self::load_distributed(config, gguf, tokenizer, &cluster_path);
+        }
 
         // Load model weights
         tracing::info!("Loading model weights...");

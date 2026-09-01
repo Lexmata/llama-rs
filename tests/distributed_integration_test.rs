@@ -1029,3 +1029,105 @@ async fn a_streaming_budget_below_the_floor_is_refused_by_the_shard() {
         err.message()
     );
 }
+
+// ---------------------------------------------------------------------------
+// CAI-53: the Engine can be pointed at a cluster.
+// ---------------------------------------------------------------------------
+
+/// `Engine::load` with `distributed_cluster` must build an engine whose model
+/// is the pipeline, not a local load -- and that engine's forward must match
+/// a single-node one. This is the seam `llama-rs run --distributed` goes
+/// through, so it is what makes everything else in this file reachable by a
+/// user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_engine_loads_a_distributed_model_from_a_cluster_toml() {
+    use llama_rs::engine::{Engine, EngineConfig};
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+
+    let (dir, path) = common::write_tiny_moe_gguf();
+    let ports = [find_free_port(), find_free_port()];
+    let _a = start_shard("eng-a", ports[0]).await;
+    let _b = start_shard("eng-b", ports[1]).await;
+    for port in ports {
+        wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    }
+
+    // A real TOML on disk, as a user would write it. `model_path` is left
+    // out on purpose: the engine supplies it from the model argument.
+    let toml_path = dir.path().join("cluster.toml");
+    std::fs::write(
+        &toml_path,
+        format!(
+            r#"
+model_path = ""
+use_gpu = false
+max_seq_len = 64
+local_load = true
+
+[[shards]]
+name = "eng-a"
+address = "127.0.0.1:{}"
+
+[[shards]]
+name = "eng-b"
+address = "127.0.0.1:{}"
+"#,
+            ports[0], ports[1]
+        ),
+    )
+    .unwrap();
+
+    let engine = Engine::load(EngineConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        distributed_cluster: Some(toml_path.to_string_lossy().into_owned()),
+        use_gpu: false,
+        ..Default::default()
+    })
+    .expect("the engine must load a distributed model from a cluster TOML");
+
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let backend: std::sync::Arc<dyn llama_rs::Backend> =
+        std::sync::Arc::from(llama_rs::backend::default_backend());
+    let mut ctx_d = InferenceContext::new(single.config(), backend.clone());
+    let mut ctx_s = InferenceContext::new(single.config(), backend.clone());
+    let vocab = single.config().vocab_size;
+
+    for tok in [1u32, 7, 3] {
+        let d = engine.model().forward(&[tok], &mut ctx_d).unwrap();
+        let s = single.forward(&[tok], &mut ctx_s).unwrap();
+        let d = d.as_f32().unwrap();
+        let s = s.as_f32().unwrap();
+        let worst = d[d.len() - vocab..]
+            .iter()
+            .zip(&s[s.len() - vocab..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            worst < 1e-4,
+            "engine's distributed model differs from single-node by {worst}"
+        );
+    }
+}
+
+/// Outside a tokio runtime the engine must refuse clearly, not panic inside
+/// `block_in_place`. The CLI enters a runtime before calling `Engine::load`;
+/// this pins the contract that makes that necessary.
+#[test]
+fn a_distributed_engine_outside_a_runtime_is_refused_clearly() {
+    use llama_rs::engine::{Engine, EngineConfig};
+    let (dir, path) = common::write_tiny_moe_gguf();
+    let toml_path = dir.path().join("cluster.toml");
+    std::fs::write(&toml_path, "model_path = \"\"\nlocal_load = true\n[[shards]]\nname = \"x\"\naddress = \"127.0.0.1:1\"\n").unwrap();
+
+    let err = Engine::load(EngineConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        distributed_cluster: Some(toml_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+    .err()
+    .expect("no runtime must be an error, not a panic");
+    assert!(
+        err.to_string().contains("runtime"),
+        "the error must say a runtime is required: {err}"
+    );
+}
