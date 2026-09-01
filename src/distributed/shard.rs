@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::backend::Backend;
+use crate::model::ModelSource;
 use crate::model::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, Linear, NormLayer, RMSNorm, TransformerLayer,
 };
@@ -26,11 +27,52 @@ use super::proto::{
 use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
 
 /// Internal state of a shard server, protected by a mutex for concurrent access.
+/// The layers a shard holds. Two shapes, because `DeepSeekLayer` (MLA, and
+/// with it every model this work is for) is a different type from
+/// `TransformerLayer` with a different cache and a different forward.
+enum ShardLayers {
+    Dense(Vec<TransformerLayer>),
+    Mla(Vec<crate::model::deepseek::DeepSeekLayer>),
+}
+
+impl ShardLayers {
+    fn len(&self) -> usize {
+        match self {
+            ShardLayers::Dense(v) => v.len(),
+            ShardLayers::Mla(v) => v.len(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// What a local load produced, handed from the blocking task back to the
+/// state lock. Constructed once per load and consumed immediately, so the
+/// variant size difference clippy flags is irrelevant here.
+#[allow(clippy::large_enum_variant)]
+enum Loaded {
+    Dense {
+        layers: Vec<TransformerLayer>,
+        config: ModelConfig,
+    },
+    Mla {
+        layers: Vec<crate::model::deepseek::DeepSeekLayer>,
+        cache: crate::model::deepseek::MlaKvCache,
+        top_k: Option<usize>,
+        config: ModelConfig,
+    },
+}
+
 struct ShardState {
-    /// Transformer layers assigned to this shard
-    layers: Vec<TransformerLayer>,
-    /// KV cache for this shard's layers
+    /// Layers assigned to this shard
+    layers: ShardLayers,
+    /// KV cache for dense layers
     kv_cache: Option<KVCache>,
+    /// KV cache for MLA layers (slot i serves the i-th layer of the range)
+    mla_cache: Option<crate::model::deepseek::MlaKvCache>,
+    /// DSA top-k in force; `None` = dense attention on every layer
+    dsa_top_k: Option<usize>,
     /// Computation backend (CPU or GPU)
     backend: Arc<dyn Backend>,
     /// Layer range this shard is responsible for
@@ -120,7 +162,9 @@ impl ShardServer {
 
         Self {
             state: Arc::new(Mutex::new(ShardState {
-                layers: Vec::new(),
+                layers: ShardLayers::Dense(Vec::new()),
+                mla_cache: None,
+                dsa_top_k: None,
                 kv_cache: None,
                 backend,
                 layer_range: 0..0,
@@ -385,7 +429,8 @@ impl ShardService for ShardServer {
         // each layer twice against a KV cache sized for one pass: silently
         // doubled computation and wrong output, with `layers_loaded`
         // reporting a plausible number.
-        state.layers.clear();
+        state.layers = ShardLayers::Dense(Vec::new());
+        state.mla_cache = None;
 
         while let Some(layer_data) = stream
             .message()
@@ -425,7 +470,10 @@ impl ShardService for ShardServer {
                 .as_ref()
                 .ok_or_else(|| Status::internal("model config not available"))?;
             let layer = build_layer_from_tensors(layer_idx, &tensors, config)?;
-            state.layers.push(layer);
+            match &mut state.layers {
+                ShardLayers::Dense(v) => v.push(layer),
+                ShardLayers::Mla(_) => unreachable!("reset to Dense above"),
+            }
             layers_loaded += 1;
 
             tracing::debug!(
@@ -437,7 +485,9 @@ impl ShardService for ShardServer {
         }
 
         // Sort layers by index for correct execution order
-        state.layers.sort_by_key(|l| l.layer_idx);
+        if let ShardLayers::Dense(v) = &mut state.layers {
+            v.sort_by_key(|l| l.layer_idx);
+        }
 
         tracing::info!(
             "Shard '{}': loaded {} layers ({}..{})",
@@ -494,62 +544,118 @@ impl ShardService for ShardServer {
         });
         let name = self.name.clone();
 
-        let layers =
-            tokio::task::spawn_blocking(move || -> Result<Vec<TransformerLayer>, Status> {
-                let mut loader = ModelLoader::load(&path).map_err(|e| {
-                    Status::not_found(format!("cannot open {}: {e}", path.display()))
-                })?;
+        let loaded = tokio::task::spawn_blocking(move || -> Result<Loaded, Status> {
+            let mut loader = ModelLoader::load(&path)
+                .map_err(|e| Status::not_found(format!("cannot open {}: {e}", path.display())))?;
 
-                // The Configure call described the model the coordinator planned
-                // from. If the file on this node is a different model, building
-                // its layers would succeed and the pipeline would run two models
-                // spliced together. Check the dimensions that would make that
-                // splice silent rather than a shape error.
-                let actual = loader.config();
-                let mismatches: Vec<String> = [
-                    ("num_layers", actual.num_layers, expected.num_layers),
-                    ("hidden_size", actual.hidden_size, expected.hidden_size),
-                    ("num_heads", actual.num_heads, expected.num_heads),
-                    ("num_kv_heads", actual.num_kv_heads, expected.num_kv_heads),
-                    ("head_dim", actual.head_dim, expected.head_dim),
-                ]
-                .iter()
-                .filter(|(_, a, e)| a != e)
-                .map(|(n, a, e)| format!("{n}: file has {a}, coordinator configured {e}"))
-                .collect();
-                if !mismatches.is_empty() {
-                    return Err(Status::invalid_argument(format!(
-                        "{} is not the model this shard was configured for ({})",
-                        path.display(),
-                        mismatches.join("; ")
-                    )));
-                }
+            // The Configure call described the model the coordinator planned
+            // from. If the file on this node is a different model, building
+            // its layers would succeed and the pipeline would run two models
+            // spliced together. Check the dimensions that would make that
+            // splice silent rather than a shape error.
+            let actual = loader.config();
+            let mismatches: Vec<String> = [
+                ("num_layers", actual.num_layers, expected.num_layers),
+                ("hidden_size", actual.hidden_size, expected.hidden_size),
+                ("num_heads", actual.num_heads, expected.num_heads),
+                ("num_kv_heads", actual.num_kv_heads, expected.num_kv_heads),
+                ("head_dim", actual.head_dim, expected.head_dim),
+            ]
+            .iter()
+            .filter(|(_, a, e)| a != e)
+            .map(|(n, a, e)| format!("{n}: file has {a}, coordinator configured {e}"))
+            .collect();
+            if !mismatches.is_empty() {
+                return Err(Status::invalid_argument(format!(
+                    "{} is not the model this shard was configured for ({})",
+                    path.display(),
+                    mismatches.join("; ")
+                )));
+            }
 
-                if let Some(cfg) = streaming {
-                    loader.set_streaming(cfg);
+            if let Some(cfg) = streaming {
+                loader.set_streaming(cfg);
+            }
+            tracing::info!(
+                "Shard '{name}': loading layers {}..{} from {}",
+                range.start,
+                range.end,
+                path.display()
+            );
+
+            // The shard has the whole GGUF, so it takes the whole config from
+            // it -- MLA dims, the DSA schedule, YaRN -- rather than the flat
+            // subset `Configure` carries. Only `max_seq_len` comes from the
+            // coordinator: that is a serving decision, not a property of the
+            // checkpoint.
+            let mut full_config = loader.config().clone();
+            full_config.max_seq_len = expected.max_seq_len;
+
+            if loader.architecture().uses_mla() {
+                let layers =
+                    crate::model::deepseek::load_deepseek_layers_in(&loader, range.clone())
+                        .map_err(|e| {
+                            Status::internal(format!("failed to build MLA layers: {e}"))
+                        })?;
+                if let Some(store) = loader.expert_store() {
+                    store
+                        .validate_budget(full_config.num_experts_per_token)
+                        .map_err(Status::invalid_argument)?;
                 }
-                tracing::info!(
-                    "Shard '{name}': loading layers {}..{} from {}",
+                let cache = crate::model::deepseek::mla_cache_for_layers(
+                    &layers,
                     range.start,
-                    range.end,
-                    path.display()
+                    &full_config,
                 );
+                let top_k = full_config.dsa.as_ref().map(|d| d.index_topk);
+                Ok(Loaded::Mla {
+                    layers,
+                    cache,
+                    top_k,
+                    config: full_config,
+                })
+            } else {
                 loader
                     .build_layers(range.clone())
+                    .map(|layers| Loaded::Dense {
+                        layers,
+                        config: full_config,
+                    })
                     .map_err(|e| Status::internal(format!("failed to build layers: {e}")))
-            })
-            .await
-            .map_err(|e| Status::internal(format!("load task failed: {e}")))??;
+            }
+        })
+        .await
+        .map_err(|e| Status::internal(format!("load task failed: {e}")))??;
 
-        let loaded = layers.len() as u32;
         let mut state = self.state.lock().await;
         // Replace, never append -- see `load_layers` for why.
-        state.layers = layers;
+        let n = match loaded {
+            Loaded::Dense { layers, config } => {
+                let n = layers.len() as u32;
+                state.layers = ShardLayers::Dense(layers);
+                state.mla_cache = None;
+                state.model_config = Some(config);
+                n
+            }
+            Loaded::Mla {
+                layers,
+                cache,
+                top_k,
+                config,
+            } => {
+                let n = layers.len() as u32;
+                state.layers = ShardLayers::Mla(layers);
+                state.mla_cache = Some(cache);
+                state.dsa_top_k = top_k;
+                state.model_config = Some(config);
+                n
+            }
+        };
 
         Ok(Response::new(LoadResponse {
             success: true,
-            message: format!("loaded {loaded} layers from local checkpoint"),
-            layers_loaded: loaded,
+            message: format!("loaded {n} layers from local checkpoint"),
+            layers_loaded: n,
         }))
     }
 
@@ -567,7 +673,7 @@ impl ShardService for ShardServer {
 
         let config = state
             .model_config
-            .as_ref()
+            .clone()
             .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
 
         let hidden_proto = req
@@ -583,42 +689,87 @@ impl ShardService for ShardServer {
         let ShardState {
             ref layers,
             ref mut kv_cache,
+            ref mut mla_cache,
             ref backend,
+            dsa_top_k,
+            layer_range: ref range,
             ..
         } = *state;
 
-        let kv_cache = kv_cache
-            .as_mut()
-            .ok_or_else(|| Status::internal("KV cache not initialized"))?;
+        // The DSA selection handed over by the previous stage, if any.
+        let mut carried: Option<Vec<u32>> = req
+            .has_carried_selection
+            .then_some(req.carried_selection.clone());
 
-        for (local_idx, layer) in layers.iter().enumerate() {
-            hidden = layer
-                .forward(
-                    &hidden,
-                    &mut kv_cache.k_cache[local_idx],
-                    &mut kv_cache.v_cache[local_idx],
-                    position,
-                    freq_base,
-                    freq_scale,
-                    backend.as_ref(),
-                    None,
-                    None,  // PLIE not supported in distributed shard path
-                    false, // skip_kv: distributed shards always update their local KV cache
-                )
-                .map_err(|e| {
-                    Status::internal(format!(
-                        "forward failed at layer {}: {}",
-                        layer.layer_idx, e
-                    ))
-                })?;
+        match layers {
+            ShardLayers::Dense(layers) => {
+                let kv_cache = kv_cache
+                    .as_mut()
+                    .ok_or_else(|| Status::internal("KV cache not initialized"))?;
+                for (local_idx, layer) in layers.iter().enumerate() {
+                    hidden = layer
+                        .forward(
+                            &hidden,
+                            &mut kv_cache.k_cache[local_idx],
+                            &mut kv_cache.v_cache[local_idx],
+                            position,
+                            freq_base,
+                            freq_scale,
+                            backend.as_ref(),
+                            None,
+                            None,  // PLIE not supported in distributed shard path
+                            false, // skip_kv: distributed shards always update their local KV cache
+                        )
+                        .map_err(|e| {
+                            Status::internal(format!(
+                                "forward failed at layer {}: {}",
+                                layer.layer_idx, e
+                            ))
+                        })?;
+                }
+                kv_cache.seq_len = position + 1;
+            }
+            ShardLayers::Mla(layers) => {
+                let cache = mla_cache
+                    .as_mut()
+                    .ok_or_else(|| Status::internal("MLA cache not initialized"))?;
+                let crate::model::deepseek::MlaKvCache {
+                    k_cache,
+                    v_cache,
+                    dsa_key_cache,
+                    dsa_scratch,
+                    ..
+                } = cache;
+                for (local_idx, layer) in layers.iter().enumerate() {
+                    let abs_idx = range.start + local_idx;
+                    crate::model::deepseek::forward_deepseek_layer_gated(
+                        layer,
+                        &mut hidden,
+                        &mut k_cache[local_idx],
+                        &mut v_cache[local_idx],
+                        &mut dsa_key_cache[local_idx],
+                        dsa_scratch,
+                        position,
+                        backend.as_ref(),
+                        &config,
+                        abs_idx,
+                        dsa_top_k,
+                        &mut carried,
+                    )
+                    .map_err(|e| {
+                        Status::internal(format!("forward failed at layer {abs_idx}: {e}"))
+                    })?;
+                }
+                cache.seq_len = position + 1;
+            }
         }
-
-        kv_cache.seq_len = position + 1;
 
         let output_proto = tensor_to_proto(&hidden);
         let latency_us = start.elapsed().as_micros() as u64;
 
         Ok(Response::new(ForwardResponse {
+            has_carried_selection: carried.is_some(),
+            carried_selection: carried.unwrap_or_default(),
             hidden_state: Some(output_proto),
             success: true,
             error: String::new(),
@@ -633,6 +784,9 @@ impl ShardService for ShardServer {
         let mut state = self.state.lock().await;
         if let Some(ref mut kv_cache) = state.kv_cache {
             kv_cache.reset();
+        }
+        if let Some(ref mut mla) = state.mla_cache {
+            mla.reset();
         }
         tracing::debug!("Shard '{}': KV cache reset", self.name);
 

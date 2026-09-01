@@ -254,6 +254,7 @@ async fn test_shard_load_and_forward() {
             hidden_state: Some(hidden_proto),
             position: 0,
             seq_len: 1,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -328,6 +329,7 @@ async fn test_two_shard_pipeline() {
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -340,6 +342,7 @@ async fn test_two_shard_pipeline() {
             hidden_state: fwd1.hidden_state,
             position: 0,
             seq_len: 1,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -356,6 +359,7 @@ async fn test_two_shard_pipeline() {
                 hidden_state: Some(tensor_to_proto(&hidden)),
                 position: 1,
                 seq_len: 2,
+                ..Default::default()
             })
             .await
             .unwrap()
@@ -413,6 +417,7 @@ async fn test_kv_cache_reset() {
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -434,6 +439,7 @@ async fn test_kv_cache_reset() {
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -465,6 +471,7 @@ async fn test_forward_before_configure_fails() {
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
+            ..Default::default()
         })
         .await;
 
@@ -1130,4 +1137,130 @@ fn a_distributed_engine_outside_a_runtime_is_refused_clearly() {
         err.to_string().contains("runtime"),
         "the error must say a runtime is required: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// CAI-53 B3: the models this work is actually for.
+// ---------------------------------------------------------------------------
+
+/// A GLM-5.2-shaped model -- MLA attention, MoE experts, and a DSA indexer
+/// schedule -- across two shards, matching the single-node model at every
+/// position.
+///
+/// The fixture carries the real GLM schedule: a dense prefix, then a `Full`
+/// layer (computes the DSA selection) followed by `Shared` layers (attend over
+/// it). A byte-balanced two-way split puts the stage boundary right after the
+/// `Full` layer, so the selection must cross the wire for the next stage to
+/// attend over anything -- that is the per-token `carried_selection` field,
+/// and this test is what makes it real. The straddle is asserted from the
+/// schedule itself before anything else runs.
+/// `index_topk = 2` keeps DSA genuinely sparse from position 2 on; a large
+/// top_k would be dense-equivalent and hide a broken hand-off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_two_shard_local_pipeline_matches_single_node_on_a_glm_dsa_model() {
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+
+    // freq 2, skip 0: Full at layers 1 and 3, Shared at 2. Without an explicit
+    // schedule the loader falls back to GLM-5.2's (freq 4, skip 3) and no
+    // layer in this four-layer fixture ever runs the indexer.
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full_scheduled(
+        2,
+        2,
+        common::MtpShape::SharedTables,
+        Some((2, 0)),
+    );
+
+    // Confirm the premise before relying on it, from the model's OWN schedule
+    // rather than a hard-coded layer count: the stage boundary must fall
+    // after a `Full` layer and before a `Shared` one, or a lost hand-off
+    // would be invisible here.
+    let plan = ModelLoader::plan_only(&path).unwrap();
+    let ranges = plan.partition(2);
+    let dsa = plan
+        .config
+        .dsa
+        .as_ref()
+        .expect("the GLM fixture carries a DSA schedule");
+    let boundary = ranges[0].end;
+    assert!(
+        boundary >= 1 && boundary < plan.config.num_layers,
+        "degenerate split {ranges:?}"
+    );
+    assert!(
+        dsa.layer_is_scheduled(boundary - 1) && !dsa.layer_is_scheduled(boundary),
+        "the split {ranges:?} must end stage 0 on a Full layer and start stage 1 on a \
+         Shared one, so the selection has to cross the wire; layer {} scheduled = {}, \
+         layer {boundary} scheduled = {}",
+        boundary - 1,
+        dsa.layer_is_scheduled(boundary - 1),
+        dsa.layer_is_scheduled(boundary)
+    );
+
+    let ports = [find_free_port(), find_free_port()];
+    let _a = start_shard("glm-a", ports[0]).await;
+    let _b = start_shard("glm-b", ports[1]).await;
+    for port in ports {
+        wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    }
+    let cluster = ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        shards: ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ShardSpec {
+                name: format!("glm-{i}"),
+                address: format!("127.0.0.1:{p}"),
+                layer_start: None,
+                layer_end: None,
+            })
+            .collect(),
+        use_gpu: false,
+        max_seq_len: 64,
+        local_load: true,
+        ..Default::default()
+    };
+    let distributed = Coordinator::new(cluster)
+        .setup_local()
+        .await
+        .expect("two shards must set up from a local GLM checkpoint");
+
+    let loader = ModelLoader::load(&path).unwrap();
+    let single = llama_rs::model::glm::build_glm_model(&loader).unwrap();
+    let backend: std::sync::Arc<dyn llama_rs::Backend> =
+        std::sync::Arc::from(llama_rs::backend::default_backend());
+    // The distributed model keeps a plain context (it only embeds and
+    // projects locally); the DeepSeek model insists on its own, which
+    // carries the MLA cache.
+    let mut ctx_d = InferenceContext::new(single.config(), backend.clone());
+    let mut ctx_s = single.create_context(backend.clone());
+    let vocab = single.config().vocab_size;
+
+    // Six tokens: positions 2..6 are past top_k, so the selection is sparse
+    // and a stage that lost it would attend over the wrong keys.
+    for (pos, tok) in [1u32, 5, 3, 9, 2, 7].iter().enumerate() {
+        let d = distributed
+            .forward(&[*tok], &mut ctx_d)
+            .expect("distributed forward");
+        let s = single
+            .forward(&[*tok], &mut ctx_s)
+            .expect("single-node forward");
+        let d = d.as_f32().unwrap();
+        let s = s.as_f32().unwrap();
+        let (d_last, s_last) = (&d[d.len() - vocab..], &s[s.len() - vocab..]);
+        let spread = s_last.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(
+            spread.is_finite() && spread > 1e-3,
+            "position {pos}: degenerate logits"
+        );
+        let worst = d_last
+            .iter()
+            .zip(s_last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            worst < 1e-4,
+            "position {pos}: GLM distributed and single-node logits differ by up to {worst}"
+        );
+    }
 }

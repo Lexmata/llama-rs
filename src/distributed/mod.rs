@@ -6,11 +6,15 @@
 //!
 //! # Architecture
 //!
-//! - **Coordinator**: Loads the GGUF model, partitions layers across shards,
-//!   holds token embedding and output projection locally, orchestrates the
-//!   forward pass pipeline.
-//! - **Shard**: Receives assigned layers from the coordinator, runs forward
-//!   passes on its local backend (CPU/GPU), manages its own KV cache.
+//! - **Coordinator**: Partitions layers across shards, holds token embedding
+//!   and output projection locally, orchestrates the forward pass pipeline.
+//!   With `local_load` it plans from the GGUF header alone and never
+//!   materializes the model.
+//! - **Shard**: Either receives dense layers from the coordinator
+//!   (`LoadLayers`) or, with `local_load`, builds its assigned range from a
+//!   copy of the checkpoint on its own disk (`LoadLocal`) -- the only path
+//!   that carries MoE, MLA and DSA layers. Runs forward passes on its local
+//!   backend (CPU/GPU), manages its own KV cache.
 //!
 //! # Usage
 //!

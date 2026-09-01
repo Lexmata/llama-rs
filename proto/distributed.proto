@@ -102,6 +102,15 @@ message ForwardRequest {
     uint32 position = 2;
     // Current sequence length (number of valid KV cache entries after this step)
     uint32 seq_len = 3;
+    // DSA (DeepSeek Sparse Attention) selection in force for THIS token,
+    // as left by the previous stage. Per-token state, not configuration:
+    // a `Full` layer computes it and every following `Shared` layer attends
+    // over it, so when a stage boundary falls between them it has to
+    // travel with the hidden state or the receiving stage attends over
+    // nothing. `has_carried_selection` distinguishes "none in force" from
+    // an empty selection.
+    bool has_carried_selection = 4;
+    repeated uint32 carried_selection = 5;
 }
 
 message ForwardResponse {
@@ -111,6 +120,10 @@ message ForwardResponse {
     string error = 3;
     // Self-reported forward pass latency in microseconds (for load balancing)
     uint64 forward_latency_us = 4;
+    // The DSA selection in force after this stage's layers, for the next
+    // stage. See ForwardRequest.
+    bool has_carried_selection = 5;
+    repeated uint32 carried_selection = 6;
 }
 
 // ---------------------------------------------------------------------------

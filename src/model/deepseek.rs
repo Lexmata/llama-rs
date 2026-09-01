@@ -634,53 +634,28 @@ impl DeepSeekModel {
         carried_selection: &mut Option<Vec<u32>>,
     ) -> ModelResult<()> {
         let layer = &self.layers[layer_idx];
-        // DSA only engages when BOTH the layer carries a loaded indexer AND
-        // the model's runtime top_k is `Some` (the `--dsa off` bypass sets
-        // it to `None`, forcing dense regardless of what's loaded).
-        // Disjoint field borrows of `cache`: `dsa_key_cache[layer_idx]` and
-        // `dsa_scratch` here, `k_cache[layer_idx]`/`v_cache[layer_idx]` in the
-        // forward call below — all four coexist because they name distinct
-        // fields.
-        let scheduled = self.dsa_layer_is_scheduled(layer_idx);
-        let dsa = match (&layer.dsa, self.dsa_top_k) {
-            (Some(indexer), Some(top_k)) if scheduled => {
-                let key_cache = cache.dsa_key_cache[layer_idx].as_mut().ok_or_else(|| {
-                    ModelError::ConfigError(format!(
-                        "layer {layer_idx} has a loaded DSA indexer but no key cache was \
-                         allocated (cache must come from DeepSeekModel::create_mla_cache)"
-                    ))
-                })?;
-                let scratch = cache.dsa_scratch.as_mut().ok_or_else(|| {
-                    ModelError::ConfigError(format!(
-                        "layer {layer_idx} has a loaded DSA indexer but no scratch was \
-                         allocated (cache must come from DeepSeekModel::create_mla_cache)"
-                    ))
-                })?;
-                Some((indexer, key_cache, scratch, top_k))
-            }
-            _ => None,
-        };
-        // A scheduled (`Full`) layer that is nonetheless not running an
-        // indexer — no indexer tensors loaded for it, or `--dsa off` — must
-        // still clear the carried selection. Otherwise it would silently
-        // pass an earlier `Full` layer's selection down the stack while
-        // claiming to be the layer that defines it.
-        if scheduled && dsa.is_none() {
-            *carried_selection = None;
-        }
-        forward_deepseek_layer(
+        // Disjoint field borrows of `cache`: the DSA slots and the K/V slots
+        // name distinct fields, so all four coexist.
+        let MlaKvCache {
+            k_cache,
+            v_cache,
+            dsa_key_cache,
+            dsa_scratch,
+            ..
+        } = cache;
+        forward_deepseek_layer_gated(
             layer,
             hidden,
-            &mut cache.k_cache[layer_idx],
-            &mut cache.v_cache[layer_idx],
+            &mut k_cache[layer_idx],
+            &mut v_cache[layer_idx],
+            &mut dsa_key_cache[layer_idx],
+            dsa_scratch,
             position,
             backend,
-            self.config.hidden_size,
-            self.config.norm_eps,
-            dsa,
+            &self.config,
+            layer_idx,
+            self.dsa_top_k,
             carried_selection,
-            // Main stack: committed routing, records heat as usual.
-            false,
         )
     }
 }
@@ -1621,6 +1596,144 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
 /// Build one DeepSeek transformer block from `blk.{layer_idx}.*` tensors.
 /// Used for the main stack and for the MTP head's block (which lives at
 /// layer index `num_layers`).
+/// Build only the DeepSeek/GLM layers in `range`, as a pipeline shard does.
+///
+/// Same per-layer builder and the same YaRN parameters `build_deepseek_model`
+/// uses, so a shard's layers are byte-identical to a single-node build's.
+/// The MTP `nextn` block is not a transformer layer and is never in range.
+pub fn load_deepseek_layers_in(
+    source: &dyn crate::model::ModelSource,
+    range: std::ops::Range<usize>,
+) -> ModelResult<Vec<DeepSeekLayer>> {
+    let config = source.config().clone();
+    if range.end > config.num_layers {
+        return Err(ModelError::ConfigError(format!(
+            "layer range {}..{} exceeds the model's {} layers",
+            range.start, range.end, config.num_layers
+        )));
+    }
+    let rc = &config.rope_config;
+    let yarn = crate::model::rope_yarn::YarnParams {
+        freq_base: rc.freq_base,
+        factor: rc.freq_scale,
+        original_max_position_embeddings: rc.original_max_position_embeddings as f32,
+        beta_fast: rc.yarn_beta_fast,
+        beta_slow: rc.yarn_beta_slow,
+        mscale: rc.yarn_mscale,
+        mscale_all_dim: rc.yarn_mscale_all_dim,
+    };
+    let mut layers = Vec::with_capacity(range.len());
+    for layer_idx in range {
+        layers.push(build_deepseek_layer(source, layer_idx, &config, yarn)?);
+    }
+    Ok(layers)
+}
+
+/// An MLA cache sized for `layers`, which are the model's layers starting at
+/// absolute index `first_layer`.
+///
+/// Slot `i` serves `layers[i]`. DSA key caches are enabled by the model's
+/// schedule at the ABSOLUTE index, because `DsaConfig::layer_is_scheduled`
+/// is defined over the whole model -- a shard that consulted it with local
+/// indices would run a different Full/Shared pattern from the single-node
+/// model and produce silently different output.
+pub fn mla_cache_for_layers(
+    layers: &[DeepSeekLayer],
+    first_layer: usize,
+    config: &ModelConfig,
+) -> MlaKvCache {
+    let mut cache = MlaKvCache::new(
+        layers.len(),
+        config.num_heads,
+        config.max_seq_len,
+        config.mla.qk_head_dim(),
+        config.mla.v_head_dim,
+    );
+    for (local, layer) in layers.iter().enumerate() {
+        if let Some(indexer) = &layer.dsa {
+            let scheduled = config
+                .dsa
+                .as_ref()
+                .is_some_and(|d| d.layer_is_scheduled(first_layer + local));
+            if scheduled {
+                cache.enable_dsa_layer(local, indexer.index_head_dim);
+            }
+            if cache.dsa_scratch.is_none() {
+                cache.dsa_scratch = Some(DsaScratch::new(
+                    indexer.index_n_heads,
+                    indexer.index_head_dim,
+                ));
+            }
+        }
+    }
+    cache
+}
+
+/// One layer's forward against explicit cache slots, with the DSA gating
+/// `DeepSeekModel::forward_layer` applies -- shared with it so the shard and
+/// the single-node model cannot disagree about when the indexer runs or when
+/// a carried selection is cleared.
+///
+/// `abs_layer_idx` is the layer's index in the WHOLE model; the schedule is
+/// defined over that, not over a shard's slice.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_deepseek_layer_gated(
+    layer: &DeepSeekLayer,
+    hidden: &mut Tensor,
+    k_cache: &mut Tensor,
+    v_cache: &mut Tensor,
+    dsa_key_cache: &mut Option<Tensor>,
+    dsa_scratch: &mut Option<DsaScratch>,
+    position: usize,
+    backend: &dyn Backend,
+    config: &ModelConfig,
+    abs_layer_idx: usize,
+    dsa_top_k: Option<usize>,
+    carried_selection: &mut Option<Vec<u32>>,
+) -> ModelResult<()> {
+    let scheduled = config
+        .dsa
+        .as_ref()
+        .is_some_and(|d| d.layer_is_scheduled(abs_layer_idx));
+    let dsa = match (&layer.dsa, dsa_top_k) {
+        (Some(indexer), Some(top_k)) if scheduled => {
+            let key_cache = dsa_key_cache.as_mut().ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "layer {abs_layer_idx} has a loaded DSA indexer but no key cache was \
+                     allocated"
+                ))
+            })?;
+            let scratch = dsa_scratch.as_mut().ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "layer {abs_layer_idx} has a loaded DSA indexer but no scratch was \
+                     allocated"
+                ))
+            })?;
+            Some((indexer, key_cache, scratch, top_k))
+        }
+        _ => None,
+    };
+    // A scheduled layer that is not running an indexer must still clear the
+    // carried selection, or it would pass an earlier Full layer's selection
+    // down the stack while claiming to be the layer that defines it.
+    if scheduled && dsa.is_none() {
+        *carried_selection = None;
+    }
+    forward_deepseek_layer(
+        layer,
+        hidden,
+        k_cache,
+        v_cache,
+        position,
+        backend,
+        config.hidden_size,
+        config.norm_eps,
+        dsa,
+        carried_selection,
+        false,
+    )
+}
+
 fn build_deepseek_layer(
     source: &dyn crate::model::ModelSource,
     layer_idx: usize,
