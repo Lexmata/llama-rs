@@ -75,6 +75,7 @@ pub mod backend;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod config;
+pub mod convert;
 #[cfg(feature = "council")]
 pub mod council;
 pub mod diagnostics;

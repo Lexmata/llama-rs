@@ -45,6 +45,37 @@ enum Commands {
         verbose: bool,
     },
 
+    /// Convert a SafeTensors checkpoint to GGUF, quantizing as it goes
+    Convert {
+        /// Source: a local SafeTensors directory, or `owner/repo` to fetch
+        /// from HuggingFace
+        source: String,
+
+        /// Output .gguf path. With --max-shard-size this is the stem the
+        /// `-00001-of-000NN` names are derived from.
+        #[arg(short, long)]
+        output: String,
+
+        /// Quantization for ordinary 2-D weights. Routers and the MTP head
+        /// are always Q8_0, 1-D tensors stay F32, and anything the block
+        /// size cannot divide steps down a tier.
+        #[arg(long, default_value = "q4_k")]
+        quantize: String,
+
+        /// Split the output once a shard reaches this size, e.g. `4G`
+        #[arg(long)]
+        max_shard_size: Option<String>,
+
+        /// Where to put downloaded shards when SOURCE is a repo id.
+        /// Needs room for one input shard, not the whole checkpoint.
+        #[arg(long)]
+        scratch: Option<String>,
+
+        /// Start over rather than continuing from an existing manifest
+        #[arg(long)]
+        no_resume: bool,
+    },
+
     /// Run inference on a model
     Run {
         /// Path to the model file (.gguf or .onnx)
@@ -726,6 +757,27 @@ fn main() {
     };
 
     match cli.command {
+        Commands::Convert {
+            source,
+            output,
+            quantize,
+            max_shard_size,
+            scratch,
+            no_resume,
+        } => {
+            if let Err(e) = run_convert(
+                &source,
+                &output,
+                &quantize,
+                max_shard_size.as_deref(),
+                scratch.as_deref(),
+                !no_resume,
+            ) {
+                eprintln!("Conversion failed: {e}");
+                std::process::exit(1);
+            }
+        }
+
         Commands::Info { model, verbose } => {
             let model_path = resolve_model_path(&model, &cfg);
             if let Err(e) = show_info(&model_path, verbose) {
@@ -2947,4 +2999,110 @@ fn run_council(
         }
         Ok(())
     })
+}
+
+/// `llama-rs convert` — SafeTensors to GGUF.
+///
+/// A bare `owner/repo` SOURCE is fetched from HuggingFace; anything that
+/// exists as a directory is converted in place. The distinction is made by
+/// looking at the filesystem first, so a local directory called `a/b` is
+/// never mistaken for a repo id.
+fn run_convert(
+    source: &str,
+    output: &str,
+    quantize: &str,
+    max_shard_size: Option<&str>,
+    scratch: Option<&str>,
+    resume: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use llama_rs::convert::run::{ConvertOptions, convert_directory};
+    use llama_rs::gguf::GgmlType;
+
+    let target = match quantize.to_lowercase().as_str() {
+        "q4_k" | "q4k" => GgmlType::Q4K,
+        "q5_k" | "q5k" => GgmlType::Q5K,
+        "q6_k" | "q6k" => GgmlType::Q6K,
+        "q8_0" | "q8" => GgmlType::Q8_0,
+        "f32" => GgmlType::F32,
+        other => {
+            return Err(format!(
+                "unknown quantization {other:?}; expected one of q4_k, q5_k, q6_k, q8_0, f32"
+            )
+            .into());
+        }
+    };
+
+    let max_shard_bytes = match max_shard_size {
+        Some(spec) => Some(parse_size(spec)?),
+        None => None,
+    };
+
+    let opts = ConvertOptions {
+        target,
+        max_shard_bytes,
+        resume,
+    };
+    let out_path = std::path::Path::new(output);
+
+    let src_path = std::path::Path::new(source);
+    let summary = if src_path.is_dir() {
+        convert_directory(src_path, out_path, &opts)?
+    } else {
+        #[cfg(not(feature = "huggingface"))]
+        {
+            let _ = scratch;
+            return Err(format!(
+                "{source} is not a directory, and this build has no HuggingFace \
+                 support to fetch it as a repository (build with --features \
+                 huggingface)"
+            )
+            .into());
+        }
+        #[cfg(feature = "huggingface")]
+        let scratch = scratch.map(std::path::PathBuf::from).unwrap_or_else(|| {
+            out_path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("llama-rs-convert-scratch")
+        });
+        #[cfg(feature = "huggingface")]
+        {
+            eprintln!(
+                "streaming {source} through {} -- one input shard resident at a time",
+                scratch.display()
+            );
+            llama_rs::convert::hub::convert_from_hub(source, out_path, &scratch, &opts, true)?
+        }
+    };
+
+    println!(
+        "Converted {} tensor(s) into {} shard(s) ({} already done)",
+        summary.tensors, summary.shards_written, summary.shards_skipped
+    );
+    if !summary.unmapped.is_empty() {
+        eprintln!(
+            "warning: {} source tensor(s) had no GGUF name and were NOT written:",
+            summary.unmapped.len()
+        );
+        for n in &summary.unmapped {
+            eprintln!("  {n}");
+        }
+    }
+    Ok(())
+}
+
+/// Parse a size like `4G`, `512M`, or a raw byte count.
+fn parse_size(spec: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let s = spec.trim();
+    let (digits, mult) = match s.chars().last() {
+        Some('G') | Some('g') => (&s[..s.len() - 1], 1024u64 * 1024 * 1024),
+        Some('M') | Some('m') => (&s[..s.len() - 1], 1024u64 * 1024),
+        Some('K') | Some('k') => (&s[..s.len() - 1], 1024u64),
+        _ => (s, 1),
+    };
+    let n: u64 = digits.trim().parse().map_err(|_| {
+        format!("cannot parse size {spec:?}; expected e.g. 4G, 512M or a byte count")
+    })?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("size {spec:?} overflows").into())
 }

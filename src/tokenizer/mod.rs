@@ -2140,6 +2140,139 @@ impl Tokenizer {
     }
 }
 
+impl Tokenizer {
+    /// Emit this tokenizer as GGUF `tokenizer.ggml.*` metadata.
+    ///
+    /// The exact inverse of `Tokenizer::from_gguf`, and it lives next to it
+    /// on purpose: the two must agree about the token-type numbering, the
+    /// `"a b"` merge encoding and the model string, and splitting them
+    /// across modules is how they drift. It is also the only place with
+    /// access to the private vocabulary fields.
+    ///
+    /// Without this the offline converter writes a GGUF that
+    /// `Tokenizer::from_gguf` refuses -- `tokenizer.ggml.tokens` is a hard
+    /// requirement there -- so the file would carry correct weights and be
+    /// unloadable.
+    pub(crate) fn to_gguf_metadata(&self) -> Vec<(String, crate::gguf::MetadataValue)> {
+        use crate::gguf::{MetadataArray, MetadataValue};
+
+        let mut kv: Vec<(String, MetadataValue)> = Vec::new();
+
+        kv.push((
+            "tokenizer.ggml.model".to_string(),
+            MetadataValue::String(self.tokenizer_type.to_gguf_str().to_string()),
+        ));
+
+        kv.push((
+            "tokenizer.ggml.tokens".to_string(),
+            MetadataValue::Array(MetadataArray {
+                values: self
+                    .id_to_token
+                    .iter()
+                    .map(|t| MetadataValue::String(t.clone()))
+                    .collect(),
+            }),
+        ));
+
+        // Scores are Unigram log-probabilities. Emitted unconditionally so
+        // the array lengths line up with `tokens` on reload; an all-zero
+        // score vector is what a BPE vocabulary legitimately has.
+        kv.push((
+            "tokenizer.ggml.scores".to_string(),
+            MetadataValue::Array(MetadataArray {
+                values: self
+                    .scores
+                    .iter()
+                    .map(|s| MetadataValue::Float32(*s))
+                    .collect(),
+            }),
+        ));
+
+        // Int32, and the 1/2/3/6 numbering, both mirror `load_token_types`.
+        kv.push((
+            "tokenizer.ggml.token_type".to_string(),
+            MetadataValue::Array(MetadataArray {
+                values: self
+                    .token_types
+                    .iter()
+                    .map(|t| {
+                        MetadataValue::Int32(match t {
+                            TokenType::Normal => 1,
+                            TokenType::Unknown => 2,
+                            TokenType::Control => 3,
+                            TokenType::Byte => 6,
+                        })
+                    })
+                    .collect(),
+            }),
+        ));
+
+        // Merges are stored as `"<left> <right>"` and must come back out in
+        // priority order, because `load_merges` takes the array index as the
+        // priority. The internal map is keyed by pair, so sort by the stored
+        // priority rather than trusting HashMap iteration order -- otherwise
+        // the same tokenizer round-trips to a different merge ranking on
+        // every run.
+        if !self.merges.is_empty() {
+            /// `(left id, right id)` and `(merged id, priority)`, as stored.
+            type MergeEntry<'a> = (&'a (u32, u32), &'a (u32, usize));
+            let mut ordered: Vec<MergeEntry<'_>> = self.merges.iter().collect();
+            ordered.sort_by_key(|(_, (_, priority))| *priority);
+            kv.push((
+                "tokenizer.ggml.merges".to_string(),
+                MetadataValue::Array(MetadataArray {
+                    values: ordered
+                        .iter()
+                        .filter_map(|((a, b), _)| {
+                            let left = self.id_to_token.get(*a as usize)?;
+                            let right = self.id_to_token.get(*b as usize)?;
+                            Some(MetadataValue::String(format!("{left} {right}")))
+                        })
+                        .collect(),
+                }),
+            ));
+        }
+
+        kv.push((
+            "tokenizer.ggml.bos_token_id".to_string(),
+            MetadataValue::Uint32(self.special_tokens.bos_token_id),
+        ));
+        kv.push((
+            "tokenizer.ggml.eos_token_id".to_string(),
+            MetadataValue::Uint32(self.special_tokens.eos_token_id),
+        ));
+        if let Some(pad) = self.special_tokens.pad_token_id {
+            kv.push((
+                "tokenizer.ggml.padding_token_id".to_string(),
+                MetadataValue::Uint32(pad),
+            ));
+        }
+        if let Some(unk) = self.special_tokens.unk_token_id {
+            kv.push((
+                "tokenizer.ggml.unknown_token_id".to_string(),
+                MetadataValue::Uint32(unk),
+            ));
+        }
+
+        kv
+    }
+}
+
+impl TokenizerType {
+    /// The `tokenizer.ggml.model` string for this type.
+    ///
+    /// Deliberately NOT the inverse of `from_gguf_str`, which is many-to-one
+    /// (`"llama"`, `"bpe"` and `"gpt2"` all map to `BPE`). This picks the
+    /// canonical spelling for each type, and `from_gguf_str` accepts it.
+    pub(crate) fn to_gguf_str(self) -> &'static str {
+        match self {
+            Self::BPE | Self::TikToken | Self::Unknown => "bpe",
+            Self::SentencePiece => "sentencepiece",
+            Self::WordPiece => "wordpiece",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,559 @@
+//! Converting straight from a HuggingFace repository.
+//!
+//! The property this exists for is **peak disk = output + one input shard**.
+//! A 756 GB checkpoint does not fit anywhere convenient, so the loop pulls
+//! one shard, converts what depends on it, releases it, and moves on. That
+//! only works because the plan is computed first, from headers alone
+//! ([`super::plan`]), so the converter knows before it fetches anything which
+//! output shard each tensor belongs to -- and therefore when an input shard
+//! is finished with.
+//!
+//! Correctness rests on one invariant, asserted rather than assumed: an
+//! output shard must never need a tensor from an input shard already
+//! deleted. The planner preserves input order so that holds, and
+//! [`plan_is_delete_safe`] re-checks it here rather than trusting it, because
+//! the consequence of being wrong is a half-converted checkpoint and a
+//! re-download.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use super::plan::{SourceTensor, header_range, parse_safetensors_header};
+use crate::gguf::GgufError;
+use crate::huggingface::HfClient;
+
+/// SafeTensors files in a repository, in a deterministic order.
+///
+/// Prefers `model.safetensors.index.json`'s shard list when present, since
+/// that is the checkpoint's own statement of what belongs to it; falls back
+/// to whatever `.safetensors` files the tree lists.
+pub(crate) fn discover_shards(client: &HfClient, repo: &str) -> Result<Vec<String>, GgufError> {
+    let files = client
+        .list_files(repo)
+        .map_err(|e| GgufError::InvalidData(format!("cannot list {repo}: {e}")))?;
+
+    let mut shards: Vec<String> = files
+        .iter()
+        .filter(|f| f.is_file())
+        .map(|f| f.filename().to_string())
+        .filter(|n| n.ends_with(".safetensors"))
+        .collect();
+
+    if shards.is_empty() {
+        return Err(GgufError::InvalidData(format!(
+            "{repo} contains no .safetensors files"
+        )));
+    }
+    // Lexicographic order matches the `-00001-of-000NN` naming these
+    // checkpoints use, so it is also load order.
+    shards.sort();
+    Ok(shards)
+}
+
+/// Read every shard's tensor table without downloading any weight data.
+///
+/// Two range requests per shard: eight bytes for the header length, then the
+/// header itself. On a 163-shard checkpoint that is a few megabytes instead
+/// of 756 gigabytes.
+pub(crate) fn fetch_shard_tables(
+    client: &HfClient,
+    repo: &str,
+    shards: &[String],
+) -> Result<Vec<SourceTensor>, GgufError> {
+    let mut all = Vec::new();
+    for shard in shards {
+        let prefix = client.download_range(repo, shard, 0, 7).map_err(|e| {
+            GgufError::InvalidData(format!("{shard}: cannot read header length: {e}"))
+        })?;
+        let (start, end) = header_range(&prefix)?;
+        let header = client
+            .download_range(repo, shard, start, end)
+            .map_err(|e| GgufError::InvalidData(format!("{shard}: cannot read header: {e}")))?;
+        all.extend(parse_safetensors_header(&header, shard)?);
+    }
+    Ok(all)
+}
+
+/// Check that no input shard is needed after the loop has moved past it.
+///
+/// Returns the offending pair rather than a bool so the error can say which
+/// tensor breaks the assumption. This is cheap and the alternative is
+/// discovering it hours in, with the shard already deleted.
+pub(crate) fn plan_is_delete_safe(tensors: &[SourceTensor]) -> Result<(), GgufError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut current: Option<&str> = None;
+    for t in tensors {
+        match current {
+            Some(c) if c == t.shard => {}
+            _ => {
+                if seen.contains(t.shard.as_str()) {
+                    return Err(GgufError::InvalidData(format!(
+                        "tensor {} needs input shard {}, which the conversion order \
+                         has already finished with; delete-as-you-go would have \
+                         removed it",
+                        t.name, t.shard
+                    )));
+                }
+                if let Some(c) = current {
+                    seen.insert(c);
+                }
+                current = Some(&t.shard);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Input shards a given set of tensors draws from.
+pub(crate) fn shards_used(tensors: &[SourceTensor]) -> BTreeSet<String> {
+    tensors.iter().map(|t| t.shard.clone()).collect()
+}
+
+/// Fetch one shard into the cache and return its local path.
+pub(crate) fn fetch_shard(
+    client: &HfClient,
+    repo: &str,
+    shard: &str,
+    show_progress: bool,
+) -> Result<PathBuf, GgufError> {
+    client
+        .download_file(repo, shard, show_progress)
+        .map_err(|e| GgufError::InvalidData(format!("cannot download {shard}: {e}")))
+}
+
+/// Delete a fetched shard once nothing else needs it.
+///
+/// A failure here is reported but not fatal: the conversion's output is
+/// already correct, and turning "could not free 5 GB" into a lost multi-hour
+/// run would be the wrong trade. The user is told so they can clean up.
+pub(crate) fn release_shard(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        eprintln!(
+            "warning: could not delete {} after converting it ({e}); the conversion \
+             is unaffected but disk will not be reclaimed until you remove it",
+            path.display()
+        );
+    }
+}
+
+/// Convert a HuggingFace repository, holding at most one input shard.
+///
+/// Peak disk is the output plus a single input shard: a 756 GB checkpoint
+/// converts on a machine with room for 5 GB of it, which is the entire reason
+/// this exists.
+///
+/// The order is: list the shards, fetch each one's SafeTensors header by
+/// range request, plan the whole output from those headers, then walk the
+/// shards -- fetch, convert to the matching output shard, delete. Output
+/// shards are aligned to input shards so no output shard ever needs two
+/// inputs resident at once.
+pub fn convert_from_hub(
+    repo: &str,
+    out_path: &Path,
+    scratch: &Path,
+    opts: &super::run::ConvertOptions,
+    show_progress: bool,
+) -> Result<super::run::ConvertSummary, GgufError> {
+    let client = HfClient::with_cache_dir(scratch.to_path_buf());
+    let shards = discover_shards(&client, repo)?;
+    if show_progress {
+        eprintln!("{repo}: {} input shard(s)", shards.len());
+    }
+
+    // config.json is required to name tensors; tokenizer.json is optional.
+    // Both are small and both must be resident for the whole run.
+    client
+        .download_file(repo, "config.json", false)
+        .map_err(|e| GgufError::InvalidData(format!("{repo}: cannot fetch config.json: {e}")))?;
+    let _ = client.download_file(repo, "tokenizer.json", false);
+
+    let work_dir = client.get_cached_path(repo, "config.json");
+    let work_dir = work_dir
+        .parent()
+        .ok_or_else(|| GgufError::InvalidData("scratch path has no parent".into()))?
+        .to_path_buf();
+
+    let source = HubShards {
+        client,
+        repo: repo.to_string(),
+        shards,
+        scratch: work_dir,
+        progress: show_progress,
+    };
+    convert_streaming(&source, out_path, opts, repo)
+}
+
+/// Where input shards come from, so the streaming loop can be driven from a
+/// local directory in tests and from the Hub in production.
+///
+/// The loop's correctness -- partition, index rewriting, ordering, resume --
+/// has nothing to do with HTTP, and testing it against a network would test
+/// the network instead.
+pub trait ShardSource {
+    /// Input shard filenames, in conversion order.
+    fn shards(&self) -> &[String];
+    /// The directory the loop reads from; also where `index.json` is written.
+    fn work_dir(&self) -> &Path;
+    /// Make `shard` present in `work_dir`.
+    fn ensure_local(&self, shard: &str) -> Result<(), GgufError>;
+    /// The shard's SafeTensors header, WITHOUT making it resident.
+    ///
+    /// Separate from `ensure_local` on purpose: the planning pass needs every
+    /// shard's header, and if reading one required downloading it, the whole
+    /// checkpoint would be on disk before conversion started -- which is the
+    /// bound this design exists to avoid. Over HTTP this is two range
+    /// requests; locally it is a short read.
+    fn read_header(&self, shard: &str) -> Result<Vec<u8>, GgufError>;
+    /// Release `shard` once nothing else needs it.
+    fn release(&self, shard: &str);
+}
+
+/// Hub-backed source: fetches into a scratch directory, deletes after use.
+pub struct HubShards {
+    client: HfClient,
+    repo: String,
+    shards: Vec<String>,
+    scratch: PathBuf,
+    progress: bool,
+}
+
+impl ShardSource for HubShards {
+    fn shards(&self) -> &[String] {
+        &self.shards
+    }
+    fn work_dir(&self) -> &Path {
+        &self.scratch
+    }
+    fn ensure_local(&self, shard: &str) -> Result<(), GgufError> {
+        if self.progress {
+            eprintln!("fetching {shard}");
+        }
+        fetch_shard(&self.client, &self.repo, shard, self.progress)?;
+        Ok(())
+    }
+    fn read_header(&self, shard: &str) -> Result<Vec<u8>, GgufError> {
+        let prefix = self
+            .client
+            .download_range(&self.repo, shard, 0, 7)
+            .map_err(|e| {
+                GgufError::InvalidData(format!("{shard}: cannot read header length: {e}"))
+            })?;
+        let (start, end) = header_range(&prefix)?;
+        self.client
+            .download_range(&self.repo, shard, start, end)
+            .map_err(|e| GgufError::InvalidData(format!("{shard}: cannot read header: {e}")))
+    }
+    fn release(&self, shard: &str) {
+        release_shard(&self.client.get_cached_path(&self.repo, shard));
+    }
+}
+
+/// Local source: everything is already present, nothing is deleted.
+pub struct LocalShards {
+    pub dir: PathBuf,
+    pub shards: Vec<String>,
+}
+
+impl ShardSource for LocalShards {
+    fn shards(&self) -> &[String] {
+        &self.shards
+    }
+    fn work_dir(&self) -> &Path {
+        &self.dir
+    }
+    fn ensure_local(&self, _shard: &str) -> Result<(), GgufError> {
+        Ok(())
+    }
+    fn read_header(&self, shard: &str) -> Result<Vec<u8>, GgufError> {
+        read_header_from_file(&self.dir.join(shard))
+    }
+    fn release(&self, _shard: &str) {}
+}
+
+/// Point `model.safetensors.index.json` at exactly one shard.
+///
+/// This is the mechanism that lets the loop hold a single shard.
+/// `SafeTensorsLoader` opens every shard the index names, so with the real
+/// index present it would demand the whole checkpoint. Rewriting the index to
+/// describe only the resident shard makes the loader see a complete, if
+/// small, checkpoint.
+///
+/// The file being rewritten is a copy in the work directory, never the
+/// source: for the Hub path it is a download, and for the local path the
+/// original is preserved and restored by [`restore_index`].
+fn narrow_index_to(
+    work_dir: &Path,
+    shard: &str,
+    hf_names: &[(String, String)],
+) -> Result<(), GgufError> {
+    // HuggingFace names, because this file is read by the SafeTensors layer,
+    // which has not done any renaming yet.
+    let weight_map: serde_json::Map<String, serde_json::Value> = hf_names
+        .iter()
+        .filter(|(_, s)| s == shard)
+        .map(|(n, _)| (n.clone(), serde_json::Value::String(shard.to_string())))
+        .collect();
+    if weight_map.is_empty() {
+        return Err(GgufError::InvalidData(format!(
+            "{shard} contributes no tensors; the header scan and the shard list \
+             disagree"
+        )));
+    }
+    let index = serde_json::json!({ "weight_map": weight_map });
+    std::fs::write(
+        work_dir.join("model.safetensors.index.json"),
+        serde_json::to_string(&index)
+            .map_err(|e| GgufError::InvalidData(format!("cannot build index: {e}")))?,
+    )?;
+    Ok(())
+}
+
+/// Restore whatever index was there before, or remove ours if there was none.
+fn restore_index(work_dir: &Path, original: Option<&str>) {
+    let path = work_dir.join("model.safetensors.index.json");
+    let result = match original {
+        Some(text) => std::fs::write(&path, text),
+        None => std::fs::remove_file(&path).or(Ok(())),
+    };
+    if let Err(e) = result {
+        eprintln!(
+            "warning: could not restore {} ({e}); the conversion is unaffected",
+            path.display()
+        );
+    }
+}
+
+/// Convert one input shard at a time, holding at most one resident.
+///
+/// This is the property the whole converter exists for: peak disk is the
+/// output plus a single input shard, so a 756 GB checkpoint converts on a
+/// machine with room for 5 GB of it.
+///
+/// Output shards are aligned to input shards
+/// ([`super::plan::plan_by_input_shard`]) because the alternative -- a
+/// byte-cap partition -- can place one output shard's tensors across several
+/// inputs, which forces them all to be resident at once.
+pub fn convert_streaming(
+    source: &dyn ShardSource,
+    out_path: &Path,
+    opts: &super::run::ConvertOptions,
+    source_id: &str,
+) -> Result<super::run::ConvertSummary, GgufError> {
+    let work_dir = source.work_dir();
+    let shards = source.shards().to_vec();
+
+    // Plan from headers, before any weight data exists locally.
+    let index_path = work_dir.join("model.safetensors.index.json");
+    let original_index = std::fs::read_to_string(&index_path).ok();
+
+    let raw = read_all_headers(&shards, source)?;
+
+    // Headers give HuggingFace names; everything downstream -- `load_tensor`
+    // and the GGUF tensor names themselves -- speaks the internal ones. Map
+    // here rather than at write time so the plan, the manifest fingerprint
+    // and the output all agree on one naming.
+    let hf_index: Vec<(String, String)> = raw
+        .iter()
+        .map(|t| (t.name.clone(), t.shard.clone()))
+        .collect();
+    let (tensors, unmappable) = map_to_internal_names(work_dir, raw)?;
+    if tensors.is_empty() {
+        return Err(GgufError::InvalidData(format!(
+            "{} has no tensors this build knows how to name",
+            work_dir.display()
+        )));
+    }
+    plan_is_delete_safe(&tensors)?;
+    let plan = super::plan::plan_by_input_shard(tensors.clone(), &shards, opts.target)?;
+
+    let out_dir = out_path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(out_dir)?;
+
+    let mut manifest = match super::manifest::Manifest::load(out_dir)? {
+        Some(m) if opts.resume => {
+            m.check_resumable(source_id, &plan)?;
+            m
+        }
+        Some(_) => {
+            return Err(GgufError::InvalidData(format!(
+                "{} already holds a conversion manifest; pass resume, or use an \
+                 empty output directory",
+                out_dir.display()
+            )));
+        }
+        None => super::manifest::Manifest::new(source_id, &plan),
+    };
+
+    let mut written = 0usize;
+    let mut skipped = 0usize;
+    let mut unmapped: Vec<String> = unmappable;
+    let mut metadata: Option<Vec<crate::gguf::MetadataValue>> = None;
+    let _ = &mut metadata;
+
+    let mut shard_metadata: Vec<(String, crate::gguf::MetadataValue)> = Vec::new();
+
+    for (out_idx, shard) in shards.iter().enumerate() {
+        if manifest.is_complete(out_idx) {
+            skipped += 1;
+            continue;
+        }
+        source.ensure_local(shard)?;
+        narrow_index_to(work_dir, shard, &hf_index)?;
+
+        let loader = crate::safetensors::SafeTensorsLoader::load(work_dir).map_err(|e| {
+            GgufError::InvalidData(format!(
+                "cannot open {} for {shard}: {e}",
+                work_dir.display()
+            ))
+        })?;
+
+        // Metadata is written into output shard 0 only, and it needs the
+        // config -- which comes from config.json, not from whichever shard
+        // happens to be resident, so any iteration can produce it.
+        if out_idx == 0 {
+            shard_metadata = super::run::checkpoint_metadata(&loader, work_dir)?;
+        }
+
+        super::run::write_planned_shard(&loader, &plan, out_idx, out_path, &shard_metadata)?;
+        drop(loader);
+
+        manifest.mark_complete(out_idx, out_dir)?;
+        written += 1;
+        source.release(shard);
+    }
+
+    restore_index(work_dir, original_index.as_deref());
+
+    unmapped.sort();
+    unmapped.dedup();
+    Ok(super::run::ConvertSummary {
+        shards_written: written,
+        shards_skipped: skipped,
+        tensors: plan.tensors.len(),
+        unmapped,
+    })
+}
+
+/// Translate header-derived HuggingFace names into internal GGUF names.
+///
+/// Returns the mapped tensors and the names that have no mapping. The latter
+/// are reported rather than dropped silently -- a converter that quietly
+/// writes a smaller model than it was given is the failure this whole report
+/// exists to catch. `*_scale_inv` companions are excluded because the FP8
+/// dequantization consumes them by design.
+fn map_to_internal_names(
+    work_dir: &Path,
+    raw: Vec<SourceTensor>,
+) -> Result<(Vec<SourceTensor>, Vec<String>), GgufError> {
+    let config_path = work_dir.join("config.json");
+    let config_text = std::fs::read_to_string(&config_path).map_err(|e| {
+        GgufError::InvalidData(format!("cannot read {}: {e}", config_path.display()))
+    })?;
+    let hf = crate::model::HfConfig::from_json(&config_text)
+        .map_err(|e| GgufError::InvalidData(format!("cannot parse config.json: {e}")))?;
+
+    let hf_names: Vec<String> = raw.iter().map(|t| t.name.clone()).collect();
+    let mapper =
+        crate::safetensors::TensorNameMapper::from_tensor_names(&hf_names, hf.architecture());
+
+    let mut mapped = Vec::with_capacity(raw.len());
+    let mut unmapped = Vec::new();
+    for mut t in raw {
+        match mapper.to_internal(&t.name) {
+            Some(internal) => {
+                t.name = internal.to_string();
+                mapped.push(t);
+            }
+            None => {
+                if !t.name.ends_with("_scale_inv") {
+                    unmapped.push(t.name);
+                }
+            }
+        }
+    }
+    // The partition depends on order, and the mapping can reorder nothing --
+    // but sort within shard for a reproducible plan regardless of header
+    // iteration order.
+    mapped.sort_by(|a, b| a.shard.cmp(&b.shard).then_with(|| a.name.cmp(&b.name)));
+    Ok((mapped, unmapped))
+}
+
+/// Read each shard's header from the local work directory.
+///
+/// The Hub path could read these by range request without downloading, but
+/// the loop has to fetch every shard anyway; reading locally keeps one code
+/// path and means the header scan cannot disagree with the bytes actually
+/// converted.
+fn read_all_headers(
+    shards: &[String],
+    source: &dyn ShardSource,
+) -> Result<Vec<SourceTensor>, GgufError> {
+    let mut all = Vec::new();
+    for shard in shards {
+        let header = source.read_header(shard)?;
+        all.extend(parse_safetensors_header(&header, shard)?);
+    }
+    Ok(all)
+}
+
+/// Read a SafeTensors header off a local file: the 8-byte length, then that
+/// many bytes. Reads only the header, never the tensor data behind it.
+pub fn read_header_from_file(path: &Path) -> Result<Vec<u8>, GgufError> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut prefix = [0u8; 8];
+    f.read_exact(&mut prefix)?;
+    let (start, end) = header_range(&prefix)?;
+    let mut header = vec![0u8; (end - start + 1) as usize];
+    f.read_exact(&mut header)?;
+    Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(name: &str, shard: &str) -> SourceTensor {
+        SourceTensor {
+            name: name.to_string(),
+            dtype: "BF16".into(),
+            shape: vec![256, 4],
+            shard: shard.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_monotonic_order_is_delete_safe() {
+        let ts = vec![t("a", "s1"), t("b", "s1"), t("c", "s2"), t("d", "s3")];
+        assert!(plan_is_delete_safe(&ts).is_ok());
+    }
+
+    /// The whole reason the check exists: revisiting a shard after moving on
+    /// means the loop would have deleted it already.
+    #[test]
+    fn revisiting_an_earlier_shard_is_refused() {
+        let ts = vec![t("a", "s1"), t("b", "s2"), t("c", "s1")];
+        let err = plan_is_delete_safe(&ts).expect_err("s1 is revisited after s2");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("s1") && msg.contains('c'),
+            "error must name the shard and the tensor: {msg}"
+        );
+    }
+
+    /// Interleaving within a single shard is fine; only leaving and
+    /// returning is not.
+    #[test]
+    fn consecutive_runs_of_the_same_shard_are_fine() {
+        let ts = vec![t("a", "s1"), t("b", "s1"), t("c", "s1")];
+        assert!(plan_is_delete_safe(&ts).is_ok());
+    }
+
+    #[test]
+    fn shards_used_dedupes_and_orders() {
+        let ts = vec![t("a", "s2"), t("b", "s1"), t("c", "s2")];
+        let used = shards_used(&ts);
+        assert_eq!(used.len(), 2);
+        assert_eq!(used.iter().next().unwrap(), "s1");
+    }
+}

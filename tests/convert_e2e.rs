@@ -1,0 +1,539 @@
+//! CAI-47: end-to-end offline conversion.
+//!
+//! `convert_directory` deliberately takes a local path rather than only a
+//! repo id, so the whole pipeline -- planning, metadata emission, FP8
+//! dequantization, requantization, split writing -- can be exercised against
+//! a fixture instead of a 756 GB download. These are those exercises.
+
+mod common;
+
+use llama_rs::convert::run::{ConvertOptions, convert_directory};
+use llama_rs::gguf::GgufFile;
+
+/// The whole point, end to end: an FP8 SafeTensors checkpoint in, a GGUF
+/// out, and that GGUF loads.
+///
+/// This is the only test that exercises the pieces together -- planning,
+/// metadata emission, FP8 dequantization, requantization, and the writer
+/// -- and it is the reason `convert_directory` takes a local path rather
+/// than only a repo id. Nothing here needs a network or a 756 GB
+/// checkout.
+#[test]
+fn an_fp8_checkpoint_converts_to_a_loadable_gguf() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("converted.gguf");
+
+    let summary = convert_directory(&path, &out, &ConvertOptions::default())
+        .expect("conversion must succeed");
+
+    assert!(summary.tensors > 0, "converted no tensors");
+    assert_eq!(summary.shards_written, 1);
+    assert!(out.exists(), "no output file");
+
+    // The real assertion: the reader accepts it. A GGUF with correct
+    // weights but absent or wrong metadata is unloadable, which is the
+    // failure this whole slice exists to prevent.
+    let gguf = GgufFile::open(&out).expect("the converted GGUF must open");
+    assert!(
+        gguf.data.get_string("general.architecture").is_some(),
+        "output carries no architecture"
+    );
+    assert_eq!(gguf.data.tensors.len(), summary.tensors);
+}
+
+/// The converted weights must be the SOURCE weights.
+///
+/// Every other test here is structural -- the file opens, the counts match.
+/// A converter that wrote all zeros, transposed a matrix, or put the right
+/// tensors under the wrong names would pass all of them. This one recomputes
+/// what expert 0's `down` projection should dequantize to, straight from the
+/// fixture's own seeding rule, and compares it to what actually landed in the
+/// GGUF.
+///
+/// The fused expert tensor is 3-D, so the planner routes it to F32 and the
+/// comparison is exact rather than tolerance-bounded.
+#[test]
+fn converted_weights_match_the_source_values() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("converted.gguf");
+
+    convert_directory(&path, &out, &ConvertOptions::default()).unwrap();
+    let gguf = GgufFile::open(&out).unwrap();
+
+    let name = "blk.0.ffn_down_exps.weight";
+    let info = gguf
+        .data
+        .get_tensor(name)
+        .unwrap_or_else(|| panic!("{name} missing from the converted file"));
+    assert_eq!(
+        info.dtype,
+        llama_rs::gguf::GgmlType::F32,
+        "a 3-D fused expert tensor should take the F32 path"
+    );
+
+    let bytes = gguf.tensor_data(name).expect("no data for {name}");
+    let got: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+
+    // Expert 0's slice of the fused tensor, recomputed from the fixture's
+    // own parameters rather than copied from it.
+    let (rows, cols, seed) = common::st_fp8_expert_params(0, 0, "down");
+    let (_, _, _, expected) = common::st_fp8_block_scaled(rows, cols, common::ST_FP8_BLOCK, seed);
+    let per_expert = rows * cols;
+    assert!(
+        got.len() >= per_expert,
+        "converted tensor is shorter than one expert: {} < {per_expert}",
+        got.len()
+    );
+
+    assert_eq!(
+        &got[..per_expert],
+        expected.as_slice(),
+        "expert 0's weights are not what the source encodes -- the converter \
+         wrote the wrong values, the wrong tensor, or a transposed one"
+    );
+
+    // ...and the experts must be distinguishable, so the assertion above
+    // could actually have failed.
+    let (_, _, seed1) = common::st_fp8_expert_params(0, 1, "down");
+    let (_, _, _, expected1) = common::st_fp8_block_scaled(rows, cols, common::ST_FP8_BLOCK, seed1);
+    assert_ne!(
+        expected, expected1,
+        "fixture experts are identical, so the comparison proves nothing"
+    );
+}
+
+/// Re-running over a finished output must skip the work, not redo it or
+/// corrupt it.
+#[test]
+fn a_second_run_resumes_instead_of_redoing_the_work() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("converted.gguf");
+    let src_dir = path.as_path();
+
+    let first = convert_directory(src_dir, &out, &ConvertOptions::default()).unwrap();
+    assert_eq!(first.shards_written, 1);
+    assert_eq!(first.shards_skipped, 0);
+
+    let second = convert_directory(src_dir, &out, &ConvertOptions::default()).unwrap();
+    assert_eq!(second.shards_written, 0, "resume rewrote a finished shard");
+    assert_eq!(second.shards_skipped, 1);
+}
+
+/// Changing the SHARD CAP between runs must be refused, not silently mixed.
+/// The shards on disk hold the old partition; continuing would interleave
+/// them with a different one and produce a file whose `split.tensors.count`
+/// disagrees with its contents.
+///
+/// The cap is used rather than the quantization because on this fixture the
+/// two quantizations resolve to the SAME plan -- the fused expert tensors are
+/// 3-D so they take the F32 path, and the rest fall back identically -- which
+/// makes resuming correct rather than dangerous there. The fingerprint's
+/// sensitivity to the target type is pinned separately by a unit test in
+/// `convert::manifest`.
+#[test]
+fn resuming_with_a_different_partition_is_refused() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("converted.gguf");
+    let src_dir = path.as_path();
+
+    convert_directory(src_dir, &out, &ConvertOptions::default()).unwrap();
+
+    let err = convert_directory(
+        src_dir,
+        &out,
+        &ConvertOptions {
+            max_shard_bytes: Some(4096),
+            ..Default::default()
+        },
+    )
+    .expect_err("a different partition must not resume");
+    assert!(
+        err.to_string().contains("plan changed"),
+        "error must name the reason: {err}"
+    );
+}
+
+/// A shard cap must actually split, and every shard must be readable as
+/// part of the set.
+#[test]
+fn a_shard_cap_produces_a_readable_split_gguf() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("split.gguf");
+
+    let summary = convert_directory(
+        &path,
+        &out,
+        &ConvertOptions {
+            max_shard_bytes: Some(4096),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        summary.shards_written > 1,
+        "cap of 4 KiB should have split this checkpoint, got {} shard(s)",
+        summary.shards_written
+    );
+
+    // Opening the directory resolves the whole split set, which
+    // validates split.no / split.count / split.tensors.count.
+    let gguf = GgufFile::open(out_dir.path()).expect("the split set must open");
+    assert_eq!(gguf.data.tensors.len(), summary.tensors);
+}
+
+/// The CLI path, not just the library one.
+///
+/// `run_convert` does its own quantization-name parsing, size parsing and
+/// local-dir-vs-repo-id dispatch, none of which `convert_directory` sees. A
+/// subcommand that compiles and prints help is not a subcommand that works.
+// The `llama-rs` binary is `required-features = ["cli"]`, so without it
+// `CARGO_BIN_EXE_llama-rs` points at a file that was never built.
+#[cfg(feature = "cli")]
+#[test]
+fn the_convert_subcommand_produces_a_loadable_gguf() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("cli.gguf");
+
+    let exe = env!("CARGO_BIN_EXE_llama-rs");
+    let status = std::process::Command::new(exe)
+        .arg("convert")
+        .arg(path.as_os_str())
+        .arg("--output")
+        .arg(out.as_os_str())
+        .arg("--quantize")
+        .arg("q8_0")
+        .output()
+        .expect("failed to run llama-rs convert");
+
+    assert!(
+        status.status.success(),
+        "convert exited {:?}\nstdout: {}\nstderr: {}",
+        status.status.code(),
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(out.exists(), "no output file was written");
+    GgufFile::open(&out).expect("the CLI's output must open");
+}
+
+/// An unknown quantization must be refused by name, not silently defaulted.
+// The `llama-rs` binary is `required-features = ["cli"]`, so without it
+// `CARGO_BIN_EXE_llama-rs` points at a file that was never built.
+#[cfg(feature = "cli")]
+#[test]
+fn the_convert_subcommand_rejects_an_unknown_quantization() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_llama-rs");
+    let out = std::process::Command::new(exe)
+        .arg("convert")
+        .arg(path.as_os_str())
+        .arg("--output")
+        .arg(out_dir.path().join("x.gguf").as_os_str())
+        .arg("--quantize")
+        .arg("q3_k_xxl")
+        .output()
+        .expect("failed to run llama-rs convert");
+
+    assert!(!out.status.success(), "an unknown quantization must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("q3_k_xxl") && stderr.contains("expected one of"),
+        "error must name the bad value and the valid ones: {stderr}"
+    );
+}
+
+/// Build a two-shard BF16 checkpoint with a real `index.json`.
+///
+/// The existing fixtures write a single `model.safetensors` with no index, so
+/// nothing exercised the multi-shard path -- which is the only path where
+/// streaming means anything.
+#[cfg(feature = "huggingface")]
+fn write_two_shard_checkpoint(dir: &std::path::Path) -> Vec<String> {
+    use common::StEntry;
+
+    const HIDDEN: usize = 32;
+    const VOCAB: usize = 64;
+
+    let bf16 = |vals: &[f32]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+            .collect()
+    };
+    let ramp =
+        |n: usize, off: f32| -> Vec<f32> { (0..n).map(|i| (i as f32) * 0.001 + off).collect() };
+
+    let shard_a = "model-00001-of-00002.safetensors";
+    let shard_b = "model-00002-of-00002.safetensors";
+
+    let a: Vec<StEntry> = vec![
+        (
+            "model.embed_tokens.weight".to_string(),
+            vec![VOCAB, HIDDEN],
+            "BF16",
+            bf16(&ramp(VOCAB * HIDDEN, 0.0)),
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            vec![HIDDEN, HIDDEN],
+            "BF16",
+            bf16(&ramp(HIDDEN * HIDDEN, 1.0)),
+        ),
+    ];
+    let b: Vec<StEntry> = vec![
+        (
+            "model.layers.0.self_attn.o_proj.weight".to_string(),
+            vec![HIDDEN, HIDDEN],
+            "BF16",
+            bf16(&ramp(HIDDEN * HIDDEN, 2.0)),
+        ),
+        (
+            "model.norm.weight".to_string(),
+            vec![HIDDEN],
+            "BF16",
+            bf16(&ramp(HIDDEN, 3.0)),
+        ),
+    ];
+
+    common::write_mixed_safetensors(&dir.join(shard_a), &a);
+    common::write_mixed_safetensors(&dir.join(shard_b), &b);
+
+    let mut weight_map = serde_json::Map::new();
+    for (n, ..) in &a {
+        weight_map.insert(n.clone(), serde_json::Value::String(shard_a.to_string()));
+    }
+    for (n, ..) in &b {
+        weight_map.insert(n.clone(), serde_json::Value::String(shard_b.to_string()));
+    }
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::json!({ "weight_map": weight_map }).to_string(),
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::json!({
+            "model_type": "llama",
+            "vocab_size": VOCAB,
+            "hidden_size": HIDDEN,
+            "intermediate_size": HIDDEN * 2,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-6
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    vec![shard_a.to_string(), shard_b.to_string()]
+}
+
+/// Streaming conversion: one input shard resident at a time.
+///
+/// The output partition follows the input's, so output shard *i* is written
+/// from input shard *i* alone. This is the property the converter exists for
+/// -- a 756 GB checkpoint on a machine with room for 5 GB of it.
+#[cfg(feature = "huggingface")] // ShardSource lives in convert::hub
+#[test]
+fn streaming_conversion_produces_a_complete_split_gguf() {
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("streamed.gguf");
+
+    let source = llama_rs::convert::hub::LocalShards {
+        dir: src.path().to_path_buf(),
+        shards: shards.clone(),
+    };
+    let summary = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out,
+        &ConvertOptions::default(),
+        "test/two-shard",
+    )
+    .expect("streaming conversion must succeed");
+
+    assert_eq!(
+        summary.shards_written, 2,
+        "output shards must follow the two input shards"
+    );
+    assert_eq!(summary.tensors, 4, "all four tensors must be converted");
+
+    // The whole split set must open and expose every tensor.
+    let gguf = GgufFile::open(out_dir.path()).expect("the split output must open");
+    assert_eq!(gguf.data.tensors.len(), 4);
+    for name in [
+        "token_embd.weight",
+        "blk.0.attn_q.weight",
+        "blk.0.attn_output.weight",
+        "output_norm.weight",
+    ] {
+        assert!(
+            gguf.data.get_tensor(name).is_some(),
+            "{name} missing from the streamed output"
+        );
+    }
+
+    // The source index must be left as it was found.
+    let restored: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(src.path().join("model.safetensors.index.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        restored["weight_map"].as_object().unwrap().len(),
+        4,
+        "the loop must restore the full index it narrowed"
+    );
+}
+
+/// Resume must work per input shard, not restart the download.
+#[cfg(feature = "huggingface")] // ShardSource lives in convert::hub
+#[test]
+fn streaming_conversion_resumes_per_shard() {
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("streamed.gguf");
+    let source = llama_rs::convert::hub::LocalShards {
+        dir: src.path().to_path_buf(),
+        shards,
+    };
+
+    let first = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out,
+        &ConvertOptions::default(),
+        "test/two-shard",
+    )
+    .unwrap();
+    assert_eq!(first.shards_written, 2);
+
+    let second = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out,
+        &ConvertOptions::default(),
+        "test/two-shard",
+    )
+    .unwrap();
+    assert_eq!(second.shards_written, 0, "resume rewrote finished shards");
+    assert_eq!(second.shards_skipped, 2);
+}
+
+/// The disk bound itself, asserted rather than described.
+///
+/// Every other streaming test checks the OUTPUT is right, which a
+/// fetch-everything implementation would also satisfy. This one observes
+/// residency: a source that physically moves shards in and out of the work
+/// directory and records the high-water mark. If the loop ever needs two at
+/// once, the count exceeds one and the test fails -- which is exactly what
+/// the previous fetch-then-convert version did.
+#[cfg(feature = "huggingface")] // ShardSource lives in convert::hub
+#[test]
+fn streaming_holds_at_most_one_input_shard() {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+
+    // Move the shard files aside; the source restores them one at a time.
+    let vault = tempfile::TempDir::new().unwrap();
+    for s in &shards {
+        std::fs::rename(src.path().join(s), vault.path().join(s)).unwrap();
+    }
+
+    struct Observing {
+        dir: PathBuf,
+        vault: PathBuf,
+        shards: Vec<String>,
+        peak: RefCell<usize>,
+    }
+    impl Observing {
+        fn resident(&self) -> usize {
+            self.shards
+                .iter()
+                .filter(|s| self.dir.join(s).exists())
+                .count()
+        }
+    }
+    impl llama_rs::convert::hub::ShardSource for Observing {
+        fn shards(&self) -> &[String] {
+            &self.shards
+        }
+        fn work_dir(&self) -> &Path {
+            &self.dir
+        }
+        fn ensure_local(&self, shard: &str) -> Result<(), llama_rs::gguf::GgufError> {
+            let dst = self.dir.join(shard);
+            if !dst.exists() {
+                std::fs::copy(self.vault.join(shard), &dst).unwrap();
+            }
+            let now = self.resident();
+            let mut peak = self.peak.borrow_mut();
+            if now > *peak {
+                *peak = now;
+            }
+            Ok(())
+        }
+        fn read_header(&self, shard: &str) -> Result<Vec<u8>, llama_rs::gguf::GgufError> {
+            // From the vault: reading a header must not make a shard
+            // resident, which is the property under test.
+            llama_rs::convert::hub::read_header_from_file(&self.vault.join(shard))
+        }
+        fn release(&self, shard: &str) {
+            let _ = std::fs::remove_file(self.dir.join(shard));
+        }
+    }
+
+    let source = Observing {
+        dir: src.path().to_path_buf(),
+        vault: vault.path().to_path_buf(),
+        shards: shards.clone(),
+        peak: RefCell::new(0),
+    };
+
+    let summary = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out_path_in(&src),
+        &ConvertOptions::default(),
+        "test/observed",
+    )
+    .expect("streaming conversion must succeed while shards come and go");
+
+    assert_eq!(summary.shards_written, 2);
+    assert_eq!(
+        *source.peak.borrow(),
+        1,
+        "at most one input shard may be resident; peak was {}",
+        source.peak.borrow()
+    );
+}
+
+/// Output beside the source, so the observing test does not need a third dir.
+#[cfg(feature = "huggingface")]
+fn out_path_in(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("observed-out").join("model.gguf")
+}

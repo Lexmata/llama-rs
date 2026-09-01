@@ -14,7 +14,13 @@ use serde::Deserialize;
 
 /// Error types for HuggingFace operations
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum HfError {
+    /// A transfer failed for a reason the HTTP layer alone does not
+    /// explain: a gated repository, or a server that ignored `Range`.
+    #[error("{0}")]
+    DownloadError(String),
+
     #[error("HTTP request failed: {0}")]
     RequestError(#[from] reqwest::Error),
 
@@ -132,6 +138,11 @@ pub struct HfClient {
     client: reqwest::blocking::Client,
     /// Local cache directory
     cache_dir: PathBuf,
+    /// Bearer token for gated repositories, read once at construction.
+    ///
+    /// Without it a gated repo answers 401 and the converter fails tens of
+    /// gigabytes in with an HTTP error rather than a message about access.
+    token: Option<String>,
 }
 
 impl Default for HfClient {
@@ -145,14 +156,110 @@ impl HfClient {
     pub fn new() -> Self {
         let cache_dir = Self::default_cache_dir();
         Self {
-            api_base: "https://huggingface.co/api".to_string(),
-            download_base: "https://huggingface.co".to_string(),
+            api_base: format!("{}/api", Self::endpoint_base()),
+            download_base: Self::endpoint_base(),
             client: reqwest::blocking::Client::builder()
                 .user_agent("llama-rs/0.1.0")
                 .build()
                 .expect("Failed to create HTTP client"),
             cache_dir,
+            token: Self::token_from_env(),
         }
+    }
+
+    /// Hub endpoint, overridable via `HF_ENDPOINT`.
+    ///
+    /// The variable is the standard way to point at a mirror or an internal
+    /// proxy, which some networks require; it also lets the range-request
+    /// tests run against a local server instead of reaching the real Hub.
+    fn endpoint_base() -> String {
+        std::env::var("HF_ENDPOINT")
+            .ok()
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://huggingface.co".to_string())
+    }
+
+    /// The HF access token, if the environment supplies one.
+    ///
+    /// Both spellings are in circulation -- `HF_TOKEN` is what the current
+    /// CLI writes, `HUGGING_FACE_HUB_TOKEN` is the older `huggingface_hub`
+    /// name -- and users have one or the other, so accept both.
+    fn token_from_env() -> Option<String> {
+        ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok())
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// Attach the bearer token to a request when one is configured.
+    fn authed(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+        match &self.token {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        }
+    }
+
+    /// Read a byte range of a repository file without downloading the rest.
+    ///
+    /// The converter's planning pass needs every input shard's SafeTensors
+    /// header -- tensor names, dtypes and shapes -- before it can write
+    /// output shard 1, because `split.tensors.count` and the `-of-NNNNN`
+    /// suffix are baked into that first shard and validated on read. The
+    /// index file maps names to shards but carries no shapes, so the headers
+    /// are the only source. Pulling whole 5 GB shards to read a few KB of
+    /// header each would defeat the point of streaming.
+    ///
+    /// `end` is INCLUSIVE, matching HTTP's byte-range semantics.
+    ///
+    /// A server that ignores `Range` answers 200 with the whole body instead
+    /// of 206. That is not treated as success: silently accepting it would
+    /// buffer an entire shard into memory here.
+    pub fn download_range(
+        &self,
+        repo_id: &str,
+        filename: &str,
+        start: u64,
+        end: u64,
+    ) -> HfResult<Vec<u8>> {
+        if end < start {
+            return Err(HfError::DownloadError(format!(
+                "invalid byte range {start}..={end} for {filename}"
+            )));
+        }
+        let url = format!(
+            "{}/{}/resolve/main/{}",
+            self.download_base, repo_id, filename
+        );
+        let response = self
+            .authed(self.client.get(&url))
+            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+            .send()?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(HfError::DownloadError(format!(
+                "{repo_id} returned {status} for {filename}; it is probably a gated \
+                 repository -- set HF_TOKEN to an account that has accepted its terms"
+            )));
+        }
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(HfError::DownloadError(format!(
+                "range request for {filename} returned {status}, expected 206 Partial \
+                 Content; the server ignored the Range header and would have sent the \
+                 whole file"
+            )));
+        }
+
+        let bytes = response.bytes()?;
+        let want = (end - start + 1) as usize;
+        if bytes.len() != want {
+            return Err(HfError::DownloadError(format!(
+                "range request for {filename} returned {} bytes, expected {want}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes.to_vec())
     }
 
     /// Create a client with a custom cache directory
