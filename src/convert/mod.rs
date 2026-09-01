@@ -19,6 +19,7 @@
 // off when `convert_from_hub` reads those fields.
 #![allow(dead_code)]
 
+pub mod hub;
 pub(crate) mod manifest;
 pub(crate) mod metadata;
 pub(crate) mod plan;

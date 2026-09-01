@@ -196,3 +196,63 @@ fn a_shard_cap_produces_a_readable_split_gguf() {
     let gguf = GgufFile::open(out_dir.path()).expect("the split set must open");
     assert_eq!(gguf.data.tensors.len(), summary.tensors);
 }
+
+/// The CLI path, not just the library one.
+///
+/// `run_convert` does its own quantization-name parsing, size parsing and
+/// local-dir-vs-repo-id dispatch, none of which `convert_directory` sees. A
+/// subcommand that compiles and prints help is not a subcommand that works.
+#[test]
+fn the_convert_subcommand_produces_a_loadable_gguf() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("cli.gguf");
+
+    let exe = env!("CARGO_BIN_EXE_llama-rs");
+    let status = std::process::Command::new(exe)
+        .arg("convert")
+        .arg(path.as_os_str())
+        .arg("--output")
+        .arg(out.as_os_str())
+        .arg("--quantize")
+        .arg("q8_0")
+        .output()
+        .expect("failed to run llama-rs convert");
+
+    assert!(
+        status.status.success(),
+        "convert exited {:?}\nstdout: {}\nstderr: {}",
+        status.status.code(),
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(out.exists(), "no output file was written");
+    GgufFile::open(&out).expect("the CLI's output must open");
+}
+
+/// An unknown quantization must be refused by name, not silently defaulted.
+#[test]
+fn the_convert_subcommand_rejects_an_unknown_quantization() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_llama-rs");
+    let out = std::process::Command::new(exe)
+        .arg("convert")
+        .arg(path.as_os_str())
+        .arg("--output")
+        .arg(out_dir.path().join("x.gguf").as_os_str())
+        .arg("--quantize")
+        .arg("q3_k_xxl")
+        .output()
+        .expect("failed to run llama-rs convert");
+
+    assert!(!out.status.success(), "an unknown quantization must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("q3_k_xxl") && stderr.contains("expected one of"),
+        "error must name the bad value and the valid ones: {stderr}"
+    );
+}

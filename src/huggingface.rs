@@ -156,8 +156,8 @@ impl HfClient {
     pub fn new() -> Self {
         let cache_dir = Self::default_cache_dir();
         Self {
-            api_base: "https://huggingface.co/api".to_string(),
-            download_base: "https://huggingface.co".to_string(),
+            api_base: format!("{}/api", Self::endpoint_base()),
+            download_base: Self::endpoint_base(),
             client: reqwest::blocking::Client::builder()
                 .user_agent("llama-rs/0.1.0")
                 .build()
@@ -165,6 +165,19 @@ impl HfClient {
             cache_dir,
             token: Self::token_from_env(),
         }
+    }
+
+    /// Hub endpoint, overridable via `HF_ENDPOINT`.
+    ///
+    /// The variable is the standard way to point at a mirror or an internal
+    /// proxy, which some networks require; it also lets the range-request
+    /// tests run against a local server instead of reaching the real Hub.
+    fn endpoint_base() -> String {
+        std::env::var("HF_ENDPOINT")
+            .ok()
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://huggingface.co".to_string())
     }
 
     /// The HF access token, if the environment supplies one.
