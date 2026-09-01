@@ -14,3 +14,4 @@
 #![allow(dead_code)]
 
 pub(crate) mod metadata;
+pub(crate) mod plan;
