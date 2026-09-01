@@ -30,6 +30,13 @@ pub struct ConvertOptions {
     /// Resume from an existing manifest rather than failing on a
     /// half-populated output directory.
     pub resume: bool,
+    /// Worker threads for quantization. `None` uses every core.
+    ///
+    /// A conversion saturates the machine by default because that is what a
+    /// multi-hour batch job should do. This exists for the case where it is
+    /// NOT the only thing running -- a conversion sharing a box with an
+    /// inference server should not starve it.
+    pub threads: Option<usize>,
 }
 
 impl Default for ConvertOptions {
@@ -38,7 +45,34 @@ impl Default for ConvertOptions {
             target: GgmlType::Q4K,
             max_shard_bytes: None,
             resume: true,
+            threads: None,
         }
+    }
+}
+
+/// Run `f` on a pool of `threads` workers, or on the ambient pool if `None`.
+///
+/// Quantization is the conversion's whole cost, and it parallelizes inside
+/// `quantize_from_f32`. Installing the pool HERE rather than plumbing a
+/// thread count down to the encoders means the bound applies to every
+/// rayon call the conversion makes, present and future, without every
+/// intermediate function growing a parameter it does not itself use.
+pub(crate) fn with_thread_pool<T>(threads: Option<usize>, f: impl FnOnce() -> T + Send) -> T
+where
+    T: Send,
+{
+    match threads {
+        // Zero would ask rayon for a pool it cannot build; treat it the same
+        // as unset rather than failing a multi-hour job on an off-by-one in
+        // someone's shell arithmetic.
+        Some(n) if n > 0 => match rayon::ThreadPoolBuilder::new().num_threads(n).build() {
+            Ok(pool) => pool.install(f),
+            Err(e) => {
+                eprintln!("warning: could not build a {n}-thread pool ({e}); using all cores");
+                f()
+            }
+        },
+        _ => f(),
     }
 }
 
@@ -159,7 +193,9 @@ pub fn convert_directory(
             skipped += 1;
             continue;
         }
-        write_shard(&loader, &plan, shard_idx, out_path, &metadata)?;
+        with_thread_pool(opts.threads, || {
+            write_shard(&loader, &plan, shard_idx, out_path, &metadata)
+        })?;
         manifest.mark_complete(shard_idx, out_dir)?;
         written += 1;
     }

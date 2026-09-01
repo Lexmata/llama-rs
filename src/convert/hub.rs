@@ -480,7 +480,9 @@ pub fn convert_streaming(
             shard_metadata = super::run::checkpoint_metadata(&loader, work_dir)?;
         }
 
-        super::run::write_planned_shard(&loader, &plan, out_idx, out_path, &shard_metadata)?;
+        super::run::with_thread_pool(opts.threads, || {
+            super::run::write_planned_shard(&loader, &plan, out_idx, out_path, &shard_metadata)
+        })?;
         drop(loader);
 
         manifest.mark_complete(out_idx, out_dir)?;

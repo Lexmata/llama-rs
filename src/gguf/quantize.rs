@@ -371,138 +371,17 @@ pub(crate) fn quantize_from_f32(data: &[f32], target: GgmlType) -> Result<Vec<u8
                 "Target type F32 cannot be used for quantization".into(),
             ));
         }
-        GgmlType::Q4_0 => {
-            let n_blocks = n_elements / 32;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ4_0::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 32] = data[i * 32..(i + 1) * 32]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q4_0(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q4_1 => {
-            let n_blocks = n_elements / 32;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ4_1::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 32] = data[i * 32..(i + 1) * 32]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q4_1(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q5_0 => {
-            let n_blocks = n_elements / 32;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ5_0::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 32] = data[i * 32..(i + 1) * 32]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q5_0(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q5_1 => {
-            let n_blocks = n_elements / 32;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ5_1::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 32] = data[i * 32..(i + 1) * 32]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q5_1(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q8_0 => {
-            let n_blocks = n_elements / 32;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ8_0::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 32] = data[i * 32..(i + 1) * 32]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q8_0(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q8_1 => {
-            let n_blocks = n_elements / 32;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ8_1::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 32] = data[i * 32..(i + 1) * 32]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q8_1(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q2K => {
-            let n_blocks = n_elements / 256;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ2K::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 256] = data[i * 256..(i + 1) * 256]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q2_k(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q3K => {
-            let n_blocks = n_elements / 256;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ3K::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 256] = data[i * 256..(i + 1) * 256]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q3_k(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q4K => {
-            let n_blocks = n_elements / 256;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ4K::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 256] = data[i * 256..(i + 1) * 256]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q4_k(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q5K => {
-            let n_blocks = n_elements / 256;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ5K::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 256] = data[i * 256..(i + 1) * 256]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q5_k(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
-        GgmlType::Q6K => {
-            let n_blocks = n_elements / 256;
-            let mut out = Vec::with_capacity(n_blocks * BlockQ6K::TYPE_SIZE);
-            for i in 0..n_blocks {
-                let block_data: &[f32; 256] = data[i * 256..(i + 1) * 256]
-                    .try_into()
-                    .map_err(|_| GgufError::InvalidData("Block slice conversion failed".into()))?;
-                let block = quantize_q6_k(block_data);
-                out.extend_from_slice(bytemuck::bytes_of(&block));
-            }
-            out
-        }
+        GgmlType::Q4_0 => quantize_blocks::<32, _, _>(data, BlockQ4_0::TYPE_SIZE, quantize_q4_0),
+        GgmlType::Q4_1 => quantize_blocks::<32, _, _>(data, BlockQ4_1::TYPE_SIZE, quantize_q4_1),
+        GgmlType::Q5_0 => quantize_blocks::<32, _, _>(data, BlockQ5_0::TYPE_SIZE, quantize_q5_0),
+        GgmlType::Q5_1 => quantize_blocks::<32, _, _>(data, BlockQ5_1::TYPE_SIZE, quantize_q5_1),
+        GgmlType::Q8_0 => quantize_blocks::<32, _, _>(data, BlockQ8_0::TYPE_SIZE, quantize_q8_0),
+        GgmlType::Q8_1 => quantize_blocks::<32, _, _>(data, BlockQ8_1::TYPE_SIZE, quantize_q8_1),
+        GgmlType::Q2K => quantize_blocks::<256, _, _>(data, BlockQ2K::TYPE_SIZE, quantize_q2_k),
+        GgmlType::Q3K => quantize_blocks::<256, _, _>(data, BlockQ3K::TYPE_SIZE, quantize_q3_k),
+        GgmlType::Q4K => quantize_blocks::<256, _, _>(data, BlockQ4K::TYPE_SIZE, quantize_q4_k),
+        GgmlType::Q5K => quantize_blocks::<256, _, _>(data, BlockQ5K::TYPE_SIZE, quantize_q5_k),
+        GgmlType::Q6K => quantize_blocks::<256, _, _>(data, BlockQ6K::TYPE_SIZE, quantize_q6_k),
         _ => {
             return Err(GgufError::InvalidData(format!(
                 "Unsupported target quantization type: {:?}",
@@ -514,9 +393,119 @@ pub(crate) fn quantize_from_f32(data: &[f32], target: GgmlType) -> Result<Vec<u8
     Ok(output)
 }
 
+/// Blocks per parallel work unit.
+///
+/// One rayon task per block would spend more time in the scheduler than in
+/// the encoder -- a Q4_K block is 256 floats. Batching amortizes that while
+/// staying small enough that a tensor of any realistic size still splits
+/// across every core.
+const QUANTIZE_BATCH_BLOCKS: usize = 512;
+
+/// Encode `data` block by block, in parallel, preserving block order.
+///
+/// Every quantizer has the same shape -- `&[f32; N] -> Block` -- so the
+/// eleven arms above were eleven copies of one loop. Collapsing them means
+/// the parallelism, the capacity reservation, and the ordering guarantee are
+/// written once rather than eleven times, which is also why they were
+/// previously all sequential: nobody was going to parallelize the same loop
+/// eleven times by hand.
+///
+/// Ordering is load-bearing: block `i` must land at byte `i * type_size` or
+/// the tensor decodes as noise. Rayon's indexed `collect` preserves input
+/// order regardless of completion order, so this is safe -- but it is the
+/// reason this uses `collect` rather than any form of unordered reduction.
+///
+/// Which threads run it is the caller's business: rayon uses the ambient
+/// pool, so a caller that needs a bounded thread count wraps the call in
+/// `ThreadPool::install`.
+fn quantize_blocks<const N: usize, B, F>(data: &[f32], type_size: usize, encode: F) -> Vec<u8>
+where
+    B: bytemuck::Pod,
+    F: Fn(&[f32; N]) -> B + Sync + Send,
+{
+    use rayon::prelude::*;
+
+    data.par_chunks(N * QUANTIZE_BATCH_BLOCKS)
+        .map(|batch| {
+            let (blocks, tail) = batch.as_chunks::<N>();
+            // The caller checked `data.len() % N == 0`, and every batch is a
+            // whole number of blocks, so the tail is always empty. Asserting
+            // it rather than ignoring it: a silently dropped tail would
+            // produce a short tensor whose byte count the caller then
+            // rejects, several layers away from the cause.
+            debug_assert!(tail.is_empty(), "batch was not a whole number of blocks");
+            let mut out = Vec::with_capacity(blocks.len() * type_size);
+            for block in blocks {
+                out.extend_from_slice(bytemuck::bytes_of(&encode(block)));
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Block order must survive parallelism.
+    ///
+    /// The encoders now run on a rayon pool, so block `i` is produced by
+    /// whichever worker gets there first -- but it must still land at byte
+    /// `i * type_size`. If ordering ever slipped, the tensor would decode as
+    /// noise, and no structural check downstream would notice: the byte
+    /// count would be exactly right.
+    ///
+    /// Comparing pool sizes rather than comparing against a golden vector,
+    /// because the property under test is "the answer does not depend on how
+    /// many threads ran it", which a golden vector cannot express.
+    #[test]
+    fn quantization_is_independent_of_thread_count() {
+        // Deliberately not a ramp: a monotonic input makes many block
+        // orderings look plausible. This varies fast enough that a swapped
+        // pair of blocks changes the bytes.
+        let data: Vec<f32> = (0..256 * 40)
+            .map(|i| ((i * 7919) % 1000) as f32 / 250.0 - 2.0)
+            .collect();
+
+        for target in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q6K] {
+            let one = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| quantize_from_f32(&data, target).unwrap());
+            let many = rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .build()
+                .unwrap()
+                .install(|| quantize_from_f32(&data, target).unwrap());
+            assert_eq!(one, many, "{target:?} depends on the thread count");
+            assert_eq!(
+                one.len(),
+                data.len() / target.block_size() * target.type_size(),
+                "{target:?} produced the wrong byte count"
+            );
+        }
+    }
+
+    /// More blocks than one batch, and a count that is not a batch multiple.
+    ///
+    /// `QUANTIZE_BATCH_BLOCKS` splits the input; a tensor whose block count
+    /// straddles that boundary unevenly is where an off-by-one in the
+    /// chunking would show up, and real tensors are not round numbers.
+    #[test]
+    fn a_ragged_final_batch_is_encoded_too() {
+        let blocks = QUANTIZE_BATCH_BLOCKS + 3;
+        let data: Vec<f32> = (0..32 * blocks).map(|i| (i % 17) as f32 - 8.0).collect();
+        let out = quantize_from_f32(&data, GgmlType::Q8_0).unwrap();
+        assert_eq!(out.len(), blocks * BlockQ8_0::TYPE_SIZE);
+        // The trailing blocks must be real output, not zero padding.
+        let tail = &out[(blocks - 3) * BlockQ8_0::TYPE_SIZE..];
+        assert!(
+            tail.iter().any(|b| *b != 0),
+            "the final partial batch was never encoded"
+        );
+    }
 
     #[test]
     fn test_quantize_model_splits_when_max_shard_bytes_set() {

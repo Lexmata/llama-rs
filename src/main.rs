@@ -74,6 +74,10 @@ enum Commands {
         /// Start over rather than continuing from an existing manifest
         #[arg(long)]
         no_resume: bool,
+
+        /// Quantization worker threads [default: every core]
+        #[arg(long)]
+        threads: Option<usize>,
     },
 
     /// Run inference on a model
@@ -770,6 +774,7 @@ fn main() {
             max_shard_size,
             scratch,
             no_resume,
+            threads,
         } => {
             if let Err(e) = run_convert(
                 &source,
@@ -778,6 +783,7 @@ fn main() {
                 max_shard_size.as_deref(),
                 scratch.as_deref(),
                 !no_resume,
+                threads,
             ) {
                 eprintln!("Conversion failed: {e}");
                 std::process::exit(1);
@@ -3056,6 +3062,7 @@ fn run_convert(
     max_shard_size: Option<&str>,
     scratch: Option<&str>,
     resume: bool,
+    threads: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use llama_rs::convert::run::{ConvertOptions, convert_directory};
     use llama_rs::gguf::GgmlType;
@@ -3083,6 +3090,7 @@ fn run_convert(
         target,
         max_shard_bytes,
         resume,
+        threads,
     };
     let out_path = std::path::Path::new(output);
 
