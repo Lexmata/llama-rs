@@ -556,4 +556,49 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// Encode -> serialized block bytes -> decode, which is the path the
+    /// offline converter actually takes.
+    ///
+    /// The unit tests in `tensor::quant::dequant` pair each encoder with its
+    /// sibling decoder in memory; nothing exercised the byte form, so a
+    /// `TYPE_SIZE` or struct-repr drift on `BlockQ4K`/`BlockQ5K`/`BlockQ6K`
+    /// would be invisible there and corrupt every written file here.
+    #[test]
+    fn k_quant_tensors_round_trip_through_the_serialized_byte_form() {
+        // 512 elements = two 256-element super-blocks, at realistic weight
+        // magnitudes rather than a ramp.
+        let data: Vec<f32> = (0..512)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 4e-4)
+            .collect();
+        let rms: f32 = (data.iter().map(|v| v * v).sum::<f32>() / data.len() as f32).sqrt();
+
+        for (ty, bound) in [
+            (GgmlType::Q4K, 0.12f32),
+            (GgmlType::Q5K, 0.07),
+            (GgmlType::Q6K, 0.04),
+        ] {
+            let bytes = quantize_from_f32(&data, ty)
+                .unwrap_or_else(|e| panic!("{ty:?} quantize failed: {e}"));
+            assert_eq!(
+                bytes.len(),
+                (data.len() / ty.block_size()) * ty.type_size(),
+                "{ty:?} produced the wrong number of bytes for its block count"
+            );
+
+            let back = dequantize_to_f32(&bytes, ty, data.len())
+                .unwrap_or_else(|e| panic!("{ty:?} dequantize failed: {e}"));
+            let mse: f32 = data
+                .iter()
+                .zip(&back)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / data.len() as f32;
+            let rel = mse.sqrt() / rms;
+            assert!(
+                rel < bound,
+                "{ty:?} byte-form round trip: relative RMSE {rel:.4} exceeds {bound}"
+            );
+        }
+    }
 }
