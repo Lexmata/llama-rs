@@ -43,6 +43,74 @@ fn an_fp8_checkpoint_converts_to_a_loadable_gguf() {
     assert_eq!(gguf.data.tensors.len(), summary.tensors);
 }
 
+/// The converted weights must be the SOURCE weights.
+///
+/// Every other test here is structural -- the file opens, the counts match.
+/// A converter that wrote all zeros, transposed a matrix, or put the right
+/// tensors under the wrong names would pass all of them. This one recomputes
+/// what expert 0's `down` projection should dequantize to, straight from the
+/// fixture's own seeding rule, and compares it to what actually landed in the
+/// GGUF.
+///
+/// The fused expert tensor is 3-D, so the planner routes it to F32 and the
+/// comparison is exact rather than tolerance-bounded.
+#[test]
+fn converted_weights_match_the_source_values() {
+    let (src, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = src;
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("converted.gguf");
+
+    convert_directory(&path, &out, &ConvertOptions::default()).unwrap();
+    let gguf = GgufFile::open(&out).unwrap();
+
+    let name = "blk.0.ffn_down_exps.weight";
+    let info = gguf
+        .data
+        .get_tensor(name)
+        .unwrap_or_else(|| panic!("{name} missing from the converted file"));
+    assert_eq!(
+        info.dtype,
+        llama_rs::gguf::GgmlType::F32,
+        "a 3-D fused expert tensor should take the F32 path"
+    );
+
+    let bytes = gguf.tensor_data(name).expect("no data for {name}");
+    let got: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+
+    // Expert 0's slice of the fused tensor, recomputed from the fixture's
+    // own parameters rather than copied from it.
+    let (rows, cols, seed) = common::st_fp8_expert_params(0, 0, "down");
+    let (_, _, _, expected) = common::st_fp8_block_scaled(rows, cols, common::ST_FP8_BLOCK, seed);
+    let per_expert = rows * cols;
+    assert!(
+        got.len() >= per_expert,
+        "converted tensor is shorter than one expert: {} < {per_expert}",
+        got.len()
+    );
+
+    assert_eq!(
+        &got[..per_expert],
+        expected.as_slice(),
+        "expert 0's weights are not what the source encodes -- the converter \
+         wrote the wrong values, the wrong tensor, or a transposed one"
+    );
+
+    // ...and the experts must be distinguishable, so the assertion above
+    // could actually have failed.
+    let (_, _, seed1) = common::st_fp8_expert_params(0, 1, "down");
+    let (_, _, _, expected1) = common::st_fp8_block_scaled(rows, cols, common::ST_FP8_BLOCK, seed1);
+    assert_ne!(
+        expected, expected1,
+        "fixture experts are identical, so the comparison proves nothing"
+    );
+}
+
 /// Re-running over a finished output must skip the work, not redo it or
 /// corrupt it.
 #[test]

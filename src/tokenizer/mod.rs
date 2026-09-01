@@ -2153,7 +2153,6 @@ impl Tokenizer {
     /// `Tokenizer::from_gguf` refuses -- `tokenizer.ggml.tokens` is a hard
     /// requirement there -- so the file would carry correct weights and be
     /// unloadable.
-    #[allow(dead_code)] // consumed by convert::run_convert, landing in CAI-47
     pub(crate) fn to_gguf_metadata(&self) -> Vec<(String, crate::gguf::MetadataValue)> {
         use crate::gguf::{MetadataArray, MetadataValue};
 
@@ -2265,7 +2264,6 @@ impl TokenizerType {
     /// Deliberately NOT the inverse of `from_gguf_str`, which is many-to-one
     /// (`"llama"`, `"bpe"` and `"gpt2"` all map to `BPE`). This picks the
     /// canonical spelling for each type, and `from_gguf_str` accepts it.
-    #[allow(dead_code)] // ditto
     pub(crate) fn to_gguf_str(self) -> &'static str {
         match self {
             Self::BPE | Self::TikToken | Self::Unknown => "bpe",

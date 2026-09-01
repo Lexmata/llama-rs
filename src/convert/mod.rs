@@ -6,11 +6,17 @@
 //! releases the shard before taking the next. Peak disk is the output plus
 //! one input shard.
 
-// The emitters land before the orchestration that drives them, so nothing
-// outside their own tests calls them yet. The allow is scoped to this module
-// and comes off in the same ticket, when `run_convert` wires them up --
-// making them `pub` instead would silence the lint by committing to API
-// stability on a half-built feature.
+// Narrower than it looks, and the reason matters for knowing when it comes
+// off. Everything with behaviour here -- `model_config_to_metadata`,
+// `plan_output_shards`, the `Manifest` methods -- is called from
+// `run::convert_directory`. What is genuinely unread is a pair of
+// `SourceTensor` fields, `dtype` and `shard`, which exist for the hub
+// download path: `shard` is what tells that loop which input shard a tensor
+// came from, and therefore when a shard can be deleted. Until that path
+// lands they are written and never read.
+//
+// Scoped to this module so it cannot mask dead code elsewhere, and it comes
+// off when `convert_from_hub` reads those fields.
 #![allow(dead_code)]
 
 pub(crate) mod manifest;

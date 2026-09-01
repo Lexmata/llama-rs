@@ -89,12 +89,18 @@ pub(crate) fn model_config_to_metadata(
         format!("{arch}.rope.freq_base"),
         MetadataValue::Float32(config.rope_config.freq_base),
     ));
-    push_u32(
-        &mut kv,
-        arch,
-        "rope.dimension_count",
-        config.rope_config.n_dims,
-    );
+    // For an MLA model this key is the PARTIAL-RoPE dim, not the full head
+    // dim: `parse_config` reads it back both as `rope_config.n_dims` and as
+    // `mla.qk_rope_head_dim`, and derives `qk_nope = key_length_mla - it`.
+    // Emitting `n_dims` (which `to_model_config` sets to head_dim) made that
+    // subtraction saturate to zero -- silently, since nothing downstream
+    // rejects a zero head dim.
+    let rope_dims = if config.mla.kv_lora_rank > 0 && config.mla.qk_rope_head_dim > 0 {
+        config.mla.qk_rope_head_dim
+    } else {
+        config.rope_config.n_dims
+    };
+    push_u32(&mut kv, arch, "rope.dimension_count", rope_dims);
     if config.rope_config.scaling_type != RopeScalingType::None {
         kv.push((
             format!("{arch}.rope.scaling.type"),
@@ -165,11 +171,16 @@ pub(crate) fn model_config_to_metadata(
         if let Some(q) = config.mla.q_lora_rank {
             push_u32(&mut kv, arch, "attention.q_lora_rank", q);
         }
+        // The full per-head key dim, not just the nope part: the reader
+        // recovers `qk_nope` by subtracting the rope dim from this. Writing
+        // `qk_nope_head_dim` here made it come back as `qk_nope - qk_rope`,
+        // or zero once the subtraction saturated -- which is exactly what
+        // the round-trip assertions caught.
         push_u32(
             &mut kv,
             arch,
             "attention.key_length_mla",
-            config.mla.qk_nope_head_dim,
+            config.mla.qk_nope_head_dim + config.mla.qk_rope_head_dim,
         );
         push_u32(
             &mut kv,
@@ -314,6 +325,32 @@ mod tests {
             reparsed.deepseek_moe.first_k_dense_replace,
             original.deepseek_moe.first_k_dense_replace
         );
+        // Everything below was emitted but unasserted, and `parse_config`
+        // DEFAULTS every one of these when the key is absent -- so dropping
+        // the emitter's `push_u32` for any of them was a silent no-op that
+        // this round-trip still passed. Verified: commenting out
+        // `attention.key_length` left the suite green before these landed.
+        //
+        // The DeepSeek fixture is chosen so these differ from the reader's
+        // defaults: `key_length` is qk_nope + qk_rope = 24, where the default
+        // would be hidden_size / head_count = 16, so the assertion is
+        // load-bearing rather than accidentally-equal.
+        assert_eq!(reparsed.key_length, original.key_length);
+        assert_eq!(reparsed.value_length, original.value_length);
+        // `rope_config.n_dims` is deliberately NOT asserted here: on an MLA
+        // model the GGUF key carries the partial-RoPE dim while
+        // `to_model_config` sets n_dims to head_dim, so the two paths
+        // legitimately differ about that one field. What matters for MLA is
+        // that the head dims below survive, and they do.
+        assert_eq!(reparsed.mla.qk_rope_head_dim, original.mla.qk_rope_head_dim);
+        assert_eq!(reparsed.deepseek_moe.n_group, original.deepseek_moe.n_group);
+        assert_eq!(
+            reparsed.deepseek_moe.norm_topk_prob,
+            original.deepseek_moe.norm_topk_prob
+        );
+        assert_eq!(reparsed.mla.qk_nope_head_dim, original.mla.qk_nope_head_dim);
+        assert_eq!(reparsed.mla.v_head_dim, original.mla.v_head_dim);
+
         assert!((reparsed.norm_eps - original.norm_eps).abs() < 1e-9);
         assert!((reparsed.rope_config.freq_base - original.rope_config.freq_base).abs() < 1e-3);
     }
@@ -390,6 +427,10 @@ mod tokenizer_tests {
         // Vocabulary must contain every merge operand and result.
         let vocab = [
             "<unk>", "<s>", "</s>", "a", "b", "c", "ab", "bc", "abc", "Ġ", "Ġa",
+            // A byte-fallback token, so TokenType::Byte's numbering (6) is
+            // reachable at all -- without one, swapping 6 for any other
+            // value in the emitter's match is invisible.
+            "<0x0A>",
         ];
         let vocab_entries: Vec<String> = vocab
             .iter()
@@ -508,6 +549,51 @@ mod tokenizer_tests {
                 "ab c".to_string(),
             ],
             "emitted merges must preserve the source priority order"
+        );
+    }
+
+    /// The token-type ARRAY VALUES, not just its length.
+    ///
+    /// `emitted_vocabulary_arrays_are_parallel_and_present` checks lengths,
+    /// and the encode round-trip does not depend on the numbering, so the
+    /// 1/2/3/6 mapping had no coverage: changing `Byte => 6` to any other
+    /// number, or exchanging `Byte` and `Unknown`, failed nothing.
+    #[test]
+    fn emitted_token_types_use_the_readers_numbering() {
+        use crate::gguf::MetadataValue;
+        let src = Tokenizer::from_hf_json_str(&tokenizer_json()).unwrap();
+        let kv = src.to_gguf_metadata();
+
+        let types: Vec<i32> = match kv
+            .iter()
+            .find(|(k, _)| k == "tokenizer.ggml.token_type")
+            .map(|(_, v)| v)
+        {
+            Some(MetadataValue::Array(a)) => a
+                .values
+                .iter()
+                .map(|v| match v {
+                    MetadataValue::Int32(n) => *n,
+                    other => panic!("token_type entry is not an Int32: {other:?}"),
+                })
+                .collect(),
+            other => panic!("token_type missing or not an array: {other:?}"),
+        };
+
+        // Every value must be one the reader's match arms actually handle;
+        // anything else silently becomes Normal on reload.
+        for (i, t) in types.iter().enumerate() {
+            assert!(
+                matches!(t, 1 | 2 | 3 | 6),
+                "token {i} has type {t}, which `load_token_types` does not map"
+            );
+        }
+        // And the vocabulary must contain more than one distinct type, or the
+        // assertion above would hold for a constant emitter.
+        let distinct: std::collections::BTreeSet<i32> = types.iter().copied().collect();
+        assert!(
+            distinct.len() > 1,
+            "fixture has only one token type ({distinct:?}), so this proves nothing"
         );
     }
 

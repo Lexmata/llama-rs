@@ -261,6 +261,40 @@ mod tests {
         );
     }
 
+    /// Two plans holding the same tensors in a different ORDER must not look
+    /// resumable. Order determines the shard partition, so mixing shards
+    /// written under one ordering with shards written under another produces
+    /// a file whose contents do not match its own tensor-info table.
+    ///
+    /// The property is very likely already true -- `DefaultHasher` is
+    /// sequence-sensitive -- but it holds by accident of the implementation
+    /// rather than by anything checked. A future "sort the tensors first, for
+    /// determinism" cleanup sounds harmless and would silently defeat it.
+    #[test]
+    fn reordering_tensors_changes_the_fingerprint() {
+        let forward = plan_of(&["a", "b"]);
+        let mut reversed = forward.clone();
+        reversed.tensors.reverse();
+        // Same tensors, same targets, same sizes, same shard -- only order.
+        assert_eq!(forward.tensors.len(), reversed.tensors.len());
+        assert_ne!(
+            fingerprint(&forward),
+            fingerprint(&reversed),
+            "a reordered plan must not be mistaken for a resumable one"
+        );
+    }
+
+    /// Likewise for shard assignment: the same tensors split differently is a
+    /// different output file.
+    #[test]
+    fn changing_shard_assignment_changes_the_fingerprint() {
+        let single = plan_of(&["a", "b"]);
+        let mut split = single.clone();
+        split.tensors[1].out_shard = 1;
+        split.shard_count = 2;
+        assert_ne!(fingerprint(&single), fingerprint(&split));
+    }
+
     /// A truncated manifest must not read as "start over": the shards it
     /// describes are still on disk and a cold start would overwrite them.
     #[test]

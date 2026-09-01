@@ -76,10 +76,16 @@ pub fn convert_directory(
     // than written, so they are expected to have no GGUF name. Reporting
     // them as "not converted" would bury a real omission in two dozen lines
     // of noise.
+    //
+    // Only that exact suffix. A bare `_scale` was filtered too at first,
+    // which would also have swallowed a genuinely dropped weight whose name
+    // happens to end that way -- and this report exists precisely to catch
+    // dropped weights. The loader already refuses non-`weight_scale_inv` FP8
+    // schemes upstream, so nothing legitimate reaches here needing it.
     let unmapped: Vec<String> = loader
         .unmapped_tensor_names()
         .into_iter()
-        .filter(|n| !n.ends_with("_scale_inv") && !n.ends_with("_scale"))
+        .filter(|n| !n.ends_with("_scale_inv"))
         .collect();
 
     // Build the plan from the tensors as they will be WRITTEN (internal
@@ -122,12 +128,14 @@ pub fn convert_directory(
     // where `GgufFile::open` reads the canonical copy from.
     let arch = arch_key_prefix(&loader.architecture());
     let mut metadata = model_config_to_metadata(loader.config(), arch);
-    match load_source_tokenizer(src_dir) {
+    match load_source_tokenizer(src_dir)? {
         Some(tok) => metadata.extend(tok.to_gguf_metadata()),
         None => {
-            // Not fatal -- a GGUF without a tokenizer still loads for
-            // inference driven by an external one -- but it is a real
-            // limitation of the output and must not be silent.
+            // Absence is legitimate -- a GGUF without a tokenizer still runs
+            // under an external one -- but it is a real limitation of the
+            // output, so say so. A tokenizer.json that is PRESENT and
+            // unparseable is a different thing entirely and is an error, not
+            // this branch; see `load_source_tokenizer`.
             eprintln!(
                 "warning: {} has no tokenizer.json; the output GGUF will carry no \
                  tokenizer and will need --tokenizer to run",
@@ -206,10 +214,11 @@ fn write_shard(
         let tensor = loader
             .load_tensor(&planned.source.name)
             .map_err(|e| GgufError::InvalidData(format!("{}: {e}", planned.source.name)))?;
-        // Source tensors reach here as F32 or BF16 -- FP8 is dequantized to
-        // BF16 by the SafeTensors loader -- and the encoders take f32, so
-        // widen when needed rather than requiring the loader to have picked
-        // F32 (which would quadruple its resident footprint).
+        // Source tensors reach here as F32, BF16 or F16 -- FP8 is dequantized
+        // to BF16 by the SafeTensors loader, and F16 checkpoints load as F16
+        // -- while the encoders take f32, so widen when needed rather than
+        // requiring the loader to have picked F32 (which would quadruple its
+        // resident footprint).
         let f32_data: Vec<f32> = match tensor.dtype() {
             crate::tensor::DType::F32 => tensor
                 .as_f32()
@@ -279,21 +288,25 @@ fn write_shard(
     writer.write()
 }
 
-/// Load `tokenizer.json` from the source directory, if present.
-fn load_source_tokenizer(src_dir: &Path) -> Option<Tokenizer> {
+/// Load `tokenizer.json` from the source directory.
+///
+/// `Ok(None)` means the file is absent, which is legitimate. A file that is
+/// PRESENT and will not parse is an error: the checkpoint is asserting that
+/// it ships a tokenizer, so a parse failure is evidence of a truncated or
+/// corrupted download -- likely during a multi-hour transfer -- not of an
+/// intentional omission. Downgrading that to a warning would produce a
+/// silently tokenizer-less model from a stderr line nobody was watching.
+fn load_source_tokenizer(src_dir: &Path) -> Result<Option<Tokenizer>, GgufError> {
     let path = src_dir.join("tokenizer.json");
     if !path.exists() {
-        return None;
+        return Ok(None);
     }
-    match Tokenizer::from_hf_json(&path) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            eprintln!(
-                "warning: {} could not be parsed ({e}); the output GGUF will carry no \
-                 tokenizer",
-                path.display()
-            );
-            None
-        }
-    }
+    Tokenizer::from_hf_json(&path).map(Some).map_err(|e| {
+        GgufError::InvalidData(format!(
+            "{} exists but could not be parsed ({e}); the checkpoint ships a \
+             tokenizer, so this is probably a truncated or corrupted download \
+             rather than an intentional omission",
+            path.display()
+        ))
+    })
 }

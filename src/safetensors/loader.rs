@@ -184,12 +184,6 @@ impl SafeTensorsLoader {
         })
     }
 
-    /// Enable expert-weight streaming for this load. Mirrors
-    /// `ModelLoader::set_streaming`: when `config.enabled`, constructs an
-    /// `Arc<ExpertStore>` over the already-retained `Arc<ShardedSafeTensors>`
-    /// (no re-open, no extra mmap). Must be called before `build_model`.
-    /// Returns `Err` when streaming was requested for an FP8 checkpoint
-    /// whose eager fallback would not fit in RAM -- see the guard below.
     /// Internal (GGUF-style) names of every tensor this checkpoint holds,
     /// in a stable order.
     ///
@@ -225,6 +219,12 @@ impl SafeTensorsLoader {
         names
     }
 
+    /// Enable expert-weight streaming for this load. Mirrors
+    /// `ModelLoader::set_streaming`: when `config.enabled`, constructs an
+    /// `Arc<ExpertStore>` over the already-retained `Arc<ShardedSafeTensors>`
+    /// (no re-open, no extra mmap). Must be called before `build_model`.
+    /// Returns `Err` when streaming was requested for an FP8 checkpoint
+    /// whose eager fallback would not fit in RAM -- see the guard below.
     pub fn set_streaming(&mut self, mut config: StreamingConfig) -> ModelResult<()> {
         // Streaming addresses a tensor as (shard, offset, len), which can
         // slice an E4M3 element stream but cannot locate its
