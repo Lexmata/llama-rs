@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use crate::model::layers::{Linear, NormLayer, RMSNorm};
+use crate::model::layers::{Attention, Linear, NormLayer, RMSNorm};
 use crate::model::{LlamaModel, Model, ModelError, ModelLoader, RopeType};
 
 use super::config::ClusterConfig;
@@ -380,10 +380,58 @@ fn check_layer_is_sendable(
     {
         return Err(refuse("Gemma PLIE per-layer projections"));
     }
-    if let Some(a) = layer.attention()
-        && (a.q_norm.is_some() || a.k_norm.is_some())
-    {
-        return Err(refuse("per-head Q/K norms"));
+    if let Some(a) = layer.attention() {
+        // The shard rebuilds attention with `Attention::with_rope_type`, which
+        // derives eleven fields from `head_dim` and hardcodes the rest. None
+        // of them cross the wire, so any layer whose loader set something else
+        // is rebuilt as a DIFFERENT attention -- a sliding-window layer as
+        // full attention, a partial-RoPE layer as full-RoPE, a softcapped
+        // layer without its cap. Every one loads perfectly and attends over
+        // the wrong thing.
+        //
+        // Compared against the constructor's own defaults rather than a
+        // hand-copied list, so this cannot drift out of agreement with the
+        // reconstruction it is guarding.
+        let rebuilt = Attention::with_rope_type(
+            Linear::new(a.wq.weight.clone(), a.wq.bias.clone()).map_err(DistributedError::Model)?,
+            Linear::new(a.wk.weight.clone(), a.wk.bias.clone()).map_err(DistributedError::Model)?,
+            Linear::new(a.wv.weight.clone(), a.wv.bias.clone()).map_err(DistributedError::Model)?,
+            Linear::new(a.wo.weight.clone(), a.wo.bias.clone()).map_err(DistributedError::Model)?,
+            a.num_heads,
+            a.num_kv_heads,
+            a.head_dim,
+            a.use_neox_rope,
+        );
+
+        let mismatched: Vec<&str> = [
+            ("key_length", a.key_length != rebuilt.key_length),
+            ("value_length", a.value_length != rebuilt.value_length),
+            ("rope_dims", a.rope_dims != rebuilt.rope_dims),
+            ("rope_freq_dim", a.rope_freq_dim != rebuilt.rope_freq_dim),
+            ("scale", a.scale != rebuilt.scale),
+            (
+                "has_attention_gate",
+                a.has_attention_gate != rebuilt.has_attention_gate,
+            ),
+            ("q_norm/k_norm", a.q_norm.is_some() || a.k_norm.is_some()),
+            ("qk_norm_after_rope", a.qk_norm_after_rope),
+            ("attn_logit_softcap", a.attn_logit_softcap != 0.0),
+            ("rope_partial_at_end", a.rope_partial_at_end),
+            ("sliding_window", a.sliding_window != 0),
+            ("normalize_v", a.normalize_v),
+            ("mrope_sections", a.mrope_sections.is_some()),
+        ]
+        .iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(name, _)| *name)
+        .collect();
+
+        if !mismatched.is_empty() {
+            return Err(refuse(&format!(
+                "attention settings the wire does not carry ({})",
+                mismatched.join(", ")
+            )));
+        }
     }
     if let Some(f) = layer.ffn()
         && (f.w_gate.bias.is_some() || f.w_up.bias.is_some() || f.w_down.bias.is_some())
@@ -472,7 +520,47 @@ mod sendable_tests {
                         a.q_norm = Some(RMSNorm::new(vec1(H), 1e-5).unwrap());
                     }
                 }),
-                "Q/K norms",
+                "q_norm/k_norm",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    if let AttentionLayer::FullAttention(a) = &mut l.attn_layer {
+                        a.sliding_window = 4096;
+                    }
+                }),
+                "sliding_window",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    if let AttentionLayer::FullAttention(a) = &mut l.attn_layer {
+                        a.attn_logit_softcap = 50.0;
+                    }
+                }),
+                "attn_logit_softcap",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    if let AttentionLayer::FullAttention(a) = &mut l.attn_layer {
+                        a.rope_dims = H / 2;
+                    }
+                }),
+                "rope_dims",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    if let AttentionLayer::FullAttention(a) = &mut l.attn_layer {
+                        a.scale = 0.125;
+                    }
+                }),
+                "scale",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    if let AttentionLayer::FullAttention(a) = &mut l.attn_layer {
+                        a.mrope_sections = Some(vec![16, 24, 24]);
+                    }
+                }),
+                "mrope_sections",
             ),
             (
                 Box::new(|l: &mut TransformerLayer| l.use_parallel_residual = true),
