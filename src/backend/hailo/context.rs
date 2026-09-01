@@ -370,7 +370,12 @@ impl HailoContext {
                 )
             };
             check_status(status, "hailo_get_default_vstream_params (input)")?;
-            let mut name_buf = [0i8; 128];
+            // `[0i8; 128]` hard-codes the x86_64 spelling of `c_char`.
+            // `c_char` is signed there but UNSIGNED on aarch64, so both the
+            // struct field and `info.name` are `[u8; 128]` on ARM and this
+            // failed to compile at all. Infer the element type from the
+            // source array instead of naming it.
+            let mut name_buf = [Default::default(); 128];
             let copy_len = info.name.len().min(name_buf.len());
             name_buf[..copy_len].copy_from_slice(&info.name[..copy_len]);
             input_params.push(hailo_input_vstream_params_by_name_t {
@@ -394,7 +399,12 @@ impl HailoContext {
                 )
             };
             check_status(status, "hailo_get_default_vstream_params (output)")?;
-            let mut name_buf = [0i8; 128];
+            // `[0i8; 128]` hard-codes the x86_64 spelling of `c_char`.
+            // `c_char` is signed there but UNSIGNED on aarch64, so both the
+            // struct field and `info.name` are `[u8; 128]` on ARM and this
+            // failed to compile at all. Infer the element type from the
+            // source array instead of naming it.
+            let mut name_buf = [Default::default(); 128];
             let copy_len = info.name.len().min(name_buf.len());
             name_buf[..copy_len].copy_from_slice(&info.name[..copy_len]);
             output_params.push(hailo_output_vstream_params_by_name_t {
@@ -445,6 +455,11 @@ impl HailoContext {
     }
 }
 
+/// `c_char` is signed on x86_64 and UNSIGNED on aarch64, so `c as u8` below
+/// is a real conversion on one and a no-op on the other. clippy only sees
+/// the target it is running on and calls it redundant on ARM; removing it
+/// would fail to compile on x86_64.
+#[allow(clippy::unnecessary_cast)]
 fn c_char_array_to_cstr(arr: &[c_char; 128]) -> CString {
     let len = arr.iter().position(|&c| c == 0).unwrap_or(arr.len());
     let slice = &arr[..len];

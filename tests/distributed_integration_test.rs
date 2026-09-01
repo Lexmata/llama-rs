@@ -243,7 +243,7 @@ async fn test_shard_load_and_forward() {
     assert_eq!(health.layers_loaded, 1);
 
     // Forward pass with a synthetic hidden state
-    let hidden = Tensor::from_f32(&vec![0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
+    let hidden = Tensor::from_f32(&[0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
     let hidden_proto = tensor_to_proto(&hidden);
 
     let fwd_resp = client
@@ -299,7 +299,7 @@ async fn test_two_shard_pipeline() {
         use_gpu: false,
     };
 
-    client1.configure(base_config.clone()).await.unwrap();
+    client1.configure(base_config).await.unwrap();
     client2
         .configure(ConfigureRequest {
             layer_start: 1,
@@ -317,7 +317,7 @@ async fn test_two_shard_pipeline() {
     client2.load_layers(stream2).await.unwrap();
 
     // Pipeline: hidden -> shard0 -> shard1 -> output
-    let hidden = Tensor::from_f32(&vec![0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
+    let hidden = Tensor::from_f32(&[0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
 
     // Forward through shard 0
     let fwd1 = client1
@@ -402,7 +402,7 @@ async fn test_kv_cache_reset() {
     let stream = futures::stream::iter(vec![make_layer_data(0)]);
     client.load_layers(stream).await.unwrap();
 
-    let hidden = Tensor::from_f32(&vec![0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
+    let hidden = Tensor::from_f32(&[0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
 
     // Forward at position 0
     let fwd1 = client
@@ -454,7 +454,7 @@ async fn test_forward_before_configure_fails() {
 
     let mut client = wait_for_shard(&format!("127.0.0.1:{}", port), Duration::from_secs(5)).await;
 
-    let hidden = Tensor::from_f32(&vec![0.1f32; 32], vec![32]).unwrap();
+    let hidden = Tensor::from_f32(&[0.1f32; 32], vec![32]).unwrap();
 
     // Forward without configuring should fail
     let result = client

@@ -152,13 +152,13 @@ impl ClusterConfig {
                 )));
             }
 
-            if let (Some(start), Some(end)) = (shard.layer_start, shard.layer_end) {
-                if start >= end {
-                    return Err(DistributedError::Config(format!(
-                        "shard '{}': layer_start ({}) must be less than layer_end ({})",
-                        shard.name, start, end
-                    )));
-                }
+            if let (Some(start), Some(end)) = (shard.layer_start, shard.layer_end)
+                && start >= end
+            {
+                return Err(DistributedError::Config(format!(
+                    "shard '{}': layer_start ({}) must be less than layer_end ({})",
+                    shard.name, start, end
+                )));
             }
         }
 

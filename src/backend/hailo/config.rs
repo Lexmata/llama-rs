@@ -1,15 +1,10 @@
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub enum HailoQuantization {
+    #[default]
     Int8,
     Int4,
-}
-
-impl Default for HailoQuantization {
-    fn default() -> Self {
-        Self::Int8
-    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

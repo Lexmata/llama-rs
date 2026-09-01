@@ -193,7 +193,7 @@ impl ContentExtractor {
 
     /// Detect content type from text
     pub fn detect_content_type(text: &str) -> ContentType {
-        let has_table = text.lines().any(|l| is_table_line(l));
+        let has_table = text.lines().any(is_table_line);
         let has_code = text.contains("```");
         let has_image = text.contains("![") && text.contains("](");
         // "Other text" = content that isn't solely table, code block, or image

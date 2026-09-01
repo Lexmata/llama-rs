@@ -52,11 +52,9 @@ impl ShardMetrics {
 
     /// Average latency in microseconds
     pub fn avg_latency_us(&self) -> u64 {
-        if self.total_forwards == 0 {
-            0
-        } else {
-            self.total_latency_us / self.total_forwards
-        }
+        self.total_latency_us
+            .checked_div(self.total_forwards)
+            .unwrap_or(0)
     }
 
     /// Average latency per layer (for fair comparison across different layer counts)
@@ -154,10 +152,10 @@ impl LoadBalancer {
         }
 
         // Check eval interval
-        if let Some(last) = self.last_eval {
-            if last.elapsed().as_secs() < self.config.eval_interval_secs {
-                return RebalanceDecision::Balanced;
-            }
+        if let Some(last) = self.last_eval
+            && last.elapsed().as_secs() < self.config.eval_interval_secs
+        {
+            return RebalanceDecision::Balanced;
         }
         self.last_eval = Some(Instant::now());
 
