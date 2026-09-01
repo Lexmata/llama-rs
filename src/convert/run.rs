@@ -143,7 +143,7 @@ pub fn convert_directory(
             skipped += 1;
             continue;
         }
-        write_shard(&loader, &plan, shard_idx, out_path, &metadata, opts)?;
+        write_shard(&loader, &plan, shard_idx, out_path, &metadata)?;
         manifest.mark_complete(shard_idx, out_dir)?;
         written += 1;
     }
@@ -170,7 +170,6 @@ fn write_shard(
     shard_idx: usize,
     out_path: &Path,
     metadata: &[(String, MetadataValue)],
-    opts: &ConvertOptions,
 ) -> Result<(), GgufError> {
     let single = plan.shard_count == 1;
     let shard_path = if single {
@@ -251,12 +250,24 @@ fn write_shard(
         } else {
             crate::gguf::quantize::quantize_from_f32(&f32_data, planned.target)?
         };
-        debug_assert_eq!(
-            bytes.len() as u64,
-            planned.bytes,
-            "planned size for {} disagrees with what the encoder produced",
-            planned.source.name
-        );
+        // A hard check, not a debug_assert. The planner's byte figure is what
+        // `split.tensors.count` and the shard partition were computed from,
+        // so a disagreement here means the shard being written does not
+        // match the file's own declared layout. Under debug_assert that
+        // check disappears in release -- which is the only build a 756 GB
+        // conversion ever runs in -- and the result would be a corrupt
+        // output nothing downstream detects.
+        if bytes.len() as u64 != planned.bytes {
+            return Err(GgufError::InvalidData(format!(
+                "{}: planner budgeted {} bytes but the {:?} encoder produced {}; the \
+                 shard partition was computed from the former, so continuing would \
+                 write a file whose layout disagrees with its own metadata",
+                planned.source.name,
+                planned.bytes,
+                planned.target,
+                bytes.len()
+            )));
+        }
 
         writer.add_tensor(crate::gguf::TensorToWrite::new(
             planned.source.name.clone(),
@@ -265,7 +276,6 @@ fn write_shard(
             bytes,
         ));
     }
-    let _ = opts;
     writer.write()
 }
 
