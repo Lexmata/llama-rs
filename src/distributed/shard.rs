@@ -157,6 +157,25 @@ fn build_layer_from_tensors(
     tensors: &std::collections::HashMap<String, Tensor>,
     config: &ModelConfig,
 ) -> Result<TransformerLayer, Status> {
+    // Exactly the names `build_layer` below consumes. Kept adjacent to that
+    // code because the two must not drift: a name added to one and not the
+    // other either rejects a valid layer or lets an unplaced weight through.
+    const PLACED_TENSORS: &[&str] = &[
+        "attn_norm.weight",
+        "attn_q.weight",
+        "attn_q.bias",
+        "attn_k.weight",
+        "attn_k.bias",
+        "attn_v.weight",
+        "attn_v.bias",
+        "attn_output.weight",
+        "attn_output.bias",
+        "ffn_norm.weight",
+        "ffn_gate.weight",
+        "ffn_up.weight",
+        "ffn_down.weight",
+    ];
+
     let get = |name: &str| -> Result<Tensor, Status> {
         tensors
             .get(name)
@@ -209,6 +228,33 @@ fn build_layer_from_tensors(
         .map_err(|e| Status::internal(format!("failed to build ffn_down: {}", e)))?;
 
     let ffn = FeedForward::new(w_gate, w_up, w_down);
+
+    // Every tensor the coordinator sent must have been placed. A name this
+    // function does not consume is a weight that silently never reaches the
+    // model, which is indistinguishable from never having been sent -- and
+    // the whole class of bug this protocol has to be immune to before it can
+    // carry MoE, MLA or DSA layers, where a dropped expert tensor changes the
+    // output without changing anything observable at load time.
+    //
+    // Refusing here rather than warning: a shard that has silently discarded
+    // a weight is not serving the model the operator asked for, and a
+    // multi-hour run should not start.
+    let unplaced: Vec<&str> = tensors
+        .keys()
+        .map(|k| k.as_str())
+        .filter(|k| !PLACED_TENSORS.contains(k))
+        .collect();
+    if !unplaced.is_empty() {
+        let mut names: Vec<&str> = unplaced;
+        names.sort_unstable();
+        return Err(Status::invalid_argument(format!(
+            "layer carries {} tensor(s) this shard cannot place: {}. Every \
+             weight must be consumed or the model served here is not the model \
+             that was sent",
+            names.len(),
+            names.join(", ")
+        )));
+    }
 
     Ok(TransformerLayer {
         attn_norm,

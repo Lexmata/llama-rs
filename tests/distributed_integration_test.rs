@@ -483,3 +483,147 @@ async fn test_load_before_configure_fails() {
         "loading layers without configuration should fail"
     );
 }
+
+// ---------------------------------------------------------------------------
+// CAI-53 phase 2: every weight must land somewhere or be refused.
+//
+// `Coordinator::send_layers` reads FFN weights through `layer.ffn()`, which
+// returns `None` for `FfnLayer::Moe` and `FfnLayer::DeepSeekMoe`, so it emits
+// an MoE layer's attention weights and no FFN at all.
+//
+// Measured, not assumed: the shard REJECTS that. `build_layer` calls
+// `get("ffn_gate.weight")?` (shard.rs:204), which errors on a missing
+// tensor, so an MoE model sent through this path fails loudly at load
+// rather than serving a model with a hole in it. An earlier reading of this
+// code -- including the design spec's -- claimed silent corruption. That was
+// wrong, and the first of these two tests is what established it.
+//
+// So the two tests below are different in kind, and labelled accordingly:
+//
+//   * the missing-FFN test is a CHARACTERIZATION test. It passes today. It
+//     exists so that a later refactor cannot quietly turn that hard failure
+//     into a default-and-continue, which is the change that WOULD produce
+//     the silent corruption originally feared.
+//
+//   * the unknown-tensor test is a genuine REGRESSION test and is red. Extra
+//     tensors the shard does not recognise are dropped without a word. That
+//     is the live hazard: the moment expert tensors start being sent, they
+//     vanish silently unless the shard is taught to refuse what it cannot
+//     place.
+// ---------------------------------------------------------------------------
+
+/// Build a layer whose FFN tensors are missing -- byte-for-byte what
+/// `send_layers` produces today for an MoE layer.
+fn make_layer_data_without_ffn(layer_idx: u32) -> LayerData {
+    let full = make_layer_data(layer_idx);
+    LayerData {
+        layer_index: full.layer_index,
+        tensors: full
+            .tensors
+            .into_iter()
+            .filter(|t| {
+                !t.name.starts_with("ffn_gate")
+                    && !t.name.starts_with("ffn_up")
+                    && !t.name.starts_with("ffn_down")
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_layer_missing_its_ffn_is_rejected_not_silently_accepted() {
+    let port = find_free_port();
+    let _server = start_shard("moe-hole", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+
+    client
+        .configure(ConfigureRequest {
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 1,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 1,
+            use_gpu: false,
+        })
+        .await
+        .expect("configure must succeed");
+
+    let stream = futures::stream::iter(vec![make_layer_data_without_ffn(0)]);
+    let result = client.load_layers(stream).await;
+
+    assert!(
+        result.is_err(),
+        "the shard accepted a layer with no FFN weights. It rejects this today \
+         via `get(\"ffn_gate.weight\")?`; if that became a default-and-continue, \
+         an MoE layer -- which is exactly what an FFN-less LayerData is -- would \
+         load clean and serve garbage."
+    );
+    let msg = format!("{:?}", result.unwrap_err());
+    assert!(
+        msg.contains("ffn") || msg.contains("FFN"),
+        "the error must name the missing weights so the operator can act on \
+         it, got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn an_unrecognised_tensor_name_is_rejected_not_ignored() {
+    let port = find_free_port();
+    let _server = start_shard("unknown-tensor", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+
+    client
+        .configure(ConfigureRequest {
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 1,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 1,
+            use_gpu: false,
+        })
+        .await
+        .expect("configure must succeed");
+
+    // A routed-expert tensor: a real name from a real architecture that this
+    // protocol has no slot for. Ignoring it is how expert weights would
+    // vanish once MoE models are sent at all.
+    let mut layer = make_layer_data(0);
+    layer.tensors.push(NamedTensor {
+        name: "ffn_gate_exps.weight".into(),
+        tensor: Some(tensor_to_proto(&make_weight(
+            vec![HIDDEN_SIZE, INTERMEDIATE_SIZE],
+            9.0,
+        ))),
+    });
+
+    let stream = futures::stream::iter(vec![layer]);
+    let result = client.load_layers(stream).await;
+
+    assert!(
+        result.is_err(),
+        "the shard silently ignored a tensor it does not understand. Every \
+         weight the coordinator sends must land somewhere or be refused; \
+         quietly dropping one is indistinguishable from never sending it."
+    );
+    let msg = format!("{:?}", result.unwrap_err());
+    assert!(
+        msg.contains("ffn_gate_exps"),
+        "the error must name the tensor it could not place, got: {msg}"
+    );
+}
