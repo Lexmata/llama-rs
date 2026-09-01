@@ -167,11 +167,16 @@ impl SafeTensorsLoader {
         // in (a slower load, never a wrong one), and no such checkpoint is
         // known -- FP8 exports quantize the expert projections too.
         if config.enabled && self.files.contains_dtype(SafeTensorsDtype::F8E4M3) {
-            tracing::warn!(
-                "checkpoint contains F8_E4M3 tensors; expert-weight streaming is \
-                 unavailable for FP8 (block-scale companions cannot be expressed by \
-                 TensorSpec) — falling back to eager BF16 dequantization for the \
-                 whole checkpoint"
+            // eprintln (not tracing): the CLI installs no subscriber, so a
+            // tracing::warn! here reaches nobody -- and this is the only
+            // notice that the user's --streaming request was silently
+            // dropped. Same reasoning as engine.rs and main.rs.
+            eprintln!(
+                "warning: checkpoint contains F8_E4M3 tensors; expert-weight \
+                 streaming is unavailable for FP8 (block-scale companions cannot \
+                 be expressed by TensorSpec) — falling back to eager BF16 \
+                 dequantization for the whole checkpoint. Resident memory will \
+                 not respect --streaming-budget."
             );
             config.enabled = false;
         }
@@ -499,6 +504,16 @@ impl SafeTensorsLoader {
                 .tensor_data(&hf_name)
                 .ok_or_else(|| ModelError::MissingTensor(hf_name.clone()))?;
 
+            // Rank first: only expert 0's rank was checked above, and `||`
+            // short-circuits on the left, so an expert of shape [out_dim]
+            // reaches `info.shape[1]` and panics on file-controlled data
+            // three lines before the ConfigError below could catch it.
+            if info.shape.len() != 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "Expert {} has shape {:?}, expected 2D",
+                    hf_name, info.shape
+                )));
+            }
             // Validate shape consistency
             if info.shape[0] != out_dim || info.shape[1] != in_dim {
                 return Err(ModelError::ConfigError(format!(

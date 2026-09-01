@@ -374,3 +374,65 @@ fn absent_quantization_config_falls_back_to_the_default_block() {
     assert_eq!(tensor.dtype(), DType::BF16);
     assert_eq!(bf16_bytes_to_f32(tensor.data()), expected);
 }
+
+/// A later expert with rank 1 must be an error, not a panic.
+///
+/// Only expert 0's rank was validated. The per-expert check is
+/// `shape[0] != out_dim || shape[1] != in_dim`, and `||` short-circuits on
+/// the left, so an expert shaped `[out_dim]` matched the first comparison
+/// and then indexed `shape[1]` out of bounds -- a panic on file-controlled
+/// data, three lines before the ConfigError that should have caught it.
+#[test]
+fn a_rank_one_later_expert_is_an_error_not_a_panic() {
+    const OUT: usize = 4;
+    const IN: usize = 6;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let entries: Vec<StEntry> = vec![
+        // Expert 0 is well formed and sets out_dim/in_dim for the batch.
+        (
+            "model.layers.0.mlp.experts.0.gate_proj.weight".to_string(),
+            vec![OUT, IN],
+            "BF16",
+            vec![0u8; OUT * IN * 2],
+        ),
+        // Expert 1 is rank 1, and its single dim equals out_dim so the
+        // short-circuiting first comparison does NOT catch it.
+        (
+            "model.layers.0.mlp.experts.1.gate_proj.weight".to_string(),
+            vec![OUT],
+            "BF16",
+            vec![0u8; OUT * 2],
+        ),
+    ];
+
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::json!({
+            "model_type": "deepseek_v2",
+            "hidden_size": IN,
+            "intermediate_size": IN * 2,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "vocab_size": 8,
+            "moe_intermediate_size": OUT,
+            "n_routed_experts": 2,
+            "num_experts_per_tok": 1,
+            "first_k_dense_replace": 0,
+            "moe_layer_freq": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_mixed_safetensors(&dir.path().join("model.safetensors"), &entries);
+
+    let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+    let Err(err) = loader.load_tensor("blk.0.ffn_gate_exps.weight") else {
+        panic!("a rank-1 expert must be refused, not panic");
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("expected 2D") && msg.contains("experts.1"),
+        "error must name the rank problem and the offending expert, got: {msg}"
+    );
+}

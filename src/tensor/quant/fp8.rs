@@ -37,12 +37,27 @@ const fn build_e4m3_lut() -> [f32; 256] {
 }
 
 /// Convert f32 to FP8 E4M3 (1 sign + 4 exp + 3 mantissa, bias 7)
+/// Largest finite E4M3FN magnitude (448.0). `0x7F` is NaN -- E4M3FN has no
+/// infinity -- so nothing finite may encode above this.
+const E4M3_MAX_FINITE: u8 = 0x7E;
+
+/// Largest finite E5M2 magnitude (57344.0). `0x7C` is +Inf and
+/// `0x7D`..=`0x7F` are NaN. E5M2 *does* have an infinity, but this codec
+/// backs KV-cache quantization, where an Inf annihilates the softmax row
+/// just as thoroughly as a NaN -- so an overflowing finite input saturates
+/// here rather than being promoted to Inf.
+const E5M2_MAX_FINITE: u8 = 0x7B;
+
 pub(crate) fn quantize_fp8_e4m3(value: f32) -> u8 {
     if value.is_nan() {
         return 0xFF;
     }
     if value.is_infinite() {
-        return if value > 0.0 { 0x7F } else { 0xFF };
+        // E4M3FN has no infinity, and 0x7F/0xFF are NaN -- returning those
+        // turned a non-NaN input into NaN while a merely huge finite input
+        // saturated. Saturate both, so this function never manufactures a
+        // NaN from something that was not already one.
+        return (u8::from(value < 0.0) << 7) | E4M3_MAX_FINITE;
     }
     if value == 0.0 {
         return 0x00;
@@ -72,7 +87,15 @@ pub(crate) fn quantize_fp8_e4m3(value: f32) -> u8 {
     }
 
     let e4m3_mantissa = ((mantissa >> 20) & 0x7) as u8;
-    (sign << 7) | ((e4m3_exp as u8) << 3) | e4m3_mantissa
+    // `e4m3_exp > 15` above catches overflow only one binade too late: at
+    // e4m3_exp == 15 (values in [256, 512)) a mantissa of 0x7 lands on
+    // 0b0_1111_111 == 0x7F, which is NaN in E4M3FN, not a number. That put
+    // a NaN island inside the saturation region -- 479.9 clamped to 448 and
+    // 512 clamped to 448, but everything in [480, 512) became NaN. Clamp to
+    // the largest finite magnitude instead; overflow saturates, as it does
+    // on either side of that window.
+    let magnitude = (((e4m3_exp as u8) << 3) | e4m3_mantissa).min(E4M3_MAX_FINITE);
+    (sign << 7) | magnitude
 }
 
 /// Convert FP8 E4M3 back to f32
@@ -117,7 +140,7 @@ pub(crate) fn quantize_fp8_e5m2(value: f32) -> u8 {
         return 0xFF;
     }
     if value.is_infinite() {
-        return if value > 0.0 { 0x7C } else { 0xFC };
+        return (u8::from(value < 0.0) << 7) | E5M2_MAX_FINITE;
     }
     if value == 0.0 {
         return 0x00;
@@ -134,7 +157,7 @@ pub(crate) fn quantize_fp8_e5m2(value: f32) -> u8 {
     let e5m2_exp = exponent + 15;
 
     if e5m2_exp > 31 {
-        return (sign << 7) | 0x7C;
+        return (sign << 7) | E5M2_MAX_FINITE;
     }
     if (-1..=0).contains(&e5m2_exp) {
         let shift_bits = (2 + e5m2_exp) as u32;
@@ -147,7 +170,12 @@ pub(crate) fn quantize_fp8_e5m2(value: f32) -> u8 {
     }
 
     let e5m2_mantissa = ((mantissa >> 21) & 0x3) as u8;
-    (sign << 7) | ((e5m2_exp as u8) << 2) | e5m2_mantissa
+    // Same off-by-one-binade as E4M3 above: `e5m2_exp > 31` misses
+    // e5m2_exp == 31, where `(31 << 2) | m` is 0x7C for m == 0 but
+    // 0x7D..0x7F -- all NaN in E5M2 -- for m == 1..3. Unlike E4M3FN, E5M2
+    // does have an infinity, so overflow saturates there.
+    let magnitude = (((e5m2_exp as u8) << 2) | e5m2_mantissa).min(E5M2_MAX_FINITE);
+    (sign << 7) | magnitude
 }
 
 /// Convert FP8 E5M2 back to f32
@@ -295,5 +323,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// No finite input may encode to a NaN code point. This is swept, not
+    /// spot-checked, because the bug it guards was invisible to spot checks:
+    /// 479.9 clamped to 448 and 512 clamped to 448, but everything in
+    /// [480, 512) encoded to 0x7F -- a NaN island strictly inside the
+    /// saturation region, reachable only from one binade.
+    #[test]
+    fn no_finite_input_encodes_to_nan_e4m3() {
+        // Every f32 whose exponent can reach the top E4M3 binades, swept
+        // finely enough to hit every representable mantissa pattern.
+        let mut offenders = vec![];
+        for i in 0..200_000u32 {
+            let v = 200.0 + (i as f32) * 0.01; // covers [200, 2200)
+            for signed in [v, -v] {
+                let enc = quantize_fp8_e4m3(signed);
+                if dequantize_fp8_e4m3(enc).is_nan() {
+                    offenders.push(signed);
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "finite inputs encoded to NaN (first 5): {:?}",
+            &offenders[..offenders.len().min(5)]
+        );
+    }
+
+    /// The same sweep for E5M2. E5M2 does have an infinity, but this codec
+    /// saturates to max-finite rather than promoting to Inf, so a finite
+    /// input must come back finite.
+    #[test]
+    fn no_finite_input_encodes_to_nan_e5m2() {
+        let mut offenders = vec![];
+        for i in 0..200_000u32 {
+            let v = 40_000.0 + (i as f32) * 2.0; // covers [40k, 440k)
+            for signed in [v, -v] {
+                let enc = quantize_fp8_e5m2(signed);
+                if !dequantize_fp8_e5m2(enc).is_finite() {
+                    offenders.push(signed);
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "finite inputs encoded to NaN/Inf (first 5): {:?}",
+            &offenders[..offenders.len().min(5)]
+        );
+    }
+
+    /// Saturation must be monotone across the boundary: everything at or
+    /// above the largest finite value clamps to it, with no island.
+    #[test]
+    fn e4m3_saturates_monotonically_past_max_finite() {
+        for v in [448.0f32, 449.0, 479.9, 480.0, 500.0, 511.9, 512.0, 1e9] {
+            let got = dequantize_fp8_e4m3(quantize_fp8_e4m3(v));
+            assert_eq!(got, 448.0, "{v} must saturate to 448, got {got}");
+        }
+        assert!(dequantize_fp8_e4m3(quantize_fp8_e4m3(f32::NAN)).is_nan());
+
+        // Infinity took a separate early return that produced 0x7F/0xFF --
+        // both NaN -- so a non-NaN input became NaN while a merely huge
+        // finite one saturated. It saturates now too.
+        assert_eq!(dequantize_fp8_e4m3(quantize_fp8_e4m3(f32::INFINITY)), 448.0);
+        assert_eq!(
+            dequantize_fp8_e4m3(quantize_fp8_e4m3(f32::NEG_INFINITY)),
+            -448.0
+        );
     }
 }
