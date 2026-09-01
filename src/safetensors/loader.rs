@@ -150,13 +150,30 @@ impl SafeTensorsLoader {
     /// `ModelLoader::set_streaming`: when `config.enabled`, constructs an
     /// `Arc<ExpertStore>` over the already-retained `Arc<ShardedSafeTensors>`
     /// (no re-open, no extra mmap). Must be called before `build_model`.
-    pub fn set_streaming(&mut self, config: StreamingConfig) {
+    pub fn set_streaming(&mut self, mut config: StreamingConfig) {
+        // Streaming addresses a tensor as (shard, offset, len), which can
+        // slice an E4M3 element stream but cannot locate its
+        // `*.weight_scale_inv` companion, so `to_dtype()` returns None for
+        // FP8 and no `TensorSpec` is ever produced. Leaving `enabled` set
+        // would send `register_streamed_layer` looking for specs that
+        // cannot exist and abort the load with "no fused or per-expert
+        // spec for layer 0 expert 0 (gate)" -- the exact opposite of what
+        // this warning promises. Turn streaming off so the eager
+        // per-expert dequant in `load_batched_expert_tensor` runs instead.
+        //
+        // The probe is checkpoint-wide, so a checkpoint whose attention
+        // projections are FP8 but whose experts are not loses streaming it
+        // could technically have kept. That is the safe direction to err
+        // in (a slower load, never a wrong one), and no such checkpoint is
+        // known -- FP8 exports quantize the expert projections too.
         if config.enabled && self.files.contains_dtype(SafeTensorsDtype::F8E4M3) {
             tracing::warn!(
                 "checkpoint contains F8_E4M3 tensors; expert-weight streaming is \
                  unavailable for FP8 (block-scale companions cannot be expressed by \
-                 TensorSpec) — these tensors are dequantized eagerly to BF16 instead"
+                 TensorSpec) — falling back to eager BF16 dequantization for the \
+                 whole checkpoint"
             );
+            config.enabled = false;
         }
         if config.enabled {
             let source = Arc::new(WeightSource::SafeTensors(Arc::clone(&self.files)));

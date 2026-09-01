@@ -392,4 +392,16 @@ mod tests {
         assert_eq!(arch.as_deref(), Some("llama"));
         assert_eq!(meta.get("hidden_size"), Some(&MetadataValue::UInt(4096)));
     }
+
+    /// The arm itself is compiler-forced, but the STRING is not: changing
+    /// it to "fp8" or "F8E4M3" breaks nothing. The point of the arm is that
+    /// a diagnostics report names what is literally on disk, so pin the
+    /// SafeTensors spelling.
+    #[test]
+    fn fp8_is_reported_with_its_safetensors_spelling() {
+        assert_eq!(
+            from_st_dtype(crate::safetensors::SafeTensorsDtype::F8E4M3),
+            TensorDtype::Other("F8_E4M3".into())
+        );
+    }
 }

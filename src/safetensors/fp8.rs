@@ -677,6 +677,45 @@ mod tests {
         assert_eq!(g.scale_index(4, 6), 8);
     }
 
+    /// `dequantize_rows`'s two entry guards are only ever reached with
+    /// already-validated inputs from `load_fp8_tensor`, so deleting either
+    /// leaves the whole suite green while turning a typed error into an
+    /// index panic for any future caller. Reach them directly.
+    #[test]
+    fn overflowing_dimensions_are_refused_not_panicked() {
+        let grid = BlockScaleGrid::new("w", usize::MAX, 3, [128, 128]).unwrap();
+        let err = dequantize_rows("w", &[], &[0.0], grid, |_| {}).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Fp8Error::WeightByteLen {
+                    expected: usize::MAX,
+                    ..
+                }
+            ),
+            "rows*cols overflow must surface as WeightByteLen, got: {err}"
+        );
+    }
+
+    #[test]
+    fn scale_count_mismatch_is_an_error_not_a_panic() {
+        // 2x4 over [2, 2] blocks -> n_blocks == 2, but only one scale.
+        let grid = BlockScaleGrid::new("w", 2, 4, [2, 2]).unwrap();
+        assert_eq!(grid.n_blocks(), 2);
+        let err = dequantize_rows("w", &[0u8; 8], &[1.0], grid, |_| {}).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Fp8Error::ScaleByteLen {
+                    expected: 8,
+                    got: 4,
+                    ..
+                }
+            ),
+            "short scale slice must surface as ScaleByteLen, got: {err}"
+        );
+    }
+
     #[test]
     fn grid_degenerate_single_block() {
         let g = BlockScaleGrid::new("w", 8, 8, [128, 128]).unwrap();
@@ -992,7 +1031,6 @@ mod tests {
         let scales =
             decode_and_validate_scales("w", &f32_le(&[0.25, 2.0, 0.5, 8.0]), grid).unwrap();
 
-        let (reference, _) = collect_rows("w", &weight, &scales, grid).unwrap();
         let bytes = dequantize_to_bf16("w", &weight, &scales, grid).unwrap();
         assert_eq!(bytes.len(), weight.len() * 2);
 
@@ -1000,10 +1038,33 @@ mod tests {
             .chunks_exact(2)
             .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
             .collect();
-        let expected: Vec<f32> = reference
-            .iter()
-            .map(|v| half::bf16::from_f32(*v).to_f32())
-            .collect();
+
+        // Hand-computed, NOT derived from `dequantize_rows`. Comparing
+        // against `collect_rows` would be self-referential: `dequantize_to_bf16`
+        // is `dequantize_rows` plus a BF16 cast, so dropping the scale
+        // multiply or transposing the index moves both sides together and
+        // the assertion holds regardless.
+        //
+        // 3x3 over [2, 2] blocks -> a [2, 2] grid, scales [0.25, 2.0, 0.5, 8.0]:
+        //   row 0-1 take scale 0.25 for cols 0-1 and 2.0 for col 2
+        //   row 2   takes scale 0.5  for cols 0-1 and 8.0 for col 2
+        // E4M3: 0x00=0, 0x38=1, 0xB8=-1, 0x3C=1.5, 0x7E=448 (max finite),
+        //       0x30=0.5, 0x01=2^-9 (subnormal), 0x34=0.75.
+        // Every product is an exact binary fraction, so BF16 is lossless.
+        // row 0: 0*0.25, 1*0.25, -1*2.0
+        // row 1: 1.5*0.25, 448*0.25, 0.5*2.0
+        // row 2: 2^-9*0.5, 0.75*0.5, 1*8.0
+        let expected = [
+            0.0,
+            0.25,
+            -2.0,
+            0.375,
+            112.0,
+            1.0,
+            0.000_976_562_5,
+            0.375,
+            8.0,
+        ];
         assert_eq!(decoded, expected);
     }
 

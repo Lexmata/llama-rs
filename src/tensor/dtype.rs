@@ -124,7 +124,6 @@ impl DType {
         }
     }
 
-    /// Returns true if this is a quantized type
     /// Whether values need decoding before arithmetic.
     ///
     /// This is a negative list, so [`Self::FP8E4M3`] falls through to

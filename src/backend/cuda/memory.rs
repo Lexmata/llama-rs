@@ -184,9 +184,11 @@ fn quantized_bytes(numel: usize, dtype: DType) -> usize {
         DType::Q5K => (numel / 256) * 176,
         DType::Q6K => (numel / 256) * 210,
         DType::Q8K => (numel / 256) * 292,
-        // One byte per element; the block scales live in a separate
-        // companion tensor. Without this arm FP8 falls to the f32 guess
-        // below and over-reports by 4x.
+        // Defensive, not a live fix: `GpuTensor::new`'s dtype match rejects
+        // FP8 with UnsupportedDType before it can reach here, so the f32
+        // guess below is currently unreachable for FP8. One byte per
+        // element is the right answer if a caller ever does arrive -- the
+        // block scales live in a separate companion tensor, not inline.
         DType::FP8E4M3 => numel,
         _ => numel * 4, // Assume f32 for unknown
     }
@@ -248,5 +250,24 @@ impl GpuWeightCache {
     /// Get total bytes allocated
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `quantized_bytes` is a pure function and currently unreachable for
+    /// FP8 (`GpuTensor::new` rejects the dtype first), so nothing else pins
+    /// its FP8 arm -- deleting the arm compiles and passes. Pin it here so
+    /// the trailing `_ => numel * 4` guess cannot silently reclaim FP8 if a
+    /// caller is ever added.
+    #[test]
+    fn fp8_is_one_byte_per_element_not_four() {
+        assert_eq!(quantized_bytes(576 * 7168, DType::FP8E4M3), 576 * 7168);
+        // The wildcard the arm above exists to escape.
+        assert_eq!(quantized_bytes(100, DType::F32), 400);
+        // A real quantized type still routes through its block math.
+        assert_eq!(quantized_bytes(256, DType::Q4K), 144);
     }
 }

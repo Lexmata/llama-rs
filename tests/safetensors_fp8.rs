@@ -328,3 +328,49 @@ fn fused_moe_experts_keep_their_own_scale_grids() {
         "fixture experts must differ or this test proves nothing"
     );
 }
+
+/// Enabling `--streaming` on an FP8 checkpoint is the headline scenario for
+/// this whole feature -- a 756 GB DeepSeek-V3 FP8 checkpoint is exactly what
+/// a user turns streaming on for -- and nothing exercised it.
+///
+/// `set_streaming` logs that FP8 experts "are dequantized eagerly to BF16
+/// instead", so the contract this pins is that the model BUILDS. If the
+/// warning is going to promise a fallback, the fallback has to happen;
+/// otherwise the load dies on a message that says the opposite of what
+/// occurred.
+#[test]
+fn streaming_on_an_fp8_checkpoint_falls_back_instead_of_failing() {
+    let (dir, path) = common::write_tiny_fp8_moe_safetensors();
+    let _keep = dir;
+
+    let mut loader = SafeTensorsLoader::load(&path).unwrap();
+    loader.set_streaming(llama_rs::model::streaming::StreamingConfig {
+        enabled: true,
+        ..Default::default()
+    });
+
+    match llama_rs::model::deepseek::build_deepseek_model(&loader) {
+        Ok(_) => {}
+        Err(e) => panic!(
+            "FP8 + streaming must fall back to eager BF16 experts, as \
+             set_streaming's own warning promises; instead the build failed: {e}"
+        ),
+    }
+}
+
+/// An FP8 checkpoint with no `quantization_config` at all must fall back to
+/// FP8_DEFAULT_BLOCK. Every other fixture writes the block explicitly, so
+/// the loader's `None => FP8_DEFAULT_BLOCK` arm -- the one written for
+/// exactly this case -- was free to rot: changing it to [1, 1] left the
+/// suite green.
+#[test]
+fn absent_quantization_config_falls_back_to_the_default_block() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (entries, expected) = dense_fp8_entries(8);
+    write_dense_fp8_dir(dir.path(), serde_json::Value::Null, entries);
+
+    let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+    let tensor = loader.load_tensor("blk.0.attn_q.weight").unwrap();
+    assert_eq!(tensor.dtype(), DType::BF16);
+    assert_eq!(bf16_bytes_to_f32(tensor.data()), expected);
+}

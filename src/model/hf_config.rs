@@ -418,18 +418,19 @@ impl HfConfig {
         // For multimodal models, flatten text_config into the top level
         let config_value = if let Some(text_config) = raw.get("text_config") {
             let mut merged = text_config.clone();
+            // `config.json` comes from an untrusted checkpoint, so a
+            // `text_config` that is a string or an array is a malformed
+            // input, not an invariant violation. Resolve the object once
+            // and error out rather than unwrapping at each hoist below.
+            let merged_obj = merged.as_object_mut().ok_or_else(|| {
+                ModelError::ConfigError("config.json: `text_config` must be a JSON object".into())
+            })?;
             // Keep top-level model_type if present (e.g., "gemma4")
             if let Some(mt) = raw.get("model_type") {
-                merged
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("model_type".into(), mt.clone());
+                merged_obj.insert("model_type".into(), mt.clone());
             }
             if let Some(tie) = raw.get("tie_word_embeddings") {
-                merged
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("tie_word_embeddings".into(), tie.clone());
+                merged_obj.insert("tie_word_embeddings".into(), tie.clone());
             }
             // `quantization_config` is a whole-checkpoint property that
             // lives at the top level, never inside `text_config`, so a
@@ -438,9 +439,7 @@ impl HfConfig {
             // geometry. `entry`, not `insert`: a text_config that does
             // carry one wins.
             if let Some(quant) = raw.get("quantization_config") {
-                merged
-                    .as_object_mut()
-                    .unwrap()
+                merged_obj
                     .entry("quantization_config")
                     .or_insert_with(|| quant.clone());
             }
