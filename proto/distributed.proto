@@ -9,6 +9,13 @@ service ShardService {
     // Stream model layer weights from coordinator to shard.
     rpc LoadLayers(stream LayerData) returns (LoadResponse);
 
+    // Load this shard's configured layer range from a checkpoint on the
+    // shard's own disk. Nothing but the path crosses the wire; the shard
+    // builds its layers with the same loader a single-node run uses, so MoE
+    // experts and expert streaming come for free and the coordinator never
+    // has to hold weights it will not run.
+    rpc LoadLocal(LoadLocalRequest) returns (LoadResponse);
+
     // Run a forward pass through this shard's assigned layers.
     rpc Forward(ForwardRequest) returns (ForwardResponse);
 
@@ -61,6 +68,18 @@ message LayerData {
     uint32 layer_index = 1;
     // All tensors belonging to this layer
     repeated NamedTensor tensors = 2;
+}
+
+// Load the configured layer range from a local checkpoint.
+// The range itself comes from the preceding Configure call, so there is a
+// single source of truth for which layers this shard owns.
+message LoadLocalRequest {
+    // Path to the GGUF on the SHARD's filesystem.
+    string model_path = 1;
+    // Enable expert-weight streaming for MoE layers in the range.
+    bool streaming = 2;
+    // Streaming cache budget in bytes; 0 = the loader's default.
+    uint64 streaming_budget_bytes = 3;
 }
 
 message LoadResponse {

@@ -8,13 +8,16 @@
 
 #![cfg(feature = "distributed")]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use llama_rs::distributed::ShardServer;
 use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
 use llama_rs::distributed::proto::{
-    ConfigureRequest, ForwardRequest, HealthRequest, LayerData, NamedTensor, ResetRequest,
+    ConfigureRequest, ForwardRequest, HealthRequest, LayerData, LoadLocalRequest, NamedTensor,
+    ResetRequest,
 };
 use llama_rs::distributed::tensor_transfer::{tensor_from_proto, tensor_to_proto};
 use llama_rs::tensor::{DType, Tensor};
@@ -725,5 +728,141 @@ async fn a_layer_outside_the_assigned_range_is_refused() {
     assert!(
         msg.contains("outside") && msg.contains('3'),
         "the error must name the offending layer: {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CAI-53 phase 2: shards load their own layers from a local checkpoint.
+// ---------------------------------------------------------------------------
+
+/// Configure a shard to match a real GGUF, so LoadLocal has something to
+/// agree with. Returns the model's layer count.
+async fn configure_from_gguf(
+    client: &mut ShardServiceClient<tonic::transport::Channel>,
+    path: &std::path::Path,
+    range: std::ops::Range<usize>,
+    hidden_override: Option<usize>,
+) -> usize {
+    let cfg = llama_rs::model::ModelLoader::load(path)
+        .unwrap()
+        .config()
+        .clone();
+    client
+        .configure(ConfigureRequest {
+            hidden_size: hidden_override.unwrap_or(cfg.hidden_size) as u32,
+            intermediate_size: cfg.intermediate_size as u32,
+            num_layers: cfg.num_layers as u32,
+            num_heads: cfg.num_heads as u32,
+            num_kv_heads: cfg.num_kv_heads as u32,
+            head_dim: cfg.head_dim as u32,
+            max_seq_len: 64,
+            norm_eps: cfg.norm_eps,
+            rope_freq_base: cfg.rope_config.freq_base,
+            rope_freq_scale: cfg.rope_config.freq_scale,
+            use_neox_rope: false,
+            layer_start: range.start as u32,
+            layer_end: range.end as u32,
+            use_gpu: false,
+        })
+        .await
+        .expect("configure must succeed");
+    cfg.num_layers
+}
+
+/// A shard given a path builds exactly its configured range -- MoE layers
+/// included, which the tensor-streaming path cannot carry at all.
+#[tokio::test]
+async fn a_shard_loads_its_range_from_a_local_moe_checkpoint() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let port = find_free_port();
+    let _server = start_shard("local-load", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+
+    // Take the SECOND half, so a shard that ignored its range and built from
+    // layer 0 would be caught by the count alone only if the halves differ --
+    // and by the out-of-range guard regardless.
+    let n = llama_rs::model::ModelLoader::load(&path)
+        .unwrap()
+        .config()
+        .num_layers;
+    assert!(n >= 2, "fixture needs at least two layers to split");
+    let range = (n / 2)..n;
+    configure_from_gguf(&mut client, &path, range.clone(), None).await;
+
+    let resp = client
+        .load_local(LoadLocalRequest {
+            model_path: path.to_string_lossy().into_owned(),
+            streaming: false,
+            streaming_budget_bytes: 0,
+        })
+        .await
+        .expect("a local MoE checkpoint must load")
+        .into_inner();
+    assert_eq!(resp.layers_loaded as usize, range.len());
+
+    let held = client
+        .health(HealthRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .layers_loaded as usize;
+    assert_eq!(held, range.len(), "the shard must hold exactly its range");
+}
+
+/// A path that does not exist on the shard is an error naming the path.
+#[tokio::test]
+async fn a_missing_local_checkpoint_is_reported_by_path() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let port = find_free_port();
+    let _server = start_shard("local-missing", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    configure_from_gguf(&mut client, &path, 0..1, None).await;
+
+    let err = client
+        .load_local(LoadLocalRequest {
+            model_path: "/definitely/not/here.gguf".into(),
+            streaming: false,
+            streaming_budget_bytes: 0,
+        })
+        .await
+        .expect_err("a missing file must be an error");
+    assert!(
+        err.message().contains("/definitely/not/here.gguf"),
+        "the error must name the path: {}",
+        err.message()
+    );
+}
+
+/// The file on the shard must be the model the coordinator planned from.
+///
+/// Building layers from a different model would SUCCEED -- the loader has no
+/// idea what the coordinator expected -- and the pipeline would splice two
+/// models together, which fails only as wrong output. So the shard checks
+/// the dimensions that would make such a splice silent.
+#[tokio::test]
+async fn a_local_checkpoint_that_differs_from_the_configured_model_is_refused() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let port = find_free_port();
+    let _server = start_shard("local-mismatch", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+
+    let real_hidden = llama_rs::model::ModelLoader::load(&path)
+        .unwrap()
+        .config()
+        .hidden_size;
+    configure_from_gguf(&mut client, &path, 0..1, Some(real_hidden + 8)).await;
+
+    let err = client
+        .load_local(LoadLocalRequest {
+            model_path: path.to_string_lossy().into_owned(),
+            streaming: false,
+            streaming_budget_bytes: 0,
+        })
+        .await
+        .expect_err("a model with the wrong hidden_size must be refused");
+    let msg = err.message();
+    assert!(
+        msg.contains("hidden_size") && msg.contains(&real_hidden.to_string()),
+        "the error must name the mismatched field and both values: {msg}"
     );
 }

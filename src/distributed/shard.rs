@@ -13,14 +13,15 @@ use crate::backend::Backend;
 use crate::model::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, Linear, NormLayer, RMSNorm, TransformerLayer,
 };
-use crate::model::{KVCache, ModelConfig, RopeConfig, RopeScalingType, RopeType};
+use crate::model::streaming::StreamingConfig;
+use crate::model::{KVCache, ModelConfig, ModelLoader, RopeConfig, RopeScalingType, RopeType};
 use crate::tensor::Tensor;
 
 use super::proto::shard_service_server::{ShardService, ShardServiceServer};
 use super::proto::{
     AllReduceRequest, AllReduceResponse, CapabilitiesRequest, CapabilitiesResponse,
     ConfigureRequest, ConfigureResponse, ForwardRequest, ForwardResponse, HealthRequest,
-    HealthResponse, LayerData, LoadResponse, ResetRequest, ResetResponse,
+    HealthResponse, LayerData, LoadLocalRequest, LoadResponse, ResetRequest, ResetResponse,
 };
 use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
 
@@ -450,6 +451,96 @@ impl ShardService for ShardServer {
             success: true,
             message: format!("loaded {} layers", layers_loaded),
             layers_loaded,
+        }))
+    }
+
+    async fn load_local(
+        &self,
+        request: Request<LoadLocalRequest>,
+    ) -> Result<Response<LoadResponse>, Status> {
+        let req = request.into_inner();
+
+        // Snapshot what the load must agree with, then release the lock: a
+        // 26-layer MoE range is minutes of I/O, and holding the state mutex
+        // across it would stall health checks for the whole duration.
+        let (expected, range) = {
+            let state = self.state.lock().await;
+            if !state.configured {
+                return Err(Status::failed_precondition(
+                    "shard must be configured before loading layers",
+                ));
+            }
+            let cfg = state
+                .model_config
+                .clone()
+                .ok_or_else(|| Status::internal("model config not available"))?;
+            (cfg, state.layer_range.clone())
+        };
+
+        let path = std::path::PathBuf::from(&req.model_path);
+        let streaming = req.streaming.then(|| StreamingConfig {
+            enabled: true,
+            budget_bytes: (req.streaming_budget_bytes > 0).then_some(req.streaming_budget_bytes),
+            ..StreamingConfig::default()
+        });
+        let name = self.name.clone();
+
+        let layers =
+            tokio::task::spawn_blocking(move || -> Result<Vec<TransformerLayer>, Status> {
+                let mut loader = ModelLoader::load(&path).map_err(|e| {
+                    Status::not_found(format!("cannot open {}: {e}", path.display()))
+                })?;
+
+                // The Configure call described the model the coordinator planned
+                // from. If the file on this node is a different model, building
+                // its layers would succeed and the pipeline would run two models
+                // spliced together. Check the dimensions that would make that
+                // splice silent rather than a shape error.
+                let actual = loader.config();
+                let mismatches: Vec<String> = [
+                    ("num_layers", actual.num_layers, expected.num_layers),
+                    ("hidden_size", actual.hidden_size, expected.hidden_size),
+                    ("num_heads", actual.num_heads, expected.num_heads),
+                    ("num_kv_heads", actual.num_kv_heads, expected.num_kv_heads),
+                    ("head_dim", actual.head_dim, expected.head_dim),
+                ]
+                .iter()
+                .filter(|(_, a, e)| a != e)
+                .map(|(n, a, e)| format!("{n}: file has {a}, coordinator configured {e}"))
+                .collect();
+                if !mismatches.is_empty() {
+                    return Err(Status::invalid_argument(format!(
+                        "{} is not the model this shard was configured for ({})",
+                        path.display(),
+                        mismatches.join("; ")
+                    )));
+                }
+
+                if let Some(cfg) = streaming {
+                    loader.set_streaming(cfg);
+                }
+                tracing::info!(
+                    "Shard '{name}': loading layers {}..{} from {}",
+                    range.start,
+                    range.end,
+                    path.display()
+                );
+                loader
+                    .build_layers(range.clone())
+                    .map_err(|e| Status::internal(format!("failed to build layers: {e}")))
+            })
+            .await
+            .map_err(|e| Status::internal(format!("load task failed: {e}")))??;
+
+        let loaded = layers.len() as u32;
+        let mut state = self.state.lock().await;
+        // Replace, never append -- see `load_layers` for why.
+        state.layers = layers;
+
+        Ok(Response::new(LoadResponse {
+            success: true,
+            message: format!("loaded {loaded} layers from local checkpoint"),
+            layers_loaded: loaded,
         }))
     }
 
