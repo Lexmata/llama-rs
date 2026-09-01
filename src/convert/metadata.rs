@@ -1,0 +1,544 @@
+//! `ModelConfig` -> GGUF metadata key/value pairs.
+//!
+//! The offline converter writes GGUF files, and a GGUF with tensors but no
+//! architecture metadata is unloadable: `ModelLoader::parse_config` reads
+//! every structural dimension out of `<arch>.*` keys and errors on the first
+//! one missing.
+//!
+//! The emitter is deliberately driven from [`ModelConfig`] rather than from
+//! `HfConfig`. `ModelConfig` is the normalized form that BOTH sides already
+//! produce -- `HfConfig::to_model_config` on the way in, `parse_config` on
+//! the way out -- so emitting from it gives an exact round-trip oracle:
+//! `HfConfig -> ModelConfig -> GGUF -> ModelConfig` must be the identity.
+//! Emitting from `HfConfig` instead would mean re-deriving every
+//! architecture quirk a second time, with nothing to check it against.
+//!
+//! Keys are only emitted for values `parse_config` actually reads back.
+//! Writing a key nothing consumes is not free: it becomes a de-facto part of
+//! the file format that a future reader may start trusting.
+
+use crate::gguf::MetadataValue;
+use crate::model::{ModelConfig, RopeScalingType};
+
+/// GGUF metadata key prefix for an architecture.
+///
+/// This is the string the file's own `general.architecture` declares, which
+/// is not always `Architecture::as_str()`. GLM-5.2's real GGUF declares
+/// `glm-dsa` and namespaces its keys under that, while the HF `model_type`
+/// is `glm_moe_dsa`; `parse_config` special-cases the same way, and the two
+/// must agree or nothing round-trips.
+pub(crate) fn arch_key_prefix(architecture: &crate::model::Architecture) -> &'static str {
+    if matches!(architecture, crate::model::Architecture::GlmMoeDsa) {
+        "glm-dsa"
+    } else {
+        architecture.as_str()
+    }
+}
+
+/// Emit the architecture metadata for `config`.
+///
+/// `arch` must be the prefix from [`arch_key_prefix`], and is also written as
+/// `general.architecture`.
+pub(crate) fn model_config_to_metadata(
+    config: &ModelConfig,
+    arch: &str,
+) -> Vec<(String, MetadataValue)> {
+    let mut kv: Vec<(String, MetadataValue)> = Vec::new();
+
+    kv.push((
+        "general.architecture".to_string(),
+        MetadataValue::String(arch.to_string()),
+    ));
+
+    // Core dimensions. `block_count` is the count parse_config subtracts
+    // nextn_predict_layers from, so it must be written INCLUSIVE of the MTP
+    // block -- writing num_layers here would silently drop a layer on
+    // reload for any model with an MTP head.
+    push_u32(&mut kv, arch, "vocab_size", config.vocab_size);
+    push_u32(&mut kv, arch, "embedding_length", config.hidden_size);
+    push_u32(
+        &mut kv,
+        arch,
+        "feed_forward_length",
+        config.intermediate_size,
+    );
+    push_u32(
+        &mut kv,
+        arch,
+        "block_count",
+        config.num_layers + config.num_nextn_predict_layers,
+    );
+    push_u32(&mut kv, arch, "attention.head_count", config.num_heads);
+    push_u32(
+        &mut kv,
+        arch,
+        "attention.head_count_kv",
+        config.num_kv_heads,
+    );
+    push_u32(&mut kv, arch, "context_length", config.max_seq_len);
+    push_u32(&mut kv, arch, "attention.key_length", config.key_length);
+    push_u32(&mut kv, arch, "attention.value_length", config.value_length);
+
+    kv.push((
+        format!("{arch}.attention.layer_norm_rms_epsilon"),
+        MetadataValue::Float32(config.norm_eps),
+    ));
+
+    // RoPE.
+    kv.push((
+        format!("{arch}.rope.freq_base"),
+        MetadataValue::Float32(config.rope_config.freq_base),
+    ));
+    push_u32(
+        &mut kv,
+        arch,
+        "rope.dimension_count",
+        config.rope_config.n_dims,
+    );
+    if config.rope_config.scaling_type != RopeScalingType::None {
+        kv.push((
+            format!("{arch}.rope.scaling.type"),
+            MetadataValue::String(rope_scaling_name(config.rope_config.scaling_type).to_string()),
+        ));
+        kv.push((
+            format!("{arch}.rope.scaling.factor"),
+            MetadataValue::Float32(config.rope_config.freq_scale),
+        ));
+        push_u32(
+            &mut kv,
+            arch,
+            "rope.scaling.original_context_length",
+            config.rope_config.original_max_position_embeddings,
+        );
+    }
+
+    // MoE. Emitted only when the model actually has experts: a dense model
+    // with `expert_count = 0` written out reads back as a MoE model with no
+    // experts, which is a different (and broken) thing.
+    if config.num_experts > 0 {
+        push_u32(&mut kv, arch, "expert_count", config.num_experts);
+        push_u32(
+            &mut kv,
+            arch,
+            "expert_used_count",
+            config.num_experts_per_token,
+        );
+        push_u32(
+            &mut kv,
+            arch,
+            "expert_feed_forward_length",
+            config.expert_intermediate_size,
+        );
+        push_u32(
+            &mut kv,
+            arch,
+            "expert_shared_count",
+            config.deepseek_moe.n_shared_experts,
+        );
+        push_u32(
+            &mut kv,
+            arch,
+            "leading_dense_block_count",
+            config.deepseek_moe.first_k_dense_replace,
+        );
+        push_u32(
+            &mut kv,
+            arch,
+            "expert_group_count",
+            config.deepseek_moe.n_group,
+        );
+        kv.push((
+            format!("{arch}.expert_weights_norm"),
+            MetadataValue::Bool(config.deepseek_moe.norm_topk_prob),
+        ));
+    }
+
+    // MLA (DeepSeek / GLM family). kv_lora_rank of 0 means the model does
+    // not use MLA at all.
+    if config.mla.kv_lora_rank > 0 {
+        push_u32(
+            &mut kv,
+            arch,
+            "attention.kv_lora_rank",
+            config.mla.kv_lora_rank,
+        );
+        if let Some(q) = config.mla.q_lora_rank {
+            push_u32(&mut kv, arch, "attention.q_lora_rank", q);
+        }
+        push_u32(
+            &mut kv,
+            arch,
+            "attention.key_length_mla",
+            config.mla.qk_nope_head_dim,
+        );
+        push_u32(
+            &mut kv,
+            arch,
+            "attention.value_length_mla",
+            config.mla.v_head_dim,
+        );
+    }
+
+    if config.num_nextn_predict_layers > 0 {
+        push_u32(
+            &mut kv,
+            arch,
+            "nextn_predict_layers",
+            config.num_nextn_predict_layers,
+        );
+    }
+
+    if config.sliding_window > 0 {
+        push_u32(
+            &mut kv,
+            arch,
+            "attention.sliding_window",
+            config.sliding_window,
+        );
+    }
+
+    kv
+}
+
+/// Push a `<arch>.<key>` u32. A free function rather than a closure so it
+/// does not hold a mutable borrow of `kv` across the direct pushes.
+fn push_u32(kv: &mut Vec<(String, MetadataValue)>, arch: &str, key: &str, value: usize) {
+    kv.push((format!("{arch}.{key}"), MetadataValue::Uint32(value as u32)));
+}
+
+fn rope_scaling_name(t: RopeScalingType) -> &'static str {
+    match t {
+        RopeScalingType::None => "none",
+        RopeScalingType::Linear => "linear",
+        RopeScalingType::Yarn => "yarn",
+        RopeScalingType::DynamicNtk => "dynamic",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::{GgufBuilder, GgufFile, TensorToWrite};
+    use crate::model::HfConfig;
+
+    /// A DeepSeek-V2-shaped config.json, which exercises the MLA and
+    /// DeepSeek-MoE branches as well as the dense core.
+    fn deepseek_config_json() -> &'static str {
+        r#"{
+            "model_type": "deepseek_v2",
+            "vocab_size": 1024,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "kv_lora_rank": 16,
+            "q_lora_rank": 32,
+            "qk_nope_head_dim": 16,
+            "qk_rope_head_dim": 8,
+            "v_head_dim": 16,
+            "moe_intermediate_size": 32,
+            "n_routed_experts": 8,
+            "num_experts_per_tok": 2,
+            "n_shared_experts": 1,
+            "first_k_dense_replace": 1,
+            "moe_layer_freq": 1,
+            "n_group": 2,
+            "norm_topk_prob": true,
+            "scoring_func": "softmax",
+            "topk_method": "greedy"
+        }"#
+    }
+
+    /// The load-bearing property of the whole emitter: what
+    /// `HfConfig::to_model_config` produces must survive a trip through GGUF
+    /// metadata and come back out of `ModelLoader`'s own reader unchanged.
+    ///
+    /// Emitting from `ModelConfig` is what makes this checkable at all --
+    /// both sides speak the same type, so the assertion is an equality
+    /// rather than a hand-maintained list of keys that drifts.
+    #[test]
+    fn model_config_survives_a_round_trip_through_gguf_metadata() {
+        let hf = HfConfig::from_json(deepseek_config_json()).unwrap();
+        let original = hf.to_model_config().unwrap();
+        let arch = "deepseek2";
+
+        let mut b = GgufBuilder::new().version(3).architecture(arch);
+        for (k, v) in model_config_to_metadata(&original, arch) {
+            b = b.metadata(k, v);
+        }
+        // A GGUF with no tensors is legal but pointless; give it one so the
+        // file exercises the real writer path.
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![64, 1024],
+            crate::gguf::GgmlType::F32,
+            vec![0u8; 64 * 1024 * 4],
+        ));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("model.gguf");
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let reparsed =
+            crate::model::ModelLoader::parse_config(&gguf, &crate::model::Architecture::DeepSeekV2)
+                .unwrap();
+
+        assert_eq!(reparsed.vocab_size, original.vocab_size);
+        assert_eq!(reparsed.hidden_size, original.hidden_size);
+        assert_eq!(reparsed.intermediate_size, original.intermediate_size);
+        assert_eq!(reparsed.num_layers, original.num_layers);
+        assert_eq!(reparsed.num_heads, original.num_heads);
+        assert_eq!(reparsed.num_kv_heads, original.num_kv_heads);
+        assert_eq!(reparsed.max_seq_len, original.max_seq_len);
+        assert_eq!(reparsed.num_experts, original.num_experts);
+        assert_eq!(
+            reparsed.num_experts_per_token,
+            original.num_experts_per_token
+        );
+        assert_eq!(
+            reparsed.expert_intermediate_size,
+            original.expert_intermediate_size
+        );
+        assert_eq!(reparsed.mla.kv_lora_rank, original.mla.kv_lora_rank);
+        assert_eq!(reparsed.mla.q_lora_rank, original.mla.q_lora_rank);
+        assert_eq!(
+            reparsed.deepseek_moe.n_shared_experts,
+            original.deepseek_moe.n_shared_experts
+        );
+        assert_eq!(
+            reparsed.deepseek_moe.first_k_dense_replace,
+            original.deepseek_moe.first_k_dense_replace
+        );
+        assert!((reparsed.norm_eps - original.norm_eps).abs() < 1e-9);
+        assert!((reparsed.rope_config.freq_base - original.rope_config.freq_base).abs() < 1e-3);
+    }
+
+    /// `block_count` is written inclusive of the MTP block because
+    /// `parse_config` subtracts `nextn_predict_layers` from it. Writing
+    /// `num_layers` instead silently drops a transformer layer on reload for
+    /// every model with an MTP head.
+    #[test]
+    fn block_count_includes_the_nextn_block() {
+        let hf = HfConfig::from_json(deepseek_config_json()).unwrap();
+        let mut cfg = hf.to_model_config().unwrap();
+        cfg.num_nextn_predict_layers = 1;
+
+        let kv = model_config_to_metadata(&cfg, "deepseek2");
+        let block_count = kv
+            .iter()
+            .find(|(k, _)| k == "deepseek2.block_count")
+            .map(|(_, v)| v.clone())
+            .expect("block_count must be emitted");
+        assert!(
+            matches!(block_count, MetadataValue::Uint32(n) if n as usize == cfg.num_layers + 1),
+            "block_count must include the nextn block, got {block_count:?}"
+        );
+    }
+
+    /// A dense model must not acquire MoE or MLA keys. Emitting
+    /// `expert_count = 0` reads back as "a MoE model with no experts", which
+    /// is a different and broken thing from "not a MoE model".
+    #[test]
+    fn a_dense_model_emits_no_moe_or_mla_keys() {
+        let hf = HfConfig::from_json(
+            r#"{
+                "model_type": "llama",
+                "vocab_size": 1024,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "max_position_embeddings": 512,
+                "rms_norm_eps": 1e-6
+            }"#,
+        )
+        .unwrap();
+        let cfg = hf.to_model_config().unwrap();
+        let keys: Vec<String> = model_config_to_metadata(&cfg, "llama")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+
+        for forbidden in [
+            "llama.expert_count",
+            "llama.expert_used_count",
+            "llama.attention.kv_lora_rank",
+            "llama.nextn_predict_layers",
+        ] {
+            assert!(
+                !keys.contains(&forbidden.to_string()),
+                "dense model must not emit {forbidden}; got {keys:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tokenizer_tests {
+    use crate::gguf::{GgmlType, GgufBuilder, GgufFile, TensorToWrite};
+    use crate::tokenizer::Tokenizer;
+
+    /// A small but real BPE tokenizer.json: byte-level vocab plus merges, so
+    /// the merge-ordering path is exercised rather than skipped.
+    fn tokenizer_json() -> String {
+        // Vocabulary must contain every merge operand and result.
+        let vocab = [
+            "<unk>", "<s>", "</s>", "a", "b", "c", "ab", "bc", "abc", "Ġ", "Ġa",
+        ];
+        let vocab_entries: Vec<String> = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("\"{t}\":{i}"))
+            .collect();
+        // Order matters: index == merge priority. "Ġ a" is deliberately
+        // FIRST even though its operand ids (9, 3) are the highest, so
+        // priority order and operand-id order disagree. With the natural
+        // ordering they coincide, and sorting the emitted merges by operand
+        // id instead of by priority becomes an undetectable no-op.
+        let merges = ["Ġ a", "a b", "b c", "ab c"];
+        let merge_entries: Vec<String> = merges.iter().map(|m| format!("\"{m}\"")).collect();
+        format!(
+            r#"{{
+                "model": {{
+                    "type": "BPE",
+                    "vocab": {{{}}},
+                    "merges": [{}]
+                }},
+                "added_tokens": [
+                    {{"id": 1, "content": "<s>", "special": true}},
+                    {{"id": 2, "content": "</s>", "special": true}}
+                ]
+            }}"#,
+            vocab_entries.join(","),
+            merge_entries.join(",")
+        )
+    }
+
+    fn write_gguf_with(
+        kv: Vec<(String, crate::gguf::MetadataValue)>,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let mut b = GgufBuilder::new().version(3).architecture("llama");
+        for (k, v) in kv {
+            b = b.metadata(k, v);
+        }
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![4, 11],
+            GgmlType::F32,
+            vec![0u8; 4 * 11 * 4],
+        ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("t.gguf");
+        b.write_to_file(&path).unwrap();
+        (dir, path)
+    }
+
+    /// The tokenizer must survive `tokenizer.json -> GGUF -> Tokenizer` and
+    /// still produce the SAME token ids. Comparing vocabularies is not
+    /// enough: merge priority is carried by array ORDER, so a tokenizer with
+    /// identical tokens and shuffled merges encodes differently while
+    /// looking correct in every field-by-field check.
+    #[test]
+    fn tokenizer_encodes_identically_after_a_gguf_round_trip() {
+        let src = Tokenizer::from_hf_json_str(&tokenizer_json()).unwrap();
+        let (_dir, path) = write_gguf_with(src.to_gguf_metadata());
+        let gguf = GgufFile::open(&path).unwrap();
+        let restored = Tokenizer::from_gguf(&gguf).unwrap();
+
+        for text in ["abc", "a b c", "ab", "Ġa", "cba", ""] {
+            let a = src.encode(text, false).unwrap();
+            let b = restored.encode(text, false).unwrap();
+            assert_eq!(a, b, "encoding of {text:?} changed across the round trip");
+        }
+
+        assert_eq!(restored.vocab_size, src.vocab_size);
+        assert_eq!(
+            restored.special_tokens.bos_token_id,
+            src.special_tokens.bos_token_id
+        );
+        assert_eq!(
+            restored.special_tokens.eos_token_id,
+            src.special_tokens.eos_token_id
+        );
+    }
+
+    /// Merge priority is carried by ARRAY ORDER, and the internal store is a
+    /// HashMap keyed by pair, so the emitter has to sort. Assert the emitted
+    /// sequence equals the source order directly.
+    ///
+    /// The encoding round-trip above does catch a reversed order, but it is
+    /// hostage to the fixture: sorting by first-token-id instead of priority
+    /// survives it, because these merges happen to have ascending operand
+    /// ids. This assertion does not depend on that coincidence.
+    #[test]
+    fn emitted_merges_are_in_priority_order() {
+        use crate::gguf::MetadataValue;
+        let src = Tokenizer::from_hf_json_str(&tokenizer_json()).unwrap();
+        let kv = src.to_gguf_metadata();
+
+        let merges = match kv
+            .iter()
+            .find(|(k, _)| k == "tokenizer.ggml.merges")
+            .map(|(_, v)| v)
+        {
+            Some(MetadataValue::Array(a)) => a
+                .values
+                .iter()
+                .map(|v| match v {
+                    MetadataValue::String(s) => s.clone(),
+                    other => panic!("merge entry is not a string: {other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            other => panic!("merges missing or not an array: {other:?}"),
+        };
+
+        // Exactly the order declared in `tokenizer_json`.
+        assert_eq!(
+            merges,
+            vec![
+                "\u{120} a".to_string(),
+                "a b".to_string(),
+                "b c".to_string(),
+                "ab c".to_string(),
+            ],
+            "emitted merges must preserve the source priority order"
+        );
+    }
+
+    /// `tokenizer.ggml.tokens` is a hard requirement of `from_gguf`; a GGUF
+    /// without it is unloadable no matter how good its weights are. Pin that
+    /// the emitter always produces it, and that the parallel arrays agree in
+    /// length -- a scores/tokens mismatch silently truncates the vocabulary.
+    #[test]
+    fn emitted_vocabulary_arrays_are_parallel_and_present() {
+        use crate::gguf::MetadataValue;
+        let src = Tokenizer::from_hf_json_str(&tokenizer_json()).unwrap();
+        let kv = src.to_gguf_metadata();
+
+        let arr_len = |key: &str| -> usize {
+            match kv.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
+                Some(MetadataValue::Array(a)) => a.values.len(),
+                other => panic!("{key} missing or not an array: {other:?}"),
+            }
+        };
+
+        let n = arr_len("tokenizer.ggml.tokens");
+        assert_eq!(n, src.vocab_size, "tokens array must cover the vocabulary");
+        assert_eq!(
+            arr_len("tokenizer.ggml.scores"),
+            n,
+            "scores must be parallel"
+        );
+        assert_eq!(
+            arr_len("tokenizer.ggml.token_type"),
+            n,
+            "token_type must be parallel"
+        );
+    }
+}

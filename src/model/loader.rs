@@ -152,7 +152,14 @@ impl ModelLoader {
     }
 
     /// Parse model configuration from GGUF metadata
-    fn parse_config(gguf: &GgufFile, architecture: &Architecture) -> ModelResult<ModelConfig> {
+    /// `pub(crate)` so the GGUF metadata emitter in `crate::convert` can
+    /// round-trip against the real reader rather than a reimplementation of
+    /// it -- an emitter checked against a copy of the parser proves only
+    /// that the copy agrees with itself.
+    pub(crate) fn parse_config(
+        gguf: &GgufFile,
+        architecture: &Architecture,
+    ) -> ModelResult<ModelConfig> {
         // GLM-5.2's real GGUF (unsloth/GLM-5.2-GGUF) declares
         // `general.architecture = "glm-dsa"` and namespaces every key under
         // `glm-dsa.*` — that literal string, not `as_str()`'s HF-style
