@@ -170,33 +170,47 @@ mod tests {
     }
 
     /// The list above is hand-maintained, so on its own it proves nothing
-    /// about a dtype nobody remembered to add -- it would pass unchanged if
-    /// a new variant were missing from both it and `u32_to_dtype`.
+    /// about a dtype nobody remembered to add.
     ///
-    /// Walk the tag space instead. `dtype_to_u32` is an exhaustive match, so
-    /// the compiler forces every variant to get a tag; this then forces
-    /// every one of those tags to decode back to itself, and pins the upper
-    /// bound so appending a variant without extending `u32_to_dtype` fails
-    /// here rather than at a peer.
+    /// Drive the round-trip from `DType::ALL` instead, which a compile-time
+    /// exhaustive match in `tensor::dtype` keeps in step with the variant
+    /// set. `dtype_to_u32` is itself exhaustive, so every variant has a tag;
+    /// this forces every one of those tags to decode back to itself. A
+    /// variant added to `dtype_to_u32` but NOT to `u32_to_dtype` fails here,
+    /// which is the mistake that would otherwise surface as a peer rejecting
+    /// a tensor at runtime.
+    ///
+    /// An earlier version of this test walked `0..=32` with the bound
+    /// hard-coded, which could not catch that case at all: a new tag 33
+    /// simply fell outside the loop, and the closing "one past the end
+    /// errors" assertion passed *because* the decode arm was missing.
     #[test]
     fn every_wire_tag_decodes_to_itself() {
-        const HIGHEST_TAG: u32 = 32; // DType::FP8E4M3
+        let mut highest = 0;
 
-        for tag in 0..=HIGHEST_TAG {
-            let dt =
-                u32_to_dtype(tag).unwrap_or_else(|e| panic!("tag {tag} has no decode arm: {e}"));
-            assert_eq!(
-                dtype_to_u32(dt),
-                tag,
-                "tag {tag} decoded to {dt:?}, which re-encodes differently"
-            );
+        for &dt in DType::ALL {
+            let tag = dtype_to_u32(dt);
+            let decoded = u32_to_dtype(tag).unwrap_or_else(|e| {
+                panic!("{dt:?} encodes to tag {tag} but has no decode arm: {e}")
+            });
+            assert_eq!(decoded, dt, "tag {tag} decoded to {decoded:?}, not {dt:?}");
+            highest = highest.max(tag);
         }
 
+        // Tags are a contiguous block starting at 0, so the count pins that
+        // no tag was skipped or reused.
+        assert_eq!(
+            highest as usize + 1,
+            DType::ALL.len(),
+            "wire tags must be contiguous 0..{} for {} variants",
+            highest,
+            DType::ALL.len()
+        );
+
         assert!(
-            u32_to_dtype(HIGHEST_TAG + 1).is_err(),
-            "tag {} decodes, so HIGHEST_TAG is stale -- a variant was added \
-             to the wire format without updating this test",
-            HIGHEST_TAG + 1
+            u32_to_dtype(highest + 1).is_err(),
+            "tag {} decodes but no variant encodes to it",
+            highest + 1
         );
     }
 

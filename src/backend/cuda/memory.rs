@@ -184,11 +184,16 @@ fn quantized_bytes(numel: usize, dtype: DType) -> usize {
         DType::Q5K => (numel / 256) * 176,
         DType::Q6K => (numel / 256) * 210,
         DType::Q8K => (numel / 256) * 292,
-        // Defensive, not a live fix: `GpuTensor::new`'s dtype match rejects
-        // FP8 with UnsupportedDType before it can reach here, so the f32
-        // guess below is currently unreachable for FP8. One byte per
-        // element is the right answer if a caller ever does arrive -- the
-        // block scales live in a separate companion tensor, not inline.
+        // Defensive. `GpuTensor::alloc` -- this function's only caller --
+        // enumerates the quantized types explicitly and drops FP8 into its
+        // `_ => Err(UnsupportedDType)` arm, so the f32 guess below is not
+        // reachable for FP8 today. That is a property of `alloc`'s match,
+        // not an invariant of the type: `GpuTensor::from_bytes` takes a
+        // `dtype` and stores it with no validation at all, so an FP8
+        // `GpuTensor` can already be constructed and only avoids this
+        // function by not calling it. One byte per element is the right
+        // answer whenever a caller does arrive -- the block scales live in
+        // a separate companion tensor, not inline.
         DType::FP8E4M3 => numel,
         _ => numel * 4, // Assume f32 for unknown
     }
@@ -257,11 +262,15 @@ impl GpuWeightCache {
 mod tests {
     use super::*;
 
-    /// `quantized_bytes` is a pure function and currently unreachable for
-    /// FP8 (`GpuTensor::new` rejects the dtype first), so nothing else pins
-    /// its FP8 arm -- deleting the arm compiles and passes. Pin it here so
-    /// the trailing `_ => numel * 4` guess cannot silently reclaim FP8 if a
-    /// caller is ever added.
+    /// `quantized_bytes` is a pure function and not reachable for FP8 today
+    /// (its only caller, `GpuTensor::alloc`, rejects the dtype first), so
+    /// nothing else pins its FP8 arm -- deleting the arm compiles and
+    /// passes. Pin it here so the trailing `_ => numel * 4` guess cannot
+    /// silently reclaim FP8 when a caller does arrive.
+    ///
+    /// NOTE: this test does not run in CI. No workflow job enables the
+    /// `cuda` feature, so nothing under `src/backend/cuda/` is compiled,
+    /// linted, or executed by the pipeline.
     #[test]
     fn fp8_is_one_byte_per_element_not_four() {
         assert_eq!(quantized_bytes(576 * 7168, DType::FP8E4M3), 576 * 7168);

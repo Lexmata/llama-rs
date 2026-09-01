@@ -60,6 +60,48 @@ pub enum DType {
 }
 
 impl DType {
+    /// Every variant, for exhaustive iteration where the type system cannot
+    /// do it directly (wire-format round-trips, table completeness checks).
+    ///
+    /// Kept honest by `all_lists_every_variant`, whose match is exhaustive:
+    /// adding a variant is a compile error there, and the arm you are forced
+    /// to write says to add it here too.
+    pub const ALL: &'static [Self] = &[
+        Self::F32,
+        Self::F16,
+        Self::BF16,
+        Self::F64,
+        Self::I8,
+        Self::I16,
+        Self::I32,
+        Self::I64,
+        Self::U8,
+        Self::Q4_0,
+        Self::Q4_1,
+        Self::Q5_0,
+        Self::Q5_1,
+        Self::Q8_0,
+        Self::Q8_1,
+        Self::Q2K,
+        Self::Q3K,
+        Self::Q4K,
+        Self::Q5K,
+        Self::Q6K,
+        Self::Q8K,
+        Self::IQ2XXS,
+        Self::IQ2XS,
+        Self::IQ2S,
+        Self::IQ3XXS,
+        Self::IQ3S,
+        Self::IQ4XS,
+        Self::IQ4NL,
+        Self::IQ1S,
+        Self::IQ1M,
+        Self::TQ1_0,
+        Self::TQ2_0,
+        Self::FP8E4M3,
+    ];
+
     /// Block size for this type (number of elements per block)
     pub const fn block_size(&self) -> usize {
         match self {
@@ -392,5 +434,58 @@ mod tests {
     #[test]
     fn fp8_name_matches_the_safetensors_spelling() {
         assert_eq!(DType::FP8E4M3.name(), "F8_E4M3");
+    }
+
+    /// `ALL` is hand-maintained, so pin it to the variant set. The match is
+    /// exhaustive: a new variant fails to compile here, and fixing that arm
+    /// is the prompt to extend `ALL`.
+    #[test]
+    fn all_lists_every_variant() {
+        for d in DType::ALL {
+            // Exhaustive on purpose -- do not add a `_` arm.
+            match d {
+                DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::F64
+                | DType::I8
+                | DType::I16
+                | DType::I32
+                | DType::I64
+                | DType::U8
+                | DType::Q4_0
+                | DType::Q4_1
+                | DType::Q5_0
+                | DType::Q5_1
+                | DType::Q8_0
+                | DType::Q8_1
+                | DType::Q2K
+                | DType::Q3K
+                | DType::Q4K
+                | DType::Q5K
+                | DType::Q6K
+                | DType::Q8K
+                | DType::IQ2XXS
+                | DType::IQ2XS
+                | DType::IQ2S
+                | DType::IQ3XXS
+                | DType::IQ3S
+                | DType::IQ4XS
+                | DType::IQ4NL
+                | DType::IQ1S
+                | DType::IQ1M
+                | DType::TQ1_0
+                | DType::TQ2_0
+                | DType::FP8E4M3 => {}
+            }
+        }
+        // No duplicates: a copy-paste slip in ALL would otherwise hide a
+        // genuinely missing variant behind a correct-looking length.
+        for (i, a) in DType::ALL.iter().enumerate() {
+            assert!(
+                !DType::ALL[..i].contains(a),
+                "DType::ALL lists {a:?} more than once"
+            );
+        }
     }
 }
