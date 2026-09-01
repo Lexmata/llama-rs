@@ -243,6 +243,11 @@ impl MetadataFilter {
     }
 
     /// Create a NOT filter
+    /// Named `not` to match `and`/`or` in this builder. Implementing
+    /// `std::ops::Not` instead would be wrong: this constructs a filter
+    /// node from an argument rather than negating `self`, and `!filter`
+    /// would read as an operation on a value that does not exist yet.
+    #[allow(clippy::should_implement_trait)]
     pub fn not(filter: MetadataFilter) -> Self {
         Self::Not {
             filter: Box::new(filter),
@@ -450,11 +455,11 @@ impl MetadataFilter {
         let s = s.trim();
 
         // Check for exists/not exists
-        if s.ends_with('?') {
-            if s.starts_with('!') {
-                return Ok(Self::not_exists(&s[1..s.len() - 1]));
+        if let Some(key) = s.strip_suffix('?') {
+            if let Some(key) = key.strip_prefix('!') {
+                return Ok(Self::not_exists(key));
             }
-            return Ok(Self::exists(&s[..s.len() - 1]));
+            return Ok(Self::exists(key));
         }
 
         // Try to find operator

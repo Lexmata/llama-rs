@@ -93,9 +93,9 @@ fn requant_bf16_to_q8_0(raw: &[u8], is_f16: bool) -> Option<Vec<u8>> {
 
     let mut out = Vec::with_capacity((raw.len() / BLOCK_BYTES) * std::mem::size_of::<BlockQ8_0>());
     let mut block = [0f32; BLOCK_ELEMS];
-    for chunk in raw.chunks_exact(BLOCK_BYTES) {
-        for (dst, c) in block.iter_mut().zip(chunk.chunks_exact(2)) {
-            let bits = u16::from_le_bytes([c[0], c[1]]);
+    for chunk in raw.as_chunks::<BLOCK_BYTES>().0 {
+        for (dst, c) in block.iter_mut().zip(chunk.as_chunks::<2>().0) {
+            let bits = u16::from_le_bytes(*c);
             *dst = if is_f16 {
                 half::f16::from_bits(bits).to_f32()
             } else {

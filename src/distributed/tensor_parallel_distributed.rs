@@ -22,8 +22,10 @@ use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
 /// Parallelism mode for the distributed cluster
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ParallelismMode {
     /// Pipeline parallelism: each shard processes a range of layers sequentially
+    #[default]
     Pipeline,
     /// Tensor parallelism: all shards process the same layers with AllReduce
     TensorParallel,
@@ -32,12 +34,6 @@ pub enum ParallelismMode {
         /// Number of shards per tensor-parallel group
         tp_group_size: usize,
     },
-}
-
-impl Default for ParallelismMode {
-    fn default() -> Self {
-        Self::Pipeline
-    }
 }
 
 /// A member of a tensor-parallel group
@@ -174,7 +170,7 @@ impl DistributedTP {
             BackendError::OperationFailed("all-reduce response missing tensor".into())
         })?;
 
-        let reduced = tensor_from_proto(&reduced_proto).map_err(|e| to_backend_error(e))?;
+        let reduced = tensor_from_proto(&reduced_proto).map_err(to_backend_error)?;
 
         let out_data = tensor
             .data_mut()
@@ -280,7 +276,7 @@ pub fn compute_tp_groups(
                     "tp_group_size must be > 0 for hybrid mode".into(),
                 ));
             }
-            if shards.len() % tp_group_size != 0 {
+            if !shards.len().is_multiple_of(tp_group_size) {
                 return Err(DistributedError::Config(format!(
                     "shard count {} must be divisible by tp_group_size {} for hybrid mode",
                     shards.len(),

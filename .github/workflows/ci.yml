@@ -24,6 +24,29 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
 
+  cuda-check:
+    # Compile-only. No GitHub-hosted runner has an NVIDIA GPU, so the CUDA
+    # tests cannot execute here -- but nothing under src/backend/cuda/ was
+    # being type-checked, linted, or even parsed by any job, so a plain
+    # compile error in that directory shipped green. Type-checking needs the
+    # toolkit, not a device, and closes that hole.
+    name: CUDA (compile only)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install CUDA toolkit
+        # nvcc + headers only; the driver is not installed and is not needed
+        # to compile.
+        run: sudo apt-get update && sudo apt-get install -y nvidia-cuda-toolkit
+      - name: Install protoc
+        run: sudo apt-get install -y protobuf-compiler
+      - run: cargo clippy --features cuda --all-targets -- -D warnings
+
   test:
     name: Test (${{ matrix.name }})
     needs: check

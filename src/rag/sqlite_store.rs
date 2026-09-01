@@ -209,6 +209,11 @@ impl SqliteMetadataFilter {
         Self::Or { filters }
     }
 
+    /// Named `not` to match `and`/`or` in this builder. Implementing
+    /// `std::ops::Not` instead would be wrong: this constructs a filter
+    /// node from an argument rather than negating `self`, and `!filter`
+    /// would read as an operation on a value that does not exist yet.
+    #[allow(clippy::should_implement_trait)]
     pub fn not(filter: SqliteMetadataFilter) -> Self {
         Self::Not {
             filter: Box::new(filter),
@@ -556,19 +561,19 @@ impl HnswIndex {
                 let cand_node = &self.nodes[cand_idx];
                 let layer0 = cand_node
                     .neighbors
-                    .get(0)
+                    .first()
                     .map(|v| v.as_slice())
                     .unwrap_or(&[]);
                 for &nid in layer0 {
                     if self.deleted.contains(&nid) {
                         continue;
                     }
-                    if let Some(&n) = self.id_to_idx.get(&nid) {
-                        if visited.insert(n) {
-                            let d = self.distance(&self.nodes[n].embedding, query);
-                            new_candidates.push((n, d));
-                            changed = true;
-                        }
+                    if let Some(&n) = self.id_to_idx.get(&nid)
+                        && visited.insert(n)
+                    {
+                        let d = self.distance(&self.nodes[n].embedding, query);
+                        new_candidates.push((n, d));
+                        changed = true;
                     }
                 }
             }
@@ -995,10 +1000,10 @@ impl SqliteStore {
             .conn
             .execute(&query, params![id])
             .map_err(|e| RagError::QueryFailed(e.to_string()))?;
-        if affected > 0 {
-            if let Some(ref mut idx) = *self.hnsw_index.borrow_mut() {
-                idx.remove(id);
-            }
+        if affected > 0
+            && let Some(ref mut idx) = *self.hnsw_index.borrow_mut()
+        {
+            idx.remove(id);
         }
         Ok(affected > 0)
     }

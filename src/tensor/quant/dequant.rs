@@ -645,7 +645,7 @@ pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
     let mut qs = [0u8; 64];
     let mut hmask = [0u8; 32];
 
-    for (i, group) in input.chunks_exact(16).take(16).enumerate() {
+    for (i, group) in input.as_chunks::<16>().0.iter().take(16).enumerate() {
         let offset = i * 16;
 
         let mut gmax = 0.0f32;

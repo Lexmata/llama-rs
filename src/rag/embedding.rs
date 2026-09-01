@@ -138,8 +138,8 @@ impl TextChunker {
             let mut char_count = 0;
 
             // Build chunk up to size limit
-            for j in i..words.len() {
-                let word = words[j];
+            for word in &words[i..] {
+                let word = *word;
                 let word_len = word.len() + if chunk_words.is_empty() { 0 } else { 1 };
 
                 if char_count + word_len > self.chunk_size && !chunk_words.is_empty() {
@@ -157,11 +157,9 @@ impl TextChunker {
                 // character count; convert it to a word count using this
                 // chunk's average word length (char_count / word count) so the
                 // overlap honours the unit callers pass in.
-                let overlap_words = if char_count > 0 {
-                    (self.chunk_overlap * chunk_words.len()) / char_count
-                } else {
-                    0
-                };
+                let overlap_words = (self.chunk_overlap * chunk_words.len())
+                    .checked_div(char_count)
+                    .unwrap_or(0);
                 let advance = chunk_words.len().saturating_sub(overlap_words);
                 i += advance.max(1);
             } else {

@@ -118,7 +118,7 @@ fn greedy_run_safetensors_llama_waiting_for_prefetch(
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
     if let Some(cfg) = streaming {
-        loader.set_streaming(cfg);
+        loader.set_streaming(cfg).unwrap();
     }
     let store: Option<Arc<llama_rs::model::streaming::ExpertStore>> = loader.expert_store();
     let model = build_llama_model(&loader).unwrap();

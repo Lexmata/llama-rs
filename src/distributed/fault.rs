@@ -279,10 +279,8 @@ async fn update_shard_failure(
         (new_status, should_notify)
     };
 
-    if should_notify {
-        if let Some(cb) = on_failure.as_ref() {
-            cb(name, new_status);
-        }
+    if should_notify && let Some(cb) = on_failure.as_ref() {
+        cb(name, new_status);
     }
 }
 

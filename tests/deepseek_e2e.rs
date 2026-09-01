@@ -99,7 +99,12 @@ fn test_moonlight_v3_config_parsing() {
     assert!(config.deepseek_moe.norm_topk_prob);
     assert!((config.deepseek_moe.routed_scaling_factor - 2.446).abs() < 1e-3);
     // The noaux_tc bias tensor must be reachable through the name mapper.
-    assert!(loader.try_load_tensor("blk.1.exp_probs_b.bias").is_some());
+    assert!(
+        loader
+            .try_load_tensor("blk.1.exp_probs_b.bias")
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// V3 routing verification gate: coherent chat-templated greedy answer with
@@ -151,9 +156,15 @@ fn test_kimi_vl_wrapper_config_parsing() {
     assert!(
         loader
             .try_load_tensor("blk.0.attn_kv_a_norm.weight")
+            .unwrap()
             .is_some()
     );
-    assert!(loader.try_load_tensor("blk.1.exp_probs_b.bias").is_some());
+    assert!(
+        loader
+            .try_load_tensor("blk.1.exp_probs_b.bias")
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// Kimi wrapper E2E gate: coherent greedy answer from the wrapped text
@@ -390,11 +401,13 @@ fn test_gigachat_mtp_head_loads() {
     assert!(
         loader
             .try_load_tensor("blk.26.nextn.eh_proj.weight")
+            .unwrap()
             .is_some()
     );
     assert!(
         loader
             .try_load_tensor("blk.26.nextn.shared_head.weight")
+            .unwrap()
             .is_some()
     );
 }

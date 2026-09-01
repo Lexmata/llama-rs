@@ -559,7 +559,7 @@ impl Engine {
     }
 
     /// Load from a GGUF model file (existing path).
-    fn load_gguf(config: EngineConfig) -> Result<Self, EngineError> {
+    fn load_gguf(mut config: EngineConfig) -> Result<Self, EngineError> {
         tracing::info!("Loading GGUF model from: {}", config.model_path);
 
         // Load GGUF file
@@ -586,13 +586,27 @@ impl Engine {
         if let Some(streaming_cfg) = config.streaming.clone()
             && streaming_cfg.enabled
         {
-            tracing::info!(
-                "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
-                streaming_cfg.budget_bytes,
-                streaming_cfg.io_threads,
-                streaming_cfg.cache,
-            );
             loader.set_streaming(streaming_cfg);
+            // Read back rather than trusting the request. The SafeTensors
+            // loader turns streaming off for an FP8 checkpoint, whose
+            // block-scale companions `TensorSpec` cannot address. Logging
+            // beforehand announced streaming that never happened, and
+            // leaving `config.streaming` set made every later consumer act
+            // on a request the loader had already declined -- most visibly
+            // `reject_non_mla_gpu_streaming`, which refused a non-MLA FP8
+            // MoE under `--gpu --streaming` even though the eager path it
+            // had just fallen back to would have worked, and the VRAM
+            // budget, which sized a cache for a store that is now None.
+            let effective = loader.streaming_config().clone();
+            if effective.enabled {
+                tracing::info!(
+                    "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
+                    effective.budget_bytes,
+                    effective.io_threads,
+                    effective.cache,
+                );
+            }
+            config.streaming = Some(effective);
         }
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
@@ -686,7 +700,7 @@ impl Engine {
     /// Expects a directory containing `config.json`, `tokenizer.json`, and one
     /// or more `.safetensors` weight files.  Also accepts a path pointing to a
     /// specific `.safetensors` file, in which case the parent directory is used.
-    fn load_safetensors(config: EngineConfig) -> Result<Self, EngineError> {
+    fn load_safetensors(mut config: EngineConfig) -> Result<Self, EngineError> {
         tracing::info!("Loading SafeTensors model from: {}", config.model_path);
 
         let path = std::path::Path::new(&config.model_path);
@@ -752,13 +766,27 @@ impl Engine {
         if let Some(streaming_cfg) = config.streaming.clone()
             && streaming_cfg.enabled
         {
-            tracing::info!(
-                "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
-                streaming_cfg.budget_bytes,
-                streaming_cfg.io_threads,
-                streaming_cfg.cache,
-            );
-            loader.set_streaming(streaming_cfg);
+            loader.set_streaming(streaming_cfg)?;
+            // Read back rather than trusting the request. The SafeTensors
+            // loader turns streaming off for an FP8 checkpoint, whose
+            // block-scale companions `TensorSpec` cannot address. Logging
+            // beforehand announced streaming that never happened, and
+            // leaving `config.streaming` set made every later consumer act
+            // on a request the loader had already declined -- most visibly
+            // `reject_non_mla_gpu_streaming`, which refused a non-MLA FP8
+            // MoE under `--gpu --streaming` even though the eager path it
+            // had just fallen back to would have worked, and the VRAM
+            // budget, which sized a cache for a store that is now None.
+            let effective = loader.streaming_config().clone();
+            if effective.enabled {
+                tracing::info!(
+                    "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
+                    effective.budget_bytes,
+                    effective.io_threads,
+                    effective.cache,
+                );
+            }
+            config.streaming = Some(effective);
         }
 
         // Clamp context length if configured

@@ -1363,12 +1363,16 @@ fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
         DType::F32 => return Ok(t),
         DType::BF16 => t
             .data()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect(),
         DType::F16 => t
             .data()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect(),
         d if d.is_quantized() => {
@@ -1432,9 +1436,9 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         // `shared_head_norm` but no `nextn.token_embd` and no
         // `nextn.shared_head`, so its MTP block reuses the main model's
         // embedding and output head.
-        let probed_eh = source.try_load_tensor(&format!("{np}.eh_proj.weight"));
-        let probed_token_embd = source.try_load_tensor(&format!("{np}.token_embd.weight"));
-        let probed_head = source.try_load_tensor(&format!("{np}.shared_head.weight"));
+        let probed_eh = source.try_load_tensor(&format!("{np}.eh_proj.weight"))?;
+        let probed_token_embd = source.try_load_tensor(&format!("{np}.token_embd.weight"))?;
+        let probed_head = source.try_load_tensor(&format!("{np}.shared_head.weight"))?;
         match probed_eh {
             None => {
                 // No fuse projection means there is no MTP head to build,
@@ -1642,7 +1646,7 @@ fn build_deepseek_layer(
 
         // Q path: LoRA triple (V3 / Kimi K2) or direct q_proj (V2-Lite).
         let (q_proj, q_a_proj, q_a_norm, q_b_proj) =
-            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a.weight")) {
+            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a.weight"))? {
                 (
                     None,
                     Some(Linear::new(qa, None)?),
@@ -1662,7 +1666,7 @@ fn build_deepseek_layer(
             q_b_proj,
             linear("attn_kv_a_mqa.weight")?,
             norm("attn_kv_a_norm.weight")?,
-            match source.try_load_tensor(&format!("{p}.attn_kv_b.weight")) {
+            match source.try_load_tensor(&format!("{p}.attn_kv_b.weight"))? {
                 Some(t) => Linear::new(t, None)?,
                 None => fuse_kv_b(source, &p, &mla, num_heads)?,
             },
@@ -1684,7 +1688,7 @@ fn build_deepseek_layer(
             // Routing math reads raw f32, so convert (n_experts × hidden only).
             let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate_inp.weight"))?)?
                 .reshape(vec![n_exp, hidden])?;
-            let routing_bias = source.try_load_tensor(&format!("{p}.exp_probs_b.bias"));
+            let routing_bias = source.try_load_tensor(&format!("{p}.exp_probs_b.bias"))?;
 
             // Load batched expert weights and split into individual experts,
             // or — when streaming is enabled and the fused tensors resolve
@@ -1797,11 +1801,11 @@ fn build_deepseek_layer(
         let dsa = if let Some(dsa_cfg) = &config.dsa {
             let ip = format!("{p}.indexer");
             let tensors = (
-                source.try_load_tensor(&format!("{ip}.attn_q_b.weight")),
-                source.try_load_tensor(&format!("{ip}.attn_k.weight")),
-                source.try_load_tensor(&format!("{ip}.k_norm.weight")),
-                source.try_load_tensor(&format!("{ip}.k_norm.bias")),
-                source.try_load_tensor(&format!("{ip}.proj.weight")),
+                source.try_load_tensor(&format!("{ip}.attn_q_b.weight"))?,
+                source.try_load_tensor(&format!("{ip}.attn_k.weight"))?,
+                source.try_load_tensor(&format!("{ip}.k_norm.weight"))?,
+                source.try_load_tensor(&format!("{ip}.k_norm.bias"))?,
+                source.try_load_tensor(&format!("{ip}.proj.weight"))?,
             );
             match tensors {
                 (Some(attn_q_b), Some(attn_k), Some(k_norm_w), Some(k_norm_b), Some(proj)) => {
@@ -2280,11 +2284,11 @@ mod tests {
             Architecture::DeepSeekV2
         }
         fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
-            self.try_load_tensor(name)
+            self.try_load_tensor(name)?
                 .ok_or_else(|| ModelError::MissingTensor(name.to_string()))
         }
-        fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
-            self.tensors.get(name).cloned()
+        fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+            Ok(self.tensors.get(name).cloned())
         }
     }
 

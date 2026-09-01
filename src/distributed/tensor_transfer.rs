@@ -43,6 +43,10 @@ pub fn dtype_to_u32(dtype: DType) -> u32 {
         DType::IQ1M => 29,
         DType::TQ1_0 => 30,
         DType::TQ2_0 => 31,
+        // Appended, never inserted: these tags are the wire format, so
+        // renumbering an existing one would silently misread every tensor
+        // sent by a peer on the old numbering.
+        DType::FP8E4M3 => 32,
     }
 }
 
@@ -81,6 +85,18 @@ pub fn u32_to_dtype(val: u32) -> Result<DType, DistributedError> {
         29 => Ok(DType::IQ1M),
         30 => Ok(DType::TQ1_0),
         31 => Ok(DType::TQ2_0),
+        // Decode-only by design. Nothing in this crate produces an FP8
+        // tensor -- the loader always emits BF16 -- and no op can execute
+        // one: GpuTensor rejects it, and the CPU path would surface a
+        // generic UnsupportedDType rather than "the block-scale companion
+        // is missing". Accepting it here would materialise a tensor that
+        // fails later and further away.
+        32 => Err(DistributedError::TensorTransfer(
+            "peer sent an F8_E4M3 tensor; FP8 is dequantized to BF16 at load and \
+             never transferred, because its block-scale companion cannot travel \
+             with it"
+                .to_string(),
+        )),
         other => Err(DistributedError::TensorTransfer(format!(
             "unknown dtype discriminant: {}",
             other
@@ -151,6 +167,11 @@ mod tests {
             DType::IQ4XS,
             DType::IQ4NL,
             DType::IQ1S,
+            DType::IQ1M,
+            DType::TQ1_0,
+            DType::TQ2_0,
+            // FP8 is not round-trippable by design; see
+            // `every_wire_tag_decodes_to_itself`.
         ];
 
         for dt in dtypes {
@@ -158,6 +179,68 @@ mod tests {
             let decoded = u32_to_dtype(encoded).unwrap();
             assert_eq!(dt, decoded, "roundtrip failed for {:?}", dt);
         }
+    }
+
+    /// The list above is hand-maintained, so on its own it proves nothing
+    /// about a dtype nobody remembered to add.
+    ///
+    /// Drive the round-trip from `DType::ALL` instead, which a compile-time
+    /// exhaustive match in `tensor::dtype` keeps in step with the variant
+    /// set. `dtype_to_u32` is itself exhaustive, so every variant has a tag;
+    /// this forces every one of those tags to decode back to itself. A
+    /// variant added to `dtype_to_u32` but NOT to `u32_to_dtype` fails here,
+    /// which is the mistake that would otherwise surface as a peer rejecting
+    /// a tensor at runtime.
+    ///
+    /// An earlier version of this test walked `0..=32` with the bound
+    /// hard-coded, which could not catch that case at all: a new tag 33
+    /// simply fell outside the loop, and the closing "one past the end
+    /// errors" assertion passed *because* the decode arm was missing.
+    #[test]
+    fn every_wire_tag_decodes_to_itself() {
+        let mut highest = 0;
+
+        for &dt in DType::ALL {
+            let tag = dtype_to_u32(dt);
+            highest = highest.max(tag);
+
+            // FP8 is deliberately decode-refusing: nothing in this crate
+            // produces one and no op can execute one, so accepting it would
+            // materialise a tensor that fails later and further away. It
+            // still needs a tag (dtype_to_u32 is exhaustive), so assert the
+            // refusal rather than skipping it -- a silent skip here is how
+            // the carve-out would rot into a genuine missing arm.
+            if dt == DType::FP8E4M3 {
+                let err =
+                    u32_to_dtype(tag).expect_err("FP8 must be refused on the wire, not accepted");
+                assert!(
+                    err.to_string().contains("F8_E4M3"),
+                    "refusal must name the dtype, got: {err}"
+                );
+                continue;
+            }
+
+            let decoded = u32_to_dtype(tag).unwrap_or_else(|e| {
+                panic!("{dt:?} encodes to tag {tag} but has no decode arm: {e}")
+            });
+            assert_eq!(decoded, dt, "tag {tag} decoded to {decoded:?}, not {dt:?}");
+        }
+
+        // Tags are a contiguous block starting at 0, so the count pins that
+        // no tag was skipped or reused.
+        assert_eq!(
+            highest as usize + 1,
+            DType::ALL.len(),
+            "wire tags must be contiguous 0..{} for {} variants",
+            highest,
+            DType::ALL.len()
+        );
+
+        assert!(
+            u32_to_dtype(highest + 1).is_err(),
+            "tag {} decodes but no variant encodes to it",
+            highest + 1
+        );
     }
 
     #[test]

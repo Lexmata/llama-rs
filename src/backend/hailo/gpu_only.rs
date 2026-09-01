@@ -13,6 +13,11 @@ use super::config::HailoConfig;
 use super::context::{HailoContext, HefHandle};
 
 pub struct HailoGpuInference {
+    /// Ownership anchor, never read. `HailoContext` has a `Drop` impl that
+    /// releases the device, and the `HefHandle`s below borrow from it, so
+    /// dropping it early would close the device out from under them.
+    /// Removing the field to satisfy dead_code would be a use-after-free.
+    #[allow(dead_code)]
     ctx: HailoContext,
     config: ModelConfig,
     architecture: Architecture,
@@ -324,8 +329,8 @@ impl HailoGpuInference {
             }
 
             let o_data = o_out.as_f32()?;
-            for i in 0..self.hidden_size {
-                self.hidden[i] += o_data[i];
+            for (h, &o) in self.hidden.iter_mut().zip(&o_data[..self.hidden_size]) {
+                *h += o;
             }
 
             let bytes = bytemuck::cast_slice::<f32, u8>(&self.hidden);

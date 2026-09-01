@@ -8,7 +8,14 @@ use serde_json::Value;
 use super::{SafeTensorsError, SafeTensorsResult};
 
 /// SafeTensors data types
+///
+/// `#[non_exhaustive]` for the same reason as [`crate::tensor::DType`]: the
+/// set grows with the on-disk format (F8_E4M3 was the most recent), and a
+/// downstream exhaustive match should not break each time. In-crate matches
+/// stay exhaustive, which is what forces `element_size` and `to_dtype` to
+/// make a deliberate decision per wire dtype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SafeTensorsDtype {
     F32,
     F16,
@@ -20,6 +27,12 @@ pub enum SafeTensorsDtype {
     I64,
     U8,
     Bool,
+    /// OCP E4M3FN 8-bit float, wire tag `"F8_E4M3"`. Carried by the
+    /// block-scaled FP8 checkpoints (DeepSeek-V3/V3.1/V3.2, Kimi-K2.x,
+    /// GLM-5.2-FP8), always paired with an F32 `*.weight_scale_inv`
+    /// companion — see `safetensors::fp8`. Never enters the tensor
+    /// system: the eager loader dequantizes it to BF16 at load time.
+    F8E4M3,
 }
 
 impl SafeTensorsDtype {
@@ -39,6 +52,11 @@ impl SafeTensorsDtype {
             "I64" => Ok(Self::I64),
             "U8" => Ok(Self::U8),
             "BOOL" => Ok(Self::Bool),
+            // Without this arm a single FP8 tensor aborts the whole
+            // `SafeTensorsFile::open` below (the `?` on line ~141 runs per
+            // header entry), which is what made every DeepSeek-V3-class
+            // checkpoint unopenable.
+            "F8_E4M3" => Ok(Self::F8E4M3),
             _ => Err(SafeTensorsError::UnsupportedDtype(s.to_string())),
         }
     }
@@ -49,18 +67,38 @@ impl SafeTensorsDtype {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::BF16 | Self::I16 => 2,
             Self::F64 | Self::I64 => 8,
-            Self::I8 | Self::U8 | Self::Bool => 1,
+            Self::I8 | Self::U8 | Self::Bool | Self::F8E4M3 => 1,
         }
     }
 
-    /// Map to the crate's DType. Only the dtypes streaming supports;
-    /// FP8 etc. return None (spec: phase 2 is BF16/F16/F32 only).
+    /// Map to the crate's DType. Only the dtypes the streaming layer can
+    /// address by (shard, offset, len) map to something; everything else
+    /// returns None, which is how `tensor_spec` refuses to hand the
+    /// streaming layer a tensor it cannot slice.
+    ///
+    /// Deliberately exhaustive rather than `_ => None`: a new wire dtype
+    /// must make an explicit decision here instead of silently inheriting
+    /// "unstreamable".
     pub fn to_dtype(&self) -> Option<crate::tensor::DType> {
         match self {
             Self::BF16 => Some(crate::tensor::DType::BF16),
             Self::F16 => Some(crate::tensor::DType::F16),
             Self::F32 => Some(crate::tensor::DType::F32),
-            _ => None,
+            // FP8 stays out of the streaming layer on purpose, and it is
+            // NOT because `DType::FP8E4M3` is missing -- that variant
+            // exists. `TensorSpec` addresses a tensor as (shard, offset,
+            // len), which is enough to slice the E4M3 element stream but
+            // not to find its `*.weight_scale_inv` companion; an element
+            // without its tile scale is unusable, so handing the streaming
+            // layer a spec here would yield silently garbage experts rather
+            // than an error. FP8 tensors are dequantized eagerly to BF16 by
+            // `safetensors::fp8` instead; `SafeTensorsLoader::set_streaming`
+            // warns when this bites. Revisit only when `TensorSpec` can
+            // carry the companion grid.
+            Self::F8E4M3 => None,
+            Self::F64 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::U8 | Self::Bool => {
+                None
+            }
         }
     }
 }
@@ -356,6 +394,38 @@ impl ShardedSafeTensors {
         self.tensor_to_shard.len()
     }
 
+    /// Whether any tensor in any shard is stored as `dtype`.
+    ///
+    /// Used by `SafeTensorsLoader::set_streaming` to explain why an FP8
+    /// checkpoint gets no expert streaming. Walks the per-shard maps
+    /// directly rather than going through `tensor_names()`, which clones
+    /// every key (91,991 `String`s on DeepSeek-V3).
+    pub fn contains_dtype(&self, dtype: SafeTensorsDtype) -> bool {
+        self.shards
+            .iter()
+            .any(|shard| shard.tensors.values().any(|info| info.dtype == dtype))
+    }
+
+    /// Total bytes of every tensor stored as `dtype`, across all shards.
+    ///
+    /// Used to size the eager FP8 fallback before taking it: the fallback
+    /// materialises these tensors as BF16, and on a real FP8 checkpoint
+    /// that is hundreds of gigabytes.
+    pub fn bytes_with_dtype(&self, dtype: SafeTensorsDtype) -> u64 {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.tensors.values())
+            .filter(|info| info.dtype == dtype)
+            .map(|info| {
+                info.shape
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+                    .and_then(|n| n.checked_mul(dtype.element_size() as u64))
+                    .unwrap_or(u64::MAX)
+            })
+            .fold(0u64, |acc, n| acc.saturating_add(n))
+    }
+
     pub fn shard_of(&self, name: &str) -> Option<usize> {
         self.tensor_to_shard.get(name).copied()
     }
@@ -417,7 +487,9 @@ impl ShardedSafeTensors {
 /// byte (a malformed input) is silently ignored, matching
 /// `cast_slice`'s behavior of operating only on whole elements.
 pub fn bf16_to_f32(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(2)
+    data.as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
 }
@@ -425,7 +497,9 @@ pub fn bf16_to_f32(data: &[u8]) -> Vec<f32> {
 /// Convert F16 bytes to F32 vec. See `bf16_to_f32` for the alignment
 /// rationale (A4).
 pub fn f16_to_f32(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(2)
+    data.as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
         .collect()
 }
@@ -461,6 +535,7 @@ pub(crate) fn write_test_safetensors(
             SafeTensorsDtype::I64 => "I64",
             SafeTensorsDtype::U8 => "U8",
             SafeTensorsDtype::Bool => "BOOL",
+            SafeTensorsDtype::F8E4M3 => "F8_E4M3",
         };
 
         header_obj[name] = serde_json::json!({
@@ -587,7 +662,68 @@ mod tests {
             SafeTensorsDtype::from_str("BOOL").unwrap(),
             SafeTensorsDtype::Bool
         );
+        assert_eq!(
+            SafeTensorsDtype::from_str("F8_E4M3").unwrap(),
+            SafeTensorsDtype::F8E4M3
+        );
         assert!(SafeTensorsDtype::from_str("INVALID").is_err());
+    }
+
+    #[test]
+    fn fp8_dtype_properties() {
+        // One byte per element, so `tensor_spec`'s shape/dtype byte-length
+        // check and `SafeTensorInfo::byte_size` both work unchanged.
+        assert_eq!(SafeTensorsDtype::F8E4M3.element_size(), 1);
+        // Deliberately unstreamable: `TensorSpec` cannot carry a
+        // block-scale companion grid, so FP8 must go through the eager
+        // dequant path in `safetensors::fp8`.
+        // Not for want of a DType: `DType::FP8E4M3` exists. The refusal is
+        // about `TensorSpec` being unable to carry the block-scale
+        // companion, so this must stay None even though a mapping is now
+        // expressible.
+        assert!(SafeTensorsDtype::F8E4M3.to_dtype().is_none());
+    }
+
+    /// Regression test for the core CAI-46 bug: `SafeTensorsFile::open`
+    /// parses dtypes with `?` inside its per-entry loop, so before
+    /// `F8_E4M3` was a known tag a SINGLE fp8 tensor aborted the whole
+    /// file open with `UnsupportedDtype` — i.e. every DeepSeek-V3-class
+    /// checkpoint was unopenable, not merely unloadable.
+    #[test]
+    fn open_accepts_fp8_tensors_and_their_scale_companions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_test_safetensors(
+            dir.path(),
+            &[
+                (
+                    "w.weight",
+                    vec![4, 4],
+                    SafeTensorsDtype::F8E4M3,
+                    vec![0x38u8; 16],
+                ),
+                (
+                    "w.weight_scale_inv",
+                    vec![1, 1],
+                    SafeTensorsDtype::F32,
+                    1.0f32.to_le_bytes().to_vec(),
+                ),
+                ("norm.weight", vec![4], SafeTensorsDtype::BF16, vec![0u8; 8]),
+            ],
+        );
+
+        let st = ShardedSafeTensors::open(dir.path()).unwrap();
+        let info = st.tensor_info("w.weight").unwrap();
+        assert_eq!(info.dtype, SafeTensorsDtype::F8E4M3);
+        assert_eq!(info.shape, vec![4, 4]);
+        assert_eq!(info.byte_size(), 16);
+        assert_eq!(st.tensor_data("w.weight").unwrap().len(), 16);
+        // ...but FP8 still gets no streaming spec.
+        assert!(st.tensor_spec("w.weight").is_none());
+        assert!(st.tensor_spec("norm.weight").is_some());
+
+        assert!(st.contains_dtype(SafeTensorsDtype::F8E4M3));
+        assert!(st.contains_dtype(SafeTensorsDtype::BF16));
+        assert!(!st.contains_dtype(SafeTensorsDtype::F16));
     }
 
     #[test]
@@ -647,7 +783,9 @@ mod tests {
         let data1 = st.tensor_data("tensor1").unwrap();
         // Convert bytes to f32 safely (handles potential alignment issues)
         let f32_data1: Vec<f32> = data1
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
         assert_eq!(f32_data1, tensor1_data);
@@ -662,7 +800,9 @@ mod tests {
         let data2 = st.tensor_data("tensor2").unwrap();
         // Convert bytes to f32 safely (handles potential alignment issues)
         let f32_data2: Vec<f32> = data2
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
         assert_eq!(f32_data2, tensor2_data);
