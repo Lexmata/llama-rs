@@ -478,9 +478,18 @@ impl ShardService for ShardServer {
         };
 
         let path = std::path::PathBuf::from(&req.model_path);
+        // The LRU expert cache requires a budget; the loader rejects `None`.
+        // Refuse here with a message about the REQUEST rather than letting
+        // that surface later as a loader error about cache modes.
+        if req.streaming && req.streaming_budget_bytes == 0 {
+            return Err(Status::invalid_argument(
+                "streaming requires streaming_budget_bytes > 0; the expert cache has \
+                 no default size",
+            ));
+        }
         let streaming = req.streaming.then(|| StreamingConfig {
             enabled: true,
-            budget_bytes: (req.streaming_budget_bytes > 0).then_some(req.streaming_budget_bytes),
+            budget_bytes: Some(req.streaming_budget_bytes),
             ..StreamingConfig::default()
         });
         let name = self.name.clone();

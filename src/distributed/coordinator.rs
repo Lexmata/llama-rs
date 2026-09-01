@@ -120,6 +120,13 @@ impl Coordinator {
     /// and GLM families leave their first layers dense, and a count-balanced
     /// split would hand one node the dense prefix and almost no work.
     pub async fn setup_local(&self) -> DistributedResult<DistributedModel> {
+        if self.config.streaming && self.config.streaming_budget_bytes == 0 {
+            return Err(DistributedError::Config(
+                "streaming requires streaming_budget_bytes > 0; the per-shard expert \
+                 cache has no default size"
+                    .into(),
+            ));
+        }
         let plan = ModelLoader::plan_only(&self.config.model_path)?;
         let num_layers = plan.config.num_layers;
         let model_config = plan.config.clone();

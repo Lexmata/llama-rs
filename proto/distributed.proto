@@ -78,7 +78,9 @@ message LoadLocalRequest {
     string model_path = 1;
     // Enable expert-weight streaming for MoE layers in the range.
     bool streaming = 2;
-    // Streaming cache budget in bytes; 0 = the loader's default.
+    // Streaming cache budget in bytes. Required when streaming is set: the
+    // LRU expert cache has no default size, and a shard cannot guess how
+    // much of its node's memory it may take.
     uint64 streaming_budget_bytes = 3;
 }
 

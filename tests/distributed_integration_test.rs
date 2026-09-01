@@ -867,20 +867,19 @@ async fn a_local_checkpoint_that_differs_from_the_configured_model_is_refused() 
     );
 }
 
-/// THE correctness bar for distributed inference: a two-shard pipeline whose
-/// shards loaded their own layers from disk must produce the same logits as
-/// the same model loaded whole on one node. Token for token, on a real MoE
-/// checkpoint -- the layer type the tensor-streaming path cannot carry.
+/// Stand up a two-shard local-load cluster over `path` with `streaming`
+/// settings, run a four-token prompt through it and through the same model
+/// loaded whole, and require the logits to agree at every position.
 ///
-/// Everything else in this file checks mechanics. This checks that the
-/// mechanics compute the right model.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
+/// The single-node logits are checked for spread first, because two all-zero
+/// vectors agree perfectly and would make the comparison vacuous.
+async fn assert_two_shard_local_pipeline_matches_single_node(
+    path: &std::path::Path,
+    streaming: bool,
+    streaming_budget_bytes: u64,
+) {
     use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
     use llama_rs::model::{InferenceContext, Model, ModelLoader};
-
-    let (_dir, path) = common::write_tiny_moe_gguf();
-    let path_str = path.to_string_lossy().into_owned();
 
     let ports = [find_free_port(), find_free_port()];
     let _a = start_shard("stage-a", ports[0]).await;
@@ -890,7 +889,7 @@ async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
     }
 
     let cluster = ClusterConfig {
-        model_path: path_str.clone(),
+        model_path: path.to_string_lossy().into_owned(),
         shards: ports
             .iter()
             .enumerate()
@@ -904,6 +903,8 @@ async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
         use_gpu: false,
         max_seq_len: 64,
         local_load: true,
+        streaming,
+        streaming_budget_bytes,
         ..Default::default()
     };
     let distributed = Coordinator::new(cluster)
@@ -911,14 +912,10 @@ async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
         .await
         .expect("two shards must set up from a local MoE checkpoint");
 
-    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
-    // `default_backend` returns a Box; the context wants an Arc.
+    let single = ModelLoader::load(path).unwrap().build_model().unwrap();
     let backend: std::sync::Arc<dyn llama_rs::Backend> =
         std::sync::Arc::from(llama_rs::backend::default_backend());
 
-    // A short prompt, fed one token at a time so both models advance their
-    // KV caches identically and every position is compared, not just the
-    // last.
     let tokens: [u32; 4] = [1, 7, 3, 12];
     let mut ctx_d = InferenceContext::new(single.config(), backend.clone());
     let mut ctx_s = InferenceContext::new(single.config(), backend.clone());
@@ -930,24 +927,18 @@ async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
         let s = single
             .forward(&[*tok], &mut ctx_s)
             .expect("single-node forward");
-
         let d = d.as_f32().unwrap();
         let s = s.as_f32().unwrap();
-        // Compare the last vocab-sized row of each, whatever the leading shape.
         let vocab = single.config().vocab_size;
         let d_last = &d[d.len() - vocab..];
         let s_last = &s[s.len() - vocab..];
 
-        // Guard against a vacuous pass: two all-zero or all-NaN vectors
-        // would "agree" perfectly. The single-node logits must be a real
-        // distribution with spread.
         let spread = s_last.iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!(
             spread.is_finite() && spread > 1e-3,
             "position {pos}: single-node logits are degenerate (max |x| = {spread}); \
              this comparison would pass for any garbage"
         );
-
         let worst = d_last
             .iter()
             .zip(s_last)
@@ -956,7 +947,85 @@ async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
         assert!(
             worst < 1e-4,
             "position {pos}: distributed and single-node logits differ by up to \
-             {worst}; the pipeline is computing a different model"
+             {worst} (streaming={streaming}); the pipeline is computing a different model"
         );
     }
+}
+
+/// THE correctness bar for distributed inference: a two-shard pipeline whose
+/// shards loaded their own layers from disk must produce the same logits as
+/// the same model loaded whole on one node. Token for token, on a real MoE
+/// checkpoint -- the layer type the tensor-streaming path cannot carry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    assert_two_shard_local_pipeline_matches_single_node(&path, false, 0).await;
+}
+
+/// Phase 3: the same bar with expert streaming ON in every shard.
+///
+/// The budget is the fixture's floor -- the smallest the loader accepts --
+/// so the per-shard LRU evicts on every layer. Under that pressure the
+/// output must still be identical to the resident single-node model, which
+/// is the same guarantee the single-node streaming tests already hold
+/// themselves to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streaming_local_load_pipeline_matches_single_node_inference() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    assert_two_shard_local_pipeline_matches_single_node(&path, true, common::floor_budget()).await;
+}
+
+/// Streaming without a budget is refused before any shard is contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_without_a_budget_is_refused_up_front() {
+    use llama_rs::distributed::{ClusterConfig, Coordinator};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let cluster = ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        // No shards at all: if the budget check ran after connecting, this
+        // would fail with a connection error instead of the budget message.
+        shards: vec![],
+        local_load: true,
+        streaming: true,
+        streaming_budget_bytes: 0,
+        ..Default::default()
+    };
+    // `.err()` rather than `expect_err`: DistributedModel is not Debug.
+    let err = Coordinator::new(cluster)
+        .setup_local()
+        .await
+        .err()
+        .expect("streaming with no budget must be refused");
+    assert!(
+        err.to_string().contains("budget"),
+        "the error must be about the budget, got: {err}"
+    );
+}
+
+/// A budget below the loader's floor must fail at load, on the shard, with
+/// the loader's own error -- which is also the proof that the streaming
+/// configuration actually reached the loader rather than being dropped on
+/// the way. An implementation that ignored the request's streaming fields
+/// would load fine here.
+#[tokio::test]
+async fn a_streaming_budget_below_the_floor_is_refused_by_the_shard() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let port = find_free_port();
+    let _server = start_shard("tiny-budget", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    configure_from_gguf(&mut client, &path, 0..1, None).await;
+
+    let err = client
+        .load_local(LoadLocalRequest {
+            model_path: path.to_string_lossy().into_owned(),
+            streaming: true,
+            streaming_budget_bytes: 1,
+        })
+        .await
+        .expect_err("a 1-byte expert cache cannot hold one expert");
+    assert!(
+        err.message().contains("budget"),
+        "the loader's budget error must reach the caller: {}",
+        err.message()
+    );
 }
