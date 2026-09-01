@@ -249,8 +249,18 @@ fn handle(mut stream: TcpStream, repo: &Repo, log: &Arc<Mutex<Vec<String>>>) {
         .as_deref()
         .and_then(|r| r.strip_prefix("bytes="))
         .and_then(|r| r.split_once('-'))
-        .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
-    {
+        // An open end (`bytes=N-`) is what the resume path sends; a parser
+        // requiring both endpoints answers it with a 200 and the whole body,
+        // which is precisely the case a resume test must not silently get.
+        .and_then(|(a, b)| {
+            let start = a.parse::<usize>().ok()?;
+            let end = if b.is_empty() {
+                usize::MAX
+            } else {
+                b.parse::<usize>().ok()?
+            };
+            Some((start, end))
+        }) {
         Some((start, end)) if start < body.len() => {
             let end = end.min(body.len() - 1);
             let slice = &body[start..=end];

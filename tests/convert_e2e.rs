@@ -578,6 +578,12 @@ fn streaming_holds_at_most_one_input_shard() {
 
     assert_eq!(summary.shards_written, 2);
     assert_eq!(
+        source.resident(),
+        0,
+        "the loop finished with a shard still on disk; `release` was not called \
+         for it, and on a real checkpoint that is tens of gigabytes not freed"
+    );
+    assert_eq!(
         *source.peak.borrow(),
         1,
         "at most one input shard may be resident; peak was {}",
@@ -725,6 +731,10 @@ fn a_failed_conversion_still_restores_the_source_index() {
     struct FailsOnSecond {
         dir: PathBuf,
         shards: Vec<String>,
+        /// Set once the on-disk index has actually been narrowed, so the
+        /// restoration assertion below cannot pass vacuously against a file
+        /// that was never touched.
+        narrowed: std::rc::Rc<std::cell::Cell<bool>>,
     }
     impl llama_rs::convert::hub::ShardSource for FailsOnSecond {
         fn shards(&self) -> &[String] {
@@ -739,6 +749,15 @@ fn a_failed_conversion_still_restores_the_source_index() {
             // on the FIRST shard and the narrowing this test exists to
             // observe never happened.
             if shard.starts_with("model-00002-of-") {
+                // Observe the narrowed index before failing: this is the exact
+                // window the old code abandoned it in.
+                let text = std::fs::read_to_string(self.dir.join("model.safetensors.index.json"))
+                    .unwrap_or_default();
+                let entries = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v["weight_map"].as_object().map(|m| m.len()))
+                    .unwrap_or(0);
+                self.narrowed.set(entries > 0 && entries < 4);
                 return Err(llama_rs::gguf::GgufError::InvalidData(
                     "simulated mid-conversion failure".into(),
                 ));
@@ -751,11 +770,13 @@ fn a_failed_conversion_still_restores_the_source_index() {
         fn release(&self, _shard: &str) {}
     }
 
+    let narrowed = std::rc::Rc::new(std::cell::Cell::new(false));
     let out_dir = tempfile::TempDir::new().unwrap();
     let err = llama_rs::convert::hub::convert_streaming(
         &FailsOnSecond {
             dir: src.path().to_path_buf(),
             shards,
+            narrowed: std::rc::Rc::clone(&narrowed),
         },
         &out_dir.path().join("partial.gguf"),
         &ConvertOptions::default(),
@@ -763,6 +784,13 @@ fn a_failed_conversion_still_restores_the_source_index() {
     )
     .expect_err("the source is rigged to fail on the second shard");
     assert!(err.to_string().contains("simulated"), "{err}");
+
+    assert!(
+        narrowed.get(),
+        "the source never narrowed the index, so this test would pass with or \
+         without the restoration it claims to check -- exactly the trap its own \
+         history records springing once before"
+    );
 
     let after = std::fs::read_to_string(&index_path).unwrap();
     let (a, b): (serde_json::Value, serde_json::Value) = (
@@ -773,5 +801,54 @@ fn a_failed_conversion_still_restores_the_source_index() {
         a, b,
         "a failed conversion left the user's index narrowed; it must be restored \
          on every exit path, not just success"
+    );
+}
+
+/// An index that exists but cannot be read must abort, not be deleted.
+///
+/// `read_to_string(..).ok()` collapsed "there is no index" into "the index
+/// could not be read". The guard's `None` arm does not restore, it REMOVES --
+/// so a partially written index, an EACCES, or invalid UTF-8 made the run
+/// narrow a file it had no backup of and then delete it outright, reporting
+/// `index_restored: true` on the way out.
+#[cfg(all(feature = "huggingface", unix))]
+#[test]
+fn an_unreadable_index_aborts_rather_than_being_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+    let index_path = src.path().join("model.safetensors.index.json");
+
+    // Unreadable, but present. Root ignores mode bits, so skip there rather
+    // than assert something the environment cannot produce.
+    std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_to_string(&index_path).is_ok() {
+        eprintln!("skipping: running as root, mode 000 is not enforced");
+        return;
+    }
+
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let result = llama_rs::convert::hub::convert_streaming(
+        &llama_rs::convert::hub::LocalShards {
+            dir: src.path().to_path_buf(),
+            shards,
+        },
+        &out_dir.path().join("out.gguf"),
+        &ConvertOptions::default(),
+        "test/unreadable",
+    );
+
+    std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let err = result.expect_err("an index that cannot be read must not be treated as absent");
+    assert!(
+        err.to_string().contains("cannot read"),
+        "the error must say the index could not be read: {err}"
+    );
+    assert!(
+        index_path.exists(),
+        "the index was DELETED after failing to be read -- the run destroyed a \
+         file it never backed up"
     );
 }

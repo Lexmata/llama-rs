@@ -249,3 +249,99 @@ fn a_prefixed_oid_is_normalised() {
     assert_eq!(got.sha256.as_deref(), Some("abcdef0123"));
     assert_eq!(got.size, Some(12));
 }
+
+/// The bundle download is the primary user-facing fetch (`llama-rs download`),
+/// and it must verify too.
+///
+/// It was not: it called `list_files`, discarded everything but the path, then
+/// went through `download_file`, which hard-codes an empty `FileIntegrity`.
+/// So the one path a user actually invokes pulled hundreds of gigabytes with
+/// no content check while the converter's own fetch was verified -- and the
+/// changelog claimed otherwise.
+#[test]
+fn the_bundle_download_verifies_against_the_published_digest() {
+    let cache = tempfile::TempDir::new().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (addr, _log) = serve_repo(/* honest_digest */ false, requests);
+
+    let err = with_endpoint(&addr, || {
+        HfClient::with_cache_dir(cache.path().to_path_buf())
+            .download_safetensors_bundle("org/m", false)
+    })
+    .expect_err("a bundle whose listing publishes a digest the bytes do not match must be refused");
+    assert!(
+        err.to_string().contains("sha256"),
+        "the failure must name the content check, got: {err}"
+    );
+
+    // And the honest case still works, so the check is not simply refusing
+    // everything.
+    let cache2 = tempfile::TempDir::new().unwrap();
+    let (addr2, _l2) = serve_repo(true, Arc::new(AtomicUsize::new(0)));
+    with_endpoint(&addr2, || {
+        HfClient::with_cache_dir(cache2.path().to_path_buf())
+            .download_safetensors_bundle("org/m", false)
+    })
+    .expect("a bundle whose digests match must download");
+}
+
+/// Serve a two-file repo plus a tree listing. When `honest` is false the
+/// listing publishes a digest that does not match the bytes served.
+fn serve_repo(
+    honest: bool,
+    requests: Arc<AtomicUsize>,
+) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log_thread = Arc::clone(&log);
+
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            requests.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            log_thread.lock().unwrap().push(path.clone());
+
+            let body: Vec<u8> = if path.contains("/tree/main") {
+                let oid = if honest {
+                    body_sha256()
+                } else {
+                    "1".repeat(64)
+                };
+                serde_json::to_vec(&serde_json::json!([
+                    {"type":"file","path":"model.safetensors","size":BODY.len(),
+                     "lfs":{"size":BODY.len(),"oid":oid}},
+                    {"type":"file","path":"config.json","size":BODY.len(),
+                     "lfs":{"size":BODY.len(),"oid":if honest { body_sha256() } else { "1".repeat(64) }}}
+                ]))
+                .unwrap()
+            } else {
+                BODY.to_vec()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+
+    (format!("http://{addr}"), log)
+}

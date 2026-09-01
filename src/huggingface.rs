@@ -451,7 +451,11 @@ impl HfClient {
     ) -> HfResult<PathBuf> {
         let files = self.list_files(repo_id)?;
 
-        let bundle_files: Vec<&str> = files
+        // Keep each file's published size and digest alongside its name. The
+        // listing already carries them, and dropping them here is how the
+        // primary user-facing download ended up unverified while the
+        // converter's own fetch was checked.
+        let bundle_files: Vec<(&str, FileIntegrity)> = files
             .iter()
             .filter(|f| f.is_file())
             .filter(|f| {
@@ -461,7 +465,7 @@ impl HfClient {
                     || f.path == "tokenizer_config.json"
                     || f.path == "model.safetensors.index.json"
             })
-            .map(|f| f.path.as_str())
+            .map(|f| (f.path.as_str(), f.integrity()))
             .collect();
 
         if bundle_files.is_empty() {
@@ -471,11 +475,11 @@ impl HfClient {
         }
 
         // Download each file
-        for filename in &bundle_files {
+        for (filename, expect) in &bundle_files {
             if show_progress {
                 println!("Downloading: {}", filename);
             }
-            self.download_file(repo_id, filename, show_progress)?;
+            self.download_file_verified(repo_id, filename, expect, show_progress)?;
         }
 
         // Return the cache directory for this repo

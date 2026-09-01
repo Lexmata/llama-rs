@@ -366,13 +366,20 @@ fn narrow_index_to(
 
 /// Restores the checkpoint's index on drop.
 ///
-/// The loop rewrites `model.safetensors.index.json` in the work directory,
-/// and for a `LocalShards` source that directory is the USER'S OWN
-/// checkpoint -- one this tool is documented to only read from. Restoring at
-/// the end of the happy path is not enough: every step in the loop can fail
-/// with `?`, and any of them would leave the user's index permanently
-/// narrowed to a single shard, silently, while the process exits reporting
-/// only the conversion error.
+/// The loop rewrites `model.safetensors.index.json` in the work directory.
+/// On every path that ships today that directory is the throwaway scratch
+/// cache, because `convert_from_hub` is the only non-test caller of
+/// `convert_streaming` and `LocalShards` is constructed exclusively by
+/// tests -- so the immediate blast radius is a cache that would be
+/// repopulated on the next run.
+///
+/// It is still restored on every exit path, for two reasons. `LocalShards`
+/// is a public type pointed at a directory this tool is documented to only
+/// read from, so the first non-test use of it makes the blast radius the
+/// user's own checkpoint. And a scratch directory left with an index
+/// narrowed to one shard is a confusing failure for whatever reads it next,
+/// even when it is recoverable. Restoring only on the happy path would not
+/// do: every step in the loop can fail with `?`.
 ///
 /// A guard rather than a call site, so restoration also survives a panic.
 struct IndexGuard<'a> {
@@ -430,7 +437,23 @@ pub fn convert_streaming(
 
     // Plan from headers, before any weight data exists locally.
     let index_path = work_dir.join("model.safetensors.index.json");
-    let original_index = std::fs::read_to_string(&index_path).ok();
+    // `.ok()` here would conflate "there is no index" with "the index could
+    // not be read", and the guard's `None` arm DELETES the file rather than
+    // restoring it. A partially written index, an EACCES, or invalid UTF-8
+    // would therefore destroy a file that was never backed up, and report
+    // success. Absence is the only acceptable reason to proceed without a
+    // backup.
+    let original_index = match std::fs::read_to_string(&index_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(GgufError::InvalidData(format!(
+                "cannot read {} ({e}); refusing to narrow an index that cannot \
+                 be restored afterwards",
+                index_path.display()
+            )));
+        }
+    };
 
     let raw = read_all_headers(&shards, source)?;
 
@@ -592,12 +615,18 @@ fn map_to_internal_names(
     Ok((mapped, unmapped))
 }
 
-/// Read each shard's header from the local work directory.
+/// Read every shard's header, WITHOUT making any shard resident.
 ///
-/// The Hub path could read these by range request without downloading, but
-/// the loop has to fetch every shard anyway; reading locally keeps one code
-/// path and means the header scan cannot disagree with the bytes actually
-/// converted.
+/// Delegates to `ShardSource::read_header`, which over HTTP is two range
+/// requests (the 8-byte length prefix, then the header) and locally is a
+/// short file read. Planning needs all of them up front, so if this made
+/// shards resident the entire checkpoint would be on disk before conversion
+/// started -- the exact bound the streaming path exists to hold. An earlier
+/// version of this comment claimed the opposite, that the loop fetches every
+/// shard anyway so reading locally is free; collapsing this into an
+/// `ensure_local` on the strength of that would silently destroy the
+/// one-shard-at-a-time guarantee, which is why the test suite asserts on
+/// request ORDER and not just on byte counts.
 fn read_all_headers(
     shards: &[String],
     source: &dyn ShardSource,

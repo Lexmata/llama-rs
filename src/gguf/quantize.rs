@@ -71,9 +71,26 @@ pub fn quantize_model(
     options: &QuantizeOptions,
     progress: Option<QuantizeProgressFn>,
 ) -> Result<QuantizeStats, GgufError> {
+    // `options.threads` existed as a public field with no reader: block
+    // encoding was sequential, so nothing could honour it. Now that it is
+    // parallel, installing the pool here makes the field mean what its name
+    // has always promised. Zero is treated as unset rather than failing.
+    // Resolve the `impl AsRef<Path>` arguments to concrete `&Path` before
+    // crossing into the pool: `rayon::install` requires a `Send` closure, and
+    // an opaque `impl AsRef` carries no such bound.
     let input_path = input_path.as_ref();
     let output_path = output_path.as_ref();
+    crate::convert::run::with_thread_pool((options.threads > 0).then_some(options.threads), || {
+        quantize_model_inner(input_path, output_path, options, progress)
+    })
+}
 
+fn quantize_model_inner(
+    input_path: &Path,
+    output_path: &Path,
+    options: &QuantizeOptions,
+    progress: Option<QuantizeProgressFn>,
+) -> Result<QuantizeStats, GgufError> {
     // 1. Open input GGUF file
     let gguf = GgufFile::open(input_path)?;
     let total_tensors = gguf.data.tensors.len();
@@ -450,41 +467,64 @@ mod tests {
 
     /// Block order must survive parallelism.
     ///
-    /// The encoders now run on a rayon pool, so block `i` is produced by
-    /// whichever worker gets there first -- but it must still land at byte
-    /// `i * type_size`. If ordering ever slipped, the tensor would decode as
-    /// noise, and no structural check downstream would notice: the byte
-    /// count would be exactly right.
+    /// The encoders run on a rayon pool, so block `i` is produced by whichever
+    /// worker gets there first -- but it must still land at byte
+    /// `i * type_size`. If ordering slipped, the tensor would decode as noise,
+    /// and no structural check downstream would notice: the byte count would
+    /// be exactly right.
     ///
-    /// Comparing pool sizes rather than comparing against a golden vector,
-    /// because the property under test is "the answer does not depend on how
-    /// many threads ran it", which a golden vector cannot express.
+    /// Checked against a SEQUENTIAL reference rather than by comparing two
+    /// thread counts against each other. Two pools running the same reordering
+    /// bug agree with each other perfectly -- a self-comparison only catches
+    /// NONDETERMINISTIC reordering, and a deterministic one (a reversed
+    /// collect, a swapped index) walks straight through it. Verified: reversing
+    /// the collect leaves a thread-count comparison green and turns this red.
     #[test]
-    fn quantization_is_independent_of_thread_count() {
+    fn parallel_encoding_matches_a_sequential_reference() {
+        // Size is load-bearing. `quantize_blocks` splits at
+        // `N * QUANTIZE_BATCH_BLOCKS` -- 131072 floats for the 256-wide
+        // K-quants -- and an input below that yields one chunk, so nothing
+        // parallel happens and the comparison proves nothing.
+        //
         // Deliberately not a ramp: a monotonic input makes many block
         // orderings look plausible. This varies fast enough that a swapped
         // pair of blocks changes the bytes.
-        let data: Vec<f32> = (0..256 * 40)
+        let data: Vec<f32> = (0..256 * 600)
             .map(|i| ((i * 7919) % 1000) as f32 / 250.0 - 2.0)
             .collect();
 
         for target in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q6K] {
-            let one = rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .unwrap()
-                .install(|| quantize_from_f32(&data, target).unwrap());
-            let many = rayon::ThreadPoolBuilder::new()
-                .num_threads(8)
-                .build()
-                .unwrap()
-                .install(|| quantize_from_f32(&data, target).unwrap());
-            assert_eq!(one, many, "{target:?} depends on the thread count");
-            assert_eq!(
-                one.len(),
-                data.len() / target.block_size() * target.type_size(),
-                "{target:?} produced the wrong byte count"
+            assert!(
+                data.len() > target.block_size() * QUANTIZE_BATCH_BLOCKS,
+                "{target:?}: input fits in one batch, so this test proves nothing"
             );
+
+            // The reference: every block encoded in order, one at a time, by
+            // the same per-block entry point the parallel path uses.
+            let bs = target.block_size();
+            let mut expected = Vec::with_capacity(data.len() / bs * target.type_size());
+            for i in 0..data.len() / bs {
+                let block = &data[i * bs..(i + 1) * bs];
+                expected.extend_from_slice(&quantize_from_f32(block, target).unwrap());
+            }
+
+            for threads in [1usize, 8] {
+                let got = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+                    .install(|| quantize_from_f32(&data, target).unwrap());
+                assert_eq!(
+                    got.len(),
+                    expected.len(),
+                    "{target:?} at {threads} threads: wrong byte count"
+                );
+                assert!(
+                    got == expected,
+                    "{target:?} at {threads} threads: block order or content \
+                     differs from encoding the same blocks sequentially"
+                );
+            }
         }
     }
 
