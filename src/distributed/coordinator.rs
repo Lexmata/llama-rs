@@ -13,7 +13,7 @@ use super::config::ClusterConfig;
 use super::model::DistributedModel;
 use super::pipeline::{PipelineExecutor, ShardConnection};
 use super::proto::shard_service_client::ShardServiceClient;
-use super::proto::{ConfigureRequest, HealthRequest, LayerData, NamedTensor};
+use super::proto::{ConfigureRequest, HealthRequest, LayerData, LoadLocalRequest, NamedTensor};
 use super::tensor_transfer::tensor_to_proto;
 use super::{DistributedError, DistributedResult};
 
@@ -67,90 +67,9 @@ impl Coordinator {
 
         for (i, shard_spec) in self.config.shards.iter().enumerate() {
             let range = &assignments[i];
-
-            tracing::info!(
-                "Connecting to shard '{}' at {}",
-                shard_spec.name,
-                shard_spec.address
-            );
-
-            let endpoint =
-                tonic::transport::Channel::from_shared(format!("http://{}", shard_spec.address))
-                    .map_err(|e| {
-                        DistributedError::Config(format!(
-                            "invalid shard address '{}': {}",
-                            shard_spec.address, e
-                        ))
-                    })?
-                    .connect_timeout(self.config.connect_timeout())
-                    .timeout(self.config.request_timeout());
-
-            let channel = endpoint.connect().await.map_err(|e| {
-                DistributedError::Shard(format!(
-                    "failed to connect to shard '{}' at {}: {}",
-                    shard_spec.name, shard_spec.address, e
-                ))
-            })?;
-
-            let mut client = ShardServiceClient::new(channel)
-                .max_decoding_message_size(256 * 1024 * 1024) // 256MB for weight transfer
-                .max_encoding_message_size(256 * 1024 * 1024);
-
-            // Health check
-            let health = client.health(HealthRequest {}).await.map_err(|e| {
-                DistributedError::HealthCheckFailed {
-                    name: shard_spec.name.clone(),
-                    reason: e.to_string(),
-                }
-            })?;
-
-            let health_resp = health.into_inner();
-            if !health_resp.healthy {
-                return Err(DistributedError::HealthCheckFailed {
-                    name: shard_spec.name.clone(),
-                    reason: "shard reported unhealthy".into(),
-                });
-            }
-
-            tracing::info!(
-                "Shard '{}' healthy (backend: {})",
-                shard_spec.name,
-                health_resp.backend_name
-            );
-
-            // Configure the shard
-            let use_neox = matches!(model_config.rope_config.rope_type, RopeType::NeoX);
-
-            let max_seq = if self.config.max_seq_len > 0 {
-                self.config.max_seq_len
-            } else {
-                model_config.max_seq_len
-            };
-
-            client
-                .configure(ConfigureRequest {
-                    hidden_size: model_config.hidden_size as u32,
-                    intermediate_size: model_config.intermediate_size as u32,
-                    num_layers: num_layers as u32,
-                    num_heads: model_config.num_heads as u32,
-                    num_kv_heads: model_config.num_kv_heads as u32,
-                    head_dim: model_config.head_dim as u32,
-                    max_seq_len: max_seq as u32,
-                    norm_eps: model_config.norm_eps,
-                    rope_freq_base: model_config.rope_config.freq_base,
-                    rope_freq_scale: model_config.rope_config.freq_scale,
-                    use_neox_rope: use_neox,
-                    layer_start: range.start as u32,
-                    layer_end: range.end as u32,
-                    use_gpu: self.config.use_gpu,
-                })
-                .await
-                .map_err(|e| {
-                    DistributedError::Shard(format!(
-                        "failed to configure shard '{}': {}",
-                        shard_spec.name, e
-                    ))
-                })?;
+            let mut client = self
+                .connect_and_configure(shard_spec, range, &model_config, num_layers)
+                .await?;
 
             // Stream layer weights to this shard
             self.send_layers(&model, &mut client, range).await?;
@@ -186,6 +105,206 @@ impl Coordinator {
 
         tracing::info!("Distributed cluster setup complete");
         Ok(distributed_model)
+    }
+
+    /// Set up a cluster whose shards load their own layers from disk.
+    ///
+    /// This is the path for models that do not fit on the coordinator. It
+    /// never calls `build_model`: the partition comes from `plan_only` (a
+    /// header walk, no tensor reads), each shard receives a path and its
+    /// range, and the coordinator loads only the embedding, final norm and
+    /// output projection for itself. On a 744 GB checkpoint the coordinator's
+    /// resident footprint is those three tensors.
+    ///
+    /// Auto-assignment partitions by BYTES, not layer count -- the DeepSeek
+    /// and GLM families leave their first layers dense, and a count-balanced
+    /// split would hand one node the dense prefix and almost no work.
+    pub async fn setup_local(&self) -> DistributedResult<DistributedModel> {
+        let plan = ModelLoader::plan_only(&self.config.model_path)?;
+        let num_layers = plan.config.num_layers;
+        let model_config = plan.config.clone();
+        let architecture = plan.architecture;
+
+        let manual = self.config.shards.iter().all(|s| s.layer_range().is_some());
+        let assignments = if manual {
+            self.config.compute_layer_assignments(num_layers)?
+        } else {
+            plan.partition(self.config.shards.len())
+        };
+        if assignments.len() != self.config.shards.len() {
+            return Err(DistributedError::Config(format!(
+                "{} shards configured but the model partitions into {} stages; \
+                 it has only {num_layers} layers",
+                self.config.shards.len(),
+                assignments.len()
+            )));
+        }
+
+        tracing::info!(
+            "Setting up distributed cluster with {} shards (local load, {} bytes of layers)",
+            self.config.shards.len(),
+            plan.total_bytes()
+        );
+        for (i, range) in assignments.iter().enumerate() {
+            let bytes: u64 = plan.layers[range.clone()].iter().map(|l| l.bytes).sum();
+            tracing::info!(
+                "  {} -> layers {}..{} ({bytes} bytes)",
+                self.config.shards[i].name,
+                range.start,
+                range.end
+            );
+        }
+
+        let mut shard_connections = Vec::new();
+        for (i, shard_spec) in self.config.shards.iter().enumerate() {
+            let range = &assignments[i];
+            let mut client = self
+                .connect_and_configure(shard_spec, range, &model_config, num_layers)
+                .await?;
+
+            let response = client
+                .load_local(LoadLocalRequest {
+                    model_path: self.config.model_path.clone(),
+                    streaming: self.config.streaming,
+                    streaming_budget_bytes: self.config.streaming_budget_bytes,
+                })
+                .await
+                .map_err(|e| {
+                    DistributedError::Shard(format!(
+                        "shard '{}' failed to load {} locally: {}",
+                        shard_spec.name,
+                        self.config.model_path,
+                        e.message()
+                    ))
+                })?
+                .into_inner();
+            if response.layers_loaded as usize != range.len() {
+                return Err(DistributedError::Shard(format!(
+                    "shard '{}' was assigned {} layers but reports {} loaded",
+                    shard_spec.name,
+                    range.len(),
+                    response.layers_loaded
+                )));
+            }
+
+            shard_connections.push(ShardConnection {
+                client,
+                name: shard_spec.name.clone(),
+                layer_start: range.start,
+                layer_end: range.end,
+            });
+        }
+
+        let pipeline = PipelineExecutor::new(shard_connections)?;
+
+        // The coordinator's own share: three tensors, whatever the model size.
+        let head = ModelLoader::load(&self.config.model_path)?.build_head_and_tail()?;
+
+        Ok(DistributedModel::new(
+            head.token_embedding,
+            head.norm,
+            head.output,
+            pipeline,
+            model_config,
+            architecture,
+        ))
+    }
+
+    /// Connect to one shard, check its health, and send it the model
+    /// configuration for `range`. Shared by both setup paths so the two
+    /// cannot drift in what they tell a shard about the model.
+    async fn connect_and_configure(
+        &self,
+        shard_spec: &super::config::ShardSpec,
+        range: &Range<usize>,
+        model_config: &crate::model::ModelConfig,
+        num_layers: usize,
+    ) -> DistributedResult<ShardServiceClient<tonic::transport::Channel>> {
+        tracing::info!(
+            "Connecting to shard '{}' at {}",
+            shard_spec.name,
+            shard_spec.address
+        );
+
+        let endpoint =
+            tonic::transport::Channel::from_shared(format!("http://{}", shard_spec.address))
+                .map_err(|e| {
+                    DistributedError::Config(format!(
+                        "invalid shard address '{}': {}",
+                        shard_spec.address, e
+                    ))
+                })?
+                .connect_timeout(self.config.connect_timeout())
+                .timeout(self.config.request_timeout());
+
+        let channel = endpoint.connect().await.map_err(|e| {
+            DistributedError::Shard(format!(
+                "failed to connect to shard '{}' at {}: {}",
+                shard_spec.name, shard_spec.address, e
+            ))
+        })?;
+
+        let mut client = ShardServiceClient::new(channel)
+            .max_decoding_message_size(256 * 1024 * 1024) // 256MB for weight transfer
+            .max_encoding_message_size(256 * 1024 * 1024);
+
+        // Health check
+        let health = client.health(HealthRequest {}).await.map_err(|e| {
+            DistributedError::HealthCheckFailed {
+                name: shard_spec.name.clone(),
+                reason: e.to_string(),
+            }
+        })?;
+
+        let health_resp = health.into_inner();
+        if !health_resp.healthy {
+            return Err(DistributedError::HealthCheckFailed {
+                name: shard_spec.name.clone(),
+                reason: "shard reported unhealthy".into(),
+            });
+        }
+
+        tracing::info!(
+            "Shard '{}' healthy (backend: {})",
+            shard_spec.name,
+            health_resp.backend_name
+        );
+
+        // Configure the shard
+        let use_neox = matches!(model_config.rope_config.rope_type, RopeType::NeoX);
+
+        let max_seq = if self.config.max_seq_len > 0 {
+            self.config.max_seq_len
+        } else {
+            model_config.max_seq_len
+        };
+
+        client
+            .configure(ConfigureRequest {
+                hidden_size: model_config.hidden_size as u32,
+                intermediate_size: model_config.intermediate_size as u32,
+                num_layers: num_layers as u32,
+                num_heads: model_config.num_heads as u32,
+                num_kv_heads: model_config.num_kv_heads as u32,
+                head_dim: model_config.head_dim as u32,
+                max_seq_len: max_seq as u32,
+                norm_eps: model_config.norm_eps,
+                rope_freq_base: model_config.rope_config.freq_base,
+                rope_freq_scale: model_config.rope_config.freq_scale,
+                use_neox_rope: use_neox,
+                layer_start: range.start as u32,
+                layer_end: range.end as u32,
+                use_gpu: self.config.use_gpu,
+            })
+            .await
+            .map_err(|e| {
+                DistributedError::Shard(format!(
+                    "failed to configure shard '{}': {}",
+                    shard_spec.name, e
+                ))
+            })?;
+
+        Ok(client)
     }
 
     /// Stream all layer tensors for the given range to a shard.

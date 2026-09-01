@@ -48,6 +48,25 @@ pub struct ClusterConfig {
     /// Fault tolerance configuration
     #[serde(default)]
     pub fault_tolerance: Option<super::fault::FaultConfig>,
+
+    /// Shards load their layers from `model_path` on THEIR OWN disk instead
+    /// of receiving tensors from the coordinator.
+    ///
+    /// This is the only mode that can serve a model larger than the
+    /// coordinator's memory, and the only one that carries MoE layers: the
+    /// shard builds its range with the same loader a single-node run uses,
+    /// so nothing about the layer has to be expressible on the wire. The
+    /// checkpoint must be present at `model_path` on every node.
+    #[serde(default)]
+    pub local_load: bool,
+
+    /// With `local_load`, enable expert-weight streaming on each shard.
+    #[serde(default)]
+    pub streaming: bool,
+
+    /// With `streaming`, the per-shard cache budget in bytes (0 = default).
+    #[serde(default)]
+    pub streaming_budget_bytes: u64,
 }
 
 fn default_connect_timeout() -> u64 {
@@ -103,6 +122,9 @@ impl Default for ClusterConfig {
             parallelism: ParallelismMode::default(),
             auto_shard: false,
             fault_tolerance: None,
+            local_load: false,
+            streaming: false,
+            streaming_budget_bytes: 0,
         }
     }
 }

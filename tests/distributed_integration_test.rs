@@ -866,3 +866,97 @@ async fn a_local_checkpoint_that_differs_from_the_configured_model_is_refused() 
         "the error must name the mismatched field and both values: {msg}"
     );
 }
+
+/// THE correctness bar for distributed inference: a two-shard pipeline whose
+/// shards loaded their own layers from disk must produce the same logits as
+/// the same model loaded whole on one node. Token for token, on a real MoE
+/// checkpoint -- the layer type the tensor-streaming path cannot carry.
+///
+/// Everything else in this file checks mechanics. This checks that the
+/// mechanics compute the right model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let path_str = path.to_string_lossy().into_owned();
+
+    let ports = [find_free_port(), find_free_port()];
+    let _a = start_shard("stage-a", ports[0]).await;
+    let _b = start_shard("stage-b", ports[1]).await;
+    for port in ports {
+        wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    }
+
+    let cluster = ClusterConfig {
+        model_path: path_str.clone(),
+        shards: ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ShardSpec {
+                name: format!("stage-{i}"),
+                address: format!("127.0.0.1:{p}"),
+                layer_start: None,
+                layer_end: None,
+            })
+            .collect(),
+        use_gpu: false,
+        max_seq_len: 64,
+        local_load: true,
+        ..Default::default()
+    };
+    let distributed = Coordinator::new(cluster)
+        .setup_local()
+        .await
+        .expect("two shards must set up from a local MoE checkpoint");
+
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    // `default_backend` returns a Box; the context wants an Arc.
+    let backend: std::sync::Arc<dyn llama_rs::Backend> =
+        std::sync::Arc::from(llama_rs::backend::default_backend());
+
+    // A short prompt, fed one token at a time so both models advance their
+    // KV caches identically and every position is compared, not just the
+    // last.
+    let tokens: [u32; 4] = [1, 7, 3, 12];
+    let mut ctx_d = InferenceContext::new(single.config(), backend.clone());
+    let mut ctx_s = InferenceContext::new(single.config(), backend.clone());
+
+    for (pos, tok) in tokens.iter().enumerate() {
+        let d = distributed
+            .forward(&[*tok], &mut ctx_d)
+            .expect("distributed forward");
+        let s = single
+            .forward(&[*tok], &mut ctx_s)
+            .expect("single-node forward");
+
+        let d = d.as_f32().unwrap();
+        let s = s.as_f32().unwrap();
+        // Compare the last vocab-sized row of each, whatever the leading shape.
+        let vocab = single.config().vocab_size;
+        let d_last = &d[d.len() - vocab..];
+        let s_last = &s[s.len() - vocab..];
+
+        // Guard against a vacuous pass: two all-zero or all-NaN vectors
+        // would "agree" perfectly. The single-node logits must be a real
+        // distribution with spread.
+        let spread = s_last.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(
+            spread.is_finite() && spread > 1e-3,
+            "position {pos}: single-node logits are degenerate (max |x| = {spread}); \
+             this comparison would pass for any garbage"
+        );
+
+        let worst = d_last
+            .iter()
+            .zip(s_last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            worst < 1e-4,
+            "position {pos}: distributed and single-node logits differ by up to \
+             {worst}; the pipeline is computing a different model"
+        );
+    }
+}
