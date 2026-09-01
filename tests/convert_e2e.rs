@@ -202,6 +202,9 @@ fn a_shard_cap_produces_a_readable_split_gguf() {
 /// `run_convert` does its own quantization-name parsing, size parsing and
 /// local-dir-vs-repo-id dispatch, none of which `convert_directory` sees. A
 /// subcommand that compiles and prints help is not a subcommand that works.
+// The `llama-rs` binary is `required-features = ["cli"]`, so without it
+// `CARGO_BIN_EXE_llama-rs` points at a file that was never built.
+#[cfg(feature = "cli")]
 #[test]
 fn the_convert_subcommand_produces_a_loadable_gguf() {
     let (src, path) = common::write_tiny_fp8_moe_safetensors();
@@ -232,6 +235,9 @@ fn the_convert_subcommand_produces_a_loadable_gguf() {
 }
 
 /// An unknown quantization must be refused by name, not silently defaulted.
+// The `llama-rs` binary is `required-features = ["cli"]`, so without it
+// `CARGO_BIN_EXE_llama-rs` points at a file that was never built.
+#[cfg(feature = "cli")]
 #[test]
 fn the_convert_subcommand_rejects_an_unknown_quantization() {
     let (src, path) = common::write_tiny_fp8_moe_safetensors();
