@@ -308,6 +308,28 @@ fn narrow_index_to(
     Ok(())
 }
 
+/// Restores the checkpoint's index on drop.
+///
+/// The loop rewrites `model.safetensors.index.json` in the work directory,
+/// and for a `LocalShards` source that directory is the USER'S OWN
+/// checkpoint -- one this tool is documented to only read from. Restoring at
+/// the end of the happy path is not enough: every step in the loop can fail
+/// with `?`, and any of them would leave the user's index permanently
+/// narrowed to a single shard, silently, while the process exits reporting
+/// only the conversion error.
+///
+/// A guard rather than a call site, so restoration also survives a panic.
+struct IndexGuard<'a> {
+    work_dir: &'a Path,
+    original: Option<String>,
+}
+
+impl Drop for IndexGuard<'_> {
+    fn drop(&mut self) {
+        restore_index(self.work_dir, self.original.as_deref());
+    }
+}
+
 /// Restore whatever index was there before, or remove ours if there was none.
 fn restore_index(work_dir: &Path, original: Option<&str>) {
     let path = work_dir.join("model.safetensors.index.json");
@@ -387,12 +409,26 @@ pub fn convert_streaming(
     let mut written = 0usize;
     let mut skipped = 0usize;
     let mut unmapped: Vec<String> = unmappable;
-    let mut metadata: Option<Vec<crate::gguf::MetadataValue>> = None;
-    let _ = &mut metadata;
+    // Installed before the first narrowing, so the user's index comes back
+    // whether the loop finishes, returns early, or unwinds.
+    let _index_guard = IndexGuard {
+        work_dir,
+        original: original_index.clone(),
+    };
 
     let mut shard_metadata: Vec<(String, crate::gguf::MetadataValue)> = Vec::new();
 
-    for (out_idx, shard) in shards.iter().enumerate() {
+    // Iterate OUTPUT shards, not physical shard positions.
+    // `plan_by_input_shard` closes the gap left by an input shard that
+    // contributes no mappable tensors, so after the first such shard the two
+    // numberings diverge -- and driving off `enumerate()` then asks for
+    // output shard N's tensors while input shard N is resident, which is a
+    // different shard. The plan reports the correspondence so the gap logic
+    // lives in exactly one place.
+    let input_for_output = plan.input_shard_for_output();
+    debug_assert_eq!(input_for_output.len(), plan.shard_count);
+
+    for (out_idx, shard) in input_for_output.iter().enumerate() {
         if manifest.is_complete(out_idx) {
             skipped += 1;
             continue;
@@ -407,9 +443,8 @@ pub fn convert_streaming(
             ))
         })?;
 
-        // Metadata is written into output shard 0 only, and it needs the
-        // config -- which comes from config.json, not from whichever shard
-        // happens to be resident, so any iteration can produce it.
+        // Metadata goes into output shard 0 only. It comes from config.json
+        // rather than from whichever shard is resident.
         if out_idx == 0 {
             shard_metadata = super::run::checkpoint_metadata(&loader, work_dir)?;
         }
@@ -422,7 +457,13 @@ pub fn convert_streaming(
         source.release(shard);
     }
 
-    restore_index(work_dir, original_index.as_deref());
+    // Shards that contributed no mappable tensors never entered the loop, so
+    // release them too -- leaving them resident defeats the disk bound.
+    for shard in &shards {
+        if !input_for_output.iter().any(|s| s == shard) {
+            source.release(shard);
+        }
+    }
 
     unmapped.sort();
     unmapped.dedup();
