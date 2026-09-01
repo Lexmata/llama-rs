@@ -13,5 +13,6 @@
 // stability on a half-built feature.
 #![allow(dead_code)]
 
+pub(crate) mod manifest;
 pub(crate) mod metadata;
 pub(crate) mod plan;
