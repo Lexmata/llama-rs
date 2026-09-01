@@ -1264,6 +1264,30 @@ impl TransformerLayer {
         }
     }
 
+    /// A short name for this layer's attention and FFN kinds.
+    ///
+    /// For diagnostics that must say WHICH layer type could not be handled.
+    /// The distributed coordinator needs this: without it, sending an
+    /// unsupported layer produces a "missing tensor: ffn_gate.weight" error
+    /// from a shard on another machine, which describes the symptom and not
+    /// the cause.
+    pub fn kind_name(&self) -> (&'static str, &'static str) {
+        let attn = match &self.attn_layer {
+            AttentionLayer::FullAttention(_) => "full-attention",
+            AttentionLayer::DeltaNet(_) => "deltanet",
+            AttentionLayer::Mamba(_) => "mamba",
+            AttentionLayer::Mamba2(_) => "mamba2",
+        };
+        let ffn = match &self.ffn_layer {
+            FfnLayer::Dense(_) => "dense-ffn",
+            FfnLayer::NoGate(_) => "nogate-ffn",
+            FfnLayer::Moe(_) => "moe",
+            FfnLayer::DeepSeekMoe(_) => "deepseek-moe",
+            FfnLayer::Identity => "identity",
+        };
+        (attn, ffn)
+    }
+
     /// Get the MoE layer if this is not a dense or NoGate FFN layer
     pub fn moe(&self) -> Option<&super::moe::MoeLayer> {
         match &self.ffn_layer {

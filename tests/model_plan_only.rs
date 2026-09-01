@@ -153,3 +153,37 @@ fn an_unreadable_model_fails_to_plan() {
     std::fs::write(&path, b"definitely not a GGUF").unwrap();
     assert!(ModelLoader::plan_only(&path).is_err());
 }
+
+/// `kind_name` is what the distributed coordinator keys on to refuse a layer
+/// it cannot carry. If a MoE layer reported itself as `dense-ffn`, the guard
+/// would wave it through and its expert weights would be dropped -- the
+/// failure the guard exists to prevent.
+#[test]
+fn a_real_moe_layer_reports_itself_as_moe() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let model = ModelLoader::load(&path).unwrap().build_model().unwrap();
+
+    let kinds: Vec<(&str, &str)> = model.layers().iter().map(|l| l.kind_name()).collect();
+    assert!(!kinds.is_empty(), "fixture has no layers");
+    assert!(
+        kinds.iter().any(|(_, ffn)| *ffn == "moe"),
+        "the MoE fixture reported no MoE layer, so the coordinator's guard \
+         would let it through: {kinds:?}"
+    );
+    assert!(
+        kinds.iter().all(|(attn, _)| *attn == "full-attention"),
+        "unexpected attention kind in the fixture: {kinds:?}"
+    );
+
+    // The guard permits exactly full-attention/dense-ffn. Anything this
+    // fixture contains beyond that must be refused by it.
+    let refused = kinds
+        .iter()
+        .filter(|(a, f)| *a != "full-attention" || *f != "dense-ffn")
+        .count();
+    assert!(
+        refused > 0,
+        "nothing in this fixture would be refused, so it cannot exercise the \
+         guard at all"
+    );
+}

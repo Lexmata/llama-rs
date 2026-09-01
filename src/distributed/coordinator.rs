@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use crate::model::layers::{Linear, NormLayer, RMSNorm};
-use crate::model::{LlamaModel, Model, ModelLoader, RopeType};
+use crate::model::{LlamaModel, Model, ModelError, ModelLoader, RopeType};
 
 use super::config::ClusterConfig;
 use super::model::DistributedModel;
@@ -195,6 +195,17 @@ impl Coordinator {
         client: &mut ShardServiceClient<tonic::transport::Channel>,
         range: &Range<usize>,
     ) -> DistributedResult<()> {
+        // Refuse up front anything this protocol cannot carry faithfully.
+        // See `check_layer_is_sendable` for why each case is a refusal rather
+        // than a silent drop.
+        for layer in model
+            .layers()
+            .iter()
+            .filter(|l| range.contains(&l.layer_idx))
+        {
+            check_layer_is_sendable(layer)?;
+        }
+
         let layers: Vec<LayerData> = model
             .layers()
             .iter()
@@ -290,5 +301,214 @@ impl Coordinator {
 
         tracing::info!("Streamed {} layers to shard", num_layers);
         Ok(())
+    }
+}
+
+/// Refuse any layer this protocol cannot carry FAITHFULLY.
+///
+/// The shard already refuses tensors it cannot place. That closes one
+/// direction only. This side fails OPEN: `send_layers` emits a fixed seven
+/// tensor kinds, so any weight or flag outside that set is dropped without a
+/// word, and the shard cannot tell "never sent" from "does not exist". Every
+/// case below is a real drop in the code as it stood, and each produces a
+/// model that loads clean and computes something else:
+///
+///   * `Attention::q_norm`/`k_norm` -- Qwen3 runs with QK-norm off.
+///   * a `NormLayer::Layer` variant -- only `.weight()` crosses the wire, so
+///     a LayerNorm silently becomes an RMSNorm and its bias vanishes. That is
+///     a different formula, not merely a missing tensor.
+///   * dense-FFN biases -- the attention path checks for biases, the FFN path
+///     does not; the asymmetry is an oversight rather than a design.
+///   * `use_parallel_residual` -- a different residual equation.
+///   * `rope_freq_base_override` -- per-layer RoPE collapses to the global.
+///   * `use_gelu` -- the shard hardcodes SiLU, so the nonlinearity changes.
+///   * post-attention/post-FFN norms and the Gemma PLIE tensors -- whole
+///     sublayers with nowhere to go on the wire.
+///
+/// Refusing rather than extending the protocol here is deliberate: carrying
+/// these correctly needs new proto fields AND shard-side reconstruction for
+/// each, which is its own change. Until then a clear refusal beats silent
+/// wrong math, and the caller learns before the first byte is streamed rather
+/// than from a confusing `missing tensor` error raised on another machine.
+fn check_layer_is_sendable(
+    layer: &crate::model::layers::TransformerLayer,
+) -> DistributedResult<()> {
+    let idx = layer.layer_idx;
+    let refuse = |what: &str| -> DistributedError {
+        DistributedError::Model(ModelError::ConfigError(format!(
+            "layer {idx}: distributed inference cannot carry {what}; sending it \
+             would silently drop weights and serve a different model than the \
+             one requested"
+        )))
+    };
+
+    let (attn, ffn) = layer.kind_name();
+    if attn != "full-attention" || ffn != "dense-ffn" {
+        return Err(refuse(&format!("a {attn}/{ffn} layer")));
+    }
+    if !matches!(layer.attn_norm, NormLayer::RMS(_)) || !matches!(layer.ffn_norm, NormLayer::RMS(_))
+    {
+        return Err(refuse(
+            "a non-RMS norm (the wire carries no norm variant tag)",
+        ));
+    }
+    if layer.post_attn_norm.is_some() || layer.post_ffn_norm.is_some() {
+        return Err(refuse("post-attention or post-FFN norms"));
+    }
+    if layer.use_parallel_residual {
+        return Err(refuse("parallel residual"));
+    }
+    if layer.rope_freq_base_override != 0.0 {
+        return Err(refuse("a per-layer RoPE freq_base override"));
+    }
+    if layer.plie_inp_gate.is_some() || layer.plie_proj.is_some() || layer.plie_post_norm.is_some()
+    {
+        return Err(refuse("Gemma PLIE per-layer projections"));
+    }
+    if let Some(a) = layer.attention()
+        && (a.q_norm.is_some() || a.k_norm.is_some())
+    {
+        return Err(refuse("per-head Q/K norms"));
+    }
+    if let Some(f) = layer.ffn()
+        && (f.w_gate.bias.is_some() || f.w_up.bias.is_some() || f.w_down.bias.is_some())
+    {
+        return Err(refuse("dense-FFN biases"));
+    }
+    if let Some(f) = layer.ffn()
+        && f.use_gelu
+    {
+        return Err(refuse("a GELU FFN activation (the shard hardcodes SiLU)"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod sendable_tests {
+    use super::*;
+    use crate::model::layers::{
+        Attention, AttentionLayer, FeedForward, FfnLayer, TransformerLayer,
+    };
+    use crate::tensor::Tensor;
+
+    const H: usize = 8;
+
+    fn vec1(n: usize) -> Tensor {
+        Tensor::from_f32(&vec![0.5f32; n], vec![n]).unwrap()
+    }
+    fn mat(r: usize, c: usize) -> Tensor {
+        Tensor::from_f32(&vec![0.5f32; r * c], vec![r, c]).unwrap()
+    }
+    fn lin() -> Linear {
+        Linear::new(mat(H, H), None).unwrap()
+    }
+    fn rms() -> NormLayer {
+        NormLayer::RMS(RMSNorm::new(vec1(H), 1e-5).unwrap())
+    }
+
+    /// A plain dense layer, which the protocol CAN carry.
+    fn dense_layer() -> TransformerLayer {
+        TransformerLayer {
+            attn_norm: rms(),
+            attn_layer: AttentionLayer::FullAttention(Attention::with_rope_type(
+                lin(),
+                lin(),
+                lin(),
+                lin(),
+                1,
+                1,
+                H,
+                false,
+            )),
+            post_attn_norm: None,
+            ffn_norm: rms(),
+            ffn_layer: FfnLayer::Dense(FeedForward::new(lin(), lin(), lin())),
+            post_ffn_norm: None,
+            layer_idx: 0,
+            use_parallel_residual: false,
+            rope_freq_base_override: 0.0,
+            plie_inp_gate: None,
+            plie_proj: None,
+            plie_post_norm: None,
+            layer_output_scale: None,
+        }
+    }
+
+    /// The baseline must pass, or every refusal below proves nothing.
+    #[test]
+    fn a_plain_dense_layer_is_sendable() {
+        check_layer_is_sendable(&dense_layer()).expect("a dense RMS layer must be sendable");
+    }
+
+    /// Each of these was a SILENT drop: the layer went over the wire missing
+    /// the feature, the shard rebuilt something that loads clean, and the
+    /// model computed different math with no error anywhere. A refusal is the
+    /// minimum acceptable behaviour until the wire can carry them.
+    #[test]
+    fn every_unrepresentable_feature_is_refused_by_name() {
+        /// A mutation that makes a dense layer unrepresentable, paired with
+        /// the word the refusal must contain.
+        type Case = (Box<dyn Fn(&mut TransformerLayer)>, &'static str);
+
+        let cases: Vec<Case> = vec![
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    if let AttentionLayer::FullAttention(a) = &mut l.attn_layer {
+                        a.q_norm = Some(RMSNorm::new(vec1(H), 1e-5).unwrap());
+                    }
+                }),
+                "Q/K norms",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| l.use_parallel_residual = true),
+                "parallel residual",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| l.rope_freq_base_override = 500_000.0),
+                "RoPE freq_base",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| l.post_attn_norm = Some(rms())),
+                "post-attention",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| l.post_ffn_norm = Some(rms())),
+                "post-attention or post-FFN",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    l.plie_post_norm = Some(RMSNorm::new(vec1(H), 1e-5).unwrap())
+                }),
+                "PLIE",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    if let FfnLayer::Dense(f) = &mut l.ffn_layer {
+                        f.use_gelu = true;
+                    }
+                }),
+                "GELU",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| {
+                    if let FfnLayer::Dense(f) = &mut l.ffn_layer {
+                        f.w_gate = Linear::new(mat(H, H), Some(vec1(H))).unwrap();
+                    }
+                }),
+                "biases",
+            ),
+        ];
+
+        for (mutate, expect) in cases {
+            let mut layer = dense_layer();
+            mutate(&mut layer);
+            let err = check_layer_is_sendable(&layer)
+                .expect_err(&format!("a layer with {expect} must be refused"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expect),
+                "the refusal must name what it cannot carry; wanted {expect:?}, got: {msg}"
+            );
+        }
     }
 }
