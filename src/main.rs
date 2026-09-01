@@ -3048,17 +3048,31 @@ fn run_convert(
     let summary = if src_path.is_dir() {
         convert_directory(src_path, out_path, &opts)?
     } else {
+        #[cfg(not(feature = "huggingface"))]
+        {
+            let _ = scratch;
+            return Err(format!(
+                "{source} is not a directory, and this build has no HuggingFace \
+                 support to fetch it as a repository (build with --features \
+                 huggingface)"
+            )
+            .into());
+        }
+        #[cfg(feature = "huggingface")]
         let scratch = scratch.map(std::path::PathBuf::from).unwrap_or_else(|| {
             out_path
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
                 .join("llama-rs-convert-scratch")
         });
-        eprintln!(
-            "streaming {source} through {} -- one input shard resident at a time",
-            scratch.display()
-        );
-        llama_rs::convert::hub::convert_from_hub(source, out_path, &scratch, &opts, true)?
+        #[cfg(feature = "huggingface")]
+        {
+            eprintln!(
+                "streaming {source} through {} -- one input shard resident at a time",
+                scratch.display()
+            );
+            llama_rs::convert::hub::convert_from_hub(source, out_path, &scratch, &opts, true)?
+        }
     };
 
     println!(

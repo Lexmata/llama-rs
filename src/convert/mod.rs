@@ -19,6 +19,10 @@
 // off when `convert_from_hub` reads those fields.
 #![allow(dead_code)]
 
+// Only the hub path needs an HTTP client. Local conversion
+// (`run::convert_directory`) works in a `--no-default-features` build, and
+// gating the whole module would take that away for no reason.
+#[cfg(feature = "huggingface")]
 pub mod hub;
 pub(crate) mod manifest;
 pub(crate) mod metadata;

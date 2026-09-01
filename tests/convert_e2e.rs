@@ -262,6 +262,7 @@ fn the_convert_subcommand_rejects_an_unknown_quantization() {
 /// The existing fixtures write a single `model.safetensors` with no index, so
 /// nothing exercised the multi-shard path -- which is the only path where
 /// streaming means anything.
+#[cfg(feature = "huggingface")]
 fn write_two_shard_checkpoint(dir: &std::path::Path) -> Vec<String> {
     use common::StEntry;
 
@@ -349,6 +350,7 @@ fn write_two_shard_checkpoint(dir: &std::path::Path) -> Vec<String> {
 /// The output partition follows the input's, so output shard *i* is written
 /// from input shard *i* alone. This is the property the converter exists for
 /// -- a 756 GB checkpoint on a machine with room for 5 GB of it.
+#[cfg(feature = "huggingface")] // ShardSource lives in convert::hub
 #[test]
 fn streaming_conversion_produces_a_complete_split_gguf() {
     let src = tempfile::TempDir::new().unwrap();
@@ -402,6 +404,7 @@ fn streaming_conversion_produces_a_complete_split_gguf() {
 }
 
 /// Resume must work per input shard, not restart the download.
+#[cfg(feature = "huggingface")] // ShardSource lives in convert::hub
 #[test]
 fn streaming_conversion_resumes_per_shard() {
     let src = tempfile::TempDir::new().unwrap();
@@ -441,6 +444,7 @@ fn streaming_conversion_resumes_per_shard() {
 /// directory and records the high-water mark. If the loop ever needs two at
 /// once, the count exceeds one and the test fails -- which is exactly what
 /// the previous fetch-then-convert version did.
+#[cfg(feature = "huggingface")] // ShardSource lives in convert::hub
 #[test]
 fn streaming_holds_at_most_one_input_shard() {
     use std::cell::RefCell;
@@ -523,6 +527,7 @@ fn streaming_holds_at_most_one_input_shard() {
 }
 
 /// Output beside the source, so the observing test does not need a third dir.
+#[cfg(feature = "huggingface")]
 fn out_path_in(dir: &tempfile::TempDir) -> std::path::PathBuf {
     dir.path().join("observed-out").join("model.gguf")
 }

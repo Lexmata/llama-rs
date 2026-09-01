@@ -11,6 +11,8 @@
 //! mock that speaks the client's own abstraction would assume away the thing
 //! being checked. No new dependency either.
 
+#![cfg(feature = "huggingface")]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
