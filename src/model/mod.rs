@@ -66,7 +66,8 @@ pub use llama::LlamaModel;
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
 pub use loader::{
-    LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model, load_llama_model,
+    HeadAndTail, LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model,
+    load_head_and_tail, load_layers_in, load_llama_model,
 };
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};

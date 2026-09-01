@@ -191,6 +191,30 @@ impl ModelLoader {
         }
     }
 
+    /// Build only the layers in `range`, as a pipeline shard does.
+    ///
+    /// Runs the same expert-budget validation `build_model` does, so a
+    /// streaming configuration the full build would refuse is refused here
+    /// too rather than being discovered on the first forward.
+    pub fn build_layers(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> ModelResult<Vec<TransformerLayer>> {
+        let layers = load_layers_in(self, range)?;
+        if let Some(store) = &self.expert_store {
+            store
+                .validate_budget(self.config.num_experts_per_token)
+                .map_err(ModelError::ConfigError)?;
+        }
+        Ok(layers)
+    }
+
+    /// Load the embedding, final norm and output projection -- the
+    /// coordinator's share of a pipeline-parallel model.
+    pub fn build_head_and_tail(&self) -> ModelResult<HeadAndTail> {
+        load_head_and_tail(self)
+    }
+
     /// Enable expert-weight streaming for this load. Must be called before
     /// `build_model`/`build_bert_model` — those consume `self` and the
     /// expert store is only wired into `load_moe_layer` at build time.
@@ -1332,16 +1356,13 @@ impl ModelSource for ModelLoader {
 /// token embeddings, transformer layers, output normalization, output
 /// projection, and PLIE tensors from the given source.
 pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
-    // Load token embeddings
-    let token_embedding = source.load_tensor("token_embd.weight")?;
-
-    // Load transformer layers
     let config = source.config();
-    let mut layers = Vec::with_capacity(config.num_layers);
-    for i in 0..config.num_layers {
-        let layer = load_transformer_layer(source, i)?;
-        layers.push(layer);
-    }
+    let layers = load_layers_in(source, 0..config.num_layers)?;
+    let HeadAndTail {
+        token_embedding,
+        norm,
+        output,
+    } = load_head_and_tail(source)?;
 
     // Log recurrent layer summary
     let recurrent_count = layers.iter().filter(|l| l.is_recurrent()).count();
@@ -1352,24 +1373,6 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
             layers.len()
         );
     }
-
-    // Load final normalization (LayerNorm if bias exists, else RMSNorm)
-    let norm_weight = apply_gemma_norm_weight_offset(source.load_tensor("output_norm.weight")?)?;
-    let norm = if let Some(bias) = source.try_load_tensor("output_norm.bias")? {
-        NormLayer::Layer(LayerNorm::new(norm_weight, bias, config.norm_eps)?)
-    } else {
-        NormLayer::RMS(RMSNorm::new(norm_weight, config.norm_eps)?)
-    };
-
-    // Load output projection (may be tied to embeddings)
-    let output_bias = source.try_load_tensor("output.bias")?;
-    let output = if config.tie_word_embeddings || source.try_load_tensor("output.weight")?.is_none()
-    {
-        Linear::new(token_embedding.clone(), output_bias)?
-    } else {
-        let output_weight = source.load_tensor("output.weight")?;
-        Linear::new(output_weight, output_bias)?
-    };
 
     // Gemma 4 PLIE: load shared per-layer embedding tensors
     let per_layer_token_embd = source.try_load_tensor("per_layer_token_embd.weight")?;
@@ -1425,6 +1428,73 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
         per_layer_proj_norm,
         n_epl,
     )
+}
+
+/// The pieces of a model that are not layers: embedding, final norm, output.
+///
+/// These are what a pipeline coordinator keeps locally while the layers live
+/// on other nodes.
+pub struct HeadAndTail {
+    pub token_embedding: Tensor,
+    pub norm: NormLayer,
+    pub output: Linear,
+}
+
+/// Build the transformer layers in `range` and nothing else.
+///
+/// This is the whole of what a pipeline shard needs from a checkpoint, and
+/// it is the same function `build_llama_model` uses for the full range -- so
+/// a shard that loads layers 26..52 locally gets byte-identical layers to the
+/// ones a single-node load would have built, MoE experts and expert
+/// streaming included. There is deliberately no second code path.
+pub fn load_layers_in(
+    source: &dyn ModelSource,
+    range: std::ops::Range<usize>,
+) -> ModelResult<Vec<TransformerLayer>> {
+    let num_layers = source.config().num_layers;
+    if range.end > num_layers {
+        return Err(ModelError::ConfigError(format!(
+            "layer range {}..{} exceeds the model's {num_layers} layers",
+            range.start, range.end
+        )));
+    }
+    let mut layers = Vec::with_capacity(range.len());
+    for i in range {
+        layers.push(load_transformer_layer(source, i)?);
+    }
+    Ok(layers)
+}
+
+/// Load the token embedding, final norm and output projection.
+///
+/// Three tensors, whatever the model's size -- the coordinator's entire
+/// resident footprint for a pipeline-parallel run.
+pub fn load_head_and_tail(source: &dyn ModelSource) -> ModelResult<HeadAndTail> {
+    let config = source.config();
+    let token_embedding = source.load_tensor("token_embd.weight")?;
+
+    // Final normalization: LayerNorm if a bias exists, else RMSNorm.
+    let norm_weight = apply_gemma_norm_weight_offset(source.load_tensor("output_norm.weight")?)?;
+    let norm = if let Some(bias) = source.try_load_tensor("output_norm.bias")? {
+        NormLayer::Layer(LayerNorm::new(norm_weight, bias, config.norm_eps)?)
+    } else {
+        NormLayer::RMS(RMSNorm::new(norm_weight, config.norm_eps)?)
+    };
+
+    // Output projection, possibly tied to the embedding.
+    let output_bias = source.try_load_tensor("output.bias")?;
+    let output = if config.tie_word_embeddings || source.try_load_tensor("output.weight")?.is_none()
+    {
+        Linear::new(token_embedding.clone(), output_bias)?
+    } else {
+        Linear::new(source.load_tensor("output.weight")?, output_bias)?
+    };
+
+    Ok(HeadAndTail {
+        token_embedding,
+        norm,
+        output,
+    })
 }
 
 /// Load a single transformer layer from any [`ModelSource`].

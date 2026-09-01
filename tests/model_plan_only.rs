@@ -187,3 +187,64 @@ fn a_real_moe_layer_reports_itself_as_moe() {
          guard at all"
     );
 }
+
+/// Loading a model in pieces must produce exactly what loading it whole does.
+///
+/// A shard loads `build_layers(range)`; the coordinator loads
+/// `build_head_and_tail()`. If either diverged from `build_model`, a
+/// distributed run would compute a different model than a single-node run,
+/// and nothing structural would notice. So the pieces are compared against
+/// the whole, byte for byte where the data is reachable.
+#[test]
+fn layers_and_head_tail_loaded_in_pieces_match_the_whole_model() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+
+    let whole = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let loader = ModelLoader::load(&path).unwrap();
+    let n = loader.config().num_layers;
+
+    // Layers, in two halves, as a two-shard pipeline would take them.
+    let mid = n / 2;
+    let mut pieces = loader.build_layers(0..mid).unwrap();
+    pieces.extend(loader.build_layers(mid..n).unwrap());
+    assert_eq!(pieces.len(), whole.layers().len());
+    for (a, b) in pieces.iter().zip(whole.layers()) {
+        assert_eq!(a.layer_idx, b.layer_idx);
+        assert_eq!(
+            a.kind_name(),
+            b.kind_name(),
+            "layer {} differs in kind between piecewise and whole load",
+            a.layer_idx
+        );
+    }
+
+    // Head and tail.
+    let ht = loader.build_head_and_tail().unwrap();
+    assert_eq!(
+        ht.token_embedding.data(),
+        whole.token_embedding().data(),
+        "token embedding differs"
+    );
+    assert_eq!(
+        ht.output.weight.data(),
+        whole.output().weight.data(),
+        "output projection differs"
+    );
+}
+
+/// A range past the end must be an error, not a partial success. A shard
+/// configured for `26..52` of a 40-layer model must not quietly build 14
+/// layers and report success.
+#[test]
+fn a_layer_range_past_the_end_is_refused() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let loader = ModelLoader::load(&path).unwrap();
+    let n = loader.config().num_layers;
+    let err = loader
+        .build_layers(0..n + 1)
+        .expect_err("a range past the last layer must be refused");
+    assert!(
+        err.to_string().contains("exceeds"),
+        "the error must say the range exceeds the model: {err}"
+    );
+}
