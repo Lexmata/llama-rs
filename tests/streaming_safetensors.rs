@@ -45,12 +45,14 @@ fn safetensors_streaming_engages_and_records_misses() {
     let _keep = dir;
 
     let mut loader = SafeTensorsLoader::load(&path).unwrap();
-    loader.set_streaming(StreamingConfig {
-        enabled: true,
-        cache: CacheMode::Lru,
-        budget_bytes: Some(common::safetensors_floor_budget()),
-        ..Default::default()
-    });
+    loader
+        .set_streaming(StreamingConfig {
+            enabled: true,
+            cache: CacheMode::Lru,
+            budget_bytes: Some(common::safetensors_floor_budget()),
+            ..Default::default()
+        })
+        .unwrap();
     // Grab the store before `build_deepseek_model` consumes the loader.
     let store = loader.expert_store().expect("store constructed");
 
@@ -112,12 +114,14 @@ fn qwen3_moe_streaming_engages_and_records_misses() {
     let _keep = dir;
 
     let mut loader = SafeTensorsLoader::load(&path).unwrap();
-    loader.set_streaming(StreamingConfig {
-        enabled: true,
-        cache: CacheMode::Lru,
-        budget_bytes: Some(common::qwen3_moe_floor_budget()),
-        ..Default::default()
-    });
+    loader
+        .set_streaming(StreamingConfig {
+            enabled: true,
+            cache: CacheMode::Lru,
+            budget_bytes: Some(common::qwen3_moe_floor_budget()),
+            ..Default::default()
+        })
+        .unwrap();
     // Grab the store before `build_llama_model` consumes the loader.
     let store = loader.expert_store().expect("store constructed");
 

@@ -198,8 +198,11 @@ mod tests {
             fn load_tensor(&self, name: &str) -> crate::model::ModelResult<crate::tensor::Tensor> {
                 Err(crate::model::ModelError::MissingTensor(name.into()))
             }
-            fn try_load_tensor(&self, _name: &str) -> Option<crate::tensor::Tensor> {
-                None
+            fn try_load_tensor(
+                &self,
+                _name: &str,
+            ) -> crate::model::ModelResult<Option<crate::tensor::Tensor>> {
+                Ok(None)
             }
             // fused path misses (default try_tensor_spec -> None)
             fn try_per_expert_spec(
@@ -274,8 +277,11 @@ mod tests {
             fn load_tensor(&self, name: &str) -> crate::model::ModelResult<crate::tensor::Tensor> {
                 Err(crate::model::ModelError::MissingTensor(name.into()))
             }
-            fn try_load_tensor(&self, _name: &str) -> Option<crate::tensor::Tensor> {
-                None
+            fn try_load_tensor(
+                &self,
+                _name: &str,
+            ) -> crate::model::ModelResult<Option<crate::tensor::Tensor>> {
+                Ok(None)
             }
             fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
                 // Fused tensor encodes 4 experts; caller below asks for 2.

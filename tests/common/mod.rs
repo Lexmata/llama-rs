@@ -1109,7 +1109,7 @@ pub fn greedy_tokens_bytes_safetensors(
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
     if let Some(cfg) = streaming {
-        loader.set_streaming(cfg);
+        loader.set_streaming(cfg).unwrap();
     }
     let model = llama_rs::model::deepseek::build_deepseek_model(&loader).unwrap();
     greedy_tokens_bytes_from_model(&model, prompt, n)
@@ -1131,7 +1131,7 @@ pub fn greedy_tokens_bytes_safetensors_llama(
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
     if let Some(cfg) = streaming {
-        loader.set_streaming(cfg);
+        loader.set_streaming(cfg).unwrap();
     }
     let model = build_llama_model(&loader).unwrap();
     greedy_tokens_bytes_from_model(&model, prompt, n)
@@ -1251,7 +1251,7 @@ pub fn greedy_run_with_store_safetensors_llama(
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
     if let Some(cfg) = streaming {
-        loader.set_streaming(cfg);
+        loader.set_streaming(cfg).unwrap();
     }
     let store: Option<std::sync::Arc<llama_rs::model::streaming::ExpertStore>> =
         loader.expert_store();

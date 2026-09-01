@@ -344,10 +344,12 @@ fn streaming_on_an_fp8_checkpoint_falls_back_instead_of_failing() {
     let _keep = dir;
 
     let mut loader = SafeTensorsLoader::load(&path).unwrap();
-    loader.set_streaming(llama_rs::model::streaming::StreamingConfig {
-        enabled: true,
-        ..Default::default()
-    });
+    loader
+        .set_streaming(llama_rs::model::streaming::StreamingConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .expect("the tiny fixture fits in RAM, so the budget guard must not fire");
 
     match llama_rs::model::deepseek::build_deepseek_model(&loader) {
         Ok(_) => {}
@@ -434,5 +436,47 @@ fn a_rank_one_later_expert_is_an_error_not_a_panic() {
     assert!(
         msg.contains("expected 2D") && msg.contains("experts.1"),
         "error must name the rank problem and the offending expert, got: {msg}"
+    );
+}
+
+/// A damaged FP8 tensor must propagate, not read as "absent".
+///
+/// `try_load_tensor` was `load_tensor(name).ok()`, so every structured
+/// `Fp8Error` collapsed to `None` and callers -- which treat `None` as "the
+/// checkpoint does not have this" -- silently built a DIFFERENT model. The
+/// DSA indexer probe degraded the layer to dense attention, `attn_q_a`
+/// surfaced as a MissingTensor for a tensor the checkpoint plainly had, and
+/// the whole `Fp8Error` taxonomy was unreachable through that path.
+#[test]
+fn a_damaged_fp8_tensor_propagates_rather_than_reading_as_absent() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (mut entries, _) = dense_fp8_entries(9);
+    // Truncate the companion so the tensor is present but undecodable.
+    for e in entries.iter_mut() {
+        if e.0.ends_with("_scale_inv") {
+            e.1 = vec![1, 1];
+            e.3 = vec![0u8; 4];
+        }
+    }
+    write_dense_fp8_dir(dir.path(), fp8_quant_config(), entries);
+    let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+
+    // Absent stays Ok(None) ...
+    assert!(
+        loader
+            .try_load_tensor("blk.0.does_not_exist.weight")
+            .unwrap()
+            .is_none(),
+        "a genuinely absent tensor must still be Ok(None)"
+    );
+
+    // ... but present-and-broken is an Err naming the problem.
+    let Err(err) = loader.try_load_tensor("blk.0.attn_q.weight") else {
+        panic!("a damaged FP8 companion must not be reported as absent");
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("q_proj"),
+        "error must name the offending tensor, got: {msg}"
     );
 }

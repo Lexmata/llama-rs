@@ -95,6 +95,19 @@ impl GpuTensor {
         shape: Vec<usize>,
         dtype: DType,
     ) -> BackendResult<Self> {
+        // `alloc` rejects dtypes the backend has no kernels for; this
+        // constructor stored whatever it was handed, so an FP8 GpuTensor was
+        // constructible and only avoided the byte-size path by not calling
+        // it. Reject the same set here so the two constructors cannot
+        // disagree about what a GpuTensor may contain.
+        if !dtype.is_quantized() && !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(BackendError::UnsupportedDType(dtype));
+        }
+        if matches!(dtype, DType::FP8E4M3) {
+            // Block scales live in a companion tensor the GPU never
+            // receives, so FP8 bytes on-device are undecodable.
+            return Err(BackendError::UnsupportedDType(dtype));
+        }
         let slice = stream
             .clone_htod(data)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;

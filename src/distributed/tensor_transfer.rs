@@ -85,7 +85,18 @@ pub fn u32_to_dtype(val: u32) -> Result<DType, DistributedError> {
         29 => Ok(DType::IQ1M),
         30 => Ok(DType::TQ1_0),
         31 => Ok(DType::TQ2_0),
-        32 => Ok(DType::FP8E4M3),
+        // Decode-only by design. Nothing in this crate produces an FP8
+        // tensor -- the loader always emits BF16 -- and no op can execute
+        // one: GpuTensor rejects it, and the CPU path would surface a
+        // generic UnsupportedDType rather than "the block-scale companion
+        // is missing". Accepting it here would materialise a tensor that
+        // fails later and further away.
+        32 => Err(DistributedError::TensorTransfer(
+            "peer sent an F8_E4M3 tensor; FP8 is dequantized to BF16 at load and \
+             never transferred, because its block-scale companion cannot travel \
+             with it"
+                .to_string(),
+        )),
         other => Err(DistributedError::TensorTransfer(format!(
             "unknown dtype discriminant: {}",
             other
@@ -159,7 +170,8 @@ mod tests {
             DType::IQ1M,
             DType::TQ1_0,
             DType::TQ2_0,
-            DType::FP8E4M3,
+            // FP8 is not round-trippable by design; see
+            // `every_wire_tag_decodes_to_itself`.
         ];
 
         for dt in dtypes {
@@ -190,11 +202,28 @@ mod tests {
 
         for &dt in DType::ALL {
             let tag = dtype_to_u32(dt);
+            highest = highest.max(tag);
+
+            // FP8 is deliberately decode-refusing: nothing in this crate
+            // produces one and no op can execute one, so accepting it would
+            // materialise a tensor that fails later and further away. It
+            // still needs a tag (dtype_to_u32 is exhaustive), so assert the
+            // refusal rather than skipping it -- a silent skip here is how
+            // the carve-out would rot into a genuine missing arm.
+            if dt == DType::FP8E4M3 {
+                let err =
+                    u32_to_dtype(tag).expect_err("FP8 must be refused on the wire, not accepted");
+                assert!(
+                    err.to_string().contains("F8_E4M3"),
+                    "refusal must name the dtype, got: {err}"
+                );
+                continue;
+            }
+
             let decoded = u32_to_dtype(tag).unwrap_or_else(|e| {
                 panic!("{dt:?} encodes to tag {tag} but has no decode arm: {e}")
             });
             assert_eq!(decoded, dt, "tag {tag} decoded to {decoded:?}, not {dt:?}");
-            highest = highest.max(tag);
         }
 
         // Tags are a contiguous block starting at 0, so the count pins that

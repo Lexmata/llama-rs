@@ -108,7 +108,12 @@ pub(crate) fn scale_tensor_name(hf_weight_name: &str) -> String {
 /// "Invalid SafeTensors file", which is a false accusation against a
 /// perfectly well-formed checkpoint that merely uses a different FP8
 /// scheme.
-#[derive(Debug, Clone, PartialEq, Error)]
+// PartialEq is hand-written below rather than derived: `InvalidTileScale`
+// carries an f32, and a derived impl compares it with float equality, so
+// the NaN case -- the single most likely value to land there -- never
+// equals itself and cannot be asserted with assert_eq!, which is precisely
+// the capability this enum's doc promises.
+#[derive(Debug, Clone, Error)]
 pub(crate) enum Fp8Error {
     #[error("FP8 tensor {name} has shape {shape:?}; block-scaled FP8 weights are always 2-D")]
     NotTwoDimensional { name: String, shape: Vec<usize> },
@@ -184,7 +189,7 @@ pub(crate) enum Fp8Error {
     #[error(
         "FP8 tensor {name}: block scale at grid ({block_row}, {block_col}) covering \
          rows {row_start}..{row_end} cols {col_start}..{col_end} is {scale}; \
-         scale_inv must be finite and non-negative"
+         scale_inv must be finite, non-negative, and at most 1e30"
     )]
     InvalidTileScale {
         name: String,
@@ -196,6 +201,54 @@ pub(crate) enum Fp8Error {
         col_end: usize,
         scale: f32,
     },
+}
+
+impl PartialEq for Fp8Error {
+    /// Bit equality on the one float field, so `InvalidTileScale` carrying
+    /// NaN compares equal to itself and `assert_eq!` works on every
+    /// variant. Every other field compares structurally.
+    fn eq(&self, other: &Self) -> bool {
+        use Fp8Error::*;
+        match (self, other) {
+            (
+                InvalidTileScale {
+                    name: a_name,
+                    block_row: a_br,
+                    block_col: a_bc,
+                    row_start: a_rs,
+                    row_end: a_re,
+                    col_start: a_cs,
+                    col_end: a_ce,
+                    scale: a_scale,
+                },
+                InvalidTileScale {
+                    name: b_name,
+                    block_row: b_br,
+                    block_col: b_bc,
+                    row_start: b_rs,
+                    row_end: b_re,
+                    col_start: b_cs,
+                    col_end: b_ce,
+                    scale: b_scale,
+                },
+            ) => {
+                a_name == b_name
+                    && a_br == b_br
+                    && a_bc == b_bc
+                    && a_rs == b_rs
+                    && a_re == b_re
+                    && a_cs == b_cs
+                    && a_ce == b_ce
+                    && a_scale.to_bits() == b_scale.to_bits()
+            }
+            // No other variant carries a float, so rendering is a faithful
+            // structural comparison and avoids restating every field.
+            (a, b) => {
+                std::mem::discriminant(a) == std::mem::discriminant(b)
+                    && a.to_string() == b.to_string()
+            }
+        }
+    }
 }
 
 /// Pure tile geometry for one block-scaled weight — no bytes, no files.
@@ -377,7 +430,15 @@ pub(crate) fn decode_and_validate_scales(
     let mut scales = Vec::with_capacity(n_blocks);
     for (idx, chunk) in scale_bytes.chunks_exact(4).enumerate() {
         let scale = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if !scale.is_finite() || scale < 0.0 {
+        // `scale < 0.0` is false for -0.0, contradicting the documented
+        // "finite and non-negative"; use the sign bit. The upper bound
+        // matters because the up-front validation exists so the dequant
+        // loop can stay branch-free: without it, FP8_E4M3_LUT[byte] * scale
+        // still overflows to Inf for scale > f32::MAX/448 ~= 7.6e35, and the
+        // Inf lands in the weights anyway. Real scales are amax/448, so this
+        // ceiling is orders of magnitude above anything legitimate.
+        const MAX_TILE_SCALE: f32 = 1e30;
+        if !scale.is_finite() || scale.is_sign_negative() || scale > MAX_TILE_SCALE {
             let block_row = idx / grid.grid_cols;
             let block_col = idx % grid.grid_cols;
             let (row_span, col_span) = grid.tile_span(block_row, block_col);
@@ -451,6 +512,14 @@ pub(crate) fn dequantize_rows<F: FnMut(&[f32])>(
 
     let cols = grid.cols;
     let mut row = vec![0f32; cols];
+    // 0x7F/0xFF are the E4M3FN NaN code points. A checkpoint should not
+    // contain them, but a flipped bit or a truncated download produces
+    // them, and they decode straight into the weights: the first symptom is
+    // all-NaN logits with no indication of where they came from. Testing
+    // every element would cost a branch in the hot loop, so OR the raw
+    // bytes per row -- grid.rows checks instead of rows*cols -- and report
+    // once for the whole tensor.
+    let mut nan_rows = 0usize;
     for r in 0..grid.rows {
         let base = grid.row_base(r);
         let w_row = &weight[r * cols..(r + 1) * cols];
@@ -461,7 +530,19 @@ pub(crate) fn dequantize_rows<F: FnMut(&[f32])>(
                 *dst = FP8_E4M3_LUT[byte as usize] * scale;
             }
         }
+        if w_row.iter().any(|&b| b & 0x7F == 0x7F) {
+            nan_rows += 1;
+        }
         emit(&row);
+    }
+    if nan_rows > 0 {
+        // eprintln, not tracing: this crate installs no subscriber.
+        eprintln!(
+            "warning: FP8 tensor {name} decoded NaN weights in {nan_rows} of {} rows \
+             (E4M3FN 0x7F/0xFF byte values). The checkpoint is damaged; inference \
+             will produce NaN logits.",
+            grid.rows
+        );
     }
     Ok(())
 }
@@ -1074,5 +1155,43 @@ mod tests {
             scale_tensor_name("model.layers.0.self_attn.q_a_proj.weight"),
             "model.layers.0.self_attn.q_a_proj.weight_scale_inv"
         );
+    }
+
+    /// The derived PartialEq compared `scale` with float equality, so an
+    /// `InvalidTileScale` carrying NaN -- the likeliest value to end up
+    /// there -- did not equal itself, and the enum's promise that "tests
+    /// can assert on variant fields" was false for the one variant with a
+    /// field worth asserting on.
+    #[test]
+    fn invalid_tile_scale_equals_itself_even_for_nan() {
+        let mk = |scale: f32| Fp8Error::InvalidTileScale {
+            name: "w".to_string(),
+            block_row: 1,
+            block_col: 2,
+            row_start: 0,
+            row_end: 4,
+            col_start: 4,
+            col_end: 8,
+            scale,
+        };
+        assert_eq!(mk(f32::NAN), mk(f32::NAN));
+        assert_eq!(mk(1.5), mk(1.5));
+        assert_ne!(mk(1.5), mk(f32::NAN));
+        // -0.0 and 0.0 are distinct bit patterns and must not compare equal,
+        // since the validator now treats the sign bit as meaningful.
+        assert_ne!(mk(0.0), mk(-0.0));
+    }
+
+    /// A scale large enough to overflow the product must be refused
+    /// up front, not silently produce Inf weights: the dequant loop is
+    /// deliberately branch-free and cannot notice.
+    #[test]
+    fn an_overflowing_tile_scale_is_refused() {
+        let grid = BlockScaleGrid::new("w", 2, 2, [2, 2]).unwrap();
+        assert!(decode_and_validate_scales("w", &f32_le(&[1e35]), grid).is_err());
+        // -0.0 is negative by sign bit even though `-0.0 < 0.0` is false.
+        assert!(decode_and_validate_scales("w", &f32_le(&[-0.0]), grid).is_err());
+        // A legitimate amax/448 scale is unaffected.
+        assert!(decode_and_validate_scales("w", &f32_le(&[2.09e-4]), grid).is_ok());
     }
 }

@@ -406,6 +406,26 @@ impl ShardedSafeTensors {
             .any(|shard| shard.tensors.values().any(|info| info.dtype == dtype))
     }
 
+    /// Total bytes of every tensor stored as `dtype`, across all shards.
+    ///
+    /// Used to size the eager FP8 fallback before taking it: the fallback
+    /// materialises these tensors as BF16, and on a real FP8 checkpoint
+    /// that is hundreds of gigabytes.
+    pub fn bytes_with_dtype(&self, dtype: SafeTensorsDtype) -> u64 {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.tensors.values())
+            .filter(|info| info.dtype == dtype)
+            .map(|info| {
+                info.shape
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+                    .and_then(|n| n.checked_mul(dtype.element_size() as u64))
+                    .unwrap_or(u64::MAX)
+            })
+            .fold(0u64, |acc, n| acc.saturating_add(n))
+    }
+
     pub fn shard_of(&self, name: &str) -> Option<usize> {
         self.tensor_to_shard.get(name).copied()
     }
