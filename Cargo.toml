@@ -28,6 +28,10 @@ name = "llama-rs-server"
 path = "src/bin/server.rs"
 required-features = ["cli", "server"]
 
+[[example]]
+name = "cluster_concurrency"
+required-features = ["distributed"]
+
 [[test]]
 name = "server_bin"
 path = "tests/server_bin.rs"
