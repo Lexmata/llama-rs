@@ -26,15 +26,31 @@ pub struct ShardConnection {
 pub struct PipelineExecutor {
     /// Ordered shard connections (first shard processes earliest layers)
     shards: Vec<ShardConnection>,
+    /// Per-ROW forward budget. A request carrying T rows gets T times this:
+    /// a prefill on a streamed MoE stage is T single-token forwards of expert
+    /// I/O -- a 60-token prompt on GLM-5.2 is minutes on one stage -- and a
+    /// fixed single-token timeout cancelled it mid-flight.
+    row_timeout: std::time::Duration,
+}
+
+/// The client-side bound for a forward request of `rows` rows.
+pub fn forward_timeout(row_timeout: std::time::Duration, rows: usize) -> std::time::Duration {
+    row_timeout.saturating_mul(rows.max(1) as u32)
 }
 
 impl PipelineExecutor {
     /// Create a new pipeline executor from a list of connected shards.
-    pub fn new(shards: Vec<ShardConnection>) -> DistributedResult<Self> {
+    pub fn new(
+        shards: Vec<ShardConnection>,
+        row_timeout: std::time::Duration,
+    ) -> DistributedResult<Self> {
         if shards.is_empty() {
             return Err(DistributedError::NoShards);
         }
-        Ok(Self { shards })
+        Ok(Self {
+            shards,
+            row_timeout,
+        })
     }
 
     /// Number of shards in the pipeline.
@@ -79,10 +95,20 @@ impl PipelineExecutor {
                     .collect(),
             };
 
-            let response = shard
-                .client
-                .forward(request)
+            // Bound the call here, scaled by rows, rather than on the channel:
+            // a channel-level timeout is one number for every request and
+            // cannot know how many rows this one carries.
+            let budget = forward_timeout(self.row_timeout, rows);
+            let mut request = tonic::Request::new(request);
+            request.set_timeout(budget);
+            let response = tokio::time::timeout(budget, shard.client.forward(request))
                 .await
+                .map_err(|_| {
+                    DistributedError::Shard(format!(
+                        "forward on shard '{}' (layers {}..{}) exceeded {:?} for {rows} row(s)",
+                        shard.name, shard.layer_start, shard.layer_end, budget
+                    ))
+                })?
                 .map_err(|e| {
                     DistributedError::Shard(format!(
                         "forward failed on shard '{}' (layers {}..{}): {}",
@@ -140,5 +166,24 @@ impl PipelineExecutor {
                 })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::forward_timeout;
+    use std::time::Duration;
+
+    /// A prefill is T single-token forwards of expert I/O; its bound scales.
+    #[test]
+    fn the_forward_bound_scales_with_rows() {
+        let base = Duration::from_secs(120);
+        assert_eq!(
+            forward_timeout(base, 0),
+            base,
+            "zero rows is treated as one"
+        );
+        assert_eq!(forward_timeout(base, 1), base);
+        assert_eq!(forward_timeout(base, 60), Duration::from_secs(7200));
     }
 }

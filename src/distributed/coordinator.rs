@@ -75,7 +75,7 @@ impl Coordinator {
         }
 
         // Build the pipeline
-        let pipeline = PipelineExecutor::new(shard_connections)?;
+        let pipeline = PipelineExecutor::new(shard_connections, self.config.request_timeout())?;
 
         // Coordinator-local components from the loader itself, so a LayerNorm
         // final norm keeps its bias and mean-centering instead of being
@@ -247,7 +247,7 @@ impl Coordinator {
                 });
         let shard_connections = futures::future::try_join_all(futures).await?;
 
-        let pipeline = PipelineExecutor::new(shard_connections)?;
+        let pipeline = PipelineExecutor::new(shard_connections, self.config.request_timeout())?;
         let head = loader.build_head_and_tail()?;
 
         Ok(DistributedModel::new(
@@ -356,8 +356,9 @@ impl Coordinator {
                         shard_spec.address, e
                     ))
                 })?
-                .connect_timeout(self.config.connect_timeout())
-                .timeout(self.config.request_timeout());
+                .connect_timeout(self.config.connect_timeout());
+        // No channel-level request timeout: forwards are bounded per call,
+        // scaled by the rows they carry (see `PipelineExecutor::forward`).
 
         let channel = endpoint.connect().await.map_err(|e| {
             DistributedError::Shard(format!(
