@@ -134,16 +134,19 @@ impl WeightSource {
     /// large request. On any I/O error it falls back to the mmap copy, so the
     /// result is identical either way -- only the speed differs.
     pub fn read_owned(&self, spec: &TensorSpec) -> Result<Vec<u8>, String> {
-        let mut buf = vec![0u8; spec.len];
+        // Bounds first, through the mmap view, BEFORE allocating: a corrupt
+        // spec length must come back as the named error `bytes` produces,
+        // not as an aborting multi-exabyte allocation.
+        let view = self.bytes(spec)?;
+        let mut buf = vec![0u8; view.len()];
         let read = match self {
             Self::Gguf(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
             Self::SafeTensors(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
         };
         match read {
             Some(Ok(())) => Ok(buf),
-            // Out of range is a hard error either way; let `bytes` name it.
-            None => self.bytes(spec).map(|b| b.to_vec()),
-            Some(Err(_)) => self.bytes(spec).map(|b| b.to_vec()),
+            // A failed or unavailable positional read falls back to the view.
+            None | Some(Err(_)) => Ok(view.to_vec()),
         }
     }
 }
