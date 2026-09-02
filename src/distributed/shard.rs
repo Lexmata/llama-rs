@@ -27,6 +27,14 @@ use super::proto::{
 use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
 
 /// Internal state of a shard server, protected by a mutex for concurrent access.
+/// The dense KV cache for the configured geometry.
+fn dense_cache(state: &ShardState) -> Result<KVCache, Status> {
+    let (layers, kv_heads, max_seq, head_dim) = state
+        .kv_geometry
+        .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
+    Ok(KVCache::new(layers, kv_heads, max_seq, head_dim))
+}
+
 /// The layers a shard holds. Two shapes, because `DeepSeekLayer` (MLA, and
 /// with it every model this work is for) is a different type from
 /// `TransformerLayer` with a different cache and a different forward.
@@ -73,6 +81,13 @@ struct ShardState {
     mla_cache: Option<crate::model::deepseek::MlaKvCache>,
     /// DSA top-k in force; `None` = dense attention on every layer
     dsa_top_k: Option<usize>,
+    /// A `LoadLocal` is in flight. A second load on the same node would run
+    /// concurrently -- `spawn_blocking` cannot be cancelled -- and double the
+    /// peak memory; it is refused instead.
+    loading: bool,
+    /// Dense KV geometry from `Configure`, so the cache can be allocated when
+    /// (and only if) dense layers are actually loaded.
+    kv_geometry: Option<(usize, usize, usize, usize)>,
     /// Computation backend (CPU or GPU)
     backend: Arc<dyn Backend>,
     /// Layer range this shard is responsible for
@@ -165,6 +180,8 @@ impl ShardServer {
                 layers: ShardLayers::Dense(Vec::new()),
                 mla_cache: None,
                 dsa_top_k: None,
+                loading: false,
+                kv_geometry: None,
                 kv_cache: None,
                 backend,
                 layer_range: 0..0,
@@ -349,6 +366,12 @@ impl ShardService for ShardServer {
         };
 
         // Initialize KV cache for assigned layers
+        if req.layer_end <= req.layer_start {
+            return Err(Status::invalid_argument(format!(
+                "layer range {}..{} is empty or inverted",
+                req.layer_start, req.layer_end
+            )));
+        }
         let layer_count = (req.layer_end - req.layer_start) as usize;
         let max_seq = req.max_seq_len as usize;
 
@@ -358,13 +381,16 @@ impl ShardService for ShardServer {
         state.layers = ShardLayers::Dense(Vec::new());
         state.mla_cache = None;
         state.dsa_top_k = None;
-
-        let kv_cache = KVCache::new(
+        state.kv_cache = None;
+        // Remember the geometry; allocate when dense layers arrive. Allocating
+        // here sized a multi-GiB cache before the layer kind was known, and an
+        // MLA load never used it.
+        state.kv_geometry = Some((
             layer_count,
             req.num_kv_heads as usize,
             max_seq,
             req.head_dim as usize,
-        );
+        ));
 
         // Select backend: GPU if both the shard and the coordinator request it
         let backend: Arc<dyn Backend> = if self.use_gpu && req.use_gpu {
@@ -380,7 +406,6 @@ impl ShardService for ShardServer {
         let backend_name = backend.name().to_string();
 
         state.model_config = Some(model_config);
-        state.kv_cache = Some(kv_cache);
         state.backend = backend;
         state.layer_range = (req.layer_start as usize)..(req.layer_end as usize);
         state.configured = true;
@@ -425,8 +450,7 @@ impl ShardService for ShardServer {
         // each layer twice against a KV cache sized for one pass: silently
         // doubled computation and wrong output, with `layers_loaded`
         // reporting a plausible number.
-        state.layers = ShardLayers::Dense(Vec::new());
-        state.mla_cache = None;
+        let mut built: Vec<TransformerLayer> = Vec::new();
 
         while let Some(layer_data) = stream
             .message()
@@ -465,11 +489,7 @@ impl ShardService for ShardServer {
                 .model_config
                 .as_ref()
                 .ok_or_else(|| Status::internal("model config not available"))?;
-            let layer = build_layer_from_tensors(layer_idx, &tensors, config)?;
-            match &mut state.layers {
-                ShardLayers::Dense(v) => v.push(layer),
-                ShardLayers::Mla(_) => unreachable!("reset to Dense above"),
-            }
+            built.push(build_layer_from_tensors(layer_idx, &tensors, config)?);
             layers_loaded += 1;
 
             tracing::debug!(
@@ -480,10 +500,13 @@ impl ShardService for ShardServer {
             );
         }
 
-        // Sort layers by index for correct execution order
-        if let ShardLayers::Dense(v) = &mut state.layers {
-            v.sort_by_key(|l| l.layer_idx);
-        }
+        // Install atomically: a failure above leaves the previous layers in
+        // place rather than a half-loaded set. Sort for execution order.
+        built.sort_by_key(|l| l.layer_idx);
+        state.layers = ShardLayers::Dense(built);
+        state.mla_cache = None;
+        state.dsa_top_k = None;
+        state.kv_cache = Some(dense_cache(&state)?);
 
         tracing::info!(
             "Shard '{}': loaded {} layers ({}..{})",
@@ -510,18 +533,40 @@ impl ShardService for ShardServer {
         // 26-layer MoE range is minutes of I/O, and holding the state mutex
         // across it would stall health checks for the whole duration.
         let (expected, range) = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
             if !state.configured {
                 return Err(Status::failed_precondition(
                     "shard must be configured before loading layers",
                 ));
             }
+            if state.loading {
+                return Err(Status::unavailable(
+                    "a load is already in progress on this shard; a second one would run \
+                     concurrently and double peak memory",
+                ));
+            }
+            state.loading = true;
             let cfg = state
                 .model_config
                 .clone()
                 .ok_or_else(|| Status::internal("model config not available"))?;
             (cfg, state.layer_range.clone())
         };
+        // Clear the in-progress flag on every exit path.
+        struct Done(Arc<Mutex<ShardState>>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                if let Ok(mut s) = self.0.try_lock() {
+                    s.loading = false;
+                } else if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    let m = Arc::clone(&self.0);
+                    h.spawn(async move {
+                        m.lock().await.loading = false;
+                    });
+                }
+            }
+        }
+        let _done = Done(Arc::clone(&self.state));
 
         let path = std::path::PathBuf::from(&req.model_path);
         // The LRU expert cache requires a budget; the loader rejects `None`.
@@ -533,11 +578,51 @@ impl ShardService for ShardServer {
                  no default size",
             ));
         }
-        let streaming = req.streaming.then(|| StreamingConfig {
-            enabled: true,
-            budget_bytes: Some(req.streaming_budget_bytes),
-            ..StreamingConfig::default()
-        });
+        let streaming = if req.streaming {
+            use crate::model::streaming::{CacheMode, PrefetchMode, RequantMode};
+            let defaults = StreamingConfig::default();
+            Some(StreamingConfig {
+                enabled: true,
+                budget_bytes: Some(req.streaming_budget_bytes),
+                io_threads: if req.streaming_io_threads > 0 {
+                    req.streaming_io_threads as usize
+                } else {
+                    defaults.io_threads
+                },
+                cache: match req.streaming_cache.as_str() {
+                    "view" => CacheMode::ViewOnly,
+                    _ => CacheMode::Lru,
+                },
+                requant: match req.streaming_requant.as_str() {
+                    "q8_0" => Some(RequantMode::Q8_0),
+                    "" => None,
+                    other => {
+                        return Err(Status::invalid_argument(format!(
+                            "unknown streaming_requant {other:?}"
+                        )));
+                    }
+                },
+                prefetch: match req.streaming_prefetch.as_str() {
+                    "deferred" => PrefetchMode::Deferred,
+                    "lookahead" => PrefetchMode::Lookahead,
+                    _ => PrefetchMode::Off,
+                },
+                pin_budget: (req.streaming_pin_budget > 0).then_some(req.streaming_pin_budget),
+                repin: req.streaming_repin as usize,
+                vram_budget: (req.streaming_vram_budget > 0).then_some(req.streaming_vram_budget),
+                // Per-node heat file, beside the shard's own checkpoint copy.
+                usage_file: Some(
+                    std::path::PathBuf::from(&req.model_path).with_extension("llrs-usage"),
+                ),
+            })
+        } else {
+            None
+        };
+        let (expected_arch, expected_vocab) = (
+            req.expected_architecture.clone(),
+            req.expected_vocab_size as usize,
+        );
+        let range_for_task = range.clone();
         let name = self.name.clone();
         let (dsa_enabled, dsa_top_k) = (req.dsa_enabled, req.dsa_top_k);
 
@@ -551,6 +636,20 @@ impl ShardService for ShardServer {
             // spliced together. Check the dimensions that would make that
             // splice silent rather than a shape error.
             let actual = loader.config();
+            if !expected_arch.is_empty() && loader.architecture().as_str() != expected_arch {
+                return Err(Status::invalid_argument(format!(
+                    "{} is a {} model but the coordinator planned a {expected_arch} model",
+                    path.display(),
+                    loader.architecture().as_str()
+                )));
+            }
+            if expected_vocab > 0 && actual.vocab_size != expected_vocab {
+                return Err(Status::invalid_argument(format!(
+                    "{}: vocab_size {} differs from the coordinator's {expected_vocab}",
+                    path.display(),
+                    actual.vocab_size
+                )));
+            }
             let mismatches: Vec<String> = [
                 ("num_layers", actual.num_layers, expected.num_layers),
                 ("hidden_size", actual.hidden_size, expected.hidden_size),
@@ -575,8 +674,8 @@ impl ShardService for ShardServer {
             }
             tracing::info!(
                 "Shard '{name}': loading layers {}..{} from {}",
-                range.start,
-                range.end,
+                range_for_task.start,
+                range_for_task.end,
                 path.display()
             );
 
@@ -589,11 +688,11 @@ impl ShardService for ShardServer {
             full_config.max_seq_len = expected.max_seq_len;
 
             if loader.architecture().uses_mla() {
-                let layers =
-                    crate::model::deepseek::load_deepseek_layers_in(&loader, range.clone())
-                        .map_err(|e| {
-                            Status::internal(format!("failed to build MLA layers: {e}"))
-                        })?;
+                let layers = crate::model::deepseek::load_deepseek_layers_in(
+                    &loader,
+                    range_for_task.clone(),
+                )
+                .map_err(|e| Status::internal(format!("failed to build MLA layers: {e}")))?;
                 if let Some(store) = loader.expert_store() {
                     store
                         .validate_budget(full_config.num_experts_per_token)
@@ -601,7 +700,7 @@ impl ShardService for ShardServer {
                 }
                 let cache = crate::model::deepseek::mla_cache_for_layers(
                     &layers,
-                    range.start,
+                    range_for_task.start,
                     &full_config,
                 );
                 // Mirrors the CLI: `--dsa off` forces dense attention on every
@@ -621,7 +720,7 @@ impl ShardService for ShardServer {
                 })
             } else {
                 let layers = loader
-                    .build_layers(range.clone())
+                    .build_layers(range_for_task.clone())
                     .map_err(|e| Status::internal(format!("failed to build layers: {e}")))?;
                 // The loader builds whatever the checkpoint has; refuse what
                 // this forward cannot run faithfully. Narrower than the wire
@@ -640,13 +739,24 @@ impl ShardService for ShardServer {
         .map_err(|e| Status::internal(format!("load task failed: {e}")))??;
 
         let mut state = self.state.lock().await;
+        // The load ran without the lock. If a Configure landed meanwhile, the
+        // layers just built belong to an assignment this shard no longer has.
+        if state.layer_range != range || !state.configured {
+            return Err(Status::aborted(format!(
+                "shard was re-configured during the load (now {}..{}, loaded {}..{}); \
+                 discarding the loaded layers",
+                state.layer_range.start, state.layer_range.end, range.start, range.end
+            )));
+        }
         // Replace, never append -- see `load_layers` for why.
         let n = match loaded {
             Loaded::Dense { layers, config } => {
                 let n = layers.len() as u32;
                 state.layers = ShardLayers::Dense(layers);
                 state.mla_cache = None;
+                state.dsa_top_k = None;
                 state.model_config = Some(config);
+                state.kv_cache = Some(dense_cache(&state)?);
                 n
             }
             Loaded::Mla {

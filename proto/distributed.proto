@@ -87,6 +87,22 @@ message LoadLocalRequest {
     // all and with what top-k (0 = the model's own).
     bool dsa_enabled = 4;
     uint32 dsa_top_k = 5;
+    // The rest of the streaming configuration, so the CLI's knobs reach the
+    // shard instead of being replaced by defaults there. `streaming_requant`
+    // in particular changes numerics; dropping it made a distributed run
+    // compute a different model than the flags described.
+    uint32 streaming_io_threads = 6;
+    string streaming_cache = 7;      // "lru" | "view"
+    string streaming_requant = 8;    // "" | "q8_0"
+    string streaming_prefetch = 9;   // "off" | "deferred" | "lookahead"
+    uint64 streaming_pin_budget = 10;
+    uint32 streaming_repin = 11;
+    uint64 streaming_vram_budget = 12;
+    // Identity of the model the coordinator planned from, beyond the head
+    // geometry Configure carries. Two checkpoints can share every dimension
+    // Configure names and still be different models.
+    string expected_architecture = 13;
+    uint32 expected_vocab_size = 14;
 }
 
 message LoadResponse {

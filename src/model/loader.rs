@@ -3928,10 +3928,9 @@ impl ModelPlan {
 }
 
 /// Extract `N` from an internal tensor name like `blk.12.attn_q.weight`.
+/// Delegates to the diagnostics parser so there is one `blk.N` grammar.
 fn layer_index_of(name: &str) -> Option<usize> {
-    name.strip_prefix("blk.")?
-        .split_once('.')
-        .and_then(|(n, _)| n.parse().ok())
+    crate::diagnostics::compare::layer_index_from_name(name).map(|n| n as usize)
 }
 
 #[cfg(test)]

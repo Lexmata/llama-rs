@@ -61,6 +61,18 @@ pub use tensor_parallel_distributed::{
     DistributedTP, ParallelismMode, TPGroup, TPGroupMember, compute_tp_groups,
 };
 
+/// The current tokio runtime handle, only if it is the multi-thread flavor.
+///
+/// `Handle::try_current()` also succeeds inside a `current_thread` runtime,
+/// where `block_in_place` -- which the coordinator and `DistributedModel`
+/// use to bridge into async from sync `Model::forward` -- panics. Every
+/// bridge point checks THIS, so the predicate exists once.
+pub fn multi_thread_runtime() -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
 /// Errors that can occur during distributed inference.
 #[derive(thiserror::Error, Debug)]
 pub enum DistributedError {

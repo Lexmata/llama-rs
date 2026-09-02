@@ -831,6 +831,16 @@ fn main() {
             config.seed = seed.or(config.seed);
             config.use_gpu = gpu || config.use_gpu;
             config.tokenizer_path = tokenizer;
+            // The default streaming budget is half of THIS node's RAM, which
+            // says nothing about the shards. With a cluster the operator must
+            // name the per-shard budget.
+            if distributed.is_some() && streaming && streaming_budget.is_none() {
+                eprintln!(
+                    "Error: --streaming with --distributed requires --streaming-budget; the \
+                     default is derived from this node's RAM, not the shards'"
+                );
+                std::process::exit(1);
+            }
             config.distributed_cluster = distributed;
             config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
@@ -1221,10 +1231,10 @@ fn run_inference(
     // forward, which needs a multi-thread runtime worker underneath it. Enter
     // one here and re-enter this function inside it; the second pass finds a
     // runtime and proceeds normally.
-    let on_multi_thread_runtime = tokio::runtime::Handle::try_current()
-        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-        .unwrap_or(false);
-    if config.distributed_cluster.is_some() && !on_multi_thread_runtime {
+    #[cfg(feature = "distributed")]
+    if config.distributed_cluster.is_some()
+        && llama_rs::distributed::multi_thread_runtime().is_none()
+    {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -1235,6 +1245,10 @@ fn run_inference(
                 run_inference(&owned_path, owned_prompt.as_deref(), config)
             })
         });
+    }
+    #[cfg(not(feature = "distributed"))]
+    if config.distributed_cluster.is_some() {
+        return Err("--distributed requires a build with --features distributed".into());
     }
 
     if let Ok(gguf) = GgufFile::open(model_path)

@@ -15,7 +15,11 @@ use super::tensor_parallel_distributed::ParallelismMode;
 /// Configuration for a distributed inference cluster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterConfig {
-    /// Path to the GGUF model file (on the coordinator node)
+    /// Path to the GGUF checkpoint AS THE SHARDS SEE IT. With `local_load`
+    /// every shard opens this path on its own disk. The coordinator uses the
+    /// CLI's model argument for its own copy; when this is empty it falls
+    /// back to that argument (same path on every node).
+    #[serde(default)]
     pub model_path: String,
 
     /// Ordered list of shard nodes
@@ -78,6 +82,18 @@ pub struct ClusterConfig {
     /// Override the DSA top-k (0 = the model's own).
     #[serde(default)]
     pub dsa_top_k: u32,
+
+    /// Ceiling on a single shard's `LoadLocal`, in seconds (default one hour;
+    /// 0 = no bound). Loads are minutes of I/O and must not ride the 30 s
+    /// request timeout, but a shard stuck on a dead disk must not hang setup
+    /// forever either.
+    #[serde(default = "default_load_timeout")]
+    pub load_timeout_secs: u64,
+
+    /// Full streaming configuration when driven from the CLI; TOML users get
+    /// the loader defaults beyond `streaming`/`streaming_budget_bytes`.
+    #[serde(skip)]
+    pub streaming_config: Option<crate::model::streaming::StreamingConfig>,
 }
 
 fn default_connect_timeout() -> u64 {
@@ -86,6 +102,10 @@ fn default_connect_timeout() -> u64 {
 
 fn default_request_timeout() -> u64 {
     30
+}
+
+fn default_load_timeout() -> u64 {
+    3600
 }
 
 fn default_true() -> bool {
@@ -138,6 +158,8 @@ impl Default for ClusterConfig {
             streaming_budget_bytes: 0,
             dsa_enabled: true,
             dsa_top_k: 0,
+            load_timeout_secs: default_load_timeout(),
+            streaming_config: None,
         }
     }
 }
@@ -159,6 +181,11 @@ impl ClusterConfig {
     }
 
     /// Request timeout as a Duration.
+    /// `None` when unbounded.
+    pub fn load_timeout(&self) -> Option<std::time::Duration> {
+        (self.load_timeout_secs > 0).then(|| std::time::Duration::from_secs(self.load_timeout_secs))
+    }
+
     pub fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.request_timeout_secs)
     }
@@ -251,6 +278,13 @@ impl ClusterConfig {
             // ranges to already be sorted rather than sorting a copy for the
             // check and returning the original -- that combination validated
             // coverage while enshrining the wrong execution order.
+            if let Some(r) = ranges.iter().find(|r| r.is_empty()) {
+                return Err(DistributedError::Config(format!(
+                    "manual layer assignment {}..{} is empty; a stage with no layers is a \
+                     network hop that computes nothing",
+                    r.start, r.end
+                )));
+            }
             for w in ranges.windows(2) {
                 if w[1].start < w[0].start {
                     return Err(DistributedError::Config(format!(
@@ -344,6 +378,20 @@ mod tests {
             msg.contains("tile") || msg.contains("cover"),
             "the error must say the assignments do not cover the model: {msg}"
         );
+    }
+
+    /// An empty range sums and tiles correctly and must still be refused.
+    #[test]
+    fn an_empty_manual_range_is_refused() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("a", 0, 0), manual("b", 0, 32)],
+            ..Default::default()
+        };
+        let err = config
+            .compute_layer_assignments(32)
+            .expect_err("0..0 must be refused");
+        assert!(err.to_string().contains("empty"), "{err}");
     }
 
     /// A gap between ranges is the same failure with the opposite sign.

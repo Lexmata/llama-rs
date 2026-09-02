@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use crate::model::layers::{Attention, Linear, NormLayer, RMSNorm};
+use crate::model::layers::{Attention, Linear, NormLayer};
 use crate::model::{
     LlamaModel, Model, ModelError, ModelLoader, ModelPlan, RopeType, build_llama_model,
 };
@@ -51,38 +51,9 @@ impl Coordinator {
         let num_layers = model_config.num_layers;
         let architecture = model.architecture();
 
-        // Same partitioning rule as `setup_local`: pinned configs are checked
-        // by `compute_layer_assignments`, unpinned ones split by bytes so a
-        // dense prefix does not leave one node idle.
-        let any_pinned = self.config.shards.iter().any(|s| s.layer_range().is_some());
-        let assignments = if any_pinned {
-            self.config.compute_layer_assignments(num_layers)?
-        } else {
-            loader.plan().partition(self.config.shards.len())
-        };
-        if assignments.len() != self.config.shards.len() {
-            return Err(DistributedError::Config(format!(
-                "{} shards configured but the model partitions into {} stages",
-                self.config.shards.len(),
-                assignments.len()
-            )));
-        }
-        // See `setup_local`: the coordinator's context guard must use the
-        // configured length the shards sized their caches to.
-        if self.config.max_seq_len > 0 {
-            model_config.max_seq_len = self.config.max_seq_len;
-        }
-
-        tracing::info!("Layer assignments:");
-        for (i, range) in assignments.iter().enumerate() {
-            tracing::info!(
-                "  {} -> layers {}..{}",
-                self.config.shards[i].name,
-                range.start,
-                range.end
-            );
-        }
-
+        let plan = loader.plan();
+        let (assignments, model_config_settled, _) = self.plan_assignments(&plan)?;
+        model_config = model_config_settled;
         // Connect to all shards and configure them
         let mut shard_connections = Vec::new();
 
@@ -106,19 +77,14 @@ impl Coordinator {
         // Build the pipeline
         let pipeline = PipelineExecutor::new(shard_connections)?;
 
-        // Extract coordinator-local components (embedding, norm, output)
-        let token_embedding = model.token_embedding().clone();
-        let norm = NormLayer::RMS(
-            RMSNorm::new(model.norm().weight().clone(), model.norm().eps())
-                .map_err(DistributedError::Model)?,
-        );
-        let output = Linear::new(model.output().weight.clone(), model.output().bias.clone())
-            .map_err(DistributedError::Model)?;
-
+        // Coordinator-local components from the loader itself, so a LayerNorm
+        // final norm keeps its bias and mean-centering instead of being
+        // flattened to an RMSNorm via `.weight()`.
+        let head = loader.build_head_and_tail()?;
         let distributed_model = DistributedModel::new(
-            token_embedding,
-            norm,
-            output,
+            head.token_embedding,
+            head.norm,
+            head.output,
             pipeline,
             model_config,
             architecture,
@@ -126,6 +92,64 @@ impl Coordinator {
 
         tracing::info!("Distributed cluster setup complete");
         Ok(distributed_model)
+    }
+
+    /// Validate the cluster, partition the model, and settle the config the
+    /// coordinator will keep. Shared by both setup paths so they cannot
+    /// drift -- they had already drifted in their error text.
+    fn plan_assignments(
+        &self,
+        plan: &ModelPlan,
+    ) -> DistributedResult<(Vec<Range<usize>>, crate::model::ModelConfig, usize)> {
+        self.config.validate()?;
+        if self.config.auto_shard {
+            return Err(DistributedError::Config(
+                "auto_shard = true is not honoured by this coordinator (layers are assigned \
+                 by bytes, or by explicit ranges); remove it rather than rely on it"
+                    .into(),
+            ));
+        }
+        if self.config.parallelism != super::ParallelismMode::default() {
+            return Err(DistributedError::Config(format!(
+                "parallelism = {:?} is not honoured by this coordinator; only pipeline \
+                 parallelism is implemented",
+                self.config.parallelism
+            )));
+        }
+        refuse_unsupported_for_local_load(plan)?;
+
+        let num_layers = plan.config.num_layers;
+        let native = plan.config.max_seq_len;
+        // A configured length only ever shrinks the context: the shards size
+        // their caches to it, and a value past the checkpoint's own maximum
+        // would have every shard allocate for positions the model cannot
+        // attend to.
+        let max_seq = match self.config.max_seq_len {
+            0 => native,
+            n if n < native => n,
+            n => {
+                eprintln!("note: max_seq_len {n} exceeds the model's {native}; using {native}");
+                native
+            }
+        };
+        let mut model_config = plan.config.clone();
+        model_config.max_seq_len = max_seq;
+
+        let any_pinned = self.config.shards.iter().any(|s| s.layer_range().is_some());
+        let assignments = if any_pinned {
+            self.config.compute_layer_assignments(num_layers)?
+        } else {
+            plan.partition(self.config.shards.len())
+        };
+        if assignments.len() != self.config.shards.len() {
+            return Err(DistributedError::Config(format!(
+                "{} shards configured but the model partitions into {} stages; it has \
+                 only {num_layers} layers",
+                self.config.shards.len(),
+                assignments.len()
+            )));
+        }
+        Ok((assignments, model_config, max_seq))
     }
 
     /// Set up a cluster whose shards load their own layers from disk.
@@ -148,50 +172,13 @@ impl Coordinator {
                     .into(),
             ));
         }
-        // One header walk. The loader is mmapped and cheap to hold; opening
-        // the file once for the plan and again for the head/tail was two
-        // walks of a multi-GB header for nothing.
-        let loader = ModelLoader::load(&self.config.model_path)?;
+        let coordinator_path = &self.config.model_path;
+        let loader = ModelLoader::load(coordinator_path)?;
         let plan = loader.plan();
-        refuse_unsupported_for_local_load(&plan)?;
-
+        let (assignments, model_config, _max_seq) = self.plan_assignments(&plan)?;
         let num_layers = plan.config.num_layers;
         let architecture = plan.architecture;
-        let max_seq = if self.config.max_seq_len > 0 {
-            self.config.max_seq_len
-        } else {
-            plan.config.max_seq_len
-        };
-        // The config the coordinator keeps must describe the cluster as
-        // configured, not the checkpoint as published. Every shard sizes its
-        // cache to `max_seq`; if the coordinator's own guard used the native
-        // context length, a request past `max_seq` would sail through it and
-        // the shards would write past their caches.
-        let mut model_config = plan.config.clone();
-        model_config.max_seq_len = max_seq;
 
-        // Any pinned shard means the operator is assigning by hand, and
-        // `compute_layer_assignments` enforces all-or-none and tiling. Only a
-        // config with NO pins is auto-partitioned -- by bytes, not layer
-        // count, because DeepSeek and GLM leave their first layers dense.
-        let any_pinned = self.config.shards.iter().any(|s| s.layer_range().is_some());
-        let assignments = if any_pinned {
-            self.config.compute_layer_assignments(num_layers)?
-        } else {
-            plan.partition(self.config.shards.len())
-        };
-        if assignments.len() != self.config.shards.len() {
-            return Err(DistributedError::Config(format!(
-                "{} shards configured but the model partitions into {} stages; \
-                 it has only {num_layers} layers",
-                self.config.shards.len(),
-                assignments.len()
-            )));
-        }
-
-        // Operator-facing, so eprintln rather than tracing: the CLI installs
-        // no subscriber, and during a multi-minute setup this is the only
-        // sign the process is not hung.
         eprintln!(
             "Setting up {} shards (local load, {} bytes of layers):",
             self.config.shards.len(),
@@ -205,53 +192,60 @@ impl Coordinator {
             );
         }
 
-        let mut shard_connections = Vec::new();
-        for (i, shard_spec) in self.config.shards.iter().enumerate() {
-            let range = &assignments[i];
-            let client = self
-                .connect_and_configure(shard_spec, range, &model_config, num_layers)
-                .await?;
-
-            eprintln!(
-                "  loading {}..{} on '{}'...",
-                range.start, range.end, shard_spec.name
-            );
-            let response = self
-                .connect_for_load(shard_spec)
-                .await?
-                .load_local(LoadLocalRequest {
-                    model_path: self.config.model_path.clone(),
-                    streaming: self.config.streaming,
-                    streaming_budget_bytes: self.config.streaming_budget_bytes,
-                    dsa_enabled: self.config.dsa_enabled,
-                    dsa_top_k: self.config.dsa_top_k,
-                })
-                .await
-                .map_err(|e| {
-                    DistributedError::Shard(format!(
-                        "shard '{}' failed to load {} locally: {}",
-                        shard_spec.name,
-                        self.config.model_path,
-                        e.message()
-                    ))
-                })?
-                .into_inner();
-            if response.layers_loaded as usize != range.len() {
-                return Err(DistributedError::Shard(format!(
-                    "shard '{}' was assigned {} layers but reports {} loaded",
-                    shard_spec.name,
-                    range.len(),
-                    response.layers_loaded
-                )));
-            }
-
-            shard_connections.push(ShardConnection {
-                client,
-                name: shard_spec.name.clone(),
-                layer_start: range.start,
-                layer_end: range.end,
-            });
-        }
+        // Bring every shard up CONCURRENTLY. Each load is minutes of I/O on a
+        // different machine; done one after another, setup time is the
+        // per-node load time times the shard count.
+        let request = self.load_request(&plan);
+        let futures =
+            self.config
+                .shards
+                .iter()
+                .zip(assignments.iter())
+                .map(|(shard_spec, range)| {
+                    let request = request.clone();
+                    let model_config = model_config.clone();
+                    async move {
+                        let client = self
+                            .connect_and_configure(shard_spec, range, &model_config, num_layers)
+                            .await?;
+                        eprintln!(
+                            "  loading {}..{} on '{}'...",
+                            range.start, range.end, shard_spec.name
+                        );
+                        let mut req = tonic::Request::new(request);
+                        if let Some(t) = self.config.load_timeout() {
+                            req.set_timeout(t);
+                        }
+                        let response = self
+                            .connect_for_load(shard_spec)
+                            .await?
+                            .load_local(req)
+                            .await
+                            .map_err(|e| {
+                                DistributedError::Shard(format!(
+                                    "shard '{}' failed to load locally: {}",
+                                    shard_spec.name,
+                                    e.message()
+                                ))
+                            })?
+                            .into_inner();
+                        if response.layers_loaded as usize != range.len() {
+                            return Err(DistributedError::Shard(format!(
+                                "shard '{}' was assigned {} layers but reports {} loaded",
+                                shard_spec.name,
+                                range.len(),
+                                response.layers_loaded
+                            )));
+                        }
+                        Ok(ShardConnection {
+                            client,
+                            name: shard_spec.name.clone(),
+                            layer_start: range.start,
+                            layer_end: range.end,
+                        })
+                    }
+                });
+        let shard_connections = futures::future::try_join_all(futures).await?;
 
         let pipeline = PipelineExecutor::new(shard_connections)?;
         let head = loader.build_head_and_tail()?;
@@ -266,8 +260,51 @@ impl Coordinator {
         ))
     }
 
-    /// A second channel to `shard_spec` with NO per-request timeout, for
-    /// `LoadLocal`.
+    /// The `LoadLocal` request every shard receives.
+    fn load_request(&self, plan: &ModelPlan) -> LoadLocalRequest {
+        use crate::model::streaming::{CacheMode, PrefetchMode, RequantMode};
+        let st = self.config.streaming_config.clone();
+        let cache = match st.as_ref().map(|c| c.cache) {
+            Some(CacheMode::ViewOnly) => "view",
+            _ => "lru",
+        };
+        let requant = match st.as_ref().and_then(|c| c.requant) {
+            Some(RequantMode::Q8_0) => "q8_0",
+            None => "",
+        };
+        let prefetch = match st.as_ref().map(|c| c.prefetch) {
+            Some(PrefetchMode::Deferred) => "deferred",
+            Some(PrefetchMode::Lookahead) => "lookahead",
+            _ => "off",
+        };
+        // The shards' checkpoint path: the TOML's `model_path` if given, else
+        // the coordinator's own (same path on every node).
+        let shard_path = if self.config.model_path.is_empty() {
+            unreachable!("setup_local is only reached with a model_path")
+        } else {
+            self.config.model_path.clone()
+        };
+        LoadLocalRequest {
+            model_path: shard_path,
+            streaming: self.config.streaming,
+            streaming_budget_bytes: self.config.streaming_budget_bytes,
+            dsa_enabled: self.config.dsa_enabled,
+            dsa_top_k: self.config.dsa_top_k,
+            streaming_io_threads: st.as_ref().map(|c| c.io_threads as u32).unwrap_or(0),
+            streaming_cache: cache.into(),
+            streaming_requant: requant.into(),
+            streaming_prefetch: prefetch.into(),
+            streaming_pin_budget: st.as_ref().and_then(|c| c.pin_budget).unwrap_or(0),
+            streaming_repin: st.as_ref().map(|c| c.repin as u32).unwrap_or(0),
+            streaming_vram_budget: st.as_ref().and_then(|c| c.vram_budget).unwrap_or(0),
+            expected_architecture: plan.architecture.as_str().to_string(),
+            expected_vocab_size: plan.config.vocab_size as u32,
+        }
+    }
+
+    /// A second channel to `shard_spec` without the channel-wide request
+    /// timeout, for `LoadLocal`; the load's own bound (`load_timeout_secs`)
+    /// is set per request.
     ///
     /// The main channel carries `request_timeout` (default 30 s), which is
     /// right for a forward pass and fatal for a load: a 26-layer MoE range is
@@ -744,6 +781,7 @@ pub(crate) fn check_layer_is_sendable(
 #[cfg(test)]
 mod sendable_tests {
     use super::*;
+    use crate::model::layers::RMSNorm;
     use crate::model::layers::{
         Attention, AttentionLayer, FeedForward, FfnLayer, TransformerLayer,
     };

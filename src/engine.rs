@@ -557,17 +557,15 @@ impl Engine {
         let path = std::path::Path::new(&config.model_path);
 
         // Detect format by extension or directory contents
-        // Only the GGUF loader can plan a partition from headers and build a
-        // layer range on a shard, so `--distributed` on a SafeTensors
-        // checkpoint must refuse rather than fall through to a single-node
-        // load that silently ignores the cluster.
+        // Only the GGUF constructor honours `distributed_cluster`. State that
+        // positively: an enumerated list of unsupported formats let `.onnx`
+        // through to a single-node load that silently ignored the cluster.
         if config.distributed_cluster.is_some() {
             let p = std::path::Path::new(&config.model_path);
-            let is_safetensors = p.extension().and_then(|e| e.to_str()) == Some("safetensors")
-                || (p.is_dir() && p.join("config.json").exists());
-            if is_safetensors {
+            let is_gguf = p.extension().and_then(|e| e.to_str()) == Some("gguf");
+            if !is_gguf {
                 return Err(EngineError::Other(format!(
-                    "--distributed requires a GGUF checkpoint; {} is SafeTensors",
+                    "--distributed requires a GGUF checkpoint (.gguf); got {}",
                     p.display()
                 )));
             }
@@ -611,17 +609,19 @@ impl Engine {
 
         let mut cluster = ClusterConfig::from_file(cluster_path)
             .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
-        // The CLI's model argument is the checkpoint; the TOML's model_path
-        // is the same thing and must not silently win over it. eprintln, not
-        // tracing: the CLI installs no subscriber.
-        if !cluster.model_path.is_empty() && cluster.model_path != config.model_path {
+        // The TOML's `model_path` is where the SHARDS find the checkpoint; the
+        // CLI argument is the coordinator's copy. They are usually the same
+        // path on every node, so an empty TOML value falls back to the
+        // argument -- but a TOML value is never overwritten, because it is
+        // the only place a different shard-side location can be named.
+        if cluster.model_path.is_empty() {
+            cluster.model_path = config.model_path.clone();
+        } else if cluster.model_path != config.model_path {
             eprintln!(
-                "warning: cluster config names {} but the model argument is {}; using the \
-                 argument",
+                "note: shards will open {} while this node opens {}",
                 cluster.model_path, config.model_path
             );
         }
-        cluster.model_path = config.model_path.clone();
         // `use_gpu` in the TOML governs the SHARDS and is left alone: the
         // coordinator's --gpu says nothing about what the worker nodes have.
         if let Some(n) = config.max_context_len {
@@ -630,8 +630,15 @@ impl Engine {
         // The CLI's DSA and streaming flags reach the shards, or they are
         // parsed, validated and silently dropped -- `--dsa off` exists to
         // isolate DSA bugs and was a no-op here.
-        cluster.dsa_enabled = config.dsa_enabled;
-        cluster.dsa_top_k = config.dsa_top_k.map(|k| k as u32).unwrap_or(0);
+        // CLI flags override the TOML only when the operator actually set
+        // them; the defaults (`--dsa on`, no top-k) must not clobber a TOML
+        // that says otherwise.
+        if !config.dsa_enabled {
+            cluster.dsa_enabled = false;
+        }
+        if let Some(k) = config.dsa_top_k {
+            cluster.dsa_top_k = k as u32;
+        }
         if let Some(st) = &config.streaming
             && st.enabled
         {
@@ -639,6 +646,7 @@ impl Engine {
             if let Some(b) = st.budget_bytes {
                 cluster.streaming_budget_bytes = b;
             }
+            cluster.streaming_config = Some(st.clone());
         }
         if config.kv_cache_type != crate::model::KVCacheType::F32 {
             return Err(EngineError::Other(
@@ -654,16 +662,9 @@ impl Engine {
             );
         }
 
-        // `try_current` also succeeds inside a current_thread runtime, where
-        // `block_in_place` panics; the flavor is what matters.
-        let handle = tokio::runtime::Handle::try_current()
-            .ok()
-            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-            .ok_or_else(|| {
-                EngineError::Other(
-                    "distributed inference requires a multi-thread tokio runtime".into(),
-                )
-            })?;
+        let handle = crate::distributed::multi_thread_runtime().ok_or_else(|| {
+            EngineError::Other("distributed inference requires a multi-thread tokio runtime".into())
+        })?;
         let coordinator = Coordinator::new(cluster.clone());
         let model = tokio::task::block_in_place(|| {
             handle.block_on(async {
@@ -688,19 +689,44 @@ impl Engine {
             }
         );
 
+        // The coordinator's own compute is the LM head matvec and the final
+        // norm; `--gpu` applies to it like anywhere else.
+        let backend: Arc<dyn Backend> = if config.use_gpu {
+            Self::coordinator_gpu_backend()
+        } else {
+            Arc::new(crate::backend::cpu::CpuBackend::new())
+        };
         let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
         Ok(Self {
             gguf: Some(gguf),
             model: Box::new(model),
             tokenizer,
             config: model_config,
-            backend: Arc::new(crate::backend::cpu::CpuBackend::new()),
+            backend,
             sampler_config: tail.sampler_config,
             chat_template: tail.chat_template,
             add_bos: tail.add_bos,
             engine_config: config,
             expert_store: None,
         })
+    }
+
+    /// A GPU backend for the coordinator when one is compiled in and usable,
+    /// else CPU with a note -- never silently.
+    #[cfg(feature = "distributed")]
+    fn coordinator_gpu_backend() -> Arc<dyn Backend> {
+        #[cfg(feature = "cuda")]
+        {
+            match crate::backend::cuda::CudaBackend::new() {
+                Ok(b) => return Arc::new(b),
+                Err(e) => eprintln!(
+                    "note: --gpu requested but CUDA unavailable on the coordinator ({e}); using CPU"
+                ),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        eprintln!("note: --gpu requested but this build has no GPU backend; coordinator uses CPU");
+        Arc::new(crate::backend::cpu::CpuBackend::new())
     }
 
     /// The parts of an engine that come from the GGUF and the request rather

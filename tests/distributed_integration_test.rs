@@ -950,13 +950,6 @@ async fn assert_two_shard_local_pipeline_matches_single_node(
         .await
         .expect("two shards must set up from a local MoE checkpoint");
 
-    // The coordinator's own guard must use the length the shards sized their
-    // caches to, not the checkpoint's native context.
-    assert_eq!(
-        distributed.config().max_seq_len,
-        64,
-        "coordinator config must carry the configured max_seq_len"
-    );
     // And its context must not reserve a full-model KV cache for layers it
     // never runs.
     let probe = distributed.create_context(backend_for_probe());
@@ -988,6 +981,24 @@ async fn assert_two_shard_local_pipeline_matches_single_node(
             &format!("position {pos} (streaming={streaming})"),
         );
     }
+
+    // A NEW context must start a new sequence on the shards too. The shards
+    // hold the real KV state and nothing else tells them; a context at
+    // position 0 has to reset them, or the second sequence attends over the
+    // first one's keys on every node.
+    let mut fresh_d = distributed.create_context(backend.clone());
+    let mut fresh_s = single.create_context(backend.clone());
+    let d = distributed.forward(&[tokens[0]], &mut fresh_d).unwrap();
+    let s = single.forward(&[tokens[0]], &mut fresh_s).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        single.config().vocab_size,
+        "fresh context after a previous sequence",
+    );
+
+    // Configured max_seq_len must be what the coordinator's guard enforces.
+    assert_eq!(distributed.config().max_seq_len, 64);
 }
 
 /// THE correctness bar for distributed inference: a two-shard pipeline whose
@@ -1129,6 +1140,24 @@ address = "127.0.0.1:{}"
         std::sync::Arc::from(llama_rs::backend::default_backend());
     let mut ctx_d = engine.model().create_context(backend.clone());
     let mut ctx_s = InferenceContext::new(single.config(), backend.clone());
+
+    // `Engine::embed` goes through `hidden_states`; a distributed engine must
+    // answer it, matching single-node.
+    {
+        let mut hd = engine.model().create_context(backend.clone());
+        let mut hs = InferenceContext::new(single.config(), backend.clone());
+        let d = engine
+            .model()
+            .hidden_states(&[5u32], &mut hd)
+            .expect("hidden_states");
+        let s = single.hidden_states(&[5u32], &mut hs).unwrap();
+        assert_last_row_matches(
+            d.as_f32().unwrap(),
+            s.as_f32().unwrap(),
+            single.config().hidden_size,
+            "hidden_states",
+        );
+    }
 
     for tok in [1u32, 7, 3] {
         let d = engine.model().forward(&[tok], &mut ctx_d).unwrap();
@@ -1331,4 +1360,121 @@ fn a_distributed_safetensors_checkpoint_is_refused() {
     .err()
     .expect("must refuse");
     assert!(err.to_string().contains("GGUF"), "{err}");
+}
+
+/// A configured context length above the model's own is clamped, not obeyed:
+/// the shards would otherwise allocate caches for positions the model cannot
+/// attend to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_length_above_the_models_own_is_clamped() {
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    use llama_rs::model::{Model, ModelLoader};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let native = ModelLoader::load(&path).unwrap().config().max_seq_len;
+    let port = find_free_port();
+    let _a = start_shard("clamp", port).await;
+    wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    let model = Coordinator::new(ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        shards: vec![ShardSpec {
+            name: "clamp".into(),
+            address: format!("127.0.0.1:{port}"),
+            layer_start: None,
+            layer_end: None,
+        }],
+        use_gpu: false,
+        max_seq_len: native * 1000,
+        local_load: true,
+        ..Default::default()
+    })
+    .setup_local()
+    .await
+    .expect("setup");
+    assert_eq!(
+        model.config().max_seq_len,
+        native,
+        "must clamp to the model's own maximum"
+    );
+}
+
+/// An inverted or empty layer range in Configure is refused, not subtracted
+/// into a 4-billion-layer cache.
+#[tokio::test]
+async fn an_inverted_configure_range_is_refused() {
+    let port = find_free_port();
+    let _server = start_shard("inverted", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    let err = client
+        .configure(ConfigureRequest {
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 4,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 3,
+            layer_end: 1,
+            use_gpu: false,
+        })
+        .await
+        .expect_err("3..1 must be refused");
+    assert!(err.message().contains("inverted"), "{}", err.message());
+}
+
+/// A shard loaded as MLA can be re-driven down the dense wire path after a
+/// re-Configure, and the dense cache exists when it is needed.
+#[tokio::test]
+async fn load_layers_after_an_mla_local_load_still_forwards() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let port = find_free_port();
+    let _server = start_shard("mla-then-dense", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    configure_from_gguf(&mut client, &path, 0..1, None).await;
+    client
+        .load_local(LoadLocalRequest {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("MLA local load");
+
+    // Re-target the same shard at a dense synthetic layer over the wire.
+    client
+        .configure(ConfigureRequest {
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 1,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 1,
+            use_gpu: false,
+        })
+        .await
+        .unwrap();
+    client
+        .load_layers(futures::stream::iter(vec![make_layer_data(0)]))
+        .await
+        .expect("dense load after MLA");
+    let hidden = Tensor::from_f32(&[0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
+    client
+        .forward(ForwardRequest {
+            hidden_state: Some(tensor_to_proto(&hidden)),
+            position: 0,
+            seq_len: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("forward must find a dense KV cache");
 }
