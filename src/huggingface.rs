@@ -50,6 +50,16 @@ pub enum HfError {
         expected: u64,
         actual: u64,
     },
+
+    #[error(
+        "Content check failed for {filename}: the repository lists sha256 {expected}, the \
+         downloaded bytes hash to {actual}"
+    )]
+    ChecksumMismatch {
+        filename: String,
+        expected: String,
+        actual: String,
+    },
 }
 
 /// Compare the number of bytes actually written against the expected size.
@@ -95,6 +105,14 @@ pub struct HfFileInfo {
 #[derive(Debug, Clone, Deserialize)]
 pub struct LfsInfo {
     pub size: u64,
+    /// The object's sha256, as Git LFS records it.
+    ///
+    /// This is the only end-to-end content check available: Content-Length
+    /// proves a transfer was not truncated, and nothing more. A proxy that
+    /// serves a stale object, a mirror with a corrupted blob, or a disk that
+    /// flipped a bit all produce a full-length file that passes the size
+    /// check and then decodes as garbage several hours into a conversion.
+    pub oid: Option<String>,
 }
 
 impl HfFileInfo {
@@ -105,6 +123,28 @@ impl HfFileInfo {
 }
 
 impl HfFileInfo {
+    /// What this file's bytes must satisfy to be trusted.
+    pub fn integrity(&self) -> FileIntegrity {
+        FileIntegrity {
+            size: self.file_size(),
+            sha256: self
+                .lfs
+                .as_ref()
+                .and_then(|l| l.oid.as_deref())
+                // The API has used both a bare hex digest and a
+                // `sha256:`-prefixed one; accept either rather than silently
+                // comparing a digest against a prefixed string and failing
+                // every download.
+                // Lowercase BEFORE trimming: the prefix has been seen
+                // capitalised, and trimming first would leave it attached.
+                .map(|o| {
+                    o.to_ascii_lowercase()
+                        .trim_start_matches("sha256:")
+                        .to_string()
+                }),
+        }
+    }
+
     /// Get the actual file size (from LFS if available, otherwise direct size)
     pub fn file_size(&self) -> Option<u64> {
         self.lfs.as_ref().map(|lfs| lfs.size).or(self.size)
@@ -114,6 +154,32 @@ impl HfFileInfo {
     pub fn is_file(&self) -> bool {
         self.file_type.as_deref() == Some("file")
     }
+}
+
+/// Whether a completed transfer's bytes are acceptable.
+///
+/// Distinct from `Result` on purpose: a rejected file and a failed transfer
+/// are both errors to the caller but call for opposite cleanup, and encoding
+/// that in the type stops the two paths from being merged by someone tidying
+/// up later.
+enum Verification {
+    Ok,
+    Rejected(HfError),
+}
+
+/// What a downloaded file must match to be accepted into the cache.
+///
+/// Both fields are optional because the Hub does not always supply them:
+/// small non-LFS files carry a size but no oid, and a stub or mirror may
+/// carry neither. A check that cannot be performed is skipped rather than
+/// treated as a failure -- but a check that CAN be performed is not
+/// optional, because the alternative is promoting bad bytes into a cache
+/// that later runs read without re-checking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileIntegrity {
+    pub size: Option<u64>,
+    /// Lowercase hex sha256, without any `sha256:` prefix.
+    pub sha256: Option<String>,
 }
 
 /// Repository information
@@ -385,7 +451,11 @@ impl HfClient {
     ) -> HfResult<PathBuf> {
         let files = self.list_files(repo_id)?;
 
-        let bundle_files: Vec<&str> = files
+        // Keep each file's published size and digest alongside its name. The
+        // listing already carries them, and dropping them here is how the
+        // primary user-facing download ended up unverified while the
+        // converter's own fetch was checked.
+        let bundle_files: Vec<(&str, FileIntegrity)> = files
             .iter()
             .filter(|f| f.is_file())
             .filter(|f| {
@@ -395,7 +465,7 @@ impl HfClient {
                     || f.path == "tokenizer_config.json"
                     || f.path == "model.safetensors.index.json"
             })
-            .map(|f| f.path.as_str())
+            .map(|f| (f.path.as_str(), f.integrity()))
             .collect();
 
         if bundle_files.is_empty() {
@@ -405,11 +475,11 @@ impl HfClient {
         }
 
         // Download each file
-        for filename in &bundle_files {
+        for (filename, expect) in &bundle_files {
             if show_progress {
                 println!("Downloading: {}", filename);
             }
-            self.download_file(repo_id, filename, show_progress)?;
+            self.download_file_verified(repo_id, filename, expect, show_progress)?;
         }
 
         // Return the cache directory for this repo
@@ -433,6 +503,37 @@ impl HfClient {
         &self,
         repo_id: &str,
         filename: &str,
+        show_progress: bool,
+    ) -> HfResult<PathBuf> {
+        self.download_file_verified(repo_id, filename, &FileIntegrity::default(), show_progress)
+    }
+
+    /// Download `filename`, resuming a partial transfer and verifying the
+    /// result against `expect`.
+    ///
+    /// Two things distinguish this from a plain GET-to-file:
+    ///
+    /// **It resumes.** A 400 GB checkpoint shard takes long enough that a
+    /// dropped connection is the normal case, not the exceptional one.
+    /// Restarting from zero each time turns a transient network blip into
+    /// hours of re-transfer, and on a slow link the download can fail to
+    /// converge at all. So a transport failure LEAVES the partial file in
+    /// place and the next call continues it with a `Range` request.
+    ///
+    /// **It verifies content, not length.** Content-Length only proves the
+    /// transfer was not cut short. When the repository publishes an LFS
+    /// sha256, the bytes are hashed and compared, because everything
+    /// downstream -- conversion, inference -- reads this file out of the
+    /// cache without ever checking it again.
+    ///
+    /// A file that fails verification is DELETED rather than kept for
+    /// resumption: its bytes are known-wrong, so resuming would append good
+    /// bytes onto bad ones forever.
+    pub fn download_file_verified(
+        &self,
+        repo_id: &str,
+        filename: &str,
+        expect: &FileIntegrity,
         show_progress: bool,
     ) -> HfResult<PathBuf> {
         let cached_path = self.get_cached_path(repo_id, filename);
@@ -460,14 +561,35 @@ impl HfClient {
             println!("Downloading from: {}", url);
         }
 
-        // Start download
-        let response = self.client.get(&url).send()?;
+        // Resume point. A leftover `.tmp` is a previous attempt that died in
+        // transit, not garbage: it is only left behind on transport errors,
+        // and any file that failed VERIFICATION was deleted rather than kept.
+        let temp_path = cached_path.with_extension("tmp");
+        let resume_from = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
+
+        let mut request = self.client.get(&url);
+        if resume_from > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+        }
+        let response = request.send()?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(HfError::FileNotFound(filename.to_string()));
         }
 
-        let total_size = response.content_length();
+        // A server that ignores `Range` answers 200 with the whole body. That
+        // is not an error -- it just means the resume did not take, so the
+        // partial has to be discarded rather than appended to, which would
+        // duplicate its bytes.
+        let resuming = resume_from > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        if resume_from > 0 && !resuming && show_progress {
+            println!("server ignored Range; restarting the download from zero");
+        }
+        let resume_from = if resuming { resume_from } else { 0 };
+
+        // Content-Length describes the REMAINDER on a 206, so the file's total
+        // is that plus what is already on disk.
+        let total_size = response.content_length().map(|c| c + resume_from);
 
         // Create progress bar
         let progress_bar = if show_progress {
@@ -494,18 +616,39 @@ impl HfClient {
             None
         };
 
-        // Download to temporary file first
-        let temp_path = cached_path.with_extension("tmp");
+        // Stream the body into the temp file, check it, and only then promote
+        // it into the cache. The two failure modes are handled differently
+        // afterwards -- see `Verification` below -- because they mean opposite
+        // things about whether the bytes on disk are worth keeping.
+        let want_hash = expect.sha256.is_some();
+        let download_result = (|| -> HfResult<Verification> {
+            let mut file = if resume_from > 0 {
+                fs::OpenOptions::new().append(true).open(&temp_path)?
+            } else {
+                File::create(&temp_path)?
+            };
 
-        // Stream the body into the temp file, verify the byte count against the
-        // expected size (Content-Length), and only then promote it into the
-        // cache. Any failure inside this block leaves `temp_path` on disk; the
-        // cleanup below removes it so a partial/truncated download never gets
-        // renamed into the cache.
-        let download_result = (|| -> HfResult<()> {
-            let mut file = File::create(&temp_path)?;
+            // Seed the hasher from the bytes already on disk. Re-reading a
+            // partial file costs a local disk pass; not doing so would mean
+            // giving up either resumption or verification, and a resumed
+            // download is exactly the case where verification matters most.
+            let mut hasher = want_hash.then(<sha2::Sha256 as sha2::Digest>::new);
+            if let Some(h) = hasher.as_mut()
+                && resume_from > 0
+            {
+                use std::io::Read;
+                let mut existing = File::open(&temp_path)?;
+                let mut buf = vec![0u8; 1 << 20];
+                loop {
+                    let n = existing.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    sha2::Digest::update(h, &buf[..n]);
+                }
+            }
 
-            let mut downloaded: u64 = 0;
+            let mut downloaded: u64 = resume_from;
             let mut buffer = [0u8; 8192];
 
             use std::io::Read;
@@ -518,6 +661,9 @@ impl HfClient {
                 }
 
                 file.write_all(&buffer[..bytes_read])?;
+                if let Some(h) = hasher.as_mut() {
+                    sha2::Digest::update(h, &buffer[..bytes_read]);
+                }
                 downloaded += bytes_read as u64;
 
                 if let Some(ref pb) = progress_bar {
@@ -526,32 +672,62 @@ impl HfClient {
             }
 
             file.flush()?;
+            drop(file);
 
-            // Verify the downloaded byte count. When Content-Length is absent
-            // the check is skipped (we simply cannot verify), but a present
-            // header that disagrees with the bytes written is a hard error.
-            if let Err((expected, actual)) = check_download_size(total_size, downloaded) {
-                return Err(HfError::SizeMismatch {
+            // Prefer the size the REPOSITORY published over Content-Length:
+            // the header describes this response, the repository describes
+            // the object, and a truncating proxy gets both to agree.
+            // `filter(> 0)`: a listing that reports zero for a non-empty
+            // object is a stub or a partial API response, not a claim that
+            // the file is empty, and letting it win over Content-Length turns
+            // an unreliable metadata endpoint into a hard download failure.
+            // A genuinely empty object still gets checked -- Content-Length
+            // is 0 for it too.
+            let expected_size = expect.size.filter(|s| *s > 0).or(total_size);
+            if let Err((expected, actual)) = check_download_size(expected_size, downloaded) {
+                return Ok(Verification::Rejected(HfError::SizeMismatch {
                     filename: filename.to_string(),
                     expected,
                     actual,
-                });
+                }));
             }
 
-            // Rename temp file to final path only after size verification.
-            drop(file);
+            if let (Some(h), Some(want)) = (hasher, expect.sha256.as_deref()) {
+                // sha2 0.11 returns a generic array with no LowerHex impl.
+                let got: String = sha2::Digest::finalize(h)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if got != want {
+                    return Ok(Verification::Rejected(HfError::ChecksumMismatch {
+                        filename: filename.to_string(),
+                        expected: want.to_string(),
+                        actual: got,
+                    }));
+                }
+            }
+
             fs::rename(&temp_path, &cached_path)?;
-            Ok(())
+            Ok(Verification::Ok)
         })();
 
         if let Some(pb) = progress_bar {
             pb.finish_with_message("Download complete");
         }
 
-        if let Err(e) = download_result {
-            // Ensure no partial temp file is left behind on any error path.
-            let _ = fs::remove_file(&temp_path);
-            return Err(e);
+        match download_result {
+            Ok(Verification::Ok) => {}
+            // The bytes are known-wrong. Keeping them would make the next
+            // attempt append onto a bad prefix and fail forever.
+            Ok(Verification::Rejected(e)) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(e);
+            }
+            // A transport or IO failure says nothing about the bytes that DID
+            // arrive, so they stay on disk for the next call to resume from.
+            // This is the whole point: on a 400 GB shard, discarding them
+            // turns a blip into hours.
+            Err(e) => return Err(e),
         }
 
         if show_progress {

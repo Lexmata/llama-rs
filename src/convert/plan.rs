@@ -60,6 +60,29 @@ impl ConversionPlan {
     pub fn shard(&self, i: usize) -> impl Iterator<Item = &PlannedTensor> {
         self.tensors.iter().filter(move |t| t.out_shard == i)
     }
+
+    /// For each output shard, the input shard its tensors came from.
+    ///
+    /// Only meaningful for a plan built by [`plan_by_input_shard`], where the
+    /// two are one-to-one. It exists because that function CLOSES GAPS: an
+    /// input shard contributing no mappable tensors is skipped, after which
+    /// output shard numbers no longer match physical shard positions. A
+    /// driver that iterates the shard list with `enumerate()` and uses that
+    /// index as the output shard number will, after the first gap, write
+    /// empty shards and silently drop a whole shard's tensors.
+    ///
+    /// Returning the mapping rather than expecting callers to recompute it is
+    /// deliberate: recomputing means duplicating the gap logic, and the two
+    /// copies then have to stay in agreement forever.
+    pub fn input_shard_for_output(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(self.shard_count);
+        for i in 0..self.shard_count {
+            if let Some(t) = self.tensors.iter().find(|t| t.out_shard == i) {
+                out.push(t.source.shard.clone());
+            }
+        }
+        out
+    }
 }
 
 /// Choose the quantization for one tensor.
@@ -502,5 +525,50 @@ mod tests {
         assert!(parse_safetensors_header(br#"{"w":{"shape":[1]}}"#, "s").is_err());
         assert!(parse_safetensors_header(br#"{"w":{"dtype":"BF16"}}"#, "s").is_err());
         assert!(parse_safetensors_header(br#"{"w":{"dtype":"BF16","shape":[-1]}}"#, "s").is_err());
+    }
+
+    /// An input shard whose tensors are all unmappable leaves a hole in the
+    /// output numbering. The plan closes that hole so `shard_count` matches
+    /// the tensors it holds -- but the streaming loop indexes by PHYSICAL
+    /// shard position, so after a hole the two numbering schemes disagree and
+    /// a whole shard's tensors are written nowhere.
+    ///
+    /// This pins the plan side of that contract: the mapping from physical
+    /// index to output shard has to be recoverable, not just internally
+    /// consistent.
+    #[test]
+    fn a_shard_contributing_nothing_is_reported_not_silently_renumbered() {
+        let order = vec!["s0".to_string(), "s1".to_string(), "s2".to_string()];
+        // s1 contributes nothing -- every one of its tensors was unmappable
+        // and dropped before planning.
+        let tensors = vec![
+            SourceTensor {
+                name: "a".into(),
+                dtype: "BF16".into(),
+                shape: vec![256, 4],
+                shard: "s0".into(),
+            },
+            SourceTensor {
+                name: "b".into(),
+                dtype: "BF16".into(),
+                shape: vec![256, 4],
+                shard: "s2".into(),
+            },
+        ];
+        let plan = plan_by_input_shard(tensors, &order, GgmlType::Q4K).unwrap();
+
+        assert_eq!(plan.shard_count, 2, "an empty shard must not be written");
+
+        // The caller must be able to learn WHICH physical shards produced
+        // output, or it cannot drive the loop correctly.
+        let mapping = plan.input_shard_for_output();
+        assert_eq!(
+            mapping,
+            vec!["s0".to_string(), "s2".to_string()],
+            "output shard i must name the input shard it came from"
+        );
+        assert_eq!(plan.shard(0).count(), 1);
+        assert_eq!(plan.shard(1).count(), 1);
+        assert_eq!(plan.shard(1).next().unwrap().source.name, "b");
     }
 }

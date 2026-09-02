@@ -251,28 +251,55 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let order = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
         let ran = Arc::new(AtomicU64::new(0));
-        // Gate: the single worker blocks on its first dequeue until this
-        // flips, so all three `submit()` calls below land in the queue
-        // before anything runs — otherwise the worker's wake latency after
-        // the first `submit` is a race against the second/third `submit`,
-        // and CI's shared/throttled scheduling can let it win, popping the
-        // speculative (0,9) job before the demand (0,1) job is even
-        // enqueued. That's not a pool bug — FIFO-per-priority-queue is
-        // correct — it's this test's setup needing to be race-free instead
-        // of merely "usually fast enough".
+        // Occupy the single worker BEFORE the jobs under test are submitted.
+        //
+        // An earlier version gated inside the callback and claimed that held
+        // the worker "on its first dequeue". It did not: the pop happens
+        // before the callback runs, so a worker that woke between the first
+        // and second `submit` popped the lone speculative job, blocked on the
+        // gate holding it, and ran it first when the gate opened -- exactly
+        // the ordering the test exists to rule out. CI's throttled scheduling
+        // hit that window (PR #41).
+        //
+        // So: submit a plain job first and let the worker block INSIDE it on
+        // the gate. Everything submitted after that is queued while the
+        // worker is busy, and the pool's choice on the next pop -- demand
+        // before speculative -- is what gets observed. No timing involved.
         let gate_open = Arc::new(AtomicBool::new(false));
+        let blocker_started = Arc::new(AtomicBool::new(false));
         let o2 = Arc::clone(&order);
         let r2 = Arc::clone(&ran);
         let g2 = Arc::clone(&gate_open);
-        // Single worker so ordering is deterministic; the callback records and counts.
+        let b2 = Arc::clone(&blocker_started);
         let pool = LoaderPool::new(1, move |layer, expert| {
-            while !g2.load(Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_micros(50));
+            if (layer, expert) == (0, 0) {
+                b2.store(true, Ordering::Release);
+                while !g2.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
             }
             o2.lock().unwrap().push((layer, expert));
             r2.fetch_add(1, Ordering::SeqCst);
         });
         let epoch0 = 0;
+        // The blocker. Wait until the worker has actually picked it up, so the
+        // submissions below cannot be popped before it.
+        pool.submit(PrefetchRequest {
+            layer: 0,
+            expert: 0,
+            epoch: epoch0,
+            priority: Priority::Demand,
+        });
+        let mut waited = 0;
+        while !blocker_started.load(Ordering::Acquire) && waited < 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+        assert!(
+            blocker_started.load(Ordering::Acquire),
+            "worker never picked up the blocker"
+        );
+
         // Submit speculative first, then demand: demand must run first.
         pool.submit(PrefetchRequest {
             layer: 0,
@@ -293,8 +320,6 @@ mod tests {
             epoch: epoch0,
             priority: Priority::Demand,
         });
-        // All three submissions are enqueued (this thread hasn't yielded
-        // since the first `submit` returned); only now let the worker run.
         gate_open.store(true, Ordering::Release);
         // `Drop` now discards any still-queued work instead of draining it
         // (M1: shutdown is prompt, not a drain point — see `worker_loop`), so

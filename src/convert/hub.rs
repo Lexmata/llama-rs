@@ -22,12 +22,31 @@ use super::plan::{SourceTensor, header_range, parse_safetensors_header};
 use crate::gguf::GgufError;
 use crate::huggingface::HfClient;
 
-/// SafeTensors files in a repository, in a deterministic order.
+/// SafeTensors files belonging to a repository, in conversion order.
 ///
-/// Prefers `model.safetensors.index.json`'s shard list when present, since
-/// that is the checkpoint's own statement of what belongs to it; falls back
-/// to whatever `.safetensors` files the tree lists.
+/// Prefers `model.safetensors.index.json`'s shard list, because that is the
+/// checkpoint's own statement of what belongs to it. A repo can contain
+/// `.safetensors` files that are not part of the base checkpoint at all --
+/// an adapter, an alternate-precision variant, a leftover from someone
+/// else's conversion -- and treating those as input shards downloads them,
+/// header-scans them, and feeds their tensor names to the mapper. At best
+/// that is wasted bandwidth; at worst a name collides and another
+/// checkpoint's data enters the plan.
+///
+/// Falls back to listing `.safetensors` in the tree when there is no index,
+/// which is how a single-file checkpoint is laid out.
 pub(crate) fn discover_shards(client: &HfClient, repo: &str) -> Result<Vec<String>, GgufError> {
+    // The index is small; fetching it is far cheaper than being wrong about
+    // which multi-gigabyte files to pull.
+    if let Ok(path) = client.download_file(repo, "model.safetensors.index.json", false)
+        && let Ok(text) = std::fs::read_to_string(&path)
+    {
+        let named = shards_from_index_json(&text)?;
+        if !named.is_empty() {
+            return Ok(named);
+        }
+    }
+
     let files = client
         .list_files(repo)
         .map_err(|e| GgufError::InvalidData(format!("cannot list {repo}: {e}")))?;
@@ -50,28 +69,30 @@ pub(crate) fn discover_shards(client: &HfClient, repo: &str) -> Result<Vec<Strin
     Ok(shards)
 }
 
-/// Read every shard's tensor table without downloading any weight data.
+/// The distinct shard filenames a `model.safetensors.index.json` names.
 ///
-/// Two range requests per shard: eight bytes for the header length, then the
-/// header itself. On a 163-shard checkpoint that is a few megabytes instead
-/// of 756 gigabytes.
-pub(crate) fn fetch_shard_tables(
-    client: &HfClient,
-    repo: &str,
-    shards: &[String],
-) -> Result<Vec<SourceTensor>, GgufError> {
-    let mut all = Vec::new();
-    for shard in shards {
-        let prefix = client.download_range(repo, shard, 0, 7).map_err(|e| {
-            GgufError::InvalidData(format!("{shard}: cannot read header length: {e}"))
+/// Split out from the download so the selection logic is testable without a
+/// network, which is the part that can actually be wrong.
+pub(crate) fn shards_from_index_json(text: &str) -> Result<Vec<String>, GgufError> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        GgufError::InvalidData(format!("model.safetensors.index.json is malformed: {e}"))
+    })?;
+    let map = value
+        .get("weight_map")
+        .and_then(|m| m.as_object())
+        .ok_or_else(|| {
+            GgufError::InvalidData(
+                "model.safetensors.index.json has no weight_map object".to_string(),
+            )
         })?;
-        let (start, end) = header_range(&prefix)?;
-        let header = client
-            .download_range(repo, shard, start, end)
-            .map_err(|e| GgufError::InvalidData(format!("{shard}: cannot read header: {e}")))?;
-        all.extend(parse_safetensors_header(&header, shard)?);
-    }
-    Ok(all)
+
+    let mut shards: Vec<String> = map
+        .values()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    shards.sort();
+    shards.dedup();
+    Ok(shards)
 }
 
 /// Check that no input shard is needed after the loop has moved past it.
@@ -114,11 +135,42 @@ pub(crate) fn fetch_shard(
     client: &HfClient,
     repo: &str,
     shard: &str,
+    expect: &crate::huggingface::FileIntegrity,
     show_progress: bool,
 ) -> Result<PathBuf, GgufError> {
     client
-        .download_file(repo, shard, show_progress)
+        .download_file_verified(repo, shard, expect, show_progress)
         .map_err(|e| GgufError::InvalidData(format!("cannot download {shard}: {e}")))
+}
+
+/// The repository's published size and sha256 for each file, by filename.
+///
+/// Fetched once and reused, because the listing is one request and the
+/// alternative -- asking per shard -- multiplies it by the shard count for no
+/// new information.
+///
+/// A repo whose listing cannot be read is not a failure: verification is
+/// skipped and the download proceeds on Content-Length alone, which is the
+/// behaviour this replaced. Refusing to convert because a metadata endpoint
+/// was unreachable would be worse than the check is valuable.
+fn published_integrity(
+    client: &HfClient,
+    repo: &str,
+) -> std::collections::HashMap<String, crate::huggingface::FileIntegrity> {
+    match client.list_files(repo) {
+        Ok(files) => files
+            .iter()
+            .filter(|f| f.is_file())
+            .map(|f| (f.filename().to_string(), f.integrity()))
+            .collect(),
+        Err(e) => {
+            eprintln!(
+                "warning: cannot list {repo} ({e}); downloaded shards will be checked \
+                 for length only, not content"
+            );
+            std::collections::HashMap::new()
+        }
+    }
 }
 
 /// Delete a fetched shard once nothing else needs it.
@@ -173,12 +225,14 @@ pub fn convert_from_hub(
         .ok_or_else(|| GgufError::InvalidData("scratch path has no parent".into()))?
         .to_path_buf();
 
+    let integrity = published_integrity(&client, repo);
     let source = HubShards {
         client,
         repo: repo.to_string(),
         shards,
         scratch: work_dir,
         progress: show_progress,
+        integrity,
     };
     convert_streaming(&source, out_path, opts, repo)
 }
@@ -215,6 +269,7 @@ pub struct HubShards {
     shards: Vec<String>,
     scratch: PathBuf,
     progress: bool,
+    integrity: std::collections::HashMap<String, crate::huggingface::FileIntegrity>,
 }
 
 impl ShardSource for HubShards {
@@ -228,7 +283,8 @@ impl ShardSource for HubShards {
         if self.progress {
             eprintln!("fetching {shard}");
         }
-        fetch_shard(&self.client, &self.repo, shard, self.progress)?;
+        let expect = self.integrity.get(shard).cloned().unwrap_or_default();
+        fetch_shard(&self.client, &self.repo, shard, &expect, self.progress)?;
         Ok(())
     }
     fn read_header(&self, shard: &str) -> Result<Vec<u8>, GgufError> {
@@ -308,8 +364,41 @@ fn narrow_index_to(
     Ok(())
 }
 
+/// Restores the checkpoint's index on drop.
+///
+/// The loop rewrites `model.safetensors.index.json` in the work directory.
+/// On every path that ships today that directory is the throwaway scratch
+/// cache, because `convert_from_hub` is the only non-test caller of
+/// `convert_streaming` and `LocalShards` is constructed exclusively by
+/// tests -- so the immediate blast radius is a cache that would be
+/// repopulated on the next run.
+///
+/// It is still restored on every exit path, for two reasons. `LocalShards`
+/// is a public type pointed at a directory this tool is documented to only
+/// read from, so the first non-test use of it makes the blast radius the
+/// user's own checkpoint. And a scratch directory left with an index
+/// narrowed to one shard is a confusing failure for whatever reads it next,
+/// even when it is recoverable. Restoring only on the happy path would not
+/// do: every step in the loop can fail with `?`.
+///
+/// A guard rather than a call site, so restoration also survives a panic.
+struct IndexGuard<'a> {
+    work_dir: &'a Path,
+    original: Option<String>,
+    /// Set false if restoration fails, so the caller can report it rather
+    /// than the failure living only in a stderr line.
+    ok: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Drop for IndexGuard<'_> {
+    fn drop(&mut self) {
+        self.ok
+            .set(restore_index(self.work_dir, self.original.as_deref()));
+    }
+}
+
 /// Restore whatever index was there before, or remove ours if there was none.
-fn restore_index(work_dir: &Path, original: Option<&str>) {
+fn restore_index(work_dir: &Path, original: Option<&str>) -> bool {
     let path = work_dir.join("model.safetensors.index.json");
     let result = match original {
         Some(text) => std::fs::write(&path, text),
@@ -317,10 +406,14 @@ fn restore_index(work_dir: &Path, original: Option<&str>) {
     };
     if let Err(e) = result {
         eprintln!(
-            "warning: could not restore {} ({e}); the conversion is unaffected",
+            "warning: could not restore {} ({e}); the CONVERSION is unaffected, but \
+             the source directory has been left with a narrowed index and needs \
+             fixing before anything else reads it",
             path.display()
         );
+        return false;
     }
+    true
 }
 
 /// Convert one input shard at a time, holding at most one resident.
@@ -344,7 +437,23 @@ pub fn convert_streaming(
 
     // Plan from headers, before any weight data exists locally.
     let index_path = work_dir.join("model.safetensors.index.json");
-    let original_index = std::fs::read_to_string(&index_path).ok();
+    // `.ok()` here would conflate "there is no index" with "the index could
+    // not be read", and the guard's `None` arm DELETES the file rather than
+    // restoring it. A partially written index, an EACCES, or invalid UTF-8
+    // would therefore destroy a file that was never backed up, and report
+    // success. Absence is the only acceptable reason to proceed without a
+    // backup.
+    let original_index = match std::fs::read_to_string(&index_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(GgufError::InvalidData(format!(
+                "cannot read {} ({e}); refusing to narrow an index that cannot \
+                 be restored afterwards",
+                index_path.display()
+            )));
+        }
+    };
 
     let raw = read_all_headers(&shards, source)?;
 
@@ -387,12 +496,28 @@ pub fn convert_streaming(
     let mut written = 0usize;
     let mut skipped = 0usize;
     let mut unmapped: Vec<String> = unmappable;
-    let mut metadata: Option<Vec<crate::gguf::MetadataValue>> = None;
-    let _ = &mut metadata;
+    // Installed before the first narrowing, so the user's index comes back
+    // whether the loop finishes, returns early, or unwinds.
+    let index_ok = std::rc::Rc::new(std::cell::Cell::new(true));
+    let _index_guard = IndexGuard {
+        work_dir,
+        original: original_index.clone(),
+        ok: std::rc::Rc::clone(&index_ok),
+    };
 
     let mut shard_metadata: Vec<(String, crate::gguf::MetadataValue)> = Vec::new();
 
-    for (out_idx, shard) in shards.iter().enumerate() {
+    // Iterate OUTPUT shards, not physical shard positions.
+    // `plan_by_input_shard` closes the gap left by an input shard that
+    // contributes no mappable tensors, so after the first such shard the two
+    // numberings diverge -- and driving off `enumerate()` then asks for
+    // output shard N's tensors while input shard N is resident, which is a
+    // different shard. The plan reports the correspondence so the gap logic
+    // lives in exactly one place.
+    let input_for_output = plan.input_shard_for_output();
+    debug_assert_eq!(input_for_output.len(), plan.shard_count);
+
+    for (out_idx, shard) in input_for_output.iter().enumerate() {
         if manifest.is_complete(out_idx) {
             skipped += 1;
             continue;
@@ -407,14 +532,15 @@ pub fn convert_streaming(
             ))
         })?;
 
-        // Metadata is written into output shard 0 only, and it needs the
-        // config -- which comes from config.json, not from whichever shard
-        // happens to be resident, so any iteration can produce it.
+        // Metadata goes into output shard 0 only. It comes from config.json
+        // rather than from whichever shard is resident.
         if out_idx == 0 {
             shard_metadata = super::run::checkpoint_metadata(&loader, work_dir)?;
         }
 
-        super::run::write_planned_shard(&loader, &plan, out_idx, out_path, &shard_metadata)?;
+        super::run::with_thread_pool(opts.threads, || {
+            super::run::write_planned_shard(&loader, &plan, out_idx, out_path, &shard_metadata)
+        })?;
         drop(loader);
 
         manifest.mark_complete(out_idx, out_dir)?;
@@ -422,7 +548,17 @@ pub fn convert_streaming(
         source.release(shard);
     }
 
-    restore_index(work_dir, original_index.as_deref());
+    // Shards that contributed no mappable tensors never entered the loop, so
+    // release them too -- leaving them resident defeats the disk bound.
+    for shard in &shards {
+        if !input_for_output.iter().any(|s| s == shard) {
+            source.release(shard);
+        }
+    }
+
+    // Drop the guard here rather than at end of scope, so its outcome is
+    // known before the summary that reports it is built.
+    drop(_index_guard);
 
     unmapped.sort();
     unmapped.dedup();
@@ -431,6 +567,7 @@ pub fn convert_streaming(
         shards_skipped: skipped,
         tensors: plan.tensors.len(),
         unmapped,
+        index_restored: index_ok.get(),
     })
 }
 
@@ -478,12 +615,18 @@ fn map_to_internal_names(
     Ok((mapped, unmapped))
 }
 
-/// Read each shard's header from the local work directory.
+/// Read every shard's header, WITHOUT making any shard resident.
 ///
-/// The Hub path could read these by range request without downloading, but
-/// the loop has to fetch every shard anyway; reading locally keeps one code
-/// path and means the header scan cannot disagree with the bytes actually
-/// converted.
+/// Delegates to `ShardSource::read_header`, which over HTTP is two range
+/// requests (the 8-byte length prefix, then the header) and locally is a
+/// short file read. Planning needs all of them up front, so if this made
+/// shards resident the entire checkpoint would be on disk before conversion
+/// started -- the exact bound the streaming path exists to hold. An earlier
+/// version of this comment claimed the opposite, that the loop fetches every
+/// shard anyway so reading locally is free; collapsing this into an
+/// `ensure_local` on the strength of that would silently destroy the
+/// one-shard-at-a-time guarantee, which is why the test suite asserts on
+/// request ORDER and not just on byte counts.
 fn read_all_headers(
     shards: &[String],
     source: &dyn ShardSource,
@@ -520,6 +663,46 @@ mod tests {
             shape: vec![256, 4],
             shard: shard.to_string(),
         }
+    }
+
+    /// The index names what belongs to the checkpoint. A repo can hold
+    /// `.safetensors` files that are not part of it -- an adapter, an
+    /// alternate-precision variant -- and treating those as shards feeds
+    /// another checkpoint's tensors into the plan.
+    #[test]
+    fn the_index_decides_which_files_are_shards() {
+        let text = r#"{
+            "metadata": {"total_size": 123},
+            "weight_map": {
+                "a.weight": "model-00001-of-00002.safetensors",
+                "b.weight": "model-00002-of-00002.safetensors",
+                "c.weight": "model-00001-of-00002.safetensors"
+            }
+        }"#;
+        let got = shards_from_index_json(text).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                "model-00001-of-00002.safetensors".to_string(),
+                "model-00002-of-00002.safetensors".to_string()
+            ],
+            "duplicates must collapse and order must be deterministic"
+        );
+        // An adapter sitting in the same repo is not in the weight_map and
+        // must not appear here.
+        assert!(!got.iter().any(|s| s.contains("adapter")));
+    }
+
+    #[test]
+    fn a_malformed_index_is_refused_not_guessed() {
+        assert!(shards_from_index_json("not json").is_err());
+        assert!(shards_from_index_json(r#"{"no_weight_map": {}}"#).is_err());
+        // A present-but-empty weight_map yields nothing, which the caller
+        // treats as "fall back to listing" rather than as an error.
+        assert_eq!(
+            shards_from_index_json(r#"{"weight_map": {}}"#).unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

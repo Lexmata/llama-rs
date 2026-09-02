@@ -361,6 +361,12 @@ fn write_two_shard_checkpoint(dir: &std::path::Path) -> Vec<String> {
 fn streaming_conversion_produces_a_complete_split_gguf() {
     let src = tempfile::TempDir::new().unwrap();
     let shards = write_two_shard_checkpoint(src.path());
+    // Captured before conversion so the restoration assertion compares against
+    // the real original, not against whatever the loop happened to leave behind.
+    let original_index: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(src.path().join("model.safetensors.index.json")).unwrap(),
+    )
+    .unwrap();
     let out_dir = tempfile::TempDir::new().unwrap();
     let out = out_dir.path().join("streamed.gguf");
 
@@ -397,15 +403,50 @@ fn streaming_conversion_produces_a_complete_split_gguf() {
         );
     }
 
-    // The source index must be left as it was found.
+    // Every assertion above is structural: a streaming loop that wrote zeros,
+    // or that wrote shard A's tensor under shard B's name, passes all of them.
+    // `model.norm.weight` comes from the SECOND shard and is 1-D, so the
+    // planner routes it to F32 and the comparison against the fixture's own
+    // seeding rule is exact.
+    let info = gguf
+        .data
+        .get_tensor("output_norm.weight")
+        .expect("output_norm.weight missing");
+    assert_eq!(
+        info.dtype,
+        llama_rs::gguf::GgmlType::F32,
+        "a 1-D norm should take the F32 path"
+    );
+    let got: Vec<f32> = gguf
+        .tensor_data("output_norm.weight")
+        .expect("no data for output_norm.weight")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    // The fixture seeds this tensor as `i * 0.001 + 3.0`, stored as BF16.
+    // Recomputed here rather than copied, so a change to the fixture's rule
+    // that the converter does not follow shows up as a failure.
+    let expected: Vec<f32> = (0..32)
+        .map(|i| half::bf16::from_f32(i as f32 * 0.001 + 3.0).to_f32())
+        .collect();
+    assert_eq!(got, expected, "the second shard's values did not survive");
+
+    // The source index must be left exactly as it was found -- not merely the
+    // same number of entries, which a loop that restored a same-sized but
+    // wrong map would also satisfy.
     let restored: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(src.path().join("model.safetensors.index.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
-        restored["weight_map"].as_object().unwrap().len(),
-        4,
-        "the loop must restore the full index it narrowed"
+        restored, original_index,
+        "the loop must restore the full index it narrowed, byte for byte"
+    );
+    assert!(
+        summary.index_restored,
+        "the summary must report the restoration that in fact happened"
     );
 }
 
@@ -478,6 +519,19 @@ fn streaming_holds_at_most_one_input_shard() {
                 .filter(|s| self.dir.join(s).exists())
                 .count()
         }
+        /// Record the current residency.
+        ///
+        /// Called from every trait method, not just `ensure_local`: sampling
+        /// only where shards arrive would miss a shard that stays resident
+        /// because `release` was never called for it, which is exactly the
+        /// regression this test is here to catch.
+        fn sample(&self) {
+            let now = self.resident();
+            let mut peak = self.peak.borrow_mut();
+            if now > *peak {
+                *peak = now;
+            }
+        }
     }
     impl llama_rs::convert::hub::ShardSource for Observing {
         fn shards(&self) -> &[String] {
@@ -491,20 +545,19 @@ fn streaming_holds_at_most_one_input_shard() {
             if !dst.exists() {
                 std::fs::copy(self.vault.join(shard), &dst).unwrap();
             }
-            let now = self.resident();
-            let mut peak = self.peak.borrow_mut();
-            if now > *peak {
-                *peak = now;
-            }
+            self.sample();
             Ok(())
         }
         fn read_header(&self, shard: &str) -> Result<Vec<u8>, llama_rs::gguf::GgufError> {
             // From the vault: reading a header must not make a shard
             // resident, which is the property under test.
-            llama_rs::convert::hub::read_header_from_file(&self.vault.join(shard))
+            let out = llama_rs::convert::hub::read_header_from_file(&self.vault.join(shard));
+            self.sample();
+            out
         }
         fn release(&self, shard: &str) {
             let _ = std::fs::remove_file(self.dir.join(shard));
+            self.sample();
         }
     }
 
@@ -525,6 +578,12 @@ fn streaming_holds_at_most_one_input_shard() {
 
     assert_eq!(summary.shards_written, 2);
     assert_eq!(
+        source.resident(),
+        0,
+        "the loop finished with a shard still on disk; `release` was not called \
+         for it, and on a real checkpoint that is tens of gigabytes not freed"
+    );
+    assert_eq!(
         *source.peak.borrow(),
         1,
         "at most one input shard may be resident; peak was {}",
@@ -536,4 +595,260 @@ fn streaming_holds_at_most_one_input_shard() {
 #[cfg(feature = "huggingface")]
 fn out_path_in(dir: &tempfile::TempDir) -> std::path::PathBuf {
     dir.path().join("observed-out").join("model.gguf")
+}
+
+/// An input shard whose tensors are all unmappable must not desynchronise the
+/// output numbering.
+///
+/// `plan_by_input_shard` closes the gap such a shard leaves, so output shard
+/// numbers stop matching physical shard positions. A loop that iterates the
+/// shard list with `enumerate()` and uses that index as the output shard
+/// number then writes an empty file for the skipped shard AND drops the next
+/// shard's tensors entirely -- silently, reporting success.
+#[cfg(feature = "huggingface")]
+#[test]
+fn a_shard_of_unmappable_tensors_does_not_lose_the_next_shards_tensors() {
+    use common::StEntry;
+
+    const HIDDEN: usize = 32;
+    const VOCAB: usize = 64;
+    let bf16 = |vals: &[f32]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+            .collect()
+    };
+    let ramp =
+        |n: usize, off: f32| -> Vec<f32> { (0..n).map(|i| (i as f32) * 0.001 + off).collect() };
+
+    let src = tempfile::TempDir::new().unwrap();
+    let s0 = "model-00001-of-00003.safetensors";
+    let s1 = "model-00002-of-00003.safetensors";
+    let s2 = "model-00003-of-00003.safetensors";
+
+    let a: Vec<StEntry> = vec![(
+        "model.embed_tokens.weight".to_string(),
+        vec![VOCAB, HIDDEN],
+        "BF16",
+        bf16(&ramp(VOCAB * HIDDEN, 0.0)),
+    )];
+    // Nothing here maps to a GGUF name: a rotary cache is a real thing HF
+    // checkpoints ship and this crate does not convert.
+    let b: Vec<StEntry> = vec![(
+        "model.layers.0.self_attn.rotary_emb.inv_freq".to_string(),
+        vec![HIDDEN],
+        "BF16",
+        bf16(&ramp(HIDDEN, 9.0)),
+    )];
+    let c: Vec<StEntry> = vec![(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        vec![HIDDEN, HIDDEN],
+        "BF16",
+        bf16(&ramp(HIDDEN * HIDDEN, 1.0)),
+    )];
+
+    common::write_mixed_safetensors(&src.path().join(s0), &a);
+    common::write_mixed_safetensors(&src.path().join(s1), &b);
+    common::write_mixed_safetensors(&src.path().join(s2), &c);
+
+    let mut weight_map = serde_json::Map::new();
+    for (entries, shard) in [(&a, s0), (&b, s1), (&c, s2)] {
+        for (n, ..) in entries {
+            weight_map.insert(n.clone(), serde_json::Value::String(shard.to_string()));
+        }
+    }
+    std::fs::write(
+        src.path().join("model.safetensors.index.json"),
+        serde_json::json!({ "weight_map": weight_map }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        src.path().join("config.json"),
+        serde_json::json!({
+            "model_type": "llama", "vocab_size": VOCAB, "hidden_size": HIDDEN,
+            "intermediate_size": HIDDEN * 2, "num_hidden_layers": 1,
+            "num_attention_heads": 4, "num_key_value_heads": 4,
+            "max_position_embeddings": 128, "rms_norm_eps": 1e-6
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("gapped.gguf");
+    let source = llama_rs::convert::hub::LocalShards {
+        dir: src.path().to_path_buf(),
+        shards: vec![s0.to_string(), s1.to_string(), s2.to_string()],
+    };
+    let summary = llama_rs::convert::hub::convert_streaming(
+        &source,
+        &out,
+        &ConvertOptions::default(),
+        "test/gapped",
+    )
+    .expect("conversion must succeed");
+
+    assert_eq!(
+        summary.tensors, 2,
+        "two mappable tensors across three input shards"
+    );
+
+    let gguf = GgufFile::open(out_dir.path()).expect("output must open");
+    // The tensor from the shard AFTER the gap is the one that goes missing.
+    assert!(
+        gguf.data.get_tensor("blk.0.attn_q.weight").is_some(),
+        "the shard after the unmappable one lost its tensors: {:?}",
+        gguf.data
+            .tensors
+            .iter()
+            .map(|t| &t.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(gguf.data.get_tensor("token_embd.weight").is_some());
+    assert_eq!(gguf.data.tensors.len(), 2);
+}
+
+/// A conversion that fails partway must leave the source checkpoint's index
+/// exactly as it found it.
+///
+/// The loop narrows `model.safetensors.index.json` in the work directory, and
+/// for a local source that is the user's own checkpoint -- a directory this
+/// tool only reads from. Restoring at the end of the happy path is not
+/// enough: every step can fail with `?`, and any of them would leave the
+/// index permanently describing one shard, silently, while the process
+/// reports only the conversion error.
+#[cfg(feature = "huggingface")]
+#[test]
+fn a_failed_conversion_still_restores_the_source_index() {
+    use std::path::{Path, PathBuf};
+
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+    let index_path = src.path().join("model.safetensors.index.json");
+    let before = std::fs::read_to_string(&index_path).unwrap();
+
+    /// Fails on the second shard, after the first has already narrowed the
+    /// index -- the exact window where the old code abandoned it.
+    struct FailsOnSecond {
+        dir: PathBuf,
+        shards: Vec<String>,
+        /// Set once the on-disk index has actually been narrowed, so the
+        /// restoration assertion below cannot pass vacuously against a file
+        /// that was never touched.
+        narrowed: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl llama_rs::convert::hub::ShardSource for FailsOnSecond {
+        fn shards(&self) -> &[String] {
+            &self.shards
+        }
+        fn work_dir(&self) -> &Path {
+            &self.dir
+        }
+        fn ensure_local(&self, shard: &str) -> Result<(), llama_rs::gguf::GgufError> {
+            // `-00002-of-`, not `contains("00002")`: every filename in a
+            // two-shard set ends `-of-00002`, so the loose predicate failed
+            // on the FIRST shard and the narrowing this test exists to
+            // observe never happened.
+            if shard.starts_with("model-00002-of-") {
+                // Observe the narrowed index before failing: this is the exact
+                // window the old code abandoned it in.
+                let text = std::fs::read_to_string(self.dir.join("model.safetensors.index.json"))
+                    .unwrap_or_default();
+                let entries = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v["weight_map"].as_object().map(|m| m.len()))
+                    .unwrap_or(0);
+                self.narrowed.set(entries > 0 && entries < 4);
+                return Err(llama_rs::gguf::GgufError::InvalidData(
+                    "simulated mid-conversion failure".into(),
+                ));
+            }
+            Ok(())
+        }
+        fn read_header(&self, shard: &str) -> Result<Vec<u8>, llama_rs::gguf::GgufError> {
+            llama_rs::convert::hub::read_header_from_file(&self.dir.join(shard))
+        }
+        fn release(&self, _shard: &str) {}
+    }
+
+    let narrowed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let err = llama_rs::convert::hub::convert_streaming(
+        &FailsOnSecond {
+            dir: src.path().to_path_buf(),
+            shards,
+            narrowed: std::rc::Rc::clone(&narrowed),
+        },
+        &out_dir.path().join("partial.gguf"),
+        &ConvertOptions::default(),
+        "test/fails",
+    )
+    .expect_err("the source is rigged to fail on the second shard");
+    assert!(err.to_string().contains("simulated"), "{err}");
+
+    assert!(
+        narrowed.get(),
+        "the source never narrowed the index, so this test would pass with or \
+         without the restoration it claims to check -- exactly the trap its own \
+         history records springing once before"
+    );
+
+    let after = std::fs::read_to_string(&index_path).unwrap();
+    let (a, b): (serde_json::Value, serde_json::Value) = (
+        serde_json::from_str(&before).unwrap(),
+        serde_json::from_str(&after).unwrap(),
+    );
+    assert_eq!(
+        a, b,
+        "a failed conversion left the user's index narrowed; it must be restored \
+         on every exit path, not just success"
+    );
+}
+
+/// An index that exists but cannot be read must abort, not be deleted.
+///
+/// `read_to_string(..).ok()` collapsed "there is no index" into "the index
+/// could not be read". The guard's `None` arm does not restore, it REMOVES --
+/// so a partially written index, an EACCES, or invalid UTF-8 made the run
+/// narrow a file it had no backup of and then delete it outright, reporting
+/// `index_restored: true` on the way out.
+#[cfg(all(feature = "huggingface", unix))]
+#[test]
+fn an_unreadable_index_aborts_rather_than_being_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let src = tempfile::TempDir::new().unwrap();
+    let shards = write_two_shard_checkpoint(src.path());
+    let index_path = src.path().join("model.safetensors.index.json");
+
+    // Unreadable, but present. Root ignores mode bits, so skip there rather
+    // than assert something the environment cannot produce.
+    std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_to_string(&index_path).is_ok() {
+        eprintln!("skipping: running as root, mode 000 is not enforced");
+        return;
+    }
+
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let result = llama_rs::convert::hub::convert_streaming(
+        &llama_rs::convert::hub::LocalShards {
+            dir: src.path().to_path_buf(),
+            shards,
+        },
+        &out_dir.path().join("out.gguf"),
+        &ConvertOptions::default(),
+        "test/unreadable",
+    );
+
+    std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let err = result.expect_err("an index that cannot be read must not be treated as absent");
+    assert!(
+        err.to_string().contains("cannot read"),
+        "the error must say the index could not be read: {err}"
+    );
+    assert!(
+        index_path.exists(),
+        "the index was DELETED after failing to be read -- the run destroyed a \
+         file it never backed up"
+    );
 }
