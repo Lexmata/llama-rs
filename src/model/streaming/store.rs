@@ -124,6 +124,28 @@ impl WeightSource {
         };
         slice.ok_or_else(|| format!("tensor bytes out of range for {}", spec.name))
     }
+
+    /// The tensor's bytes as an owned buffer, read positionally from the
+    /// file rather than copied out of the mmap.
+    ///
+    /// This is the expert-streaming hot path. Page-fault-driven copies ran at
+    /// 400-750 MB/s per node against drives measured at 6.7 GB/s; one
+    /// `read_exact_at` per tensor lets the device serve the range as a single
+    /// large request. On any I/O error it falls back to the mmap copy, so the
+    /// result is identical either way -- only the speed differs.
+    pub fn read_owned(&self, spec: &TensorSpec) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; spec.len];
+        let read = match self {
+            Self::Gguf(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
+            Self::SafeTensors(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
+        };
+        match read {
+            Some(Ok(())) => Ok(buf),
+            // Out of range is a hard error either way; let `bytes` name it.
+            None => self.bytes(spec).map(|b| b.to_vec()),
+            Some(Err(_)) => self.bytes(spec).map(|b| b.to_vec()),
+        }
+    }
 }
 
 /// One routed expert, materialized and ready for `MoeExpert::forward`.
@@ -1631,7 +1653,7 @@ impl ExpertStoreInner {
     /// raw copy — requant never fails a fetch.
     fn materialize_owned(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
-            let bytes = self.source.bytes(ts)?;
+            let bytes = self.source.read_owned(ts)?;
             let (data, dtype) = self.maybe_requant(ts, bytes);
             let mut t = Tensor::new(data, ts.shape.clone(), dtype)
                 .map_err(|e| format!("owned tensor for {}: {e}", ts.name))?;
@@ -1659,7 +1681,7 @@ impl ExpertStoreInner {
     /// actually succeeds (`requant_bf16_to_q8_0` can still return `None`
     /// for a byte length that doesn't match `numel`, e.g. odd-length data —
     /// that also falls through to the raw-copy warning path below).
-    fn maybe_requant(&self, ts: &TensorSpec, bytes: &[u8]) -> (Vec<u8>, DType) {
+    fn maybe_requant(&self, ts: &TensorSpec, bytes: Vec<u8>) -> (Vec<u8>, DType) {
         if self.config.requant == Some(RequantMode::Q8_0) {
             let numel: usize = ts.shape.iter().product();
             let is_f16 = ts.dtype == DType::F16;
@@ -1667,7 +1689,7 @@ impl ExpertStoreInner {
             if (is_f16 || is_bf16)
                 && numel > 0
                 && numel.is_multiple_of(32)
-                && let Some(q) = requant_bf16_to_q8_0(bytes, is_f16)
+                && let Some(q) = requant_bf16_to_q8_0(&bytes, is_f16)
             {
                 return (q, DType::Q8_0);
             }
@@ -1683,7 +1705,7 @@ impl ExpertStoreInner {
                 );
             }
         }
-        (bytes.to_vec(), ts.dtype)
+        (bytes, ts.dtype)
     }
 
     /// ViewOnly (1a): zero-copy tensors pointing into the mmap.

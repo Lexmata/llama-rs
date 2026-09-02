@@ -126,6 +126,8 @@ impl SafeTensorInfo {
 #[derive(Debug)]
 pub struct SafeTensorsFile {
     mmap: Mmap,
+    /// Kept for positional reads; see `GgufFile::read_tensor_range`.
+    file: File,
     tensors: HashMap<String, SafeTensorInfo>,
     data_offset: usize, // = 8 + header_size
 }
@@ -235,6 +237,7 @@ impl SafeTensorsFile {
         }
 
         Ok(Self {
+            file,
             mmap,
             tensors,
             data_offset,
@@ -433,6 +436,23 @@ impl ShardedSafeTensors {
     /// Bounds-checked raw slice by (shard, data-relative offset, len).
     /// The streaming layer's only byte-access path for SafeTensors,
     /// mirroring `GgufFile::tensor_slice`.
+    /// Positional read of a tensor range; see `GgufFile::read_tensor_range`.
+    pub fn read_tensor_range(
+        &self,
+        shard: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<std::io::Result<()>> {
+        use std::os::unix::fs::FileExt;
+        let f = self.shards.get(shard)?;
+        let start = offset.checked_add(f.data_offset as u64)?;
+        let end = start.checked_add(buf.len() as u64)?;
+        if end > f.mmap.len() as u64 {
+            return None;
+        }
+        Some(f.file.read_exact_at(buf, start))
+    }
+
     pub fn tensor_slice(&self, shard: usize, offset: u64, len: usize) -> Option<&[u8]> {
         let file = self.shards.get(shard)?;
         let start = usize::try_from(offset)

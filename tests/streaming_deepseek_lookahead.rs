@@ -68,3 +68,32 @@ fn lookahead_is_bit_identical_to_off_and_to_resident() {
         "Lookahead must match resident byte for byte"
     );
 }
+
+/// The positional-read path must return exactly the bytes the mmap holds, for
+/// every expert tensor. `read_owned` is the streaming hot path; a wrong offset
+/// or length here would load the wrong expert and produce plausible output.
+#[test]
+fn positional_reads_match_the_mmap_for_every_expert() {
+    use llama_rs::gguf::GgufFile;
+    use llama_rs::model::streaming::WeightSource;
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let gguf = std::sync::Arc::new(GgufFile::open(&path).unwrap());
+    let source = WeightSource::Gguf(std::sync::Arc::clone(&gguf));
+    let mut checked = 0;
+    for t in &gguf.data.tensors {
+        if !t.name.contains("_exps.") {
+            continue;
+        }
+        let spec = gguf.tensor_spec(&t.name).expect("spec for every tensor");
+        let via_mmap = source.bytes(&spec).unwrap().to_vec();
+        let via_pread = source.read_owned(&spec).unwrap();
+        assert_eq!(via_pread.len(), via_mmap.len(), "{}: length", t.name);
+        assert!(
+            via_pread == via_mmap,
+            "{}: bytes differ between pread and mmap",
+            t.name
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "fixture has no expert tensors");
+}
