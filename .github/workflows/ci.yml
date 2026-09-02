@@ -45,7 +45,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nvidia-cuda-toolkit
       - name: Install protoc
         run: sudo apt-get install -y protobuf-compiler
-      - run: cargo clippy --features cuda --all-targets -- -D warnings
+      # `distributed` too: the shard's capability probe has a cuda-only
+      # branch that nothing else compiles, and it was broken for weeks with
+      # cuda and distributed each green on their own (CAI-55).
+      - run: cargo clippy --features cuda,distributed --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})

@@ -159,6 +159,22 @@ impl CudaBackend {
         format!("CUDA Device {}", self.config.device_index)
     }
 
+    /// Total device memory in bytes, or 0 if the driver refuses to say.
+    pub fn total_memory(&self) -> usize {
+        self.ctx
+            .mem_get_info()
+            .map(|(_free, total)| total)
+            .unwrap_or(0)
+    }
+
+    /// Currently free device memory in bytes, or 0 if the driver refuses to say.
+    pub fn free_memory(&self) -> usize {
+        self.ctx
+            .mem_get_info()
+            .map(|(free, _total)| free)
+            .unwrap_or(0)
+    }
+
     #[cfg(not(feature = "cuda"))]
     pub fn device_name(&self) -> String {
         "CUDA disabled".to_string()
