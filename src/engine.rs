@@ -125,6 +125,13 @@ pub struct EngineConfig {
     #[serde(skip)]
     pub streaming: Option<crate::model::streaming::StreamingConfig>,
 
+    /// Path to a cluster TOML. When set, the model runs pipeline-parallel
+    /// across the shards it names instead of locally; `model_path` is the
+    /// checkpoint on THIS node, and with `local_load` every shard reads its
+    /// own copy at the same path. CLI-only (`run --distributed`).
+    #[serde(skip)]
+    pub distributed_cluster: Option<String>,
+
     /// Enable DSA (DeepSeek Sparse Attention) sparse selection for GLM-5.2
     /// models. `true` (the default) engages sparse top-k attention whenever
     /// the loaded model carries DSA indexer weights; `false` forces every
@@ -159,6 +166,7 @@ impl Default for EngineConfig {
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
             streaming: None,
+            distributed_cluster: None,
             dsa_enabled: true,
             dsa_top_k: None,
         }
@@ -397,6 +405,13 @@ pub struct Engine {
     expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
 }
 
+/// See `Engine::gguf_tail`.
+struct GgufTail {
+    chat_template: ChatTemplate,
+    add_bos: bool,
+    sampler_config: SamplerConfig,
+}
+
 /// Auto-pin hottest experts from the usage file, now that the store's
 /// layers are registered and the budget floor has been validated. Advisory
 /// — `auto_pin` never fails load; it only warns. Shared by the GGUF/MLA and
@@ -542,6 +557,19 @@ impl Engine {
         let path = std::path::Path::new(&config.model_path);
 
         // Detect format by extension or directory contents
+        // Only the GGUF constructor honours `distributed_cluster`. State that
+        // positively: an enumerated list of unsupported formats let `.onnx`
+        // through to a single-node load that silently ignored the cluster.
+        if config.distributed_cluster.is_some() {
+            let p = std::path::Path::new(&config.model_path);
+            let is_gguf = p.extension().and_then(|e| e.to_str()) == Some("gguf");
+            if !is_gguf {
+                return Err(EngineError::Other(format!(
+                    "--distributed requires a GGUF checkpoint (.gguf); got {}",
+                    p.display()
+                )));
+            }
+        }
         match path.extension().and_then(|e| e.to_str()) {
             #[cfg(feature = "onnx")]
             Some("onnx") => Self::load_onnx(config),
@@ -556,6 +584,187 @@ impl Engine {
             }
             _ => Self::load_gguf(config),
         }
+    }
+
+    /// Build an engine whose model runs across a cluster.
+    ///
+    /// The tokenizer and chat template come from the local GGUF exactly as in
+    /// the single-node path; only the model differs. With `local_load` the
+    /// coordinator's resident footprint is the embedding, final norm and
+    /// output projection -- the checkpoint never has to fit here. Without it
+    /// the legacy `setup` path streams every tensor from this node, which
+    /// works for dense models that fit and nothing else.
+    ///
+    /// Requires a multi-thread tokio runtime on the calling thread:
+    /// `DistributedModel::forward` bridges into async with `block_in_place`,
+    /// and so does cluster setup here.
+    #[cfg(feature = "distributed")]
+    fn load_distributed(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::{ClusterConfig, Coordinator};
+
+        let mut cluster = ClusterConfig::from_file(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        // The TOML's `model_path` is where the SHARDS find the checkpoint; the
+        // CLI argument is the coordinator's copy. They are usually the same
+        // path on every node, so an empty TOML value falls back to the
+        // argument -- but a TOML value is never overwritten, because it is
+        // the only place a different shard-side location can be named.
+        if cluster.model_path.is_empty() {
+            cluster.model_path = config.model_path.clone();
+        } else if cluster.model_path != config.model_path {
+            eprintln!(
+                "note: shards will open {} while this node opens {}",
+                cluster.model_path, config.model_path
+            );
+        }
+        // `use_gpu` in the TOML governs the SHARDS and is left alone: the
+        // coordinator's --gpu says nothing about what the worker nodes have.
+        if let Some(n) = config.max_context_len {
+            cluster.max_seq_len = n;
+        }
+        // The CLI's DSA and streaming flags reach the shards, or they are
+        // parsed, validated and silently dropped -- `--dsa off` exists to
+        // isolate DSA bugs and was a no-op here.
+        // CLI flags override the TOML only when the operator actually set
+        // them; the defaults (`--dsa on`, no top-k) must not clobber a TOML
+        // that says otherwise.
+        if !config.dsa_enabled {
+            cluster.dsa_enabled = false;
+        }
+        if let Some(k) = config.dsa_top_k {
+            cluster.dsa_top_k = k as u32;
+        }
+        if let Some(st) = &config.streaming
+            && st.enabled
+        {
+            cluster.streaming = true;
+            if let Some(b) = st.budget_bytes {
+                cluster.streaming_budget_bytes = b;
+            }
+            cluster.streaming_config = Some(st.clone());
+        }
+        if config.kv_cache_type != crate::model::KVCacheType::F32 {
+            return Err(EngineError::Other(
+                "--kv-cache-type is not supported with --distributed: the shards own the \
+                 KV caches and hold them in F32"
+                    .into(),
+            ));
+        }
+        if config.use_mtp {
+            eprintln!(
+                "note: --mtp is not available on the distributed path; decoding one token \
+                 at a time"
+            );
+        }
+
+        let handle = crate::distributed::multi_thread_runtime().ok_or_else(|| {
+            EngineError::Other("distributed inference requires a multi-thread tokio runtime".into())
+        })?;
+        let coordinator = Coordinator::new(cluster.clone());
+        let model = tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                if cluster.local_load {
+                    coordinator.setup_local().await
+                } else {
+                    coordinator.setup().await
+                }
+            })
+        })
+        .map_err(|e| EngineError::Other(format!("cluster setup failed: {e}")))?;
+
+        let model_config = model.config().clone();
+        eprintln!(
+            "Distributed model: {} layers across {} shards ({} load)",
+            model_config.num_layers,
+            cluster.shards.len(),
+            if cluster.local_load {
+                "local"
+            } else {
+                "streamed"
+            }
+        );
+
+        // The coordinator's own compute is the LM head matvec and the final
+        // norm; `--gpu` applies to it like anywhere else.
+        let backend: Arc<dyn Backend> = if config.use_gpu {
+            Self::coordinator_gpu_backend()
+        } else {
+            Arc::new(crate::backend::cpu::CpuBackend::new())
+        };
+        let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
+        Ok(Self {
+            gguf: Some(gguf),
+            model: Box::new(model),
+            tokenizer,
+            config: model_config,
+            backend,
+            sampler_config: tail.sampler_config,
+            chat_template: tail.chat_template,
+            add_bos: tail.add_bos,
+            engine_config: config,
+            expert_store: None,
+        })
+    }
+
+    /// A GPU backend for the coordinator when one is compiled in and usable,
+    /// else CPU with a note -- never silently.
+    #[cfg(feature = "distributed")]
+    fn coordinator_gpu_backend() -> Arc<dyn Backend> {
+        #[cfg(feature = "cuda")]
+        {
+            match crate::backend::cuda::CudaBackend::new() {
+                Ok(b) => return Arc::new(b),
+                Err(e) => eprintln!(
+                    "note: --gpu requested but CUDA unavailable on the coordinator ({e}); using CPU"
+                ),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        eprintln!("note: --gpu requested but this build has no GPU backend; coordinator uses CPU");
+        Arc::new(crate::backend::cpu::CpuBackend::new())
+    }
+
+    /// The parts of an engine that come from the GGUF and the request rather
+    /// than from the model: chat template, BOS policy, sampler settings.
+    /// Shared by every GGUF-backed constructor so they cannot drift.
+    fn gguf_tail(gguf: &GgufFile, tokenizer: &Tokenizer, config: &EngineConfig) -> GgufTail {
+        let chat_template = ChatTemplate::detect(gguf);
+        // If the GGUF explicitly says add_bos_token, use that. Otherwise only
+        // add BOS when the model actually defines a bos_token_id.
+        let add_bos = gguf
+            .data
+            .get_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(tokenizer.has_explicit_bos);
+        let sampler_config = SamplerConfig {
+            temperature: config.temperature,
+            top_k: config.top_k,
+            top_p: config.top_p,
+            repeat_penalty: config.repeat_penalty,
+            seed: config.seed,
+            ..Default::default()
+        };
+        GgufTail {
+            chat_template,
+            add_bos,
+            sampler_config,
+        }
+    }
+
+    #[cfg(not(feature = "distributed"))]
+    fn load_distributed(
+        _config: EngineConfig,
+        _gguf: GgufFile,
+        _tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        Err(EngineError::Other(format!(
+            "--distributed {cluster_path} requires a build with --features distributed"
+        )))
     }
 
     /// Load from a GGUF model file (existing path).
@@ -579,6 +788,10 @@ impl Engine {
             Tokenizer::from_gguf(&gguf)?
         };
         tracing::info!("Vocabulary size: {}", tokenizer.vocab_size);
+
+        if let Some(cluster_path) = config.distributed_cluster.clone() {
+            return Self::load_distributed(config, gguf, tokenizer, &cluster_path);
+        }
 
         // Load model weights
         tracing::info!("Loading model weights...");
@@ -658,27 +871,8 @@ impl Engine {
         auto_pin_store(&expert_store);
 
         // Detect chat template
-        let chat_template = ChatTemplate::detect(&gguf);
-        tracing::info!("Chat template: {:?}", chat_template);
-
-        // Check BOS token preference.
-        // If the GGUF explicitly says add_bos_token, use that. Otherwise only
-        // add BOS when the model actually defines a bos_token_id.
-        let add_bos = gguf
-            .data
-            .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(tokenizer.has_explicit_bos);
-
-        // Build sampler config
-        let sampler_config = SamplerConfig {
-            temperature: config.temperature,
-            top_k: config.top_k,
-            top_p: config.top_p,
-            repeat_penalty: config.repeat_penalty,
-            seed: config.seed,
-            ..Default::default()
-        };
-
+        let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
+        tracing::info!("Chat template: {:?}", tail.chat_template);
         tracing::info!("Engine ready");
 
         Ok(Self {
@@ -687,9 +881,9 @@ impl Engine {
             tokenizer,
             config: model_config,
             backend,
-            sampler_config,
-            chat_template,
-            add_bos,
+            sampler_config: tail.sampler_config,
+            chat_template: tail.chat_template,
+            add_bos: tail.add_bos,
             engine_config: config,
             expert_store,
         })

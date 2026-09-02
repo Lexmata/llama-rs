@@ -3,7 +3,7 @@
 //! Wraps the pipeline executor to provide transparent distributed inference
 //! through the same `Model` interface used by `Engine`.
 
-use tokio::runtime::Handle;
+use std::sync::Arc;
 
 use crate::backend::Backend;
 use crate::model::layers::{Linear, NormLayer};
@@ -57,16 +57,65 @@ impl DistributedModel {
     }
 
     /// Dequantize the embedding table to f32 for token lookup.
-    fn dequantize_embeddings(&self, backend: &dyn Backend) -> ModelResult<Vec<f32>> {
-        if self.token_embedding.dtype() == DType::F32 {
-            return Ok(self.token_embedding.as_f32()?.to_vec());
+    /// One embedding row, dequantized on its own.
+    ///
+    /// The table is `[vocab, hidden]` row-major and every GGUF quantization
+    /// blocks along the last dimension, so row `t` is a contiguous byte span
+    /// and can be dequantized without touching the other 150k rows. Earlier
+    /// versions dequantized the whole table per token, then once and kept the
+    /// f32 copy -- 4.7 GB resident for Kimi-class vocabularies, twice that
+    /// while building it. A row is a few KB.
+    fn embedding_row(&self, token: usize, backend: &dyn Backend) -> ModelResult<Vec<f32>> {
+        let hidden = self.config.hidden_size;
+        let dtype = self.token_embedding.dtype();
+        let bs = dtype.block_size();
+        if !hidden.is_multiple_of(bs) {
+            return Err(ModelError::ConfigError(format!(
+                "hidden_size {hidden} is not a multiple of the embedding block size {bs}"
+            )));
         }
-
-        let vocab_size = self.config.vocab_size;
-        let hidden_size = self.config.hidden_size;
-        let mut out = Tensor::zeros(vec![vocab_size, hidden_size], DType::F32);
-        backend.dequantize(&self.token_embedding, &mut out)?;
+        let row_bytes = hidden / bs * dtype.block_bytes();
+        let data = self.token_embedding.data();
+        let (start, end) = (token * row_bytes, (token + 1) * row_bytes);
+        // The metadata's vocab_size and the tensor's real row count can
+        // disagree; the guard on the token id alone cannot see that.
+        if end > data.len() {
+            return Err(ModelError::InvalidMetadata {
+                key: "token_embd.weight".into(),
+                message: format!(
+                    "token {token} needs bytes {start}..{end} but the table holds {}",
+                    data.len()
+                ),
+            });
+        }
+        if dtype == DType::F32 {
+            return Ok(data[start..end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect());
+        }
+        let row = Tensor::new(data[start..end].to_vec(), vec![1, hidden], dtype)?;
+        let mut out = Tensor::zeros(vec![1, hidden], DType::F32);
+        backend.dequantize(&row, &mut out)?;
         Ok(out.as_f32()?.to_vec())
+    }
+
+    /// A context sized for what the coordinator actually runs: nothing.
+    ///
+    /// The trait default builds a full dense KV cache from `config()` -- for a
+    /// 78-layer model at native context that is hundreds of GiB reserved on a
+    /// node that runs no layers. The coordinator only reads
+    /// `kv_cache.seq_len`, so a zero-layer cache carries everything it uses.
+    fn empty_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
+        let mut cfg = self.config.clone();
+        cfg.num_layers = 0;
+        cfg.kv_source_layer = None;
+        // Otherwise `build_kv_cache` takes the heterogeneous branch with an
+        // empty mapping and panics.
+        cfg.attention_layer_configs = None;
+        InferenceContext::new(&cfg, backend)
     }
 
     /// Compute logits from hidden state.
@@ -82,7 +131,38 @@ impl DistributedModel {
 }
 
 impl Model for DistributedModel {
+    fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
+        self.empty_context(backend)
+    }
+
     fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let hidden = self.run_pipeline(tokens, ctx)?;
+        self.compute_logits(&hidden, ctx.backend.as_ref())
+    }
+
+    /// Final-layer hidden state after the final norm, as `LlamaModel` exposes
+    /// it. Without this override the trait default refused, and `Engine::embed`
+    /// on a distributed engine failed outright.
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let hidden = self.run_pipeline(tokens, ctx)?;
+        let backend = ctx.backend.as_ref();
+        let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
+        self.norm.forward(&hidden, &mut normed, backend)?;
+        Ok(normed)
+    }
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn architecture(&self) -> Architecture {
+        self.architecture
+    }
+}
+
+impl DistributedModel {
+    /// Feed `tokens` through the pipeline one at a time and return the last
+    /// token's output hidden state (before the final norm).
+    fn run_pipeline(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
         let backend = ctx.backend.as_ref();
 
         let new_pos = ctx.position + tokens.len();
@@ -93,17 +173,29 @@ impl Model for DistributedModel {
             });
         }
 
-        let embedding_data = self.dequantize_embeddings(backend)?;
         let hidden_size = self.config.hidden_size;
         let vocab_size = self.config.vocab_size;
 
         // We need to call async pipeline.forward() from sync Model::forward().
         // Use the tokio runtime handle from the current async context.
-        let handle = Handle::try_current().map_err(|_| {
-            ModelError::ConfigError("distributed model requires a tokio runtime".into())
+        let handle = super::multi_thread_runtime().ok_or_else(|| {
+            ModelError::ConfigError(
+                "distributed model requires a multi-thread tokio runtime".into(),
+            )
         })?;
 
-        let mut hidden_buf = vec![0.0f32; hidden_size];
+        // A context at position 0 is a new sequence. The shards hold the real
+        // KV state and nothing else tells them; without this, `ctx.reset()`
+        // or a fresh context reused an old sequence's keys on every node.
+        if ctx.position == 0 {
+            tokio::task::block_in_place(|| {
+                handle.block_on(async {
+                    let mut pipeline = self.pipeline.lock().await;
+                    pipeline.reset_kv_caches().await
+                })
+            })
+            .map_err(|e| ModelError::ConfigError(format!("distributed reset failed: {e}")))?;
+        }
 
         for (token_offset, &token) in tokens.iter().enumerate() {
             let current_pos = ctx.position + token_offset;
@@ -116,10 +208,8 @@ impl Model for DistributedModel {
                 });
             }
 
-            // Look up embedding
-            let src = token_idx * hidden_size;
-            hidden_buf.copy_from_slice(&embedding_data[src..src + hidden_size]);
-            let hidden = Tensor::from_f32(&hidden_buf, vec![hidden_size])?;
+            let hidden =
+                Tensor::from_f32(&self.embedding_row(token_idx, backend)?, vec![hidden_size])?;
 
             // Send through the distributed pipeline (async -> sync bridge)
             let pipeline_result = tokio::task::block_in_place(|| {
@@ -136,18 +226,10 @@ impl Model for DistributedModel {
             if token_offset + 1 == tokens.len() {
                 ctx.position = new_pos;
                 ctx.kv_cache.seq_len = new_pos;
-                return self.compute_logits(&output_hidden, backend);
+                return Ok(output_hidden);
             }
         }
 
         Err(ModelError::ConfigError("No tokens to process".into()))
-    }
-
-    fn config(&self) -> &ModelConfig {
-        &self.config
-    }
-
-    fn architecture(&self) -> Architecture {
-        self.architecture
     }
 }

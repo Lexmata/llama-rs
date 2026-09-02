@@ -1770,6 +1770,23 @@ pub fn write_tiny_glm_dsa_gguf_full_mtp_shape(
     expert_top_k: usize,
     mtp_shape: MtpShape,
 ) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_dsa_gguf_full_scheduled(index_topk, expert_top_k, mtp_shape, None)
+}
+
+/// [`write_tiny_glm_dsa_gguf_full_mtp_shape`] with an explicit DSA schedule.
+///
+/// `schedule` is `(index_topk_freq, index_skip_topk_offset)`. Without it the
+/// GGUF carries neither key and the loader falls back to GLM-5.2's real
+/// values (freq 4, skip 3) -- which, on a four-layer fixture, means NO layer
+/// past the dense prefix ever runs the indexer. A test that needs a `Full`
+/// layer followed by a `Shared` one (a DSA selection actually being carried)
+/// has to say so here; `(2, 0)` gives Full at 1 and 3, Shared at 2.
+pub fn write_tiny_glm_dsa_gguf_full_scheduled(
+    index_topk: usize,
+    expert_top_k: usize,
+    mtp_shape: MtpShape,
+    schedule: Option<(usize, usize)>,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     const HIDDEN: usize = 32;
     const N_LAYERS: usize = 4;
     const N_HEADS: usize = 2;
@@ -1956,6 +1973,17 @@ pub fn write_tiny_glm_dsa_gguf_full_mtp_shape(
                     .collect(),
             }),
         );
+    if let Some((freq, skip)) = schedule {
+        b = b
+            .metadata(
+                format!("{arch}.attention.indexer.topk_frequency"),
+                MetadataValue::Uint32(freq as u32),
+            )
+            .metadata(
+                format!("{arch}.attention.indexer.skip_topk_offset"),
+                MetadataValue::Uint32(skip as u32),
+            );
+    }
 
     b = b.tensor(f32t(
         "token_embd.weight".into(),

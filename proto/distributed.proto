@@ -9,6 +9,13 @@ service ShardService {
     // Stream model layer weights from coordinator to shard.
     rpc LoadLayers(stream LayerData) returns (LoadResponse);
 
+    // Load this shard's configured layer range from a checkpoint on the
+    // shard's own disk. Nothing but the path crosses the wire; the shard
+    // builds its layers with the same loader a single-node run uses, so MoE
+    // experts and expert streaming come for free and the coordinator never
+    // has to hold weights it will not run.
+    rpc LoadLocal(LoadLocalRequest) returns (LoadResponse);
+
     // Run a forward pass through this shard's assigned layers.
     rpc Forward(ForwardRequest) returns (ForwardResponse);
 
@@ -63,6 +70,41 @@ message LayerData {
     repeated NamedTensor tensors = 2;
 }
 
+// Load the configured layer range from a local checkpoint.
+// The range itself comes from the preceding Configure call, so there is a
+// single source of truth for which layers this shard owns.
+message LoadLocalRequest {
+    // Path to the GGUF on the SHARD's filesystem.
+    string model_path = 1;
+    // Enable expert-weight streaming for MoE layers in the range.
+    bool streaming = 2;
+    // Streaming cache budget in bytes. Required when streaming is set: the
+    // LRU expert cache has no default size, and a shard cannot guess how
+    // much of its node's memory it may take.
+    uint64 streaming_budget_bytes = 3;
+    // DSA controls, mirroring the CLI's --dsa / --dsa-topk. The shard derives
+    // the schedule from its own checkpoint; these say whether to run it at
+    // all and with what top-k (0 = the model's own).
+    bool dsa_enabled = 4;
+    uint32 dsa_top_k = 5;
+    // The rest of the streaming configuration, so the CLI's knobs reach the
+    // shard instead of being replaced by defaults there. `streaming_requant`
+    // in particular changes numerics; dropping it made a distributed run
+    // compute a different model than the flags described.
+    uint32 streaming_io_threads = 6;
+    string streaming_cache = 7;      // "lru" | "view"
+    string streaming_requant = 8;    // "" | "q8_0"
+    string streaming_prefetch = 9;   // "off" | "deferred" | "lookahead"
+    uint64 streaming_pin_budget = 10;
+    uint32 streaming_repin = 11;
+    uint64 streaming_vram_budget = 12;
+    // Identity of the model the coordinator planned from, beyond the head
+    // geometry Configure carries. Two checkpoints can share every dimension
+    // Configure names and still be different models.
+    string expected_architecture = 13;
+    uint32 expected_vocab_size = 14;
+}
+
 message LoadResponse {
     bool success = 1;
     string message = 2;
@@ -81,6 +123,15 @@ message ForwardRequest {
     uint32 position = 2;
     // Current sequence length (number of valid KV cache entries after this step)
     uint32 seq_len = 3;
+    // DSA (DeepSeek Sparse Attention) selection in force for THIS token,
+    // as left by the previous stage. Per-token state, not configuration:
+    // a `Full` layer computes it and every following `Shared` layer attends
+    // over it, so when a stage boundary falls between them it has to
+    // travel with the hidden state or the receiving stage attends over
+    // nothing. `has_carried_selection` distinguishes "none in force" from
+    // an empty selection.
+    bool has_carried_selection = 4;
+    repeated uint32 carried_selection = 5;
 }
 
 message ForwardResponse {
@@ -90,6 +141,10 @@ message ForwardResponse {
     string error = 3;
     // Self-reported forward pass latency in microseconds (for load balancing)
     uint64 forward_latency_us = 4;
+    // The DSA selection in force after this stage's layers, for the next
+    // stage. See ForwardRequest.
+    bool has_carried_selection = 5;
+    repeated uint32 carried_selection = 6;
 }
 
 // ---------------------------------------------------------------------------

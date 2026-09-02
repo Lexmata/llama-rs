@@ -448,6 +448,7 @@ impl Config {
             kv_cache_type: parse_kv_cache_type(&self.model.kv_cache_type),
             use_mtp: false,
             streaming: None,
+            distributed_cluster: None,
             dsa_enabled: true,
             dsa_top_k: None,
         }

@@ -49,6 +49,9 @@ impl PipelineExecutor {
     /// norm + logits computation.
     pub async fn forward(&mut self, hidden: &Tensor, position: usize) -> DistributedResult<Tensor> {
         let mut current_hidden = hidden.clone();
+        // Fresh per token: a DSA selection is only meaningful at the position
+        // it was computed at. Starts empty and is handed from stage to stage.
+        let mut carried: Option<Vec<u32>> = None;
 
         for shard in &mut self.shards {
             let hidden_proto = tensor_to_proto(&current_hidden);
@@ -57,6 +60,8 @@ impl PipelineExecutor {
                 hidden_state: Some(hidden_proto),
                 position: position as u32,
                 seq_len: (position + 1) as u32,
+                has_carried_selection: carried.is_some(),
+                carried_selection: carried.clone().unwrap_or_default(),
             };
 
             let response = shard
@@ -86,6 +91,9 @@ impl PipelineExecutor {
             })?;
 
             current_hidden = tensor_from_proto(&output_proto)?;
+            carried = response
+                .has_carried_selection
+                .then_some(response.carried_selection);
         }
 
         Ok(current_hidden)

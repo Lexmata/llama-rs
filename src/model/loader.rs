@@ -135,6 +135,86 @@ impl ModelLoader {
         })
     }
 
+    /// Describe the model's layer partition WITHOUT materializing it.
+    ///
+    /// `build_model` reads every tensor. For a 744 GB checkpoint that means
+    /// the coordinator must hold the whole model before any shard receives a
+    /// byte, which is the single reason distributed inference cannot reach
+    /// the models expert streaming exists for.
+    ///
+    /// The GGUF is already mmapped and its tensor inventory -- name, shape,
+    /// dtype, offset -- lives in the header. Sizes therefore come from
+    /// metadata arithmetic and no tensor data is faulted in, the same move
+    /// `convert::hub` uses to plan a 756 GB conversion from SafeTensors
+    /// headers alone.
+    pub fn plan_only<P: AsRef<Path>>(path: P) -> ModelResult<ModelPlan> {
+        let loader = Self::load(path)?;
+        Ok(loader.plan())
+    }
+
+    /// The plan for an already-opened loader.
+    pub fn plan(&self) -> ModelPlan {
+        let mut layers: Vec<LayerPlan> = (0..self.config.num_layers)
+            .map(|index| LayerPlan {
+                index,
+                bytes: 0,
+                tensors: 0,
+            })
+            .collect();
+        let mut shared_bytes = 0u64;
+        let mut shared_tensors = 0usize;
+
+        for t in &self.gguf.data.tensors {
+            let bytes = t.data_size() as u64;
+            match layer_index_of(&t.name) {
+                // A `blk.N.` tensor whose N is past the declared layer count
+                // is counted as shared rather than dropped. Dropping it would
+                // understate the model and silently leave a weight unassigned
+                // -- the failure mode this plan exists to prevent.
+                Some(i) if i < layers.len() => {
+                    layers[i].bytes += bytes;
+                    layers[i].tensors += 1;
+                }
+                _ => {
+                    shared_bytes += bytes;
+                    shared_tensors += 1;
+                }
+            }
+        }
+
+        ModelPlan {
+            architecture: self.architecture,
+            config: self.config.clone(),
+            layers,
+            shared_bytes,
+            shared_tensors,
+        }
+    }
+
+    /// Build only the layers in `range`, as a pipeline shard does.
+    ///
+    /// Runs the same expert-budget validation `build_model` does, so a
+    /// streaming configuration the full build would refuse is refused here
+    /// too rather than being discovered on the first forward.
+    pub fn build_layers(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> ModelResult<Vec<TransformerLayer>> {
+        let layers = load_layers_in(self, range)?;
+        if let Some(store) = &self.expert_store {
+            store
+                .validate_budget(self.config.num_experts_per_token)
+                .map_err(ModelError::ConfigError)?;
+        }
+        Ok(layers)
+    }
+
+    /// Load the embedding, final norm and output projection -- the
+    /// coordinator's share of a pipeline-parallel model.
+    pub fn build_head_and_tail(&self) -> ModelResult<HeadAndTail> {
+        load_head_and_tail(self)
+    }
+
     /// Enable expert-weight streaming for this load. Must be called before
     /// `build_model`/`build_bert_model` — those consume `self` and the
     /// expert store is only wired into `load_moe_layer` at build time.
@@ -1276,16 +1356,13 @@ impl ModelSource for ModelLoader {
 /// token embeddings, transformer layers, output normalization, output
 /// projection, and PLIE tensors from the given source.
 pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
-    // Load token embeddings
-    let token_embedding = source.load_tensor("token_embd.weight")?;
-
-    // Load transformer layers
     let config = source.config();
-    let mut layers = Vec::with_capacity(config.num_layers);
-    for i in 0..config.num_layers {
-        let layer = load_transformer_layer(source, i)?;
-        layers.push(layer);
-    }
+    let layers = load_layers_in(source, 0..config.num_layers)?;
+    let HeadAndTail {
+        token_embedding,
+        norm,
+        output,
+    } = load_head_and_tail(source)?;
 
     // Log recurrent layer summary
     let recurrent_count = layers.iter().filter(|l| l.is_recurrent()).count();
@@ -1296,24 +1373,6 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
             layers.len()
         );
     }
-
-    // Load final normalization (LayerNorm if bias exists, else RMSNorm)
-    let norm_weight = apply_gemma_norm_weight_offset(source.load_tensor("output_norm.weight")?)?;
-    let norm = if let Some(bias) = source.try_load_tensor("output_norm.bias")? {
-        NormLayer::Layer(LayerNorm::new(norm_weight, bias, config.norm_eps)?)
-    } else {
-        NormLayer::RMS(RMSNorm::new(norm_weight, config.norm_eps)?)
-    };
-
-    // Load output projection (may be tied to embeddings)
-    let output_bias = source.try_load_tensor("output.bias")?;
-    let output = if config.tie_word_embeddings || source.try_load_tensor("output.weight")?.is_none()
-    {
-        Linear::new(token_embedding.clone(), output_bias)?
-    } else {
-        let output_weight = source.load_tensor("output.weight")?;
-        Linear::new(output_weight, output_bias)?
-    };
 
     // Gemma 4 PLIE: load shared per-layer embedding tensors
     let per_layer_token_embd = source.try_load_tensor("per_layer_token_embd.weight")?;
@@ -1369,6 +1428,73 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
         per_layer_proj_norm,
         n_epl,
     )
+}
+
+/// The pieces of a model that are not layers: embedding, final norm, output.
+///
+/// These are what a pipeline coordinator keeps locally while the layers live
+/// on other nodes.
+pub struct HeadAndTail {
+    pub token_embedding: Tensor,
+    pub norm: NormLayer,
+    pub output: Linear,
+}
+
+/// Build the transformer layers in `range` and nothing else.
+///
+/// This is the whole of what a pipeline shard needs from a checkpoint, and
+/// it is the same function `build_llama_model` uses for the full range -- so
+/// a shard that loads layers 26..52 locally gets byte-identical layers to the
+/// ones a single-node load would have built, MoE experts and expert
+/// streaming included. There is deliberately no second code path.
+pub fn load_layers_in(
+    source: &dyn ModelSource,
+    range: std::ops::Range<usize>,
+) -> ModelResult<Vec<TransformerLayer>> {
+    let num_layers = source.config().num_layers;
+    if range.end > num_layers {
+        return Err(ModelError::ConfigError(format!(
+            "layer range {}..{} exceeds the model's {num_layers} layers",
+            range.start, range.end
+        )));
+    }
+    let mut layers = Vec::with_capacity(range.len());
+    for i in range {
+        layers.push(load_transformer_layer(source, i)?);
+    }
+    Ok(layers)
+}
+
+/// Load the token embedding, final norm and output projection.
+///
+/// Three tensors, whatever the model's size -- the coordinator's entire
+/// resident footprint for a pipeline-parallel run.
+pub fn load_head_and_tail(source: &dyn ModelSource) -> ModelResult<HeadAndTail> {
+    let config = source.config();
+    let token_embedding = source.load_tensor("token_embd.weight")?;
+
+    // Final normalization: LayerNorm if a bias exists, else RMSNorm.
+    let norm_weight = apply_gemma_norm_weight_offset(source.load_tensor("output_norm.weight")?)?;
+    let norm = if let Some(bias) = source.try_load_tensor("output_norm.bias")? {
+        NormLayer::Layer(LayerNorm::new(norm_weight, bias, config.norm_eps)?)
+    } else {
+        NormLayer::RMS(RMSNorm::new(norm_weight, config.norm_eps)?)
+    };
+
+    // Output projection, possibly tied to the embedding.
+    let output_bias = source.try_load_tensor("output.bias")?;
+    let output = if config.tie_word_embeddings || source.try_load_tensor("output.weight")?.is_none()
+    {
+        Linear::new(token_embedding.clone(), output_bias)?
+    } else {
+        Linear::new(source.load_tensor("output.weight")?, output_bias)?
+    };
+
+    Ok(HeadAndTail {
+        token_embedding,
+        norm,
+        output,
+    })
 }
 
 /// Load a single transformer layer from any [`ModelSource`].
@@ -3711,5 +3837,204 @@ mod tests {
             msg.contains("index_n_heads") && msg.contains("exceeds supported maximum"),
             "error must name index_n_heads and its ceiling, got: {msg}"
         );
+    }
+}
+
+/// One layer's contribution to the partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerPlan {
+    pub index: usize,
+    /// On-disk bytes of every tensor belonging to this layer, experts
+    /// included. Experts are ~99% of a MoE layer, so a partition computed
+    /// without them balances on noise.
+    pub bytes: u64,
+    pub tensors: usize,
+}
+
+/// What a model looks like, without the model.
+#[derive(Debug, Clone)]
+pub struct ModelPlan {
+    pub architecture: Architecture,
+    pub config: ModelConfig,
+    pub layers: Vec<LayerPlan>,
+    /// Token embedding, final norm and output projection -- the pieces that
+    /// stay on the coordinator rather than belonging to any stage.
+    pub shared_bytes: u64,
+    pub shared_tensors: usize,
+}
+
+impl ModelPlan {
+    /// Total on-disk bytes of every tensor.
+    pub fn total_bytes(&self) -> u64 {
+        self.layers.iter().map(|l| l.bytes).sum::<u64>() + self.shared_bytes
+    }
+
+    /// Split the layers into `parts` contiguous ranges of roughly equal
+    /// BYTES.
+    ///
+    /// Equal layer counts would be wrong for the architectures this targets:
+    /// DeepSeek and GLM leave the first few layers dense, so those layers are
+    /// a couple of orders of magnitude smaller than the MoE layers after
+    /// them, and a count-balanced split hands one node the dense prefix and
+    /// nearly nothing else.
+    ///
+    /// Contiguity is not negotiable -- the stages form a pipeline, so a stage
+    /// must own a run of consecutive layers.
+    pub fn partition(&self, parts: usize) -> Vec<std::ops::Range<usize>> {
+        let n = self.layers.len();
+        // Never return an empty stage: a node assigned zero layers is a
+        // network hop that computes nothing.
+        // `n.max(1)` keeps the clamp valid for a layerless model: parts
+        // becomes 1, and the final-stage branch below emits `0..0`. No
+        // special case needed.
+        let parts = parts.clamp(1, n.max(1));
+        let total: u64 = self.layers.iter().map(|l| l.bytes).sum();
+        let mut ranges = Vec::with_capacity(parts);
+        let mut start = 0usize;
+        let mut acc = 0u64;
+
+        for p in 0..parts {
+            // Leave at least one layer for each remaining stage.
+            let remaining_stages = parts - p - 1;
+            let max_end = n - remaining_stages;
+            if p == parts - 1 {
+                ranges.push(start..n);
+                break;
+            }
+            // Target the running cumulative share rather than a per-stage
+            // quota, so rounding error cannot accumulate across stages.
+            let target = total * (p as u64 + 1) / parts as u64;
+            let mut end = start;
+            // Stop at whichever boundary sits CLOSER to the target, rather
+            // than at the first one past it. Stopping only after crossing
+            // overshoots badly when layers are uneven -- with a dense prefix
+            // and three huge MoE layers, "first past the target" swallowed
+            // five of six layers. Always take at least one layer, or a stage
+            // would be empty.
+            while end < max_end {
+                let after = acc + self.layers[end].bytes;
+                let closer = target.abs_diff(after) < target.abs_diff(acc);
+                if end > start && !closer {
+                    break;
+                }
+                acc = after;
+                end += 1;
+            }
+            ranges.push(start..end);
+            start = end;
+        }
+        ranges
+    }
+}
+
+/// Extract `N` from an internal tensor name like `blk.12.attn_q.weight`.
+/// Delegates to the diagnostics parser so there is one `blk.N` grammar.
+fn layer_index_of(name: &str) -> Option<usize> {
+    crate::diagnostics::compare::layer_index_from_name(name).map(|n| n as usize)
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    fn plan_with(sizes: &[u64]) -> ModelPlan {
+        ModelPlan {
+            architecture: Architecture::Llama,
+            config: ModelConfig::default(),
+            layers: sizes
+                .iter()
+                .enumerate()
+                .map(|(index, &bytes)| LayerPlan {
+                    index,
+                    bytes,
+                    tensors: 1,
+                })
+                .collect(),
+            shared_bytes: 0,
+            shared_tensors: 0,
+        }
+    }
+
+    /// The split must follow BYTES, not layer counts.
+    ///
+    /// This is the whole reason the plan measures sizes. DeepSeek and GLM
+    /// leave the first layers dense, so those layers are orders of magnitude
+    /// smaller than the MoE layers behind them; a count-balanced split hands
+    /// one node the dense prefix and almost no work.
+    ///
+    /// Six layers, with all the weight at the end: a count split would cut at
+    /// layer 3 and give stage 0 three tiny layers against stage 1's three
+    /// huge ones.
+    #[test]
+    fn the_partition_follows_bytes_not_layer_count() {
+        let plan = plan_with(&[1, 1, 1, 1000, 1000, 1000]);
+        let ranges = plan.partition(2);
+
+        let bytes_of = |r: &std::ops::Range<usize>| -> u64 {
+            plan.layers[r.clone()].iter().map(|l| l.bytes).sum()
+        };
+        let (a, b) = (bytes_of(&ranges[0]), bytes_of(&ranges[1]));
+
+        assert_ne!(
+            ranges[0],
+            0..3,
+            "cut at the midpoint by COUNT; the sizes were ignored"
+        );
+        // Perfect balance is impossible with these sizes; the requirement is
+        // that the heavier side is not more than ~2x the lighter, which a
+        // count split (3 vs 3000) violates by three orders of magnitude.
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        assert!(
+            hi <= lo * 2,
+            "unbalanced split: {a} vs {b} bytes for {ranges:?}"
+        );
+    }
+
+    /// Contiguity and coverage: a pipeline stage owns a run of consecutive
+    /// layers, and no layer may be dropped or shared between stages.
+    #[test]
+    fn every_layer_lands_in_exactly_one_contiguous_stage() {
+        for parts in 1..=5 {
+            let plan = plan_with(&[5, 1, 9, 3, 7, 2, 8, 4]);
+            let ranges = plan.partition(parts);
+            assert_eq!(ranges[0].start, 0);
+            assert_eq!(ranges.last().unwrap().end, 8);
+            for w in ranges.windows(2) {
+                assert_eq!(w[0].end, w[1].start, "gap or overlap in {ranges:?}");
+            }
+            assert!(
+                ranges.iter().all(|r| r.end > r.start),
+                "empty stage in {ranges:?}"
+            );
+        }
+    }
+
+    /// A layerless model yields one empty stage, not zero stages -- callers
+    /// zipping stages against nodes would otherwise silently get nothing.
+    #[test]
+    fn a_layerless_model_still_yields_one_stage() {
+        let ranges = plan_with(&[]).partition(4);
+        assert_eq!(ranges, vec![0..0]);
+    }
+
+    /// More stages than layers must collapse, not emit empty stages.
+    #[test]
+    fn asking_for_more_stages_than_layers_collapses() {
+        let plan = plan_with(&[1, 2, 3]);
+        let ranges = plan.partition(10);
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges.iter().all(|r| r.end == r.start + 1));
+    }
+
+    /// A layer whose index is past the declared count is counted as shared
+    /// rather than dropped -- an unassigned weight is the failure this whole
+    /// plan exists to prevent.
+    #[test]
+    fn a_tensor_name_without_a_layer_prefix_is_shared() {
+        assert_eq!(layer_index_of("blk.12.attn_q.weight"), Some(12));
+        assert_eq!(layer_index_of("token_embd.weight"), None);
+        assert_eq!(layer_index_of("output_norm.weight"), None);
+        assert_eq!(layer_index_of("blk.notanumber.weight"), None);
+        assert_eq!(layer_index_of("blk."), None);
     }
 }
