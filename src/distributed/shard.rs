@@ -883,6 +883,12 @@ impl ShardService for ShardServer {
                     .map_err(|e| {
                         Status::internal(format!("forward failed at layer {abs_idx}: {e}"))
                     })?;
+                    // Same router lookahead the single-node stack runs: warm
+                    // the next layer's predicted experts while its attention
+                    // computes. No-op unless the store is in Lookahead mode.
+                    if let Some(next) = layers.get(local_idx + 1) {
+                        crate::model::deepseek::lookahead_prefetch(next, &hidden, backend.as_ref());
+                    }
                 }
                 cache.seq_len = position + 1;
             }

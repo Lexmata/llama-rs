@@ -868,6 +868,9 @@ impl DeepSeekModel {
                     backend,
                     &mut carried_selection,
                 )?;
+                if let Some(next) = self.layers.get(layer_idx + 1) {
+                    lookahead_prefetch(next, &hidden, backend);
+                }
             }
             let mut normed = Tensor::zeros(vec![self.config.hidden_size], DType::F32);
             self.output_norm
@@ -1206,6 +1209,9 @@ impl DeepSeekModel {
                     backend,
                     &mut carried_selection,
                 )?;
+                if let Some(next) = self.layers.get(layer_idx + 1) {
+                    lookahead_prefetch(next, &hidden, backend);
+                }
             }
 
             last_hidden = hidden;
@@ -1637,6 +1643,65 @@ pub fn mla_cache_for_layers(
         }
     }
     cache
+}
+
+/// Router lookahead for the DeepSeek/GLM stack.
+///
+/// Layer `next` has not run yet, but its input is `hidden` -- the previous
+/// layer's output -- up to that layer's own attention, whose contribution to
+/// the residual is small relative to the routing decision. So apply `next`'s
+/// post-attention norm to `hidden`, run its router, and warm the predicted
+/// experts on the prefetch pool while `next`'s attention actually computes.
+/// Mispredictions only warm the cache: `Priority::Speculative` inserts are
+/// heat-free, so a lookahead run's heat profile equals a plain run's, and the
+/// real fetch in the FFN stays the correctness path (output is bit-identical).
+///
+/// This is the DeepSeek counterpart of the Llama stack's lookahead. Until it
+/// existed, `--streaming-prefetch lookahead` was a no-op for every MLA model,
+/// on one node and on every pipeline shard -- measured on the three-Spark
+/// GLM-5.2 run, where the GPUs sat at 0-5% waiting on expert I/O.
+///
+/// Gated on the store being in `Lookahead` mode, so an `Off` store pays
+/// nothing: no norm, no router matvec, no pool.
+pub fn lookahead_prefetch(next: &DeepSeekLayer, hidden: &Tensor, backend: &dyn Backend) {
+    use crate::model::moe::ExpertBank;
+    use crate::model::streaming::{PrefetchMode, Priority};
+
+    let DeepSeekFfn::Moe(moe) = &next.ffn else {
+        return;
+    };
+    let ExpertBank::Streamed {
+        store, layer_idx, ..
+    } = &moe.routed_experts
+    else {
+        return;
+    };
+    if store.prefetch_mode() != PrefetchMode::Lookahead {
+        return;
+    }
+    let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
+    if next
+        .post_attention_layernorm
+        .forward(hidden, &mut normed, backend)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(h) = normed.as_f32() else { return };
+    // One token: route the last row (decode); for a multi-row hidden the union
+    // over rows is what the batched path wants.
+    let hidden_dim = moe.hidden_dim;
+    let mut predicted: Vec<usize> = Vec::new();
+    for row in h.chunks_exact(hidden_dim) {
+        if let Ok((ids, _)) = moe.select_experts(row) {
+            predicted.extend(ids);
+        }
+    }
+    predicted.sort_unstable();
+    predicted.dedup();
+    if !predicted.is_empty() {
+        store.prefetch(*layer_idx, &predicted, Priority::Speculative);
+    }
 }
 
 /// One layer's forward against explicit cache slots, with the DSA gating
