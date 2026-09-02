@@ -21,12 +21,44 @@ use crate::tensor::Tensor;
 use super::proto::shard_service_server::{ShardService, ShardServiceServer};
 use super::proto::{
     AllReduceRequest, AllReduceResponse, CapabilitiesRequest, CapabilitiesResponse,
-    ConfigureRequest, ConfigureResponse, ForwardRequest, ForwardResponse, HealthRequest,
-    HealthResponse, LayerData, LoadLocalRequest, LoadResponse, ResetRequest, ResetResponse,
+    CarriedSelection, ConfigureRequest, ConfigureResponse, ForwardRequest, ForwardResponse,
+    HealthRequest, HealthResponse, LayerData, LoadLocalRequest, LoadResponse, ResetRequest,
+    ResetResponse,
 };
 use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
 
 /// Internal state of a shard server, protected by a mutex for concurrent access.
+/// Split a `[hidden]` or `[T, hidden]` f32 tensor into T row tensors.
+fn split_rows(hidden: &Tensor, hidden_size: usize) -> Result<Vec<Tensor>, Status> {
+    let data = hidden
+        .as_f32()
+        .map_err(|e| Status::internal(format!("hidden must be f32: {e}")))?;
+    data.chunks_exact(hidden_size)
+        .map(|r| Tensor::from_f32(r, vec![hidden_size]))
+        .collect::<Result<_, _>>()
+        .map_err(|e| Status::internal(format!("row tensor: {e}")))
+}
+
+/// Reassemble rows into `[T, hidden]`, or `[hidden]` for a single row, for
+/// the wire.
+fn join_rows(rows: &[Tensor], hidden_size: usize) -> Result<Tensor, Status> {
+    let flat: Vec<f32> = rows
+        .iter()
+        .map(|r| r.as_f32())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Status::internal(format!("row readback: {e}")))?
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    if rows.len() == 1 {
+        Tensor::from_f32(&flat, vec![hidden_size])
+    } else {
+        Tensor::from_f32(&flat, vec![rows.len(), hidden_size])
+    }
+    .map_err(|e| Status::internal(format!("reassemble hidden: {e}")))
+}
+
 /// The dense KV cache for the configured geometry.
 fn dense_cache(state: &ShardState) -> Result<KVCache, Status> {
     let (layers, kv_heads, max_seq, head_dim) = state
@@ -195,7 +227,11 @@ impl ShardServer {
 
     /// Convert into a tonic service for serving.
     pub fn into_service(self) -> ShardServiceServer<Self> {
+        // A prefill carries [T, hidden] f32 -- tens of MB for a long prompt on
+        // a 6144-wide model. tonic's 4 MB default would reject it.
         ShardServiceServer::new(self)
+            .max_decoding_message_size(256 * 1024 * 1024)
+            .max_encoding_message_size(256 * 1024 * 1024)
     }
 
     /// Start the shard server on the given address.
@@ -820,38 +856,74 @@ impl ShardService for ShardServer {
         let freq_base = config.rope_config.freq_base;
         let freq_scale = config.rope_config.freq_scale;
 
-        // The DSA selection handed over by the previous stage, if any.
-        let mut carried: Option<Vec<u32>> = req
-            .has_carried_selection
-            .then_some(req.carried_selection.clone());
+        // One row for decode, T rows for a prefill. Rows are consecutive
+        // positions starting at `position`.
+        let rows = if hidden.ndim() == 2 {
+            hidden.shape()[0]
+        } else {
+            1
+        };
+        let hidden_size = hidden.shape().last().copied().unwrap_or(0);
+
+        // Per-row DSA selections from the previous stage. The scalar pair is
+        // the single-row wire form; `row_selections` supersedes it.
+        let mut carried: Vec<Option<Vec<u32>>> = if !req.row_selections.is_empty() {
+            if req.row_selections.len() != rows {
+                return Err(Status::invalid_argument(format!(
+                    "{} row_selections for {rows} hidden rows",
+                    req.row_selections.len()
+                )));
+            }
+            req.row_selections
+                .iter()
+                .map(|c| c.present.then(|| c.selection.clone()))
+                .collect()
+        } else {
+            vec![
+                req.has_carried_selection
+                    .then(|| req.carried_selection.clone());
+                rows
+            ]
+        };
 
         match layers {
             ShardLayers::Dense(layers) => {
                 let kv_cache = kv_cache
                     .as_mut()
                     .ok_or_else(|| Status::internal("KV cache not initialized"))?;
+                // Per row, layer-major. `TransformerLayer::forward` on a
+                // [T, hidden] input runs the FFN for the LAST row only and
+                // returns one row -- the single-node prefill shortcut, valid
+                // when only final logits are wanted. Between pipeline stages
+                // every row must travel on, so rows are run one at a time at
+                // their own positions. Causality holds: row t writes its KV at
+                // position+t before row t+1 attends.
+                let mut row_tensors = split_rows(&hidden, hidden_size)?;
                 for (local_idx, layer) in layers.iter().enumerate() {
-                    hidden = layer
-                        .forward(
-                            &hidden,
-                            &mut kv_cache.k_cache[local_idx],
-                            &mut kv_cache.v_cache[local_idx],
-                            position,
-                            freq_base,
-                            freq_scale,
-                            backend.as_ref(),
-                            None,
-                            None,  // PLIE not supported in distributed shard path
-                            false, // skip_kv: distributed shards always update their local KV cache
-                        )
-                        .map_err(|e| {
-                            Status::internal(format!(
-                                "forward failed at layer {}: {}",
-                                layer.layer_idx, e
-                            ))
-                        })?;
+                    for (t, row) in row_tensors.iter_mut().enumerate() {
+                        *row = layer
+                            .forward(
+                                row,
+                                &mut kv_cache.k_cache[local_idx],
+                                &mut kv_cache.v_cache[local_idx],
+                                position + t,
+                                freq_base,
+                                freq_scale,
+                                backend.as_ref(),
+                                None,
+                                None,  // PLIE not supported in distributed shard path
+                                false, // skip_kv: distributed shards always update their local KV cache
+                            )
+                            .map_err(|e| {
+                                Status::internal(format!(
+                                    "forward failed at layer {}, row {t}: {}",
+                                    layer.layer_idx, e
+                                ))
+                            })?;
+                    }
                 }
-                kv_cache.seq_len = position + 1;
+                kv_cache.seq_len = position + rows;
+                hidden = join_rows(&row_tensors, hidden_size)?;
             }
             ShardLayers::Mla(layers) => {
                 let cache = mla_cache
@@ -864,33 +936,58 @@ impl ShardService for ShardServer {
                     dsa_scratch,
                     ..
                 } = cache;
+                // Layer-major over the rows: every row goes through layer L
+                // before any row reaches L+1. The MLA path is per position, so
+                // this costs nothing in compute, and it means a layer's experts
+                // are fetched for all T prompt tokens back to back -- one pass
+                // over the LRU per layer instead of T -- which is where a
+                // streamed prefill's time goes. Causality holds because row t
+                // writes its KV slot at position+t before row t+1 attends.
+                let mut row_tensors = split_rows(&hidden, hidden_size)?;
                 for (local_idx, layer) in layers.iter().enumerate() {
                     let abs_idx = range.start + local_idx;
-                    crate::model::deepseek::forward_deepseek_layer_gated(
-                        layer,
-                        &mut hidden,
-                        &mut k_cache[local_idx],
-                        &mut v_cache[local_idx],
-                        &mut dsa_key_cache[local_idx],
-                        dsa_scratch,
-                        position,
-                        backend.as_ref(),
-                        config,
-                        abs_idx,
-                        dsa_top_k,
-                        &mut carried,
-                    )
-                    .map_err(|e| {
-                        Status::internal(format!("forward failed at layer {abs_idx}: {e}"))
-                    })?;
-                    // Same router lookahead the single-node stack runs: warm
-                    // the next layer's predicted experts while its attention
-                    // computes. No-op unless the store is in Lookahead mode.
+                    for (t, row) in row_tensors.iter_mut().enumerate() {
+                        crate::model::deepseek::forward_deepseek_layer_gated(
+                            layer,
+                            row,
+                            &mut k_cache[local_idx],
+                            &mut v_cache[local_idx],
+                            &mut dsa_key_cache[local_idx],
+                            dsa_scratch,
+                            position + t,
+                            backend.as_ref(),
+                            config,
+                            abs_idx,
+                            dsa_top_k,
+                            &mut carried[t],
+                        )
+                        .map_err(|e| {
+                            Status::internal(format!(
+                                "forward failed at layer {abs_idx}, row {t}: {e}"
+                            ))
+                        })?;
+                    }
+                    // Router lookahead on the whole batch: warm the union of the
+                    // next layer's predicted experts across every row while its
+                    // attention computes. No-op unless the store is in Lookahead.
                     if let Some(next) = layers.get(local_idx + 1) {
-                        crate::model::deepseek::lookahead_prefetch(next, &hidden, backend.as_ref());
+                        let flat: Vec<f32> = row_tensors
+                            .iter()
+                            .filter_map(|r| r.as_f32().ok())
+                            .flatten()
+                            .copied()
+                            .collect();
+                        if let Ok(batch) = Tensor::from_f32(&flat, vec![rows, hidden_size]) {
+                            crate::model::deepseek::lookahead_prefetch(
+                                next,
+                                &batch,
+                                backend.as_ref(),
+                            );
+                        }
                     }
                 }
-                cache.seq_len = position + 1;
+                cache.seq_len = position + rows;
+                hidden = join_rows(&row_tensors, hidden_size)?;
             }
         }
 
@@ -898,8 +995,21 @@ impl ShardService for ShardServer {
         let latency_us = start.elapsed().as_micros() as u64;
 
         Ok(Response::new(ForwardResponse {
-            has_carried_selection: carried.is_some(),
-            carried_selection: carried.unwrap_or_default(),
+            // Single-row form kept for older coordinators; per-row form is
+            // authoritative.
+            has_carried_selection: rows == 1 && carried[0].is_some(),
+            carried_selection: if rows == 1 {
+                carried[0].clone().unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            row_selections: carried
+                .iter()
+                .map(|c| CarriedSelection {
+                    present: c.is_some(),
+                    selection: c.clone().unwrap_or_default(),
+                })
+                .collect(),
             hidden_state: Some(output_proto),
             success: true,
             error: String::new(),

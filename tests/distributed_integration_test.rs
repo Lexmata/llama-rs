@@ -1478,3 +1478,131 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
         .await
         .expect("forward must find a dense KV cache");
 }
+
+// ---------------------------------------------------------------------------
+// CAI-57 phase 4b: a whole prompt in one pipeline pass.
+// ---------------------------------------------------------------------------
+
+/// Bring up a two-shard local-load cluster over `path` and return the model.
+async fn two_shard_cluster(path: &std::path::Path) -> llama_rs::distributed::DistributedModel {
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    let ports = [find_free_port(), find_free_port()];
+    let _a = start_shard("pf-a", ports[0]).await;
+    let _b = start_shard("pf-b", ports[1]).await;
+    for port in ports {
+        wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    }
+    // Leak the server handles so the shards outlive this helper.
+    std::mem::forget(_a);
+    std::mem::forget(_b);
+    Coordinator::new(ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        shards: ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ShardSpec {
+                name: format!("pf-{i}"),
+                address: format!("127.0.0.1:{p}"),
+                layer_start: None,
+                layer_end: None,
+            })
+            .collect(),
+        use_gpu: false,
+        max_seq_len: 64,
+        local_load: true,
+        ..Default::default()
+    })
+    .setup_local()
+    .await
+    .expect("cluster setup")
+}
+
+/// A multi-token forward -- the whole prompt in one pipeline pass, every
+/// stage layer-major over the rows -- must match a single-node multi-token
+/// forward, and must leave the shards' caches in the same state, which the
+/// follow-on single token proves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batched_prefill_matches_single_node_on_a_moe_model() {
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let distributed = two_shard_cluster(&path).await;
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let backend = backend_for_probe();
+    let mut cd = distributed.create_context(backend.clone());
+    let mut cs = InferenceContext::new(single.config(), backend.clone());
+    let vocab = single.config().vocab_size;
+
+    let prompt = [1u32, 7, 3, 12, 5];
+    let d = distributed
+        .forward(&prompt, &mut cd)
+        .expect("batched distributed prefill");
+    let s = single
+        .forward(&prompt, &mut cs)
+        .expect("single-node prefill");
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "prefill (5 rows)",
+    );
+    assert_eq!(
+        cd.position,
+        prompt.len(),
+        "the context must advance by the whole prompt"
+    );
+
+    // The shards must now hold KV for all five positions: decode one more.
+    let d = distributed.forward(&[9], &mut cd).unwrap();
+    let s = single.forward(&[9], &mut cs).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "decode after prefill",
+    );
+}
+
+/// Same bar on the GLM (MLA + DSA) fixture, where the per-row DSA selections
+/// have to cross the stage boundary: with `index_topk = 2` rows 2.. are
+/// sparse, and a boundary between a Full and a Shared layer means the next
+/// stage attends over whatever selection travelled with each row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batched_prefill_matches_single_node_on_a_glm_dsa_model() {
+    use llama_rs::model::{Model, ModelLoader};
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full_scheduled(
+        2,
+        2,
+        common::MtpShape::SharedTables,
+        Some((2, 0)),
+    );
+    let distributed = two_shard_cluster(&path).await;
+    let loader = ModelLoader::load(&path).unwrap();
+    let single = llama_rs::model::glm::build_glm_model(&loader).unwrap();
+    let backend = backend_for_probe();
+    let mut cd = distributed.create_context(backend.clone());
+    let mut cs = single.create_context(backend.clone());
+    let vocab = single.config().vocab_size;
+
+    let prompt = [1u32, 5, 3, 9, 2, 7];
+    let d = distributed
+        .forward(&prompt, &mut cd)
+        .expect("batched GLM prefill");
+    let s = single
+        .forward(&prompt, &mut cs)
+        .expect("single-node GLM prefill");
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "GLM prefill (6 rows)",
+    );
+
+    let d = distributed.forward(&[4], &mut cd).unwrap();
+    let s = single.forward(&[4], &mut cs).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "GLM decode after prefill",
+    );
+}

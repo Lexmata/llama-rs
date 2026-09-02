@@ -197,39 +197,50 @@ impl DistributedModel {
             .map_err(|e| ModelError::ConfigError(format!("distributed reset failed: {e}")))?;
         }
 
-        for (token_offset, &token) in tokens.iter().enumerate() {
-            let current_pos = ctx.position + token_offset;
+        if tokens.is_empty() {
+            return Err(ModelError::ConfigError("No tokens to process".into()));
+        }
+        // All tokens in ONE pipeline pass: T rows of embeddings go to stage 0
+        // together, every stage processes them layer-major, and only the last
+        // row comes back for logits. Per token that is three network crossings
+        // for the whole prompt instead of three per token, and each shard sees
+        // a layer's experts once per prompt instead of once per token.
+        let mut flat: Vec<f32> = Vec::with_capacity(tokens.len() * hidden_size);
+        for &token in tokens {
             let token_idx = token as usize;
-
             if token_idx >= vocab_size {
                 return Err(ModelError::InvalidMetadata {
                     key: "token".into(),
                     message: format!("Token ID {} exceeds vocab size {}", token, vocab_size),
                 });
             }
-
-            let hidden =
-                Tensor::from_f32(&self.embedding_row(token_idx, backend)?, vec![hidden_size])?;
-
-            // Send through the distributed pipeline (async -> sync bridge)
-            let pipeline_result = tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    let mut pipeline = self.pipeline.lock().await;
-                    pipeline.forward(&hidden, current_pos).await
-                })
-            });
-
-            let output_hidden = pipeline_result.map_err(|e| {
-                ModelError::ConfigError(format!("distributed forward failed: {}", e))
-            })?;
-
-            if token_offset + 1 == tokens.len() {
-                ctx.position = new_pos;
-                ctx.kv_cache.seq_len = new_pos;
-                return Ok(output_hidden);
-            }
+            flat.extend_from_slice(&self.embedding_row(token_idx, backend)?);
         }
+        let hidden = if tokens.len() == 1 {
+            Tensor::from_f32(&flat, vec![hidden_size])?
+        } else {
+            Tensor::from_f32(&flat, vec![tokens.len(), hidden_size])?
+        };
 
-        Err(ModelError::ConfigError("No tokens to process".into()))
+        let start_pos = ctx.position;
+        let output = tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                let mut pipeline = self.pipeline.lock().await;
+                pipeline.forward(&hidden, start_pos).await
+            })
+        })
+        .map_err(|e| ModelError::ConfigError(format!("distributed forward failed: {}", e)))?;
+
+        ctx.position = new_pos;
+        ctx.kv_cache.seq_len = new_pos;
+
+        // Last row only.
+        if output.ndim() == 2 {
+            let all = output.as_f32()?;
+            let last = &all[all.len() - hidden_size..];
+            Ok(Tensor::from_f32(last, vec![hidden_size])?)
+        } else {
+            Ok(output)
+        }
     }
 }

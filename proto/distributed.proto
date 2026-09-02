@@ -132,6 +132,16 @@ message ForwardRequest {
     // an empty selection.
     bool has_carried_selection = 4;
     repeated uint32 carried_selection = 5;
+    // Per-row selections when `hidden_state` carries several positions
+    // ([T, hidden]): row t attends over `row_selections[t]`. When present this
+    // supersedes the scalar pair above, which remains for single-row requests.
+    repeated CarriedSelection row_selections = 6;
+}
+
+// One row's DSA selection in force. `present = false` means none.
+message CarriedSelection {
+    bool present = 1;
+    repeated uint32 selection = 2;
 }
 
 message ForwardResponse {
@@ -145,6 +155,7 @@ message ForwardResponse {
     // stage. See ForwardRequest.
     bool has_carried_selection = 5;
     repeated uint32 carried_selection = 6;
+    repeated CarriedSelection row_selections = 7;
 }
 
 // ---------------------------------------------------------------------------

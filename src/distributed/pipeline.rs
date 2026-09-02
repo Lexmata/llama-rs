@@ -6,7 +6,7 @@
 use crate::tensor::Tensor;
 
 use super::proto::shard_service_client::ShardServiceClient;
-use super::proto::{ForwardRequest, ResetRequest};
+use super::proto::{CarriedSelection, ForwardRequest, ResetRequest};
 use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
 use super::{DistributedError, DistributedResult};
 
@@ -49,9 +49,17 @@ impl PipelineExecutor {
     /// norm + logits computation.
     pub async fn forward(&mut self, hidden: &Tensor, position: usize) -> DistributedResult<Tensor> {
         let mut current_hidden = hidden.clone();
-        // Fresh per token: a DSA selection is only meaningful at the position
-        // it was computed at. Starts empty and is handed from stage to stage.
-        let mut carried: Option<Vec<u32>> = None;
+        // `hidden` is one row ([hidden]) for decode or T rows ([T, hidden])
+        // for a prefill. Every stage processes all T rows and hands all T
+        // outputs on; the coordinator takes the last row for logits.
+        let rows = if current_hidden.ndim() == 2 {
+            current_hidden.shape()[0]
+        } else {
+            1
+        };
+        // Fresh per call: a DSA selection is only meaningful at the position
+        // it was computed at. One per row, handed from stage to stage.
+        let mut carried: Vec<Option<Vec<u32>>> = vec![None; rows];
 
         for shard in &mut self.shards {
             let hidden_proto = tensor_to_proto(&current_hidden);
@@ -59,9 +67,16 @@ impl PipelineExecutor {
             let request = ForwardRequest {
                 hidden_state: Some(hidden_proto),
                 position: position as u32,
-                seq_len: (position + 1) as u32,
-                has_carried_selection: carried.is_some(),
-                carried_selection: carried.clone().unwrap_or_default(),
+                seq_len: (position + rows) as u32,
+                has_carried_selection: false,
+                carried_selection: Vec::new(),
+                row_selections: carried
+                    .iter()
+                    .map(|c| CarriedSelection {
+                        present: c.is_some(),
+                        selection: c.clone().unwrap_or_default(),
+                    })
+                    .collect(),
             };
 
             let response = shard
@@ -91,9 +106,20 @@ impl PipelineExecutor {
             })?;
 
             current_hidden = tensor_from_proto(&output_proto)?;
-            carried = response
-                .has_carried_selection
-                .then_some(response.carried_selection);
+            carried = if response.row_selections.is_empty() {
+                vec![
+                    response
+                        .has_carried_selection
+                        .then_some(response.carried_selection);
+                    rows
+                ]
+            } else {
+                response
+                    .row_selections
+                    .into_iter()
+                    .map(|c| c.present.then_some(c.selection))
+                    .collect()
+            };
         }
 
         Ok(current_hidden)
