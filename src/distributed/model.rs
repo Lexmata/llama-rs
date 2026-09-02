@@ -23,16 +23,19 @@ pub struct DistributedModel {
     norm: NormLayer,
     /// Output projection to vocab logits (kept on coordinator)
     output: Linear,
-    /// Pipeline executor that chains forward passes across shards
-    pipeline: tokio::sync::Mutex<PipelineExecutor>,
+    /// Pipeline executor that chains forward passes across shards. Not
+    /// locked: every context is its own sequence on the shards, so
+    /// concurrent forwards pipeline through the stages instead of queueing
+    /// here.
+    pipeline: PipelineExecutor,
     /// Model configuration
     config: ModelConfig,
     /// Model architecture
     architecture: Architecture,
 }
 
-// SAFETY: The pipeline mutex ensures exclusive access during forward passes.
-// The other fields are immutable after construction.
+// SAFETY: every field is immutable after construction and `PipelineExecutor`
+// takes `&self`; the shards hold all per-sequence state.
 unsafe impl Send for DistributedModel {}
 unsafe impl Sync for DistributedModel {}
 
@@ -50,7 +53,7 @@ impl DistributedModel {
             token_embedding,
             norm,
             output,
-            pipeline: tokio::sync::Mutex::new(pipeline),
+            pipeline,
             config,
             architecture,
         }
@@ -184,19 +187,6 @@ impl DistributedModel {
             )
         })?;
 
-        // A context at position 0 is a new sequence. The shards hold the real
-        // KV state and nothing else tells them; without this, `ctx.reset()`
-        // or a fresh context reused an old sequence's keys on every node.
-        if ctx.position == 0 {
-            tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    let mut pipeline = self.pipeline.lock().await;
-                    pipeline.reset_kv_caches().await
-                })
-            })
-            .map_err(|e| ModelError::ConfigError(format!("distributed reset failed: {e}")))?;
-        }
-
         if tokens.is_empty() {
             return Err(ModelError::ConfigError("No tokens to process".into()));
         }
@@ -222,12 +212,13 @@ impl DistributedModel {
             Tensor::from_f32(&flat, vec![tokens.len(), hidden_size])?
         };
 
+        // The shards key their KV state by the context's sequence id, and a
+        // request at position 0 starts that sequence over on every node -- so
+        // `ctx.reset()` and a fresh context both begin clean without a
+        // separate reset round-trip.
         let start_pos = ctx.position;
         let output = tokio::task::block_in_place(|| {
-            handle.block_on(async {
-                let mut pipeline = self.pipeline.lock().await;
-                pipeline.forward(&hidden, start_pos).await
-            })
+            handle.block_on(self.pipeline.forward(&hidden, start_pos, ctx.sequence_id))
         })
         .map_err(|e| ModelError::ConfigError(format!("distributed forward failed: {}", e)))?;
 

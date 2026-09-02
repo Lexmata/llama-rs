@@ -136,6 +136,11 @@ message ForwardRequest {
     // ([T, hidden]): row t attends over `row_selections[t]`. When present this
     // supersedes the scalar pair above, which remains for single-row requests.
     repeated CarriedSelection row_selections = 6;
+    // Which sequence this request belongs to. Shards keep one KV cache per
+    // id, so several sequences can be in flight through the pipeline at once
+    // (stage i on sequence j while stage i+1 finishes j-1). `position == 0`
+    // starts the sequence: whatever the shard held for this id is dropped.
+    uint64 sequence_id = 7;
 }
 
 // One row's DSA selection in force. `present = false` means none.
@@ -162,7 +167,10 @@ message ForwardResponse {
 // KV cache management
 // ---------------------------------------------------------------------------
 
-message ResetRequest {}
+message ResetRequest {
+    // Sequence to forget; 0 forgets every sequence on the shard.
+    uint64 sequence_id = 1;
+}
 
 message ResetResponse {
     bool success = 1;
@@ -213,6 +221,10 @@ message ConfigureRequest {
     uint32 layer_end = 13;
     // Whether to use GPU if available
     bool use_gpu = 14;
+    // How many sequences' KV caches a shard keeps at once (0 = 1). Past this
+    // the least recently used sequence is evicted and a later request for it
+    // fails rather than continuing on an empty cache.
+    uint32 max_sequences = 15;
 }
 
 message ConfigureResponse {

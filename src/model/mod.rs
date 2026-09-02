@@ -332,6 +332,15 @@ pub struct InferenceContext {
     /// MLA KV cache for DeepSeek-family models (K/V head dims differ, so the
     /// standard `KVCache` cannot hold them). `None` for non-MLA models.
     pub mla_cache: Option<deepseek::MlaKvCache>,
+    /// Identity of this sequence for state held elsewhere: distributed
+    /// shards keep one KV cache per id. Unique within the process, never 0.
+    pub sequence_id: u64,
+}
+
+static NEXT_SEQUENCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_sequence_id() -> u64 {
+    NEXT_SEQUENCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn build_kv_cache(config: &ModelConfig) -> KVCache {
@@ -361,6 +370,7 @@ impl InferenceContext {
             recurrent_state: None,
             tq_cache: None,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 
@@ -387,6 +397,7 @@ impl InferenceContext {
             recurrent_state: None,
             tq_cache,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 
@@ -405,6 +416,7 @@ impl InferenceContext {
             recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),
             tq_cache: None,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 

@@ -41,6 +41,14 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub max_seq_len: usize,
 
+    /// How many sequences each shard keeps KV state for at once. Sequences
+    /// pipeline through the stages independently, so throughput grows with
+    /// the number in flight up to the number of stages; every extra one
+    /// costs a full KV cache per shard. Past the cap the least recently
+    /// used sequence is evicted and its next request fails.
+    #[serde(default = "default_max_sequences")]
+    pub max_sequences: usize,
+
     /// Parallelism mode: pipeline (default), tensor_parallel, or hybrid
     #[serde(default)]
     pub parallelism: ParallelismMode,
@@ -100,6 +108,10 @@ fn default_connect_timeout() -> u64 {
     10
 }
 
+fn default_max_sequences() -> usize {
+    4
+}
+
 fn default_request_timeout() -> u64 {
     30
 }
@@ -150,6 +162,7 @@ impl Default for ClusterConfig {
             request_timeout_secs: default_request_timeout(),
             use_gpu: true,
             max_seq_len: 0,
+            max_sequences: default_max_sequences(),
             parallelism: ParallelismMode::default(),
             auto_shard: false,
             fault_tolerance: None,

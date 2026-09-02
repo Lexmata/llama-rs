@@ -418,6 +418,7 @@ impl Coordinator {
                 layer_start: range.start as u32,
                 layer_end: range.end as u32,
                 use_gpu: self.config.use_gpu,
+                max_sequences: self.config.max_sequences as u32,
             })
             .await
             .map_err(|e| {

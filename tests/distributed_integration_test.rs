@@ -29,21 +29,47 @@ const NUM_KV_HEADS: usize = 4;
 const HEAD_DIM: usize = 8; // HIDDEN_SIZE / NUM_HEADS
 const MAX_SEQ_LEN: usize = 64;
 
-/// Find an available port by binding to port 0.
+/// Ports reserved by `find_free_port`, still bound, until `start_shard`
+/// serves on them. Tests run concurrently; picking a port by bind-and-release
+/// let two clusters pick the same one, and the shard that lost the bind
+/// served nobody while the other test's coordinator re-Configured the winner
+/// out from under its own run.
+static RESERVED_PORTS: std::sync::Mutex<Vec<(u16, std::net::TcpListener)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Reserve an available port: bound now, served by `start_shard` later.
 fn find_free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    let port = listener.local_addr().unwrap().port();
+    RESERVED_PORTS.lock().unwrap().push((port, listener));
+    port
 }
 
 /// Start a shard server on the given port and return a handle to stop it.
 async fn start_shard(name: &str, port: u16) -> tokio::task::JoinHandle<()> {
     let name = name.to_string();
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    let reserved = {
+        let mut reserved = RESERVED_PORTS.lock().unwrap();
+        reserved
+            .iter()
+            .position(|(p, _)| *p == port)
+            .map(|i| reserved.swap_remove(i).1)
+    };
 
     tokio::spawn(async move {
         let server = ShardServer::new(&name, false);
         // Ignore the error when the server is shut down
-        let _ = server.serve(addr).await;
+        let _ = match reserved {
+            Some(listener) => {
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                server.serve_on(listener).await
+            }
+            None => {
+                let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+                server.serve(addr).await
+            }
+        };
     })
 }
 
@@ -183,6 +209,7 @@ async fn test_shard_configure() {
 
     let resp = client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 4,
@@ -216,6 +243,7 @@ async fn test_shard_load_and_forward() {
     // Configure for 1 layer
     client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -251,6 +279,7 @@ async fn test_shard_load_and_forward() {
 
     let fwd_resp = client
         .forward(ForwardRequest {
+            sequence_id: 0,
             hidden_state: Some(hidden_proto),
             position: 0,
             seq_len: 1,
@@ -287,6 +316,7 @@ async fn test_two_shard_pipeline() {
 
     // Configure both shards
     let base_config = ConfigureRequest {
+        max_sequences: 0,
         hidden_size: HIDDEN_SIZE as u32,
         intermediate_size: INTERMEDIATE_SIZE as u32,
         num_layers: 2,
@@ -306,6 +336,7 @@ async fn test_two_shard_pipeline() {
     client1.configure(base_config).await.unwrap();
     client2
         .configure(ConfigureRequest {
+            max_sequences: 0,
             layer_start: 1,
             layer_end: 2,
             ..base_config
@@ -326,6 +357,7 @@ async fn test_two_shard_pipeline() {
     // Forward through shard 0
     let fwd1 = client1
         .forward(ForwardRequest {
+            sequence_id: 0,
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
@@ -339,6 +371,7 @@ async fn test_two_shard_pipeline() {
     // Forward through shard 1
     let fwd2 = client2
         .forward(ForwardRequest {
+            sequence_id: 0,
             hidden_state: fwd1.hidden_state,
             position: 0,
             seq_len: 1,
@@ -356,6 +389,7 @@ async fn test_two_shard_pipeline() {
     let single_shard_output = tensor_from_proto(
         &client1
             .forward(ForwardRequest {
+                sequence_id: 0,
                 hidden_state: Some(tensor_to_proto(&hidden)),
                 position: 1,
                 seq_len: 2,
@@ -388,6 +422,7 @@ async fn test_kv_cache_reset() {
     // Configure and load
     client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -414,6 +449,7 @@ async fn test_kv_cache_reset() {
     // Forward at position 0
     let fwd1 = client
         .forward(ForwardRequest {
+            sequence_id: 0,
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
@@ -426,7 +462,7 @@ async fn test_kv_cache_reset() {
 
     // Reset KV cache
     let reset_resp = client
-        .reset_kv_cache(ResetRequest {})
+        .reset_kv_cache(ResetRequest { sequence_id: 0 })
         .await
         .unwrap()
         .into_inner();
@@ -436,6 +472,7 @@ async fn test_kv_cache_reset() {
     // (KV cache was reset, so position 0 is fresh)
     let fwd2 = client
         .forward(ForwardRequest {
+            sequence_id: 0,
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
@@ -468,6 +505,7 @@ async fn test_forward_before_configure_fails() {
     // Forward without configuring should fail
     let result = client
         .forward(ForwardRequest {
+            sequence_id: 0,
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
@@ -548,6 +586,7 @@ async fn a_layer_missing_its_ffn_is_rejected_not_silently_accepted() {
 
     client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -592,6 +631,7 @@ async fn an_unrecognised_tensor_name_is_rejected_not_ignored() {
 
     client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -653,6 +693,7 @@ async fn reloading_layers_replaces_them_rather_than_duplicating() {
 
     client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 2,
@@ -707,6 +748,7 @@ async fn a_layer_outside_the_assigned_range_is_refused() {
 
     client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 4,
@@ -756,6 +798,7 @@ async fn configure_from_gguf(
         .clone();
     client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: hidden_override.unwrap_or(cfg.hidden_size) as u32,
             intermediate_size: cfg.intermediate_size as u32,
             num_layers: cfg.num_layers as u32,
@@ -1406,6 +1449,7 @@ async fn an_inverted_configure_range_is_refused() {
     let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
     let err = client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 4,
@@ -1446,6 +1490,7 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
     // Re-target the same shard at a dense synthetic layer over the wire.
     client
         .configure(ConfigureRequest {
+            max_sequences: 0,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -1470,6 +1515,7 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
     let hidden = Tensor::from_f32(&[0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
     client
         .forward(ForwardRequest {
+            sequence_id: 0,
             hidden_state: Some(tensor_to_proto(&hidden)),
             position: 0,
             seq_len: 1,
@@ -1485,6 +1531,14 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
 
 /// Bring up a two-shard local-load cluster over `path` and return the model.
 async fn two_shard_cluster(path: &std::path::Path) -> llama_rs::distributed::DistributedModel {
+    two_shard_cluster_with(path, 4).await
+}
+
+/// Same, with the shards' per-sequence cache cap.
+async fn two_shard_cluster_with(
+    path: &std::path::Path,
+    max_sequences: usize,
+) -> llama_rs::distributed::DistributedModel {
     use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
     let ports = [find_free_port(), find_free_port()];
     let _a = start_shard("pf-a", ports[0]).await;
@@ -1509,6 +1563,7 @@ async fn two_shard_cluster(path: &std::path::Path) -> llama_rs::distributed::Dis
             .collect(),
         use_gpu: false,
         max_seq_len: 64,
+        max_sequences,
         local_load: true,
         ..Default::default()
     })
@@ -1604,5 +1659,159 @@ async fn a_batched_prefill_matches_single_node_on_a_glm_dsa_model() {
         s.as_f32().unwrap(),
         vocab,
         "GLM decode after prefill",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CAI-57 phase 4c: several sequences in flight at once.
+// ---------------------------------------------------------------------------
+
+/// Two contexts driven turn about through the same cluster must each match
+/// their own single-node run: the shards keep KV per sequence id, not one
+/// cache for whoever forwarded last. `ctx.reset()` then reuses an id at
+/// position 0, which has to start that sequence over on every shard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interleaved_sequences_keep_their_own_kv_on_every_shard() {
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let distributed = two_shard_cluster(&path).await;
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let backend = backend_for_probe();
+    let vocab = single.config().vocab_size;
+
+    let a = [1u32, 7, 3, 12];
+    let b = [5u32, 2, 9, 4];
+    let mut da = distributed.create_context(backend.clone());
+    let mut db = distributed.create_context(backend.clone());
+    let mut sa = InferenceContext::new(single.config(), backend.clone());
+    let mut sb = InferenceContext::new(single.config(), backend.clone());
+    assert_ne!(
+        da.sequence_id, db.sequence_id,
+        "contexts must be distinct sequences"
+    );
+
+    for t in 0..a.len() {
+        let d = distributed.forward(&[a[t]], &mut da).unwrap();
+        let s = single.forward(&[a[t]], &mut sa).unwrap();
+        assert_last_row_matches(
+            d.as_f32().unwrap(),
+            s.as_f32().unwrap(),
+            vocab,
+            &format!("sequence A, position {t}"),
+        );
+        let d = distributed.forward(&[b[t]], &mut db).unwrap();
+        let s = single.forward(&[b[t]], &mut sb).unwrap();
+        assert_last_row_matches(
+            d.as_f32().unwrap(),
+            s.as_f32().unwrap(),
+            vocab,
+            &format!("sequence B, position {t}"),
+        );
+    }
+
+    // Same id, position 0 again: the shards must drop A's four positions.
+    da.reset();
+    sa.reset();
+    let d = distributed.forward(&[b[0]], &mut da).unwrap();
+    let s = single.forward(&[b[0]], &mut sa).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "sequence A after reset",
+    );
+    // And B is untouched by that.
+    let d = distributed.forward(&[a[0]], &mut db).unwrap();
+    let s = single.forward(&[a[0]], &mut sb).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "sequence B after A's reset",
+    );
+}
+
+/// Two sequences forwarded CONCURRENTLY -- no lock on the coordinator, each
+/// stage serialising only its own work -- must produce what each would alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_sequences_pipeline_through_the_stages() {
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let distributed = std::sync::Arc::new(two_shard_cluster(&path).await);
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let backend = backend_for_probe();
+    let vocab = single.config().vocab_size;
+
+    let prompts: [Vec<u32>; 3] = [vec![1, 7, 3, 12, 5], vec![5, 2, 9], vec![4, 4, 1, 8]];
+    let mut tasks = Vec::new();
+    for prompt in prompts.clone() {
+        let model = distributed.clone();
+        let backend = backend.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let mut ctx = model.create_context(backend);
+            // Prefill in one pass, then decode two more tokens.
+            let mut outs = vec![model.forward(&prompt, &mut ctx).unwrap()];
+            for tok in [3u32, 11] {
+                outs.push(model.forward(&[tok], &mut ctx).unwrap());
+            }
+            outs
+        }));
+    }
+    for (i, task) in tasks.into_iter().enumerate() {
+        let outs = task.await.expect("forward task");
+        let mut cs = InferenceContext::new(single.config(), backend.clone());
+        let mut expected = vec![single.forward(&prompts[i], &mut cs).unwrap()];
+        for tok in [3u32, 11] {
+            expected.push(single.forward(&[tok], &mut cs).unwrap());
+        }
+        for (step, (d, s)) in outs.iter().zip(&expected).enumerate() {
+            assert_last_row_matches(
+                d.as_f32().unwrap(),
+                s.as_f32().unwrap(),
+                vocab,
+                &format!("concurrent sequence {i}, step {step}"),
+            );
+        }
+    }
+}
+
+/// Past `max_sequences` the least recently used sequence is evicted, and its
+/// next token FAILS -- continuing on an empty cache would be silently wrong.
+/// The sequence that displaced it is unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_evicted_sequence_fails_instead_of_continuing_on_an_empty_cache() {
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let distributed = two_shard_cluster_with(&path, 1).await;
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let backend = backend_for_probe();
+    let vocab = single.config().vocab_size;
+
+    let mut da = distributed.create_context(backend.clone());
+    let mut db = distributed.create_context(backend.clone());
+    distributed.forward(&[1], &mut da).unwrap();
+    // B starts: with room for one sequence, A is evicted on every shard.
+    let mut sb = InferenceContext::new(single.config(), backend.clone());
+    let d = distributed.forward(&[5], &mut db).unwrap();
+    let s = single.forward(&[5], &mut sb).unwrap();
+    assert_last_row_matches(d.as_f32().unwrap(), s.as_f32().unwrap(), vocab, "B start");
+
+    let err = distributed
+        .forward(&[7], &mut da)
+        .expect_err("a continued sequence whose cache was evicted must fail")
+        .to_string();
+    assert!(
+        err.contains("evicted") && err.contains("max_sequences"),
+        "error must say what happened and which knob fixes it: {err}"
+    );
+
+    // B keeps going, matching single-node.
+    let d = distributed.forward(&[2], &mut db).unwrap();
+    let s = single.forward(&[2], &mut sb).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "B continues",
     );
 }

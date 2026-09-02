@@ -63,7 +63,16 @@ impl PipelineExecutor {
     /// Takes the hidden state from the embedding layer, sends it through
     /// each shard's layers, and returns the final hidden state for
     /// norm + logits computation.
-    pub async fn forward(&mut self, hidden: &Tensor, position: usize) -> DistributedResult<Tensor> {
+    ///
+    /// `&self`: nothing here is per-executor state, so any number of
+    /// sequences may be in flight at once. Each stage serialises its own
+    /// forwards, so stage i works on sequence j while stage i+1 finishes j-1.
+    pub async fn forward(
+        &self,
+        hidden: &Tensor,
+        position: usize,
+        sequence_id: u64,
+    ) -> DistributedResult<Tensor> {
         let mut current_hidden = hidden.clone();
         // `hidden` is one row ([hidden]) for decode or T rows ([T, hidden])
         // for a prefill. Every stage processes all T rows and hands all T
@@ -77,7 +86,9 @@ impl PipelineExecutor {
         // it was computed at. One per row, handed from stage to stage.
         let mut carried: Vec<Option<Vec<u32>>> = vec![None; rows];
 
-        for shard in &mut self.shards {
+        for shard in &self.shards {
+            // tonic channels are cheap to clone and multiplex one connection.
+            let mut client = shard.client.clone();
             let hidden_proto = tensor_to_proto(&current_hidden);
 
             let request = ForwardRequest {
@@ -86,6 +97,7 @@ impl PipelineExecutor {
                 seq_len: (position + rows) as u32,
                 has_carried_selection: false,
                 carried_selection: Vec::new(),
+                sequence_id,
                 row_selections: carried
                     .iter()
                     .map(|c| CarriedSelection {
@@ -101,7 +113,7 @@ impl PipelineExecutor {
             let budget = forward_timeout(self.row_timeout, rows);
             let mut request = tonic::Request::new(request);
             request.set_timeout(budget);
-            let response = tokio::time::timeout(budget, shard.client.forward(request))
+            let response = tokio::time::timeout(budget, client.forward(request))
                 .await
                 .map_err(|_| {
                     DistributedError::Shard(format!(
@@ -151,12 +163,15 @@ impl PipelineExecutor {
         Ok(current_hidden)
     }
 
-    /// Reset KV caches on all shards (for new sequence).
-    pub async fn reset_kv_caches(&mut self) -> DistributedResult<()> {
-        for shard in &mut self.shards {
+    /// Forget one sequence on every shard, or every sequence when
+    /// `sequence_id` is 0. A forward at position 0 does this implicitly for
+    /// its own id; this is for freeing a sequence that will not continue.
+    pub async fn reset_kv_caches(&self, sequence_id: u64) -> DistributedResult<()> {
+        for shard in &self.shards {
             shard
                 .client
-                .reset_kv_cache(ResetRequest {})
+                .clone()
+                .reset_kv_cache(ResetRequest { sequence_id })
                 .await
                 .map_err(|e| {
                     DistributedError::Shard(format!(
