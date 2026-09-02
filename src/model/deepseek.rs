@@ -552,35 +552,10 @@ impl DeepSeekModel {
     /// loaded (a no-op loop for plain DeepSeek/Kimi-K2 models, which never
     /// populate `dsa`).
     pub fn create_mla_cache(&self) -> MlaKvCache {
-        let mut cache = MlaKvCache::new(
-            self.config.num_layers,
-            self.config.num_heads,
-            self.config.max_seq_len,
-            self.config.mla.qk_head_dim(),
-            self.config.mla.v_head_dim,
-        );
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            if let Some(indexer) = &layer.dsa {
-                // Only a scheduled (`Full`) layer ever writes its own
-                // indexer key cache (see `forward_layer`'s `scheduled` gate,
-                // which is the only place `dsa_key_cache[layer_idx]` is
-                // read); a `Shared` layer reuses the previous `Full` layer's
-                // selection and never touches its own slot, so allocating
-                // one for it would just be dead memory.
-                if self.dsa_layer_is_scheduled(layer_idx) {
-                    cache.enable_dsa_layer(layer_idx, indexer.index_head_dim);
-                }
-                // All DSA layers share the same indexer dims, so one scratch
-                // instance serves them all — allocate it once, on first sight.
-                if cache.dsa_scratch.is_none() {
-                    cache.dsa_scratch = Some(DsaScratch::new(
-                        indexer.index_n_heads,
-                        indexer.index_head_dim,
-                    ));
-                }
-            }
-        }
-        cache
+        // Same constructor the pipeline shards use for a layer range, over
+        // the full range here, so the two cannot size or enable DSA slots
+        // differently.
+        mla_cache_for_layers(&self.layers, 0, &self.config)
     }
 
     /// Look up token embedding. token_embd is stored as
@@ -1388,10 +1363,8 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
     // embed_token reads raw f32 rows; convert once (vocab × hidden only).
     let token_embd = tensor_to_f32(source.load_tensor("token_embd.weight")?)?;
 
-    let mut layers = Vec::with_capacity(config.num_layers);
-    for layer_idx in 0..config.num_layers {
-        layers.push(build_deepseek_layer(source, layer_idx, &config, yarn)?);
-    }
+    // Same per-layer path the pipeline shards use for a sub-range.
+    let layers = load_deepseek_layers_in(source, 0..config.num_layers)?;
 
     let output_norm = RMSNorm::new(source.load_tensor("output_norm.weight")?, eps)?;
     let lm_head = Linear::new(source.load_tensor("output.weight")?, None)?;
@@ -1593,9 +1566,6 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
     Ok(model)
 }
 
-/// Build one DeepSeek transformer block from `blk.{layer_idx}.*` tensors.
-/// Used for the main stack and for the MTP head's block (which lives at
-/// layer index `num_layers`).
 /// Build only the DeepSeek/GLM layers in `range`, as a pipeline shard does.
 ///
 /// Same per-layer builder and the same YaRN parameters `build_deepseek_model`
@@ -1734,6 +1704,9 @@ pub fn forward_deepseek_layer_gated(
     )
 }
 
+/// Build one DeepSeek transformer block from `blk.{layer_idx}.*` tensors.
+/// Used for the main stack and for the MTP head's block (which lives at
+/// layer index `num_layers`).
 fn build_deepseek_layer(
     source: &dyn crate::model::ModelSource,
     layer_idx: usize,

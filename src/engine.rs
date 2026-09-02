@@ -405,6 +405,13 @@ pub struct Engine {
     expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
 }
 
+/// See `Engine::gguf_tail`.
+struct GgufTail {
+    chat_template: ChatTemplate,
+    add_bos: bool,
+    sampler_config: SamplerConfig,
+}
+
 /// Auto-pin hottest experts from the usage file, now that the store's
 /// layers are registered and the budget floor has been validated. Advisory
 /// — `auto_pin` never fails load; it only warns. Shared by the GGUF/MLA and
@@ -550,6 +557,21 @@ impl Engine {
         let path = std::path::Path::new(&config.model_path);
 
         // Detect format by extension or directory contents
+        // Only the GGUF loader can plan a partition from headers and build a
+        // layer range on a shard, so `--distributed` on a SafeTensors
+        // checkpoint must refuse rather than fall through to a single-node
+        // load that silently ignores the cluster.
+        if config.distributed_cluster.is_some() {
+            let p = std::path::Path::new(&config.model_path);
+            let is_safetensors = p.extension().and_then(|e| e.to_str()) == Some("safetensors")
+                || (p.is_dir() && p.join("config.json").exists());
+            if is_safetensors {
+                return Err(EngineError::Other(format!(
+                    "--distributed requires a GGUF checkpoint; {} is SafeTensors",
+                    p.display()
+                )));
+            }
+        }
         match path.extension().and_then(|e| e.to_str()) {
             #[cfg(feature = "onnx")]
             Some("onnx") => Self::load_onnx(config),
@@ -590,23 +612,58 @@ impl Engine {
         let mut cluster = ClusterConfig::from_file(cluster_path)
             .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
         // The CLI's model argument is the checkpoint; the TOML's model_path
-        // is the same thing and must not silently win over it.
+        // is the same thing and must not silently win over it. eprintln, not
+        // tracing: the CLI installs no subscriber.
         if !cluster.model_path.is_empty() && cluster.model_path != config.model_path {
-            tracing::warn!(
-                "cluster config names {} but the model argument is {}; using the argument",
-                cluster.model_path,
-                config.model_path
+            eprintln!(
+                "warning: cluster config names {} but the model argument is {}; using the \
+                 argument",
+                cluster.model_path, config.model_path
             );
         }
         cluster.model_path = config.model_path.clone();
-        cluster.use_gpu = config.use_gpu;
+        // `use_gpu` in the TOML governs the SHARDS and is left alone: the
+        // coordinator's --gpu says nothing about what the worker nodes have.
         if let Some(n) = config.max_context_len {
             cluster.max_seq_len = n;
         }
+        // The CLI's DSA and streaming flags reach the shards, or they are
+        // parsed, validated and silently dropped -- `--dsa off` exists to
+        // isolate DSA bugs and was a no-op here.
+        cluster.dsa_enabled = config.dsa_enabled;
+        cluster.dsa_top_k = config.dsa_top_k.map(|k| k as u32).unwrap_or(0);
+        if let Some(st) = &config.streaming
+            && st.enabled
+        {
+            cluster.streaming = true;
+            if let Some(b) = st.budget_bytes {
+                cluster.streaming_budget_bytes = b;
+            }
+        }
+        if config.kv_cache_type != crate::model::KVCacheType::F32 {
+            return Err(EngineError::Other(
+                "--kv-cache-type is not supported with --distributed: the shards own the \
+                 KV caches and hold them in F32"
+                    .into(),
+            ));
+        }
+        if config.use_mtp {
+            eprintln!(
+                "note: --mtp is not available on the distributed path; decoding one token \
+                 at a time"
+            );
+        }
 
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-            EngineError::Other("distributed inference requires a multi-thread tokio runtime".into())
-        })?;
+        // `try_current` also succeeds inside a current_thread runtime, where
+        // `block_in_place` panics; the flavor is what matters.
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            .ok_or_else(|| {
+                EngineError::Other(
+                    "distributed inference requires a multi-thread tokio runtime".into(),
+                )
+            })?;
         let coordinator = Coordinator::new(cluster.clone());
         let model = tokio::task::block_in_place(|| {
             handle.block_on(async {
@@ -620,7 +677,7 @@ impl Engine {
         .map_err(|e| EngineError::Other(format!("cluster setup failed: {e}")))?;
 
         let model_config = model.config().clone();
-        tracing::info!(
+        eprintln!(
             "Distributed model: {} layers across {} shards ({} load)",
             model_config.num_layers,
             cluster.shards.len(),
@@ -631,7 +688,28 @@ impl Engine {
             }
         );
 
-        let chat_template = ChatTemplate::detect(&gguf);
+        let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
+        Ok(Self {
+            gguf: Some(gguf),
+            model: Box::new(model),
+            tokenizer,
+            config: model_config,
+            backend: Arc::new(crate::backend::cpu::CpuBackend::new()),
+            sampler_config: tail.sampler_config,
+            chat_template: tail.chat_template,
+            add_bos: tail.add_bos,
+            engine_config: config,
+            expert_store: None,
+        })
+    }
+
+    /// The parts of an engine that come from the GGUF and the request rather
+    /// than from the model: chat template, BOS policy, sampler settings.
+    /// Shared by every GGUF-backed constructor so they cannot drift.
+    fn gguf_tail(gguf: &GgufFile, tokenizer: &Tokenizer, config: &EngineConfig) -> GgufTail {
+        let chat_template = ChatTemplate::detect(gguf);
+        // If the GGUF explicitly says add_bos_token, use that. Otherwise only
+        // add BOS when the model actually defines a bos_token_id.
         let add_bos = gguf
             .data
             .get_bool("tokenizer.ggml.add_bos_token")
@@ -644,19 +722,11 @@ impl Engine {
             seed: config.seed,
             ..Default::default()
         };
-
-        Ok(Self {
-            gguf: Some(gguf),
-            model: Box::new(model),
-            tokenizer,
-            config: model_config,
-            backend: Arc::new(crate::backend::cpu::CpuBackend::new()),
-            sampler_config,
+        GgufTail {
             chat_template,
             add_bos,
-            engine_config: config,
-            expert_store: None,
-        })
+            sampler_config,
+        }
     }
 
     #[cfg(not(feature = "distributed"))]
@@ -775,27 +845,8 @@ impl Engine {
         auto_pin_store(&expert_store);
 
         // Detect chat template
-        let chat_template = ChatTemplate::detect(&gguf);
-        tracing::info!("Chat template: {:?}", chat_template);
-
-        // Check BOS token preference.
-        // If the GGUF explicitly says add_bos_token, use that. Otherwise only
-        // add BOS when the model actually defines a bos_token_id.
-        let add_bos = gguf
-            .data
-            .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(tokenizer.has_explicit_bos);
-
-        // Build sampler config
-        let sampler_config = SamplerConfig {
-            temperature: config.temperature,
-            top_k: config.top_k,
-            top_p: config.top_p,
-            repeat_penalty: config.repeat_penalty,
-            seed: config.seed,
-            ..Default::default()
-        };
-
+        let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
+        tracing::info!("Chat template: {:?}", tail.chat_template);
         tracing::info!("Engine ready");
 
         Ok(Self {
@@ -804,9 +855,9 @@ impl Engine {
             tokenizer,
             config: model_config,
             backend,
-            sampler_config,
-            chat_template,
-            add_bos,
+            sampler_config: tail.sampler_config,
+            chat_template: tail.chat_template,
+            add_bos: tail.add_bos,
             engine_config: config,
             expert_store,
         })

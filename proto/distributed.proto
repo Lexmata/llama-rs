@@ -82,6 +82,11 @@ message LoadLocalRequest {
     // LRU expert cache has no default size, and a shard cannot guess how
     // much of its node's memory it may take.
     uint64 streaming_budget_bytes = 3;
+    // DSA controls, mirroring the CLI's --dsa / --dsa-topk. The shard derives
+    // the schedule from its own checkpoint; these say whether to run it at
+    // all and with what top-k (0 = the model's own).
+    bool dsa_enabled = 4;
+    uint32 dsa_top_k = 5;
 }
 
 message LoadResponse {

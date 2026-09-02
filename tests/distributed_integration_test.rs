@@ -801,6 +801,7 @@ async fn a_shard_loads_its_range_from_a_local_moe_checkpoint() {
             model_path: path.to_string_lossy().into_owned(),
             streaming: false,
             streaming_budget_bytes: 0,
+            ..Default::default()
         })
         .await
         .expect("a local MoE checkpoint must load")
@@ -830,6 +831,7 @@ async fn a_missing_local_checkpoint_is_reported_by_path() {
             model_path: "/definitely/not/here.gguf".into(),
             streaming: false,
             streaming_budget_bytes: 0,
+            ..Default::default()
         })
         .await
         .expect_err("a missing file must be an error");
@@ -864,6 +866,7 @@ async fn a_local_checkpoint_that_differs_from_the_configured_model_is_refused() 
             model_path: path.to_string_lossy().into_owned(),
             streaming: false,
             streaming_budget_bytes: 0,
+            ..Default::default()
         })
         .await
         .expect_err("a model with the wrong hidden_size must be refused");
@@ -871,6 +874,34 @@ async fn a_local_checkpoint_that_differs_from_the_configured_model_is_refused() 
     assert!(
         msg.contains("hidden_size") && msg.contains(&real_hidden.to_string()),
         "the error must name the mismatched field and both values: {msg}"
+    );
+}
+
+fn backend_for_probe() -> std::sync::Arc<dyn llama_rs::Backend> {
+    std::sync::Arc::from(llama_rs::backend::default_backend())
+}
+
+/// Compare the last vocab-sized row of two logit tensors, after checking the
+/// reference has real spread -- two all-zero vectors agree perfectly, and a
+/// comparison without this guard is vacuous.
+fn assert_last_row_matches(distributed: &[f32], single: &[f32], vocab: usize, what: &str) {
+    let d = &distributed[distributed.len() - vocab..];
+    let s = &single[single.len() - vocab..];
+    let spread = s.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(
+        spread.is_finite() && spread > 1e-3,
+        "{what}: single-node logits are degenerate (max |x| = {spread}); this comparison \
+         would pass for any garbage"
+    );
+    let worst = d
+        .iter()
+        .zip(s)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        worst < 1e-4,
+        "{what}: distributed and single-node logits differ by up to {worst}; the pipeline \
+         is computing a different model"
     );
 }
 
@@ -919,12 +950,28 @@ async fn assert_two_shard_local_pipeline_matches_single_node(
         .await
         .expect("two shards must set up from a local MoE checkpoint");
 
+    // The coordinator's own guard must use the length the shards sized their
+    // caches to, not the checkpoint's native context.
+    assert_eq!(
+        distributed.config().max_seq_len,
+        64,
+        "coordinator config must carry the configured max_seq_len"
+    );
+    // And its context must not reserve a full-model KV cache for layers it
+    // never runs.
+    let probe = distributed.create_context(backend_for_probe());
+    assert_eq!(
+        probe.kv_cache.k_cache.len(),
+        0,
+        "the coordinator runs no layers and must not allocate their KV cache"
+    );
+
     let single = ModelLoader::load(path).unwrap().build_model().unwrap();
     let backend: std::sync::Arc<dyn llama_rs::Backend> =
         std::sync::Arc::from(llama_rs::backend::default_backend());
 
     let tokens: [u32; 4] = [1, 7, 3, 12];
-    let mut ctx_d = InferenceContext::new(single.config(), backend.clone());
+    let mut ctx_d = distributed.create_context(backend.clone());
     let mut ctx_s = InferenceContext::new(single.config(), backend.clone());
 
     for (pos, tok) in tokens.iter().enumerate() {
@@ -934,27 +981,11 @@ async fn assert_two_shard_local_pipeline_matches_single_node(
         let s = single
             .forward(&[*tok], &mut ctx_s)
             .expect("single-node forward");
-        let d = d.as_f32().unwrap();
-        let s = s.as_f32().unwrap();
-        let vocab = single.config().vocab_size;
-        let d_last = &d[d.len() - vocab..];
-        let s_last = &s[s.len() - vocab..];
-
-        let spread = s_last.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert!(
-            spread.is_finite() && spread > 1e-3,
-            "position {pos}: single-node logits are degenerate (max |x| = {spread}); \
-             this comparison would pass for any garbage"
-        );
-        let worst = d_last
-            .iter()
-            .zip(s_last)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(
-            worst < 1e-4,
-            "position {pos}: distributed and single-node logits differ by up to \
-             {worst} (streaming={streaming}); the pipeline is computing a different model"
+        assert_last_row_matches(
+            d.as_f32().unwrap(),
+            s.as_f32().unwrap(),
+            single.config().vocab_size,
+            &format!("position {pos} (streaming={streaming})"),
         );
     }
 }
@@ -1027,6 +1058,7 @@ async fn a_streaming_budget_below_the_floor_is_refused_by_the_shard() {
             model_path: path.to_string_lossy().into_owned(),
             streaming: true,
             streaming_budget_bytes: 1,
+            ..Default::default()
         })
         .await
         .expect_err("a 1-byte expert cache cannot hold one expert");
@@ -1095,23 +1127,17 @@ address = "127.0.0.1:{}"
     let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
     let backend: std::sync::Arc<dyn llama_rs::Backend> =
         std::sync::Arc::from(llama_rs::backend::default_backend());
-    let mut ctx_d = InferenceContext::new(single.config(), backend.clone());
+    let mut ctx_d = engine.model().create_context(backend.clone());
     let mut ctx_s = InferenceContext::new(single.config(), backend.clone());
-    let vocab = single.config().vocab_size;
 
     for tok in [1u32, 7, 3] {
         let d = engine.model().forward(&[tok], &mut ctx_d).unwrap();
         let s = single.forward(&[tok], &mut ctx_s).unwrap();
-        let d = d.as_f32().unwrap();
-        let s = s.as_f32().unwrap();
-        let worst = d[d.len() - vocab..]
-            .iter()
-            .zip(&s[s.len() - vocab..])
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(
-            worst < 1e-4,
-            "engine's distributed model differs from single-node by {worst}"
+        assert_last_row_matches(
+            d.as_f32().unwrap(),
+            s.as_f32().unwrap(),
+            single.config().vocab_size,
+            "engine",
         );
     }
 }
@@ -1159,7 +1185,7 @@ fn a_distributed_engine_outside_a_runtime_is_refused_clearly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_two_shard_local_pipeline_matches_single_node_on_a_glm_dsa_model() {
     use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
-    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+    use llama_rs::model::{Model, ModelLoader};
 
     // freq 2, skip 0: Full at layers 1 and 3, Shared at 2. Without an explicit
     // schedule the loader falls back to GLM-5.2's (freq 4, skip 3) and no
@@ -1232,9 +1258,8 @@ async fn a_two_shard_local_pipeline_matches_single_node_on_a_glm_dsa_model() {
     // The distributed model keeps a plain context (it only embeds and
     // projects locally); the DeepSeek model insists on its own, which
     // carries the MLA cache.
-    let mut ctx_d = InferenceContext::new(single.config(), backend.clone());
+    let mut ctx_d = distributed.create_context(backend.clone());
     let mut ctx_s = single.create_context(backend.clone());
-    let vocab = single.config().vocab_size;
 
     // Six tokens: positions 2..6 are past top_k, so the selection is sparse
     // and a stage that lost it would attend over the wrong keys.
@@ -1245,22 +1270,65 @@ async fn a_two_shard_local_pipeline_matches_single_node_on_a_glm_dsa_model() {
         let s = single
             .forward(&[*tok], &mut ctx_s)
             .expect("single-node forward");
-        let d = d.as_f32().unwrap();
-        let s = s.as_f32().unwrap();
-        let (d_last, s_last) = (&d[d.len() - vocab..], &s[s.len() - vocab..]);
-        let spread = s_last.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert!(
-            spread.is_finite() && spread > 1e-3,
-            "position {pos}: degenerate logits"
-        );
-        let worst = d_last
-            .iter()
-            .zip(s_last)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(
-            worst < 1e-4,
-            "position {pos}: GLM distributed and single-node logits differ by up to {worst}"
+        assert_last_row_matches(
+            d.as_f32().unwrap(),
+            s.as_f32().unwrap(),
+            single.config().vocab_size,
+            &format!("GLM position {pos}"),
         );
     }
+}
+
+/// A partially pinned cluster is a configuration error, not a silent fall
+/// through to auto-partitioning that discards the pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partially_pinned_cluster_is_refused_before_any_connection() {
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let cluster = ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        shards: vec![
+            ShardSpec {
+                name: "pinned".into(),
+                address: "127.0.0.1:1".into(),
+                layer_start: Some(0),
+                layer_end: Some(1),
+            },
+            ShardSpec {
+                name: "free".into(),
+                address: "127.0.0.1:1".into(),
+                layer_start: None,
+                layer_end: None,
+            },
+        ],
+        local_load: true,
+        ..Default::default()
+    };
+    let err = Coordinator::new(cluster)
+        .setup_local()
+        .await
+        .err()
+        .expect("mixed manual/auto assignment must be refused");
+    assert!(
+        err.to_string().contains("all shards"),
+        "the error must say assignments are all-or-none, got: {err}"
+    );
+}
+
+/// `--distributed` on a SafeTensors checkpoint must refuse, not silently load
+/// single-node.
+#[test]
+fn a_distributed_safetensors_checkpoint_is_refused() {
+    use llama_rs::engine::{Engine, EngineConfig};
+    let dir = tempfile::TempDir::new().unwrap();
+    let st = dir.path().join("model.safetensors");
+    std::fs::write(&st, b"not really").unwrap();
+    let err = Engine::load(EngineConfig {
+        model_path: st.to_string_lossy().into_owned(),
+        distributed_cluster: Some("cluster.toml".into()),
+        ..Default::default()
+    })
+    .err()
+    .expect("must refuse");
+    assert!(err.to_string().contains("GGUF"), "{err}");
 }

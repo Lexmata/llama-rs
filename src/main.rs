@@ -1221,7 +1221,10 @@ fn run_inference(
     // forward, which needs a multi-thread runtime worker underneath it. Enter
     // one here and re-enter this function inside it; the second pass finds a
     // runtime and proceeds normally.
-    if config.distributed_cluster.is_some() && tokio::runtime::Handle::try_current().is_err() {
+    let on_multi_thread_runtime = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if config.distributed_cluster.is_some() && !on_multi_thread_runtime {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;

@@ -202,33 +202,21 @@ fn build_layer_from_tensors(
     tensors: &std::collections::HashMap<String, Tensor>,
     config: &ModelConfig,
 ) -> Result<TransformerLayer, Status> {
-    // Exactly the names `build_layer` below consumes. Kept adjacent to that
-    // code because the two must not drift: a name added to one and not the
-    // other either rejects a valid layer or lets an unplaced weight through.
-    const PLACED_TENSORS: &[&str] = &[
-        "attn_norm.weight",
-        "attn_q.weight",
-        "attn_q.bias",
-        "attn_k.weight",
-        "attn_k.bias",
-        "attn_v.weight",
-        "attn_v.bias",
-        "attn_output.weight",
-        "attn_output.bias",
-        "ffn_norm.weight",
-        "ffn_gate.weight",
-        "ffn_up.weight",
-        "ffn_down.weight",
-    ];
-
+    // Every name looked up -- present or not -- is recorded, so the
+    // "unplaced tensor" check below is derived from what this function
+    // actually consumes rather than from a second list that could drift.
+    let consumed = std::cell::RefCell::new(std::collections::HashSet::new());
     let get = |name: &str| -> Result<Tensor, Status> {
+        consumed.borrow_mut().insert(name.to_string());
         tensors
             .get(name)
             .cloned()
             .ok_or_else(|| Status::invalid_argument(format!("missing tensor: {}", name)))
     };
-
-    let get_opt = |name: &str| -> Option<Tensor> { tensors.get(name).cloned() };
+    let get_opt = |name: &str| -> Option<Tensor> {
+        consumed.borrow_mut().insert(name.to_string());
+        tensors.get(name).cloned()
+    };
 
     // Attention norm
     let attn_norm = NormLayer::RMS(
@@ -284,10 +272,11 @@ fn build_layer_from_tensors(
     // Refusing here rather than warning: a shard that has silently discarded
     // a weight is not serving the model the operator asked for, and a
     // multi-hour run should not start.
+    let consumed = consumed.into_inner();
     let unplaced: Vec<&str> = tensors
         .keys()
         .map(|k| k.as_str())
-        .filter(|k| !PLACED_TENSORS.contains(k))
+        .filter(|k| !consumed.contains(*k))
         .collect();
     if !unplaced.is_empty() {
         let mut names: Vec<&str> = unplaced;
@@ -362,6 +351,13 @@ impl ShardService for ShardServer {
         // Initialize KV cache for assigned layers
         let layer_count = (req.layer_end - req.layer_start) as usize;
         let max_seq = req.max_seq_len as usize;
+
+        // A re-Configure describes a NEW assignment. Anything loaded for the
+        // old one -- layers, caches, DSA state -- must go, or a failed follow-up
+        // load leaves stale layers bound to new absolute indices.
+        state.layers = ShardLayers::Dense(Vec::new());
+        state.mla_cache = None;
+        state.dsa_top_k = None;
 
         let kv_cache = KVCache::new(
             layer_count,
@@ -543,6 +539,7 @@ impl ShardService for ShardServer {
             ..StreamingConfig::default()
         });
         let name = self.name.clone();
+        let (dsa_enabled, dsa_top_k) = (req.dsa_enabled, req.dsa_top_k);
 
         let loaded = tokio::task::spawn_blocking(move || -> Result<Loaded, Status> {
             let mut loader = ModelLoader::load(&path)
@@ -607,7 +604,15 @@ impl ShardService for ShardServer {
                     range.start,
                     &full_config,
                 );
-                let top_k = full_config.dsa.as_ref().map(|d| d.index_topk);
+                // Mirrors the CLI: `--dsa off` forces dense attention on every
+                // layer, `--dsa-topk` overrides the model's own top-k.
+                let top_k = if !dsa_enabled {
+                    None
+                } else if dsa_top_k > 0 {
+                    Some(dsa_top_k as usize)
+                } else {
+                    full_config.dsa.as_ref().map(|d| d.index_topk)
+                };
                 Ok(Loaded::Mla {
                     layers,
                     cache,
@@ -615,13 +620,20 @@ impl ShardService for ShardServer {
                     config: full_config,
                 })
             } else {
-                loader
+                let layers = loader
                     .build_layers(range.clone())
-                    .map(|layers| Loaded::Dense {
-                        layers,
-                        config: full_config,
-                    })
-                    .map_err(|e| Status::internal(format!("failed to build layers: {e}")))
+                    .map_err(|e| Status::internal(format!("failed to build layers: {e}")))?;
+                // The loader builds whatever the checkpoint has; refuse what
+                // this forward cannot run faithfully. Narrower than the wire
+                // guard: a locally built layer keeps its experts and biases.
+                for layer in &layers {
+                    super::coordinator::check_layer_runs_locally(layer)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                }
+                Ok(Loaded::Dense {
+                    layers,
+                    config: full_config,
+                })
             }
         })
         .await
@@ -646,6 +658,10 @@ impl ShardService for ShardServer {
                 let n = layers.len() as u32;
                 state.layers = ShardLayers::Mla(layers);
                 state.mla_cache = Some(cache);
+                // Configure allocated a dense cache eagerly, sized from its
+                // flat head geometry; the MLA arm never reads it. On a real
+                // checkpoint that is tens of GiB of dead memory per shard.
+                state.kv_cache = None;
                 state.dsa_top_k = top_k;
                 state.model_config = Some(config);
                 n
@@ -671,11 +687,6 @@ impl ShardService for ShardServer {
             return Err(Status::failed_precondition("no layers loaded"));
         }
 
-        let config = state
-            .model_config
-            .clone()
-            .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
-
         let hidden_proto = req
             .hidden_state
             .ok_or_else(|| Status::invalid_argument("missing hidden_state"))?;
@@ -683,18 +694,21 @@ impl ShardService for ShardServer {
             .map_err(|e| Status::internal(format!("failed to deserialize hidden state: {}", e)))?;
 
         let position = req.position as usize;
-        let freq_base = config.rope_config.freq_base;
-        let freq_scale = config.rope_config.freq_scale;
-
         let ShardState {
             ref layers,
             ref mut kv_cache,
             ref mut mla_cache,
             ref backend,
+            ref model_config,
             dsa_top_k,
             layer_range: ref range,
             ..
         } = *state;
+        let config = model_config
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
+        let freq_base = config.rope_config.freq_base;
+        let freq_scale = config.rope_config.freq_scale;
 
         // The DSA selection handed over by the previous stage, if any.
         let mut carried: Option<Vec<u32>> = req
@@ -751,7 +765,7 @@ impl ShardService for ShardServer {
                         dsa_scratch,
                         position,
                         backend.as_ref(),
-                        &config,
+                        config,
                         abs_idx,
                         dsa_top_k,
                         &mut carried,

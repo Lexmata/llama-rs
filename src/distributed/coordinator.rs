@@ -7,7 +7,9 @@
 use std::ops::Range;
 
 use crate::model::layers::{Attention, Linear, NormLayer, RMSNorm};
-use crate::model::{LlamaModel, Model, ModelError, ModelLoader, RopeType};
+use crate::model::{
+    LlamaModel, Model, ModelError, ModelLoader, ModelPlan, RopeType, build_llama_model,
+};
 
 use super::config::ClusterConfig;
 use super::model::DistributedModel;
@@ -43,14 +45,33 @@ impl Coordinator {
 
         // Load the GGUF model on the coordinator
         let loader = ModelLoader::load(&self.config.model_path)?;
-        let model = loader.build_model()?;
-        let model_config = model.config().clone();
+        let model = build_llama_model(&loader)?;
+        let mut model_config = model.config().clone();
 
         let num_layers = model_config.num_layers;
         let architecture = model.architecture();
 
-        // Compute layer assignments
-        let assignments = self.config.compute_layer_assignments(num_layers)?;
+        // Same partitioning rule as `setup_local`: pinned configs are checked
+        // by `compute_layer_assignments`, unpinned ones split by bytes so a
+        // dense prefix does not leave one node idle.
+        let any_pinned = self.config.shards.iter().any(|s| s.layer_range().is_some());
+        let assignments = if any_pinned {
+            self.config.compute_layer_assignments(num_layers)?
+        } else {
+            loader.plan().partition(self.config.shards.len())
+        };
+        if assignments.len() != self.config.shards.len() {
+            return Err(DistributedError::Config(format!(
+                "{} shards configured but the model partitions into {} stages",
+                self.config.shards.len(),
+                assignments.len()
+            )));
+        }
+        // See `setup_local`: the coordinator's context guard must use the
+        // configured length the shards sized their caches to.
+        if self.config.max_seq_len > 0 {
+            model_config.max_seq_len = self.config.max_seq_len;
+        }
 
         tracing::info!("Layer assignments:");
         for (i, range) in assignments.iter().enumerate() {
@@ -127,13 +148,34 @@ impl Coordinator {
                     .into(),
             ));
         }
-        let plan = ModelLoader::plan_only(&self.config.model_path)?;
-        let num_layers = plan.config.num_layers;
-        let model_config = plan.config.clone();
-        let architecture = plan.architecture;
+        // One header walk. The loader is mmapped and cheap to hold; opening
+        // the file once for the plan and again for the head/tail was two
+        // walks of a multi-GB header for nothing.
+        let loader = ModelLoader::load(&self.config.model_path)?;
+        let plan = loader.plan();
+        refuse_unsupported_for_local_load(&plan)?;
 
-        let manual = self.config.shards.iter().all(|s| s.layer_range().is_some());
-        let assignments = if manual {
+        let num_layers = plan.config.num_layers;
+        let architecture = plan.architecture;
+        let max_seq = if self.config.max_seq_len > 0 {
+            self.config.max_seq_len
+        } else {
+            plan.config.max_seq_len
+        };
+        // The config the coordinator keeps must describe the cluster as
+        // configured, not the checkpoint as published. Every shard sizes its
+        // cache to `max_seq`; if the coordinator's own guard used the native
+        // context length, a request past `max_seq` would sail through it and
+        // the shards would write past their caches.
+        let mut model_config = plan.config.clone();
+        model_config.max_seq_len = max_seq;
+
+        // Any pinned shard means the operator is assigning by hand, and
+        // `compute_layer_assignments` enforces all-or-none and tiling. Only a
+        // config with NO pins is auto-partitioned -- by bytes, not layer
+        // count, because DeepSeek and GLM leave their first layers dense.
+        let any_pinned = self.config.shards.iter().any(|s| s.layer_range().is_some());
+        let assignments = if any_pinned {
             self.config.compute_layer_assignments(num_layers)?
         } else {
             plan.partition(self.config.shards.len())
@@ -147,33 +189,42 @@ impl Coordinator {
             )));
         }
 
-        tracing::info!(
-            "Setting up distributed cluster with {} shards (local load, {} bytes of layers)",
+        // Operator-facing, so eprintln rather than tracing: the CLI installs
+        // no subscriber, and during a multi-minute setup this is the only
+        // sign the process is not hung.
+        eprintln!(
+            "Setting up {} shards (local load, {} bytes of layers):",
             self.config.shards.len(),
             plan.total_bytes()
         );
         for (i, range) in assignments.iter().enumerate() {
             let bytes: u64 = plan.layers[range.clone()].iter().map(|l| l.bytes).sum();
-            tracing::info!(
+            eprintln!(
                 "  {} -> layers {}..{} ({bytes} bytes)",
-                self.config.shards[i].name,
-                range.start,
-                range.end
+                self.config.shards[i].name, range.start, range.end
             );
         }
 
         let mut shard_connections = Vec::new();
         for (i, shard_spec) in self.config.shards.iter().enumerate() {
             let range = &assignments[i];
-            let mut client = self
+            let client = self
                 .connect_and_configure(shard_spec, range, &model_config, num_layers)
                 .await?;
 
-            let response = client
+            eprintln!(
+                "  loading {}..{} on '{}'...",
+                range.start, range.end, shard_spec.name
+            );
+            let response = self
+                .connect_for_load(shard_spec)
+                .await?
                 .load_local(LoadLocalRequest {
                     model_path: self.config.model_path.clone(),
                     streaming: self.config.streaming,
                     streaming_budget_bytes: self.config.streaming_budget_bytes,
+                    dsa_enabled: self.config.dsa_enabled,
+                    dsa_top_k: self.config.dsa_top_k,
                 })
                 .await
                 .map_err(|e| {
@@ -203,9 +254,7 @@ impl Coordinator {
         }
 
         let pipeline = PipelineExecutor::new(shard_connections)?;
-
-        // The coordinator's own share: three tensors, whatever the model size.
-        let head = ModelLoader::load(&self.config.model_path)?.build_head_and_tail()?;
+        let head = loader.build_head_and_tail()?;
 
         Ok(DistributedModel::new(
             head.token_embedding,
@@ -217,9 +266,38 @@ impl Coordinator {
         ))
     }
 
-    /// Connect to one shard, check its health, and send it the model
-    /// configuration for `range`. Shared by both setup paths so the two
-    /// cannot drift in what they tell a shard about the model.
+    /// A second channel to `shard_spec` with NO per-request timeout, for
+    /// `LoadLocal`.
+    ///
+    /// The main channel carries `request_timeout` (default 30 s), which is
+    /// right for a forward pass and fatal for a load: a 26-layer MoE range is
+    /// minutes of I/O, so on that channel every real-size local load would be
+    /// cancelled client-side at 30 s -- while the shard's detached blocking
+    /// task kept reading the range into memory, and a retry doubled the
+    /// node's peak. Fixtures load in milliseconds, which is why no test saw
+    /// it.
+    async fn connect_for_load(
+        &self,
+        shard_spec: &super::config::ShardSpec,
+    ) -> DistributedResult<ShardServiceClient<tonic::transport::Channel>> {
+        let endpoint =
+            tonic::transport::Channel::from_shared(format!("http://{}", shard_spec.address))
+                .map_err(|e| {
+                    DistributedError::Config(format!(
+                        "invalid shard address '{}': {}",
+                        shard_spec.address, e
+                    ))
+                })?
+                .connect_timeout(self.config.connect_timeout());
+        let channel = endpoint.connect().await.map_err(|e| {
+            DistributedError::Shard(format!(
+                "failed to connect to shard '{}' at {} for loading: {}",
+                shard_spec.name, shard_spec.address, e
+            ))
+        })?;
+        Ok(ShardServiceClient::new(channel))
+    }
+
     async fn connect_and_configure(
         &self,
         shard_spec: &super::config::ShardSpec,
@@ -445,6 +523,93 @@ impl Coordinator {
     }
 }
 
+/// Refuse, from the plan alone, a model whose forward is not "embed -> layers
+/// -> norm -> output" with dense or MLA layers.
+///
+/// The local-load path builds whatever layers the checkpoint has, and the
+/// shard refuses layer KINDS it cannot run -- but some differences live above
+/// the layers, where only the coordinator could notice: Gemma scales the
+/// embedding by sqrt(hidden) and softcaps the final logits, `DistributedModel`
+/// does neither; Hunyuan's cross-layer attention shares KV slots between
+/// layers, the shard allocates one per layer; per-layer attention configs
+/// change head geometry, the shard's `Configure` carries one. Each of those
+/// loads clean and computes a different model. Refusing here costs one
+/// header walk; discovering it costs a multi-minute load and wrong tokens.
+fn refuse_unsupported_for_local_load(plan: &ModelPlan) -> DistributedResult<()> {
+    let refuse = |what: &str| {
+        Err(DistributedError::Config(format!(
+            "distributed inference cannot run this model: {what}. The pipeline \
+             implements plain dense and MLA layers between an unscaled embedding \
+             and an uncapped output; anything else would load and compute a \
+             different model."
+        )))
+    };
+    let c = &plan.config;
+    if plan.architecture.is_encoder_only() {
+        return refuse("it is an encoder-only architecture");
+    }
+    if plan.architecture.is_gemma() {
+        return refuse("Gemma scales embeddings by sqrt(hidden) and softcaps logits");
+    }
+    if c.final_logit_softcap > 0.0 {
+        return refuse("it softcaps final logits");
+    }
+    if c.attention_layer_configs.is_some() {
+        return refuse("it has per-layer attention configurations");
+    }
+    if c.kv_source_layer
+        .as_ref()
+        .is_some_and(|v| v.iter().enumerate().any(|(i, src)| *src != i))
+    {
+        return refuse("layers share KV caches (cross-layer attention)");
+    }
+    Ok(())
+}
+
+/// Refuse a locally built layer the shard's forward cannot run faithfully.
+///
+/// Narrower than `check_layer_is_sendable` on purpose. That guard is about
+/// the WIRE: it refuses anything `send_layers` would drop, MoE included. A
+/// locally loaded layer arrives whole -- experts, biases, norms, per-layer
+/// RoPE, output scale are all on the struct and `TransformerLayer::forward`
+/// applies them itself. What the shard's forward does NOT supply is
+/// recurrent state (DeltaNet/Mamba), the PLIE per-layer input (passed as
+/// `None`), and cross-layer KV sharing (`skip_kv` hardcoded false); and the
+/// cache `Configure` allocated assumes `key_length == head_dim`. Those are
+/// the refusals here.
+pub(crate) fn check_layer_runs_locally(
+    layer: &crate::model::layers::TransformerLayer,
+) -> DistributedResult<()> {
+    let idx = layer.layer_idx;
+    let refuse = |what: &str| -> DistributedError {
+        DistributedError::Model(ModelError::ConfigError(format!(
+            "layer {idx}: the distributed shard cannot run {what}; it would load and \
+             compute a different model than the one requested"
+        )))
+    };
+    let (attn, _) = layer.kind_name();
+    if attn != "full-attention" {
+        return Err(refuse(&format!(
+            "a {attn} layer (no recurrent state on the shard)"
+        )));
+    }
+    if layer.plie_inp_gate.is_some() || layer.plie_proj.is_some() || layer.plie_post_norm.is_some()
+    {
+        return Err(refuse(
+            "Gemma PLIE per-layer projections (no per-layer input on the shard)",
+        ));
+    }
+    if let Some(a) = layer.attention()
+        && (a.key_length != a.head_dim || a.value_length != a.head_dim)
+    {
+        return Err(refuse(
+            "attention whose key/value length differs from head_dim (the shard's KV \
+             cache is sized by head_dim)",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse any layer this protocol cannot carry FAITHFULLY.
 ///
 /// The shard already refuses tensors it cannot place. That closes one
@@ -471,7 +636,7 @@ impl Coordinator {
 /// each, which is its own change. Until then a clear refusal beats silent
 /// wrong math, and the caller learns before the first byte is streamed rather
 /// than from a confusing `missing tensor` error raised on another machine.
-fn check_layer_is_sendable(
+pub(crate) fn check_layer_is_sendable(
     layer: &crate::model::layers::TransformerLayer,
 ) -> DistributedResult<()> {
     let idx = layer.layer_idx;
@@ -506,6 +671,11 @@ fn check_layer_is_sendable(
     {
         return Err(refuse("Gemma PLIE per-layer projections"));
     }
+    // Loaded independently of PLIE; the wire never carries it and the shard
+    // rebuilds with `None`, so every FFN output would go unscaled.
+    if layer.layer_output_scale.is_some() {
+        return Err(refuse("a per-layer output scale"));
+    }
     if let Some(a) = layer.attention() {
         // The shard rebuilds attention with `Attention::with_rope_type`, which
         // derives eleven fields from `head_dim` and hardcodes the rest. None
@@ -529,16 +699,15 @@ fn check_layer_is_sendable(
             a.use_neox_rope,
         );
 
+        // `num_heads`/`num_kv_heads`/`head_dim`/`use_neox_rope` are inputs to
+        // the rebuild and so cannot differ; they are deliberately absent.
         let mismatched: Vec<&str> = [
             ("key_length", a.key_length != rebuilt.key_length),
             ("value_length", a.value_length != rebuilt.value_length),
             ("rope_dims", a.rope_dims != rebuilt.rope_dims),
             ("rope_freq_dim", a.rope_freq_dim != rebuilt.rope_freq_dim),
             ("scale", a.scale != rebuilt.scale),
-            (
-                "has_attention_gate",
-                a.has_attention_gate != rebuilt.has_attention_gate,
-            ),
+            ("has_attention_gate", a.has_attention_gate),
             ("q_norm/k_norm", a.q_norm.is_some() || a.k_norm.is_some()),
             ("qk_norm_after_rope", a.qk_norm_after_rope),
             ("attn_logit_softcap", a.attn_logit_softcap != 0.0),
@@ -621,6 +790,56 @@ mod sendable_tests {
             plie_post_norm: None,
             layer_output_scale: None,
         }
+    }
+
+    /// A locally built MoE layer is fine: the experts are on the struct and
+    /// `TransformerLayer::forward` runs them. Only what the shard's forward
+    /// cannot supply is refused.
+    #[test]
+    fn the_local_run_guard_accepts_moe_but_refuses_recurrent_and_odd_kv() {
+        let mut moe = dense_layer();
+        moe.ffn_layer = FfnLayer::Identity; // stand-in for a non-dense FFN kind
+        check_layer_runs_locally(&moe).expect("a non-dense FFN kind runs locally");
+
+        let mut odd_kv = dense_layer();
+        if let AttentionLayer::FullAttention(a) = &mut odd_kv.attn_layer {
+            a.key_length = H * 2;
+        }
+        let err = check_layer_runs_locally(&odd_kv).expect_err("key_length != head_dim");
+        assert!(err.to_string().contains("head_dim"), "{err}");
+
+        let mut plie = dense_layer();
+        plie.plie_post_norm = Some(RMSNorm::new(vec1(H), 1e-5).unwrap());
+        assert!(check_layer_runs_locally(&plie).is_err());
+    }
+
+    /// Plan-level refusals: differences that live ABOVE the layers, where only
+    /// the coordinator could notice them.
+    #[test]
+    fn the_plan_guard_refuses_softcap_and_shared_kv() {
+        use crate::model::{Architecture, ModelConfig, ModelPlan};
+        let plan = |mutate: &dyn Fn(&mut ModelConfig)| {
+            let mut c = ModelConfig {
+                num_layers: 2,
+                ..Default::default()
+            };
+            mutate(&mut c);
+            ModelPlan {
+                architecture: Architecture::Llama,
+                config: c,
+                layers: Vec::new(),
+                shared_bytes: 0,
+                shared_tensors: 0,
+            }
+        };
+        refuse_unsupported_for_local_load(&plan(&|_| {})).expect("a plain llama plan is fine");
+        let err = refuse_unsupported_for_local_load(&plan(&|c| c.final_logit_softcap = 30.0))
+            .expect_err("softcap must be refused");
+        assert!(err.to_string().contains("softcap"), "{err}");
+        let err =
+            refuse_unsupported_for_local_load(&plan(&|c| c.kv_source_layer = Some(vec![0, 0])))
+                .expect_err("shared KV must be refused");
+        assert!(err.to_string().contains("share"), "{err}");
     }
 
     /// The baseline must pass, or every refusal below proves nothing.
@@ -709,6 +928,10 @@ mod sendable_tests {
                     l.plie_post_norm = Some(RMSNorm::new(vec1(H), 1e-5).unwrap())
                 }),
                 "PLIE",
+            ),
+            (
+                Box::new(|l: &mut TransformerLayer| l.layer_output_scale = Some(0.5)),
+                "output scale",
             ),
             (
                 Box::new(|l: &mut TransformerLayer| {

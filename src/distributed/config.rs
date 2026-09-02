@@ -64,9 +64,20 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub streaming: bool,
 
-    /// With `streaming`, the per-shard cache budget in bytes (0 = default).
+    /// With `streaming`, the per-shard expert cache budget in bytes. Required
+    /// when `streaming` is set -- the cache has no default size, and both the
+    /// coordinator and the shard refuse zero.
     #[serde(default)]
     pub streaming_budget_bytes: u64,
+
+    /// Run DSA sparse attention on GLM-5.2-class shards (default true); the
+    /// CLI's `--dsa off` clears it.
+    #[serde(default = "default_true")]
+    pub dsa_enabled: bool,
+
+    /// Override the DSA top-k (0 = the model's own).
+    #[serde(default)]
+    pub dsa_top_k: u32,
 }
 
 fn default_connect_timeout() -> u64 {
@@ -125,6 +136,8 @@ impl Default for ClusterConfig {
             local_load: false,
             streaming: false,
             streaming_budget_bytes: 0,
+            dsa_enabled: true,
+            dsa_top_k: 0,
         }
     }
 }
@@ -231,10 +244,24 @@ impl ClusterConfig {
             //
             // Check actual coverage: sorted by start, the ranges must tile
             // `0..num_layers` exactly.
-            let mut sorted = ranges.clone();
-            sorted.sort_by_key(|r| r.start);
+            // Shard order IS pipeline order: `PipelineExecutor` runs stages in
+            // the order the coordinator connected them, which is config
+            // order, and never reorders. So an assignment listed out of layer
+            // order would run later layers on the raw embedding. Require the
+            // ranges to already be sorted rather than sorting a copy for the
+            // check and returning the original -- that combination validated
+            // coverage while enshrining the wrong execution order.
+            for w in ranges.windows(2) {
+                if w[1].start < w[0].start {
+                    return Err(DistributedError::Config(format!(
+                        "manual layer assignments must be listed in layer order, because \
+                         shard order is pipeline order: {}..{} is listed after {}..{}",
+                        w[1].start, w[1].end, w[0].start, w[0].end
+                    )));
+                }
+            }
             let mut expected = 0usize;
-            for r in &sorted {
+            for r in &ranges {
                 if r.start != expected {
                     return Err(DistributedError::Config(format!(
                         "manual layer assignments do not tile the model: expected a \
@@ -345,20 +372,21 @@ mod tests {
         );
     }
 
-    /// Out-of-order but non-overlapping ranges tile the model and must be
-    /// accepted -- shard order in the config is not layer order.
+    /// Out-of-order ranges are refused, not reordered. `PipelineExecutor` runs
+    /// stages in config order and never sorts them, so accepting `[10..32,
+    /// 0..10]` -- which an earlier version of this test asserted -- ran layers
+    /// 10..32 on the raw embedding and 0..10 on their output, with no error.
     #[test]
-    fn manual_ranges_given_out_of_order_are_accepted() {
+    fn manual_ranges_given_out_of_order_are_refused() {
         let config = ClusterConfig {
             model_path: "model.gguf".into(),
             shards: vec![manual("b", 10, 32), manual("a", 0, 10)],
             ..Default::default()
         };
-        assert_eq!(
-            config.compute_layer_assignments(32).unwrap(),
-            vec![10..32, 0..10],
-            "the returned order must still match shard order, not layer order"
-        );
+        let err = config
+            .compute_layer_assignments(32)
+            .expect_err("shard order is pipeline order; out-of-order ranges must be refused");
+        assert!(err.to_string().contains("layer order"), "{err}");
     }
 
     #[test]

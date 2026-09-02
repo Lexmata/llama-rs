@@ -3,6 +3,7 @@
 //! Wraps the pipeline executor to provide transparent distributed inference
 //! through the same `Model` interface used by `Engine`.
 
+use std::sync::Arc;
 use tokio::runtime::Handle;
 
 use crate::backend::Backend;
@@ -29,6 +30,13 @@ pub struct DistributedModel {
     config: ModelConfig,
     /// Model architecture
     architecture: Architecture,
+    /// The embedding table as f32, built on first use.
+    ///
+    /// `forward` needs one row per token. Dequantizing the whole table per
+    /// token -- what this did before -- is a multi-GB allocation and a full
+    /// pass over ~1B elements on every step for GLM-5.2-class vocabularies,
+    /// before any shard is contacted. Once is enough; the table is immutable.
+    embeddings_f32: std::sync::OnceLock<Vec<f32>>,
 }
 
 // SAFETY: The pipeline mutex ensures exclusive access during forward passes.
@@ -53,20 +61,38 @@ impl DistributedModel {
             pipeline: tokio::sync::Mutex::new(pipeline),
             config,
             architecture,
+            embeddings_f32: std::sync::OnceLock::new(),
         }
     }
 
     /// Dequantize the embedding table to f32 for token lookup.
-    fn dequantize_embeddings(&self, backend: &dyn Backend) -> ModelResult<Vec<f32>> {
-        if self.token_embedding.dtype() == DType::F32 {
-            return Ok(self.token_embedding.as_f32()?.to_vec());
+    fn dequantize_embeddings(&self, backend: &dyn Backend) -> ModelResult<&[f32]> {
+        if let Some(v) = self.embeddings_f32.get() {
+            return Ok(v.as_slice());
         }
+        let table = if self.token_embedding.dtype() == DType::F32 {
+            self.token_embedding.as_f32()?.to_vec()
+        } else {
+            let vocab_size = self.config.vocab_size;
+            let hidden_size = self.config.hidden_size;
+            let mut out = Tensor::zeros(vec![vocab_size, hidden_size], DType::F32);
+            backend.dequantize(&self.token_embedding, &mut out)?;
+            out.as_f32()?.to_vec()
+        };
+        Ok(self.embeddings_f32.get_or_init(|| table).as_slice())
+    }
 
-        let vocab_size = self.config.vocab_size;
-        let hidden_size = self.config.hidden_size;
-        let mut out = Tensor::zeros(vec![vocab_size, hidden_size], DType::F32);
-        backend.dequantize(&self.token_embedding, &mut out)?;
-        Ok(out.as_f32()?.to_vec())
+    /// A context sized for what the coordinator actually runs: nothing.
+    ///
+    /// The trait default builds a full dense KV cache from `config()` -- for a
+    /// 78-layer model at native context that is hundreds of GiB reserved on a
+    /// node that runs no layers. The coordinator only reads
+    /// `kv_cache.seq_len`, so a zero-layer cache carries everything it uses.
+    fn empty_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
+        let mut cfg = self.config.clone();
+        cfg.num_layers = 0;
+        cfg.kv_source_layer = None;
+        InferenceContext::new(&cfg, backend)
     }
 
     /// Compute logits from hidden state.
@@ -82,6 +108,10 @@ impl DistributedModel {
 }
 
 impl Model for DistributedModel {
+    fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
+        self.empty_context(backend)
+    }
+
     fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
         let backend = ctx.backend.as_ref();
 
@@ -99,9 +129,16 @@ impl Model for DistributedModel {
 
         // We need to call async pipeline.forward() from sync Model::forward().
         // Use the tokio runtime handle from the current async context.
-        let handle = Handle::try_current().map_err(|_| {
-            ModelError::ConfigError("distributed model requires a tokio runtime".into())
-        })?;
+        // `try_current` also succeeds inside a current_thread runtime, where
+        // `block_in_place` panics; check the flavor, not just the presence.
+        let handle = Handle::try_current()
+            .ok()
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            .ok_or_else(|| {
+                ModelError::ConfigError(
+                    "distributed model requires a multi-thread tokio runtime".into(),
+                )
+            })?;
 
         let mut hidden_buf = vec![0.0f32; hidden_size];
 
