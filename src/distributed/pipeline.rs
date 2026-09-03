@@ -6,8 +6,10 @@
 use crate::tensor::Tensor;
 
 use super::proto::shard_service_client::ShardServiceClient;
-use super::proto::{CarriedSelection, ForwardRequest, ResetRequest};
-use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
+use super::proto::{ForwardRequest, ResetRequest};
+use super::tensor_transfer::{
+    selections_from_proto, selections_to_proto, tensor_from_proto, tensor_to_proto,
+};
 use super::{DistributedError, DistributedResult};
 
 /// A connected shard client with metadata.
@@ -31,11 +33,21 @@ pub struct PipelineExecutor {
     /// I/O -- a 60-token prompt on GLM-5.2 is minutes on one stage -- and a
     /// fixed single-token timeout cancelled it mid-flight.
     row_timeout: std::time::Duration,
+    /// Ceiling on the scaled budget, so a wedged shard is still detected on
+    /// a long prompt instead of waited on for hours.
+    forward_ceiling: std::time::Duration,
 }
 
-/// The client-side bound for a forward request of `rows` rows.
-pub fn forward_timeout(row_timeout: std::time::Duration, rows: usize) -> std::time::Duration {
-    row_timeout.saturating_mul(rows.max(1) as u32)
+/// The client-side bound for a forward request of `rows` rows: `row_timeout`
+/// per row, never more than `ceiling`.
+pub fn forward_timeout(
+    row_timeout: std::time::Duration,
+    rows: usize,
+    ceiling: std::time::Duration,
+) -> std::time::Duration {
+    row_timeout
+        .saturating_mul(rows.max(1).min(u32::MAX as usize) as u32)
+        .min(ceiling)
 }
 
 impl PipelineExecutor {
@@ -43,6 +55,7 @@ impl PipelineExecutor {
     pub fn new(
         shards: Vec<ShardConnection>,
         row_timeout: std::time::Duration,
+        forward_ceiling: std::time::Duration,
     ) -> DistributedResult<Self> {
         if shards.is_empty() {
             return Err(DistributedError::NoShards);
@@ -50,6 +63,7 @@ impl PipelineExecutor {
         Ok(Self {
             shards,
             row_timeout,
+            forward_ceiling,
         })
     }
 
@@ -89,43 +103,48 @@ impl PipelineExecutor {
         for shard in &self.shards {
             // tonic channels are cheap to clone and multiplex one connection.
             let mut client = shard.client.clone();
-            let hidden_proto = tensor_to_proto(&current_hidden);
-
             let request = ForwardRequest {
-                hidden_state: Some(hidden_proto),
+                hidden_state: Some(tensor_to_proto(&current_hidden)),
                 position: position as u32,
                 seq_len: (position + rows) as u32,
-                has_carried_selection: false,
-                carried_selection: Vec::new(),
                 sequence_id,
-                row_selections: carried
-                    .iter()
-                    .map(|c| CarriedSelection {
-                        present: c.is_some(),
-                        selection: c.clone().unwrap_or_default(),
-                    })
-                    .collect(),
+                row_selections: selections_to_proto(&carried),
             };
 
             // Bound the call here, scaled by rows, rather than on the channel:
             // a channel-level timeout is one number for every request and
-            // cannot know how many rows this one carries.
-            let budget = forward_timeout(self.row_timeout, rows);
+            // cannot know how many rows this one carries. The budget travels
+            // as the grpc-timeout header too, which tonic's server honours on
+            // its own; the shard runs its compute off the async thread so
+            // that deadline can actually fire there.
+            let budget = forward_timeout(self.row_timeout, rows, self.forward_ceiling);
             let mut request = tonic::Request::new(request);
             request.set_timeout(budget);
             let response = tokio::time::timeout(budget, client.forward(request))
                 .await
                 .map_err(|_| {
                     DistributedError::Shard(format!(
-                        "forward on shard '{}' (layers {}..{}) exceeded {:?} for {rows} row(s)",
+                        "forward on shard '{}' (layers {}..{}) exceeded {:?} for {rows} row(s) \
+                         of sequence {sequence_id} at position {position}",
                         shard.name, shard.layer_start, shard.layer_end, budget
                     ))
                 })?
-                .map_err(|e| {
-                    DistributedError::Shard(format!(
-                        "forward failed on shard '{}' (layers {}..{}): {}",
-                        shard.name, shard.layer_start, shard.layer_end, e
-                    ))
+                .map_err(|status| {
+                    // The shard answers NotFound only for a sequence it does
+                    // not hold; every other failure is a shard error.
+                    if status.code() == tonic::Code::NotFound {
+                        DistributedError::SequenceLost {
+                            sequence_id,
+                            shard: shard.name.clone(),
+                            message: status.message().to_string(),
+                        }
+                    } else {
+                        DistributedError::Shard(format!(
+                            "forward failed on shard '{}' (layers {}..{}) for sequence \
+                             {sequence_id} at position {position}: {status}",
+                            shard.name, shard.layer_start, shard.layer_end
+                        ))
+                    }
                 })?
                 .into_inner();
 
@@ -144,20 +163,14 @@ impl PipelineExecutor {
             })?;
 
             current_hidden = tensor_from_proto(&output_proto)?;
-            carried = if response.row_selections.is_empty() {
-                vec![
-                    response
-                        .has_carried_selection
-                        .then_some(response.carried_selection);
-                    rows
-                ]
-            } else {
-                response
-                    .row_selections
-                    .into_iter()
-                    .map(|c| c.present.then_some(c.selection))
-                    .collect()
-            };
+            if response.row_selections.len() != rows {
+                return Err(DistributedError::Shard(format!(
+                    "shard '{}' returned {} row selections for {rows} row(s)",
+                    shard.name,
+                    response.row_selections.len()
+                )));
+            }
+            carried = selections_from_proto(response.row_selections);
         }
 
         Ok(current_hidden)
@@ -165,17 +178,20 @@ impl PipelineExecutor {
 
     /// Forget one sequence on every shard, or every sequence when
     /// `sequence_id` is 0. A forward at position 0 does this implicitly for
-    /// its own id; this is for freeing a sequence that will not continue.
-    pub async fn reset_kv_caches(&self, sequence_id: u64) -> DistributedResult<()> {
+    /// its own id; this frees a sequence that will not continue, so it does
+    /// not occupy a `max_sequences` slot until it ages out.
+    pub async fn release_sequence(&self, sequence_id: u64) -> DistributedResult<()> {
         for shard in &self.shards {
+            let mut request = tonic::Request::new(ResetRequest { sequence_id });
+            request.set_timeout(self.row_timeout);
             shard
                 .client
                 .clone()
-                .reset_kv_cache(ResetRequest { sequence_id })
+                .reset_kv_cache(request)
                 .await
                 .map_err(|e| {
                     DistributedError::Shard(format!(
-                        "failed to reset KV cache on shard '{}': {}",
+                        "failed to release sequence {sequence_id} on shard '{}': {}",
                         shard.name, e
                     ))
                 })?;
@@ -189,16 +205,31 @@ mod timeout_tests {
     use super::forward_timeout;
     use std::time::Duration;
 
-    /// A prefill is T single-token forwards of expert I/O; its bound scales.
+    /// A prefill is T single-token forwards of expert I/O; its bound scales,
+    /// up to the ceiling that keeps a wedged shard detectable.
     #[test]
-    fn the_forward_bound_scales_with_rows() {
+    fn the_forward_bound_scales_with_rows_up_to_the_ceiling() {
         let base = Duration::from_secs(120);
+        let ceiling = Duration::from_secs(7200);
         assert_eq!(
-            forward_timeout(base, 0),
+            forward_timeout(base, 0, ceiling),
             base,
             "zero rows is treated as one"
         );
-        assert_eq!(forward_timeout(base, 1), base);
-        assert_eq!(forward_timeout(base, 60), Duration::from_secs(7200));
+        assert_eq!(forward_timeout(base, 1, ceiling), base);
+        assert_eq!(
+            forward_timeout(base, 30, ceiling),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            forward_timeout(base, 60, ceiling),
+            ceiling,
+            "60 rows would be 7200 s; the ceiling binds"
+        );
+        assert_eq!(
+            forward_timeout(base, 4096, ceiling),
+            ceiling,
+            "a 4096-token prompt does not get a 5-day bound"
+        );
     }
 }

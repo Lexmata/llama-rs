@@ -311,8 +311,8 @@ impl RecoveryManager {
             match endpoint.connect().await {
                 Ok(channel) => {
                     let client = ShardServiceClient::new(channel)
-                        .max_decoding_message_size(256 * 1024 * 1024)
-                        .max_encoding_message_size(256 * 1024 * 1024);
+                        .max_decoding_message_size(super::MAX_MESSAGE_BYTES)
+                        .max_encoding_message_size(super::MAX_MESSAGE_BYTES);
                     return Ok(client);
                 }
                 Err(e) => {

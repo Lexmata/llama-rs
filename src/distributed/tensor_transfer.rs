@@ -4,11 +4,29 @@
 //! message for efficient network transfer of hidden states and model weights.
 
 use super::DistributedError;
-use super::proto::TensorData;
+use super::proto::{CarriedSelection, TensorData};
 use crate::tensor::{DType, Tensor};
 
 /// Encode a DType as a u32 for protobuf transfer.
 /// The discriminant order matches the DType enum definition.
+/// Per-row DSA selections to their wire form, one entry per row.
+pub fn selections_to_proto(carried: &[Option<Vec<u32>>]) -> Vec<CarriedSelection> {
+    carried
+        .iter()
+        .map(|c| CarriedSelection {
+            present: c.is_some(),
+            selection: c.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Wire-form selections back to per-row options.
+pub fn selections_from_proto(rows: Vec<CarriedSelection>) -> Vec<Option<Vec<u32>>> {
+    rows.into_iter()
+        .map(|c| c.present.then_some(c.selection))
+        .collect()
+}
+
 pub fn dtype_to_u32(dtype: DType) -> u32 {
     match dtype {
         DType::F32 => 0,

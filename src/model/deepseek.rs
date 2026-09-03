@@ -128,6 +128,17 @@ impl MlaKvCache {
     pub fn reset(&mut self) {
         self.seq_len = 0;
     }
+
+    /// Bytes held by the K, V and DSA indexer caches. What a shard reports
+    /// per sequence; the number `max_sequences` is sized against.
+    pub fn memory_usage(&self) -> usize {
+        self.k_cache
+            .iter()
+            .chain(&self.v_cache)
+            .chain(self.dsa_key_cache.iter().flatten())
+            .map(|t| t.data().len())
+            .sum()
+    }
 }
 
 /// Counts indexer invocations inside the MTP draft block (`MtpHead::forward`
@@ -585,6 +596,37 @@ impl DeepSeekModel {
         Ok(logits)
     }
 
+    /// Embed one token and run every layer at `position`: the per-token body
+    /// shared by the capture and final-hidden paths, so the DSA selection
+    /// reset and the router lookahead cannot drift between them.
+    fn run_layers_for_token(
+        &self,
+        token: u32,
+        cache: &mut MlaKvCache,
+        position: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        let mut hidden = self.embed_token(token)?;
+        // Fresh per token: see `forward_layer`'s doc -- the DSA selection is
+        // only meaningful at the position it was computed at, so it must not
+        // outlive this token.
+        let mut carried_selection: Option<Vec<u32>> = None;
+        for layer_idx in 0..self.config.num_layers {
+            self.forward_layer(
+                layer_idx,
+                &mut hidden,
+                cache,
+                position,
+                backend,
+                &mut carried_selection,
+            )?;
+            if let Some(next) = self.layers.get(layer_idx + 1) {
+                lookahead_prefetch(next, &hidden, backend);
+            }
+        }
+        Ok(hidden)
+    }
+
     /// Run one token through one transformer layer.
     ///
     /// `position` is the slot in the cache to write (and the position
@@ -854,24 +896,7 @@ impl DeepSeekModel {
         let mut out = Vec::with_capacity(tokens.len());
         for (offset, &token) in tokens.iter().enumerate() {
             let position = cache.seq_len + offset;
-            let mut hidden = self.embed_token(token)?;
-            // Fresh per token: see `forward_layer`'s doc — the DSA selection
-            // is only meaningful at the position it was computed at, so it
-            // must not outlive this iteration.
-            let mut carried_selection: Option<Vec<u32>> = None;
-            for layer_idx in 0..self.config.num_layers {
-                self.forward_layer(
-                    layer_idx,
-                    &mut hidden,
-                    cache,
-                    position,
-                    backend,
-                    &mut carried_selection,
-                )?;
-                if let Some(next) = self.layers.get(layer_idx + 1) {
-                    lookahead_prefetch(next, &hidden, backend);
-                }
-            }
+            let hidden = self.run_layers_for_token(token, cache, position, backend)?;
             let mut normed = Tensor::zeros(vec![self.config.hidden_size], DType::F32);
             self.output_norm
                 .forward(&hidden, &mut normed, backend)
@@ -1194,27 +1219,7 @@ impl DeepSeekModel {
         let mut last_hidden = Tensor::zeros(vec![self.config.hidden_size], DType::F32);
         for (offset, &token) in tokens.iter().enumerate() {
             let position = cache.seq_len + offset;
-            let mut hidden = self.embed_token(token)?;
-            // Fresh per token: see `forward_layer`'s doc — the DSA selection
-            // is only meaningful at the position it was computed at, so it
-            // must not outlive this iteration.
-            let mut carried_selection: Option<Vec<u32>> = None;
-
-            for layer_idx in 0..self.config.num_layers {
-                self.forward_layer(
-                    layer_idx,
-                    &mut hidden,
-                    cache,
-                    position,
-                    backend,
-                    &mut carried_selection,
-                )?;
-                if let Some(next) = self.layers.get(layer_idx + 1) {
-                    lookahead_prefetch(next, &hidden, backend);
-                }
-            }
-
-            last_hidden = hidden;
+            last_hidden = self.run_layers_for_token(token, cache, position, backend)?;
         }
         cache.seq_len += tokens.len();
 
@@ -1679,22 +1684,32 @@ pub fn lookahead_prefetch(next: &DeepSeekLayer, hidden: &Tensor, backend: &dyn B
     if store.prefetch_mode() != PrefetchMode::Lookahead {
         return;
     }
+    // Speculative: nothing below may fail the forward. But every early exit
+    // is logged, because a lookahead that silently never submits looks
+    // exactly like the expert-I/O stall it exists to hide.
     let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
-    if next
+    if let Err(e) = next
         .post_attention_layernorm
         .forward(hidden, &mut normed, backend)
-        .is_err()
     {
+        tracing::debug!("lookahead skipped at layer {layer_idx}: post-attention norm: {e}");
         return;
     }
-    let Ok(h) = normed.as_f32() else { return };
+    let h = match normed.as_f32() {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::debug!("lookahead skipped at layer {layer_idx}: normed readback: {e}");
+            return;
+        }
+    };
     // One token: route the last row (decode); for a multi-row hidden the union
     // over rows is what the batched path wants.
     let hidden_dim = moe.hidden_dim;
     let mut predicted: Vec<usize> = Vec::new();
     for row in h.chunks_exact(hidden_dim) {
-        if let Ok((ids, _)) = moe.select_experts(row) {
-            predicted.extend(ids);
+        match moe.select_experts(row) {
+            Ok((ids, _)) => predicted.extend(ids),
+            Err(e) => tracing::debug!("lookahead skipped at layer {layer_idx}: router: {e}"),
         }
     }
     predicted.sort_unstable();

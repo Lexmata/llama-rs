@@ -251,7 +251,6 @@ impl GgufFile {
         offset: u64,
         buf: &mut [u8],
     ) -> Option<std::io::Result<()>> {
-        use std::os::unix::fs::FileExt;
         let file = self.files.get(shard)?;
         let mmap_len = self.mmaps.get(shard)?.len();
         let data_offset = *self.data_offsets.get(shard)?;
@@ -260,7 +259,7 @@ impl GgufFile {
         if end > mmap_len as u64 {
             return None;
         }
-        Some(file.read_exact_at(buf, start))
+        crate::io::read_exact_at(file, buf, start)
     }
 
     pub fn tensor_data(&self, name: &str) -> Option<&[u8]> {

@@ -87,6 +87,7 @@ pub mod engine_batched;
 pub mod gguf;
 #[cfg(feature = "huggingface")]
 pub mod huggingface;
+pub mod io;
 pub mod model;
 #[cfg(feature = "onnx")]
 pub mod onnx;

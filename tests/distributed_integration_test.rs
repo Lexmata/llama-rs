@@ -10,16 +10,15 @@
 
 mod common;
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
-use llama_rs::distributed::ShardServer;
 use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
 use llama_rs::distributed::proto::{
     ConfigureRequest, ForwardRequest, HealthRequest, LayerData, LoadLocalRequest, NamedTensor,
     ResetRequest,
 };
 use llama_rs::distributed::tensor_transfer::{tensor_from_proto, tensor_to_proto};
+use llama_rs::distributed::{PROTOCOL_VERSION, ShardServer};
 use llama_rs::tensor::{DType, Tensor};
 
 const HIDDEN_SIZE: usize = 32;
@@ -56,20 +55,16 @@ async fn start_shard(name: &str, port: u16) -> tokio::task::JoinHandle<()> {
             .map(|i| reserved.swap_remove(i).1)
     };
 
+    // No fallback to `serve(addr)`: that would reintroduce the bind race
+    // the reservation exists to close.
+    let listener =
+        reserved.unwrap_or_else(|| panic!("port {port} was not reserved by find_free_port"));
     tokio::spawn(async move {
         let server = ShardServer::new(&name, false);
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         // Ignore the error when the server is shut down
-        let _ = match reserved {
-            Some(listener) => {
-                listener.set_nonblocking(true).unwrap();
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                server.serve_on(listener).await
-            }
-            None => {
-                let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-                server.serve(addr).await
-            }
-        };
+        let _ = server.serve_on(listener).await;
     })
 }
 
@@ -210,6 +205,7 @@ async fn test_shard_configure() {
     let resp = client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 4,
@@ -244,6 +240,7 @@ async fn test_shard_load_and_forward() {
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -317,6 +314,7 @@ async fn test_two_shard_pipeline() {
     // Configure both shards
     let base_config = ConfigureRequest {
         max_sequences: 0,
+        protocol_version: PROTOCOL_VERSION,
         hidden_size: HIDDEN_SIZE as u32,
         intermediate_size: INTERMEDIATE_SIZE as u32,
         num_layers: 2,
@@ -337,6 +335,7 @@ async fn test_two_shard_pipeline() {
     client2
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             layer_start: 1,
             layer_end: 2,
             ..base_config
@@ -423,6 +422,7 @@ async fn test_kv_cache_reset() {
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -587,6 +587,7 @@ async fn a_layer_missing_its_ffn_is_rejected_not_silently_accepted() {
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -632,6 +633,7 @@ async fn an_unrecognised_tensor_name_is_rejected_not_ignored() {
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -694,6 +696,7 @@ async fn reloading_layers_replaces_them_rather_than_duplicating() {
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 2,
@@ -749,6 +752,7 @@ async fn a_layer_outside_the_assigned_range_is_refused() {
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 4,
@@ -799,6 +803,7 @@ async fn configure_from_gguf(
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: hidden_override.unwrap_or(cfg.hidden_size) as u32,
             intermediate_size: cfg.intermediate_size as u32,
             num_layers: cfg.num_layers as u32,
@@ -1450,6 +1455,7 @@ async fn an_inverted_configure_range_is_refused() {
     let err = client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 4,
@@ -1491,6 +1497,7 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
             hidden_size: HIDDEN_SIZE as u32,
             intermediate_size: INTERMEDIATE_SIZE as u32,
             num_layers: 1,
@@ -1529,27 +1536,58 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
 // CAI-57 phase 4b: a whole prompt in one pipeline pass.
 // ---------------------------------------------------------------------------
 
-/// Bring up a two-shard local-load cluster over `path` and return the model.
-async fn two_shard_cluster(path: &std::path::Path) -> llama_rs::distributed::DistributedModel {
+/// A two-shard local-load cluster: the coordinator's model plus the shard
+/// tasks, which stop when this is dropped instead of running until the test
+/// binary exits. Derefs to the model so tests read as before.
+struct Cluster {
+    model: llama_rs::distributed::DistributedModel,
+    ports: [u16; 2],
+    shards: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl std::ops::Deref for Cluster {
+    type Target = llama_rs::distributed::DistributedModel;
+    fn deref(&self) -> &Self::Target {
+        &self.model
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for shard in &self.shards {
+            shard.abort();
+        }
+    }
+}
+
+impl Cluster {
+    /// A raw client to shard `i`, for reading its health counters.
+    async fn shard_client(&self, i: usize) -> ShardServiceClient<tonic::transport::Channel> {
+        wait_for_shard(
+            &format!("127.0.0.1:{}", self.ports[i]),
+            Duration::from_secs(5),
+        )
+        .await
+    }
+}
+
+/// Bring up a two-shard local-load cluster over `path`.
+async fn two_shard_cluster(path: &std::path::Path) -> Cluster {
     two_shard_cluster_with(path, 4).await
 }
 
 /// Same, with the shards' per-sequence cache cap.
-async fn two_shard_cluster_with(
-    path: &std::path::Path,
-    max_sequences: usize,
-) -> llama_rs::distributed::DistributedModel {
+async fn two_shard_cluster_with(path: &std::path::Path, max_sequences: usize) -> Cluster {
     use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
     let ports = [find_free_port(), find_free_port()];
-    let _a = start_shard("pf-a", ports[0]).await;
-    let _b = start_shard("pf-b", ports[1]).await;
+    let shards = vec![
+        start_shard("pf-a", ports[0]).await,
+        start_shard("pf-b", ports[1]).await,
+    ];
     for port in ports {
         wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
     }
-    // Leak the server handles so the shards outlive this helper.
-    std::mem::forget(_a);
-    std::mem::forget(_b);
-    Coordinator::new(ClusterConfig {
+    let model = Coordinator::new(ClusterConfig {
         model_path: path.to_string_lossy().into_owned(),
         shards: ports
             .iter()
@@ -1569,7 +1607,12 @@ async fn two_shard_cluster_with(
     })
     .setup_local()
     .await
-    .expect("cluster setup")
+    .expect("cluster setup");
+    Cluster {
+        model,
+        ports,
+        shards,
+    }
 }
 
 /// A multi-token forward -- the whole prompt in one pipeline pass, every
@@ -1798,11 +1841,15 @@ async fn an_evicted_sequence_fails_instead_of_continuing_on_an_empty_cache() {
 
     let err = distributed
         .forward(&[7], &mut da)
-        .expect_err("a continued sequence whose cache was evicted must fail")
-        .to_string();
+        .expect_err("a continued sequence whose cache was evicted must fail");
     assert!(
-        err.contains("evicted") && err.contains("max_sequences"),
-        "error must say what happened and which knob fixes it: {err}"
+        matches!(err, llama_rs::model::ModelError::SequenceEvicted { sequence_id } if sequence_id == da.sequence_id),
+        "the error must be the typed eviction, carrying the sequence: {err}"
+    );
+    let text = err.to_string();
+    assert!(
+        text.contains("evicted") && text.contains("max_sequences"),
+        "and its text must say what happened and which knob fixes it: {text}"
     );
 
     // B keeps going, matching single-node.
@@ -1814,4 +1861,418 @@ async fn an_evicted_sequence_fails_instead_of_continuing_on_an_empty_cache() {
         vocab,
         "B continues",
     );
+}
+
+/// With room for two, touching A again makes B the least recently used even
+/// though A is older; starting C must evict B, not A. Only a multi-candidate
+/// table can tell LRU from FIFO or from HashMap order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lru_evicts_the_least_recently_used_sequence_not_the_oldest() {
+    use llama_rs::model::{InferenceContext, Model, ModelError, ModelLoader};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let distributed = two_shard_cluster_with(&path, 2).await;
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let backend = backend_for_probe();
+    let vocab = single.config().vocab_size;
+
+    let mut da = distributed.create_context(backend.clone());
+    let mut db = distributed.create_context(backend.clone());
+    let mut dc = distributed.create_context(backend.clone());
+    let mut sa = InferenceContext::new(single.config(), backend.clone());
+    distributed.forward(&[1], &mut da).unwrap(); // A: tick 1
+    single.forward(&[1], &mut sa).unwrap();
+    distributed.forward(&[5], &mut db).unwrap(); // B: tick 2
+    distributed.forward(&[7], &mut da).unwrap(); // A again: tick 3, B is now LRU
+    single.forward(&[7], &mut sa).unwrap();
+    distributed.forward(&[2], &mut dc).unwrap(); // C starts: evicts B
+
+    let err = distributed
+        .forward(&[9], &mut db)
+        .expect_err("B was evicted");
+    assert!(matches!(err, ModelError::SequenceEvicted { .. }), "{err}");
+    let d = distributed
+        .forward(&[3], &mut da)
+        .expect("A was touched more recently and survives");
+    let s = single.forward(&[3], &mut sa).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "A after B's eviction",
+    );
+}
+
+/// Releasing a finished sequence frees its slot: the next new sequence then
+/// starts without evicting anyone, and the released id can start over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_a_sequence_frees_its_slot_without_evicting_others() {
+    use llama_rs::model::{InferenceContext, Model, ModelLoader};
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let distributed = two_shard_cluster_with(&path, 2).await;
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let backend = backend_for_probe();
+    let vocab = single.config().vocab_size;
+
+    let mut da = distributed.create_context(backend.clone());
+    let mut db = distributed.create_context(backend.clone());
+    let mut dc = distributed.create_context(backend.clone());
+    let mut sb = InferenceContext::new(single.config(), backend.clone());
+    distributed.forward(&[1], &mut da).unwrap();
+    distributed.forward(&[5], &mut db).unwrap();
+    single.forward(&[5], &mut sb).unwrap();
+
+    distributed.release_sequence(&da).expect("release");
+    let mut shard = distributed.shard_client(0).await;
+    let health = shard.health(HealthRequest {}).await.unwrap().into_inner();
+    assert_eq!(health.sequences_live, 1, "A was released, B remains");
+    assert_eq!(health.max_sequences, 2);
+
+    // C takes the freed slot; B, the only other live sequence, is untouched
+    // -- it was the LRU and would have been the victim otherwise.
+    distributed.forward(&[2], &mut dc).unwrap();
+    let d = distributed
+        .forward(&[9], &mut db)
+        .expect("B must not have been evicted");
+    let s = single.forward(&[9], &mut sb).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "B after release+C",
+    );
+    let health = shard.health(HealthRequest {}).await.unwrap().into_inner();
+    assert_eq!(health.sequences_evicted, 0, "nothing was evicted");
+    assert!(health.memory_used > 0, "two dense caches are live");
+
+    // The released context starts over cleanly at position 0.
+    da.reset();
+    let mut sa = InferenceContext::new(single.config(), backend.clone());
+    let d = distributed.forward(&[4], &mut da).unwrap();
+    let s = single.forward(&[4], &mut sa).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "A restarted",
+    );
+}
+
+/// The same eviction contract on the MLA/GLM stack, where the per-sequence
+/// cache is `mla_cache_for_layers` and carries DSA state, and the shard must
+/// report its memory rather than zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_evicted_mla_sequence_fails_and_health_reports_mla_memory() {
+    use llama_rs::model::{Model, ModelError, ModelLoader};
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full_scheduled(
+        2,
+        2,
+        common::MtpShape::SharedTables,
+        Some((2, 0)),
+    );
+    let distributed = two_shard_cluster_with(&path, 1).await;
+    let loader = ModelLoader::load(&path).unwrap();
+    let single = llama_rs::model::glm::build_glm_model(&loader).unwrap();
+    let backend = backend_for_probe();
+    let vocab = single.config().vocab_size;
+
+    let mut da = distributed.create_context(backend.clone());
+    let mut db = distributed.create_context(backend.clone());
+    let mut sb = single.create_context(backend.clone());
+    distributed.forward(&[1, 5], &mut da).unwrap();
+    let mut shard = distributed.shard_client(1).await;
+    let health = shard.health(HealthRequest {}).await.unwrap().into_inner();
+    assert!(
+        health.memory_used > 0,
+        "an MLA sequence holds K/V and indexer caches; the shard must say so"
+    );
+    assert_eq!(health.sequences_live, 1);
+
+    let d = distributed.forward(&[3, 9], &mut db).unwrap();
+    let s = single.forward(&[3, 9], &mut sb).unwrap();
+    assert_last_row_matches(d.as_f32().unwrap(), s.as_f32().unwrap(), vocab, "B on MLA");
+    let err = distributed
+        .forward(&[7], &mut da)
+        .expect_err("A was evicted");
+    assert!(matches!(err, ModelError::SequenceEvicted { .. }), "{err}");
+    let health = shard.health(HealthRequest {}).await.unwrap().into_inner();
+    assert_eq!(health.sequences_evicted, 1);
+    let d = distributed.forward(&[4], &mut db).unwrap();
+    let s = single.forward(&[4], &mut sb).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "B continues on MLA",
+    );
+}
+
+/// Concurrent sequences on the MLA/GLM stack: per-row DSA selections and the
+/// per-sequence indexer scratch must not bleed between sequences in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_mla_sequences_pipeline_through_the_stages() {
+    use llama_rs::model::{Model, ModelLoader};
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full_scheduled(
+        2,
+        2,
+        common::MtpShape::SharedTables,
+        Some((2, 0)),
+    );
+    let distributed = std::sync::Arc::new(two_shard_cluster(&path).await);
+    let loader = ModelLoader::load(&path).unwrap();
+    let single = llama_rs::model::glm::build_glm_model(&loader).unwrap();
+    let backend = backend_for_probe();
+    let vocab = single.config().vocab_size;
+
+    let prompts: [Vec<u32>; 3] = [vec![1, 5, 3, 9, 2, 7], vec![4, 4, 1], vec![8, 2, 6, 6]];
+    let mut tasks = Vec::new();
+    for prompt in prompts.clone() {
+        let model = distributed.clone();
+        let backend = backend.clone();
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let mut ctx = model.create_context(backend);
+            let mut outs = vec![model.forward(&prompt, &mut ctx).unwrap()];
+            for tok in [3u32, 11] {
+                outs.push(model.forward(&[tok], &mut ctx).unwrap());
+            }
+            outs
+        }));
+    }
+    for (i, task) in tasks.into_iter().enumerate() {
+        let outs = task.await.expect("forward task");
+        let mut cs = single.create_context(backend.clone());
+        let mut expected = vec![single.forward(&prompts[i], &mut cs).unwrap()];
+        for tok in [3u32, 11] {
+            expected.push(single.forward(&[tok], &mut cs).unwrap());
+        }
+        for (step, (d, s)) in outs.iter().zip(&expected).enumerate() {
+            assert_last_row_matches(
+                d.as_f32().unwrap(),
+                s.as_f32().unwrap(),
+                vocab,
+                &format!("concurrent MLA sequence {i}, step {step}"),
+            );
+        }
+    }
+}
+
+/// A one-layer synthetic dense shard, configured and loaded, for wire-level
+/// rejection tests.
+async fn configured_dense_shard(name: &str) -> ShardServiceClient<tonic::transport::Channel> {
+    let port = find_free_port();
+    let handle = start_shard(name, port).await;
+    std::mem::forget(handle);
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    client
+        .configure(ConfigureRequest {
+            max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 1,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 1,
+            use_gpu: false,
+        })
+        .await
+        .unwrap();
+    client
+        .load_layers(futures::stream::iter(vec![make_layer_data(0)]))
+        .await
+        .unwrap();
+    client
+}
+
+/// Every malformed hidden state the wire can carry is refused with
+/// InvalidArgument -- never a panic that drops the connection -- and the shard
+/// still serves a well-formed request afterwards.
+#[tokio::test]
+async fn malformed_hidden_states_are_rejected_not_panicked_on() {
+    let mut client = configured_dense_shard("test-reject").await;
+    let cases: Vec<(&str, Tensor, u32, usize)> = vec![
+        (
+            "zero-width rows",
+            Tensor::from_f32(&[], vec![2, 0]).unwrap(),
+            0,
+            0,
+        ),
+        (
+            "rank 3",
+            Tensor::from_f32(&vec![0.1f32; 2 * HIDDEN_SIZE], vec![1, 2, HIDDEN_SIZE]).unwrap(),
+            0,
+            0,
+        ),
+        (
+            "wrong width",
+            Tensor::from_f32(&[0.1f32; HIDDEN_SIZE / 2], vec![HIDDEN_SIZE / 2]).unwrap(),
+            0,
+            0,
+        ),
+        (
+            "past the configured context",
+            Tensor::from_f32(&vec![0.1f32; 2 * HIDDEN_SIZE], vec![2, HIDDEN_SIZE]).unwrap(),
+            (MAX_SEQ_LEN - 1) as u32,
+            0,
+        ),
+        (
+            "mismatched row_selections",
+            Tensor::from_f32(&vec![0.1f32; 3 * HIDDEN_SIZE], vec![3, HIDDEN_SIZE]).unwrap(),
+            0,
+            2,
+        ),
+    ];
+    for (what, hidden, position, selections) in cases {
+        let status = client
+            .forward(ForwardRequest {
+                sequence_id: 7,
+                hidden_state: Some(tensor_to_proto(&hidden)),
+                position,
+                seq_len: position + 1,
+                row_selections: (0..selections)
+                    .map(|_| llama_rs::distributed::proto::CarriedSelection {
+                        present: false,
+                        selection: Vec::new(),
+                    })
+                    .collect(),
+            })
+            .await
+            .expect_err(what);
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{what}: {status}"
+        );
+    }
+    // Still alive and serving.
+    let hidden = Tensor::from_f32(&[0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
+    let ok = client
+        .forward(ForwardRequest {
+            sequence_id: 7,
+            hidden_state: Some(tensor_to_proto(&hidden)),
+            position: 0,
+            seq_len: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("a well-formed forward after the rejections")
+        .into_inner();
+    assert!(ok.success);
+}
+
+/// A coordinator speaking another protocol version is refused at Configure,
+/// before any state changes -- proto3 would otherwise let it through with
+/// default fields and the shard would quietly compute the wrong thing.
+#[tokio::test]
+async fn a_coordinator_on_another_protocol_version_is_refused() {
+    let port = find_free_port();
+    let _handle = start_shard("test-protocol", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    let status = client
+        .configure(ConfigureRequest {
+            max_sequences: 0,
+            protocol_version: 0,
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 1,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 1,
+            use_gpu: false,
+        })
+        .await
+        .expect_err("protocol 0 must be refused");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(status.message().contains("protocol"), "{status}");
+    let health = client.health(HealthRequest {}).await.unwrap().into_inner();
+    assert_eq!(health.layer_end, 0, "the refused Configure changed nothing");
+    // A current coordinator is answered with the shard's version.
+    let ok = configured_dense_shard("test-protocol-ok").await;
+    drop(ok);
+}
+
+/// A shard-level reset of ONE sequence leaves the others in place.
+#[tokio::test]
+async fn resetting_one_sequence_leaves_the_others_intact() {
+    let mut client = configured_dense_shard("test-reset-one").await;
+    let hidden = Tensor::from_f32(&[0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
+    // Default cap on a synthetic shard is 1; ask for room for two.
+    client
+        .configure(ConfigureRequest {
+            max_sequences: 2,
+            protocol_version: PROTOCOL_VERSION,
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 1,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 1,
+            use_gpu: false,
+        })
+        .await
+        .unwrap();
+    client
+        .load_layers(futures::stream::iter(vec![make_layer_data(0)]))
+        .await
+        .unwrap();
+    for id in [11u64, 22] {
+        client
+            .forward(ForwardRequest {
+                sequence_id: id,
+                hidden_state: Some(tensor_to_proto(&hidden)),
+                position: 0,
+                seq_len: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .reset_kv_cache(ResetRequest { sequence_id: 11 })
+        .await
+        .unwrap();
+    let health = client.health(HealthRequest {}).await.unwrap().into_inner();
+    assert_eq!(health.sequences_live, 1);
+    // 22 continues; 11 is gone.
+    client
+        .forward(ForwardRequest {
+            sequence_id: 22,
+            hidden_state: Some(tensor_to_proto(&hidden)),
+            position: 1,
+            seq_len: 2,
+            ..Default::default()
+        })
+        .await
+        .expect("22 was not reset");
+    let status = client
+        .forward(ForwardRequest {
+            sequence_id: 11,
+            hidden_state: Some(tensor_to_proto(&hidden)),
+            position: 1,
+            seq_len: 2,
+            ..Default::default()
+        })
+        .await
+        .expect_err("11 was reset");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
 }

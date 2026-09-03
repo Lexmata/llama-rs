@@ -29,9 +29,17 @@ pub struct ClusterConfig {
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
 
-    /// Timeout for individual RPC requests (seconds)
+    /// Timeout for individual RPC requests (seconds). A forward's bound is
+    /// this times the rows it carries, capped by `max_forward_timeout_secs`.
     #[serde(default = "default_request_timeout")]
     pub request_timeout_secs: u64,
+
+    /// Ceiling on any single forward's timeout (seconds). Without it a
+    /// long prompt's row-scaled bound is hours, and a wedged shard is
+    /// indistinguishable from a slow one. Raise it for streamed prefills of
+    /// thousands of tokens, where a stage legitimately takes that long.
+    #[serde(default = "default_max_forward_timeout")]
+    pub max_forward_timeout_secs: u64,
 
     /// Whether to use GPU on shards when available
     #[serde(default = "default_true")]
@@ -112,6 +120,10 @@ fn default_max_sequences() -> usize {
     4
 }
 
+fn default_max_forward_timeout() -> u64 {
+    7200
+}
+
 fn default_request_timeout() -> u64 {
     30
 }
@@ -160,6 +172,7 @@ impl Default for ClusterConfig {
             shards: Vec::new(),
             connect_timeout_secs: default_connect_timeout(),
             request_timeout_secs: default_request_timeout(),
+            max_forward_timeout_secs: default_max_forward_timeout(),
             use_gpu: true,
             max_seq_len: 0,
             max_sequences: default_max_sequences(),
@@ -201,6 +214,11 @@ impl ClusterConfig {
 
     pub fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.request_timeout_secs)
+    }
+
+    /// Ceiling for a single forward, however many rows it carries.
+    pub fn max_forward_timeout(&self) -> Duration {
+        Duration::from_secs(self.max_forward_timeout_secs)
     }
 
     /// Validate the configuration.

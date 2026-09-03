@@ -28,33 +28,28 @@ fn argmax(logits: &[f32]) -> u32 {
         .expect("non-empty logits")
 }
 
-/// Prefill `prompt`, then decode `n_gen` tokens greedily. Returns what it generated.
-fn drive(model: &DistributedModel, prompt: &[u32], n_gen: usize) -> Vec<u32> {
+/// Prefill `prompt`, then decode `n_gen` tokens greedily, then release the
+/// sequence on the shards. Returns what it generated; a shard error comes
+/// back as the error, not a panic inside the task.
+fn drive(
+    model: &DistributedModel,
+    prompt: &[u32],
+    n_gen: usize,
+) -> Result<Vec<u32>, Box<dyn std::error::Error + Send + Sync>> {
     let backend: Arc<dyn llama_rs::Backend> = Arc::from(llama_rs::backend::default_backend());
     let mut ctx = model.create_context(backend);
     let mut out = Vec::with_capacity(n_gen);
-    let mut next = argmax(
-        model
-            .forward(prompt, &mut ctx)
-            .expect("prefill")
-            .as_f32()
-            .expect("f32 logits"),
-    );
+    let mut next = argmax(model.forward(prompt, &mut ctx)?.as_f32()?);
     for _ in 0..n_gen {
         out.push(next);
-        next = argmax(
-            model
-                .forward(&[next], &mut ctx)
-                .expect("decode")
-                .as_f32()
-                .expect("f32 logits"),
-        );
+        next = argmax(model.forward(&[next], &mut ctx)?.as_f32()?);
     }
-    out
+    model.release_sequence(&ctx)?;
+    Ok(out)
 }
 
 #[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut args = std::env::args().skip(1);
     let cluster_path = args.next().ok_or(
         "usage: cluster_concurrency <cluster.toml> [sequences] [prompt_tokens] [gen_tokens]",
@@ -62,6 +57,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sequences: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(3);
     let prompt_len: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(8);
     let n_gen: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(4);
+    if sequences == 0 || prompt_len == 0 {
+        return Err("sequences and prompt_tokens must both be at least 1".into());
+    }
 
     let cluster = ClusterConfig::from_file(&cluster_path)?;
     eprintln!(
@@ -71,12 +69,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let model = Arc::new(Coordinator::new(cluster).setup_local().await?);
     let vocab = model.config().vocab_size as u32;
-    // Distinct, deterministic prompts well inside the vocabulary.
+    // Distinct, deterministic prompts inside the vocabulary, skipping the
+    // lowest ids where special tokens usually live.
+    const RESERVED_LOW_IDS: u32 = 10;
+    if vocab <= RESERVED_LOW_IDS + 1 {
+        return Err(format!("vocabulary of {vocab} is too small for synthetic prompts").into());
+    }
+    let span = vocab - RESERVED_LOW_IDS;
     let prompts: Vec<Vec<u32>> = (0..sequences)
         .map(|i| {
             (0..prompt_len)
                 .map(|k| {
-                    10 + ((i as u32 + 1) * 7919 + k as u32 * 104729) % (vocab.min(50_000) - 10)
+                    let mix = (i as u32 + 1)
+                        .wrapping_mul(7919)
+                        .wrapping_add((k as u32).wrapping_mul(104_729));
+                    RESERVED_LOW_IDS + mix % span
                 })
                 .collect()
         })
@@ -86,7 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let mut sequential = Vec::new();
     for p in &prompts {
-        sequential.push(drive(&model, p, n_gen));
+        sequential.push(drive(&model, p, n_gen)?);
     }
     let seq_wall = t.elapsed();
     eprintln!("sequential: {:.1} s", seq_wall.as_secs_f64());
@@ -100,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut concurrent = Vec::new();
     for task in tasks {
-        concurrent.push(task.await?);
+        concurrent.push(task.await??);
     }
     let con_wall = t.elapsed();
     eprintln!("concurrent: {:.1} s", con_wall.as_secs_f64());

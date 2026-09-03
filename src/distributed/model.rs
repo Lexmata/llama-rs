@@ -34,11 +34,6 @@ pub struct DistributedModel {
     architecture: Architecture,
 }
 
-// SAFETY: every field is immutable after construction and `PipelineExecutor`
-// takes `&self`; the shards hold all per-sequence state.
-unsafe impl Send for DistributedModel {}
-unsafe impl Sync for DistributedModel {}
-
 impl DistributedModel {
     /// Create a new distributed model.
     pub fn new(
@@ -119,6 +114,22 @@ impl DistributedModel {
         // empty mapping and panics.
         cfg.attention_layer_configs = None;
         InferenceContext::new(&cfg, backend)
+    }
+
+    /// Free `ctx`'s sequence on every shard. A context that simply goes away
+    /// otherwise holds one of `max_sequences` slots until it ages out; a
+    /// server that knows a session is over should release it. The context
+    /// can still be reused: its next forward at position 0 starts over.
+    pub fn release_sequence(&self, ctx: &InferenceContext) -> ModelResult<()> {
+        let handle = super::multi_thread_runtime().ok_or_else(|| {
+            ModelError::ConfigError(
+                "distributed model requires a multi-thread tokio runtime".into(),
+            )
+        })?;
+        tokio::task::block_in_place(|| {
+            handle.block_on(self.pipeline.release_sequence(ctx.sequence_id))
+        })
+        .map_err(|e| ModelError::Distributed(e.to_string()))
     }
 
     /// Compute logits from hidden state.
@@ -220,7 +231,26 @@ impl DistributedModel {
         let output = tokio::task::block_in_place(|| {
             handle.block_on(self.pipeline.forward(&hidden, start_pos, ctx.sequence_id))
         })
-        .map_err(|e| ModelError::ConfigError(format!("distributed forward failed: {}", e)))?;
+        .map_err(|e| match e {
+            super::DistributedError::SequenceLost { sequence_id, .. } => {
+                ModelError::SequenceEvicted { sequence_id }
+            }
+            other => ModelError::Distributed(other.to_string()),
+        })?;
+
+        // The wire decides the shape; validate it before indexing by ours.
+        let expected: &[usize] = if tokens.len() == 1 {
+            &[hidden_size]
+        } else {
+            &[tokens.len(), hidden_size]
+        };
+        if output.shape() != expected {
+            return Err(ModelError::Distributed(format!(
+                "pipeline returned a {:?} hidden state for {} token(s) of width {hidden_size}",
+                output.shape(),
+                tokens.len()
+            )));
+        }
 
         ctx.position = new_pos;
         ctx.kv_cache.seq_len = new_pos;

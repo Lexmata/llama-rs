@@ -333,14 +333,20 @@ pub struct InferenceContext {
     /// standard `KVCache` cannot hold them). `None` for non-MLA models.
     pub mla_cache: Option<deepseek::MlaKvCache>,
     /// Identity of this sequence for state held elsewhere: distributed
-    /// shards keep one KV cache per id. Unique within the process, never 0.
+    /// shards keep one KV cache per id. Random and never 0, so two
+    /// coordinator processes reaching one shard do not collide, and the id
+    /// cannot be guessed by counting -- a shard has no other notion of who
+    /// owns a sequence.
     pub sequence_id: u64,
 }
 
-static NEXT_SEQUENCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 fn next_sequence_id() -> u64 {
-    NEXT_SEQUENCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    loop {
+        let id: u64 = rand::random();
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 fn build_kv_cache(config: &ModelConfig) -> KVCache {

@@ -123,18 +123,16 @@ message ForwardRequest {
     uint32 position = 2;
     // Current sequence length (number of valid KV cache entries after this step)
     uint32 seq_len = 3;
-    // DSA (DeepSeek Sparse Attention) selection in force for THIS token,
-    // as left by the previous stage. Per-token state, not configuration:
-    // a `Full` layer computes it and every following `Shared` layer attends
-    // over it, so when a stage boundary falls between them it has to
-    // travel with the hidden state or the receiving stage attends over
-    // nothing. `has_carried_selection` distinguishes "none in force" from
-    // an empty selection.
-    bool has_carried_selection = 4;
-    repeated uint32 carried_selection = 5;
-    // Per-row selections when `hidden_state` carries several positions
-    // ([T, hidden]): row t attends over `row_selections[t]`. When present this
-    // supersedes the scalar pair above, which remains for single-row requests.
+    // The single-row DSA selection fields of protocol 1. Removed rather than
+    // kept as a fallback: a peer that only understands them is refused at
+    // Configure (see `protocol_version`), never served wrong attention.
+    reserved 4, 5;
+    // DSA (DeepSeek Sparse Attention) selection in force for each row, as
+    // left by the previous stage. Per-row state, not configuration: a `Full`
+    // layer computes it and every following `Shared` layer attends over it,
+    // so when a stage boundary falls between them it has to travel with the
+    // hidden state or the receiving stage attends over nothing. One entry per
+    // row of `hidden_state`; `present = false` means none in force.
     repeated CarriedSelection row_selections = 6;
     // Which sequence this request belongs to. Shards keep one KV cache per
     // id, so several sequences can be in flight through the pipeline at once
@@ -156,10 +154,10 @@ message ForwardResponse {
     string error = 3;
     // Self-reported forward pass latency in microseconds (for load balancing)
     uint64 forward_latency_us = 4;
-    // The DSA selection in force after this stage's layers, for the next
-    // stage. See ForwardRequest.
-    bool has_carried_selection = 5;
-    repeated uint32 carried_selection = 6;
+    // Protocol 1's single-row selection fields; see ForwardRequest.
+    reserved 5, 6;
+    // The DSA selection in force after this stage's layers, per row, for
+    // the next stage. See ForwardRequest.
     repeated CarriedSelection row_selections = 7;
 }
 
@@ -195,6 +193,12 @@ message HealthResponse {
     uint64 memory_used = 7;
     // Whether GPU is available
     bool gpu_available = 8;
+    // Per-sequence KV state: how many sequences hold a cache right now, the
+    // cap, and how many have been evicted to make room since the last load.
+    // The eviction count is what makes an undersized `max_sequences` visible.
+    uint32 sequences_live = 9;
+    uint32 max_sequences = 10;
+    uint64 sequences_evicted = 11;
 }
 
 // ---------------------------------------------------------------------------
@@ -225,12 +229,19 @@ message ConfigureRequest {
     // the least recently used sequence is evicted and a later request for it
     // fails rather than continuing on an empty cache.
     uint32 max_sequences = 15;
+    // The wire protocol the coordinator speaks (`distributed::PROTOCOL_VERSION`).
+    // proto3 lets an old peer silently ignore new fields; a shard that would
+    // then attend over nothing, or continue a sequence it never reset, must
+    // refuse instead. Both sides compare this and fail loudly on a mismatch.
+    uint32 protocol_version = 16;
 }
 
 message ConfigureResponse {
     bool success = 1;
     string message = 2;
     string backend_name = 3;
+    // The protocol the shard speaks; 0 from a shard older than this field.
+    uint32 protocol_version = 4;
 }
 
 // ---------------------------------------------------------------------------

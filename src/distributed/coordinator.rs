@@ -75,7 +75,11 @@ impl Coordinator {
         }
 
         // Build the pipeline
-        let pipeline = PipelineExecutor::new(shard_connections, self.config.request_timeout())?;
+        let pipeline = PipelineExecutor::new(
+            shard_connections,
+            self.config.request_timeout(),
+            self.config.max_forward_timeout(),
+        )?;
 
         // Coordinator-local components from the loader itself, so a LayerNorm
         // final norm keeps its bias and mean-centering instead of being
@@ -247,7 +251,11 @@ impl Coordinator {
                 });
         let shard_connections = futures::future::try_join_all(futures).await?;
 
-        let pipeline = PipelineExecutor::new(shard_connections, self.config.request_timeout())?;
+        let pipeline = PipelineExecutor::new(
+            shard_connections,
+            self.config.request_timeout(),
+            self.config.max_forward_timeout(),
+        )?;
         let head = loader.build_head_and_tail()?;
 
         Ok(DistributedModel::new(
@@ -358,7 +366,8 @@ impl Coordinator {
                 })?
                 .connect_timeout(self.config.connect_timeout());
         // No channel-level request timeout: forwards are bounded per call,
-        // scaled by the rows they carry (see `PipelineExecutor::forward`).
+        // scaled by the rows they carry (see `PipelineExecutor::forward`), and
+        // every other RPC on this channel sets its own bound below.
 
         let channel = endpoint.connect().await.map_err(|e| {
             DistributedError::Shard(format!(
@@ -368,16 +377,21 @@ impl Coordinator {
         })?;
 
         let mut client = ShardServiceClient::new(channel)
-            .max_decoding_message_size(256 * 1024 * 1024) // 256MB for weight transfer
-            .max_encoding_message_size(256 * 1024 * 1024);
+            .max_decoding_message_size(super::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(super::MAX_MESSAGE_BYTES);
 
-        // Health check
-        let health = client.health(HealthRequest {}).await.map_err(|e| {
-            DistributedError::HealthCheckFailed {
-                name: shard_spec.name.clone(),
-                reason: e.to_string(),
-            }
-        })?;
+        // Health check. A shard that accepts the connection and never
+        // answers must fail setup, not hang it.
+        let mut health_req = tonic::Request::new(HealthRequest {});
+        health_req.set_timeout(self.config.request_timeout());
+        let health =
+            client
+                .health(health_req)
+                .await
+                .map_err(|e| DistributedError::HealthCheckFailed {
+                    name: shard_spec.name.clone(),
+                    reason: e.to_string(),
+                })?;
 
         let health_resp = health.into_inner();
         if !health_resp.healthy {
@@ -402,31 +416,47 @@ impl Coordinator {
             model_config.max_seq_len
         };
 
-        client
-            .configure(ConfigureRequest {
-                hidden_size: model_config.hidden_size as u32,
-                intermediate_size: model_config.intermediate_size as u32,
-                num_layers: num_layers as u32,
-                num_heads: model_config.num_heads as u32,
-                num_kv_heads: model_config.num_kv_heads as u32,
-                head_dim: model_config.head_dim as u32,
-                max_seq_len: max_seq as u32,
-                norm_eps: model_config.norm_eps,
-                rope_freq_base: model_config.rope_config.freq_base,
-                rope_freq_scale: model_config.rope_config.freq_scale,
-                use_neox_rope: use_neox,
-                layer_start: range.start as u32,
-                layer_end: range.end as u32,
-                use_gpu: self.config.use_gpu,
-                max_sequences: self.config.max_sequences as u32,
-            })
+        let mut configure = tonic::Request::new(ConfigureRequest {
+            hidden_size: model_config.hidden_size as u32,
+            intermediate_size: model_config.intermediate_size as u32,
+            num_layers: num_layers as u32,
+            num_heads: model_config.num_heads as u32,
+            num_kv_heads: model_config.num_kv_heads as u32,
+            head_dim: model_config.head_dim as u32,
+            max_seq_len: max_seq as u32,
+            norm_eps: model_config.norm_eps,
+            rope_freq_base: model_config.rope_config.freq_base,
+            rope_freq_scale: model_config.rope_config.freq_scale,
+            use_neox_rope: use_neox,
+            layer_start: range.start as u32,
+            layer_end: range.end as u32,
+            use_gpu: self.config.use_gpu,
+            max_sequences: self.config.max_sequences as u32,
+            protocol_version: super::PROTOCOL_VERSION,
+        });
+        configure.set_timeout(self.config.request_timeout());
+        let configured = client
+            .configure(configure)
             .await
             .map_err(|e| {
                 DistributedError::Shard(format!(
                     "failed to configure shard '{}': {}",
                     shard_spec.name, e
                 ))
-            })?;
+            })?
+            .into_inner();
+        // A shard older than the version field answers 0. It would accept
+        // every request and quietly run protocol 1 -- one shared KV cache,
+        // no per-row selections -- which is wrong output, not an error.
+        if configured.protocol_version != super::PROTOCOL_VERSION {
+            return Err(DistributedError::Shard(format!(
+                "shard '{}' speaks distributed protocol {} but this coordinator speaks {}; \
+                 upgrade the shard binary (mixed versions would produce wrong output)",
+                shard_spec.name,
+                configured.protocol_version,
+                super::PROTOCOL_VERSION
+            )));
+        }
 
         Ok(client)
     }
@@ -537,6 +567,11 @@ impl Coordinator {
         let num_layers = layers.len();
         let stream = futures::stream::iter(layers);
 
+        // Bounded like a local load: a wedged shard must fail setup.
+        let mut stream = tonic::Request::new(stream);
+        if let Some(t) = self.config.load_timeout() {
+            stream.set_timeout(t);
+        }
         let response = client
             .load_layers(stream)
             .await

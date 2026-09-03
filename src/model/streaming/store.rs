@@ -143,11 +143,28 @@ impl WeightSource {
             Self::Gguf(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
             Self::SafeTensors(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
         };
-        match read {
-            Some(Ok(())) => Ok(buf),
-            // A failed or unavailable positional read falls back to the view.
-            None | Some(Err(_)) => Ok(view.to_vec()),
-        }
+        owned_from_read(&spec.name, view, buf, read)
+    }
+}
+
+/// Decide what `read_owned` returns from a positional read's outcome.
+///
+/// `None` means the platform has no positional read; the mmap view is the
+/// only path and is copied. `Some(Err)` is the kernel refusing to deliver
+/// bytes it was asked for -- EIO, a truncated or replaced file -- and is an
+/// error naming the tensor. Falling back to the mmap there would fault the
+/// same bytes and take the process down with SIGBUS instead of returning
+/// the error already in hand.
+fn owned_from_read(
+    name: &str,
+    view: &[u8],
+    buf: Vec<u8>,
+    read: Option<std::io::Result<()>>,
+) -> Result<Vec<u8>, String> {
+    match read {
+        Some(Ok(())) => Ok(buf),
+        None => Ok(view.to_vec()),
+        Some(Err(e)) => Err(format!("positional read of {name} failed: {e}")),
     }
 }
 
@@ -2207,6 +2224,34 @@ mod tests {
                 "mode {mode:?}: err {err} did not contain tensor name {gate_name}"
             );
         }
+    }
+
+    /// The pread outcome decides the bytes: a successful read is the buffer,
+    /// no positional read at all is the view, and an I/O error is an error
+    /// naming the tensor -- never a silent second read through the mmap.
+    #[test]
+    fn owned_bytes_follow_the_positional_read_outcome() {
+        let view = [1u8, 2, 3];
+        let buf = vec![9u8, 9, 9];
+        assert_eq!(
+            super::owned_from_read("w", &view, buf.clone(), Some(Ok(()))).unwrap(),
+            buf
+        );
+        assert_eq!(
+            super::owned_from_read("w", &view, buf.clone(), None).unwrap(),
+            view.to_vec()
+        );
+        let err = super::owned_from_read(
+            "blk.0.ffn_gate_exps.weight",
+            &view,
+            buf,
+            Some(Err(std::io::Error::other("EIO"))),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("blk.0.ffn_gate_exps.weight") && err.contains("EIO"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -122,8 +122,8 @@ impl DistributedTP {
         })?;
 
         let client = ShardServiceClient::new(channel)
-            .max_decoding_message_size(256 * 1024 * 1024)
-            .max_encoding_message_size(256 * 1024 * 1024);
+            .max_decoding_message_size(super::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(super::MAX_MESSAGE_BYTES);
 
         *self.rank0_client.lock().await = Some(client);
         Ok(())
