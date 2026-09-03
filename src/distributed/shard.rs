@@ -945,7 +945,9 @@ impl ShardService for ShardServer {
     ) -> Result<Response<CapabilitiesResponse>, Status> {
         let state = self.state.lock().await;
         let backend_name = state.backend.name().to_string();
-        let _gpu_available = backend_name != "cpu";
+        // Only read under `cfg(feature = "cuda")` below.
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let gpu_available = backend_name != "cpu";
 
         #[allow(unused_mut)]
         let mut total_vram: u64 = 0;
@@ -957,13 +959,11 @@ impl ShardService for ShardServer {
         let mut num_devices: u32 = 0;
 
         #[cfg(feature = "cuda")]
-        if gpu_available {
-            if let Ok(cuda) = crate::backend::cuda::CudaBackend::new() {
-                total_vram = cuda.total_memory() as u64;
-                free_vram = cuda.free_memory() as u64;
-                gpu_name = cuda.device_name().to_string();
-                num_devices = 1;
-            }
+        if gpu_available && let Ok(cuda) = crate::backend::cuda::CudaBackend::new() {
+            total_vram = cuda.total_memory() as u64;
+            free_vram = cuda.free_memory() as u64;
+            gpu_name = cuda.device_name().to_string();
+            num_devices = 1;
         }
 
         let sys_info = sys_memory_info();
