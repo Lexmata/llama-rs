@@ -126,6 +126,8 @@ impl SafeTensorInfo {
 #[derive(Debug)]
 pub struct SafeTensorsFile {
     mmap: Mmap,
+    /// Kept for positional reads; see `GgufFile::read_tensor_range`.
+    file: File,
     tensors: HashMap<String, SafeTensorInfo>,
     data_offset: usize, // = 8 + header_size
 }
@@ -235,6 +237,7 @@ impl SafeTensorsFile {
         }
 
         Ok(Self {
+            file,
             mmap,
             tensors,
             data_offset,
@@ -428,6 +431,22 @@ impl ShardedSafeTensors {
 
     pub fn shard_of(&self, name: &str) -> Option<usize> {
         self.tensor_to_shard.get(name).copied()
+    }
+
+    /// Positional read of a tensor range; see `GgufFile::read_tensor_range`.
+    pub fn read_tensor_range(
+        &self,
+        shard: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<std::io::Result<()>> {
+        let f = self.shards.get(shard)?;
+        let start = offset.checked_add(f.data_offset as u64)?;
+        let end = start.checked_add(buf.len() as u64)?;
+        if end > f.mmap.len() as u64 {
+            return None;
+        }
+        crate::io::read_exact_at(&f.file, buf, start)
     }
 
     /// Bounds-checked raw slice by (shard, data-relative offset, len).

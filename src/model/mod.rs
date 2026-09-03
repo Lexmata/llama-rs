@@ -332,6 +332,21 @@ pub struct InferenceContext {
     /// MLA KV cache for DeepSeek-family models (K/V head dims differ, so the
     /// standard `KVCache` cannot hold them). `None` for non-MLA models.
     pub mla_cache: Option<deepseek::MlaKvCache>,
+    /// Identity of this sequence for state held elsewhere: distributed
+    /// shards keep one KV cache per id. Random and never 0, so two
+    /// coordinator processes reaching one shard do not collide, and the id
+    /// cannot be guessed by counting -- a shard has no other notion of who
+    /// owns a sequence.
+    pub sequence_id: u64,
+}
+
+fn next_sequence_id() -> u64 {
+    loop {
+        let id: u64 = rand::random();
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 fn build_kv_cache(config: &ModelConfig) -> KVCache {
@@ -361,6 +376,7 @@ impl InferenceContext {
             recurrent_state: None,
             tq_cache: None,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 
@@ -387,6 +403,7 @@ impl InferenceContext {
             recurrent_state: None,
             tq_cache,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 
@@ -405,6 +422,7 @@ impl InferenceContext {
             recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),
             tq_cache: None,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 

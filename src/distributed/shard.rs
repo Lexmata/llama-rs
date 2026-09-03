@@ -3,6 +3,7 @@
 //! Each shard runs a gRPC server that receives model layers from the
 //! coordinator and executes forward passes on its local backend.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -24,34 +25,211 @@ use super::proto::{
     ConfigureRequest, ConfigureResponse, ForwardRequest, ForwardResponse, HealthRequest,
     HealthResponse, LayerData, LoadLocalRequest, LoadResponse, ResetRequest, ResetResponse,
 };
-use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
+use super::tensor_transfer::{
+    selections_from_proto, selections_to_proto, tensor_from_proto, tensor_to_proto,
+};
 
-/// Internal state of a shard server, protected by a mutex for concurrent access.
+/// Split a `[hidden]` or `[T, hidden]` f32 tensor into T row tensors. The
+/// caller has already checked that `hidden_size` divides the data.
+fn split_rows(hidden: &Tensor, hidden_size: usize) -> Result<Vec<Tensor>, Status> {
+    let data = hidden
+        .as_f32()
+        .map_err(|e| Status::internal(format!("hidden must be f32: {e}")))?;
+    if hidden_size == 0 || !data.len().is_multiple_of(hidden_size) {
+        return Err(Status::invalid_argument(format!(
+            "{} values do not split into rows of {hidden_size}",
+            data.len()
+        )));
+    }
+    data.chunks_exact(hidden_size)
+        .map(|r| Tensor::from_f32(r, vec![hidden_size]))
+        .collect::<Result<_, _>>()
+        .map_err(|e| Status::internal(format!("row tensor: {e}")))
+}
+
+/// Reassemble rows into `[T, hidden]`, or `[hidden]` for a single row, for
+/// the wire.
+fn join_rows(rows: &[Tensor], hidden_size: usize) -> Result<Tensor, Status> {
+    let flat: Vec<f32> = rows
+        .iter()
+        .map(|r| r.as_f32())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Status::internal(format!("row readback: {e}")))?
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    if rows.len() == 1 {
+        Tensor::from_f32(&flat, vec![hidden_size])
+    } else {
+        Tensor::from_f32(&flat, vec![rows.len(), hidden_size])
+    }
+    .map_err(|e| Status::internal(format!("reassemble hidden: {e}")))
+}
+
 /// The dense KV cache for the configured geometry.
-fn dense_cache(state: &ShardState) -> Result<KVCache, Status> {
-    let (layers, kv_heads, max_seq, head_dim) = state
-        .kv_geometry
-        .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
+fn dense_cache(geometry: Option<(usize, usize, usize, usize)>) -> Result<KVCache, Status> {
+    let (layers, kv_heads, max_seq, head_dim) =
+        geometry.ok_or_else(|| Status::failed_precondition("shard not configured"))?;
     Ok(KVCache::new(layers, kv_heads, max_seq, head_dim))
 }
 
-/// The layers a shard holds. Two shapes, because `DeepSeekLayer` (MLA, and
-/// with it every model this work is for) is a different type from
-/// `TransformerLayer` with a different cache and a different forward.
+/// One sequence's attention state on this shard.
+struct Sequence<C> {
+    /// Tick of the last forward that used it; the eviction key.
+    last_used: u64,
+    cache: C,
+}
+
+/// The sequences a shard holds KV state for, keyed by the coordinator's
+/// sequence id. Bounded by `max_sequences`, least recently used out. Typed
+/// by cache kind, so a cache can never be paired with the wrong layers.
+struct SequenceTable<C> {
+    map: HashMap<u64, Sequence<C>>,
+    /// Sequences evicted to make room since this table was created; the
+    /// number that says whether `max_sequences` is too small.
+    evicted: u64,
+}
+
+impl<C> SequenceTable<C> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            evicted: 0,
+        }
+    }
+
+    /// The cache for `seq_id` at `position`. Position 0 starts the sequence:
+    /// whatever the id held is dropped and a fresh cache is built -- built
+    /// BEFORE anything is evicted, so a build failure costs no other
+    /// sequence its state. Any other position must find the sequence, or
+    /// the request fails rather than continuing on an empty cache.
+    fn admit(
+        &mut self,
+        seq_id: u64,
+        position: usize,
+        tick: u64,
+        max_sequences: usize,
+        shard: &str,
+        build: impl FnOnce() -> Result<C, Status>,
+    ) -> Result<&mut C, Status> {
+        if position == 0 {
+            let cache = build()?;
+            self.map.remove(&seq_id);
+            if self.map.len() >= max_sequences {
+                let (victim, age) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(id, s)| (*id, tick.saturating_sub(s.last_used)))
+                    .expect("non-empty");
+                self.map.remove(&victim);
+                self.evicted += 1;
+                // A victim that forwarded within the last `max_sequences`
+                // ticks was live -- that is a session killed by an undersized
+                // cap. An older one is a context that went away and aged out.
+                if age <= max_sequences as u64 {
+                    tracing::error!(
+                        "Shard '{shard}': evicted LIVE sequence {victim} (last used {age} \
+                         forwards ago) to start {seq_id}; raise max_sequences ({max_sequences})"
+                    );
+                } else {
+                    tracing::info!(
+                        "Shard '{shard}': aged out sequence {victim} (idle {age} forwards) \
+                         to start {seq_id}"
+                    );
+                }
+            }
+            self.map.insert(
+                seq_id,
+                Sequence {
+                    last_used: tick,
+                    cache,
+                },
+            );
+        }
+        match self.map.get_mut(&seq_id) {
+            Some(seq) => {
+                seq.last_used = tick;
+                Ok(&mut seq.cache)
+            }
+            None => Err(Status::not_found(format!(
+                "sequence {seq_id} has no KV state on this shard at position {position}: it \
+                 never started here at position 0, or it was evicted because more than \
+                 max_sequences ({max_sequences}) were in flight"
+            ))),
+        }
+    }
+
+    /// Forget one sequence, or all of them for id 0.
+    fn forget(&mut self, seq_id: u64) {
+        if seq_id == 0 {
+            self.map.clear();
+        } else {
+            self.map.remove(&seq_id);
+        }
+    }
+
+    fn memory_used(&self, bytes: impl Fn(&C) -> usize) -> u64 {
+        self.map.values().map(|s| bytes(&s.cache) as u64).sum()
+    }
+}
+
+/// The layers a shard holds, with the per-sequence caches that go with
+/// them. Two shapes, because `DeepSeekLayer` (MLA, and with it every model
+/// this work is for) is a different type from `TransformerLayer` with a
+/// different cache and a different forward. A load replaces the whole
+/// variant, so the caches always match the layers by construction.
 enum ShardLayers {
-    Dense(Vec<TransformerLayer>),
-    Mla(Vec<crate::model::deepseek::DeepSeekLayer>),
+    Dense {
+        layers: Vec<TransformerLayer>,
+        sequences: SequenceTable<KVCache>,
+    },
+    Mla {
+        layers: Vec<crate::model::deepseek::DeepSeekLayer>,
+        sequences: SequenceTable<crate::model::deepseek::MlaKvCache>,
+    },
 }
 
 impl ShardLayers {
+    fn none() -> Self {
+        ShardLayers::Dense {
+            layers: Vec::new(),
+            sequences: SequenceTable::new(),
+        }
+    }
     fn len(&self) -> usize {
         match self {
-            ShardLayers::Dense(v) => v.len(),
-            ShardLayers::Mla(v) => v.len(),
+            ShardLayers::Dense { layers, .. } => layers.len(),
+            ShardLayers::Mla { layers, .. } => layers.len(),
         }
     }
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    fn sequences_live(&self) -> usize {
+        match self {
+            ShardLayers::Dense { sequences, .. } => sequences.map.len(),
+            ShardLayers::Mla { sequences, .. } => sequences.map.len(),
+        }
+    }
+    fn sequences_evicted(&self) -> u64 {
+        match self {
+            ShardLayers::Dense { sequences, .. } => sequences.evicted,
+            ShardLayers::Mla { sequences, .. } => sequences.evicted,
+        }
+    }
+    fn forget(&mut self, seq_id: u64) {
+        match self {
+            ShardLayers::Dense { sequences, .. } => sequences.forget(seq_id),
+            ShardLayers::Mla { sequences, .. } => sequences.forget(seq_id),
+        }
+    }
+    fn memory_used(&self) -> u64 {
+        match self {
+            ShardLayers::Dense { sequences, .. } => sequences.memory_used(KVCache::memory_usage),
+            ShardLayers::Mla { sequences, .. } => sequences.memory_used(|c| c.memory_usage()),
+        }
     }
 }
 
@@ -66,19 +244,19 @@ enum Loaded {
     },
     Mla {
         layers: Vec<crate::model::deepseek::DeepSeekLayer>,
-        cache: crate::model::deepseek::MlaKvCache,
         top_k: Option<usize>,
         config: ModelConfig,
     },
 }
 
+/// Internal state of a shard server, protected by a mutex for concurrent access.
 struct ShardState {
-    /// Layers assigned to this shard
+    /// Layers assigned to this shard, with their per-sequence caches
     layers: ShardLayers,
-    /// KV cache for dense layers
-    kv_cache: Option<KVCache>,
-    /// KV cache for MLA layers (slot i serves the i-th layer of the range)
-    mla_cache: Option<crate::model::deepseek::MlaKvCache>,
+    /// Cap on sequences holding KV state at once
+    max_sequences: usize,
+    /// Advances once per forward; stamps `Sequence::last_used`.
+    tick: u64,
     /// DSA top-k in force; `None` = dense attention on every layer
     dsa_top_k: Option<usize>,
     /// A `LoadLocal` is in flight. A second load on the same node would run
@@ -177,12 +355,12 @@ impl ShardServer {
 
         Self {
             state: Arc::new(Mutex::new(ShardState {
-                layers: ShardLayers::Dense(Vec::new()),
-                mla_cache: None,
+                layers: ShardLayers::none(),
+                max_sequences: 1,
+                tick: 0,
                 dsa_top_k: None,
                 loading: false,
                 kv_geometry: None,
-                kv_cache: None,
                 backend,
                 layer_range: 0..0,
                 model_config: None,
@@ -195,7 +373,11 @@ impl ShardServer {
 
     /// Convert into a tonic service for serving.
     pub fn into_service(self) -> ShardServiceServer<Self> {
+        // A prefill carries [T, hidden] f32 -- tens of MB for a long prompt on
+        // a 6144-wide model. tonic's 4 MB default would reject it.
         ShardServiceServer::new(self)
+            .max_decoding_message_size(256 * 1024 * 1024)
+            .max_encoding_message_size(256 * 1024 * 1024)
     }
 
     /// Start the shard server on the given address.
@@ -209,6 +391,24 @@ impl ShardServer {
         tonic::transport::Server::builder()
             .add_service(self.into_service())
             .serve(addr)
+            .await
+    }
+
+    /// Serve on an already-bound listener. Binding first and serving second
+    /// is how a caller holds a port from the moment it picks it: `serve` on a
+    /// port chosen earlier races anyone else choosing ports in the meantime,
+    /// and a shard that lost that race silently serves nobody while a
+    /// coordinator talks to whoever won.
+    pub async fn serve_on(
+        self,
+        listener: tokio::net::TcpListener,
+    ) -> Result<(), tonic::transport::Error> {
+        if let Ok(addr) = listener.local_addr() {
+            tracing::info!("Shard '{}' listening on {}", self.name, addr);
+        }
+        tonic::transport::Server::builder()
+            .add_service(self.into_service())
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
             .await
     }
 }
@@ -324,6 +524,189 @@ fn build_layer_from_tensors(
     })
 }
 
+/// A stage's output rows and the per-row DSA selections for the next stage.
+type StageOutput = (Tensor, Vec<Option<Vec<u32>>>);
+
+/// The whole of a forward, run on a blocking thread with the state guard.
+fn forward_on(
+    mut state: tokio::sync::OwnedMutexGuard<ShardState>,
+    shard: &str,
+    hidden: Tensor,
+    req: &ForwardRequest,
+) -> Result<StageOutput, Status> {
+    if state.layers.is_empty() {
+        return Err(Status::failed_precondition("no layers loaded"));
+    }
+    let config = state
+        .model_config
+        .clone()
+        .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
+
+    // The wire decides nothing about shape: [hidden] or [T, hidden], exactly
+    // this model's width, at least one row, inside the configured context.
+    // Anything else is rejected before it can index a cache or panic a split.
+    let shape = hidden.shape();
+    if shape.is_empty() || shape.len() > 2 {
+        return Err(Status::invalid_argument(format!(
+            "hidden_state must be [hidden] or [T, hidden], got {shape:?}"
+        )));
+    }
+    let hidden_size = shape[shape.len() - 1];
+    if hidden_size != config.hidden_size {
+        return Err(Status::invalid_argument(format!(
+            "hidden_state width {hidden_size} but this shard's model is {} wide",
+            config.hidden_size
+        )));
+    }
+    let rows = if shape.len() == 2 { shape[0] } else { 1 };
+    if rows == 0 {
+        return Err(Status::invalid_argument("hidden_state has no rows"));
+    }
+    let position = req.position as usize;
+    let end = position
+        .checked_add(rows)
+        .ok_or_else(|| Status::invalid_argument("position + rows overflows"))?;
+    if end > config.max_seq_len {
+        return Err(Status::invalid_argument(format!(
+            "rows {position}..{end} exceed the configured context of {}",
+            config.max_seq_len
+        )));
+    }
+    // Per-row DSA selections from the previous stage; none at all means
+    // none in force on any row.
+    let mut carried: Vec<Option<Vec<u32>>> = if req.row_selections.is_empty() {
+        vec![None; rows]
+    } else if req.row_selections.len() != rows {
+        return Err(Status::invalid_argument(format!(
+            "{} row_selections for {rows} hidden rows",
+            req.row_selections.len()
+        )));
+    } else {
+        selections_from_proto(req.row_selections.clone())
+    };
+
+    let seq_id = req.sequence_id;
+    state.tick += 1;
+    let ShardState {
+        ref mut layers,
+        ref backend,
+        dsa_top_k,
+        layer_range: ref range,
+        kv_geometry,
+        max_sequences,
+        tick,
+        ..
+    } = *state;
+    let freq_base = config.rope_config.freq_base;
+    let freq_scale = config.rope_config.freq_scale;
+
+    let mut row_tensors = split_rows(&hidden, hidden_size)?;
+    match layers {
+        ShardLayers::Dense { layers, sequences } => {
+            let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, || {
+                dense_cache(kv_geometry)
+            })?;
+            // Per row, layer-major. `TransformerLayer::forward` on a
+            // [T, hidden] input runs the FFN for the LAST row only and
+            // returns one row -- the single-node prefill shortcut, valid
+            // when only final logits are wanted. Between pipeline stages
+            // every row must travel on, so rows are run one at a time at
+            // their own positions. Causality holds: row t writes its KV at
+            // position+t before row t+1 attends.
+            for (local_idx, layer) in layers.iter().enumerate() {
+                for (t, row) in row_tensors.iter_mut().enumerate() {
+                    *row = layer
+                        .forward(
+                            row,
+                            &mut kv_cache.k_cache[local_idx],
+                            &mut kv_cache.v_cache[local_idx],
+                            position + t,
+                            freq_base,
+                            freq_scale,
+                            backend.as_ref(),
+                            None,
+                            None,  // PLIE not supported in distributed shard path
+                            false, // skip_kv: distributed shards always update their local KV cache
+                        )
+                        .map_err(|e| {
+                            Status::internal(format!(
+                                "forward failed at layer {}, row {t}: {}",
+                                layer.layer_idx, e
+                            ))
+                        })?;
+                }
+            }
+            kv_cache.seq_len = end;
+        }
+        ShardLayers::Mla { layers, sequences } => {
+            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, || {
+                Ok(crate::model::deepseek::mla_cache_for_layers(
+                    layers,
+                    range.start,
+                    &config,
+                ))
+            })?;
+            let crate::model::deepseek::MlaKvCache {
+                k_cache,
+                v_cache,
+                dsa_key_cache,
+                dsa_scratch,
+                ..
+            } = cache;
+            // Layer-major over the rows: every row goes through layer L
+            // before any row reaches L+1. The MLA path is per position, so
+            // this costs nothing in compute, and it means a layer's experts
+            // are fetched for all T prompt tokens back to back -- one pass
+            // over the LRU per layer instead of T -- which is where a
+            // streamed prefill's time goes. Causality holds because row t
+            // writes its KV slot at position+t before row t+1 attends.
+            for (local_idx, layer) in layers.iter().enumerate() {
+                let abs_idx = range.start + local_idx;
+                for (t, row) in row_tensors.iter_mut().enumerate() {
+                    crate::model::deepseek::forward_deepseek_layer_gated(
+                        layer,
+                        row,
+                        &mut k_cache[local_idx],
+                        &mut v_cache[local_idx],
+                        &mut dsa_key_cache[local_idx],
+                        dsa_scratch,
+                        position + t,
+                        backend.as_ref(),
+                        &config,
+                        abs_idx,
+                        dsa_top_k,
+                        &mut carried[t],
+                    )
+                    .map_err(|e| {
+                        Status::internal(format!("forward failed at layer {abs_idx}, row {t}: {e}"))
+                    })?;
+                }
+                // Router lookahead on the whole batch: warm the union of the
+                // next layer's predicted experts across every row while its
+                // attention computes. No-op unless the store is in Lookahead.
+                // Speculative, so a failure here is logged, never fatal --
+                // but logged, or a lookahead that never fires looks exactly
+                // like the I/O stall it exists to hide.
+                if let Some(next) = layers.get(local_idx + 1) {
+                    match join_rows(&row_tensors, hidden_size) {
+                        Ok(batch) => crate::model::deepseek::lookahead_prefetch(
+                            next,
+                            &batch,
+                            backend.as_ref(),
+                        ),
+                        Err(e) => tracing::debug!(
+                            "Shard '{shard}': lookahead skipped after layer {abs_idx}: {e}"
+                        ),
+                    }
+                }
+            }
+            cache.seq_len = end;
+        }
+    }
+    let hidden = join_rows(&row_tensors, hidden_size)?;
+    Ok((hidden, carried))
+}
+
 #[tonic::async_trait]
 impl ShardService for ShardServer {
     async fn configure(
@@ -331,6 +714,17 @@ impl ShardService for ShardServer {
         request: Request<ConfigureRequest>,
     ) -> Result<Response<ConfigureResponse>, Status> {
         let req = request.into_inner();
+        // Refuse a coordinator speaking another protocol before touching any
+        // state. proto3 would let it through with default-valued fields and
+        // the shard would compute a different model than it was asked for.
+        if req.protocol_version != super::PROTOCOL_VERSION {
+            return Err(Status::failed_precondition(format!(
+                "coordinator speaks distributed protocol {} but this shard speaks {}; \
+                 upgrade the coordinator (mixed versions would produce wrong output)",
+                req.protocol_version,
+                super::PROTOCOL_VERSION
+            )));
+        }
         let mut state = self.state.lock().await;
 
         let rope_config = RopeConfig {
@@ -378,10 +772,9 @@ impl ShardService for ShardServer {
         // A re-Configure describes a NEW assignment. Anything loaded for the
         // old one -- layers, caches, DSA state -- must go, or a failed follow-up
         // load leaves stale layers bound to new absolute indices.
-        state.layers = ShardLayers::Dense(Vec::new());
-        state.mla_cache = None;
+        state.layers = ShardLayers::none();
+        state.max_sequences = (req.max_sequences as usize).max(1);
         state.dsa_top_k = None;
-        state.kv_cache = None;
         // Remember the geometry; allocate when dense layers arrive. Allocating
         // here sized a multi-GiB cache before the layer kind was known, and an
         // MLA load never used it.
@@ -425,6 +818,7 @@ impl ShardService for ShardServer {
                 req.layer_start, req.layer_end, backend_name
             ),
             backend_name,
+            protocol_version: super::PROTOCOL_VERSION,
         }))
     }
 
@@ -503,10 +897,11 @@ impl ShardService for ShardServer {
         // Install atomically: a failure above leaves the previous layers in
         // place rather than a half-loaded set. Sort for execution order.
         built.sort_by_key(|l| l.layer_idx);
-        state.layers = ShardLayers::Dense(built);
-        state.mla_cache = None;
+        state.layers = ShardLayers::Dense {
+            layers: built,
+            sequences: SequenceTable::new(),
+        };
         state.dsa_top_k = None;
-        state.kv_cache = Some(dense_cache(&state)?);
 
         tracing::info!(
             "Shard '{}': loaded {} layers ({}..{})",
@@ -698,11 +1093,6 @@ impl ShardService for ShardServer {
                         .validate_budget(full_config.num_experts_per_token)
                         .map_err(Status::invalid_argument)?;
                 }
-                let cache = crate::model::deepseek::mla_cache_for_layers(
-                    &layers,
-                    range_for_task.start,
-                    &full_config,
-                );
                 // Mirrors the CLI: `--dsa off` forces dense attention on every
                 // layer, `--dsa-topk` overrides the model's own top-k.
                 let top_k = if !dsa_enabled {
@@ -714,7 +1104,6 @@ impl ShardService for ShardServer {
                 };
                 Ok(Loaded::Mla {
                     layers,
-                    cache,
                     top_k,
                     config: full_config,
                 })
@@ -748,30 +1137,31 @@ impl ShardService for ShardServer {
                 state.layer_range.start, state.layer_range.end, range.start, range.end
             )));
         }
-        // Replace, never append -- see `load_layers` for why.
+        // Replace, never append -- see `load_layers` for why. Caches are
+        // per sequence and allocated when a sequence starts (a Configure or
+        // load sized one eagerly before; on a real checkpoint that is tens of
+        // GiB per shard for a sequence that may never come).
         let n = match loaded {
             Loaded::Dense { layers, config } => {
                 let n = layers.len() as u32;
-                state.layers = ShardLayers::Dense(layers);
-                state.mla_cache = None;
+                state.layers = ShardLayers::Dense {
+                    layers,
+                    sequences: SequenceTable::new(),
+                };
                 state.dsa_top_k = None;
                 state.model_config = Some(config);
-                state.kv_cache = Some(dense_cache(&state)?);
                 n
             }
             Loaded::Mla {
                 layers,
-                cache,
                 top_k,
                 config,
             } => {
                 let n = layers.len() as u32;
-                state.layers = ShardLayers::Mla(layers);
-                state.mla_cache = Some(cache);
-                // Configure allocated a dense cache eagerly, sized from its
-                // flat head geometry; the MLA arm never reads it. On a real
-                // checkpoint that is tens of GiB of dead memory per shard.
-                state.kv_cache = None;
+                state.layers = ShardLayers::Mla {
+                    layers,
+                    sequences: SequenceTable::new(),
+                };
                 state.dsa_top_k = top_k;
                 state.model_config = Some(config);
                 n
@@ -790,129 +1180,44 @@ impl ShardService for ShardServer {
         request: Request<ForwardRequest>,
     ) -> Result<Response<ForwardResponse>, Status> {
         let start = std::time::Instant::now();
-        let req = request.into_inner();
-
-        let mut state = self.state.lock().await;
-        if state.layers.is_empty() {
-            return Err(Status::failed_precondition("no layers loaded"));
-        }
-
+        let mut req = request.into_inner();
         let hidden_proto = req
             .hidden_state
+            .take()
             .ok_or_else(|| Status::invalid_argument("missing hidden_state"))?;
-        let mut hidden = tensor_from_proto(&hidden_proto)
-            .map_err(|e| Status::internal(format!("failed to deserialize hidden state: {}", e)))?;
+        let hidden = tensor_from_proto(&hidden_proto)
+            .map_err(|e| Status::invalid_argument(format!("hidden_state: {e}")))?;
 
-        let position = req.position as usize;
-        let ShardState {
-            ref layers,
-            ref mut kv_cache,
-            ref mut mla_cache,
-            ref backend,
-            ref model_config,
-            dsa_top_k,
-            layer_range: ref range,
-            ..
-        } = *state;
-        let config = model_config
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
-        let freq_base = config.rope_config.freq_base;
-        let freq_scale = config.rope_config.freq_scale;
-
-        // The DSA selection handed over by the previous stage, if any.
-        let mut carried: Option<Vec<u32>> = req
-            .has_carried_selection
-            .then_some(req.carried_selection.clone());
-
-        match layers {
-            ShardLayers::Dense(layers) => {
-                let kv_cache = kv_cache
-                    .as_mut()
-                    .ok_or_else(|| Status::internal("KV cache not initialized"))?;
-                for (local_idx, layer) in layers.iter().enumerate() {
-                    hidden = layer
-                        .forward(
-                            &hidden,
-                            &mut kv_cache.k_cache[local_idx],
-                            &mut kv_cache.v_cache[local_idx],
-                            position,
-                            freq_base,
-                            freq_scale,
-                            backend.as_ref(),
-                            None,
-                            None,  // PLIE not supported in distributed shard path
-                            false, // skip_kv: distributed shards always update their local KV cache
-                        )
-                        .map_err(|e| {
-                            Status::internal(format!(
-                                "forward failed at layer {}: {}",
-                                layer.layer_idx, e
-                            ))
-                        })?;
-                }
-                kv_cache.seq_len = position + 1;
-            }
-            ShardLayers::Mla(layers) => {
-                let cache = mla_cache
-                    .as_mut()
-                    .ok_or_else(|| Status::internal("MLA cache not initialized"))?;
-                let crate::model::deepseek::MlaKvCache {
-                    k_cache,
-                    v_cache,
-                    dsa_key_cache,
-                    dsa_scratch,
-                    ..
-                } = cache;
-                for (local_idx, layer) in layers.iter().enumerate() {
-                    let abs_idx = range.start + local_idx;
-                    crate::model::deepseek::forward_deepseek_layer_gated(
-                        layer,
-                        &mut hidden,
-                        &mut k_cache[local_idx],
-                        &mut v_cache[local_idx],
-                        &mut dsa_key_cache[local_idx],
-                        dsa_scratch,
-                        position,
-                        backend.as_ref(),
-                        config,
-                        abs_idx,
-                        dsa_top_k,
-                        &mut carried,
-                    )
-                    .map_err(|e| {
-                        Status::internal(format!("forward failed at layer {abs_idx}: {e}"))
-                    })?;
-                }
-                cache.seq_len = position + 1;
-            }
-        }
-
-        let output_proto = tensor_to_proto(&hidden);
-        let latency_us = start.elapsed().as_micros() as u64;
+        // Take the lock here, then compute on a blocking thread with the
+        // guard moved in. The layer loop is seconds to minutes of synchronous
+        // work; run inline it would pin a runtime worker and never yield, so
+        // the client's grpc-timeout deadline -- which tonic's server applies
+        // when the handler yields -- could never fire, and every other
+        // connection's RPCs would wait on that worker.
+        let state = Arc::clone(&self.state).lock_owned().await;
+        let name = self.name.clone();
+        let (hidden, carried) =
+            tokio::task::spawn_blocking(move || forward_on(state, &name, hidden, &req))
+                .await
+                .map_err(|e| Status::internal(format!("forward task failed: {e}")))??;
 
         Ok(Response::new(ForwardResponse {
-            has_carried_selection: carried.is_some(),
-            carried_selection: carried.unwrap_or_default(),
-            hidden_state: Some(output_proto),
+            row_selections: selections_to_proto(&carried),
+            hidden_state: Some(tensor_to_proto(&hidden)),
             success: true,
             error: String::new(),
-            forward_latency_us: latency_us,
+            forward_latency_us: start.elapsed().as_micros() as u64,
         }))
     }
 
     async fn reset_kv_cache(
         &self,
-        _request: Request<ResetRequest>,
+        request: Request<ResetRequest>,
     ) -> Result<Response<ResetResponse>, Status> {
+        let seq_id = request.into_inner().sequence_id;
         let mut state = self.state.lock().await;
-        if let Some(ref mut kv_cache) = state.kv_cache {
-            kv_cache.reset();
-        }
-        if let Some(ref mut mla) = state.mla_cache {
-            mla.reset();
-        }
-        tracing::debug!("Shard '{}': KV cache reset", self.name);
+        state.layers.forget(seq_id);
+        tracing::debug!("Shard '{}': KV cache reset (sequence {seq_id})", self.name);
 
         Ok(Response::new(ResetResponse { success: true }))
     }
@@ -930,12 +1235,11 @@ impl ShardService for ShardServer {
             layer_start: state.layer_range.start as u32,
             layer_end: state.layer_range.end as u32,
             layers_loaded: state.layers.len() as u32,
-            memory_used: state
-                .kv_cache
-                .as_ref()
-                .map(|kv| kv.memory_usage() as u64)
-                .unwrap_or(0),
+            memory_used: state.layers.memory_used(),
             gpu_available: state.backend.name() != "cpu",
+            sequences_live: state.layers.sequences_live() as u32,
+            max_sequences: state.max_sequences as u32,
+            sequences_evicted: state.layers.sequences_evicted(),
         }))
     }
 

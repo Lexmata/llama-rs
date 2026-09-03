@@ -23,18 +23,16 @@ pub struct DistributedModel {
     norm: NormLayer,
     /// Output projection to vocab logits (kept on coordinator)
     output: Linear,
-    /// Pipeline executor that chains forward passes across shards
-    pipeline: tokio::sync::Mutex<PipelineExecutor>,
+    /// Pipeline executor that chains forward passes across shards. Not
+    /// locked: every context is its own sequence on the shards, so
+    /// concurrent forwards pipeline through the stages instead of queueing
+    /// here.
+    pipeline: PipelineExecutor,
     /// Model configuration
     config: ModelConfig,
     /// Model architecture
     architecture: Architecture,
 }
-
-// SAFETY: The pipeline mutex ensures exclusive access during forward passes.
-// The other fields are immutable after construction.
-unsafe impl Send for DistributedModel {}
-unsafe impl Sync for DistributedModel {}
 
 impl DistributedModel {
     /// Create a new distributed model.
@@ -50,7 +48,7 @@ impl DistributedModel {
             token_embedding,
             norm,
             output,
-            pipeline: tokio::sync::Mutex::new(pipeline),
+            pipeline,
             config,
             architecture,
         }
@@ -116,6 +114,22 @@ impl DistributedModel {
         // empty mapping and panics.
         cfg.attention_layer_configs = None;
         InferenceContext::new(&cfg, backend)
+    }
+
+    /// Free `ctx`'s sequence on every shard. A context that simply goes away
+    /// otherwise holds one of `max_sequences` slots until it ages out; a
+    /// server that knows a session is over should release it. The context
+    /// can still be reused: its next forward at position 0 starts over.
+    pub fn release_sequence(&self, ctx: &InferenceContext) -> ModelResult<()> {
+        let handle = super::multi_thread_runtime().ok_or_else(|| {
+            ModelError::ConfigError(
+                "distributed model requires a multi-thread tokio runtime".into(),
+            )
+        })?;
+        tokio::task::block_in_place(|| {
+            handle.block_on(self.pipeline.release_sequence(ctx.sequence_id))
+        })
+        .map_err(|e| ModelError::Distributed(e.to_string()))
     }
 
     /// Compute logits from hidden state.
@@ -184,52 +198,70 @@ impl DistributedModel {
             )
         })?;
 
-        // A context at position 0 is a new sequence. The shards hold the real
-        // KV state and nothing else tells them; without this, `ctx.reset()`
-        // or a fresh context reused an old sequence's keys on every node.
-        if ctx.position == 0 {
-            tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    let mut pipeline = self.pipeline.lock().await;
-                    pipeline.reset_kv_caches().await
-                })
-            })
-            .map_err(|e| ModelError::ConfigError(format!("distributed reset failed: {e}")))?;
+        if tokens.is_empty() {
+            return Err(ModelError::ConfigError("No tokens to process".into()));
         }
-
-        for (token_offset, &token) in tokens.iter().enumerate() {
-            let current_pos = ctx.position + token_offset;
+        // All tokens in ONE pipeline pass: T rows of embeddings go to stage 0
+        // together, every stage processes them layer-major, and only the last
+        // row comes back for logits. Per token that is three network crossings
+        // for the whole prompt instead of three per token, and each shard sees
+        // a layer's experts once per prompt instead of once per token.
+        let mut flat: Vec<f32> = Vec::with_capacity(tokens.len() * hidden_size);
+        for &token in tokens {
             let token_idx = token as usize;
-
             if token_idx >= vocab_size {
                 return Err(ModelError::InvalidMetadata {
                     key: "token".into(),
                     message: format!("Token ID {} exceeds vocab size {}", token, vocab_size),
                 });
             }
+            flat.extend_from_slice(&self.embedding_row(token_idx, backend)?);
+        }
+        let hidden = if tokens.len() == 1 {
+            Tensor::from_f32(&flat, vec![hidden_size])?
+        } else {
+            Tensor::from_f32(&flat, vec![tokens.len(), hidden_size])?
+        };
 
-            let hidden =
-                Tensor::from_f32(&self.embedding_row(token_idx, backend)?, vec![hidden_size])?;
-
-            // Send through the distributed pipeline (async -> sync bridge)
-            let pipeline_result = tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    let mut pipeline = self.pipeline.lock().await;
-                    pipeline.forward(&hidden, current_pos).await
-                })
-            });
-
-            let output_hidden = pipeline_result.map_err(|e| {
-                ModelError::ConfigError(format!("distributed forward failed: {}", e))
-            })?;
-
-            if token_offset + 1 == tokens.len() {
-                ctx.position = new_pos;
-                ctx.kv_cache.seq_len = new_pos;
-                return Ok(output_hidden);
+        // The shards key their KV state by the context's sequence id, and a
+        // request at position 0 starts that sequence over on every node -- so
+        // `ctx.reset()` and a fresh context both begin clean without a
+        // separate reset round-trip.
+        let start_pos = ctx.position;
+        let output = tokio::task::block_in_place(|| {
+            handle.block_on(self.pipeline.forward(&hidden, start_pos, ctx.sequence_id))
+        })
+        .map_err(|e| match e {
+            super::DistributedError::SequenceLost { sequence_id, .. } => {
+                ModelError::SequenceEvicted { sequence_id }
             }
+            other => ModelError::Distributed(other.to_string()),
+        })?;
+
+        // The wire decides the shape; validate it before indexing by ours.
+        let expected: &[usize] = if tokens.len() == 1 {
+            &[hidden_size]
+        } else {
+            &[tokens.len(), hidden_size]
+        };
+        if output.shape() != expected {
+            return Err(ModelError::Distributed(format!(
+                "pipeline returned a {:?} hidden state for {} token(s) of width {hidden_size}",
+                output.shape(),
+                tokens.len()
+            )));
         }
 
-        Err(ModelError::ConfigError("No tokens to process".into()))
+        ctx.position = new_pos;
+        ctx.kv_cache.seq_len = new_pos;
+
+        // Last row only.
+        if output.ndim() == 2 {
+            let all = output.as_f32()?;
+            let last = &all[all.len() - hidden_size..];
+            Ok(Tensor::from_f32(last, vec![hidden_size])?)
+        } else {
+            Ok(output)
+        }
     }
 }

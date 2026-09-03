@@ -61,6 +61,19 @@ pub use tensor_parallel_distributed::{
     DistributedTP, ParallelismMode, TPGroup, TPGroupMember, compute_tp_groups,
 };
 
+/// The wire protocol version both ends of `Configure` must agree on.
+///
+/// 1: one KV cache per shard, single-row DSA selection fields.
+/// 2: per-sequence KV caches (`sequence_id`), per-row `row_selections`
+///    only, the shard resets a sequence itself at position 0.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// gRPC message cap for every channel in the cluster. A prefill carries
+/// `[T, hidden]` f32 -- tens of MB for a long prompt on a 6144-wide model --
+/// and the wire-transfer load path carries whole layers; tonic's 4 MB
+/// default rejects both. One constant so client and server never disagree.
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+
 /// The current tokio runtime handle, only if it is the multi-thread flavor.
 ///
 /// `Handle::try_current()` also succeeds inside a `current_thread` runtime,
@@ -81,6 +94,16 @@ pub enum DistributedError {
 
     #[error("gRPC status error: {0}")]
     Status(#[from] tonic::Status),
+
+    /// A shard has no KV state for the sequence a forward continued: it was
+    /// evicted to make room (`max_sequences`), or never started there. The
+    /// sequence has to restart from position 0; nothing else recovers it.
+    #[error("sequence {sequence_id} has no KV state on shard '{shard}': {message}")]
+    SequenceLost {
+        sequence_id: u64,
+        shard: String,
+        message: String,
+    },
 
     #[error("shard error: {0}")]
     Shard(String),
