@@ -44,6 +44,12 @@ pub struct AppState {
     pub inference_semaphore: Arc<Semaphore>,
     /// Request queue
     pub request_queue: RequestQueue,
+    /// Compiled GGUF Jinja chat template; `None` when the model has none.
+    pub renderer: RwLock<Option<Arc<crate::chat::PromptRenderer>>>,
+    /// How this model spells tool calls in its output.
+    pub tool_format: RwLock<crate::chat::ToolFormat>,
+    /// Token ids that end a turn (eos/eot/eom and role-switch markers).
+    pub eog_ids: RwLock<Vec<u32>>,
 }
 
 /// FIFO request queue with configurable depth
@@ -196,7 +202,7 @@ impl Drop for OwnedQueueGuard {
 // every rejected request -- the hot path for the 429 this exists to send --
 // and every caller would have to unbox before returning it to axum.
 #[allow(clippy::result_large_err)]
-async fn acquire_inference_slot_owned(
+pub(super) async fn acquire_inference_slot_owned(
     state: Arc<AppState>,
 ) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), Response> {
     // Enqueue (bounded by max_queue_depth).
@@ -644,6 +650,7 @@ pub async fn reload_model_from_path(
     let gguf = GgufFile::open(model_path)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let chat_template = ChatTemplate::detect(&gguf);
+    let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
     let loader = ModelLoader::load(model_path)?;
     let model_config = loader.config().clone();
     let model = loader.build_model()?;
@@ -665,6 +672,9 @@ pub async fn reload_model_from_path(
     *state.model_path.write().await = model_path.to_string();
     *state.chat_template.write().await = chat_template;
     *state.backend.write().await = backend;
+    *state.renderer.write().await = chat_setup.renderer;
+    *state.tool_format.write().await = chat_setup.tool_format;
+    *state.eog_ids.write().await = chat_setup.eog_ids;
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
@@ -674,92 +684,65 @@ pub async fn reload_model_from_path(
 // Internal helpers
 // =============================================================================
 
-/// Format chat messages into a prompt string, optionally injecting tool definitions
+/// Format chat messages into a prompt string, optionally injecting tool definitions.
+///
+/// Thin adapter over [`crate::chat::legacy`], which is shared with the
+/// Anthropic Messages endpoint so both fallback prompts stay identical.
 fn format_chat_messages(
     messages: &[ChatMessage],
     template: &ChatTemplate,
     tools: Option<&[ToolDefinition]>,
 ) -> String {
-    let mut system_prompt = String::new();
-    let mut conversation: Vec<&ChatMessage> = Vec::new();
-
-    for msg in messages {
-        match msg.role {
-            Role::System => system_prompt = msg.content.clone(),
-            _ => conversation.push(msg),
-        }
-    }
-
-    // Inject tool definitions into the system prompt
+    let mut hf: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| {
+            let role = match m.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            let mut v = serde_json::json!({"role": role, "content": m.content});
+            if let Some(calls) = &m.tool_calls {
+                v["tool_calls"] = serde_json::Value::Array(
+                    calls
+                        .iter()
+                        .map(|c| {
+                            let args: serde_json::Value =
+                                serde_json::from_str(&c.function.arguments).unwrap_or_else(|_| {
+                                    serde_json::Value::String(c.function.arguments.clone())
+                                });
+                            serde_json::json!({"id": c.id, "type": "function",
+                                "function": {"name": c.function.name, "arguments": args}})
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(id) = &m.tool_call_id {
+                v["tool_call_id"] = serde_json::Value::String(id.clone());
+            }
+            v
+        })
+        .collect();
     if let Some(tools) = tools
         && !tools.is_empty()
     {
-        let tools_section = format_tools_for_prompt(tools);
-        if system_prompt.is_empty() {
-            system_prompt = tools_section;
-        } else {
-            system_prompt = format!("{}\n\n{}", system_prompt, tools_section);
-        }
+        let hf_tools: Vec<serde_json::Value> = tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({"type": t.tool_type, "function": {
+                    "name": t.function.name,
+                    "description": t.function.description,
+                    "parameters": t.function.parameters,
+                }})
+            })
+            .collect();
+        crate::chat::legacy::inject_system_section(
+            &mut hf,
+            &crate::chat::legacy::tools_section(&hf_tools),
+        );
     }
-
-    let mut prompt = String::new();
-    let mut is_first_user = true;
-
-    for msg in &conversation {
-        match msg.role {
-            Role::User => {
-                if is_first_user && !system_prompt.is_empty() {
-                    prompt.push_str(&template.format_first_turn(&system_prompt, &msg.content));
-                    is_first_user = false;
-                } else {
-                    prompt.push_str(&template.format_continuation(&msg.content));
-                    is_first_user = false;
-                }
-            }
-            Role::Assistant => {
-                prompt.push_str(&msg.content);
-            }
-            Role::Tool => {
-                let tool_result = if let Some(ref id) = msg.tool_call_id {
-                    format!("[Tool Result (call_id={})]:\n{}", id, msg.content)
-                } else {
-                    format!("[Tool Result]:\n{}", msg.content)
-                };
-                prompt.push_str(&template.format_continuation(&tool_result));
-            }
-            Role::System => {}
-        }
-    }
-
-    if is_first_user && !system_prompt.is_empty() {
-        prompt.push_str(&template.format_first_turn(&system_prompt, ""));
-    }
-
-    prompt
-}
-
-/// Format tool definitions into a prompt-injectable string
-fn format_tools_for_prompt(tools: &[ToolDefinition]) -> String {
-    let mut section = String::from(
-        "You have access to the following tools. To call a tool, respond with a JSON object in this exact format:\n\
-         {\"tool_calls\": [{\"name\": \"function_name\", \"arguments\": {\"arg\": \"value\"}}]}\n\n\
-         Available tools:\n",
-    );
-
-    for tool in tools {
-        section.push_str(&format!("- {}", tool.function.name));
-        if let Some(ref desc) = tool.function.description {
-            section.push_str(&format!(": {}", desc));
-        }
-        section.push('\n');
-        if let Some(ref params) = tool.function.parameters
-            && let Ok(pretty) = serde_json::to_string_pretty(params)
-        {
-            section.push_str(&format!("  Parameters: {}\n", pretty));
-        }
-    }
-
-    section
+    crate::chat::legacy::render(template, &hf)
 }
 
 /// Try to parse tool calls from the model's output.
@@ -2017,7 +2000,7 @@ fn current_timestamp() -> String {
 // =============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(in crate::server) mod tests {
     use super::*;
     use axum::Router;
     use axum::body::Body;
@@ -2292,7 +2275,7 @@ mod tests {
 
     /// Build a fully-populated `AppState` from a tiny on-disk GGUF. Returns the
     /// `TempDir` so the caller keeps the backing file alive for the mmap.
-    fn build_state(
+    pub(in crate::server) fn build_state(
         eos_id: u32,
         dominant: Option<(usize, f32)>,
     ) -> (Arc<AppState>, tempfile::TempDir) {
@@ -2304,6 +2287,7 @@ mod tests {
         let gguf = GgufFile::open(&path).unwrap();
         let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
         let chat_template = ChatTemplate::detect(&gguf);
+        let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
 
         let loader = ModelLoader::load(&path).unwrap();
         let model_config = loader.config().clone();
@@ -2319,6 +2303,9 @@ mod tests {
             backend: RwLock::new(Arc::new(crate::backend::cpu::CpuBackend::new())),
             inference_semaphore: Arc::new(Semaphore::new(1)),
             request_queue: RequestQueue::new(8, 1),
+            renderer: RwLock::new(chat_setup.renderer),
+            tool_format: RwLock::new(chat_setup.tool_format),
+            eog_ids: RwLock::new(chat_setup.eog_ids),
         });
         (state, dir)
     }
@@ -2331,7 +2318,7 @@ mod tests {
             .with_state(state)
     }
 
-    fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
+    pub(in crate::server) fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
         Request::builder()
             .method("POST")
             .uri(uri)
@@ -2340,7 +2327,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn body_string(resp: Response) -> String {
+    pub(in crate::server) async fn body_string(resp: Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();

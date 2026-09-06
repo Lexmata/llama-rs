@@ -59,6 +59,16 @@ Text completion endpoint (OpenAI-compatible).
 .B POST /v1/embeddings
 Generate embeddings for input text.
 .TP
+.B POST /v1/messages
+Anthropic Messages API (streaming SSE and non-streaming). Lets Claude Code use the
+server through
+.BR ANTHROPIC_BASE_URL .
+Tool calls and <think> blocks in the model's native markup are returned as
+tool_use and thinking content blocks.
+.TP
+.B POST /v1/messages/count_tokens
+Token count for a Messages API request (Anthropic-compatible).
+.TP
 .B GET /v1/models
 List available models.
 .TP

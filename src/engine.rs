@@ -371,6 +371,21 @@ impl ChatTemplate {
         }
     }
 
+    /// Render a completed assistant turn from history, closing it with the
+    /// template's end-of-turn marker so the next `format_continuation` does
+    /// not run straight into the assistant text.
+    pub fn format_assistant_turn(&self, content: &str) -> String {
+        match self {
+            // `format_continuation` opens with `<|user|>`, which is also the
+            // end-of-turn marker for this family.
+            ChatTemplate::UserAssistant => content.to_string(),
+            ChatTemplate::ChatML => format!("{content}<|im_end|>\n"),
+            ChatTemplate::Llama2 => format!(" {content}</s>"),
+            ChatTemplate::MoonshotChatML => format!("{content}<|im_end|>"),
+            ChatTemplate::None => content.to_string(),
+        }
+    }
+
     /// Patterns that indicate the model is trying to generate a new user turn
     /// (i.e., the response is complete).
     pub fn stop_patterns(&self) -> &[&str] {

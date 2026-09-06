@@ -64,7 +64,14 @@ vulkan = ["dep:ash", "dep:gpu-allocator"]
 vulkan-shaders = []  # Enable build-time shader compilation (requires glslc)
 metal = ["dep:metal", "dep:objc"]
 dx12 = ["dep:windows"]
-server = ["dep:axum", "dep:tokio", "dep:tower-http", "dep:futures"]
+server = [
+    "dep:axum",
+    "dep:tokio",
+    "dep:tower-http",
+    "dep:futures",
+    "dep:minijinja",
+    "dep:minijinja-contrib",
+]
 rag = ["dep:tokio-postgres", "dep:pgvector", "dep:deadpool-postgres", "dep:tokio", "dep:url", "dep:glob"]
 rag-sqlite = ["dep:rusqlite", "dep:glob"]
 huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories"]
@@ -114,6 +121,8 @@ axum = { version = "0.8", optional = true }
 tokio = { version = "1.52", features = ["full"], optional = true }
 tower-http = { version = "0.6", features = ["cors"], optional = true }
 futures = { version = "0.3", optional = true }
+minijinja = { version = "2", features = ["json", "builtins"], optional = true }
+minijinja-contrib = { version = "2", features = ["pycompat"], optional = true }
 
 # RAG / pgvector support
 tokio-postgres = { version = "0.7", optional = true, features = ["with-serde_json-1"] }

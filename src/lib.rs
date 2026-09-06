@@ -72,6 +72,8 @@
 //! ```
 
 pub mod backend;
+#[cfg(feature = "server")]
+pub mod chat;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod config;
