@@ -47,6 +47,10 @@ pub enum TokenType {
     Normal,
     /// Control token (special)
     Control,
+    /// Added token that is not a control token (HF `added_tokens` with
+    /// `special: false`, e.g. `<think>`, `<tool_call>`). Matched whole during
+    /// encoding like a control token, but rendered as text when decoding.
+    UserDefined,
     /// Byte fallback token
     Byte,
     /// Unknown token
@@ -459,7 +463,7 @@ impl Tokenizer {
         let mut control_token_strings: Vec<(String, u32)> = token_types
             .iter()
             .enumerate()
-            .filter(|(_, tt)| **tt == TokenType::Control)
+            .filter(|(_, tt)| matches!(tt, TokenType::Control | TokenType::UserDefined))
             .filter_map(|(id, _)| {
                 let s = &id_to_token[id];
                 if !s.is_empty() {
@@ -552,6 +556,7 @@ impl Tokenizer {
                             1 => TokenType::Normal,
                             2 => TokenType::Unknown,
                             3 => TokenType::Control,
+                            4 => TokenType::UserDefined,
                             6 => TokenType::Byte,
                             _ => TokenType::Normal,
                         },
@@ -1887,7 +1892,7 @@ impl Tokenizer {
         let mut control_token_strings: Vec<(String, u32)> = token_types
             .iter()
             .enumerate()
-            .filter(|(_, tt)| **tt == TokenType::Control)
+            .filter(|(_, tt)| matches!(tt, TokenType::Control | TokenType::UserDefined))
             .filter_map(|(id, _)| {
                 let s = &id_to_token[id];
                 if !s.is_empty() {
@@ -2200,6 +2205,7 @@ impl Tokenizer {
                             TokenType::Normal => 1,
                             TokenType::Unknown => 2,
                             TokenType::Control => 3,
+                            TokenType::UserDefined => 4,
                             TokenType::Byte => 6,
                         })
                     })
