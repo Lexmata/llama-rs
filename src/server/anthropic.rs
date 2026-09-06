@@ -684,6 +684,11 @@ impl Worker {
         let mut since_send = 0usize;
         let mut stop_reason = "max_tokens";
         let mut stop_sequence = None;
+        // Raw decoded output, kept for the opt-in dump below: the parsed events
+        // are what the client sees, and when a model's tool-call markup does
+        // not parse this is the only way to see what it actually wrote.
+        let dump_raw = std::env::var_os("LLAMA_RS_DUMP_RAW").is_some();
+        let mut raw = String::new();
 
         'generate: for _ in 0..self.max_tokens {
             let last = *all_tokens.last().unwrap_or(&bos);
@@ -707,6 +712,9 @@ impl Worker {
                 .decode_token_streaming(next, &mut pending_bytes)
                 .unwrap_or_default();
             let piece = decoded_piece(piece, self.tokenizer.get_token(next), &self.parser);
+            if dump_raw {
+                raw.push_str(&piece);
+            }
             let events = self.parser.push(&piece);
             if events.is_empty() {
                 since_send += 1;
@@ -738,6 +746,9 @@ impl Worker {
             if tx.blocking_send(WorkerMsg::Event(ev)).is_err() {
                 return;
             }
+        }
+        if dump_raw {
+            eprintln!("[anthropic raw] stop={stop_reason} tokens={output_tokens} output={raw:?}");
         }
         let _ = tx.blocking_send(WorkerMsg::Done(Finish {
             stop_reason,

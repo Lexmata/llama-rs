@@ -305,8 +305,17 @@ impl ToolCallParser {
                 out.push(ParserEvent::ThinkingEnd);
             }
             State::InCall => {
-                let open = self.markers.call_open.unwrap_or("");
-                out.push(ParserEvent::Text(format!("{open}{buf}")));
+                // Small models sometimes end the turn right after the call
+                // body without the closing tag. If the payload parses as a
+                // complete call, honour it; otherwise surface the raw markup
+                // so the failure is visible.
+                match self.parse_call(&buf) {
+                    Some((name, input)) => out.push(ParserEvent::ToolCall { name, input }),
+                    None => {
+                        let open = self.markers.call_open.unwrap_or("");
+                        out.push(ParserEvent::Text(format!("{open}{buf}")));
+                    }
+                }
             }
         }
         out
@@ -834,6 +843,34 @@ mod tests {
         assert_eq!(p.push("_ca"), vec![]);
         // …until it turns out to be prose.
         assert_eq!(p.push("t"), vec![ParserEvent::Text("<tool_cat".into())]);
+    }
+
+    #[test]
+    fn unterminated_but_complete_call_at_end_is_honoured() {
+        // Qwen3-4B under Claude Code: `<|im_end|>` right after the JSON body.
+        let text = "<tool_call>\n{\"name\": \"Bash\", \"arguments\": {\"command\": \"ls\", \"run_in_background\": false}}";
+        let ev = squash(run(ToolFormat::Xml, text, 5, false));
+        assert_eq!(
+            ev,
+            vec![ParserEvent::ToolCall {
+                name: "Bash".into(),
+                input: json!({"command": "ls", "run_in_background": false}),
+            }]
+        );
+        // GLM shape too.
+        let ev = squash(run(
+            ToolFormat::Xml,
+            "<tool_call>Bash<arg_key>command</arg_key><arg_value>ls</arg_value>",
+            4,
+            false,
+        ));
+        assert_eq!(
+            ev,
+            vec![ParserEvent::ToolCall {
+                name: "Bash".into(),
+                input: json!({"command": "ls"})
+            }]
+        );
     }
 
     #[test]

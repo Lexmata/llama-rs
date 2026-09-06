@@ -87,6 +87,10 @@ Retrieve documents and generate a response.
 Ingest documents into the knowledge base.
 .SH ENVIRONMENT
 .TP
+.B LLAMA_RS_DUMP_RAW
+When set, print each Messages API request's raw model output to stderr after
+generation, for diagnosing tool-call markup the parser did not recognise.
+.TP
 .B LLAMA_CONFIG
 Path to configuration file (overridden by \fB--config\fR).
 .TP
