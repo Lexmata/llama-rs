@@ -403,6 +403,33 @@ pub struct Tokenizer {
     pub add_space_prefix: bool,
 }
 
+#[cfg(test)]
+impl Tokenizer {
+    /// An empty tokenizer for tests to fill in with `..`.
+    fn empty_for_test() -> Self {
+        Self {
+            token_to_id: HashMap::new(),
+            id_to_token: Vec::new(),
+            scores: Vec::new(),
+            merges: HashMap::new(),
+            special_tokens: SpecialTokens::default(),
+            tokenizer_type: TokenizerType::SentencePiece,
+            vocab_size: 0,
+            token_types: Vec::new(),
+            gpt2_unicode_to_byte: None,
+            gpt2_byte_to_unicode: None,
+            normalizer: None,
+            pre_tokenizer: None,
+            post_processor: None,
+            wordpiece_prefix: "##".to_string(),
+            tiktoken: None,
+            control_token_strings: Vec::new(),
+            has_explicit_bos: false,
+            add_space_prefix: false,
+        }
+    }
+}
+
 impl Tokenizer {
     /// Load tokenizer from GGUF file
     pub fn from_gguf(gguf: &GgufFile) -> TokenizerResult<Self> {
@@ -661,7 +688,11 @@ impl Tokenizer {
     }
 
     /// Encode a plain text segment (no special tokens) using the appropriate algorithm.
-    fn encode_text_segment(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+    /// `space_prefix` is the SentencePiece "dummy prefix". It applies to the
+    /// first text segment only: an added/control token inside the text splits
+    /// the string, but the prefix belongs to the start of the whole prompt,
+    /// not to each fragment (HuggingFace's `prepend_scheme = "first"`).
+    fn encode_text_segment(&self, text: &str, space_prefix: bool) -> TokenizerResult<Vec<u32>> {
         if text.is_empty() {
             return Ok(vec![]);
         }
@@ -693,9 +724,9 @@ impl Tokenizer {
             }
             Ok(tokens)
         } else if !self.merges.is_empty() {
-            self.encode_bpe(text)
+            self.encode_bpe(text, space_prefix)
         } else {
-            self.encode_sentencepiece(text)
+            self.encode_sentencepiece(text, space_prefix)
         }
     }
 
@@ -713,10 +744,13 @@ impl Tokenizer {
         }
 
         let segments = self.split_with_special_tokens(text);
+        let mut first_text = true;
         for segment in segments {
             match segment {
                 TextSegment::Text(t) => {
-                    tokens.extend(self.encode_text_segment(&t)?);
+                    tokens
+                        .extend(self.encode_text_segment(&t, self.add_space_prefix && first_text)?);
+                    first_text = false;
                 }
                 TextSegment::SpecialToken(id) => {
                     tokens.push(id);
@@ -745,11 +779,11 @@ impl Tokenizer {
     }
 
     /// SentencePiece encoding using greedy longest-match algorithm
-    fn encode_sentencepiece(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+    fn encode_sentencepiece(&self, text: &str, space_prefix: bool) -> TokenizerResult<Vec<u32>> {
         let mut result = Vec::new();
 
         // Add space prefix for LLaMA-style tokenizers (when configured)
-        let text_with_prefix = if self.add_space_prefix {
+        let text_with_prefix = if space_prefix {
             format!(" {}", text)
         } else {
             text.to_string()
@@ -823,19 +857,18 @@ impl Tokenizer {
     }
 
     /// BPE encoding algorithm
-    fn encode_bpe(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+    fn encode_bpe(&self, text: &str, space_prefix: bool) -> TokenizerResult<Vec<u32>> {
         if self.gpt2_byte_to_unicode.is_some() {
             return self.encode_bpe_gpt2(text);
         }
 
         let mut result = Vec::new();
 
-        let text_with_prefix =
-            if self.add_space_prefix && !text.starts_with(' ') && !text.is_empty() {
-                format!(" {}", text)
-            } else {
-                text.to_string()
-            };
+        let text_with_prefix = if space_prefix && !text.starts_with(' ') && !text.is_empty() {
+            format!(" {}", text)
+        } else {
+            text.to_string()
+        };
 
         for segment in self.split_into_segments(&text_with_prefix) {
             if segment.is_empty() {
@@ -1732,6 +1765,7 @@ impl Tokenizer {
         let mut eos_token_id: Option<u32> = None;
         let mut pad_token_id: Option<u32> = None;
         let mut unk_token_id: Option<u32> = None;
+        let mut non_special_added: Vec<String> = Vec::new();
 
         if let Some(added_tokens) = root.get("added_tokens").and_then(|v| v.as_array()) {
             for token_obj in added_tokens {
@@ -1752,6 +1786,9 @@ impl Tokenizer {
                     token_to_id.insert(content.to_string(), id);
                     if (id as usize) < id_to_token.len() {
                         id_to_token[id as usize] = content.to_string();
+                    }
+                    if !special && !content.is_empty() {
+                        non_special_added.push(content.to_string());
                     }
 
                     if special {
@@ -1834,6 +1871,18 @@ impl Tokenizer {
             && (unk_id as usize) < token_types.len()
         {
             token_types[unk_id as usize] = TokenType::Control;
+        }
+        // Added tokens that are not "special" (`<think>`, `<tool_call>`, ...)
+        // are still matched whole when encoding, exactly as the GGUF loader
+        // treats token type 4. Without this the two loaders would tokenize the
+        // same vocabulary differently.
+        for content in &non_special_added {
+            if let Some(&id) = token_to_id.get(content.as_str())
+                && (id as usize) < token_types.len()
+                && token_types[id as usize] == TokenType::Normal
+            {
+                token_types[id as usize] = TokenType::UserDefined;
+            }
         }
         for (token, &id) in &token_to_id {
             if token.starts_with("<0x")
@@ -2282,6 +2331,41 @@ impl TokenizerType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SentencePiece dummy prefix belongs to the start of the prompt, not
+    /// to each fragment an added token splits it into. Prepending it per
+    /// segment inserted spaces the model never saw in training.
+    #[test]
+    fn space_prefix_applies_only_to_the_first_text_segment() {
+        let vocab = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "a",
+            "b",
+            "<tool_call>",
+            "\u{2581}a",
+            "\u{2581}b",
+        ];
+        let mut token_types = vec![TokenType::Normal; vocab.len()];
+        token_types[5] = TokenType::UserDefined;
+        let tok = Tokenizer {
+            token_to_id: vocab
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_string(), i as u32))
+                .collect(),
+            id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
+            token_types,
+            control_token_strings: vec![("<tool_call>".to_string(), 5u32)],
+            add_space_prefix: true,
+            vocab_size: vocab.len(),
+            ..Tokenizer::empty_for_test()
+        };
+        // "a" leads the prompt, so it takes the prefix ("\u{2581}a" = id 6);
+        // "b" follows an added token and must not (plain "b" = id 4).
+        assert_eq!(tok.encode("a<tool_call>b", false).unwrap(), vec![6, 5, 4]);
+    }
 
     #[test]
     fn test_tokenizer_type_parsing() {

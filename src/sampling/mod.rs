@@ -243,6 +243,30 @@ impl Sampler {
             *p /= sum;
         }
 
+        // No rank-dependent filter is active, so the candidate set is the
+        // whole vocabulary and its order is irrelevant to a multinomial draw.
+        // Sample straight from `probs` rather than sorting every entry --
+        // an unbounded `top_k` on a 150k vocabulary is an O(V log V) sort on
+        // the per-token hot path, which is what the Anthropic endpoint asks
+        // for when a client sends neither `top_k` nor `top_p`.
+        let ranked_filter = (self.config.top_k > 0 && self.config.top_k < vocab_size)
+            || self.config.min_p > 0.0
+            || self.config.top_p < 1.0;
+        if !ranked_filter {
+            let r: f32 = self.rng.random::<f32>();
+            let mut cumsum = 0.0f32;
+            let mut chosen = vocab_size - 1;
+            for (i, p) in probs.iter().enumerate() {
+                cumsum += *p;
+                if r < cumsum {
+                    chosen = i;
+                    break;
+                }
+            }
+            self.token_counts[chosen] += 1;
+            return chosen as u32;
+        }
+
         // Create sorted indices by probability. When top-k bounds the
         // candidate set, partition the k largest with select_nth_unstable
         // and fully sort only that prefix — downstream min-p/top-p filters

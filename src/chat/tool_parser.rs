@@ -82,6 +82,19 @@ struct Markers {
     section_close: Option<&'static str>,
 }
 
+/// Delimiters that appear *inside* a call payload. They drive no state
+/// transition, but [`ToolCallParser::parse_call`] splits on them, and most are
+/// control tokens that decode to `""` -- so a caller must still be told, via
+/// [`ToolCallParser::is_marker`], to re-inject their text.
+fn payload_markers(format: ToolFormat) -> &'static [&'static str] {
+    match format {
+        ToolFormat::Xml => &["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"],
+        ToolFormat::Kimi => &["<|tool_call_argument_begin|>"],
+        ToolFormat::DeepSeek => &["<｜tool▁sep｜>"],
+        ToolFormat::Generic => &[],
+    }
+}
+
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
@@ -134,6 +147,13 @@ pub struct ToolCallParser {
     /// the start of a JSON object or code fence, so the reply is prose and is
     /// streamed like any other text.
     generic_streaming: bool,
+    /// See [`payload_markers`].
+    payload_markers: &'static [&'static str],
+    /// Byte offset in `buf` already searched for a trigger. Only ever nonzero
+    /// while layout text is being held inside a Kimi/DeepSeek section, where
+    /// the buffer grows without being drained; without it every token would
+    /// rescan the whole held stretch.
+    scan_from: usize,
 }
 
 impl ToolCallParser {
@@ -163,6 +183,7 @@ impl ToolCallParser {
         Self {
             markers,
             format,
+            payload_markers: payload_markers(format),
             schemas,
             stops,
             triggers,
@@ -174,15 +195,17 @@ impl ToolCallParser {
             buf: String::new(),
             in_section: false,
             call_scanned: 0,
+            scan_from: 0,
             generic_all: String::new(),
             generic_streaming: false,
         }
     }
 
-    /// True if `s` is one of the marker strings this parser reacts to. Callers
-    /// use it to re-inject control tokens (which decode to `""`) as text.
+    /// True if `s` is a marker this parser needs to see: a state-machine
+    /// trigger or a delimiter inside a call payload. Callers use it to
+    /// re-inject control tokens, which decode to `""`.
     pub fn is_marker(&self, s: &str) -> bool {
-        self.triggers.iter().any(|t| t == s)
+        self.triggers.iter().any(|t| t == s) || self.payload_markers.contains(&s)
     }
 
     /// True while the model is still inside its reasoning block.
@@ -202,8 +225,17 @@ impl ToolCallParser {
             // whether the reply *is* one is decided by its first character.
             self.generic_all.push_str(text);
             match self.generic_all.trim_start().chars().next() {
-                None => return out,                  // only whitespace so far
-                Some('{') | Some('`') => return out, // JSON object or fence: buffer
+                // Only whitespace, or a JSON object / fence: keep buffering,
+                // but a stop sequence still ends the turn -- the state machine
+                // below never sees this text, so check it here.
+                None | Some('{') | Some('`') => {
+                    if let Some((idx, stop)) = self.earliest_stop(&self.generic_all) {
+                        self.generic_all.truncate(idx);
+                        out.push(ParserEvent::Stop(stop));
+                        self.state = State::Stopped;
+                    }
+                    return out;
+                }
                 Some(_) => {
                     self.generic_streaming = true;
                     self.buf.push_str(&std::mem::take(&mut self.generic_all));
@@ -230,8 +262,9 @@ impl ToolCallParser {
                         break;
                     };
                     let idx = from + rel;
-                    let payload = self.buf[..idx].to_string();
-                    let rest = self.buf[idx + close.len()..].to_string();
+                    let payload: String = self.buf.drain(..idx).collect();
+                    self.buf.drain(..close.len());
+                    self.scan_from = 0;
                     match self.parse_call(&payload) {
                         Some((name, input)) => out.push(ParserEvent::ToolCall { name, input }),
                         None => {
@@ -241,7 +274,6 @@ impl ToolCallParser {
                             out.push(ParserEvent::Text(format!("{open}{payload}{close}")));
                         }
                     }
-                    self.buf = rest;
                     self.state = State::Text;
                     self.call_scanned = 0;
                 }
@@ -251,6 +283,14 @@ impl ToolCallParser {
                         // layout: hold it (dropped at the next marker, or
                         // surfaced by `finish` if the section never closes).
                         if self.in_section && self.state == State::Text {
+                            // Resume the next scan just before the tail so a
+                            // marker split across pushes is still found.
+                            let longest = self.triggers.iter().map(String::len).max().unwrap_or(1);
+                            let mut from = self.buf.len().saturating_sub(longest.saturating_sub(1));
+                            while from > 0 && !self.buf.is_char_boundary(from) {
+                                from -= 1;
+                            }
+                            self.scan_from = from;
                             break;
                         }
                         // No full trigger: emit everything except a suffix that
@@ -258,16 +298,18 @@ impl ToolCallParser {
                         let hold = self.holdback_len();
                         let emit_end = self.buf.len() - hold;
                         if emit_end > 0 {
-                            let text = self.buf[..emit_end].to_string();
-                            self.buf = self.buf[emit_end..].to_string();
+                            // Drain: one allocation for the emitted text, and
+                            // the held-back tail moves in place.
+                            let text: String = self.buf.drain(..emit_end).collect();
+                            self.scan_from = 0;
                             self.emit_text(text, &mut out);
                         }
                         break;
                     };
-                    let before = self.buf[..idx].to_string();
-                    let rest = self.buf[idx + trigger.len()..].to_string();
+                    let before: String = self.buf.drain(..idx).collect();
+                    self.buf.drain(..trigger.len());
+                    self.scan_from = 0;
                     self.emit_text(before, &mut out);
-                    self.buf = rest;
                     self.apply_trigger(&trigger, &mut out);
                 }
             }
@@ -280,6 +322,7 @@ impl ToolCallParser {
         let mut out = Vec::new();
         // An unterminated Kimi/DeepSeek section must not swallow the tail.
         self.in_section = false;
+        self.scan_from = 0;
         if self.format == ToolFormat::Generic && !self.schemas.is_empty() && !self.generic_streaming
         {
             let all = std::mem::take(&mut self.generic_all);
@@ -339,6 +382,7 @@ impl ToolCallParser {
             out.push(ParserEvent::Stop(trigger.to_string()));
             self.state = State::Stopped;
             self.buf.clear();
+            self.scan_from = 0;
             return;
         }
         if trigger == THINK_OPEN {
@@ -383,9 +427,20 @@ impl ToolCallParser {
         })
     }
 
+    /// Earliest caller-supplied stop sequence in `text`, if any.
+    fn earliest_stop(&self, text: &str) -> Option<(usize, String)> {
+        self.stops
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| text.find(s.as_str()).map(|i| (i, s.clone())))
+            .min_by_key(|(i, _)| *i)
+    }
+
     fn earliest_trigger(&self) -> Option<(usize, String)> {
+        let from = self.scan_from.min(self.buf.len());
+        let tail = &self.buf[from..];
         self.active_triggers()
-            .filter_map(|t| self.buf.find(t).map(|i| (i, t.to_string())))
+            .filter_map(|t| tail.find(t).map(|i| (from + i, t.to_string())))
             .min_by_key(|(i, t)| (*i, std::cmp::Reverse(t.len())))
     }
 
@@ -515,11 +570,12 @@ fn qwen_coder_call(p: &str, schemas: &HashMap<String, Value>) -> Option<(String,
         let after_k = &after_p[ke + 1..];
         let ve = after_k.find("</parameter>")?;
         // The template puts the value on its own line; strip exactly that.
-        let raw = after_k[..ve]
-            .strip_prefix('\n')
-            .unwrap_or(&after_k[..ve])
-            .strip_suffix('\n')
-            .unwrap_or(&after_k[..ve]);
+        // The template puts the value on its own line. Strip each newline
+        // independently: chaining `unwrap_or(original)` would undo the first
+        // strip whenever the second one did not match.
+        let mut raw = &after_k[..ve];
+        raw = raw.strip_prefix('\n').unwrap_or(raw);
+        raw = raw.strip_suffix('\n').unwrap_or(raw);
         let declared = props
             .and_then(|m| m.get(key))
             .and_then(|s| s.get("type"))
@@ -558,6 +614,11 @@ fn generic_tool_call(text: &str, schemas: &HashMap<String, Value>) -> Option<(St
     } else {
         let s = t.find('{')?;
         let e = t.rfind('}')?;
+        // A reply whose last `}` precedes its first `{` is prose, not a call.
+        // Slicing it would panic on the reversed range.
+        if e < s {
+            return None;
+        }
         &t[s..=e]
     };
     let (name, input) = json_call(candidate).or_else(|| {
@@ -960,10 +1021,90 @@ mod tests {
     }
 
     #[test]
-    fn is_marker_covers_control_token_strings() {
+    fn is_marker_covers_triggers_and_payload_delimiters() {
         let p = ToolCallParser::new(ToolFormat::Kimi, HashMap::new(), vec![], false);
         assert!(p.is_marker("<|tool_calls_section_begin|>"));
         assert!(p.is_marker("<think>"));
+        // Payload delimiter: not a state transition, but `parse_call` splits
+        // on it, and it decodes to "" as a control token.
+        assert!(p.is_marker("<|tool_call_argument_begin|>"));
         assert!(!p.is_marker("<|im_end|>"));
+
+        let p = ToolCallParser::new(ToolFormat::DeepSeek, HashMap::new(), vec![], false);
+        assert!(p.is_marker("<｜tool▁sep｜>"));
+
+        let p = ToolCallParser::new(ToolFormat::Xml, HashMap::new(), vec![], false);
+        for m in ["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"] {
+            assert!(p.is_marker(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn generic_prose_with_reversed_braces_does_not_panic() {
+        // `rfind('}')` lands before `find('{')`; slicing that range panics.
+        let ev = squash(run(
+            ToolFormat::Generic,
+            "`}` closes what `{` opens.",
+            4,
+            false,
+        ));
+        assert_eq!(
+            ev,
+            vec![ParserEvent::Text("`}` closes what `{` opens.".into())]
+        );
+    }
+
+    #[test]
+    fn generic_buffering_still_honours_stop_sequences() {
+        // The buffered branch returns before the trigger loop, so the stop
+        // check has to live there too.
+        let mut p =
+            ToolCallParser::new(ToolFormat::Generic, schemas(), vec!["<STOP>".into()], false);
+        assert_eq!(p.push("{\"partial\": 1}"), vec![]);
+        assert_eq!(
+            p.push("<STOP>trailing"),
+            vec![ParserEvent::Stop("<STOP>".into())]
+        );
+        assert_eq!(p.push("more"), vec![], "stopped parser ignores later text");
+    }
+
+    #[test]
+    fn qwen_coder_value_with_only_a_leading_newline_is_stripped() {
+        let text = "<tool_call><function=Bash><parameter=command>\nls -la</parameter></function></tool_call>";
+        assert_eq!(
+            squash(run(ToolFormat::Xml, text, 6, false)),
+            vec![ParserEvent::ToolCall {
+                name: "Bash".into(),
+                input: json!({"command": "ls -la"})
+            }]
+        );
+        // ...and one with only a trailing newline, the mirror case.
+        let text = "<tool_call><function=Bash><parameter=command>ls -la\n</parameter></function></tool_call>";
+        assert_eq!(
+            squash(run(ToolFormat::Xml, text, 6, false)),
+            vec![ParserEvent::ToolCall {
+                name: "Bash".into(),
+                input: json!({"command": "ls -la"})
+            }]
+        );
+    }
+
+    #[test]
+    fn long_layout_run_inside_a_section_still_finds_the_next_call() {
+        // The scan offset must not skip a marker that lands after it.
+        let filler = "z".repeat(5_000);
+        let text = format!(
+            "<|tool_calls_section_begin|>{filler}<|tool_call_begin|>functions.Bash:0<|tool_call_argument_begin|>{{\"command\": \"ls\"}}<|tool_call_end|><|tool_calls_section_end|>done"
+        );
+        assert_eq!(
+            squash(run(ToolFormat::Kimi, &text, 17, false)),
+            vec![
+                ParserEvent::ToolCall {
+                    name: "Bash".into(),
+                    input: json!({"command": "ls"})
+                },
+                ParserEvent::Text("done".into()),
+            ]
+        );
     }
 }

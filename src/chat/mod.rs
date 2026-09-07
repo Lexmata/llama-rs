@@ -31,7 +31,7 @@ pub mod legacy;
 pub mod render;
 pub mod tool_parser;
 
-pub use render::{PromptRenderer, RenderError, RenderOptions};
+pub use render::{PromptRenderer, RenderError, RenderOptions, SpecialTokenText};
 pub use tool_parser::{ParserEvent, ToolCallParser, ToolFormat};
 
 use crate::gguf::GgufFile;
@@ -41,18 +41,42 @@ use crate::tokenizer::Tokenizer;
 /// their turn. Control tokens decode to the empty string, so generation has
 /// to stop on the token id, not on the text.
 const END_OF_TURN_MARKERS: &[&str] = &[
-    "<|user|>",
-    "<|observation|>",
+    // ChatML and friends
     "<|im_end|>",
     "<|im_start|>",
     "<|im_user|>",
-    "<|end|>",
+    "<|endoftext|>",
+    // GLM
+    "<|user|>",
+    "<|observation|>",
+    // Llama 3.x
     "<|eot_id|>",
     "<|eom_id|>",
-    "<|end▁of▁sentence|>",
-    "<|endoftext|>",
+    "<|end_of_text|>",
+    // Gemma
+    "<end_of_turn>",
+    // DeepSeek / Kimi. The vertical bars are U+FF5C FULLWIDTH VERTICAL LINE
+    // and the underscores U+2581, exactly as they appear in the vocabulary;
+    // the ASCII lookalikes never match.
+    "<｜end▁of▁sentence｜>",
+    "<｜tool▁calls▁end｜>",
+    // Phi-3 and older
+    "<|end|>",
     "</s>",
 ];
+
+/// Strip one trailing end-of-turn marker (and the whitespace after it) from a
+/// rendered prompt. Used to reopen the final assistant turn for a prefill:
+/// chat templates always close it, so the marker has to come back off.
+pub fn strip_trailing_end_of_turn(prompt: &str) -> &str {
+    let trimmed = prompt.trim_end();
+    for marker in END_OF_TURN_MARKERS {
+        if let Some(rest) = trimmed.strip_suffix(marker) {
+            return rest;
+        }
+    }
+    prompt
+}
 
 /// Every token id that should terminate generation for this model: the GGUF's
 /// `eos`, `eot` and `eom` ids plus any vocabulary entry that spells one of the
@@ -90,7 +114,7 @@ impl ChatSetup {
     /// the legacy hard-coded formats still serve the model.
     pub fn from_gguf(gguf: &GgufFile, tokenizer: &Tokenizer) -> Self {
         let template = gguf.data.get_string("tokenizer.chat_template");
-        let renderer = match PromptRenderer::from_gguf(gguf) {
+        let renderer = match template.map(|src| PromptRenderer::new(src.to_string())) {
             Some(Ok(r)) => Some(std::sync::Arc::new(r)),
             Some(Err(e)) => {
                 tracing::warn!("chat template does not compile, falling back: {e}");
@@ -98,13 +122,20 @@ impl ChatSetup {
             }
             None => None,
         };
+        // Only a template we will actually render can dictate the tool-call
+        // markup to expect. If it did not compile the prompt comes from
+        // `legacy`, which asks for bare JSON -- that is `Generic`.
+        let tool_format = match (&renderer, template) {
+            (Some(_), Some(src)) => ToolFormat::detect(src),
+            _ => ToolFormat::Generic,
+        };
         let add_bos = gguf
             .data
             .get_bool("tokenizer.ggml.add_bos_token")
             .unwrap_or_else(|| gguf.data.get_u32("tokenizer.ggml.bos_token_id").is_some());
         Self {
             renderer,
-            tool_format: ToolFormat::detect(template.unwrap_or("")),
+            tool_format,
             eog_ids: end_of_generation_ids(gguf, tokenizer),
             add_bos,
         }

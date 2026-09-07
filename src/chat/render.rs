@@ -3,8 +3,6 @@
 use minijinja::value::Kwargs;
 use minijinja::{Environment, ErrorKind, Value, context};
 
-use crate::gguf::GgufFile;
-
 /// Template compile or render failure.
 #[derive(Debug, thiserror::Error)]
 #[error("chat template error: {0}")]
@@ -25,6 +23,37 @@ impl From<minijinja::Error> for RenderError {
     }
 }
 
+/// The model's own special-token strings, which templates interpolate as
+/// `bos_token` / `eos_token` / `pad_token` / `unk_token`. Leaving them
+/// undefined makes a template either drop its turn separators silently or
+/// fail outright on `bos_token + "..."`.
+#[derive(Debug, Clone, Default)]
+pub struct SpecialTokenText {
+    pub bos: Option<String>,
+    pub eos: Option<String>,
+    pub pad: Option<String>,
+    pub unk: Option<String>,
+}
+
+impl SpecialTokenText {
+    /// Read the token strings out of a loaded tokenizer.
+    pub fn from_tokenizer(tokenizer: &crate::tokenizer::Tokenizer) -> Self {
+        let text = |id: u32| {
+            tokenizer
+                .get_token(id)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        let st = &tokenizer.special_tokens;
+        Self {
+            bos: text(st.bos_token_id),
+            eos: text(st.eos_token_id),
+            pad: st.pad_token_id.and_then(text),
+            unk: st.unk_token_id.and_then(text),
+        }
+    }
+}
+
 /// Per-request knobs that chat templates read as top-level variables.
 #[derive(Debug, Clone, Default)]
 pub struct RenderOptions {
@@ -34,6 +63,12 @@ pub struct RenderOptions {
     pub enable_thinking: Option<bool>,
     /// `reasoning_effort` for templates that accept one (GLM-5.x).
     pub reasoning_effort: Option<String>,
+    /// Token strings the template may interpolate.
+    pub special_tokens: SpecialTokenText,
+    /// The conversation ends with an assistant turn the model should continue
+    /// (an Anthropic prefill). Templates always close the final turn, so the
+    /// end-of-turn marker is stripped back off after rendering.
+    pub continue_final_message: bool,
 }
 
 /// A compiled chat template ready to render conversations.
@@ -46,13 +81,6 @@ pub struct PromptRenderer {
 }
 
 impl PromptRenderer {
-    /// Compile the GGUF's `tokenizer.chat_template`, if it has one.
-    pub fn from_gguf(gguf: &GgufFile) -> Option<Result<Self, RenderError>> {
-        gguf.data
-            .get_string("tokenizer.chat_template")
-            .map(|src| Self::new(src.to_string()))
-    }
-
     /// Compile a template from source.
     pub fn new(source: String) -> Result<Self, RenderError> {
         let mut env = Environment::new();
@@ -91,7 +119,7 @@ impl PromptRenderer {
                 Ok(out)
             },
         );
-        let supports_tools = source.contains("tools");
+        let supports_tools = references_tools(&source);
         env.add_template_owned("chat", source)?;
         Ok(Self {
             env,
@@ -121,10 +149,19 @@ impl PromptRenderer {
         } else {
             Value::from_serialize(tools)
         };
+        let st = &opts.special_tokens;
         let mut ctx = context! {
             messages => messages,
             tools => tools,
             add_generation_prompt => opts.add_generation_prompt,
+            // Templates interpolate these directly (`{{ bos_token }}`) and
+            // concatenate them (`bos_token + '[INST] '`), which errors on an
+            // undefined value, so always bind them -- as "" when the model has
+            // no such token, which renders the same as omitting it.
+            bos_token => st.bos.clone().unwrap_or_default(),
+            eos_token => st.eos.clone().unwrap_or_default(),
+            pad_token => st.pad.clone().unwrap_or_default(),
+            unk_token => st.unk.clone().unwrap_or_default(),
         };
         if let Some(t) = opts.enable_thinking {
             ctx = context! { enable_thinking => t, ..ctx };
@@ -132,7 +169,11 @@ impl PromptRenderer {
         if let Some(ref e) = opts.reasoning_effort {
             ctx = context! { reasoning_effort => e.as_str(), ..ctx };
         }
-        Ok(tmpl.render(ctx)?)
+        let rendered = tmpl.render(ctx)?;
+        if opts.continue_final_message {
+            return Ok(crate::chat::strip_trailing_end_of_turn(&rendered).to_string());
+        }
+        Ok(rendered)
     }
 }
 
@@ -151,52 +192,77 @@ fn py_json(
             out.extend(std::iter::repeat_n(' ', n * lvl));
         }
     };
+    // One container writer for both arms: the only difference is the
+    // brackets and whether each item is preceded by a `"key": `.
+    let container = |open: char,
+                     close: char,
+                     len: usize,
+                     out: &mut String,
+                     write_item: &mut dyn FnMut(usize, &mut String)| {
+        if len == 0 {
+            out.push(open);
+            out.push(close);
+            return;
+        }
+        out.push(open);
+        for i in 0..len {
+            if i > 0 {
+                out.push(',');
+                if indent.is_none() {
+                    out.push(' ');
+                }
+            }
+            newline(out, level + 1);
+            write_item(i, out);
+        }
+        newline(out, level);
+        out.push(close);
+    };
     match v {
         J::Null => out.push_str("null"),
         J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         J::Number(n) => out.push_str(&n.to_string()),
         J::String(s) => py_str(s, ensure_ascii, out),
-        J::Array(a) => {
-            if a.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                    if indent.is_none() {
-                        out.push(' ');
-                    }
-                }
-                newline(out, level + 1);
-                py_json(x, ensure_ascii, indent, level + 1, out);
-            }
-            newline(out, level);
-            out.push(']');
-        }
-        J::Object(m) => {
-            if m.is_empty() {
-                out.push_str("{}");
-                return;
-            }
-            out.push('{');
-            for (i, (k, x)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                    if indent.is_none() {
-                        out.push(' ');
-                    }
-                }
-                newline(out, level + 1);
-                py_str(k, ensure_ascii, out);
-                out.push_str(": ");
-                py_json(x, ensure_ascii, indent, level + 1, out);
-            }
-            newline(out, level);
-            out.push('}');
-        }
+        J::Array(a) => container('[', ']', a.len(), out, &mut |i, out| {
+            py_json(&a[i], ensure_ascii, indent, level + 1, out);
+        }),
+        J::Object(m) => container('{', '}', m.len(), out, &mut |i, out| {
+            let (k, x) = m.iter().nth(i).expect("index within map length");
+            py_str(k, ensure_ascii, out);
+            out.push_str(": ");
+            py_json(x, ensure_ascii, indent, level + 1, out);
+        }),
     }
+}
+
+/// Whether a template actually reads a `tools` variable, as opposed to merely
+/// mentioning the word in prose or a comment. Jinja only ever reads it inside
+/// `{{ ... }}` or `{% ... %}`, so scan those regions for `tools` used as an
+/// identifier.
+fn references_tools(source: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut rest = source;
+    while let Some(open) = rest.find("{{").or_else(|| rest.find("{%")) {
+        let after = &rest[open + 2..];
+        let end = after
+            .find("}}")
+            .or_else(|| after.find("%}"))
+            .unwrap_or(after.len());
+        let code = &after[..end];
+        // Skip `{# comment #}` regions: they open with `{#`, not `{{`/`{%`.
+        let mut from = 0;
+        while let Some(hit) = code[from..].find("tools") {
+            let at = from + hit;
+            let before_ok = code[..at].chars().next_back().is_none_or(|c| !is_ident(c));
+            let after_ok = code[at + 5..].chars().next().is_none_or(|c| !is_ident(c));
+            if before_ok && after_ok {
+                return true;
+            }
+            from = at + 5;
+        }
+        rest = &after[end.min(after.len())..];
+    }
+    false
 }
 
 fn py_str(s: &str, ensure_ascii: bool, out: &mut String) {
@@ -322,11 +388,12 @@ mod tests {
         let v = json!({"b": [1, 2, {"c": "é\n"}], "a": true, "n": null});
         let mut s = String::new();
         py_json(&v, true, None, 0, &mut s);
-        // Insertion order is preserved (serde_json `preserve_order`), as in
-        // Python, so tool schemas render in the order the client sent them.
+        // serde_json's Map is a BTreeMap, so keys come out sorted. Python's
+        // json.dumps preserves insertion order; the difference is cosmetic in
+        // a prompt and not worth `preserve_order`'s crate-wide blast radius.
         assert_eq!(
             s,
-            r#"{"b": [1, 2, {"c": "\u00e9\n"}], "a": true, "n": null}"#
+            r#"{"a": true, "b": [1, 2, {"c": "\u00e9\n"}], "n": null}"#
         );
         let mut s = String::new();
         py_json(&v, false, None, 0, &mut s);
@@ -437,6 +504,82 @@ mod tests {
         assert!(glm().supports_tools());
         let inst = PromptRenderer::new("[INST] {{ messages[0].content }} [/INST]".into()).unwrap();
         assert!(!inst.supports_tools());
+    }
+
+    #[test]
+    fn supports_tools_ignores_the_word_outside_jinja_code() {
+        // Prose in a hard-coded system prompt is not a `tools` variable.
+        let prose = PromptRenderer::new(
+            "{% for m in messages %}You have access to tools. {{ m.content }}{% endfor %}".into(),
+        )
+        .unwrap();
+        assert!(!prose.supports_tools());
+        // Neither is a longer identifier that merely contains it.
+        let other = PromptRenderer::new("{{ tools_in_user_message }}".into()).unwrap();
+        assert!(!other.supports_tools());
+        // A real read, in either delimiter, counts.
+        assert!(
+            PromptRenderer::new("{% if tools %}x{% endif %}".into())
+                .unwrap()
+                .supports_tools()
+        );
+        assert!(
+            PromptRenderer::new("{{ tools[0].name }}".into())
+                .unwrap()
+                .supports_tools()
+        );
+    }
+
+    #[test]
+    fn special_tokens_are_bound_for_templates_that_interpolate_them() {
+        // `bos_token + "..."` errors outright on an undefined value, which is
+        // how Llama-2 and Mistral templates open every prompt.
+        let r = PromptRenderer::new(
+            "{{ bos_token + '[INST] ' }}{{ messages[0].content }}{{ eos_token }}".into(),
+        )
+        .unwrap();
+        let opts = RenderOptions {
+            special_tokens: SpecialTokenText {
+                bos: Some("<s>".into()),
+                eos: Some("</s>".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = r
+            .render(&[json!({"role": "user", "content": "hi"})], &[], &opts)
+            .unwrap();
+        assert_eq!(out, "<s>[INST] hi</s>");
+        // A model with no such token renders the empty string, not an error.
+        let out = r
+            .render(
+                &[json!({"role": "user", "content": "hi"})],
+                &[],
+                &RenderOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(out, "[INST] hi");
+    }
+
+    #[test]
+    fn continue_final_message_reopens_the_last_turn() {
+        let opts = RenderOptions {
+            add_generation_prompt: false,
+            continue_final_message: true,
+            enable_thinking: Some(false),
+            ..Default::default()
+        };
+        let out = glm()
+            .render(
+                &[
+                    json!({"role": "user", "content": "2+2?"}),
+                    json!({"role": "assistant", "content": "The answer is"}),
+                ],
+                &[],
+                &opts,
+            )
+            .unwrap();
+        assert!(out.ends_with("The answer is"), "{out}");
     }
 
     #[test]

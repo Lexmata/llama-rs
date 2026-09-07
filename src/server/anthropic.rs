@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::chat::{
-    ParserEvent, PromptRenderer, RenderError, RenderOptions, ToolCallParser, legacy,
+    ParserEvent, PromptRenderer, RenderError, RenderOptions, SpecialTokenText, ToolCallParser,
+    legacy,
 };
 use crate::engine::ChatTemplate;
 use crate::sampling::{Sampler, SamplerConfig};
@@ -175,6 +176,7 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
                 TextOrBlocks::Blocks(blocks) => {
                     // Emit in the client's order: text runs and tool results
                     // interleave exactly as sent.
+                    let before_len = messages.len();
                     let mut text = String::new();
                     for (bi, b) in blocks.iter().enumerate() {
                         match b.get("type").and_then(Value::as_str) {
@@ -209,7 +211,11 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
                             }
                         }
                     }
-                    if !text.is_empty() {
+                    // An empty block list still means "the user spoke": drop
+                    // the turn and the transcript reads as two assistant turns
+                    // in a row, which no template renders sensibly.
+                    let pushed_any = messages.len() > before_len;
+                    if !text.is_empty() || !pushed_any {
                         messages.push(json!({"role": "user", "content": text}));
                     }
                 }
@@ -331,7 +337,13 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
 // Prompt construction
 // =============================================================================
 
-fn render_options(req: &MessagesRequest) -> RenderOptions {
+/// True when the conversation ends on an assistant turn the model is meant to
+/// continue (Anthropic's prefill contract).
+fn is_prefill(req: &MessagesRequest) -> bool {
+    req.messages.last().is_some_and(|m| m.role == "assistant")
+}
+
+fn render_options(req: &MessagesRequest, special: SpecialTokenText) -> RenderOptions {
     // Anthropic semantics: no `thinking` field means no thinking. Templates
     // that gate `<think>` on `enable_thinking` default it to on, so pass the
     // flag explicitly either way.
@@ -348,10 +360,15 @@ fn render_options(req: &MessagesRequest) -> RenderOptions {
         .and_then(|c| c.get("effort"))
         .and_then(Value::as_str)
         .map(String::from);
+    let prefill = is_prefill(req);
     RenderOptions {
-        add_generation_prompt: true,
+        // A prefill continues the final assistant turn instead of opening a
+        // new one.
+        add_generation_prompt: !prefill,
+        continue_final_message: prefill,
         enable_thinking: Some(enable_thinking),
         reasoning_effort,
+        special_tokens: special,
     }
 }
 
@@ -366,6 +383,7 @@ struct Snapshot {
     tool_format: crate::chat::ToolFormat,
     eog_ids: Vec<u32>,
     add_bos: bool,
+    special_tokens: SpecialTokenText,
     model_name: String,
     vocab_size: usize,
     max_seq_len: usize,
@@ -377,10 +395,12 @@ impl Snapshot {
             let c = state.config.read().await;
             (c.vocab_size, c.max_seq_len)
         };
+        let tokenizer = state.tokenizer.read().await.clone();
         Self {
+            special_tokens: SpecialTokenText::from_tokenizer(&tokenizer),
+            tokenizer,
             model: state.model.read().await.clone(),
             backend: state.backend.read().await.clone(),
-            tokenizer: state.tokenizer.read().await.clone(),
             renderer: state.renderer.read().await.clone(),
             template: state.chat_template.read().await.clone(),
             tool_format: *state.tool_format.read().await,
@@ -457,7 +477,7 @@ async fn prompt_tokens(
     let template = snap.template.clone();
     let tokenizer = snap.tokenizer.clone();
     let add_bos = snap.add_bos;
-    let opts = render_options(req);
+    let opts = render_options(req, snap.special_tokens.clone());
     let joined = tokio::task::spawn_blocking(move || {
         let (prompt, initial_thinking, stops) =
             render_prompt(renderer.as_deref(), &template, prepared, &opts)
@@ -590,11 +610,23 @@ pub async fn messages(
     // repetition penalty. The engine's defaults (`repeat_penalty: 1.1`,
     // `top_k: 40`) are tuned for chat and wreck a coding agent's exact,
     // repetitive output (indentation, identifiers, JSON tool arguments).
+    // Out-of-range values are rejected rather than clamped: silently sampling
+    // from a mangled distribution looks like a bad model, not a bad request.
+    let temperature = req.temperature.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&temperature) {
+        return invalid(format!(
+            "temperature: {temperature} is out of range; must be between 0 and 1"
+        ));
+    }
+    let top_p = req.top_p.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&top_p) {
+        return invalid(format!(
+            "top_p: {top_p} is out of range; must be between 0 and 1"
+        ));
+    }
     let sampler_config = SamplerConfig {
-        // Non-positive temperature is greedy in the sampler; clamp so a
-        // negative value from a client cannot reach the division.
-        temperature: req.temperature.unwrap_or(1.0).max(0.0),
-        top_p: req.top_p.unwrap_or(1.0),
+        temperature,
+        top_p,
         top_k: req.top_k.unwrap_or(0),
         repeat_penalty: 1.0,
         ..Default::default()
@@ -676,7 +708,6 @@ async fn collect_worker(
     loop {
         match rx.recv().await {
             Some(WorkerMsg::Event(e)) => events.push(e),
-            Some(WorkerMsg::Tick) => {}
             Some(WorkerMsg::Done(f)) => return Ok((events, f)),
             Some(WorkerMsg::Error(e)) => return Err(e),
             None => return Err("generation ended unexpectedly".to_string()),
@@ -705,16 +736,40 @@ struct Finish {
 
 enum WorkerMsg {
     Event(ParserEvent),
-    /// Liveness probe sent while the parser is buffering (inside a tool call,
-    /// or a Generic reply that may be a bare JSON call). Carries no data; its
-    /// only job is to let the worker notice a departed client and stop.
-    Tick,
     Done(Finish),
     Error(String),
 }
 
-/// How often, in generated tokens, to probe the channel when the parser is
-/// yielding nothing.
+/// A client that keeps its connection open but stops reading fills the
+/// channel and would park this blocking thread -- holding an inference slot --
+/// for as long as the socket lives. Give up on a send that stalls this long.
+const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `blocking_send` with [`SEND_STALL_TIMEOUT`]. Returns false when the client
+/// is gone or has stopped consuming, which is the worker's cue to stop.
+fn send_bounded(tx: &mpsc::Sender<WorkerMsg>, msg: WorkerMsg) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+    let deadline = std::time::Instant::now() + SEND_STALL_TIMEOUT;
+    let mut msg = msg;
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(TrySendError::Closed(_)) => return false,
+            Err(TrySendError::Full(returned)) => {
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!("client stopped reading; abandoning generation");
+                    return false;
+                }
+                msg = returned;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// How often, in generated tokens, to check for a departed client while the
+/// parser is buffering (inside a tool call, or a Generic reply that may turn
+/// out to be a bare JSON call) and therefore sending nothing.
 const LIVENESS_EVERY: usize = 8;
 
 /// Decoded text for one token. Control tokens decode to `""`; when one spells
@@ -754,7 +809,7 @@ impl Worker {
         if all_tokens.len() > 1 {
             let n = (all_tokens.len() - 1).min(self.max_seq_len);
             if let Err(e) = self.model.forward(&all_tokens[..n], &mut ctx) {
-                let _ = tx.blocking_send(WorkerMsg::Error(format!("prefill failed: {e}")));
+                send_bounded(&tx, WorkerMsg::Error(format!("prefill failed: {e}")));
                 return;
             }
         }
@@ -776,7 +831,7 @@ impl Worker {
             let logits = match self.model.forward(&[last], &mut ctx) {
                 Ok(l) => l,
                 Err(e) => {
-                    let _ = tx.blocking_send(WorkerMsg::Error(format!("forward pass failed: {e}")));
+                    send_bounded(&tx, WorkerMsg::Error(format!("forward pass failed: {e}")));
                     return;
                 }
             };
@@ -801,7 +856,7 @@ impl Worker {
                 since_send += 1;
                 if since_send >= LIVENESS_EVERY {
                     since_send = 0;
-                    if tx.blocking_send(WorkerMsg::Tick).is_err() {
+                    if tx.is_closed() {
                         return; // client went away while we were buffering
                     }
                 }
@@ -819,7 +874,7 @@ impl Worker {
                         stop_reason = "end_turn";
                     }
                 }
-                if !is_stop && tx.blocking_send(WorkerMsg::Event(ev)).is_err() {
+                if !is_stop && !send_bounded(&tx, WorkerMsg::Event(ev)) {
                     return; // client went away
                 }
                 if is_stop {
@@ -829,18 +884,21 @@ impl Worker {
         }
 
         for ev in self.parser.finish() {
-            if tx.blocking_send(WorkerMsg::Event(ev)).is_err() {
+            if !send_bounded(&tx, WorkerMsg::Event(ev)) {
                 return;
             }
         }
         if dump_raw {
             eprintln!("[anthropic raw] stop={stop_reason} tokens={output_tokens} output={raw:?}");
         }
-        let _ = tx.blocking_send(WorkerMsg::Done(Finish {
-            stop_reason,
-            stop_sequence,
-            output_tokens,
-        }));
+        send_bounded(
+            &tx,
+            WorkerMsg::Done(Finish {
+                stop_reason,
+                stop_sequence,
+                output_tokens,
+            }),
+        );
     }
 }
 
@@ -883,9 +941,16 @@ fn collect_blocks(events: Vec<ParserEvent>, msg_id: &str) -> Vec<Value> {
                     open = Some(OpenKind::Thinking);
                 }
             }
-            ParserEvent::ThinkingStart | ParserEvent::ThinkingEnd | ParserEvent::Stop(_) => {
-                open = None;
+            // Mirror the streaming emitter: an empty `<think></think>` pair
+            // must not split the surrounding text into two blocks, so only a
+            // real thinking block closes.
+            ParserEvent::ThinkingStart => {}
+            ParserEvent::ThinkingEnd => {
+                if open == Some(OpenKind::Thinking) {
+                    open = None;
+                }
             }
+            ParserEvent::Stop(_) => {}
             ParserEvent::ToolCall { name, input } => {
                 blocks.push(json!({
                     "type": "tool_use",
@@ -1098,6 +1163,9 @@ impl SseEmitter {
 
     fn error(&mut self, message: String, out: &mut VecDeque<Frame>) {
         self.start(out);
+        // Never leave a `content_block_start` without its `content_block_stop`:
+        // a client tracking open indices would hang on it.
+        self.close_open(out);
         out.push_back((
             "error",
             json!({"type": "error", "error": {"type": "api_error", "message": message}}),
@@ -1160,7 +1228,6 @@ fn apply_worker_msg(
             emitter.on_event(ev, queue);
             false
         }
-        Some(WorkerMsg::Tick) => false,
         Some(WorkerMsg::Done(f)) => {
             emitter.finish(f, queue);
             true
@@ -1347,7 +1414,7 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hi"}]}),
         ))
         .unwrap();
-        let opts = render_options(&req(json!({"messages": []})));
+        let opts = render_options(&req(json!({"messages": []})), SpecialTokenText::default());
         let (prompt, thinking, stops) =
             render_prompt(None, &ChatTemplate::None, prepared, &opts).unwrap();
         assert!(prompt.ends_with("Assistant:"), "{prompt}");
@@ -1366,7 +1433,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         })))
         .unwrap();
-        let opts = render_options(&req(json!({"messages": []})));
+        let opts = render_options(&req(json!({"messages": []})), SpecialTokenText::default());
         let (prompt, _, stops) =
             render_prompt(Some(&plain), &ChatTemplate::None, prepared, &opts).unwrap();
         assert!(
@@ -1378,20 +1445,97 @@ mod tests {
     }
 
     #[test]
-    fn tool_schema_keys_keep_client_order() {
-        let p = prepare(&req(json!({
-            "tools": [{"name": "Bash", "description": "d", "input_schema": {"type": "object", "properties": {"zeta": {"type": "string"}, "alpha": {"type": "integer"}}}}],
-            "messages": [{"role": "user", "content": "hi"}]
-        })))
+    fn trailing_assistant_turn_is_treated_as_a_prefill() {
+        let r = req(json!({"messages": [
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "The answer is"}
+        ]}));
+        assert!(is_prefill(&r));
+        let o = render_options(&r, SpecialTokenText::default());
+        assert!(
+            !o.add_generation_prompt,
+            "a prefill must not open a new turn"
+        );
+        assert!(o.continue_final_message);
+
+        let r = req(json!({"messages": [{"role": "user", "content": "hi"}]}));
+        assert!(!is_prefill(&r));
+        assert!(render_options(&r, SpecialTokenText::default()).add_generation_prompt);
+    }
+
+    #[test]
+    fn empty_user_content_still_produces_a_turn() {
+        // Dropping it would leave two assistant turns back to back, which no
+        // template renders sensibly.
+        let p = prepare(&req(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": []}
+        ]})))
         .unwrap();
-        let keys: Vec<&String> = p.tools[0]["function"]["parameters"]["properties"]
-            .as_object()
-            .unwrap()
-            .keys()
+        let roles: Vec<&str> = p
+            .messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
             .collect();
-        assert_eq!(keys, ["zeta", "alpha"]);
-        let fkeys: Vec<&String> = p.tools[0]["function"].as_object().unwrap().keys().collect();
-        assert_eq!(fkeys, ["name", "description", "parameters"]);
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert_eq!(p.messages[2]["content"], "");
+        // A block list that is only a tool_result does not gain an empty user
+        // turn on top of it.
+        let p = prepare(&req(json!({"messages": [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "r"}]}
+        ]})))
+        .unwrap();
+        assert_eq!(p.messages.len(), 1);
+        assert_eq!(p.messages[0]["role"], "tool");
+    }
+
+    #[test]
+    fn collect_blocks_matches_streaming_on_an_empty_thinking_pair() {
+        // `<think></think>` mid-text must not split the text into two blocks.
+        let events = vec![
+            ParserEvent::Text("Let me think".into()),
+            ParserEvent::ThinkingStart,
+            ParserEvent::ThinkingEnd,
+            ParserEvent::Text(" the answer is 4".into()),
+        ];
+        let blocks = collect_blocks(events.clone(), "msg_1");
+        assert_eq!(
+            blocks,
+            vec![json!({"type": "text", "text": "Let me think the answer is 4"})]
+        );
+
+        // ...and the streaming emitter agrees.
+        let mut em = SseEmitter::new("msg_1".into(), "m".into(), 1);
+        let mut q = VecDeque::new();
+        for ev in events {
+            em.on_event(ev, &mut q);
+        }
+        let starts = q
+            .iter()
+            .filter(|(n, _)| *n == "content_block_start")
+            .count();
+        assert_eq!(starts, 1, "one text block, as in the non-streaming path");
+    }
+
+    #[test]
+    fn sse_error_closes_an_open_block_first() {
+        let mut em = SseEmitter::new("msg_1".into(), "m".into(), 1);
+        let mut q = VecDeque::new();
+        em.on_event(ParserEvent::Text("partial".into()), &mut q);
+        em.error("boom".into(), &mut q);
+        let n = names(&q);
+        assert_eq!(
+            n,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "error"
+            ],
+            "an error must not leave a content block open"
+        );
     }
 
     #[test]
@@ -1417,19 +1561,23 @@ mod tests {
 
     #[test]
     fn render_options_follow_thinking_and_effort() {
-        let o = render_options(&req(
-            json!({"messages": [], "thinking": {"type": "disabled"}, "output_config": {"effort": "low"}}),
-        ));
+        let o = render_options(
+            &req(
+                json!({"messages": [], "thinking": {"type": "disabled"}, "output_config": {"effort": "low"}}),
+            ),
+            SpecialTokenText::default(),
+        );
         assert_eq!(o.enable_thinking, Some(false));
         assert_eq!(o.reasoning_effort.as_deref(), Some("low"));
-        let o = render_options(&req(
-            json!({"messages": [], "thinking": {"type": "adaptive"}}),
-        ));
+        let o = render_options(
+            &req(json!({"messages": [], "thinking": {"type": "adaptive"}})),
+            SpecialTokenText::default(),
+        );
         assert_eq!(o.enable_thinking, Some(true));
         assert!(o.reasoning_effort.is_none());
         // Anthropic semantics: no `thinking` field means thinking off, even
         // for templates whose own default is on.
-        let o = render_options(&req(json!({"messages": []})));
+        let o = render_options(&req(json!({"messages": []})), SpecialTokenText::default());
         assert_eq!(o.enable_thinking, Some(false));
     }
 
@@ -1594,7 +1742,6 @@ mod tests {
             &mut em,
             &mut q
         ));
-        assert!(!apply_worker_msg(Some(WorkerMsg::Tick), &mut em, &mut q));
         assert!(apply_worker_msg(
             Some(WorkerMsg::Error("forward pass failed: boom".into())),
             &mut em,
@@ -1920,6 +2067,21 @@ mod handler_tests {
             );
         }
         assert!(body["usage"]["input_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn out_of_range_sampling_parameters_are_400() {
+        for body in [
+            json!({"max_tokens": 4, "temperature": 1e40, "messages": [{"role": "user", "content": "A"}]}),
+            json!({"max_tokens": 4, "temperature": -1, "messages": [{"role": "user", "content": "A"}]}),
+            json!({"max_tokens": 4, "top_p": 2.5, "messages": [{"role": "user", "content": "A"}]}),
+        ] {
+            let (app, _dir) = app();
+            let resp = app.oneshot(post_json("/v1/messages", body)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let v: Value = serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(v["error"]["type"], "invalid_request_error");
+        }
     }
 
     #[tokio::test]

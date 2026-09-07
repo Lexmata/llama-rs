@@ -1,6 +1,7 @@
 //! HTTP request handlers
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -9,7 +10,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream::{self, Stream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
 
 #[cfg(feature = "rag")]
 use axum::extract::Path;
@@ -58,8 +59,12 @@ pub struct AppState {
 pub struct RequestQueue {
     pub max_queue_depth: usize,
     pub max_concurrent: usize,
-    active: Mutex<usize>,
-    queue_depth: Mutex<usize>,
+    // Atomics, not mutexes: these are decremented from `Drop`, which cannot
+    // await. A `try_lock` there silently skipped the decrement whenever the
+    // lock was contended, permanently leaking a queue slot until the process
+    // was restarted.
+    active: AtomicUsize,
+    queue_depth: AtomicUsize,
 }
 
 impl RequestQueue {
@@ -67,64 +72,74 @@ impl RequestQueue {
         Self {
             max_queue_depth,
             max_concurrent,
-            active: Mutex::new(0),
-            queue_depth: Mutex::new(0),
+            active: AtomicUsize::new(0),
+            queue_depth: AtomicUsize::new(0),
         }
     }
 
-    /// Try to enqueue a request. Returns Err if queue is full.
-    pub async fn try_enqueue(&self) -> Result<QueueGuard<'_>, ()> {
-        let mut depth = self.queue_depth.lock().await;
-        if *depth >= self.max_queue_depth {
-            return Err(());
+    /// Reserve a queue slot, or `Err` when the queue is already full.
+    /// Compare-and-swap rather than a lock: `Drop` releases the slot and
+    /// cannot await, so the two sides have to agree without one.
+    pub fn try_enqueue(&self) -> Result<(), ()> {
+        let mut depth = self.queue_depth.load(Ordering::Acquire);
+        loop {
+            if depth >= self.max_queue_depth {
+                return Err(());
+            }
+            match self.queue_depth.compare_exchange_weak(
+                depth,
+                depth + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(observed) => depth = observed,
+            }
         }
-        *depth += 1;
-        Ok(QueueGuard {
-            queue_depth: &self.queue_depth,
-            active: &self.active,
-            promoted: false,
-        })
     }
 
-    pub async fn active_count(&self) -> usize {
-        *self.active.lock().await
+    fn release_queued(&self) {
+        let _ = self
+            .queue_depth
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
     }
 
-    pub async fn queued_count(&self) -> usize {
-        *self.queue_depth.lock().await
+    fn promote_to_active(&self) {
+        self.active.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn release_active(&self) {
+        let _ = self
+            .active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.queue_depth.load(Ordering::Acquire)
     }
 }
 
 pub struct QueueGuard<'a> {
-    queue_depth: &'a Mutex<usize>,
-    active: &'a Mutex<usize>,
+    queue: &'a RequestQueue,
     promoted: bool,
 }
 
-impl<'a> QueueGuard<'a> {
-    pub async fn promote(&mut self) {
-        let mut active = self.active.lock().await;
-        *active += 1;
+impl QueueGuard<'_> {
+    pub fn promote(&mut self) {
+        self.queue.promote_to_active();
         self.promoted = true;
     }
 }
 
-impl<'a> Drop for QueueGuard<'a> {
+impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
-        let queue_depth = self.queue_depth;
-        let active = self.active;
-        let promoted = self.promoted;
-        // We need to use try_lock since Drop can't be async
-        if let Ok(mut depth) = queue_depth.try_lock()
-            && *depth > 0
-        {
-            *depth -= 1;
-        }
-        if promoted
-            && let Ok(mut act) = active.try_lock()
-            && *act > 0
-        {
-            *act -= 1;
+        self.queue.release_queued();
+        if self.promoted {
+            self.queue.release_active();
         }
     }
 }
@@ -146,13 +161,17 @@ fn now_secs() -> u64 {
 async fn acquire_inference_slot(
     state: &AppState,
 ) -> Result<(tokio::sync::OwnedSemaphorePermit, QueueGuard<'_>), Response> {
-    let mut guard = state.request_queue.try_enqueue().await.map_err(|_| {
+    state.request_queue.try_enqueue().map_err(|_| {
         let error = ErrorResponse::new(
             "Server overloaded: request queue is full",
             "rate_limit_exceeded",
         );
         (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
     })?;
+    let mut guard = QueueGuard {
+        queue: &state.request_queue,
+        promoted: false,
+    };
 
     // Wait for a semaphore permit (FIFO by tokio Semaphore fairness)
     let permit = state
@@ -165,7 +184,7 @@ async fn acquire_inference_slot(
             (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response()
         })?;
 
-    guard.promote().await;
+    guard.promote();
     Ok((permit, guard))
 }
 
@@ -180,17 +199,8 @@ pub struct OwnedQueueGuard {
 
 impl Drop for OwnedQueueGuard {
     fn drop(&mut self) {
-        // Drop can't be async; use try_lock, matching QueueGuard::drop.
-        if let Ok(mut depth) = self.state.request_queue.queue_depth.try_lock()
-            && *depth > 0
-        {
-            *depth -= 1;
-        }
-        if let Ok(mut act) = self.state.request_queue.active.try_lock()
-            && *act > 0
-        {
-            *act -= 1;
-        }
+        self.state.request_queue.release_queued();
+        self.state.request_queue.release_active();
     }
 }
 
@@ -208,16 +218,12 @@ pub(super) async fn acquire_inference_slot_owned(
     state: Arc<AppState>,
 ) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), Response> {
     // Enqueue (bounded by max_queue_depth).
-    {
-        let mut depth = state.request_queue.queue_depth.lock().await;
-        if *depth >= state.request_queue.max_queue_depth {
-            let error = ErrorResponse::new(
-                "Server overloaded: request queue is full",
-                "rate_limit_exceeded",
-            );
-            return Err((StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response());
-        }
-        *depth += 1;
+    if state.request_queue.try_enqueue().is_err() {
+        let error = ErrorResponse::new(
+            "Server overloaded: request queue is full",
+            "rate_limit_exceeded",
+        );
+        return Err((StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response());
     }
 
     // Wait for a semaphore permit (FIFO by tokio Semaphore fairness).
@@ -225,22 +231,13 @@ pub(super) async fn acquire_inference_slot_owned(
         Ok(p) => p,
         Err(_) => {
             // Undo the queue-depth increment we just made.
-            if let Ok(mut depth) = state.request_queue.queue_depth.try_lock()
-                && *depth > 0
-            {
-                *depth -= 1;
-            }
+            state.request_queue.release_queued();
             let error = ErrorResponse::new("Server shutting down", "server_error");
             return Err((StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response());
         }
     };
 
-    // Promote to active.
-    {
-        let mut active = state.request_queue.active.lock().await;
-        *active += 1;
-    }
-
+    state.request_queue.promote_to_active();
     Ok((permit, OwnedQueueGuard { state }))
 }
 
@@ -277,8 +274,8 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelsRespo
 
 pub async fn queue_status(State(state): State<Arc<AppState>>) -> Json<QueueStatusResponse> {
     Json(QueueStatusResponse {
-        active_requests: state.request_queue.active_count().await,
-        queued_requests: state.request_queue.queued_count().await,
+        active_requests: state.request_queue.active_count(),
+        queued_requests: state.request_queue.queued_count(),
         max_queue_depth: state.request_queue.max_queue_depth,
         max_concurrent: state.request_queue.max_concurrent,
     })
@@ -699,13 +696,9 @@ fn format_chat_messages(
     let mut hf: Vec<serde_json::Value> = messages
         .iter()
         .map(|m| {
-            let role = match m.role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
-            };
-            let mut v = serde_json::json!({"role": role, "content": m.content});
+            // `Role` is `#[serde(rename_all = "lowercase")]`, so serializing
+            // it gives exactly the strings the HF shape wants.
+            let mut v = serde_json::json!({"role": m.role, "content": m.content});
             if let Some(calls) = &m.tool_calls {
                 v["tool_calls"] = serde_json::Value::Array(
                     calls
@@ -859,6 +852,7 @@ async fn generate_response(
     let config = state.config.read().await;
     let backend = state.backend.read().await;
     let chat_template = state.chat_template.read().await;
+    let eog_ids = state.eog_ids.read().await;
 
     let mut ctx = model.create_context(backend.clone());
     let mut sampler = Sampler::new(sampler_config, config.vocab_size);
@@ -934,7 +928,10 @@ async fn generate_response(
             sampler.sample(&logits, &all_tokens)
         };
 
-        if next_token == tokenizer.special_tokens.eos_token_id {
+        // Every id that ends a turn for this model, not just `eos`: Llama 3
+        // ends on `<|eot_id|>`, GLM on `<|user|>`, Gemma on `<end_of_turn>`,
+        // and those decode to "" so no stop *pattern* can catch them either.
+        if eog_ids.contains(&next_token) {
             finish_reason = "stop";
             break;
         }
@@ -1131,6 +1128,7 @@ async fn stream_chat_completion(
     let tokenizer = state.tokenizer.read().await.clone();
     let backend = state.backend.read().await.clone();
     let model_name = state.model_name.read().await.clone();
+    let eog_ids = state.eog_ids.read().await.clone();
     let (vocab_size, max_seq_len) = {
         let config = state.config.read().await;
         (config.vocab_size, config.max_seq_len)
@@ -1203,7 +1201,6 @@ async fn stream_chat_completion(
         }
 
         let stop_refs: Vec<&str> = stops.iter().map(|s| s.as_str()).collect();
-        let eos = tokenizer.special_tokens.eos_token_id;
         let bos = tokenizer.special_tokens.bos_token_id;
 
         let mut pending_bytes: Vec<u8> = Vec::new();
@@ -1258,7 +1255,7 @@ async fn stream_chat_completion(
                 sampler.sample(&logits, &all_tokens)
             };
 
-            if next_token == eos {
+            if eog_ids.contains(&next_token) {
                 finish_reason = "stop";
                 break;
             }

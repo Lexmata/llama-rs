@@ -24,7 +24,9 @@ pub fn tools_section(tools: &[Value]) -> String {
             section.push_str(&format!(": {desc}"));
         }
         section.push('\n');
-        if let Some(params) = f.get("parameters")
+        // A tool with no `parameters` gets no line at all; printing
+        // `Parameters: null` would tell the model its schema is null.
+        if let Some(params) = f.get("parameters").filter(|p| !p.is_null())
             && let Ok(pretty) = serde_json::to_string_pretty(params)
         {
             section.push_str(&format!("  Parameters: {pretty}\n"));
@@ -50,33 +52,50 @@ pub fn inject_system_section(messages: &mut Vec<Value>, section: &str) {
 
 /// Render `messages` (HF shape) with the legacy hard-coded markers.
 ///
-/// The first system message rides in the first user turn; later ones are
-/// rendered as their own turn so mid-conversation operator instructions are
-/// not lost. Assistant turns from history are closed with the template's
-/// end-of-turn marker; tool calls are replayed as JSON, tool results as
+/// Every system message that precedes the first user turn is hoisted into
+/// that turn's system block (joined by a blank line); a system message that
+/// appears later is a mid-conversation operator instruction and becomes its
+/// own turn. Tool calls are replayed as JSON and tool results as
 /// `[Tool Result (call_id=…)]` turns.
+///
+/// A trailing assistant message is a *prefill*: its text is emitted without
+/// an end-of-turn marker so the model continues it. Otherwise the caller is
+/// expected to have appended the assistant opener already (every
+/// `format_first_turn` / `format_continuation` ends with one).
 pub fn render(template: &ChatTemplate, messages: &[Value]) -> String {
-    let mut system = String::new();
+    let role_of = |m: &Value| m["role"].as_str().unwrap_or("").to_string();
+    // Systems before the first user turn are the system prompt; the rest are
+    // operator instructions in the middle of the conversation.
+    let first_user = messages.iter().position(|m| role_of(m) == "user");
+    let hoist_before = first_user.unwrap_or(messages.len());
+    let system = messages
+        .iter()
+        .take(hoist_before)
+        .filter(|m| role_of(m) == "system")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
     let mut prompt = String::new();
-    let mut first_user = true;
-    for m in messages {
-        let role = m["role"].as_str().unwrap_or("");
+    let mut user_rendered = false;
+    for (i, m) in messages.iter().enumerate() {
+        let role = role_of(m);
         let content = m["content"].as_str().unwrap_or("");
-        match role {
+        let is_last = i + 1 == messages.len();
+        match role.as_str() {
+            // Hoisted above; a later one is its own turn.
+            "system" if i < hoist_before => {}
             "system" => {
-                if first_user {
-                    system = content.to_string();
-                } else {
-                    prompt.push_str(&template.format_continuation(&format!("[System]: {content}")));
-                }
+                prompt.push_str(&template.format_continuation(&format!("[System]: {content}")));
             }
             "user" => {
-                if first_user && !system.is_empty() {
+                if !user_rendered && !system.is_empty() {
                     prompt.push_str(&template.format_first_turn(&system, content));
                 } else {
                     prompt.push_str(&template.format_continuation(content));
                 }
-                first_user = false;
+                user_rendered = true;
             }
             "assistant" => {
                 let mut turn = content.to_string();
@@ -92,7 +111,12 @@ pub fn render(template: &ChatTemplate, messages: &[Value]) -> String {
                         turn.push_str(&call.to_string());
                     }
                 }
-                prompt.push_str(&template.format_assistant_turn(&turn));
+                if is_last {
+                    // Prefill: leave the turn open for the model to continue.
+                    prompt.push_str(&turn);
+                } else {
+                    prompt.push_str(&template.format_assistant_turn(&turn));
+                }
             }
             "tool" => {
                 let text = match m.get("tool_call_id").and_then(Value::as_str) {
@@ -106,7 +130,8 @@ pub fn render(template: &ChatTemplate, messages: &[Value]) -> String {
             _ => {}
         }
     }
-    if first_user && !system.is_empty() {
+    // A system-only conversation still needs an assistant opener.
+    if !user_rendered && !system.is_empty() {
         prompt.push_str(&template.format_first_turn(&system, ""));
     }
     prompt
@@ -130,6 +155,56 @@ mod tests {
             "<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n\
              hello<|im_end|>\n<|im_start|>user\nmore<|im_end|>\n<|im_start|>assistant\n"
         );
+    }
+
+    #[test]
+    fn trailing_assistant_message_is_left_open_for_prefill() {
+        let msgs = vec![
+            json!({"role": "user", "content": "2+2?"}),
+            json!({"role": "assistant", "content": "The answer is"}),
+        ];
+        let out = render(&ChatTemplate::ChatML, &msgs);
+        assert!(
+            out.ends_with("<|im_start|>assistant\nThe answer is"),
+            "{out}"
+        );
+        assert!(
+            !out.ends_with("<|im_end|>\n"),
+            "prefill must not be closed: {out}"
+        );
+    }
+
+    #[test]
+    fn systems_before_the_first_user_turn_are_joined_not_overwritten() {
+        let msgs = vec![
+            json!({"role": "system", "content": "TOOLS"}),
+            json!({"role": "system", "content": "Be brief."}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let out = render(&ChatTemplate::ChatML, &msgs);
+        assert!(
+            out.starts_with("<|im_start|>system\nTOOLS\n\nBe brief.<|im_end|>\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn system_prompt_reaches_the_first_turn_even_after_an_assistant_turn() {
+        // `first_user` used to be cleared only by a user message, so a leading
+        // assistant turn pushed the system block out of order.
+        let msgs = vec![
+            json!({"role": "system", "content": "Be brief."}),
+            json!({"role": "assistant", "content": "hello"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let out = render(&ChatTemplate::ChatML, &msgs);
+        // The system prompt rides in the first *user* turn, wherever that is;
+        // it used to be emitted after it, or dropped.
+        assert!(
+            out.contains("<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi"),
+            "{out}"
+        );
+        assert!(out.ends_with("<|im_start|>assistant\n"), "{out}");
     }
 
     #[test]
@@ -162,7 +237,7 @@ mod tests {
         ];
         let out = render(&ChatTemplate::ChatML, &msgs);
         assert!(
-            out.contains("{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}<|im_end|>"),
+            out.contains("{\"arguments\":{\"command\":\"ls\"},\"name\":\"Bash\"}<|im_end|>"),
             "{out}"
         );
         assert!(out.contains("[Tool Result (call_id=c1)]:\na.rs"), "{out}");
