@@ -105,6 +105,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         renderer: RwLock::new(chat_setup.renderer),
         tool_format: RwLock::new(chat_setup.tool_format),
         eog_ids: RwLock::new(chat_setup.eog_ids),
+        add_bos: RwLock::new(chat_setup.add_bos),
     });
 
     // Spawn SIGHUP handler for model hot-reload (Unix only)

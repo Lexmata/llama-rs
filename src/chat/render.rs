@@ -39,6 +39,10 @@ pub struct RenderOptions {
 /// A compiled chat template ready to render conversations.
 pub struct PromptRenderer {
     env: Environment<'static>,
+    /// Whether the template reads a `tools` variable at all. Older templates
+    /// (Llama-2 `[INST]`, plain ChatML, Gemma, Phi-3) do not, and a caller
+    /// that passes tools to one of those must describe them some other way.
+    supports_tools: bool,
 }
 
 impl PromptRenderer {
@@ -62,27 +66,21 @@ impl PromptRenderer {
             },
         );
         env.add_function("strftime_now", |fmt: String| -> String {
-            // Only the date/time directives the templates actually use.
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let (y, m, d) = civil_from_days((now / 86_400) as i64);
-            fmt.replace("%Y", &format!("{y:04}"))
-                .replace("%m", &format!("{m:02}"))
-                .replace("%d", &format!("{d:02}"))
-                .replace("%H", &format!("{:02}", (now % 86_400) / 3_600))
-                .replace("%M", &format!("{:02}", (now % 3_600) / 60))
-                .replace("%S", &format!("{:02}", now % 60))
+            strftime(&fmt, now)
         });
-        // Python-compatible `tojson`: `", "`/`": "` separators, `ensure_ascii`
-        // and `indent` keywords. minijinja's builtin is compact and rejects
-        // the keywords, and the exact bytes matter because they are what the
-        // model saw in training.
+        // `tojson` as transformers defines it for chat templates: Python
+        // `json.dumps` separators (`", "`, `": "`), `ensure_ascii=False` by
+        // default, `indent` supported. minijinja's builtin is compact and
+        // rejects the keywords, and the exact bytes matter because they are
+        // what the model saw in training.
         env.add_filter(
             "tojson",
             |v: Value, kw: Kwargs| -> Result<String, minijinja::Error> {
-                let ensure_ascii = kw.get::<Option<bool>>("ensure_ascii")?.unwrap_or(true);
+                let ensure_ascii = kw.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
                 let indent: Option<usize> = kw.get("indent")?;
                 kw.assert_all_used()?;
                 let json = serde_json::to_value(&v).map_err(|e| {
@@ -93,8 +91,17 @@ impl PromptRenderer {
                 Ok(out)
             },
         );
+        let supports_tools = source.contains("tools");
         env.add_template_owned("chat", source)?;
-        Ok(Self { env })
+        Ok(Self {
+            env,
+            supports_tools,
+        })
+    }
+
+    /// True if the template lays out tool definitions itself.
+    pub fn supports_tools(&self) -> bool {
+        self.supports_tools
     }
 
     /// Render `messages` (HF shape, see the module docs) with `tools`.
@@ -216,6 +223,75 @@ fn py_str(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
 }
 
+/// The `strftime` directives chat templates use (Llama 3.x's `%d %b %Y`,
+/// Gemma's `%B %d, %Y`, date/time stamps), evaluated in UTC.
+fn strftime(fmt: &str, unix_secs: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    // 1970-01-01 was a Thursday.
+    const DAYS: [&str; 7] = [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ];
+    let days = (unix_secs / 86_400) as i64;
+    let (y, m, d) = civil_from_days(days);
+    let (h, mi, s) = (
+        (unix_secs % 86_400) / 3_600,
+        (unix_secs % 3_600) / 60,
+        unix_secs % 60,
+    );
+    let weekday = DAYS[days.rem_euclid(7) as usize];
+    let month = MONTHS[(m - 1) as usize];
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+            Some('m') => out.push_str(&format!("{m:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('e') => out.push_str(&format!("{d:>2}")),
+            Some('B') => out.push_str(month),
+            Some('b') | Some('h') => out.push_str(&month[..3]),
+            Some('A') => out.push_str(weekday),
+            Some('a') => out.push_str(&weekday[..3]),
+            Some('H') => out.push_str(&format!("{h:02}")),
+            Some('M') => out.push_str(&format!("{mi:02}")),
+            Some('S') => out.push_str(&format!("{s:02}")),
+            Some('F') => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
+            Some('T') => out.push_str(&format!("{h:02}:{mi:02}:{s:02}")),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
 /// Days since 1970-01-01 to (year, month, day). Howard Hinnant's algorithm.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -246,10 +322,11 @@ mod tests {
         let v = json!({"b": [1, 2, {"c": "é\n"}], "a": true, "n": null});
         let mut s = String::new();
         py_json(&v, true, None, 0, &mut s);
-        // serde_json's Map is sorted, so keys come out alphabetically.
+        // Insertion order is preserved (serde_json `preserve_order`), as in
+        // Python, so tool schemas render in the order the client sent them.
         assert_eq!(
             s,
-            r#"{"a": true, "b": [1, 2, {"c": "\u00e9\n"}], "n": null}"#
+            r#"{"b": [1, 2, {"c": "\u00e9\n"}], "a": true, "n": null}"#
         );
         let mut s = String::new();
         py_json(&v, false, None, 0, &mut s);
@@ -342,6 +419,37 @@ mod tests {
         let r = PromptRenderer::new("{{ raise_exception('nope') }}".into()).unwrap();
         let err = r.render(&[], &[], &RenderOptions::default()).unwrap_err();
         assert!(err.to_string().contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn tojson_defaults_to_unescaped_unicode_like_transformers() {
+        let r = glm();
+        let tmpl = r
+            .env
+            .template_from_str("{{ v | tojson }}|{{ v | tojson(ensure_ascii=True) }}")
+            .unwrap();
+        let s = tmpl.render(context! { v => json!({"k": "é"}) }).unwrap();
+        assert_eq!(s, r#"{"k": "é"}|{"k": "\u00e9"}"#);
+    }
+
+    #[test]
+    fn supports_tools_reflects_template_source() {
+        assert!(glm().supports_tools());
+        let inst = PromptRenderer::new("[INST] {{ messages[0].content }} [/INST]".into()).unwrap();
+        assert!(!inst.supports_tools());
+    }
+
+    #[test]
+    fn strftime_known_directives() {
+        // 2026-09-06 15:04:05 UTC, a Sunday.
+        let t = 20_702 * 86_400 + 15 * 3_600 + 4 * 60 + 5;
+        assert_eq!(strftime("%d %b %Y", t), "06 Sep 2026");
+        assert_eq!(strftime("%B %d, %Y", t), "September 06, 2026");
+        assert_eq!(
+            strftime("%A %F %T %% %Q", t),
+            "Sunday 2026-09-06 15:04:05 % %Q"
+        );
+        assert_eq!(strftime("%y%m%d%e", t), "260906 6");
     }
 
     #[test]

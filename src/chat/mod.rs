@@ -44,6 +44,8 @@ const END_OF_TURN_MARKERS: &[&str] = &[
     "<|user|>",
     "<|observation|>",
     "<|im_end|>",
+    "<|im_start|>",
+    "<|im_user|>",
     "<|end|>",
     "<|eot_id|>",
     "<|eom_id|>",
@@ -78,6 +80,9 @@ pub struct ChatSetup {
     pub renderer: Option<std::sync::Arc<PromptRenderer>>,
     pub tool_format: ToolFormat,
     pub eog_ids: Vec<u32>,
+    /// `tokenizer.ggml.add_bos_token`: whether prompts get a BOS prepended.
+    /// Defaults to "yes" only when the GGUF names a BOS token at all.
+    pub add_bos: bool,
 }
 
 impl ChatSetup {
@@ -93,10 +98,15 @@ impl ChatSetup {
             }
             None => None,
         };
+        let add_bos = gguf
+            .data
+            .get_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or_else(|| gguf.data.get_u32("tokenizer.ggml.bos_token_id").is_some());
         Self {
             renderer,
             tool_format: ToolFormat::detect(template.unwrap_or("")),
             eog_ids: end_of_generation_ids(gguf, tokenizer),
+            add_bos,
         }
     }
 }

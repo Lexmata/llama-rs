@@ -162,7 +162,7 @@ mod tests {
         ];
         let out = render(&ChatTemplate::ChatML, &msgs);
         assert!(
-            out.contains("{\"arguments\":{\"command\":\"ls\"},\"name\":\"Bash\"}<|im_end|>"),
+            out.contains("{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}<|im_end|>"),
             "{out}"
         );
         assert!(out.contains("[Tool Result (call_id=c1)]:\na.rs"), "{out}");

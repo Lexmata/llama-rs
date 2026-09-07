@@ -115,20 +115,35 @@ struct Prepared {
     schemas: HashMap<String, Value>,
 }
 
-/// Concatenate the `text` blocks in `blocks` with `sep`; any other block type
-/// is an error naming `ctx` (e.g. `messages[3].content`).
+/// Placeholder text for a media block the model cannot see. The turn still
+/// renders (the transcript stays usable, which matters because Claude Code
+/// replays it on every request) and the model is told what it is missing.
+fn media_placeholder(kind: &str) -> String {
+    format!("[{kind} omitted: this server's model has no {kind} input]")
+}
+
+/// Text of one content block: `text` verbatim, `image`/`document` degraded to
+/// a placeholder. Anything else is an error naming `ctx`.
+fn block_text(b: &Value, ctx: &str, index: usize) -> Result<String, String> {
+    match b.get("type").and_then(Value::as_str) {
+        Some("text") => Ok(b
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()),
+        Some(kind @ ("image" | "document")) => Ok(media_placeholder(kind)),
+        other => Err(format!(
+            "{ctx}[{index}]: unsupported block type {:?}",
+            other.unwrap_or("<missing>")
+        )),
+    }
+}
+
+/// Concatenate the text of `blocks` with `sep` (see [`block_text`]).
 fn text_blocks(blocks: &[Value], sep: &str, ctx: &str) -> Result<String, String> {
     let mut parts = Vec::with_capacity(blocks.len());
     for (i, b) in blocks.iter().enumerate() {
-        match b.get("type").and_then(Value::as_str) {
-            Some("text") => parts.push(b.get("text").and_then(Value::as_str).unwrap_or("")),
-            other => {
-                return Err(format!(
-                    "{ctx}[{i}]: unsupported block type {:?}",
-                    other.unwrap_or("<missing>")
-                ));
-            }
-        }
+        parts.push(block_text(b, ctx, i)?);
     }
     Ok(parts.join(sep))
 }
@@ -163,12 +178,6 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
                     let mut text = String::new();
                     for (bi, b) in blocks.iter().enumerate() {
                         match b.get("type").and_then(Value::as_str) {
-                            Some("text") => {
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                text.push_str(b.get("text").and_then(Value::as_str).unwrap_or(""));
-                            }
                             Some("tool_result") => {
                                 if !text.is_empty() {
                                     messages.push(json!({"role": "user", "content": std::mem::take(&mut text)}));
@@ -191,11 +200,12 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
                                     "content": content,
                                 }));
                             }
-                            other => {
-                                return Err(format!(
-                                    "{ctx}[{bi}]: unsupported block type {:?}",
-                                    other.unwrap_or("<missing>")
-                                ));
+                            _ => {
+                                let piece = block_text(b, &ctx, bi)?;
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&piece);
                             }
                         }
                     }
@@ -205,21 +215,14 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
                 }
             },
             "assistant" => {
-                let (text, tool_calls) = match &m.content {
-                    TextOrBlocks::Text(t) => (t.clone(), Vec::new()),
+                let (text, reasoning, tool_calls) = match &m.content {
+                    TextOrBlocks::Text(t) => (t.clone(), String::new(), Vec::new()),
                     TextOrBlocks::Blocks(blocks) => {
                         let mut text = String::new();
+                        let mut reasoning = String::new();
                         let mut calls = Vec::new();
                         for (bi, b) in blocks.iter().enumerate() {
                             match b.get("type").and_then(Value::as_str) {
-                                Some("text") => {
-                                    if !text.is_empty() {
-                                        text.push('\n');
-                                    }
-                                    text.push_str(
-                                        b.get("text").and_then(Value::as_str).unwrap_or(""),
-                                    );
-                                }
                                 Some("tool_use") => calls.push(json!({
                                     "id": b.get("id").cloned().unwrap_or(Value::Null),
                                     "type": "function",
@@ -228,20 +231,30 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
                                         "arguments": b.get("input").cloned().unwrap_or_else(|| json!({})),
                                     }
                                 })),
-                                // Prior reasoning is not re-fed; templates strip it anyway.
-                                Some("thinking") | Some("redacted_thinking") => {}
-                                other => {
-                                    return Err(format!(
-                                        "{ctx}[{bi}]: unsupported block type {:?}",
-                                        other.unwrap_or("<missing>")
-                                    ));
+                                // Chat templates (GLM, Qwen3) keep the reasoning of
+                                // assistant turns after the last user message, so a
+                                // multi-step tool loop does not lose its own train of
+                                // thought; they read it from `reasoning_content`.
+                                Some("thinking") => {
+                                    reasoning.push_str(b.get("thinking").and_then(Value::as_str).unwrap_or(""));
+                                }
+                                Some("redacted_thinking") => {}
+                                _ => {
+                                    let piece = block_text(b, &ctx, bi)?;
+                                    if !text.is_empty() {
+                                        text.push('\n');
+                                    }
+                                    text.push_str(&piece);
                                 }
                             }
                         }
-                        (text, calls)
+                        (text, reasoning, calls)
                     }
                 };
                 let mut msg = json!({"role": "assistant", "content": text});
+                if !reasoning.is_empty() {
+                    msg["reasoning_content"] = Value::String(reasoning);
+                }
                 if !tool_calls.is_empty() {
                     msg["tool_calls"] = Value::Array(tool_calls);
                 }
@@ -268,12 +281,12 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
     let tools_off = match tool_choice {
         None | Some("auto") => false,
         Some("none") => true,
-        // No model family served here has a forced-call mechanism; say so
-        // rather than quietly returning prose the client did not ask for.
+        // No model family served here has a forced-call mechanism. Degrade to
+        // auto the way Claude Code itself does when thinking is on, rather
+        // than fail the whole request.
         Some(other) => {
-            return Err(format!(
-                "tool_choice: type {other:?} is not supported by this server; use \"auto\" or \"none\""
-            ));
+            tracing::warn!("tool_choice {other:?} is not supported; treating as auto");
+            false
         }
     };
 
@@ -297,10 +310,11 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
                 .get("input_schema")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            let mut function = json!({"name": name, "parameters": schema});
+            let mut function = json!({"name": name});
             if let Some(d) = t.get("description") {
                 function["description"] = d.clone();
             }
+            function["parameters"] = schema.clone();
             tools.push(json!({"type": "function", "function": function}));
             schemas.insert(name.to_string(), schema);
         }
@@ -318,12 +332,16 @@ fn prepare(req: &MessagesRequest) -> Result<Prepared, String> {
 // =============================================================================
 
 fn render_options(req: &MessagesRequest) -> RenderOptions {
+    // Anthropic semantics: no `thinking` field means no thinking. Templates
+    // that gate `<think>` on `enable_thinking` default it to on, so pass the
+    // flag explicitly either way.
     let enable_thinking = req
         .thinking
         .as_ref()
         .and_then(|t| t.get("type"))
         .and_then(Value::as_str)
-        .map(|t| t != "disabled");
+        .map(|t| t != "disabled")
+        .unwrap_or(false);
     let reasoning_effort = req
         .output_config
         .as_ref()
@@ -332,44 +350,96 @@ fn render_options(req: &MessagesRequest) -> RenderOptions {
         .map(String::from);
     RenderOptions {
         add_generation_prompt: true,
-        enable_thinking,
+        enable_thinking: Some(enable_thinking),
         reasoning_effort,
     }
 }
 
-/// Prompt text plus whether it ends inside a `<think>` block. With no Jinja
-/// template the legacy hard-coded markers are used and tools are described
-/// in the system prompt.
+/// Everything from `AppState` a request needs, read in one go so a concurrent
+/// model hot-swap cannot hand us model A's token ids with model B's decoder.
+struct Snapshot {
+    model: Arc<dyn crate::Model>,
+    backend: Arc<dyn crate::Backend>,
+    tokenizer: Arc<crate::tokenizer::Tokenizer>,
+    renderer: Option<Arc<PromptRenderer>>,
+    template: ChatTemplate,
+    tool_format: crate::chat::ToolFormat,
+    eog_ids: Vec<u32>,
+    add_bos: bool,
+    model_name: String,
+    vocab_size: usize,
+    max_seq_len: usize,
+}
+
+impl Snapshot {
+    async fn take(state: &AppState) -> Self {
+        let (vocab_size, max_seq_len) = {
+            let c = state.config.read().await;
+            (c.vocab_size, c.max_seq_len)
+        };
+        Self {
+            model: state.model.read().await.clone(),
+            backend: state.backend.read().await.clone(),
+            tokenizer: state.tokenizer.read().await.clone(),
+            renderer: state.renderer.read().await.clone(),
+            template: state.chat_template.read().await.clone(),
+            tool_format: *state.tool_format.read().await,
+            eog_ids: state.eog_ids.read().await.clone(),
+            add_bos: *state.add_bos.read().await,
+            model_name: state.model_name.read().await.clone(),
+            vocab_size,
+            max_seq_len,
+        }
+    }
+}
+
+/// Rendered prompt, whether it ends inside a `<think>` block, and the stop
+/// strings the parser must watch. With no Jinja template the legacy
+/// hard-coded markers are used; tools are described in the system prompt
+/// whenever the template will not lay them out itself.
 fn render_prompt(
     renderer: Option<&PromptRenderer>,
     template: &ChatTemplate,
     mut prepared: Prepared,
     opts: &RenderOptions,
-) -> Result<(String, bool), RenderError> {
-    let prompt = match renderer {
-        Some(r) => r.render(&prepared.messages, &prepared.tools, opts)?,
-        None => {
-            if !prepared.tools.is_empty() {
-                legacy::inject_system_section(
-                    &mut prepared.messages,
-                    &legacy::tools_section(&prepared.tools),
-                );
-            }
-            legacy::render(template, &prepared.messages)
-        }
+) -> Result<(String, bool, Vec<String>), RenderError> {
+    let template_handles_tools = renderer.is_some_and(|r| r.supports_tools());
+    if !prepared.tools.is_empty() && !template_handles_tools {
+        legacy::inject_system_section(
+            &mut prepared.messages,
+            &legacy::tools_section(&prepared.tools),
+        );
+    }
+    let (prompt, stops) = match renderer {
+        Some(r) => (
+            r.render(&prepared.messages, &prepared.tools, opts)?,
+            Vec::new(),
+        ),
+        None => (
+            legacy::render(template, &prepared.messages),
+            // Role markers that are plain text for this template (e.g.
+            // `User:`) never reach `eog_ids`; the parser has to stop on them.
+            template
+                .stop_patterns()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        ),
     };
     let initial_thinking = prompt.trim_end().ends_with("<think>");
-    Ok((prompt, initial_thinking))
+    Ok((prompt, initial_thinking, stops))
 }
 
-/// Tokenise, skipping the BOS when the template already emitted it.
+/// Tokenise, prepending BOS only when the model wants one and the template
+/// did not already emit it.
 fn tokenize_prompt(
     tokenizer: &crate::tokenizer::Tokenizer,
     prompt: &str,
+    add_bos: bool,
 ) -> Result<Vec<u32>, crate::tokenizer::TokenizerError> {
     let bos = tokenizer.get_token(tokenizer.special_tokens.bos_token_id);
-    let add_bos = !bos.is_some_and(|b| !b.is_empty() && prompt.starts_with(b));
-    tokenizer.encode(prompt, add_bos)
+    let already = bos.is_some_and(|b| !b.is_empty() && prompt.starts_with(b));
+    tokenizer.encode(prompt, add_bos && !already)
 }
 
 /// Render and tokenise off the async runtime: a Claude Code transcript is
@@ -379,26 +449,27 @@ fn tokenize_prompt(
 // allocation on the 400 path (same reasoning as `acquire_inference_slot`).
 #[allow(clippy::result_large_err)]
 async fn prompt_tokens(
-    state: &AppState,
+    snap: &Snapshot,
     prepared: Prepared,
     req: &MessagesRequest,
-) -> Result<(Vec<u32>, bool), Response> {
-    let renderer = state.renderer.read().await.clone();
-    let template = state.chat_template.read().await.clone();
-    let tokenizer = state.tokenizer.read().await.clone();
+) -> Result<(Vec<u32>, bool, Vec<String>), Response> {
+    let renderer = snap.renderer.clone();
+    let template = snap.template.clone();
+    let tokenizer = snap.tokenizer.clone();
+    let add_bos = snap.add_bos;
     let opts = render_options(req);
     let joined = tokio::task::spawn_blocking(move || {
-        let (prompt, initial_thinking) =
+        let (prompt, initial_thinking, stops) =
             render_prompt(renderer.as_deref(), &template, prepared, &opts)
                 .map_err(|e| invalid(e.to_string()))?;
-        let tokens = tokenize_prompt(&tokenizer, &prompt).map_err(|e| {
+        let tokens = tokenize_prompt(&tokenizer, &prompt, add_bos).map_err(|e| {
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
                 format!("tokenizer error: {e}"),
             )
         })?;
-        Ok((tokens, initial_thinking))
+        Ok((tokens, initial_thinking, stops))
     })
     .await;
     match joined {
@@ -433,6 +504,10 @@ fn parse_body(
     body.map(|Json(r)| r).map_err(|e| invalid(e.body_text()))
 }
 
+/// `count_tokens` takes no inference slot, but a render plus BPE pass over a
+/// whole transcript is not free either; bound how many run at once.
+static COUNT_TOKENS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 /// `POST /v1/messages/count_tokens`
 pub async fn count_tokens(
     State(state): State<Arc<AppState>>,
@@ -446,8 +521,16 @@ pub async fn count_tokens(
         Ok(p) => p,
         Err(e) => return invalid(e),
     };
-    match prompt_tokens(&state, prepared, &req).await {
-        Ok((tokens, _)) => Json(json!({"input_tokens": tokens.len()})).into_response(),
+    let Ok(_permit) = COUNT_TOKENS_SLOTS.acquire().await else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "server shutting down",
+        );
+    };
+    let snap = Snapshot::take(&state).await;
+    match prompt_tokens(&snap, prepared, &req).await {
+        Ok((tokens, _, _)) => Json(json!({"input_tokens": tokens.len()})).into_response(),
         Err(r) => r,
     }
 }
@@ -472,57 +555,10 @@ pub async fn messages(
         Err(e) => return invalid(e),
     };
     let schemas = std::mem::take(&mut prepared.schemas);
-    let (prompt_tokens, initial_thinking) = match prompt_tokens(&state, prepared, &req).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
 
-    let tokenizer = state.tokenizer.read().await.clone();
-    let (vocab_size, max_seq_len) = {
-        let c = state.config.read().await;
-        (c.vocab_size, c.max_seq_len)
-    };
-    if prompt_tokens.len() + 1 > max_seq_len {
-        return invalid(format!(
-            "prompt is {} tokens but the server's context window is {} tokens; \
-             start llama-rs-server with a larger --max-context-len or shorten the conversation",
-            prompt_tokens.len(),
-            max_seq_len
-        ));
-    }
-    let max_tokens = max_tokens.min(max_seq_len - prompt_tokens.len());
-
-    // Anthropic semantics: plain sampling at the requested temperature, no
-    // repetition penalty. The engine's defaults (`repeat_penalty: 1.1`,
-    // `top_k: 40`) are tuned for chat and wreck a coding agent's exact,
-    // repetitive output (indentation, identifiers, JSON tool arguments).
-    let mut sampler_config = SamplerConfig {
-        temperature: req.temperature.unwrap_or(1.0),
-        top_p: req.top_p.unwrap_or(1.0),
-        top_k: req.top_k.unwrap_or(0),
-        repeat_penalty: 1.0,
-        ..Default::default()
-    };
-    if sampler_config.temperature <= 0.0 {
-        // The sampler treats non-positive temperature as greedy; keep the
-        // request's intent without dividing by zero anywhere downstream.
-        sampler_config.temperature = 0.0;
-    }
-
-    let parser = ToolCallParser::new(
-        *state.tool_format.read().await,
-        schemas,
-        req.stop_sequences.clone().unwrap_or_default(),
-        initial_thinking,
-    );
-    let model_name = if req.model.is_empty() {
-        state.model_name.read().await.clone()
-    } else {
-        req.model.clone()
-    };
-    let msg_id = new_message_id();
-    let input_tokens = prompt_tokens.len();
-
+    // Admission first: a request that is going to be turned away with 429
+    // must not pay for a render and tokenise pass, and everything below reads
+    // model state that a hot-swap could otherwise change under us.
     let (permit, guard) = match acquire_inference_slot_owned(state.clone()).await {
         Ok(v) => v,
         Err(_) => {
@@ -533,18 +569,62 @@ pub async fn messages(
             );
         }
     };
+    let snap = Snapshot::take(&state).await;
+
+    let (prompt_tokens, initial_thinking, template_stops) =
+        match prompt_tokens(&snap, prepared, &req).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+    if prompt_tokens.len() + 1 > snap.max_seq_len {
+        return invalid(format!(
+            "prompt is {} tokens but the server's context window is {} tokens; \
+             start llama-rs-server with a larger --max-context-len or shorten the conversation",
+            prompt_tokens.len(),
+            snap.max_seq_len
+        ));
+    }
+    let max_tokens = max_tokens.min(snap.max_seq_len - prompt_tokens.len());
+
+    // Anthropic semantics: plain sampling at the requested temperature, no
+    // repetition penalty. The engine's defaults (`repeat_penalty: 1.1`,
+    // `top_k: 40`) are tuned for chat and wreck a coding agent's exact,
+    // repetitive output (indentation, identifiers, JSON tool arguments).
+    let sampler_config = SamplerConfig {
+        // Non-positive temperature is greedy in the sampler; clamp so a
+        // negative value from a client cannot reach the division.
+        temperature: req.temperature.unwrap_or(1.0).max(0.0),
+        top_p: req.top_p.unwrap_or(1.0),
+        top_k: req.top_k.unwrap_or(0),
+        repeat_penalty: 1.0,
+        ..Default::default()
+    };
+
+    let mut stops = req.stop_sequences.clone().unwrap_or_default();
+    stops.extend(template_stops);
+    let parser = ToolCallParser::new(snap.tool_format, schemas, stops, initial_thinking);
+    let model_name = if req.model.is_empty() {
+        snap.model_name.clone()
+    } else {
+        req.model.clone()
+    };
+    let msg_id = new_message_id();
+    let input_tokens = prompt_tokens.len();
 
     let worker = Worker {
-        model: state.model.read().await.clone(),
-        backend: state.backend.read().await.clone(),
-        tokenizer,
-        eog_ids: state.eog_ids.read().await.clone(),
+        model: snap.model,
+        backend: snap.backend,
+        tokenizer: snap.tokenizer,
+        eog_ids: snap.eog_ids,
         prompt_tokens,
         max_tokens,
-        max_seq_len,
-        vocab_size,
+        max_seq_len: snap.max_seq_len,
+        vocab_size: snap.vocab_size,
         sampler_config,
         parser,
+        // Caller-supplied stop sequences end the turn with `stop_sequence`;
+        // template role markers are the model's own end of turn.
+        user_stops: req.stop_sequences.clone().unwrap_or_default(),
     };
     let (tx, rx) = mpsc::channel::<WorkerMsg>(64);
     tokio::task::spawn_blocking(move || worker.run(tx));
@@ -661,13 +741,14 @@ struct Worker {
     vocab_size: usize,
     sampler_config: SamplerConfig,
     parser: ToolCallParser,
+    user_stops: Vec<String>,
 }
 
 impl Worker {
     fn run(mut self, tx: mpsc::Sender<WorkerMsg>) {
         let mut ctx = self.model.create_context(self.backend.clone());
         let mut sampler = Sampler::new(self.sampler_config.clone(), self.vocab_size);
-        let mut all_tokens = self.prompt_tokens.clone();
+        let mut all_tokens = std::mem::take(&mut self.prompt_tokens);
 
         // Prefill everything but the last token; the loop below feeds that one.
         if all_tokens.len() > 1 {
@@ -730,8 +811,13 @@ impl Worker {
             for ev in events {
                 let is_stop = matches!(ev, ParserEvent::Stop(_));
                 if let ParserEvent::Stop(ref s) = ev {
-                    stop_reason = "stop_sequence";
-                    stop_sequence = Some(s.clone());
+                    if self.user_stops.contains(s) {
+                        stop_reason = "stop_sequence";
+                        stop_sequence = Some(s.clone());
+                    } else {
+                        // A template role marker: the model ended its turn.
+                        stop_reason = "end_turn";
+                    }
                 }
                 if !is_stop && tx.blocking_send(WorkerMsg::Event(ev)).is_err() {
                     return; // client went away
@@ -778,8 +864,9 @@ fn collect_blocks(events: Vec<ParserEvent>, msg_id: &str) -> Vec<Value> {
             ParserEvent::Text(t) => {
                 if open == Some(OpenKind::Text) {
                     let b = blocks.last_mut().expect("open text block");
-                    let s = b["text"].as_str().unwrap_or("").to_string() + &t;
-                    b["text"] = Value::String(s);
+                    if let Some(Value::String(s)) = b.get_mut("text") {
+                        s.push_str(&t);
+                    }
                 } else {
                     blocks.push(json!({"type": "text", "text": t}));
                     open = Some(OpenKind::Text);
@@ -788,8 +875,9 @@ fn collect_blocks(events: Vec<ParserEvent>, msg_id: &str) -> Vec<Value> {
             ParserEvent::Thinking(t) => {
                 if open == Some(OpenKind::Thinking) {
                     let b = blocks.last_mut().expect("open thinking block");
-                    let s = b["thinking"].as_str().unwrap_or("").to_string() + &t;
-                    b["thinking"] = Value::String(s);
+                    if let Some(Value::String(s)) = b.get_mut("thinking") {
+                        s.push_str(&t);
+                    }
                 } else {
                     blocks.push(json!({"type": "thinking", "thinking": t, "signature": ""}));
                     open = Some(OpenKind::Thinking);
@@ -1032,10 +1120,16 @@ fn sse_stream(
     permit: tokio::sync::OwnedSemaphorePermit,
     guard: OwnedQueueGuard,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    // `message_start` goes out before the first token so the client has the
+    // message id immediately and a long prefill shows as pings after it, as
+    // on the real API, not before it.
+    let mut queue = VecDeque::new();
+    let mut emitter = emitter;
+    emitter.start(&mut queue);
     let init = SseState {
         rx,
         emitter,
-        queue: VecDeque::new(),
+        queue,
         done: false,
         _permit: permit,
         _guard: guard,
@@ -1126,7 +1220,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             p.messages[1],
-            json!({"role": "assistant", "content": "ok", "tool_calls": [
+            json!({"role": "assistant", "content": "ok", "reasoning_content": "…", "tool_calls": [
                 {"id": "toolu_1", "type": "function", "function": {"name": "Bash", "arguments": {"command": "ls"}}}
             ]})
         );
@@ -1165,29 +1259,45 @@ mod tests {
     }
 
     #[test]
-    fn images_and_server_tools_are_rejected() {
+    fn images_degrade_to_placeholders_and_server_tools_are_rejected() {
+        // Claude Code's Read tool returns images/PDFs inside tool_result and
+        // replays the transcript every turn; rejecting would wedge the session.
+        let p = prepare(&req(json!({"messages": [
+            {"role": "user", "content": [{"type": "image", "source": {}}, {"type": "text", "text": "what is this?"}]},
+            {"role": "assistant", "content": "a picture"},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [{"type": "document", "source": {}}]}]}
+        ]})))
+        .unwrap();
+        assert_eq!(
+            p.messages[0]["content"],
+            "[image omitted: this server's model has no image input]\nwhat is this?"
+        );
+        assert_eq!(
+            p.messages[2]["content"],
+            "[document omitted: this server's model has no document input]"
+        );
         let e = prepare(&req(
-            json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "video", "source": {}}]}]}),
         ))
         .unwrap_err();
-        assert!(e.contains("image"), "{e}");
+        assert!(e.contains("video"), "{e}");
         let e = prepare(&req(json!({"tools": [{"type": "web_search_20260209", "name": "web_search"}], "messages": []}))).unwrap_err();
         assert!(e.contains("web_search_20260209"), "{e}");
     }
 
     #[test]
-    fn forced_tool_choice_is_rejected() {
+    fn forced_tool_choice_degrades_to_auto() {
         for tc in [
             json!({"type": "any"}),
             json!({"type": "tool", "name": "Bash"}),
         ] {
-            let e = prepare(&req(json!({
+            let p = prepare(&req(json!({
                 "tools": [{"name": "Bash", "input_schema": {}}],
                 "tool_choice": tc,
                 "messages": [{"role": "user", "content": "hi"}]
             })))
-            .unwrap_err();
-            assert!(e.contains("tool_choice"), "{e}");
+            .unwrap();
+            assert_eq!(p.tools.len(), 1, "tools are still offered");
         }
     }
 
@@ -1232,6 +1342,59 @@ mod tests {
     }
 
     #[test]
+    fn legacy_render_reports_template_stop_patterns() {
+        let prepared = prepare(&req(
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ))
+        .unwrap();
+        let opts = render_options(&req(json!({"messages": []})));
+        let (prompt, thinking, stops) =
+            render_prompt(None, &ChatTemplate::None, prepared, &opts).unwrap();
+        assert!(prompt.ends_with("Assistant:"), "{prompt}");
+        assert!(!thinking);
+        assert_eq!(stops, ["User:", "\nUser:"]);
+    }
+
+    #[test]
+    fn template_without_tools_variable_gets_tools_in_system_prompt() {
+        let plain = PromptRenderer::new(
+            "{% for m in messages %}[{{ m.role }}] {{ m.content }}\n{% endfor %}".into(),
+        )
+        .unwrap();
+        let prepared = prepare(&req(json!({
+            "tools": [{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        })))
+        .unwrap();
+        let opts = render_options(&req(json!({"messages": []})));
+        let (prompt, _, stops) =
+            render_prompt(Some(&plain), &ChatTemplate::None, prepared, &opts).unwrap();
+        assert!(
+            prompt.starts_with("[system] You have access to the following tools"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("- Bash: run"), "{prompt}");
+        assert!(stops.is_empty(), "template path has no text role markers");
+    }
+
+    #[test]
+    fn tool_schema_keys_keep_client_order() {
+        let p = prepare(&req(json!({
+            "tools": [{"name": "Bash", "description": "d", "input_schema": {"type": "object", "properties": {"zeta": {"type": "string"}, "alpha": {"type": "integer"}}}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        })))
+        .unwrap();
+        let keys: Vec<&String> = p.tools[0]["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(keys, ["zeta", "alpha"]);
+        let fkeys: Vec<&String> = p.tools[0]["function"].as_object().unwrap().keys().collect();
+        assert_eq!(fkeys, ["name", "description", "parameters"]);
+    }
+
+    #[test]
     fn collect_blocks_keeps_trailing_whitespace_like_streaming() {
         let blocks = collect_blocks(vec![ParserEvent::Text("\nfn main() {}\n".into())], "msg_1");
         assert_eq!(
@@ -1264,6 +1427,10 @@ mod tests {
         ));
         assert_eq!(o.enable_thinking, Some(true));
         assert!(o.reasoning_effort.is_none());
+        // Anthropic semantics: no `thinking` field means thinking off, even
+        // for templates whose own default is on.
+        let o = render_options(&req(json!({"messages": []})));
+        assert_eq!(o.enable_thinking, Some(false));
     }
 
     #[test]
@@ -1666,19 +1833,14 @@ mod handler_tests {
         let resp = app
             .oneshot(post_json(
                 "/v1/messages/count_tokens",
-                json!({"messages": [{"role": "user", "content": [{"type": "document", "source": {}}]}]}),
+                json!({"messages": [{"role": "user", "content": [{"type": "video", "source": {}}]}]}),
             ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body: Value = serde_json::from_str(&body_string(resp).await).unwrap();
         assert_eq!(body["error"]["type"], "invalid_request_error");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("document")
-        );
+        assert!(body["error"]["message"].as_str().unwrap().contains("video"));
     }
 
     #[tokio::test]
@@ -1768,13 +1930,13 @@ mod handler_tests {
                 "/v1/messages",
                 json!({
                     "max_tokens": 4,
-                    "messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}]
+                    "messages": [{"role": "user", "content": [{"type": "video", "source": {}}]}]
                 }),
             ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body: Value = serde_json::from_str(&body_string(resp).await).unwrap();
-        assert!(body["error"]["message"].as_str().unwrap().contains("image"));
+        assert!(body["error"]["message"].as_str().unwrap().contains("video"));
     }
 }

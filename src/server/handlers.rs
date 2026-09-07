@@ -50,6 +50,8 @@ pub struct AppState {
     pub tool_format: RwLock<crate::chat::ToolFormat>,
     /// Token ids that end a turn (eos/eot/eom and role-switch markers).
     pub eog_ids: RwLock<Vec<u32>>,
+    /// Whether prompts get a BOS token prepended (`tokenizer.ggml.add_bos_token`).
+    pub add_bos: RwLock<bool>,
 }
 
 /// FIFO request queue with configurable depth
@@ -675,6 +677,7 @@ pub async fn reload_model_from_path(
     *state.renderer.write().await = chat_setup.renderer;
     *state.tool_format.write().await = chat_setup.tool_format;
     *state.eog_ids.write().await = chat_setup.eog_ids;
+    *state.add_bos.write().await = chat_setup.add_bos;
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
@@ -2306,6 +2309,7 @@ pub(in crate::server) mod tests {
             renderer: RwLock::new(chat_setup.renderer),
             tool_format: RwLock::new(chat_setup.tool_format),
             eog_ids: RwLock::new(chat_setup.eog_ids),
+            add_bos: RwLock::new(chat_setup.add_bos),
         });
         (state, dir)
     }
