@@ -116,7 +116,18 @@ impl<C> SequenceTable<C> {
         build: impl FnOnce() -> Result<C, Status>,
     ) -> Result<&mut C, Status> {
         if position == 0 {
-            let cache = build()?;
+            // Evict BEFORE building. `build` is cheap for a host-side
+            // `KVCache` but on the CUDA shard path it is
+            // `take_sequence_cache`, which allocates a whole per-block K/V
+            // and DSA-key set on the device -- gigabytes at GLM scale.
+            // Building first meant a shard needed `max_sequences + 1` of
+            // those sets to rotate at all: size it so exactly
+            // `max_sequences` fit and the allocation for sequence
+            // `max_sequences + 1` fails, the victim is never evicted
+            // because eviction was downstream of a successful build, and
+            // every subsequent new sequence fails the same way. Freeing the
+            // slot first also halves peak VRAM when a live `seq_id`
+            // restarts at position 0 without a preceding Reset.
             self.map.remove(&seq_id);
             if self.map.len() >= max_sequences {
                 let (victim, age) = self
@@ -142,6 +153,7 @@ impl<C> SequenceTable<C> {
                     );
                 }
             }
+            let cache = build()?;
             self.map.insert(
                 seq_id,
                 Sequence {
@@ -1450,4 +1462,98 @@ fn parse_meminfo_kb(line: &str) -> u64 {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod sequence_table_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Admission must free a slot BEFORE allocating the new sequence's
+    /// state. On the CUDA path `build` allocates a whole per-block K/V and
+    /// DSA-key set on the device, so building first meant a shard needed
+    /// `max_sequences + 1` of them to rotate at all — and once the
+    /// allocation for one past the cap failed, the victim was never evicted
+    /// (eviction sat downstream of a successful build) and every later
+    /// sequence failed the same way.
+    #[test]
+    fn admit_evicts_before_it_builds() {
+        let mut table: SequenceTable<u64> = SequenceTable::new();
+        let max = 2;
+        // Fill to capacity.
+        for id in 1..=max as u64 {
+            table
+                .admit(id, 0, id, max, "t", || Ok(id))
+                .expect("admit within capacity");
+        }
+        assert_eq!(table.map.len(), max);
+
+        // The third sequence: `build` must observe a table already reduced
+        // to `max - 1`, i.e. the slot was freed first.
+        let seen = Cell::new(usize::MAX);
+        let len_at_build = &seen;
+        let table_ptr: *const std::collections::HashMap<u64, Sequence<u64>> = &table.map;
+        table
+            .admit(99, 0, 99, max, "t", || {
+                // SAFETY: the closure runs inside `admit`, which holds
+                // `&mut self`; this only reads the length for the assertion
+                // and does not alias mutably.
+                len_at_build.set(unsafe { (*table_ptr).len() });
+                Ok(99)
+            })
+            .expect("admit past capacity must evict, not fail");
+        assert_eq!(
+            seen.get(),
+            max - 1,
+            "the victim must be gone before the new state is allocated"
+        );
+        assert_eq!(table.map.len(), max);
+        assert_eq!(table.evicted, 1);
+        assert!(table.map.contains_key(&99));
+    }
+
+    /// A failed build must not leave the evicted slot occupied by a
+    /// half-admitted sequence.
+    #[test]
+    fn a_failed_build_admits_nothing() {
+        let mut table: SequenceTable<u64> = SequenceTable::new();
+        table.admit(1, 0, 1, 2, "t", || Ok(1)).unwrap();
+        let err = table
+            .admit(2, 0, 2, 2, "t", || {
+                Err(Status::resource_exhausted("no device memory"))
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(!table.map.contains_key(&2));
+        assert!(table.map.contains_key(&1), "the survivor must remain");
+    }
+
+    /// Restarting a live sequence at position 0 must reuse its slot rather
+    /// than hold two states for the same id at once.
+    #[test]
+    fn restarting_a_sequence_frees_its_old_state_first() {
+        let mut table: SequenceTable<u64> = SequenceTable::new();
+        let max = 2;
+        table.admit(7, 0, 1, max, "t", || Ok(7)).unwrap();
+        table.admit(8, 0, 2, max, "t", || Ok(8)).unwrap();
+
+        let seen = Cell::new(usize::MAX);
+        let len_at_build = &seen;
+        let table_ptr: *const std::collections::HashMap<u64, Sequence<u64>> = &table.map;
+        table
+            .admit(7, 0, 3, max, "t", || {
+                // SAFETY: as above — a read-only length probe from inside
+                // `admit`.
+                len_at_build.set(unsafe { (*table_ptr).len() });
+                Ok(70)
+            })
+            .unwrap();
+        assert_eq!(
+            seen.get(),
+            1,
+            "sequence 7's old state must be dropped before its new one is built"
+        );
+        assert_eq!(table.map.len(), 2);
+        assert_eq!(table.evicted, 0, "reusing your own slot is not an eviction");
+    }
 }

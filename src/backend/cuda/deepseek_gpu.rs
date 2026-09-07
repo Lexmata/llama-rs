@@ -665,6 +665,21 @@ pub struct DeepSeekGpuInference {
     /// DSA sparse-attention state (GLM-5.2). `None` = dense attention.
     dsa: Option<DsaGpu>,
 
+    /// The model runs DSA, but THIS engine's layer range carries no
+    /// indexer, so `dsa` is `None` here while other shards select
+    /// sparsely.
+    ///
+    /// Only a pipeline shard can be in this state: a `Shared` layer has no
+    /// indexer at all, so a SafeTensors shard range landing entirely inside
+    /// a run of them sees no `l.dsa`. Without this flag `dsa_layer_role`
+    /// reads `dsa: None` as "nothing is ever carried" and clears the
+    /// upstream selection, making this stage attend densely — and every
+    /// downstream stage too, since it returns `None` for the carried
+    /// selection. The CPU twin leaves an unscheduled layer's carried
+    /// selection alone, so the two backends would disagree on the same
+    /// checkpoint with no error.
+    dsa_carried_only: bool,
+
     /// MTP draft-head weight names. `None` = this model cannot draft, and
     /// [`GpuInference::as_speculative`] answers `None` so `--mtp` falls back
     /// to plain decode rather than half-running a head that is not there.
@@ -1061,10 +1076,14 @@ impl DeepSeekGpuInference {
 
         // DSA (GLM-5.2): active only when the model carries indexers AND the
         // runtime top-k is set (`--dsa off` clears it).
-        let dsa = match (
-            dsa_top_k,
-            blocks.main_layers().iter().find_map(|l| l.dsa.as_ref()),
-        ) {
+        let local_indexer = blocks.main_layers().iter().find_map(|l| l.dsa.as_ref());
+        // DSA is on for the model, but no layer in THIS range carries an
+        // indexer — a pipeline shard whose slice fell entirely inside the
+        // Shared layers. It must forward the upstream selection, not clear
+        // it. On a single-node engine the range is the whole model, so this
+        // is false whenever the model has any indexer at all.
+        let dsa_carried_only = matches!(dsa_top_k, Some(k) if k > 0) && local_indexer.is_none();
+        let dsa = match (dsa_top_k, local_indexer) {
             (Some(top_k), Some(first)) if top_k > 0 => {
                 let (h_i, d_i) = (first.index_n_heads, first.index_head_dim);
 
@@ -1272,6 +1291,7 @@ impl DeepSeekGpuInference {
                 .alloc_zeros::<i32>(MAX_BATCH_ROWS)
                 .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
             dsa,
+            dsa_carried_only,
             mtp,
             mtp_fused: alloc(mtp_fused_len)?,
             mtp_hidden_in: alloc(mtp_hidden_len)?,
@@ -1322,6 +1342,10 @@ impl DeepSeekGpuInference {
             Some(dsa) if dsa.key_caches[li].is_some() => DsaLayerRole::Computes,
             Some(dsa) if dsa.scheduled[li] => DsaLayerRole::ClearsCarried,
             Some(_) => DsaLayerRole::ReusesCarried,
+            // This shard holds no indexer but the model selects sparsely
+            // upstream: pass the carried selection through untouched, which
+            // is what the CPU path does for an unscheduled layer.
+            None if self.dsa_carried_only => DsaLayerRole::ReusesCarried,
             // No DSA state at all (`--dsa off`, or a model with no indexers):
             // nothing is ever carried, so every layer is dense either way.
             // `ClearsCarried` is the honest answer — it is what the CPU path
@@ -2746,11 +2770,34 @@ impl DeepSeekGpuInference {
         carried_in: &[Option<Vec<u32>>],
     ) -> BackendResult<HiddenRows> {
         self.swap_sequence_cache(cache);
-        let result = self.process_hidden_chunked(hidden, start_pos, carried_in);
-        self.swap_sequence_cache(cache);
+        // The restoring swap MUST run even if the forward panics. Without a
+        // guard, a slice index or a cudarc assert inside
+        // `process_hidden_chunked` unwinds past the second swap; the shard
+        // survives (the forward runs under `spawn_blocking`, so the panic
+        // becomes a `JoinError` the RPC turns into an error response) and is
+        // left holding this sequence's live buffers with
+        // `caches_detached == false`. The next new sequence would then be
+        // handed them by `take_sequence_cache`, and this one would swap in
+        // the now-empty Vecs and panic on every subsequent forward.
+        struct RestoreOnDrop<'a> {
+            engine: &'a mut DeepSeekGpuInference,
+            cache: &'a mut GpuSequenceCache,
+        }
+        impl Drop for RestoreOnDrop<'_> {
+            fn drop(&mut self) {
+                self.engine.swap_sequence_cache(self.cache);
+            }
+        }
+        let guard = RestoreOnDrop {
+            engine: self,
+            cache,
+        };
+        let result = guard
+            .engine
+            .process_hidden_chunked(hidden, start_pos, carried_in);
         if result.is_ok() {
-            let hidden_size = self.cfg.hidden_size.max(1);
-            cache.seq_len = start_pos + hidden.len() / hidden_size;
+            let hidden_size = guard.engine.cfg.hidden_size.max(1);
+            guard.cache.seq_len = start_pos + hidden.len() / hidden_size;
         }
         result
     }
