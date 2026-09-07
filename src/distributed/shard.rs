@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::backend::Backend;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::deepseek_gpu::{DeepSeekGpuInference, GpuSequenceCache};
 use crate::model::ModelSource;
 use crate::model::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, Linear, NormLayer, RMSNorm, TransformerLayer,
@@ -189,6 +191,21 @@ enum ShardLayers {
         layers: Vec<crate::model::deepseek::DeepSeekLayer>,
         sequences: SequenceTable<crate::model::deepseek::MlaKvCache>,
     },
+    /// MLA layers resident on the device, run through the fused CUDA
+    /// forward (`DeepSeekGpuInference::process_hidden_in`) -- the same
+    /// engine a single-node `--gpu` run uses, holding this shard's layer
+    /// range only. Chosen over `Mla` whenever the shard's backend is CUDA:
+    /// driving the CPU layer code through `CudaBackend` re-uploads every
+    /// weight per op and is slower than the CPU itself.
+    ///
+    /// The engine holds the weights, which every sequence shares; the KV and
+    /// DSA indexer key caches are per sequence, exactly as on the CPU paths,
+    /// and swapped into the engine for the duration of one forward.
+    #[cfg(feature = "cuda")]
+    MlaGpu {
+        gpu: Box<DeepSeekGpuInference>,
+        sequences: SequenceTable<GpuSequenceCache>,
+    },
 }
 
 impl ShardLayers {
@@ -202,6 +219,8 @@ impl ShardLayers {
         match self {
             ShardLayers::Dense { layers, .. } => layers.len(),
             ShardLayers::Mla { layers, .. } => layers.len(),
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { gpu, .. } => gpu.device_block_count(),
         }
     }
     fn is_empty(&self) -> bool {
@@ -211,24 +230,37 @@ impl ShardLayers {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.map.len(),
             ShardLayers::Mla { sequences, .. } => sequences.map.len(),
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { sequences, .. } => sequences.map.len(),
         }
     }
     fn sequences_evicted(&self) -> u64 {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.evicted,
             ShardLayers::Mla { sequences, .. } => sequences.evicted,
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { sequences, .. } => sequences.evicted,
         }
     }
     fn forget(&mut self, seq_id: u64) {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.forget(seq_id),
             ShardLayers::Mla { sequences, .. } => sequences.forget(seq_id),
+            // Dropping the slot frees its device buffers, so a released
+            // sequence gives its VRAM back rather than pinning a cache the
+            // coordinator will never ask about again.
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { sequences, .. } => sequences.forget(seq_id),
         }
     }
     fn memory_used(&self) -> u64 {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.memory_used(KVCache::memory_usage),
             ShardLayers::Mla { sequences, .. } => sequences.memory_used(|c| c.memory_usage()),
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { sequences, .. } => {
+                sequences.memory_used(GpuSequenceCache::memory_usage)
+            }
         }
     }
 }
@@ -245,6 +277,11 @@ enum Loaded {
     Mla {
         layers: Vec<crate::model::deepseek::DeepSeekLayer>,
         top_k: Option<usize>,
+        config: ModelConfig,
+    },
+    #[cfg(feature = "cuda")]
+    MlaGpu {
+        gpu: Box<DeepSeekGpuInference>,
         config: ModelConfig,
     },
 }
@@ -702,6 +739,44 @@ fn forward_on(
             }
             cache.seq_len = end;
         }
+        // The fused device path. Unlike the two arms above it does NOT run
+        // row by row: the engine's kernels are batched over rows and it
+        // takes the whole `[T, hidden]` block, so `row_tensors` is rebuilt
+        // from what comes back rather than mutated in place.
+        #[cfg(feature = "cuda")]
+        ShardLayers::MlaGpu { gpu, sequences } => {
+            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, || {
+                gpu.take_sequence_cache().map_err(|e| {
+                    Status::resource_exhausted(format!(
+                        "no device KV state for sequence {seq_id} on layers {}..{}: {e}",
+                        range.start, range.end
+                    ))
+                })
+            })?;
+            let flat = hidden
+                .as_f32()
+                .map_err(|e| Status::invalid_argument(format!("hidden must be f32: {e}")))?;
+            let (out, carried_out) = gpu
+                .process_hidden_in(cache, flat, position, &carried)
+                .map_err(|e| {
+                    Status::internal(format!(
+                        "fused GPU forward failed at layers {}..{}: {e}",
+                        range.start, range.end
+                    ))
+                })?;
+            if out.len() != rows * hidden_size {
+                return Err(Status::internal(format!(
+                    "fused GPU forward returned {} values for {rows} rows of {hidden_size}",
+                    out.len()
+                )));
+            }
+            row_tensors = out
+                .chunks_exact(hidden_size)
+                .map(|r| Tensor::from_f32(r, vec![hidden_size]))
+                .collect::<Result<_, _>>()
+                .map_err(|e| Status::internal(format!("row tensor: {e}")))?;
+            carried = carried_out;
+        }
     }
     let hidden = join_rows(&row_tensors, hidden_size)?;
     Ok((hidden, carried))
@@ -927,7 +1002,7 @@ impl ShardService for ShardServer {
         // Snapshot what the load must agree with, then release the lock: a
         // 26-layer MoE range is minutes of I/O, and holding the state mutex
         // across it would stall health checks for the whole duration.
-        let (expected, range) = {
+        let (expected, range, fused_gpu) = {
             let mut state = self.state.lock().await;
             if !state.configured {
                 return Err(Status::failed_precondition(
@@ -945,8 +1020,13 @@ impl ShardService for ShardServer {
                 .model_config
                 .clone()
                 .ok_or_else(|| Status::internal("model config not available"))?;
-            (cfg, state.layer_range.clone())
+            // The fused device path exists for CUDA only; every other GPU
+            // backend keeps driving the layer code through `Backend`.
+            let fused_gpu = cfg!(feature = "cuda") && state.backend.name() == "cuda";
+            (cfg, state.layer_range.clone(), fused_gpu)
         };
+        #[cfg(not(feature = "cuda"))]
+        let _ = fused_gpu;
         // Clear the in-progress flag on every exit path.
         struct Done(Arc<Mutex<ShardState>>);
         impl Drop for Done {
@@ -1064,6 +1144,8 @@ impl ShardService for ShardServer {
                 )));
             }
 
+            #[cfg(feature = "cuda")]
+            let vram_budget = streaming.as_ref().and_then(|s| s.vram_budget);
             if let Some(cfg) = streaming {
                 loader.set_streaming(cfg);
             }
@@ -1102,6 +1184,29 @@ impl ShardService for ShardServer {
                 } else {
                     full_config.dsa.as_ref().map(|d| d.index_topk)
                 };
+                #[cfg(feature = "cuda")]
+                if fused_gpu {
+                    let store = loader.expert_store();
+                    let gpu = DeepSeekGpuInference::from_layer_range(
+                        layers,
+                        range_for_task.start,
+                        full_config.clone(),
+                        full_config.max_seq_len,
+                        store,
+                        vram_budget,
+                        top_k,
+                    )
+                    .map_err(|e| {
+                        Status::internal(format!(
+                            "failed to build the fused GPU path for layers {}..{}: {e}",
+                            range_for_task.start, range_for_task.end
+                        ))
+                    })?;
+                    return Ok(Loaded::MlaGpu {
+                        gpu: Box::new(gpu),
+                        config: full_config,
+                    });
+                }
                 Ok(Loaded::Mla {
                     layers,
                     top_k,
@@ -1163,6 +1268,19 @@ impl ShardService for ShardServer {
                     sequences: SequenceTable::new(),
                 };
                 state.dsa_top_k = top_k;
+                state.model_config = Some(config);
+                n
+            }
+            #[cfg(feature = "cuda")]
+            Loaded::MlaGpu { gpu, config } => {
+                let n = gpu.device_block_count() as u32;
+                state.layers = ShardLayers::MlaGpu {
+                    gpu,
+                    sequences: SequenceTable::new(),
+                };
+                // The engine holds the top-k it was built with; the shard's
+                // copy would only be a second, unread source of truth.
+                state.dsa_top_k = None;
                 state.model_config = Some(config);
                 n
             }

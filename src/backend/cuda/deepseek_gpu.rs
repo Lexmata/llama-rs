@@ -49,13 +49,15 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig};
 
 use crate::backend::{BackendError, BackendResult, GpuInference};
-use crate::model::deepseek::{DeepSeekFfn, DeepSeekModel};
+use crate::model::deepseek::{DeepSeekFfn, DeepSeekLayer, DeepSeekModel};
 use crate::model::speculative::SpeculativeBackend;
 use crate::model::streaming::{ExpertStore, VramExpertCache};
 use crate::model::{ModelError, ModelResult};
 use crate::tensor::Tensor;
 
-use super::dequant_weights::{GpuWeightStore, upload_deepseek_weights};
+use super::dequant_weights::{
+    GpuWeightStore, upload_deepseek_layer_weights, upload_deepseek_weights,
+};
 use super::gpu_only::{
     add_gpu_rows, linear_gpu_rows, mla_attn_gpu_rows, mla_attn_sparse_gpu_rows,
     mla_rope_write_gpu_rows, mul_gpu_rows, norm_gpu_rows, silu_gpu_rows,
@@ -414,8 +416,141 @@ struct DsaGpu {
     topk_out: Vec<u32>,
 }
 
+/// What this engine holds weights for.
+///
+/// `Full` is the single-node engine: the whole `DeepSeekModel` (embedding,
+/// every layer, output head, optional MTP head), entered by token id through
+/// [`DeepSeekGpuInference::process_tokens`]. `Range` is a pipeline shard's
+/// slice `first..first + layers.len()` of the SAME stack, entered by hidden
+/// state through [`DeepSeekGpuInference::process_hidden`]: no embedding, no
+/// head, no MTP. Every per-block vector on the engine (`layer_meta`,
+/// `layer_names`, `k_caches`, ...) is indexed by `layer_idx - first` (see
+/// [`DeepSeekGpuInference::local`]); weight names and the expert store are
+/// keyed by the ABSOLUTE layer index either way, which is what lets a shard
+/// share the checkpoint's `blk.{idx}.*` names and `*.llrs-usage` heat with a
+/// single-node run.
+enum GpuBlocks {
+    /// Boxed: a `DeepSeekModel` is a few KB of struct, a `Range` is three
+    /// words, and one `GpuBlocks` lives on every engine -- so the indirection
+    /// costs a pointer hop on the cold construction path and saves the enum
+    /// (and with it every `DeepSeekGpuInference`) from carrying the larger
+    /// variant's footprint.
+    Full(Box<DeepSeekModel>),
+    Range {
+        layers: Vec<DeepSeekLayer>,
+        first: usize,
+    },
+}
+
+impl GpuBlocks {
+    fn first_layer(&self) -> usize {
+        match self {
+            GpuBlocks::Full(_) => 0,
+            GpuBlocks::Range { first, .. } => *first,
+        }
+    }
+    fn main_layers(&self) -> &[DeepSeekLayer] {
+        match self {
+            GpuBlocks::Full(m) => m.layers(),
+            GpuBlocks::Range { layers, .. } => layers,
+        }
+    }
+    fn mtp(&self) -> Option<&crate::model::deepseek::MtpHead> {
+        match self {
+            GpuBlocks::Full(m) => m.mtp(),
+            GpuBlocks::Range { .. } => None,
+        }
+    }
+    fn embed(&self, token: u32) -> BackendResult<Tensor> {
+        match self {
+            GpuBlocks::Full(m) => m
+                .embed_token_pub(token)
+                .map_err(|e| BackendError::OperationFailed(format!("embed: {e}"))),
+            GpuBlocks::Range { first, layers } => Err(BackendError::Unsupported(format!(
+                "this engine holds layer range {}..{} only (a pipeline shard): it has no \
+                 embedding table, so it cannot be entered by token id — use \
+                 process_hidden",
+                first,
+                first + layers.len()
+            ))),
+        }
+    }
+}
+
+/// What a shard-range forward returns: the hidden rows after the range's
+/// last block, and the per-row DSA selection in force at that point (`None`
+/// for a row attending densely). Both are indexed by row, so the two halves
+/// stay aligned with the `[T, hidden]` block that went in.
+pub type HiddenRows = (Vec<f32>, Vec<Option<Vec<u32>>>);
+
+/// Per-block device cache lengths (in f32 elements), recorded at build time.
+///
+/// A pipeline shard allocates one attention cache set per sequence it
+/// serves; sizing those from the buffers the builder actually produced —
+/// rather than recomputing the shapes from `ModelConfig` a second time —
+/// is what keeps a per-sequence set and the engine's own set from drifting
+/// apart if the builder's geometry ever changes.
+struct CacheGeometry {
+    /// `k_caches[i].len()`, one entry per block.
+    k: Vec<usize>,
+    /// `v_caches[i].len()`, one entry per block.
+    v: Vec<usize>,
+    /// `dsa.key_caches[i]`'s length; `None` for a block that has no indexer
+    /// key cache (a `Shared` layer, a layer with no indexer, the MTP block),
+    /// so a per-sequence set reproduces the same `None`s and
+    /// `dsa_layer_role` keeps answering what it answered before.
+    dsa_key: Vec<Option<usize>>,
+}
+
+/// One sequence's device-resident attention state on a pipeline shard: the
+/// per-block MLA K/V caches and the per-block DSA indexer key caches.
+///
+/// The shard's `SequenceTable` owns these, keyed by the coordinator's
+/// sequence id, exactly as it owns an `MlaKvCache` on the CPU path;
+/// [`DeepSeekGpuInference::process_hidden_in`] swaps one into the engine for
+/// the duration of a forward. Dropping it frees the device buffers, which is
+/// how a `Reset` (or an LRU eviction) gives a sequence's VRAM back.
+///
+/// Weights are NOT here: every sequence on a shard runs the same layer
+/// range, and the uploaded weights are what makes the fused path worth
+/// having, so they stay on the engine and are shared.
+pub struct GpuSequenceCache {
+    k_caches: Vec<CudaSlice<f32>>,
+    v_caches: Vec<CudaSlice<f32>>,
+    dsa_key_caches: Vec<Option<CudaSlice<f32>>>,
+    /// Positions written so far, i.e. `start_pos + rows` of the last forward
+    /// that used this cache. Reported, not enforced: the shard's
+    /// `SequenceTable` decides which sequence a position belongs to.
+    seq_len: usize,
+}
+
+impl GpuSequenceCache {
+    /// Device bytes this sequence holds. The number the shard's `Health`
+    /// reports as `memory_used`, so an operator can see what raising
+    /// `max_sequences` costs in VRAM.
+    pub fn memory_usage(&self) -> usize {
+        let f32s: usize = self
+            .k_caches
+            .iter()
+            .chain(self.v_caches.iter())
+            .map(|c| c.len())
+            .chain(
+                self.dsa_key_caches
+                    .iter()
+                    .filter_map(|c| c.as_ref().map(|c| c.len())),
+            )
+            .sum();
+        f32s * std::mem::size_of::<f32>()
+    }
+
+    /// Positions this sequence has written.
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+}
+
 pub struct DeepSeekGpuInference {
-    model: DeepSeekModel,
+    blocks: GpuBlocks,
     cfg: crate::model::ModelConfig,
     layer_meta: Vec<LayerMeta>,
     /// Static per-layer GPU weight names, precomputed once (see
@@ -450,6 +585,17 @@ pub struct DeepSeekGpuInference {
     // Per-layer KV caches: K [heads, max_seq, qk_head], V [heads, max_seq, v_head].
     k_caches: Vec<CudaSlice<f32>>,
     v_caches: Vec<CudaSlice<f32>>,
+
+    /// Shapes of `k_caches` / `v_caches` / `dsa.key_caches`, so a pipeline
+    /// shard can allocate additional per-sequence sets ([`GpuSequenceCache`])
+    /// identical to the ones built here.
+    cache_geometry: CacheGeometry,
+    /// True while `k_caches` / `v_caches` / `dsa.key_caches` are held by a
+    /// [`GpuSequenceCache`] instead of by the engine, i.e. between
+    /// `take_sequence_cache` and the swap inside `process_hidden_in`. Every
+    /// forward entry point refuses to run in that state rather than indexing
+    /// the empty vectors left behind.
+    caches_detached: bool,
 
     // Rope table.
     inv_freq: CudaSlice<f32>,
@@ -661,6 +807,49 @@ fn validate_dsa_supported(
 }
 
 impl DeepSeekGpuInference {
+    /// Fused engine over `layers`, which are blocks `first_layer..first_layer
+    /// + layers.len()` of a model described by `cfg` — the pipeline-shard
+    /// form of [`Self::from_model`]. Entered through [`Self::process_hidden`].
+    ///
+    /// `dsa_top_k` plays the role `DeepSeekModel::dsa_top_k` plays for the
+    /// full model (`None` = dense attention everywhere, `--dsa off`); a shard
+    /// gets it from the coordinator's `Configure`, not from a model it does
+    /// not own.
+    pub fn from_layer_range(
+        layers: Vec<DeepSeekLayer>,
+        first_layer: usize,
+        cfg: crate::model::ModelConfig,
+        max_seq: usize,
+        expert_store: Option<Arc<ExpertStore>>,
+        vram_budget: Option<u64>,
+        dsa_top_k: Option<usize>,
+    ) -> BackendResult<Self> {
+        if layers.is_empty() {
+            return Err(BackendError::Unsupported(
+                "from_layer_range: an empty layer range has nothing to run".into(),
+            ));
+        }
+        if first_layer + layers.len() > cfg.num_layers {
+            return Err(BackendError::Unsupported(format!(
+                "from_layer_range: layers {}..{} exceed the model's {} layers",
+                first_layer,
+                first_layer + layers.len(),
+                cfg.num_layers
+            )));
+        }
+        Self::build(
+            GpuBlocks::Range {
+                layers,
+                first: first_layer,
+            },
+            cfg,
+            max_seq,
+            expert_store,
+            vram_budget,
+            dsa_top_k,
+        )
+    }
+
     pub fn from_model(
         model: DeepSeekModel,
         max_seq: usize,
@@ -707,16 +896,53 @@ impl DeepSeekGpuInference {
             ));
         }
 
+        let cfg = model.config().clone();
+        let dsa_top_k = model.dsa_top_k();
+        Self::build(
+            GpuBlocks::Full(Box::new(model)),
+            cfg,
+            max_seq,
+            expert_store,
+            vram_budget,
+            dsa_top_k,
+        )
+    }
+
+    /// Shared constructor body of [`Self::from_model`] and
+    /// [`Self::from_layer_range`]. Everything per-block below is built over
+    /// `blocks` in stack order, so a `Range` allocates state for its own
+    /// layers only; absolute layer indices (weight names, DSA scheduling, the
+    /// expert store) come from `blocks.first_layer() + i`.
+    fn build(
+        blocks: GpuBlocks,
+        cfg: crate::model::ModelConfig,
+        max_seq: usize,
+        expert_store: Option<Arc<ExpertStore>>,
+        vram_budget: Option<u64>,
+        dsa_top_k: Option<usize>,
+    ) -> BackendResult<Self> {
         let ctx = cudarc::driver::CudaContext::new(0)
             .map_err(|e| BackendError::InitializationFailed(format!("CUDA init: {e}")))?;
         let stream = ctx.default_stream();
         let kernels = CudaKernels::new(Arc::clone(&ctx))?;
 
-        eprintln!("Uploading DeepSeek weights to GPU (fused path)...");
-        let weights = upload_deepseek_weights(Arc::clone(&stream), &model)?;
+        let first_layer = blocks.first_layer();
+        let weights = match &blocks {
+            GpuBlocks::Full(model) => {
+                eprintln!("Uploading DeepSeek weights to GPU (fused path)...");
+                upload_deepseek_weights(Arc::clone(&stream), model)?
+            }
+            GpuBlocks::Range { layers, first } => {
+                eprintln!(
+                    "Uploading DeepSeek layers {}..{} to GPU (fused path)...",
+                    first,
+                    first + layers.len()
+                );
+                upload_deepseek_layer_weights(Arc::clone(&stream), layers)?
+            }
+        };
         let vram_mb = weights.vram_usage() as f64 / (1024.0 * 1024.0);
 
-        let cfg = model.config().clone();
         let heads = cfg.num_heads;
         let qk_head = cfg.mla.qk_head_dim();
         let v_head = cfg.mla.v_head_dim;
@@ -744,31 +970,31 @@ impl DeepSeekGpuInference {
         // `num_nextn_predict_layers > 0`: a head the loader dropped (e.g.
         // quantized below the MTP floor) is never drafted from, so a model
         // that declares MTP but did not load it allocates nothing extra.
-        let blocks: Vec<&crate::model::deepseek::DeepSeekLayer> = model
-            .layers()
+        let block_refs: Vec<&crate::model::deepseek::DeepSeekLayer> = blocks
+            .main_layers()
             .iter()
-            .chain(model.mtp().map(|m| &m.block))
+            .chain(blocks.mtp().map(|m| &m.block))
             .collect();
 
         // One K/V pair per block. The draft block's pair (Task 7, Step 2) is
         // sized exactly as any single main layer's and is never written by
         // the main stack: `process_tokens` only ever loops `0..num_layers`,
         // and only `draft` addresses index `num_layers`.
-        let mut k_caches = Vec::with_capacity(blocks.len());
-        let mut v_caches = Vec::with_capacity(blocks.len());
-        for _ in 0..blocks.len() {
+        let mut k_caches = Vec::with_capacity(block_refs.len());
+        let mut v_caches = Vec::with_capacity(block_refs.len());
+        for _ in 0..block_refs.len() {
             k_caches.push(alloc(heads * max_seq * qk_head)?);
             v_caches.push(alloc(heads * max_seq * v_head)?);
         }
 
         // The rope inv_freq (YaRN-scaled) is precomputed on every MlaLayer;
         // all layers share it. Same for the cos/sin mscale.
-        let first_mla = &model.layers()[0].mla;
+        let first_mla = &block_refs[0].mla;
         let inv_freq = stream
             .clone_htod(&first_mla.rope_inv_freq)
             .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?;
 
-        let layer_meta: Vec<LayerMeta> = blocks
+        let layer_meta: Vec<LayerMeta> = block_refs
             .iter()
             .map(|l| LayerMeta {
                 has_q_lora: l.mla.q_proj.is_none(),
@@ -783,7 +1009,7 @@ impl DeepSeekGpuInference {
         let layer_names: Vec<LayerWeightNames> = layer_meta
             .iter()
             .enumerate()
-            .map(|(layer_idx, m)| LayerWeightNames::new(layer_idx, m.is_moe, cfg.num_experts))
+            .map(|(i, m)| LayerWeightNames::new(first_layer + i, m.is_moe, cfg.num_experts))
             .collect();
 
         let expert_inter = cfg.expert_intermediate_size.max(1);
@@ -836,15 +1062,15 @@ impl DeepSeekGpuInference {
         // DSA (GLM-5.2): active only when the model carries indexers AND the
         // runtime top-k is set (`--dsa off` clears it).
         let dsa = match (
-            model.dsa_top_k(),
-            model.layers().iter().find_map(|l| l.dsa.as_ref()),
+            dsa_top_k,
+            blocks.main_layers().iter().find_map(|l| l.dsa.as_ref()),
         ) {
             (Some(top_k), Some(first)) if top_k > 0 => {
                 let (h_i, d_i) = (first.index_n_heads, first.index_head_dim);
 
                 validate_dsa_supported(
                     cfg.mla.q_lora_rank,
-                    &blocks
+                    &block_refs
                         .iter()
                         .zip(&layer_meta)
                         .map(|(l, m)| DsaLayerShape {
@@ -871,11 +1097,11 @@ impl DeepSeekGpuInference {
                 // path applies via `DeepSeekModel::dsa_layer_is_scheduled`,
                 // so both backends compute on exactly the same layers — the
                 // premise of the whole fused DSA path.
-                let scheduled: Vec<bool> = (0..blocks.len())
-                    .map(|layer_idx| {
+                let scheduled: Vec<bool> = (0..block_refs.len())
+                    .map(|i| {
                         cfg.dsa
                             .as_ref()
-                            .is_some_and(|d| d.layer_is_scheduled(layer_idx))
+                            .is_some_and(|d| d.layer_is_scheduled(first_layer + i))
                     })
                     .collect();
                 // `index_share_for_mtp_iteration` (CAI-31): when set, the
@@ -893,19 +1119,18 @@ impl DeepSeekGpuInference {
                     .dsa
                     .as_ref()
                     .is_some_and(|d| d.index_share_for_mtp_iteration);
-                let key_caches = blocks
+                let key_caches = block_refs
                     .iter()
                     .enumerate()
-                    .map(|(layer_idx, l)| {
+                    .map(|(i, l)| {
+                        let layer_idx = first_layer + i;
                         let shares = layer_idx == cfg.num_layers && index_share_for_mtp;
                         match l.dsa {
                             // `is_some_and`, matching the CPU path exactly: a
                             // layer with a loaded indexer but no `config.dsa` is
                             // inconsistent state, and both backends resolve it
                             // the same way (dense) rather than disagreeing.
-                            Some(_) if scheduled[layer_idx] && !shares => {
-                                alloc(max_seq * d_i).map(Some)
-                            }
+                            Some(_) if scheduled[i] && !shares => alloc(max_seq * d_i).map(Some),
                             _ => Ok(None),
                         }
                     })
@@ -941,7 +1166,7 @@ impl DeepSeekGpuInference {
         // `lm_head`, so its name is `output.weight` and no formatted name
         // would find it. Reading the name the uploader keyed on is the only
         // way the two cannot drift.
-        let mtp = match model.mtp() {
+        let mtp = match blocks.mtp() {
             None => None,
             Some(head) => {
                 let name = |t: &crate::tensor::Tensor, what: &str| -> BackendResult<String> {
@@ -968,8 +1193,27 @@ impl DeepSeekGpuInference {
             None => (0, 0),
         };
 
+        // Recorded from the buffers just built, so a per-sequence set
+        // (`take_sequence_cache`) is shaped by what exists rather than by a
+        // second, independently-maintained copy of the sizing arithmetic.
+        let cache_geometry = CacheGeometry {
+            k: k_caches.iter().map(|c| c.len()).collect(),
+            v: v_caches.iter().map(|c| c.len()).collect(),
+            dsa_key: dsa
+                .as_ref()
+                .map(|d| {
+                    d.key_caches
+                        .iter()
+                        .map(|c| c.as_ref().map(|c| c.len()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+
         let this = Self {
             cfg: cfg.clone(),
+            cache_geometry,
+            caches_detached: false,
             layer_meta,
             layer_names,
             stream: Arc::clone(&stream),
@@ -1031,12 +1275,12 @@ impl DeepSeekGpuInference {
             mtp,
             mtp_fused: alloc(mtp_fused_len)?,
             mtp_hidden_in: alloc(mtp_hidden_len)?,
-            model,
+            blocks,
         };
         eprintln!(
             "DeepSeek fused GPU inference ready: {:.1} MB VRAM, {} layers",
             vram_mb,
-            this.model.config().num_layers
+            this.layer_meta.len()
         );
         Ok(this)
     }
@@ -1071,11 +1315,12 @@ impl DeepSeekGpuInference {
     /// it layer for layer or the two backends attend over different
     /// positions.
     fn dsa_layer_role(&self, layer_idx: usize) -> DsaLayerRole {
+        let li = self.local(layer_idx);
         match self.dsa.as_ref() {
             // A key cache exists exactly for scheduled layers with loaded
             // indexer weights (see the `key_caches` field).
-            Some(dsa) if dsa.key_caches[layer_idx].is_some() => DsaLayerRole::Computes,
-            Some(dsa) if dsa.scheduled[layer_idx] => DsaLayerRole::ClearsCarried,
+            Some(dsa) if dsa.key_caches[li].is_some() => DsaLayerRole::Computes,
+            Some(dsa) if dsa.scheduled[li] => DsaLayerRole::ClearsCarried,
             Some(_) => DsaLayerRole::ReusesCarried,
             // No DSA state at all (`--dsa off`, or a model with no indexers):
             // nothing is ever carried, so every layer is dense either way.
@@ -1154,11 +1399,12 @@ impl DeepSeekGpuInference {
         // launch below is sized from it.
         let t = carried_selection.len();
         let max_seq = self.max_seq;
+        let li = self.local(layer_idx);
         let Some(dsa) = self.dsa.as_mut() else {
             carried_selection.fill(None);
             return Ok(());
         };
-        let Some(key_cache) = dsa.key_caches[layer_idx].as_mut() else {
+        let Some(key_cache) = dsa.key_caches[li].as_mut() else {
             carried_selection.fill(None);
             return Ok(());
         };
@@ -1169,7 +1415,7 @@ impl DeepSeekGpuInference {
             &self.kernels,
             &self.weights,
             &self.stream,
-            &self.layer_names[layer_idx].idx_k,
+            &self.layer_names[li].idx_k,
             None,
             0,
             0,
@@ -1183,8 +1429,8 @@ impl DeepSeekGpuInference {
             &self.stream,
             d_i,
             self.cfg.norm_eps,
-            &self.layer_names[layer_idx].idx_k_norm,
-            &self.layer_names[layer_idx].idx_k_norm_bias,
+            &self.layer_names[li].idx_k_norm,
+            &self.layer_names[li].idx_k_norm_bias,
             0,
             0,
             t,
@@ -1247,7 +1493,7 @@ impl DeepSeekGpuInference {
             &self.kernels,
             &self.weights,
             &self.stream,
-            &self.layer_names[layer_idx].idx_q_b,
+            &self.layer_names[li].idx_q_b,
             None,
             0,
             0,
@@ -1273,7 +1519,7 @@ impl DeepSeekGpuInference {
             &self.kernels,
             &self.weights,
             &self.stream,
-            &self.layer_names[layer_idx].idx_proj,
+            &self.layer_names[li].idx_proj,
             None,
             0,
             0,
@@ -1409,10 +1655,7 @@ impl DeepSeekGpuInference {
         // that guard without giving this call the head's own table: the
         // difference is invisible in the emitted tokens and shows up only as
         // a collapsed acceptance rate.
-        let emb = self
-            .model
-            .embed_token_pub(token)
-            .map_err(|e| BackendError::OperationFailed(format!("MTP embed: {e}")))?;
+        let emb = self.blocks.embed(token)?;
         self.stream
             .memcpy_htod(emb.as_f32()?, &mut self.hidden.slice_mut(0..hidden_size))
             .map_err(|e| BackendError::OperationFailed(format!("MTP embed upload: {e}")))?;
@@ -1537,23 +1780,38 @@ impl DeepSeekGpuInference {
     /// draft block lives on `DeepSeekModel::mtp`, and the fused path merely
     /// addresses it as one past the main stack (see `from_model`'s `blocks`).
     fn block(&self, layer_idx: usize) -> BackendResult<&crate::model::deepseek::DeepSeekLayer> {
-        if let Some(layer) = self.model.layers().get(layer_idx) {
+        let first = self.blocks.first_layer();
+        if let Some(layer) = layer_idx
+            .checked_sub(first)
+            .and_then(|i| self.blocks.main_layers().get(i))
+        {
             return Ok(layer);
         }
         if layer_idx == self.cfg.num_layers
-            && let Some(mtp) = self.model.mtp()
+            && let Some(mtp) = self.blocks.mtp()
         {
             return Ok(&mtp.block);
         }
         Err(BackendError::OperationFailed(format!(
-            "no block at index {layer_idx} ({} main layers, MTP draft block {})",
-            self.cfg.num_layers,
-            if self.model.mtp().is_some() {
+            "no block at index {layer_idx} (this engine holds layers {}..{}, MTP draft block {})",
+            first,
+            first + self.blocks.main_layers().len(),
+            if self.blocks.mtp().is_some() {
                 "loaded"
             } else {
                 "absent"
             },
         )))
+    }
+
+    /// Index of absolute block `layer_idx` into this engine's per-block
+    /// vectors (`layer_meta`, `layer_names`, `k_caches`, `v_caches`, the DSA
+    /// `key_caches`/`scheduled`). Identity for a `Full` engine; `layer_idx -
+    /// first` for a `Range`. Every per-block lookup goes through here so a
+    /// shard's vectors can be sized to its own layers only.
+    #[inline]
+    fn local(&self, layer_idx: usize) -> usize {
+        layer_idx - self.blocks.first_layer()
     }
 
     /// One block's forward over `n_rows` rows: attention (norm, Q/KV
@@ -1602,10 +1860,11 @@ impl DeepSeekGpuInference {
             top_k,
         } = dims;
         let t = carried_selection.len();
-        let meta_q_lora = self.layer_meta[layer_idx].has_q_lora;
-        let meta_is_moe = self.layer_meta[layer_idx].is_moe;
-        let meta_mscale = self.layer_meta[layer_idx].cos_sin_mscale;
-        let meta_softmax_scale = self.layer_meta[layer_idx].softmax_scale;
+        let li = self.local(layer_idx);
+        let meta_q_lora = self.layer_meta[li].has_q_lora;
+        let meta_is_moe = self.layer_meta[li].is_moe;
+        let meta_mscale = self.layer_meta[li].cos_sin_mscale;
+        let meta_softmax_scale = self.layer_meta[li].softmax_scale;
 
         // ---- Attention: batched norm + Q/KV projections (row-parallel, no cross-row dependency) ----
         norm_gpu_rows(
@@ -1614,7 +1873,7 @@ impl DeepSeekGpuInference {
             &self.stream,
             hidden_size,
             norm_eps,
-            &self.layer_names[layer_idx].attn_norm,
+            &self.layer_names[li].attn_norm,
             "__no_bias__",
             0,
             0,
@@ -1628,7 +1887,7 @@ impl DeepSeekGpuInference {
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &self.layer_names[layer_idx].attn_q,
+                &self.layer_names[li].attn_q,
                 None,
                 0,
                 0,
@@ -1641,7 +1900,7 @@ impl DeepSeekGpuInference {
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &self.layer_names[layer_idx].attn_q_a,
+                &self.layer_names[li].attn_q_a,
                 None,
                 0,
                 0,
@@ -1655,7 +1914,7 @@ impl DeepSeekGpuInference {
                 &self.stream,
                 q_lora_rank,
                 norm_eps,
-                &self.layer_names[layer_idx].attn_q_a_norm,
+                &self.layer_names[li].attn_q_a_norm,
                 "__no_bias__",
                 0,
                 0,
@@ -1667,7 +1926,7 @@ impl DeepSeekGpuInference {
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &self.layer_names[layer_idx].attn_q_b,
+                &self.layer_names[li].attn_q_b,
                 None,
                 0,
                 0,
@@ -1681,7 +1940,7 @@ impl DeepSeekGpuInference {
             &self.kernels,
             &self.weights,
             &self.stream,
-            &self.layer_names[layer_idx].attn_kv_a_mqa,
+            &self.layer_names[li].attn_kv_a_mqa,
             None,
             0,
             0,
@@ -1711,7 +1970,7 @@ impl DeepSeekGpuInference {
             &self.stream,
             kv_lora,
             norm_eps,
-            &self.layer_names[layer_idx].attn_kv_a_norm,
+            &self.layer_names[li].attn_kv_a_norm,
             "__no_bias__",
             0,
             0,
@@ -1723,7 +1982,7 @@ impl DeepSeekGpuInference {
             &self.kernels,
             &self.weights,
             &self.stream,
-            &self.layer_names[layer_idx].attn_kv_b,
+            &self.layer_names[li].attn_kv_b,
             None,
             0,
             0,
@@ -1777,8 +2036,8 @@ impl DeepSeekGpuInference {
             &mut self.q_buf,
             &self.kva_buf,
             &self.kvb_buf,
-            &mut self.k_caches[layer_idx],
-            &mut self.v_caches[layer_idx],
+            &mut self.k_caches[li],
+            &mut self.v_caches[li],
             &self.inv_freq,
             meta_mscale,
             &self.positions_buf,
@@ -1856,8 +2115,8 @@ impl DeepSeekGpuInference {
                         &self.kernels,
                         &self.stream,
                         &self.q_buf,
-                        &self.k_caches[layer_idx],
-                        &self.v_caches[layer_idx],
+                        &self.k_caches[li],
+                        &self.v_caches[li],
                         &mut self.scores_scratch,
                         &mut self.attn_out,
                         &dsa.sel,
@@ -1876,8 +2135,8 @@ impl DeepSeekGpuInference {
                         &self.kernels,
                         &self.stream,
                         &self.q_buf,
-                        &self.k_caches[layer_idx],
-                        &self.v_caches[layer_idx],
+                        &self.k_caches[li],
+                        &self.v_caches[li],
                         &mut self.scores_scratch,
                         &mut self.attn_out,
                         &self.positions_buf,
@@ -1900,7 +2159,7 @@ impl DeepSeekGpuInference {
             &self.kernels,
             &self.weights,
             &self.stream,
-            &self.layer_names[layer_idx].attn_output,
+            &self.layer_names[li].attn_output,
             None,
             0,
             0,
@@ -1927,7 +2186,7 @@ impl DeepSeekGpuInference {
             &self.stream,
             hidden_size,
             norm_eps,
-            &self.layer_names[layer_idx].ffn_norm,
+            &self.layer_names[li].ffn_norm,
             "__no_bias__",
             0,
             0,
@@ -1949,9 +2208,9 @@ impl DeepSeekGpuInference {
                 &mut self.ffn_up,
                 &mut self.ffn_act,
                 &mut self.ffn_down,
-                &self.layer_names[layer_idx].ffn_gate,
-                &self.layer_names[layer_idx].ffn_up,
-                &self.layer_names[layer_idx].ffn_down,
+                &self.layer_names[li].ffn_gate,
+                &self.layer_names[li].ffn_up,
+                &self.layer_names[li].ffn_down,
                 intermediate_size,
                 RowSpan {
                     in_row: 0,
@@ -2173,9 +2432,9 @@ impl DeepSeekGpuInference {
                             &mut self.ffn_up,
                             &mut self.ffn_act,
                             &mut self.ffn_down,
-                            &self.layer_names[layer_idx].expert_gate[e],
-                            &self.layer_names[layer_idx].expert_up[e],
-                            &self.layer_names[layer_idx].expert_down[e],
+                            &self.layer_names[li].expert_gate[e],
+                            &self.layer_names[li].expert_up[e],
+                            &self.layer_names[li].expert_down[e],
                             e_inter,
                             RowSpan {
                                 in_row: row,
@@ -2205,9 +2464,9 @@ impl DeepSeekGpuInference {
                         &mut self.ffn_up,
                         &mut self.ffn_act,
                         &mut self.ffn_down,
-                        &self.layer_names[layer_idx].ffn_gate_shexp,
-                        &self.layer_names[layer_idx].ffn_up_shexp,
-                        &self.layer_names[layer_idx].ffn_down_shexp,
+                        &self.layer_names[li].ffn_gate_shexp,
+                        &self.layer_names[li].ffn_up_shexp,
+                        &self.layer_names[li].ffn_down_shexp,
                         shexp_inter,
                         RowSpan {
                             in_row: row,
@@ -2265,6 +2524,343 @@ impl DeepSeekGpuInference {
     /// counts those loops as separate passes. See
     /// `gpu_batched_pass_count_advances_once_per_call` in
     /// `tests/glm_dsa_gpu.rs`.
+    /// Refresh the VRAM cache's pinned tier from the RAM store's routing heat
+    /// (spec §3); the same step `process_tokens` performs inline. No-op when
+    /// experts are resident.
+    fn mark_hot_experts(&mut self) {
+        if let Some(store) = self.expert_store.as_ref() {
+            let hot: Vec<(usize, usize)> = store
+                .heat_snapshot()
+                .into_iter()
+                .take(256)
+                .map(|(key, _heat)| key)
+                .collect();
+            self.vram_cache.mark_hot(&hot);
+        }
+    }
+
+    /// Pipeline-shard entry point for ONE batch of at most
+    /// [`MAX_BATCH_ROWS`] rows: run this engine's blocks over `t =
+    /// hidden.len() / hidden_size` rows of hidden state (row `r` at absolute
+    /// position `start_pos + r`) and return the rows after the last block,
+    /// pre-`output_norm`. This is [`Self::process_tokens`] minus the
+    /// embedding lookup at the front and the head at the back, which is
+    /// exactly what a shard in the middle of a pipeline is: the coordinator
+    /// embeds, each shard runs its range, the coordinator applies the head.
+    ///
+    /// `carried_in` and the returned selections are the DSA positions a
+    /// `Full` indexer layer selected and the following `Shared` layers reuse,
+    /// in the same host-side per-row form the CPU shard path carries over the
+    /// wire (`ForwardRequest::row_selections`). When a stage boundary falls
+    /// between a `Full` and a `Shared` layer the selection must travel with
+    /// the hidden state or the receiving stage attends over nothing, so
+    /// `carried_in[r] = Some(positions)` means row `r` starts this range with
+    /// that selection in force, and the returned `Some(positions)` at `r` is
+    /// the selection in force for that row after the last block. A dense
+    /// engine (`dsa_top_k == None`) ignores incoming selections and returns
+    /// `None` for every row, mirroring the CPU path under `--dsa off`.
+    ///
+    /// `carried_in` must have one entry per row: the count is the wire's, and
+    /// a shorter slice would silently drop a row's selection (that row would
+    /// attend densely and the pipeline would produce a different, wrong
+    /// answer with no error anywhere).
+    ///
+    /// The KV and DSA indexer key caches used are whichever ones the engine
+    /// currently holds; a shard serving several sequences swaps a sequence's
+    /// own set in first -- see [`Self::process_hidden_in`], which is what the
+    /// shard actually calls.
+    ///
+    /// Same kernels in the same order as `process_tokens`, so a range over
+    /// the whole stack — or any chain of ranges — reproduces the full model's
+    /// hidden state bit for bit (see `tests/glm_dsa_gpu.rs`,
+    /// `gpu_layer_range_*`).
+    pub fn process_hidden_rows(
+        &mut self,
+        hidden: &[f32],
+        start_pos: usize,
+        carried_in: &[Option<Vec<u32>>],
+    ) -> BackendResult<HiddenRows> {
+        let hidden_size = self.cfg.hidden_size;
+        if hidden_size == 0 || !hidden.len().is_multiple_of(hidden_size) {
+            return Err(BackendError::OperationFailed(format!(
+                "process_hidden: {} values is not a whole number of {hidden_size}-wide rows",
+                hidden.len()
+            )));
+        }
+        let t = hidden.len() / hidden_size;
+        if t == 0 || t > MAX_BATCH_ROWS {
+            return Err(BackendError::OperationFailed(format!(
+                "process_hidden: {t} rows is outside 1..={MAX_BATCH_ROWS}"
+            )));
+        }
+        if carried_in.len() != t {
+            return Err(BackendError::OperationFailed(format!(
+                "process_hidden: {} carried DSA selections for {t} hidden rows",
+                carried_in.len()
+            )));
+        }
+        if start_pos + t > self.max_seq {
+            return Err(BackendError::OperationFailed(format!(
+                "context length exceeded: {start_pos} + {t} > {}",
+                self.max_seq
+            )));
+        }
+        // A cache set handed to a sequence (`take_sequence_cache`) leaves the
+        // engine with no per-block buffers of its own; entering here would
+        // index empty vectors. Refused rather than left to panic, and never
+        // reachable through `process_hidden_in`, which swaps a set back in.
+        if self.caches_detached {
+            return Err(BackendError::OperationFailed(
+                "this engine's KV caches are held by a per-sequence GpuSequenceCache; \
+                 enter through process_hidden_in"
+                    .into(),
+            ));
+        }
+        #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
+        crate::model::FORWARD_BATCH_PASS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        self.mark_hot_experts();
+        let dims = LayerDims::from_config(&self.cfg);
+
+        self.stream
+            .memcpy_htod(hidden, &mut self.hidden.slice_mut(0..t * hidden_size))
+            .map_err(|e| BackendError::OperationFailed(format!("hidden upload: {e}")))?;
+        let positions_host: Vec<i32> = (0..t).map(|row| (start_pos + row) as i32).collect();
+        self.stream
+            .memcpy_htod(&positions_host, &mut self.positions_buf.slice_mut(0..t))
+            .map_err(|e| BackendError::OperationFailed(format!("positions upload: {e}")))?;
+
+        let mut carried_selection: Vec<Option<usize>> = vec![None; t];
+        let max_seq = self.max_seq;
+        if let Some(dsa) = self.dsa.as_mut() {
+            for (row, sel) in carried_in.iter().enumerate() {
+                let Some(sel) = sel.as_deref() else { continue };
+                if sel.len() > max_seq {
+                    return Err(BackendError::OperationFailed(format!(
+                        "process_hidden: row {row}'s carried selection of {} positions \
+                         exceeds max_seq {max_seq}",
+                        sel.len()
+                    )));
+                }
+                // Row `row`'s slice of `dsa.sel`, exactly where
+                // `dsa_select_rows` would have written it had the `Full`
+                // layer been ours.
+                let host: Vec<i32> = sel.iter().map(|&p| p as i32).collect();
+                let base = row * max_seq;
+                self.stream
+                    .memcpy_htod(&host, &mut dsa.sel.slice_mut(base..base + host.len()))
+                    .map_err(|e| {
+                        BackendError::OperationFailed(format!("carried sel upload: {e}"))
+                    })?;
+                carried_selection[row] = Some(host.len());
+            }
+        }
+
+        let first = self.blocks.first_layer();
+        let count = self.blocks.main_layers().len();
+        for layer_idx in first..first + count {
+            self.run_layer(layer_idx, dims, start_pos, &mut carried_selection)?;
+        }
+        self.pos = start_pos + t;
+
+        let out = self
+            .stream
+            .clone_dtoh(&self.hidden.slice(0..t * hidden_size))
+            .map_err(|e| BackendError::OperationFailed(format!("hidden dl: {e}")))?;
+        let mut carried_out: Vec<Option<Vec<u32>>> = vec![None; t];
+        if let Some(dsa) = self.dsa.as_ref() {
+            for (row, len) in carried_selection.iter().enumerate() {
+                let Some(n) = *len else { continue };
+                let base = row * max_seq;
+                let mut host = vec![0i32; n];
+                self.stream
+                    .memcpy_dtoh(&dsa.sel.slice(base..base + n), &mut host)
+                    .map_err(|e| BackendError::OperationFailed(format!("carried sel dl: {e}")))?;
+                carried_out[row] = Some(host.into_iter().map(|p| p as u32).collect());
+            }
+        }
+        Ok((out, carried_out))
+    }
+
+    /// Single-selection form of [`Self::process_hidden_rows`]: `carried_in`
+    /// describes one token, so it is only meaningful for a one-row call, and
+    /// the returned selection is row 0's — `None` for a multi-row batch,
+    /// where "the" selection does not exist. Kept because a decode step, the
+    /// case the DSA hand-off actually crosses a stage boundary in, is exactly
+    /// this shape.
+    pub fn process_hidden(
+        &mut self,
+        hidden: &[f32],
+        start_pos: usize,
+        carried_in: Option<&[u32]>,
+    ) -> BackendResult<(Vec<f32>, Option<Vec<u32>>)> {
+        let hidden_size = self.cfg.hidden_size;
+        if hidden_size == 0 || !hidden.len().is_multiple_of(hidden_size) {
+            return Err(BackendError::OperationFailed(format!(
+                "process_hidden: {} values is not a whole number of {hidden_size}-wide rows",
+                hidden.len()
+            )));
+        }
+        let t = hidden.len() / hidden_size;
+        if carried_in.is_some() && t != 1 {
+            return Err(BackendError::OperationFailed(format!(
+                "process_hidden: a carried DSA selection describes one token, but {t} rows \
+                 were given"
+            )));
+        }
+        let mut carried: Vec<Option<Vec<u32>>> = vec![None; t.max(1)];
+        if let (Some(sel), Some(slot)) = (carried_in, carried.first_mut()) {
+            *slot = Some(sel.to_vec());
+        }
+        let (out, carried_out) = self.process_hidden_rows(hidden, start_pos, &carried[..t])?;
+        let one = if t == 1 {
+            carried_out.into_iter().next().flatten()
+        } else {
+            None
+        };
+        Ok((out, one))
+    }
+
+    /// The shard's entry point: run `hidden` (`[T, hidden_size]`, any `T`)
+    /// against `cache`'s attention state rather than the engine's own.
+    ///
+    /// A shard holds one set of weights and, like every other shard path, one
+    /// KV/DSA cache set PER SEQUENCE (`SequenceTable`). The kernels read the
+    /// caches off `self`, so a sequence's set is swapped in for the duration
+    /// of its forward and swapped straight back out — a `Vec<CudaSlice>` move,
+    /// no device traffic — which is what lets several pipelined sequences
+    /// share one engine without sharing a single position's keys.
+    ///
+    /// `T` is not capped: the coordinator sends a whole prompt as one
+    /// `[T, hidden]` prefill, so rows are run in [`MAX_BATCH_ROWS`] chunks,
+    /// the same chunking `GpuInference::prefill_tokens` applies to a
+    /// single-node prefill. Chunk boundaries are invisible in the result:
+    /// chunk `c` runs at `start_pos + c * MAX_BATCH_ROWS` against the KV every
+    /// earlier chunk already wrote, which is the same causal order a single
+    /// batch of `T` rows would have had.
+    pub fn process_hidden_in(
+        &mut self,
+        cache: &mut GpuSequenceCache,
+        hidden: &[f32],
+        start_pos: usize,
+        carried_in: &[Option<Vec<u32>>],
+    ) -> BackendResult<HiddenRows> {
+        self.swap_sequence_cache(cache);
+        let result = self.process_hidden_chunked(hidden, start_pos, carried_in);
+        self.swap_sequence_cache(cache);
+        if result.is_ok() {
+            let hidden_size = self.cfg.hidden_size.max(1);
+            cache.seq_len = start_pos + hidden.len() / hidden_size;
+        }
+        result
+    }
+
+    /// [`Self::process_hidden_rows`] over an unbounded row count, in
+    /// [`MAX_BATCH_ROWS`] chunks. Private because the cache swap in
+    /// [`Self::process_hidden_in`] is not optional for a shard.
+    fn process_hidden_chunked(
+        &mut self,
+        hidden: &[f32],
+        start_pos: usize,
+        carried_in: &[Option<Vec<u32>>],
+    ) -> BackendResult<HiddenRows> {
+        let hidden_size = self.cfg.hidden_size;
+        if hidden_size == 0 || !hidden.len().is_multiple_of(hidden_size) {
+            return Err(BackendError::OperationFailed(format!(
+                "process_hidden: {} values is not a whole number of {hidden_size}-wide rows",
+                hidden.len()
+            )));
+        }
+        let t = hidden.len() / hidden_size;
+        if carried_in.len() != t {
+            return Err(BackendError::OperationFailed(format!(
+                "process_hidden: {} carried DSA selections for {t} hidden rows",
+                carried_in.len()
+            )));
+        }
+        if t <= MAX_BATCH_ROWS {
+            return self.process_hidden_rows(hidden, start_pos, carried_in);
+        }
+        let mut out = Vec::with_capacity(hidden.len());
+        let mut carried_out = Vec::with_capacity(t);
+        for (chunk, sels) in hidden
+            .chunks(MAX_BATCH_ROWS * hidden_size)
+            .zip(carried_in.chunks(MAX_BATCH_ROWS))
+        {
+            let pos = start_pos + out.len() / hidden_size;
+            let (rows, sel) = self.process_hidden_rows(chunk, pos, sels)?;
+            out.extend_from_slice(&rows);
+            carried_out.extend(sel);
+        }
+        Ok((out, carried_out))
+    }
+
+    /// Swap `cache`'s per-block K/V and DSA indexer key buffers with the
+    /// engine's, in both directions (the same call swaps back). Moves
+    /// `Vec<CudaSlice>` handles only; nothing is copied on the device.
+    fn swap_sequence_cache(&mut self, cache: &mut GpuSequenceCache) {
+        std::mem::swap(&mut self.k_caches, &mut cache.k_caches);
+        std::mem::swap(&mut self.v_caches, &mut cache.v_caches);
+        if let Some(dsa) = self.dsa.as_mut() {
+            std::mem::swap(&mut dsa.key_caches, &mut cache.dsa_key_caches);
+        }
+        self.caches_detached = !self.caches_detached;
+    }
+
+    /// A per-sequence attention cache set for the pipeline-shard path.
+    ///
+    /// The FIRST call hands over the engine's OWN buffers, which the shard
+    /// path never enters directly (`process_hidden_in` always swaps a
+    /// sequence's set in), so a shard serving one sequence costs exactly the
+    /// VRAM a single-node engine of the same shape does. Later calls
+    /// allocate a fresh, zeroed set of the same per-block shapes; a shard
+    /// therefore pays for the sequences actually in flight, not for
+    /// `max_sequences` of them.
+    pub fn take_sequence_cache(&mut self) -> BackendResult<GpuSequenceCache> {
+        if !self.caches_detached {
+            self.caches_detached = true;
+            return Ok(GpuSequenceCache {
+                k_caches: std::mem::take(&mut self.k_caches),
+                v_caches: std::mem::take(&mut self.v_caches),
+                dsa_key_caches: self
+                    .dsa
+                    .as_mut()
+                    .map(|d| std::mem::take(&mut d.key_caches))
+                    .unwrap_or_default(),
+                seq_len: 0,
+            });
+        }
+        let alloc = |n: usize| -> BackendResult<CudaSlice<f32>> {
+            self.stream
+                .alloc_zeros::<f32>(n.max(1))
+                .map_err(|e| BackendError::AllocationFailed(format!("{e}")))
+        };
+        Ok(GpuSequenceCache {
+            k_caches: self
+                .cache_geometry
+                .k
+                .iter()
+                .map(|&n| alloc(n))
+                .collect::<BackendResult<Vec<_>>>()?,
+            v_caches: self
+                .cache_geometry
+                .v
+                .iter()
+                .map(|&n| alloc(n))
+                .collect::<BackendResult<Vec<_>>>()?,
+            dsa_key_caches: self
+                .cache_geometry
+                .dsa_key
+                .iter()
+                .map(|n| match n {
+                    Some(n) => alloc(*n).map(Some),
+                    None => Ok(None),
+                })
+                .collect::<BackendResult<Vec<_>>>()?,
+            seq_len: 0,
+        })
+    }
+
     pub fn process_tokens(
         &mut self,
         tokens: &[u32],
@@ -2348,10 +2944,7 @@ impl DeepSeekGpuInference {
         // Embedding lookup on CPU (row copy) per row, uploaded into row `r`'s
         // slice of the T-wide `hidden` buffer.
         for (row, &token_id) in tokens.iter().enumerate() {
-            let emb = self
-                .model
-                .embed_token_pub(token_id)
-                .map_err(|e| BackendError::OperationFailed(format!("embed: {e}")))?;
+            let emb = self.blocks.embed(token_id)?;
             let off = row * hidden_size;
             self.stream
                 .memcpy_htod(
@@ -2395,6 +2988,7 @@ impl DeepSeekGpuInference {
         }
 
         self.pos = start_pos + t;
+        // (A `Range` engine never gets here: `blocks.embed` refused above.)
 
         // ---- Output: batched output_norm + logits over all T rows, then select per row ----
         let want_any_logits = (0..t).any(|r| mask.logits.wants(r, t));
