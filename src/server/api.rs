@@ -42,6 +42,16 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 
     let chat_template = ChatTemplate::detect(&gguf);
     eprintln!("Chat template: {:?}", chat_template);
+    let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
+    eprintln!(
+        "Jinja chat template: {}, tool-call format: {:?}",
+        if chat_setup.renderer.is_some() {
+            "yes"
+        } else {
+            "no (legacy formats)"
+        },
+        chat_setup.tool_format
+    );
 
     let mut loader = ModelLoader::load(&config.model_path)?;
 
@@ -92,6 +102,10 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         backend: RwLock::new(backend),
         inference_semaphore: Arc::new(Semaphore::new(max_concurrent)),
         request_queue: RequestQueue::new(max_queue_depth, max_concurrent),
+        renderer: RwLock::new(chat_setup.renderer),
+        tool_format: RwLock::new(chat_setup.tool_format),
+        eog_ids: RwLock::new(chat_setup.eog_ids),
+        add_bos: RwLock::new(chat_setup.add_bos),
     });
 
     // Spawn SIGHUP handler for model hot-reload (Unix only)
@@ -136,6 +150,20 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         .route("/v1/completions", post(handlers::completions))
         .route("/v1/embeddings", post(handlers::embeddings))
         .route("/v1/models", get(handlers::list_models))
+        // Anthropic Messages API (Claude Code via ANTHROPIC_BASE_URL). Claude
+        // Code resends the whole transcript every turn, so the body can far
+        // exceed axum's 2 MiB default; the context-window check gives a far
+        // better error than a body-size rejection would.
+        .route(
+            "/v1/messages",
+            post(super::anthropic::messages)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(super::anthropic::count_tokens)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         // Server management
         .route("/v1/models/load", post(handlers::load_model))
         .route("/v1/queue/status", get(handlers::queue_status))
@@ -211,6 +239,8 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
     eprintln!("│   POST /v1/chat/completions  - Chat completions (OpenAI API)       │");
     eprintln!("│   POST /v1/completions       - Text completions (OpenAI API)       │");
     eprintln!("│   POST /v1/embeddings        - Embeddings (OpenAI API)             │");
+    eprintln!("│   POST /v1/messages          - Messages (Anthropic API)            │");
+    eprintln!("│   POST /v1/messages/count_tokens - Token count (Anthropic API)     │");
     eprintln!("│   GET  /v1/models            - List models                         │");
     eprintln!("│   POST /v1/models/load       - Hot-swap model                      │");
     eprintln!("│   GET  /v1/queue/status      - Queue status                        │");

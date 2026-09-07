@@ -1,7 +1,9 @@
-//! HTTP server with OpenAI-compatible API
+//! HTTP server with OpenAI-compatible and Anthropic-compatible APIs
 //!
 //! This module provides an HTTP server that implements the OpenAI API format
-//! for chat completions, text completions, and embeddings, plus AWS Bedrock-style RAG APIs.
+//! for chat completions, text completions, and embeddings, the Anthropic
+//! Messages API (`POST /v1/messages`, so Claude Code can target it through
+//! `ANTHROPIC_BASE_URL`), plus AWS Bedrock-style RAG APIs.
 //!
 //! # Features
 //!
@@ -23,6 +25,7 @@
 //! - `GET /v1/rag/knowledgebases/:id` - Get knowledge base details
 //! - `DELETE /v1/rag/knowledgebases/:id` - Delete a knowledge base
 
+mod anthropic;
 mod api;
 pub mod batch;
 #[cfg(feature = "council")]
