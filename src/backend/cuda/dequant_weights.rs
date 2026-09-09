@@ -513,7 +513,7 @@ pub fn upload_model_weights(
 
     for (i, layer) in layers.iter().enumerate() {
         if i % 4 == 0 {
-            eprintln!("  Layer {}/{}", i + 1, layers.len());
+            tracing::debug!("layer {}/{}", i + 1, layers.len());
         }
 
         match &layer.attn_layer {
@@ -779,8 +779,8 @@ pub fn upload_model_weights(
     }
 
     let vram_mb = store.vram_usage() as f64 / (1024.0 * 1024.0);
-    eprintln!(
-        "Upload complete: {} weights, {:.1} MB VRAM",
+    tracing::info!(
+        "upload complete: {} weights, {:.1} MB VRAM",
         store.len(),
         vram_mb,
     );

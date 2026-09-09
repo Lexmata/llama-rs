@@ -125,6 +125,28 @@ impl WeightSource {
         slice.ok_or_else(|| format!("tensor bytes out of range for {}", spec.name))
     }
 
+    /// Bounds-checked slice by raw `(shard, offset, len)`, for a byte range
+    /// that is not itself a `TensorSpec` — currently only an NVFP4
+    /// weight's `_scale` companion, which is addressed by
+    /// [`crate::model::streaming::Nvfp4Spec`] rather than by a spec of its
+    /// own (it is not a tensor the model ever holds).
+    ///
+    /// `what` names the range for the error message; a bare offset would
+    /// be unattributable in a fetch failure.
+    pub fn raw_bytes(
+        &self,
+        shard: usize,
+        offset: u64,
+        len: usize,
+        what: &str,
+    ) -> Result<&[u8], String> {
+        let slice = match self {
+            Self::Gguf(f) => f.tensor_slice(shard, offset, len),
+            Self::SafeTensors(f) => f.tensor_slice(shard, offset, len),
+        };
+        slice.ok_or_else(|| format!("bytes out of range for {what}"))
+    }
+
     /// The tensor's bytes as an owned buffer, read positionally from the
     /// file rather than copied out of the mmap.
     ///
@@ -699,8 +721,8 @@ impl ExpertStoreInner {
                 heats,
             };
             if let Err(e) = usage.save(path) {
-                eprintln!(
-                    "warning: streaming: failed to save usage file {}: {e}",
+                tracing::warn!(
+                    "streaming: failed to save usage file {}: {e}",
                     path.display()
                 );
             }
@@ -807,11 +829,19 @@ impl ExpertStoreInner {
         let Some(spec) = specs.get(e) else {
             return false;
         };
+        // `bytes_read` is honest I/O accounting, so it stays the packed
+        // on-disk size; the admission check below weighs the materialized
+        // size, which is what the cache charges.
         let disk_bytes = spec
             .gate
             .len
             .saturating_add(spec.up.len)
             .saturating_add(spec.down.len) as u64;
+        let resident_bytes = spec
+            .gate
+            .resident_bytes()
+            .saturating_add(spec.up.resident_bytes())
+            .saturating_add(spec.down.resident_bytes()) as u64;
 
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -819,7 +849,7 @@ impl ExpertStoreInner {
                 return false;
             }
             let room = cap.saturating_sub(cache.stats.pinned_bytes);
-            if disk_bytes > room {
+            if resident_bytes > room {
                 return false;
             }
         }
@@ -827,7 +857,7 @@ impl ExpertStoreInner {
         let entry = match self.materialize_owned(spec) {
             Ok(entry) => entry,
             Err(err) => {
-                eprintln!("warning: streaming: repin: failed to materialize {hot_key:?}: {err}");
+                tracing::warn!("streaming: repin: failed to materialize {hot_key:?}: {err}");
                 return false;
             }
         };
@@ -876,7 +906,7 @@ impl ExpertStoreInner {
         let entry = match self.materialize_owned(spec) {
             Ok(entry) => entry,
             Err(err) => {
-                eprintln!("warning: streaming: repin: failed to materialize {hot_key:?}: {err}");
+                tracing::warn!("streaming: repin: failed to materialize {hot_key:?}: {err}");
                 return false;
             }
         };
@@ -1000,9 +1030,9 @@ impl ExpertStoreInner {
                     .get(id)
                     .map(|s| {
                         s.gate
-                            .len
-                            .saturating_add(s.up.len)
-                            .saturating_add(s.down.len) as u64
+                            .resident_bytes()
+                            .saturating_add(s.up.resident_bytes())
+                            .saturating_add(s.down.resident_bytes()) as u64
                     })
                     .unwrap_or(0)
             };
@@ -1033,7 +1063,7 @@ impl ExpertStoreInner {
         let max_expert = layers
             .values()
             .flat_map(|specs| specs.iter())
-            .map(|s| s.gate.len + s.up.len + s.down.len)
+            .map(|s| s.gate.resident_bytes() + s.up.resident_bytes() + s.down.resident_bytes())
             .max()
             .unwrap_or(0);
         let floor = (top_k as u64)
@@ -1137,8 +1167,8 @@ impl ExpertStoreInner {
             Some(u) => u,
             None => {
                 if path.exists() {
-                    eprintln!(
-                        "warning: streaming: usage file {} exists but could not be loaded \
+                    tracing::warn!(
+                        "streaming: usage file {} exists but could not be loaded \
                          (corrupt, truncated, or doesn't match this model) — starting cold",
                         path.display()
                     );
@@ -1224,7 +1254,7 @@ impl ExpertStoreInner {
                 Ok(0) => break,
                 Ok(bytes) => total_pinned += bytes,
                 Err(e) => {
-                    eprintln!("warning: streaming: auto_pin: failed to pin expert {key:?}: {e}");
+                    tracing::warn!("streaming: auto_pin: failed to pin expert {key:?}: {e}");
                     return Ok(total_pinned);
                 }
             }
@@ -1299,8 +1329,8 @@ impl ExpertStoreInner {
                 match layers.get(&layer_idx) {
                     Some(s) => Arc::clone(s),
                     None => {
-                        eprintln!(
-                            "warning: pin_experts: no experts registered for layer \
+                        tracing::warn!(
+                            "pin_experts: no experts registered for layer \
                              {layer_idx}, skipping"
                         );
                         continue;
@@ -1308,8 +1338,8 @@ impl ExpertStoreInner {
                 }
             };
             let Some(spec) = specs.get(e) else {
-                eprintln!(
-                    "warning: pin_experts: expert {e} out of range in layer {layer_idx}, \
+                tracing::warn!(
+                    "pin_experts: expert {e} out of range in layer {layer_idx}, \
                      skipping"
                 );
                 continue;
@@ -1334,12 +1364,21 @@ impl ExpertStoreInner {
             // only be conservative. Skip (don't fetch) an expert that can't
             // possibly fit rather than reading hundreds of GB off disk only
             // to discard it.
+            // Admission must weigh what the cache will HOLD, not what it
+            // reads: an NVFP4 expert's payload is a quarter of the BF16
+            // tensor it materializes into, and `entry.bytes` charged below
+            // is the materialized size.
+            let resident_bytes = spec
+                .gate
+                .resident_bytes()
+                .saturating_add(spec.up.resident_bytes())
+                .saturating_add(spec.down.resident_bytes()) as u64;
             let disk_bytes = spec
                 .gate
                 .len
                 .saturating_add(spec.up.len)
                 .saturating_add(spec.down.len) as u64;
-            if total_pinned + disk_bytes > budget {
+            if total_pinned + resident_bytes > budget {
                 continue;
             }
 
@@ -1674,6 +1713,7 @@ impl ExpertStoreInner {
     fn materialize_owned(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
             let bytes = self.source.read_owned(ts)?;
+            let bytes = self.dequantize_nvfp4(ts, bytes)?;
             let (data, dtype) = self.maybe_requant(ts, bytes);
             let mut t = Tensor::new(data, ts.shape.clone(), dtype)
                 .map_err(|e| format!("owned tensor for {}: {e}", ts.name))?;
@@ -1692,6 +1732,36 @@ impl ExpertStoreInner {
             bytes,
             _source: Arc::clone(&self.source),
         }))
+    }
+
+    /// Turn a packed NVFP4 payload into the BF16 bytes the spec's
+    /// `dtype`/`shape` already promise; a pass-through for every other
+    /// tensor.
+    ///
+    /// This runs BEFORE `maybe_requant`, which is the entire point of
+    /// doing the dequantization here rather than refusing to stream NVFP4
+    /// the way FP8 is refused: the bytes reaching `maybe_requant` are
+    /// ordinary BF16 with a 32-aligned element count, so
+    /// `--streaming-requant q8_0` applies to a streamed NVFP4 checkpoint
+    /// exactly as it does to a BF16 one, and the cache holds Q8_0 rather
+    /// than the 4x-larger BF16 expansion.
+    ///
+    /// The `_scale` companion is read from the mmap, not positionally: it
+    /// is a few hundred KB against the payload's several MB, it is read on
+    /// every refetch of the same expert so it stays hot in the page cache,
+    /// and a second positional read would cost a syscall to save a page
+    /// fault on bytes that are already resident.
+    fn dequantize_nvfp4(&self, ts: &TensorSpec, packed: Vec<u8>) -> Result<Vec<u8>, String> {
+        let Some(nvfp4) = ts.nvfp4.as_deref() else {
+            return Ok(packed);
+        };
+        let scale_bytes = self.source.raw_bytes(
+            nvfp4.scale_shard,
+            nvfp4.scale_offset,
+            nvfp4.scale_len,
+            &format!("the NVFP4 block-scale companion of {}", ts.name),
+        )?;
+        crate::safetensors::nvfp4::dequantize_streamed(nvfp4, &ts.name, &packed, scale_bytes)
     }
 
     /// Best-effort requant dispatch for `materialize_owned`: returns the
@@ -1717,11 +1787,12 @@ impl ExpertStoreInner {
                 .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
-                eprintln!(
-                    "warning: --streaming-requant q8_0 skipped tensor {} (dtype {:?}, \
+                tracing::warn!(
+                    "--streaming-requant q8_0 skipped tensor {} (dtype {:?}, \
                      numel {numel}); falling back to raw cache — requant only supports \
                      BF16/F16 tensors with a 32-aligned element count",
-                    ts.name, ts.dtype
+                    ts.name,
+                    ts.dtype
                 );
             }
         }
@@ -1731,6 +1802,18 @@ impl ExpertStoreInner {
     /// ViewOnly (1a): zero-copy tensors pointing into the mmap.
     fn materialize_view(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
+            if ts.nvfp4.is_some() {
+                // Unreachable in practice: `SafeTensorsLoader::set_streaming`
+                // upgrades ViewOnly to Lru for an NVFP4 checkpoint before
+                // the store is built. Kept as an explicit refusal because
+                // the alternative is a zero-copy "BF16" tensor pointing at
+                // packed FP4 nibbles -- silently wrong output, not a crash.
+                return Err(format!(
+                    "cannot serve {} as a zero-copy view: NVFP4 payloads must be \
+                     dequantized into an owned buffer (use --streaming-cache lru)",
+                    ts.name
+                ));
+            }
             let bytes = self.source.bytes(ts)?;
             // SAFETY: `bytes` points into the mmap held by `self.source`;
             // CachedExpert carries an Arc to that source, so the view cannot
@@ -1985,6 +2068,88 @@ pub(crate) fn safetensors_test_fixture() -> (
             gate: st.tensor_spec(&format!("e{e}.gate")).unwrap(),
             up: st.tensor_spec(&format!("e{e}.up")).unwrap(),
             down: st.tensor_spec(&format!("e{e}.down")).unwrap(),
+            use_gelu: false,
+        })
+        .collect();
+
+    (dir, st, specs)
+}
+
+/// SafeTensors fixture whose experts are packed NVFP4 (`U8` E2M1 pairs plus
+/// an F8_E4M3 `_scale` grid and an F32 `_scale_2`), built through the real
+/// `nvfp4_tensor_spec` so the specs carry exactly the `Nvfp4Spec` the
+/// loader would produce.
+///
+/// Every projection is `[out=4, in=16]`: one group of 16 per row, so the
+/// packed payload is 32 bytes and the decoded BF16 tensor is 128 —
+/// the 4x expansion the budget accounting has to charge for. Three
+/// projections per expert make that 96 packed bytes against 384 resident.
+#[cfg(test)]
+pub(crate) fn nvfp4_test_fixture(
+    n_exp: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::safetensors::ShardedSafeTensors>,
+    Vec<super::spec::ExpertSpec>,
+) {
+    use crate::safetensors::SafeTensorsDtype;
+    use crate::safetensors::reader::write_test_safetensors;
+    use crate::tensor::quant::fp8::FP8_E4M3_LUT;
+
+    const ROWS: usize = 4;
+    const COLS: usize = 16;
+    const GROUP: usize = 16;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    // A block scale of exactly 1.0 and a global scale of exactly 1.0 leave
+    // the E2M1 code points untouched, so the decoded values are the LUT
+    // entries themselves and a wrong nibble is visible as a wrong value.
+    let scale_one = (0u8..=255)
+        .find(|b| FP8_E4M3_LUT[*b as usize] == 1.0)
+        .expect("E4M3 represents 1.0");
+
+    let mut owned: Vec<(String, Vec<usize>, SafeTensorsDtype, Vec<u8>)> = Vec::new();
+    for e in 0..n_exp {
+        for proj in ["gate", "up", "down"] {
+            let base = format!("e{e}.{proj}.weight");
+            // Distinct per (expert, projection) so a mis-addressed fetch
+            // returns visibly wrong values rather than a plausible copy.
+            let tag = (e as u8).wrapping_mul(3) + proj.len() as u8;
+            let packed: Vec<u8> = (0..ROWS * COLS / 2)
+                .map(|i| ((i as u8).wrapping_add(tag)) & 0x77)
+                .collect();
+            owned.push((
+                format!("{base}{}", crate::safetensors::nvfp4::BLOCK_SCALE_SUFFIX),
+                vec![ROWS, COLS / GROUP],
+                SafeTensorsDtype::F8E4M3,
+                vec![scale_one; ROWS * COLS / GROUP],
+            ));
+            owned.push((
+                format!("{base}{}", crate::safetensors::nvfp4::GLOBAL_SCALE_SUFFIX),
+                vec![],
+                SafeTensorsDtype::F32,
+                1.0f32.to_le_bytes().to_vec(),
+            ));
+            owned.push((base, vec![ROWS, COLS / 2], SafeTensorsDtype::U8, packed));
+        }
+    }
+    let refs: Vec<(&str, Vec<usize>, SafeTensorsDtype, Vec<u8>)> = owned
+        .iter()
+        .map(|(name, shape, dtype, data)| (name.as_str(), shape.clone(), *dtype, data.clone()))
+        .collect();
+    write_test_safetensors(dir.path(), &refs);
+
+    let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
+    let spec_for = |name: &str| {
+        crate::safetensors::nvfp4::nvfp4_tensor_spec(&st, name, GROUP)
+            .expect("the fixture's companions are well formed")
+            .expect("the fixture's weights are packed NVFP4")
+    };
+    let specs = (0..n_exp)
+        .map(|e| super::spec::ExpertSpec {
+            gate: spec_for(&format!("e{e}.gate.weight")),
+            up: spec_for(&format!("e{e}.up.weight")),
+            down: spec_for(&format!("e{e}.down.weight")),
             use_gelu: false,
         })
         .collect();
@@ -2410,6 +2575,7 @@ mod tests {
             dtype: DType::F32,
             shape: vec![1],
             name: name.to_string(),
+            nvfp4: None,
         };
         // Deliberately out of (shard, offset) order relative to gate/up/down:
         // up is shard 0 offset 0 (first on disk), down is shard 0 offset 4
@@ -2463,6 +2629,7 @@ mod tests {
             dtype: DType::F32,
             shape: vec![1],
             name: name.to_string(),
+            nvfp4: None,
         };
         store.register_layer(
             0,
@@ -3440,6 +3607,149 @@ mod tests {
                 .any(|c| c.len() as u64 * per_expert > headroom),
             "expected a chunk whose pinned ids let it exceed the headroom in \
              raw id-bytes: {chunks:?}"
+        );
+    }
+
+    /// Packed bytes and resident bytes differ fourfold for NVFP4, and the
+    /// floor is built from the resident figure. Budgeting on `len` would
+    /// admit a budget that cannot hold one expert, and the store would
+    /// then thrash a layer it promised to keep.
+    #[test]
+    fn nvfp4_working_set_floor_is_four_times_the_packed_sum() {
+        let (_dir, st, specs) = super::nvfp4_test_fixture(2);
+        let packed: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let resident: usize = specs[0].gate.resident_bytes()
+            + specs[0].up.resident_bytes()
+            + specs[0].down.resident_bytes();
+        assert_eq!(
+            resident,
+            4 * packed,
+            "BF16 out, two E2M1 values per byte in"
+        );
+
+        let source = Arc::new(WeightSource::SafeTensors(st));
+        let mk = |budget: u64| {
+            let store = ExpertStore::new(
+                Arc::clone(&source),
+                StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::Lru,
+                    budget_bytes: Some(budget),
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs.clone());
+            store
+        };
+
+        let floor = 2 * resident as u64; // top_k=1 x largest expert x 2 headroom.
+        // The gap between the two accountings is exactly what this test
+        // exists for: a budget in it is accepted iff the floor was built
+        // from `len`.
+        let packed_floor = 2 * packed as u64;
+        let between = (packed_floor + floor) / 2;
+        assert!(packed_floor < between && between < floor);
+        let err = mk(between).validate_budget(1).unwrap_err();
+        assert!(
+            err.contains(&floor.to_string()),
+            "the refusal must name the resident-bytes floor: {err}"
+        );
+        assert!(mk(floor).validate_budget(1).is_ok());
+    }
+
+    /// ...and the same figure has to drive eviction, or a budget sized for
+    /// one expert quietly holds four packed ones and overruns memory by
+    /// 4x at fetch time.
+    #[test]
+    fn nvfp4_eviction_counts_the_bf16_expansion() {
+        let (_dir, st, specs) = super::nvfp4_test_fixture(2);
+        let resident: usize = specs[0].gate.resident_bytes()
+            + specs[0].up.resident_bytes()
+            + specs[0].down.resident_bytes();
+        let source = Arc::new(WeightSource::SafeTensors(st));
+        // Exactly one BF16-expanded expert -- four packed ones.
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(resident as u64),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        drop(store.get_many(0, &[0]).unwrap());
+        assert_eq!(store.stats().evictions, 0, "the first expert fits exactly");
+        assert_eq!(store.stats().resident_bytes, resident as u64);
+
+        drop(store.get_many(0, &[1]).unwrap());
+        let s = store.stats();
+        assert_eq!(
+            s.evictions, 1,
+            "the second expert must displace the first; on packed accounting \
+             this budget would have held four"
+        );
+        assert_eq!(s.resident_bytes, resident as u64);
+    }
+
+    /// The ViewOnly refusal in `materialize_view`. `set_streaming`
+    /// upgrades ViewOnly to Lru before a store is ever built for an NVFP4
+    /// checkpoint (`nvfp4_view_only_streaming_is_upgraded_to_lru` in
+    /// `tests/safetensors_nvfp4.rs` is what makes that true), so this is
+    /// the branch's only reachable caller -- and the alternative to
+    /// refusing is a zero-copy "BF16" tensor pointing at packed nibbles.
+    #[test]
+    fn nvfp4_cannot_be_served_as_a_zero_copy_view() {
+        let (_dir, st, specs) = super::nvfp4_test_fixture(1);
+        let name = specs[0].gate.name.clone();
+        let source = Arc::new(WeightSource::SafeTensors(st));
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let err = store.get_many(0, &[0]).unwrap_err();
+        assert!(
+            err.contains(&name),
+            "the refusal must name the tensor it could not view: {err}"
+        );
+        assert!(
+            err.contains("--streaming-cache lru"),
+            "the refusal must name the flag that fixes it: {err}"
+        );
+    }
+
+    /// A companion whose recorded placement does not address real bytes is
+    /// a corrupt spec, and the fetch that trips over it must say which
+    /// tensor's companion it was: the offset alone is unattributable among
+    /// tens of thousands of specs.
+    #[test]
+    fn a_corrupt_nvfp4_scale_placement_is_reported_by_name() {
+        let (_dir, st, mut specs) = super::nvfp4_test_fixture(1);
+        let name = specs[0].gate.name.clone();
+        specs[0].gate.nvfp4.as_mut().unwrap().scale_offset = u64::MAX / 2;
+        let source = Arc::new(WeightSource::SafeTensors(st));
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let err = store.get_many(0, &[0]).unwrap_err();
+        assert!(
+            err.contains(&name) && err.contains("block-scale companion"),
+            "the failure must name the tensor and what the bad range was: {err}"
         );
     }
 }

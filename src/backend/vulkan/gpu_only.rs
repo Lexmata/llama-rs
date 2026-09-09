@@ -229,7 +229,7 @@ impl VulkanGpuInference {
             _n_epl,
         ) = model.into_parts();
 
-        eprintln!("Initializing Vulkan GPU-only inference...");
+        tracing::info!("initializing Vulkan GPU-only inference");
 
         let ctx = VulkanContext::new(0, false)?;
         let mut weights = VulkanWeightStore::new();
@@ -237,7 +237,7 @@ impl VulkanGpuInference {
         // Upload all layer weights
         for (i, layer) in layers.iter().enumerate() {
             if i % 4 == 0 {
-                eprintln!("  Uploading layer {}/{}", i + 1, layers.len());
+                tracing::debug!("uploading layer {}/{}", i + 1, layers.len());
             }
             upload_layer_weights(&ctx, &mut weights, i, layer)?;
         }
@@ -382,7 +382,7 @@ impl VulkanGpuInference {
         let attn_count = has_attention.iter().filter(|&&x| x).count();
         let moe_count = layers.iter().filter(|l| l.moe().is_some()).count();
         let vram_mb = weights.total_bytes as f64 / (1024.0 * 1024.0);
-        eprintln!(
+        tracing::info!(
             "Vulkan GPU-only inference ready: {:.1} MB VRAM, {} attn + {} MoE layers, {:.1} MB dequant scratch",
             vram_mb,
             attn_count,

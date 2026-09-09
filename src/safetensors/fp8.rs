@@ -536,9 +536,8 @@ pub(crate) fn dequantize_rows<F: FnMut(&[f32])>(
         emit(&row);
     }
     if nan_rows > 0 {
-        // eprintln, not tracing: this crate installs no subscriber.
-        eprintln!(
-            "warning: FP8 tensor {name} decoded NaN weights in {nan_rows} of {} rows \
+        tracing::warn!(
+            "FP8 tensor {name} decoded NaN weights in {nan_rows} of {} rows \
              (E4M3FN 0x7F/0xFF byte values). The checkpoint is damaged; inference \
              will produce NaN logits.",
             grid.rows

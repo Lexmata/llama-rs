@@ -132,7 +132,7 @@ impl Coordinator {
             0 => native,
             n if n < native => n,
             n => {
-                eprintln!("note: max_seq_len {n} exceeds the model's {native}; using {native}");
+                tracing::warn!("max_seq_len {n} exceeds the model's {native}; using {native}");
                 native
             }
         };
@@ -183,15 +183,15 @@ impl Coordinator {
         let num_layers = plan.config.num_layers;
         let architecture = plan.architecture;
 
-        eprintln!(
-            "Setting up {} shards (local load, {} bytes of layers):",
+        tracing::info!(
+            "Setting up {} shards (local load, {} bytes of layers)",
             self.config.shards.len(),
             plan.total_bytes()
         );
         for (i, range) in assignments.iter().enumerate() {
             let bytes: u64 = plan.layers[range.clone()].iter().map(|l| l.bytes).sum();
-            eprintln!(
-                "  {} -> layers {}..{} ({bytes} bytes)",
+            tracing::info!(
+                "{} -> layers {}..{} ({bytes} bytes)",
                 self.config.shards[i].name, range.start, range.end
             );
         }
@@ -212,8 +212,8 @@ impl Coordinator {
                         let client = self
                             .connect_and_configure(shard_spec, range, &model_config, num_layers)
                             .await?;
-                        eprintln!(
-                            "  loading {}..{} on '{}'...",
+                        tracing::info!(
+                            "loading {}..{} on '{}'",
                             range.start, range.end, shard_spec.name
                         );
                         let mut req = tonic::Request::new(request);

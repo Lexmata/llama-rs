@@ -738,8 +738,8 @@ impl Backend for CudaBackend {
         }
 
         if std::env::var("LLAMA_RS_GPU_DEBUG").is_ok() {
-            eprintln!(
-                "[GPUFB] vec_mat_q fallback: name={:?} dtype={:?}",
+            tracing::debug!(
+                "vec_mat_q fallback: name={:?} dtype={:?}",
                 b.name(),
                 b.dtype()
             );

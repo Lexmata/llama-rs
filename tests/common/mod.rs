@@ -315,6 +315,131 @@ pub enum StExpertDtype {
     /// DeepSeek-style block-scaled `F8_E4M3` with `*.weight_scale_inv`
     /// companions, at [`ST_FP8_BLOCK`] geometry.
     Fp8,
+    /// NVIDIA ModelOpt NVFP4: packed `U8` (two E2M1 per byte) with
+    /// `*.weight_scale` (`F8_E4M3`, one per [`ST_NVFP4_GROUP`] elements)
+    /// and scalar `*.weight_scale_2` (`F32`) companions.
+    Nvfp4,
+}
+
+/// Group size for the NVFP4 fixture. NVFP4 is defined at 16 and
+/// `SafeTensorsLoader` refuses anything else, so the fixture's tensors are
+/// all a multiple of 16 wide (unlike the 8-wide FP8/BF16 fixtures).
+pub const ST_NVFP4_GROUP: usize = 16;
+
+/// E2M1 nibble/value pairs, each exact in f32 so expectations need no
+/// tolerance.
+///
+/// SEVEN entries, not eight, for the same reason `ST_FP8_BLOCK` is 3x3 and
+/// not 128x128: the table length must not divide the strides the fixture
+/// indexes it by, or the generated data aliases and the tests stop being
+/// able to fail. With eight entries and a per-expert seed stride of 1000
+/// (`8 | 1000`) every expert in a layer came out byte-identical, so a
+/// loader that decoded every expert against expert 0's scales passed; and
+/// with a 256-wide row (`8 | 256`) every row came out identical, so a
+/// dequantizer that read row 0 for every row passed too. Seven divides
+/// neither.
+const ST_NVFP4_NIBBLES: [(u8, f32); 7] = [
+    (0x1, 0.5),
+    (0x2, 1.0),
+    (0x3, 1.5),
+    (0x9, -0.5),
+    (0xA, -1.0),
+    (0xD, -3.0),
+    (0x7, 6.0),
+];
+
+/// Non-negative E4M3 block scales for the NVFP4 fixture.
+///
+/// THREE entries, chosen against the coefficients the generator below
+/// actually indexes this table by — `(r * 2 + g + seed) % 3`, not the
+/// `groups_per_row` an earlier version of this comment claimed:
+///
+/// - adjacent EXPERTS differ because the per-expert seed stride is 1000
+///   and `1000 % 3 == 1`, so consecutive experts start the sequence at
+///   different phases;
+/// - adjacent ROWS differ because the row coefficient is 2 and
+///   `2 % 3 != 0`, so row `r + 1` is row `r`'s scale run rotated by two.
+///   A rotation only matters if the run is long enough to notice it, and
+///   it is: a length-`groups_per_row` window of a period-3 sequence
+///   shifted by 2 is never equal to itself for any window length, since
+///   equality would need `3 | 2`.
+///
+/// Change either coefficient and re-check both conditions — three
+/// divides neither 1000 nor 2 today, and the tests built on this fixture
+/// stop being able to fail if that ever ceases to hold.
+///
+/// They must be non-negative — a symmetric per-group quantizer's
+/// scale is `amax / 6`, and the loader refuses a negative one.
+const ST_NVFP4_SCALES: [(u8, f32); 3] = [(0x38, 1.0), (0x30, 0.5), (0x3C, 1.5)];
+
+/// One synthetic NVFP4 tensor: the packed payload, both companions as
+/// they are stored, and the exact values a correct decode must produce.
+pub struct Nvfp4Fixture {
+    /// Two E2M1 values per byte, row-major.
+    pub packed: Vec<u8>,
+    /// `_scale` payload: one E4M3 byte per group.
+    pub block_scales: Vec<u8>,
+    /// Shape the `_scale` companion declares, `[rows, groups_per_row]`.
+    pub block_scale_shape: Vec<usize>,
+    /// `_scale_2` payload: one little-endian f32.
+    pub global_scale: Vec<u8>,
+    /// Exact dequantized values, row-major over the LOGICAL shape.
+    pub expected: Vec<f32>,
+}
+
+/// Build an NVFP4 tensor plus both scale companions.
+///
+/// `rows`/`cols` are the LOGICAL PyTorch `[out_features, in_features]`
+/// dimensions; `cols` must be a multiple of `ST_NVFP4_GROUP`. The expected
+/// values are exact, so an integration test recomputes them by calling
+/// this with the same arguments rather than duplicating the decode rule.
+///
+/// The low nibble of byte `i` is logical column `2i` — the order
+/// `llama_rs::safetensors::nvfp4` documents and verifies against the real
+/// checkpoint.
+pub fn st_nvfp4_packed(rows: usize, cols: usize, seed: u32) -> Nvfp4Fixture {
+    assert!(rows > 0 && cols > 0);
+    assert!(
+        cols.is_multiple_of(ST_NVFP4_GROUP),
+        "NVFP4 fixture columns must be a multiple of {ST_NVFP4_GROUP}"
+    );
+    let groups_per_row = cols / ST_NVFP4_GROUP;
+    // A global scale that is a power of two, so every product stays exact.
+    let global: f32 = 0.25;
+
+    // Index by `r` and `g` with coefficients coprime to the table length,
+    // so the row dependence survives and neither rows nor experts alias.
+    let block: Vec<(u8, f32)> = (0..rows * groups_per_row)
+        .map(|i| {
+            let (r, g) = (i / groups_per_row, i % groups_per_row);
+            ST_NVFP4_SCALES[(r * 2 + g + seed as usize) % ST_NVFP4_SCALES.len()]
+        })
+        .collect();
+
+    let mut packed = Vec::with_capacity(rows * cols / 2);
+    let mut expected = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in (0..cols).step_by(2) {
+            // `r * 3` rather than `r * cols`: `cols` is a multiple of the
+            // table length for every realistic width, which would erase the
+            // row dependence entirely. 3 is coprime to 7.
+            let n = ST_NVFP4_NIBBLES.len();
+            let (lo_n, lo_v) = ST_NVFP4_NIBBLES[(r * 3 + c + seed as usize) % n];
+            let (hi_n, hi_v) = ST_NVFP4_NIBBLES[(r * 3 + c + 1 + seed as usize) % n];
+            packed.push((hi_n << 4) | lo_n);
+            let scale = block[r * groups_per_row + c / ST_NVFP4_GROUP].1 * global;
+            expected.push(lo_v * scale);
+            expected.push(hi_v * scale);
+        }
+    }
+
+    Nvfp4Fixture {
+        packed,
+        block_scales: block.iter().map(|(b, _)| *b).collect(),
+        block_scale_shape: vec![rows, groups_per_row],
+        global_scale: global.to_le_bytes().to_vec(),
+        expected,
+    }
 }
 
 /// Scale-block geometry for the FP8 fixture.
@@ -416,13 +541,26 @@ fn push_expert_projection(
             entries.push((format!("{name}_scale_inv"), scale_shape, "F32", scale_bytes));
             entries.push((name, shape, "F8_E4M3", fp8_bytes));
         }
+        StExpertDtype::Nvfp4 => {
+            let fx = st_nvfp4_packed(rows, cols, seed);
+            entries.push((
+                format!("{name}_scale"),
+                fx.block_scale_shape,
+                "F8_E4M3",
+                fx.block_scales,
+            ));
+            // ModelOpt writes the global scale rank-0.
+            entries.push((format!("{name}_scale_2"), vec![], "F32", fx.global_scale));
+            // The payload is half as wide as the logical tensor.
+            entries.push((name, vec![rows, cols / 2], "U8", fx.packed));
+        }
     }
 }
 
 /// Deterministic small-magnitude values, decorrelated per tensor via `seed`
 /// (same convention as `gen_vals` above) — keeps the forward pass finite
 /// regardless of how many layers/experts/tokens are chained.
-fn st_gen_vals(n: usize, seed: u32) -> Vec<f32> {
+pub fn st_gen_vals(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
         .map(|i| {
             let x = (i as f32) * 0.7 + (seed as f32) * 1.3;
@@ -1066,6 +1204,129 @@ pub fn write_tiny_fp8_moe_safetensors() -> (tempfile::TempDir, std::path::PathBu
     );
     let path = dir.path().to_path_buf();
     (dir, path)
+}
+
+/// Dimensions for the NVFP4 fixture. Wider than the FP8/BF16 fixtures
+/// because NVFP4's group size is 16 and every quantized axis must be a
+/// multiple of it.
+const ST_NVFP4_HIDDEN: usize = 16;
+const ST_NVFP4_EXPERT_FFN: usize = 32;
+
+/// A tiny MoE checkpoint whose expert projections are NVFP4, with a
+/// ModelOpt-shaped `quantization_config`.
+///
+/// Attention and the router stay F32: they are in ModelOpt's `ignore` list
+/// on the real export, and keeping them unquantized here is what makes the
+/// fixture prove that quantization is decided per tensor from the header
+/// dtype and the companions, not from the glob list.
+pub fn write_tiny_nvfp4_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "deepseek_v2",
+        "hidden_size": ST_NVFP4_HIDDEN,
+        "intermediate_size": ST_NVFP4_HIDDEN * 2,
+        "num_hidden_layers": ST_N_LAYERS,
+        "num_attention_heads": ST_N_HEADS,
+        "num_key_value_heads": ST_N_HEADS,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": ST_VOCAB,
+        "kv_lora_rank": ST_KV_LORA,
+        "qk_nope_head_dim": ST_QK_NOPE,
+        "qk_rope_head_dim": ST_QK_ROPE,
+        "v_head_dim": ST_V_HEAD,
+        "moe_intermediate_size": ST_NVFP4_EXPERT_FFN,
+        "n_routed_experts": ST_NUM_EXPERTS,
+        "num_experts_per_tok": ST_TOP_K,
+        "n_shared_experts": 0,
+        "first_k_dense_replace": 0,
+        "moe_layer_freq": 1,
+        "scoring_func": "softmax",
+        "topk_method": "greedy",
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "producer": {"name": "modelopt", "version": "0.45.0"},
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "float",
+                        "group_size": ST_NVFP4_GROUP,
+                        "dynamic": false,
+                        "symmetric": true
+                    },
+                    "input_activations": null,
+                    "output_activations": null
+                }
+            },
+            "kv_cache_scheme": null,
+            "ignore": ["lm_head", "*.self_attn.q_proj", "*.mlp.gate"],
+        },
+    });
+
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        MoeFixtureDims {
+            vocab: ST_VOCAB,
+            hidden: ST_NVFP4_HIDDEN,
+            n_layers: ST_N_LAYERS,
+            n_heads: ST_N_HEADS,
+            num_experts: ST_NUM_EXPERTS,
+            expert_ffn: ST_NVFP4_EXPERT_FFN,
+            dense_layers: Vec::new(),
+            dense_intermediate: None,
+            n_shared_experts: 0,
+            score_correction_bias: false,
+            expert_dtype: StExpertDtype::Nvfp4,
+            lm_head_dominant_col: None,
+        },
+        AttnBlock::Mla {
+            q_lora: None,
+            kv_lora: ST_KV_LORA,
+            qk_nope: ST_QK_NOPE,
+            qk_rope: ST_QK_ROPE,
+            v_head: ST_V_HEAD,
+            indexer: None,
+        },
+    );
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+/// The router (`mlp.gate.weight`) `write_tiny_nvfp4_moe_safetensors`
+/// wrote for `layer`: its stored `[out, in]` shape and its exact F32
+/// values.
+///
+/// The router is in ModelOpt's `ignore` list, so it stays F32 with no
+/// companions. Exposed as an oracle so a test can assert the loader
+/// produced THESE values, rather than settling for "the buffer is not
+/// empty" — which an F32 router mistakenly run through the NVFP4 decoder
+/// would also satisfy. Mirrors `write_moe_safetensors_common`'s per-layer
+/// seed (`100 * (layer + 1)`) and its `+ 5` router offset.
+pub fn st_nvfp4_router_params(layer: usize) -> (usize, usize, Vec<f32>) {
+    let seed = 100 * (layer as u32 + 1) + 5;
+    (
+        ST_NUM_EXPERTS,
+        ST_NVFP4_HIDDEN,
+        st_gen_vals(ST_NUM_EXPERTS * ST_NVFP4_HIDDEN, seed),
+    )
+}
+
+/// The `(rows, cols, seed)` triple `write_tiny_nvfp4_moe_safetensors` used
+/// for one expert projection, so a test recomputes the exact expected
+/// values via `st_nvfp4_packed` without duplicating the seeding rule.
+pub fn st_nvfp4_expert_params(layer: usize, expert: usize, proj: &str) -> (usize, usize, u32) {
+    let expert_seed = 100 * (layer as u32 + 1) + 10 + (expert as u32) * 1000;
+    match proj {
+        "gate" => (ST_NVFP4_EXPERT_FFN, ST_NVFP4_HIDDEN, expert_seed),
+        "up" => (ST_NVFP4_EXPERT_FFN, ST_NVFP4_HIDDEN, expert_seed + 1),
+        "down" => (ST_NVFP4_HIDDEN, ST_NVFP4_EXPERT_FFN, expert_seed + 2),
+        other => panic!("unknown projection {other}"),
+    }
 }
 
 /// The `(rows, cols, seed)` triple `write_tiny_fp8_moe_safetensors` used

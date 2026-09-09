@@ -1057,12 +1057,12 @@ impl DeepSeekGpuInference {
         let first_layer = blocks.first_layer();
         let weights = match &blocks {
             GpuBlocks::Full(model) => {
-                eprintln!("Uploading DeepSeek weights to GPU (fused path)...");
+                tracing::info!("uploading DeepSeek weights to GPU (fused path)");
                 upload_deepseek_weights(Arc::clone(&stream), model)?
             }
             GpuBlocks::Range { layers, first } => {
-                eprintln!(
-                    "Uploading DeepSeek layers {}..{} to GPU (fused path)...",
+                tracing::info!(
+                    "uploading DeepSeek layers {}..{} to GPU (fused path)",
                     first,
                     first + layers.len()
                 );
@@ -1177,8 +1177,8 @@ impl DeepSeekGpuInference {
             match StagingRing::new(&ctx, RING_SLOTS, RING_SLOT_BYTES) {
                 Ok(ring) => Some(ring),
                 Err(e) => {
-                    eprintln!(
-                        "Async VRAM upload ring unavailable ({e}); falling back to synchronous expert uploads"
+                    tracing::warn!(
+                        "async VRAM upload ring unavailable ({e}); falling back to synchronous expert uploads"
                     );
                     None
                 }
@@ -1442,7 +1442,7 @@ impl DeepSeekGpuInference {
             mtp_hidden_in: alloc(mtp_hidden_len)?,
             blocks,
         };
-        eprintln!(
+        tracing::info!(
             "DeepSeek fused GPU inference ready: {:.1} MB VRAM, {} layers",
             vram_mb,
             this.layer_meta.len()

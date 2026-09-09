@@ -63,7 +63,9 @@ struct Cli {
     rag_config: Option<String>,
 }
 
+
 fn main() {
+    llama_rs::logging::install_tracing();
     let cli = Cli::parse();
 
     // Config layering: an explicit --config/LLAMA_CONFIG that fails to load is

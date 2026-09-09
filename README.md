@@ -123,8 +123,8 @@ For MoE models bigger than available RAM, `llama-rs run` can stream routed
 expert weights from disk on demand instead of loading every expert up
 front. Dense/shared weights, attention, and non-MoE layers are always
 resident; only routed experts are fetched lazily through a budget-accounted
-cache. Supports GGUF (all quantization formats) and SafeTensors (BF16, F16, F32
-experts with per-expert lazy resolution) on CPU.
+cache. Supports GGUF (all quantization formats) and SafeTensors (BF16, F16,
+F32 and NVFP4 experts with per-expert lazy resolution) on CPU.
 
 ```bash
 llama-rs run big-moe-model.gguf -p "Hello" -n 50 \
@@ -193,7 +193,10 @@ Flags:
 **Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
 2–4× larger per read than quantized GGUF experts (e.g., Q4_K_M); GGUF
 quantized formats remain the recommended choice for streaming workloads
-when model quality permits. SafeTensors MoE streaming currently applies to
+when model quality permits. NVFP4 experts (NVIDIA ModelOpt exports, packed
+two E2M1 values per byte) are the exception: they read at roughly half a
+Q4_K_M expert's bytes and are dequantized to BF16 per fetch, so streaming
+them is not a fallback to an eager whole-checkpoint expansion. SafeTensors MoE streaming currently applies to
 DeepSeek/MLA-family checkpoints (per-expert HF tensor layout); other
 SafeTensors MoE architectures are not yet covered. See
 [docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md](docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md)
