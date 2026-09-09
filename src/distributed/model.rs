@@ -116,22 +116,6 @@ impl DistributedModel {
         InferenceContext::new(&cfg, backend)
     }
 
-    /// Free `ctx`'s sequence on every shard. A context that simply goes away
-    /// otherwise holds one of `max_sequences` slots until it ages out; a
-    /// server that knows a session is over should release it. The context
-    /// can still be reused: its next forward at position 0 starts over.
-    pub fn release_sequence(&self, ctx: &InferenceContext) -> ModelResult<()> {
-        let handle = super::multi_thread_runtime().ok_or_else(|| {
-            ModelError::ConfigError(
-                "distributed model requires a multi-thread tokio runtime".into(),
-            )
-        })?;
-        tokio::task::block_in_place(|| {
-            handle.block_on(self.pipeline.release_sequence(ctx.sequence_id))
-        })
-        .map_err(|e| ModelError::Distributed(e.to_string()))
-    }
-
     /// Compute logits from hidden state.
     fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
         let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
@@ -164,6 +148,22 @@ impl Model for DistributedModel {
         self.norm.forward(&hidden, &mut normed, backend)?;
         Ok(normed)
     }
+    /// Free `ctx`'s sequence on every shard. A context that simply goes away
+    /// otherwise holds one of `max_sequences` slots until it ages out; a
+    /// server that knows a session is over should release it. The context
+    /// can still be reused: its next forward at position 0 starts over.
+    fn release_sequence(&self, ctx: &InferenceContext) -> ModelResult<()> {
+        let handle = super::multi_thread_runtime().ok_or_else(|| {
+            ModelError::ConfigError(
+                "distributed model requires a multi-thread tokio runtime".into(),
+            )
+        })?;
+        tokio::task::block_in_place(|| {
+            handle.block_on(self.pipeline.release_sequence(ctx.sequence_id))
+        })
+        .map_err(|e| ModelError::Distributed(e.to_string()))
+    }
+
     fn config(&self) -> &ModelConfig {
         &self.config
     }

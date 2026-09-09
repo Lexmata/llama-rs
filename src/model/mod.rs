@@ -506,6 +506,22 @@ pub trait Model: Send + Sync {
         InferenceContext::new(self.config(), backend)
     }
 
+    /// Release whatever per-sequence state this model keeps OUTSIDE `ctx` for
+    /// `ctx.sequence_id`.
+    ///
+    /// A local model keeps everything in the context, so the default is a
+    /// no-op. `DistributedModel` overrides it: the shards hold one KV cache
+    /// per sequence id, capped at `max_sequences`, and a context that simply
+    /// goes away holds its slot until it is evicted -- so every caller that
+    /// knows a sequence is finished (an HTTP request that answered, or whose
+    /// client hung up) must say so. Callers should treat a failure as
+    /// advisory: the sequence is already unusable, and the shard's LRU will
+    /// reclaim the slot eventually.
+    fn release_sequence(&self, ctx: &InferenceContext) -> ModelResult<()> {
+        let _ = ctx;
+        Ok(())
+    }
+
     /// Get vocabulary size
     fn vocab_size(&self) -> usize {
         self.config().vocab_size

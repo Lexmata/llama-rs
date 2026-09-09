@@ -8,7 +8,7 @@ use axum::routing::{get, post};
 use tokio::sync::{RwLock, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::engine::ChatTemplate;
+use crate::engine::{ChatTemplate, Engine, EngineConfig};
 use crate::gguf::GgufFile;
 use crate::model::{ModelConfig, ModelLoader};
 use crate::tokenizer::Tokenizer;
@@ -16,7 +16,14 @@ use crate::{Backend, Model};
 
 use super::handlers::{self, AppState, RequestQueue};
 
-/// Server configuration
+/// Server configuration.
+///
+/// `#[non_exhaustive]` plus [`Default`]: this struct grows a field whenever
+/// the server grows a knob, and an out-of-crate caller that built it by
+/// struct literal would break on every one of them. Start from
+/// `ServerConfig::default()` and assign the fields you care about -- they
+/// are all `pub`.
+#[non_exhaustive]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -28,22 +35,80 @@ pub struct ServerConfig {
     /// Override the model's native max context length (0 = use model default).
     /// Reduces KV cache VRAM usage for large-context models on constrained GPUs.
     pub max_context_len: usize,
+    /// Run the model's transformer layers on a gRPC shard cluster instead of
+    /// loading the checkpoint on this node. `None` serves locally, exactly as
+    /// before.
+    pub distributed: Option<DistributedServing>,
+    /// Whether to run this node's own tensor work on a GPU. For a local model
+    /// that is the whole forward pass; for a distributed one it is the LM head
+    /// and final norm, the shards deciding for themselves via the cluster
+    /// TOML's `use_gpu`.
+    pub use_gpu: bool,
     #[cfg(feature = "rag")]
     pub rag_database_url: Option<String>,
 }
 
-/// Run the HTTP server
-pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("Loading model from: {}", config.model_path);
+impl Default for ServerConfig {
+    /// The server's built-in defaults: loopback on 8080, one request at a
+    /// time behind a 64-deep queue, the model's own context length, local
+    /// (non-distributed) CPU serving. `model_path` has no sensible default
+    /// and starts empty -- a caller must set it.
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            model_path: String::new(),
+            max_concurrent: crate::config::DEFAULT_MAX_CONCURRENT,
+            max_queue_depth: crate::config::DEFAULT_MAX_QUEUE_DEPTH,
+            max_context_len: 0,
+            distributed: None,
+            use_gpu: false,
+            #[cfg(feature = "rag")]
+            rag_database_url: None,
+        }
+    }
+}
 
+/// Everything a distributed server needs beyond the plain HTTP settings.
+///
+/// `engine` carries the flags a cluster run has to forward -- context length,
+/// DSA, expert streaming -- because the model is built by [`Engine::load`],
+/// the same entry point `llama-rs run --distributed` uses. Sampling fields in
+/// it are ignored: a server samples per request.
+pub struct DistributedServing {
+    /// Path to the cluster TOML (`--distributed`).
+    pub cluster_path: String,
+    /// Engine options forwarded to the cluster setup.
+    pub engine: EngineConfig,
+}
+
+/// The model-side state of a server, however it was loaded.
+struct LoadedModel {
+    model: Arc<dyn Model>,
+    tokenizer: Tokenizer,
+    config: ModelConfig,
+    backend: Arc<dyn Backend>,
+    chat_template: ChatTemplate,
+    /// Jinja renderer, tool-call format and end-of-turn ids from the
+    /// checkpoint. Carried here rather than rebuilt in `build_app_state`
+    /// because only the load paths hold the `GgufFile` it comes from.
+    chat_setup: crate::chat::ChatSetup,
+    /// The shards' per-sequence KV cap, when this is a distributed model:
+    /// the server must not admit more concurrent requests than the cluster
+    /// can hold sequences for, or the extra ones evict each other mid-answer.
+    max_sequences: Option<usize>,
+}
+
+/// Load the checkpoint on this node, exactly as the server always has.
+fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::error::Error>> {
     let gguf = GgufFile::open(&config.model_path)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
-    eprintln!("Tokenizer loaded: {} tokens", tokenizer.vocab_size);
+    tracing::info!("Tokenizer loaded: {} tokens", tokenizer.vocab_size);
 
     let chat_template = ChatTemplate::detect(&gguf);
-    eprintln!("Chat template: {:?}", chat_template);
+    tracing::info!("Chat template: {:?}", chat_template);
     let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-    eprintln!(
+    tracing::info!(
         "Jinja chat template: {}, tool-call format: {:?}",
         if chat_setup.renderer.is_some() {
             "yes"
@@ -60,20 +125,123 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         let native = loader.config().max_seq_len;
         let clamped = ctx_len.min(native);
         loader.config_mut().max_seq_len = clamped;
-        eprintln!("Context size: {} (native: {})", clamped, native);
+        tracing::info!("Context size: {} (native: {})", clamped, native);
     }
 
     let model_config = loader.config().clone();
-    eprintln!(
+    tracing::info!(
         "Model config: {} layers, {} heads, {} dim",
-        model_config.num_layers, model_config.num_heads, model_config.hidden_size
+        model_config.num_layers,
+        model_config.num_heads,
+        model_config.hidden_size
     );
 
     let model = loader.build_model()?;
-    eprintln!("Model loaded successfully");
+    tracing::info!("Model loaded successfully");
 
-    let (gpu_model, backend) = select_model_and_backend(model, &model_config);
-    let model = gpu_model;
+    let (model, backend) = select_model_and_backend(model, &model_config, config.use_gpu);
+    Ok(LoadedModel {
+        model,
+        tokenizer,
+        config: model_config,
+        backend,
+        chat_template,
+        chat_setup,
+        max_sequences: None,
+    })
+}
+
+/// Bring up the cluster ONCE and keep it warm for the life of the process.
+///
+/// The whole point of a distributed server: `llama-rs run --distributed`
+/// re-runs `LoadLocal` on every shard for every invocation -- minutes of I/O
+/// per prompt on a 460 GB checkpoint -- while this pays it once at startup and
+/// then answers requests over the already-loaded shards.
+///
+/// Goes through [`Engine::load`] rather than talking to `Coordinator`
+/// directly, so the server inherits every validation and flag merge the CLI
+/// has (`--kv-cache-type` refusal, DSA/streaming forwarding, the GGUF-only
+/// check) instead of a second copy that drifts.
+///
+/// Must be called from a multi-thread tokio runtime worker: cluster setup
+/// bridges into async with `block_in_place`, which panics anywhere else.
+fn load_distributed_model(
+    config: &ServerConfig,
+    serving: &DistributedServing,
+) -> Result<LoadedModel, Box<dyn std::error::Error>> {
+    let mut engine_config = EngineConfig {
+        model_path: config.model_path.clone(),
+        distributed_cluster: Some(serving.cluster_path.clone()),
+        // OR, not overwrite: `serving.engine` is the already-merged
+        // flags-over-TOML layer, so `[model] gpu = true` lives there while
+        // `--gpu` lives in `config.use_gpu`. Assigning `config.use_gpu`
+        // alone discarded the config file's request and started the
+        // coordinator on CPU without saying so.
+        use_gpu: config.use_gpu || serving.engine.use_gpu,
+        ..serving.engine.clone()
+    };
+    // `--ctx-len` reaches the shards through the engine config; the server's
+    // own `max_context_len` (which the local path applies to the loader) is
+    // the same knob, so honour whichever was set.
+    if engine_config.max_context_len.is_none() && config.max_context_len > 0 {
+        engine_config.max_context_len = Some(config.max_context_len);
+    }
+
+    tracing::info!(
+        "Distributed serving: setting up the cluster from {} (this happens once, not per request)",
+        serving.cluster_path
+    );
+    let parts = Engine::load(engine_config)?.into_parts();
+
+    // Straight out of the `ClusterConfig` the engine already parsed. Reading
+    // the TOML a second time here could fail on its own -- and the only
+    // answers to that were to fail open (dropping the concurrency clamp
+    // entirely, which is what the clamp exists to prevent) or to fail a load
+    // that had otherwise succeeded.
+    let max_sequences = parts.cluster_max_sequences;
+
+    // Re-open the coordinator's own copy of the checkpoint for the chat
+    // template. `EngineParts` carries the detected `ChatTemplate` but not the
+    // Jinja renderer, and a distributed server needs it as much as a local
+    // one does -- it is what lets Claude Code drive the cluster through
+    // /v1/messages. Cheap: the GGUF is mmapped and only its metadata is read.
+    let chat_setup = {
+        let gguf = GgufFile::open(&config.model_path)?;
+        crate::chat::ChatSetup::from_gguf(&gguf, &parts.tokenizer)
+    };
+
+    tracing::info!(
+        "Distributed model ready: {} layers, {} dim",
+        parts.config.num_layers,
+        parts.config.hidden_size
+    );
+    Ok(LoadedModel {
+        model: parts.model,
+        tokenizer: parts.tokenizer,
+        config: parts.config,
+        backend: parts.backend,
+        chat_template: parts.chat_template,
+        chat_setup,
+        max_sequences,
+    })
+}
+
+/// Load the model (locally or across a cluster) and assemble the shared state
+/// every handler runs against.
+///
+/// Public so an embedder can drive the same router [`run_server`] serves
+/// without binding a port; `handlers`' `in_process_router` tests do exactly
+/// that against a tiny on-disk GGUF.
+///
+/// Call from a multi-thread tokio runtime: a distributed load needs one, and
+/// so does every request it later serves.
+pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn std::error::Error>> {
+    tracing::info!("Loading model from: {}", config.model_path);
+
+    let loaded = match &config.distributed {
+        Some(serving) => load_distributed_model(config, serving)?,
+        None => load_local_model(config)?,
+    };
 
     let model_name = std::path::Path::new(&config.model_path)
         .file_stem()
@@ -81,32 +249,127 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         .unwrap_or("llama")
         .to_string();
 
-    let max_concurrent = if config.max_concurrent == 0 {
-        1
-    } else {
-        config.max_concurrent
-    };
-    let max_queue_depth = if config.max_queue_depth == 0 {
-        64
-    } else {
-        config.max_queue_depth
-    };
+    // `config.max_concurrent`/`max_queue_depth` arrive already resolved --
+    // `resolve_max_concurrent`/`resolve_max_queue_depth` in `crate::config`
+    // own the 0-means-default rule, and doing it twice invites the two
+    // copies to disagree. What is left here is the two clamps that need the
+    // loaded model to compute.
+    let mut max_concurrent = config.max_concurrent.max(1);
+    // Every in-flight request is one sequence on every shard, and the shards
+    // evict the least recently used one past `max_sequences` -- an evicted
+    // sequence's next token fails outright. Admitting more than the cluster
+    // holds would therefore turn concurrency into random request failures, so
+    // clamp, loudly.
+    //
+    // One slot of slack, not the full cap: a streaming request's semaphore
+    // permit lives in `SseState._permit` and is dropped when the SSE stream
+    // ends, but the shard-side sequence is released by the worker's
+    // `SequenceGuard`, which is still finishing. In that window a newly
+    // admitted request would be the `cap + 1`-th sequence on the shards and
+    // evict one that is still generating. Leaving a slot free closes it.
+    if let Some(cap) = loaded.max_sequences {
+        let admissible = cap.saturating_sub(1).max(1);
+        if max_concurrent > admissible {
+            tracing::warn!(
+                "max_concurrent {max_concurrent} exceeds what the cluster's \
+                 max_sequences {cap} can hold with a slot of headroom; serving \
+                 {admissible} at a time. Raise max_sequences in the cluster TOML \
+                 to go higher."
+            );
+            max_concurrent = admissible;
+        }
+    }
+    // A locally loaded model has no per-sequence isolation at all. The GPU
+    // wrapper holds ONE device KV cache behind a mutex and resets it
+    // whenever a request arrives at position 0, so a second concurrent
+    // request wipes the first one's cache mid-generation and the first
+    // keeps decoding against an empty one -- silent garbage, no error.
+    // `max_concurrent` was hardcoded to 1 before it became configurable,
+    // which is why this was previously unreachable.
+    if config.distributed.is_none() && max_concurrent > 1 {
+        tracing::warn!(
+            "max_concurrent {max_concurrent} requested, but a \
+             locally loaded model shares one KV cache across requests; \
+             serving 1 at a time. Use --distributed to serve concurrently."
+        );
+        max_concurrent = 1;
+    }
+    // Already resolved by `resolve_max_queue_depth`; `.max(1)` is only the
+    // floor a directly-built `ServerConfig` (an embedder, a test) needs so a
+    // zero cannot 429 every request.
+    let max_queue_depth = config.max_queue_depth.max(1);
 
-    let app_state = Arc::new(AppState {
-        model: RwLock::new(model),
-        tokenizer: RwLock::new(Arc::new(tokenizer)),
-        config: RwLock::new(model_config),
+    Ok(Arc::new(AppState {
+        model: RwLock::new(loaded.model),
+        tokenizer: RwLock::new(Arc::new(loaded.tokenizer)),
+        config: RwLock::new(loaded.config),
         model_name: RwLock::new(model_name),
         model_path: RwLock::new(config.model_path.clone()),
-        chat_template: RwLock::new(chat_template),
-        backend: RwLock::new(backend),
+        chat_template: RwLock::new(loaded.chat_template),
+        backend: RwLock::new(loaded.backend),
+        use_gpu: config.use_gpu,
+        distributed_cluster: config.distributed.as_ref().map(|d| d.cluster_path.clone()),
         inference_semaphore: Arc::new(Semaphore::new(max_concurrent)),
         request_queue: RequestQueue::new(max_queue_depth, max_concurrent),
-        renderer: RwLock::new(chat_setup.renderer),
-        tool_format: RwLock::new(chat_setup.tool_format),
-        eog_ids: RwLock::new(chat_setup.eog_ids),
-        add_bos: RwLock::new(chat_setup.add_bos),
-    });
+        renderer: RwLock::new(loaded.chat_setup.renderer),
+        tool_format: RwLock::new(loaded.chat_setup.tool_format),
+        eog_ids: RwLock::new(loaded.chat_setup.eog_ids),
+        add_bos: RwLock::new(loaded.chat_setup.add_bos),
+    }))
+}
+
+/// The OpenAI-compatible and Anthropic routes plus health and management
+/// endpoints.
+///
+/// Split out of [`run_server`] so a caller can drive the real router
+/// in-process; `handlers`' `in_process_router` tests do. RAG routes are
+/// added by [`run_server`] on top of this, since they need their own state.
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let router = Router::new()
+        // OpenAI-compatible endpoints
+        .route("/v1/chat/completions", post(handlers::chat_completions))
+        .route("/v1/completions", post(handlers::completions))
+        .route("/v1/embeddings", post(handlers::embeddings))
+        .route("/v1/models", get(handlers::list_models))
+        // Anthropic Messages API (Claude Code via ANTHROPIC_BASE_URL). Claude
+        // Code resends the whole transcript every turn, so the body can far
+        // exceed axum's 2 MiB default; the context-window check gives a far
+        // better error than a body-size rejection would.
+        .route(
+            "/v1/messages",
+            post(super::anthropic::messages)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(super::anthropic::count_tokens)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        // Server management
+        .route("/v1/models/load", post(handlers::load_model))
+        .route("/v1/queue/status", get(handlers::queue_status))
+        // Health and status
+        .route("/health", get(handlers::health))
+        .route("/", get(|| async { "llama-rs server" }))
+        .with_state(state);
+
+    // Council of Experts endpoints — stateless (no AppState required)
+    #[cfg(feature = "council")]
+    {
+        use super::council_handlers::{council_completions, council_transcript};
+        return router
+            .route("/v1/council/completions", post(council_completions))
+            .route("/v1/council/transcript", post(council_transcript));
+    }
+    #[cfg(not(feature = "council"))]
+    router
+}
+
+/// Run the HTTP server
+pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let app_state = build_app_state(&config)?;
+    let max_concurrent = app_state.request_queue.max_concurrent;
+    let max_queue_depth = app_state.request_queue.max_queue_depth;
 
     // Spawn SIGHUP handler for model hot-reload (Unix only)
     #[cfg(unix)]
@@ -144,42 +407,8 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let mut app = Router::new()
-        // OpenAI-compatible endpoints
-        .route("/v1/chat/completions", post(handlers::chat_completions))
-        .route("/v1/completions", post(handlers::completions))
-        .route("/v1/embeddings", post(handlers::embeddings))
-        .route("/v1/models", get(handlers::list_models))
-        // Anthropic Messages API (Claude Code via ANTHROPIC_BASE_URL). Claude
-        // Code resends the whole transcript every turn, so the body can far
-        // exceed axum's 2 MiB default; the context-window check gives a far
-        // better error than a body-size rejection would.
-        .route(
-            "/v1/messages",
-            post(super::anthropic::messages)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
-        )
-        .route(
-            "/v1/messages/count_tokens",
-            post(super::anthropic::count_tokens)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
-        )
-        // Server management
-        .route("/v1/models/load", post(handlers::load_model))
-        .route("/v1/queue/status", get(handlers::queue_status))
-        // Health and status
-        .route("/health", get(handlers::health))
-        .route("/", get(|| async { "llama-rs server" }))
-        .with_state(app_state.clone());
-
-    // Council of Experts endpoints — stateless (no AppState required)
-    #[cfg(feature = "council")]
-    {
-        use super::council_handlers::{council_completions, council_transcript};
-        app = app
-            .route("/v1/council/completions", post(council_completions))
-            .route("/v1/council/transcript", post(council_transcript));
-    }
+    #[cfg_attr(not(feature = "rag"), allow(unused_mut))]
+    let mut app = build_router(app_state.clone());
 
     // Add RAG endpoints if configured
     #[cfg(feature = "rag")]
@@ -192,7 +421,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         use super::handlers::RagState;
         use crate::rag::RagConfig;
 
-        eprintln!("RAG enabled with database connection");
+        tracing::info!("RAG enabled with database connection");
 
         let rag_config = RagConfig::new(db_url);
         let rag_state = Arc::new(RagState::new(rag_config));
@@ -225,42 +454,50 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
     let addr = format!("{}:{}", config.host, config.port);
     let socket_addr: SocketAddr = addr.parse()?;
 
-    eprintln!();
-    eprintln!("╭────────────────────────────────────────────────────────────────────╮");
-    eprintln!("│                        llama-rs Server                           │");
-    eprintln!("├────────────────────────────────────────────────────────────────────┤");
-    eprintln!("│ Listening on: http://{:<48}│", addr);
-    eprintln!(
-        "│ Concurrency:  {} concurrent, {} max queued{:<27}│",
-        max_concurrent, max_queue_depth, ""
-    );
-    eprintln!("├────────────────────────────────────────────────────────────────────┤");
-    eprintln!("│ Endpoints:                                                         │");
-    eprintln!("│   POST /v1/chat/completions  - Chat completions (OpenAI API)       │");
-    eprintln!("│   POST /v1/completions       - Text completions (OpenAI API)       │");
-    eprintln!("│   POST /v1/embeddings        - Embeddings (OpenAI API)             │");
-    eprintln!("│   POST /v1/messages          - Messages (Anthropic API)            │");
-    eprintln!("│   POST /v1/messages/count_tokens - Token count (Anthropic API)     │");
-    eprintln!("│   GET  /v1/models            - List models                         │");
-    eprintln!("│   POST /v1/models/load       - Hot-swap model                      │");
-    eprintln!("│   GET  /v1/queue/status      - Queue status                        │");
-    eprintln!("│   GET  /health               - Health check                        │");
+    // Assembled into one string and emitted as a single `info!` record: a
+    // boxed banner split across two dozen tracing events would get two dozen
+    // level/timestamp prefixes and stop being a box.
+    let mut banner = String::new();
+    banner.push_str("\n╭────────────────────────────────────────────────────────────────────╮\n");
+    banner.push_str("│                        llama-rs Server                           │\n");
+    banner.push_str("├────────────────────────────────────────────────────────────────────┤\n");
+    banner.push_str(&format!("│ Listening on: http://{addr:<48}│\n"));
+    banner.push_str(&format!(
+        "│ Concurrency:  {max_concurrent} concurrent, {max_queue_depth} max queued{:<27}│\n",
+        ""
+    ));
+    banner.push_str("├────────────────────────────────────────────────────────────────────┤\n");
+    banner.push_str("│ Endpoints:                                                         │\n");
+    banner.push_str("│   POST /v1/chat/completions  - Chat completions (OpenAI API)       │\n");
+    banner.push_str("│   POST /v1/completions       - Text completions (OpenAI API)       │\n");
+    banner.push_str("│   POST /v1/embeddings        - Embeddings (OpenAI API)             │\n");
+    banner.push_str("│   POST /v1/messages          - Messages (Anthropic API)            │\n");
+    banner.push_str("│   POST /v1/messages/count_tokens - Token count (Anthropic API)     │\n");
+    banner.push_str("│   GET  /v1/models            - List models                         │\n");
+    banner.push_str("│   POST /v1/models/load       - Hot-swap model                      │\n");
+    banner.push_str("│   GET  /v1/queue/status      - Queue status                        │\n");
+    banner.push_str("│   GET  /health               - Health check                        │\n");
     if rag_enabled {
-        eprintln!("├────────────────────────────────────────────────────────────────────┤");
-        eprintln!("│ RAG / Knowledge Base Endpoints (Bedrock-style):                    │");
-        eprintln!("│   POST /v1/rag/retrieve            - Retrieve from KB              │");
-        eprintln!("│   POST /v1/rag/retrieveAndGenerate - RAG pipeline                  │");
-        eprintln!("│   POST /v1/rag/ingest              - Ingest documents              │");
-        eprintln!("│   POST /v1/rag/knowledgebases      - List knowledge bases          │");
-        eprintln!("│   GET  /v1/rag/knowledgebases/:id  - Get KB details                │");
-        eprintln!("│   DEL  /v1/rag/knowledgebases/:id  - Delete KB                     │");
+        banner.push_str("├────────────────────────────────────────────────────────────────────┤\n");
+        banner.push_str("│ RAG / Knowledge Base Endpoints (Bedrock-style):                    │\n");
+        banner.push_str("│   POST /v1/rag/retrieve            - Retrieve from KB              │\n");
+        banner.push_str("│   POST /v1/rag/retrieveAndGenerate - RAG pipeline                  │\n");
+        banner.push_str("│   POST /v1/rag/ingest              - Ingest documents              │\n");
+        banner.push_str("│   POST /v1/rag/knowledgebases      - List knowledge bases          │\n");
+        banner.push_str("│   GET  /v1/rag/knowledgebases/:id  - Get KB details                │\n");
+        banner.push_str("│   DEL  /v1/rag/knowledgebases/:id  - Delete KB                     │\n");
     }
     #[cfg(unix)]
-    eprintln!("├────────────────────────────────────────────────────────────────────┤");
+    banner.push_str("├────────────────────────────────────────────────────────────────────┤\n");
     #[cfg(unix)]
-    eprintln!("│ Send SIGHUP to reload model from the same path                    │");
-    eprintln!("╰────────────────────────────────────────────────────────────────────╯");
-    eprintln!();
+    if app_state.distributed_cluster.is_some() {
+        banner.push_str("│ Distributed server: SIGHUP and /v1/models/load are refused;       │\n");
+        banner.push_str("│ restart with a new cluster TOML to reconfigure                    │\n");
+    } else {
+        banner.push_str("│ Send SIGHUP to reload model from the same path                    │\n");
+    }
+    banner.push_str("╰────────────────────────────────────────────────────────────────────╯");
+    tracing::info!("{banner}");
 
     let listener = tokio::net::TcpListener::bind(socket_addr).await?;
     axum::serve(listener, app).await?;
@@ -268,7 +505,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Select the model implementation and backend based on `LLAMA_GPU` env var.
+/// Select the model implementation and backend for a locally loaded model.
 ///
 /// When GPU is available and enabled, creates a [`GpuModelWrapper`] that runs
 /// the entire forward pass on device (attention, DeltaNet, MoE, FFN) with
@@ -280,13 +517,21 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 pub(crate) fn select_model_and_backend(
     model: crate::model::LlamaModel,
     config: &ModelConfig,
+    requested_gpu: bool,
 ) -> (Arc<dyn Model>, Arc<dyn Backend>) {
-    let use_gpu = std::env::var("LLAMA_GPU")
-        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+    // `requested_gpu` is `ServerConfig::use_gpu`, which the binary builds
+    // from `--gpu` OR `[model] gpu` -- both, because either one alone said
+    // "run on the GPU" and honouring only the flag made a config file's
+    // request a silent no-op. OR'd here with the environment variable this
+    // path has always honoured, so an existing `LLAMA_GPU=1` deployment
+    // keeps working.
+    let use_gpu = requested_gpu
+        || std::env::var("LLAMA_GPU")
+            .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
 
     if !use_gpu {
-        eprintln!("GPU disabled (LLAMA_GPU not set or 0)");
+        tracing::info!("GPU disabled (no --gpu flag and LLAMA_GPU not set or 0)");
         return (
             Arc::new(model),
             Arc::new(crate::backend::cpu::CpuBackend::new()),
@@ -314,7 +559,9 @@ pub(crate) fn select_model_and_backend(
             // which is a clean error rather than a panic (wave 1).
             match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(model, max_seq_len) {
                 Ok(gpu) => {
-                    eprintln!("Using full GPU inference (attention + DeltaNet + MoE all on CUDA)");
+                    tracing::info!(
+                        "Using full GPU inference (attention + DeltaNet + MoE all on CUDA)"
+                    );
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
                     return (
@@ -323,13 +570,13 @@ pub(crate) fn select_model_and_backend(
                     );
                 }
                 Err(e) => {
-                    eprintln!("FATAL: CUDA GPU inference init failed: {}", e);
-                    eprintln!("Model was consumed during init. Restart without LLAMA_GPU=1.");
+                    tracing::error!("FATAL: CUDA GPU inference init failed: {}", e);
+                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
                     std::process::exit(1);
                 }
             }
         } else {
-            eprintln!("LLAMA_GPU=1 but no CUDA device found");
+            tracing::warn!("LLAMA_GPU=1 but no CUDA device found");
         }
     }
 
@@ -341,7 +588,7 @@ pub(crate) fn select_model_and_backend(
                 max_seq_len,
             ) {
                 Ok(gpu) => {
-                    eprintln!("Using full GPU inference on Vulkan");
+                    tracing::info!("Using full GPU inference on Vulkan");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
                     return (
@@ -350,8 +597,8 @@ pub(crate) fn select_model_and_backend(
                     );
                 }
                 Err(e) => {
-                    eprintln!("FATAL: Vulkan GPU inference init failed: {}", e);
-                    eprintln!("Model was consumed during init. Restart without LLAMA_GPU=1.");
+                    tracing::error!("FATAL: Vulkan GPU inference init failed: {}", e);
+                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
                     std::process::exit(1);
                 }
             }
@@ -364,7 +611,7 @@ pub(crate) fn select_model_and_backend(
             match crate::backend::metal::gpu_only::MetalGpuInference::from_model(model, max_seq_len)
             {
                 Ok(gpu) => {
-                    eprintln!("Using full GPU inference on Metal");
+                    tracing::info!("Using full GPU inference on Metal");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
                     return (
@@ -373,8 +620,8 @@ pub(crate) fn select_model_and_backend(
                     );
                 }
                 Err(e) => {
-                    eprintln!("FATAL: Metal GPU inference init failed: {}", e);
-                    eprintln!("Model was consumed during init. Restart without LLAMA_GPU=1.");
+                    tracing::error!("FATAL: Metal GPU inference init failed: {}", e);
+                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
                     std::process::exit(1);
                 }
             }
@@ -386,7 +633,7 @@ pub(crate) fn select_model_and_backend(
         if crate::backend::dx12::Dx12Backend::new().is_ok() {
             match crate::backend::dx12::gpu_only::Dx12GpuInference::from_model(model, max_seq_len) {
                 Ok(gpu) => {
-                    eprintln!("Using full GPU inference on DX12");
+                    tracing::info!("Using full GPU inference on DX12");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
                     return (
@@ -395,8 +642,8 @@ pub(crate) fn select_model_and_backend(
                     );
                 }
                 Err(e) => {
-                    eprintln!("FATAL: DX12 GPU inference init failed: {}", e);
-                    eprintln!("Model was consumed during init. Restart without LLAMA_GPU=1.");
+                    tracing::error!("FATAL: DX12 GPU inference init failed: {}", e);
+                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
                     std::process::exit(1);
                 }
             }
@@ -410,12 +657,12 @@ pub(crate) fn select_model_and_backend(
         all(feature = "dx12", target_os = "windows")
     )))]
     {
-        eprintln!(
+        tracing::warn!(
             "LLAMA_GPU=1 but no GPU backend compiled. Build with --features cuda/vulkan/metal/dx12"
         );
     }
 
-    eprintln!("Falling back to CPU");
+    tracing::warn!("Falling back to CPU");
     (
         Arc::new(model),
         Arc::new(crate::backend::cpu::CpuBackend::new()),

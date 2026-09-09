@@ -33,11 +33,12 @@ pub mod council_handlers;
 mod handlers;
 mod types;
 
-pub use api::{ServerConfig, run_server};
+pub use api::{DistributedServing, ServerConfig, build_app_state, build_router, run_server};
 pub use batch::{
     BatchConfig, BatchScheduler, FinishReason, GenerationEvent, GenerationRequest, RequestId,
     SharedBatchScheduler, new_batch_scheduler,
 };
+pub use handlers::{AppState, QueueFull, RequestQueue};
 pub use types::*;
 
 #[cfg(feature = "rag")]

@@ -418,6 +418,33 @@ pub struct Engine {
     add_bos: bool,
     engine_config: EngineConfig,
     expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+    /// The cluster TOML's `max_sequences`, when this engine drives a shard
+    /// cluster. Carried out of the [`ClusterConfig`](crate::distributed::ClusterConfig)
+    /// this load already parsed and validated, so a caller that has to bound
+    /// its concurrency by it (the HTTP server) never re-reads the file --
+    /// a second read can fail on its own, and failing open there would
+    /// silently drop the clamp that keeps shards from evicting a sequence
+    /// that is still generating.
+    cluster_max_sequences: Option<usize>,
+}
+
+/// A dismantled [`Engine`]: see [`Engine::into_parts`].
+pub struct EngineParts {
+    /// The loaded model, shareable across request workers.
+    pub model: Arc<dyn Model>,
+    /// The tokenizer built from the checkpoint.
+    pub tokenizer: Tokenizer,
+    /// The model's configuration, with any context-length override applied.
+    pub config: ModelConfig,
+    /// The backend the coordinator's own tensor work runs on.
+    pub backend: Arc<dyn Backend>,
+    /// The chat template detected from the checkpoint's metadata.
+    pub chat_template: ChatTemplate,
+    /// The streaming expert store, when this load enabled streaming.
+    pub expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+    /// The cluster's per-shard sequence cap, when this engine was loaded
+    /// across a shard cluster. `None` for a locally loaded model.
+    pub cluster_max_sequences: Option<usize>,
 }
 
 /// See `Engine::gguf_tail`.
@@ -723,6 +750,7 @@ impl Engine {
             add_bos: tail.add_bos,
             engine_config: config,
             expert_store: None,
+            cluster_max_sequences: Some(cluster.max_sequences),
         })
     }
 
@@ -901,6 +929,7 @@ impl Engine {
             add_bos: tail.add_bos,
             engine_config: config,
             expert_store,
+            cluster_max_sequences: None,
         })
     }
 
@@ -1109,6 +1138,7 @@ impl Engine {
             add_bos,
             engine_config: config,
             expert_store,
+            cluster_max_sequences: None,
         })
     }
 
@@ -1205,6 +1235,7 @@ impl Engine {
             add_bos,
             engine_config: config,
             expert_store: None,
+            cluster_max_sequences: None,
         })
     }
 
@@ -1510,6 +1541,32 @@ impl Engine {
     /// Get the backend.
     pub fn backend(&self) -> &Arc<dyn Backend> {
         &self.backend
+    }
+
+    /// Take the engine apart into the pieces a long-lived service needs to
+    /// hold behind its own locks.
+    ///
+    /// `Engine` owns its model as a `Box` and generates from `&self`, which is
+    /// everything a CLI run needs. An HTTP server instead needs the model as
+    /// an `Arc<dyn Model>` (cloned into every request's blocking worker) and
+    /// the tokenizer, template and config in `RwLock`s it can swap. Handing
+    /// those out rather than reimplementing loading is what lets
+    /// `llama-rs-server --distributed` reuse `Engine::load` -- and with it
+    /// every cluster validation and CLI-flag merge -- instead of carrying a
+    /// second copy of the setup path.
+    ///
+    /// The sampler config and BOS policy are deliberately not part of this:
+    /// a server takes those per request.
+    pub fn into_parts(self) -> EngineParts {
+        EngineParts {
+            model: Arc::from(self.model),
+            tokenizer: self.tokenizer,
+            config: self.config,
+            backend: self.backend,
+            chat_template: self.chat_template,
+            expert_store: self.expert_store,
+            cluster_max_sequences: self.cluster_max_sequences,
+        }
     }
 
     /// VRAM expert-cache counters (spec §3) if this engine is running the
