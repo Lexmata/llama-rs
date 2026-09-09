@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-09-09
+
 ### Changed
 
 - The HTTP server's own startup and load progress goes through `tracing` rather than straight to stderr, so a process embedding `llama_rs::server` can route or suppress it like every other library record.
