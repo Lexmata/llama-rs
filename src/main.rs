@@ -1274,6 +1274,9 @@ fn run_inference(
     }
 
     let n_predict = config.max_tokens;
+    // Captured before the move: the run summary below needs to know whether
+    // this was a cluster run to attribute its GPU counters correctly.
+    let is_distributed = config.distributed_cluster.is_some();
     let mut engine_config = config;
     engine_config.model_path = model_path.to_string();
     let use_mtp = engine_config.use_mtp;
@@ -1307,7 +1310,20 @@ fn run_inference(
     println!();
     eprintln!("\nGenerated {} tokens", count);
     if let Some((hits, fallbacks)) = engine.backend().gpu_stats() {
-        eprintln!("GPU dispatch: {hits} hits, {fallbacks} cpu fallbacks");
+        // These count THIS process's own dispatches. In a cluster run the
+        // transformer layers execute on the shards, and all this backend
+        // does locally is the embedding, final norm and LM head -- so the
+        // line reads "0 hits, N cpu fallbacks" even when every shard is
+        // running its layers on its GPU. Say whose numbers they are, or
+        // the next person reads a working GPU cluster as a broken one.
+        if is_distributed {
+            eprintln!(
+                "GPU dispatch (this node's embedding/LM head only; the shards \
+                 report their own): {hits} hits, {fallbacks} cpu fallbacks"
+            );
+        } else {
+            eprintln!("GPU dispatch: {hits} hits, {fallbacks} cpu fallbacks");
+        }
     }
     if let Some(store) = engine.expert_store() {
         store.on_generation_end();

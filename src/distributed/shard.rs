@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::backend::Backend;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::deepseek_gpu::{DeepSeekGpuInference, GpuSequenceCache};
 use crate::model::ModelSource;
 use crate::model::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, Linear, NormLayer, RMSNorm, TransformerLayer,
@@ -100,10 +102,26 @@ impl<C> SequenceTable<C> {
     }
 
     /// The cache for `seq_id` at `position`. Position 0 starts the sequence:
-    /// whatever the id held is dropped and a fresh cache is built -- built
-    /// BEFORE anything is evicted, so a build failure costs no other
-    /// sequence its state. Any other position must find the sequence, or
-    /// the request fails rather than continuing on an empty cache.
+    /// whatever the id held is dropped, a slot is freed if the table is
+    /// already at `max_sequences`, and only THEN is the new cache built.
+    /// `build` is handed the number of sequences resident at the moment it
+    /// runs, which is the only way a caller (or a test) can observe that
+    /// ordering.
+    ///
+    /// Evicting first is what lets a shard sized so that exactly
+    /// `max_sequences` device cache sets fit rotate at all -- see the
+    /// comment in the body. The cost of the new order is real and is
+    /// accepted deliberately: the LRU victim is already dropped by the time
+    /// `build` returns `Err`, so an out-of-memory admission loses TWO
+    /// sequences, the victim and the arrival. The alternative (build first,
+    /// evict only on failure, retry) keeps the victim but needs
+    /// `max_sequences + 1` cache sets to exist simultaneously on the happy
+    /// path, which is the deadlock this ordering exists to remove; and the
+    /// slot the failed admission freed is exactly what makes the client's
+    /// retry succeed, rather than failing forever.
+    ///
+    /// Any other position must find the sequence, or the request fails
+    /// rather than continuing on an empty cache.
     fn admit(
         &mut self,
         seq_id: u64,
@@ -111,10 +129,21 @@ impl<C> SequenceTable<C> {
         tick: u64,
         max_sequences: usize,
         shard: &str,
-        build: impl FnOnce() -> Result<C, Status>,
+        build: impl FnOnce(usize) -> Result<C, Status>,
     ) -> Result<&mut C, Status> {
         if position == 0 {
-            let cache = build()?;
+            // Evict BEFORE building. `build` is cheap for a host-side
+            // `KVCache` but on the CUDA shard path it is
+            // `take_sequence_cache`, which allocates a whole per-block K/V
+            // and DSA-key set on the device -- gigabytes at GLM scale.
+            // Building first meant a shard needed `max_sequences + 1` of
+            // those sets to rotate at all: size it so exactly
+            // `max_sequences` fit and the allocation for sequence
+            // `max_sequences + 1` fails, the victim is never evicted
+            // because eviction was downstream of a successful build, and
+            // every subsequent new sequence fails the same way. Freeing the
+            // slot first also halves peak VRAM when a live `seq_id`
+            // restarts at position 0 without a preceding Reset.
             self.map.remove(&seq_id);
             if self.map.len() >= max_sequences {
                 let (victim, age) = self
@@ -140,6 +169,7 @@ impl<C> SequenceTable<C> {
                     );
                 }
             }
+            let cache = build(self.map.len())?;
             self.map.insert(
                 seq_id,
                 Sequence {
@@ -189,6 +219,21 @@ enum ShardLayers {
         layers: Vec<crate::model::deepseek::DeepSeekLayer>,
         sequences: SequenceTable<crate::model::deepseek::MlaKvCache>,
     },
+    /// MLA layers resident on the device, run through the fused CUDA
+    /// forward (`DeepSeekGpuInference::process_hidden_in`) -- the same
+    /// engine a single-node `--gpu` run uses, holding this shard's layer
+    /// range only. Chosen over `Mla` whenever the shard's backend is CUDA:
+    /// driving the CPU layer code through `CudaBackend` re-uploads every
+    /// weight per op and is slower than the CPU itself.
+    ///
+    /// The engine holds the weights, which every sequence shares; the KV and
+    /// DSA indexer key caches are per sequence, exactly as on the CPU paths,
+    /// and swapped into the engine for the duration of one forward.
+    #[cfg(feature = "cuda")]
+    MlaGpu {
+        gpu: Box<DeepSeekGpuInference>,
+        sequences: SequenceTable<GpuSequenceCache>,
+    },
 }
 
 impl ShardLayers {
@@ -202,6 +247,8 @@ impl ShardLayers {
         match self {
             ShardLayers::Dense { layers, .. } => layers.len(),
             ShardLayers::Mla { layers, .. } => layers.len(),
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { gpu, .. } => gpu.device_block_count(),
         }
     }
     fn is_empty(&self) -> bool {
@@ -211,24 +258,37 @@ impl ShardLayers {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.map.len(),
             ShardLayers::Mla { sequences, .. } => sequences.map.len(),
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { sequences, .. } => sequences.map.len(),
         }
     }
     fn sequences_evicted(&self) -> u64 {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.evicted,
             ShardLayers::Mla { sequences, .. } => sequences.evicted,
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { sequences, .. } => sequences.evicted,
         }
     }
     fn forget(&mut self, seq_id: u64) {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.forget(seq_id),
             ShardLayers::Mla { sequences, .. } => sequences.forget(seq_id),
+            // Dropping the slot frees its device buffers, so a released
+            // sequence gives its VRAM back rather than pinning a cache the
+            // coordinator will never ask about again.
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { sequences, .. } => sequences.forget(seq_id),
         }
     }
     fn memory_used(&self) -> u64 {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.memory_used(KVCache::memory_usage),
             ShardLayers::Mla { sequences, .. } => sequences.memory_used(|c| c.memory_usage()),
+            #[cfg(feature = "cuda")]
+            ShardLayers::MlaGpu { sequences, .. } => {
+                sequences.memory_used(GpuSequenceCache::memory_usage)
+            }
         }
     }
 }
@@ -245,6 +305,11 @@ enum Loaded {
     Mla {
         layers: Vec<crate::model::deepseek::DeepSeekLayer>,
         top_k: Option<usize>,
+        config: ModelConfig,
+    },
+    #[cfg(feature = "cuda")]
+    MlaGpu {
+        gpu: Box<DeepSeekGpuInference>,
         config: ModelConfig,
     },
 }
@@ -603,7 +668,7 @@ fn forward_on(
     let mut row_tensors = split_rows(&hidden, hidden_size)?;
     match layers {
         ShardLayers::Dense { layers, sequences } => {
-            let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, || {
+            let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
                 dense_cache(kv_geometry)
             })?;
             // Per row, layer-major. `TransformerLayer::forward` on a
@@ -639,7 +704,7 @@ fn forward_on(
             kv_cache.seq_len = end;
         }
         ShardLayers::Mla { layers, sequences } => {
-            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, || {
+            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
                 Ok(crate::model::deepseek::mla_cache_for_layers(
                     layers,
                     range.start,
@@ -701,6 +766,57 @@ fn forward_on(
                 }
             }
             cache.seq_len = end;
+        }
+        // The fused device path. Unlike the two arms above it does NOT run
+        // row by row: the engine's kernels are batched over rows and it
+        // takes the whole `[T, hidden]` block, so `row_tensors` is rebuilt
+        // from what comes back rather than mutated in place.
+        #[cfg(feature = "cuda")]
+        ShardLayers::MlaGpu { gpu, sequences } => {
+            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
+                gpu.take_sequence_cache().map_err(|e| {
+                    Status::resource_exhausted(format!(
+                        "no device KV state for sequence {seq_id} on layers {}..{}: {e}",
+                        range.start, range.end
+                    ))
+                })
+            })?;
+            // A forward that died partway wrote some of this sequence's KV
+            // and left `seq_len` pointing before it, so continuing would
+            // attend over a mix of two attempts' keys and answer plausibly
+            // but wrongly. `aborted` is the honest code: the sequence's
+            // state is gone and the coordinator must restart it at position
+            // 0 (or `Reset` it), which drops this cache for a fresh one.
+            if cache.is_poisoned() {
+                return Err(Status::aborted(format!(
+                    "sequence {seq_id}'s GPU KV state on layers {}..{} is inconsistent after a \
+                     failed forward; restart the sequence at position 0",
+                    range.start, range.end
+                )));
+            }
+            let flat = hidden
+                .as_f32()
+                .map_err(|e| Status::invalid_argument(format!("hidden must be f32: {e}")))?;
+            let (out, carried_out) = gpu
+                .process_hidden_in(cache, flat, position, &carried)
+                .map_err(|e| {
+                    Status::internal(format!(
+                        "fused GPU forward failed at layers {}..{}: {e}",
+                        range.start, range.end
+                    ))
+                })?;
+            if out.len() != rows * hidden_size {
+                return Err(Status::internal(format!(
+                    "fused GPU forward returned {} values for {rows} rows of {hidden_size}",
+                    out.len()
+                )));
+            }
+            row_tensors = out
+                .chunks_exact(hidden_size)
+                .map(|r| Tensor::from_f32(r, vec![hidden_size]))
+                .collect::<Result<_, _>>()
+                .map_err(|e| Status::internal(format!("row tensor: {e}")))?;
+            carried = carried_out;
         }
     }
     let hidden = join_rows(&row_tensors, hidden_size)?;
@@ -927,7 +1043,7 @@ impl ShardService for ShardServer {
         // Snapshot what the load must agree with, then release the lock: a
         // 26-layer MoE range is minutes of I/O, and holding the state mutex
         // across it would stall health checks for the whole duration.
-        let (expected, range) = {
+        let (expected, range, fused_gpu) = {
             let mut state = self.state.lock().await;
             if !state.configured {
                 return Err(Status::failed_precondition(
@@ -945,8 +1061,13 @@ impl ShardService for ShardServer {
                 .model_config
                 .clone()
                 .ok_or_else(|| Status::internal("model config not available"))?;
-            (cfg, state.layer_range.clone())
+            // The fused device path exists for CUDA only; every other GPU
+            // backend keeps driving the layer code through `Backend`.
+            let fused_gpu = cfg!(feature = "cuda") && state.backend.name() == "cuda";
+            (cfg, state.layer_range.clone(), fused_gpu)
         };
+        #[cfg(not(feature = "cuda"))]
+        let _ = fused_gpu;
         // Clear the in-progress flag on every exit path.
         struct Done(Arc<Mutex<ShardState>>);
         impl Drop for Done {
@@ -1064,6 +1185,8 @@ impl ShardService for ShardServer {
                 )));
             }
 
+            #[cfg(feature = "cuda")]
+            let vram_budget = streaming.as_ref().and_then(|s| s.vram_budget);
             if let Some(cfg) = streaming {
                 loader.set_streaming(cfg);
             }
@@ -1102,6 +1225,29 @@ impl ShardService for ShardServer {
                 } else {
                     full_config.dsa.as_ref().map(|d| d.index_topk)
                 };
+                #[cfg(feature = "cuda")]
+                if fused_gpu {
+                    let store = loader.expert_store();
+                    let gpu = DeepSeekGpuInference::from_layer_range(
+                        layers,
+                        range_for_task.start,
+                        full_config.clone(),
+                        full_config.max_seq_len,
+                        store,
+                        vram_budget,
+                        top_k,
+                    )
+                    .map_err(|e| {
+                        Status::internal(format!(
+                            "failed to build the fused GPU path for layers {}..{}: {e}",
+                            range_for_task.start, range_for_task.end
+                        ))
+                    })?;
+                    return Ok(Loaded::MlaGpu {
+                        gpu: Box::new(gpu),
+                        config: full_config,
+                    });
+                }
                 Ok(Loaded::Mla {
                     layers,
                     top_k,
@@ -1163,6 +1309,19 @@ impl ShardService for ShardServer {
                     sequences: SequenceTable::new(),
                 };
                 state.dsa_top_k = top_k;
+                state.model_config = Some(config);
+                n
+            }
+            #[cfg(feature = "cuda")]
+            Loaded::MlaGpu { gpu, config } => {
+                let n = gpu.device_block_count() as u32;
+                state.layers = ShardLayers::MlaGpu {
+                    gpu,
+                    sequences: SequenceTable::new(),
+                };
+                // The engine holds the top-k it was built with; the shard's
+                // copy would only be a second, unread source of truth.
+                state.dsa_top_k = None;
                 state.model_config = Some(config);
                 n
             }
@@ -1332,4 +1491,127 @@ fn parse_meminfo_kb(line: &str) -> u64 {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod sequence_table_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// `admit`'s `build` callback, recording the resident-sequence count it
+    /// was handed. `admit` reports that count itself rather than the test
+    /// reaching into `table.map` while `admit` holds `&mut self` -- which
+    /// would need a raw-pointer alias that is undefined behaviour under
+    /// Stacked Borrows, and which Miri rejects.
+    fn recording_build<'a, T: Copy + 'a>(
+        seen: &'a Cell<usize>,
+        value: T,
+    ) -> impl FnOnce(usize) -> Result<T, Status> + 'a {
+        move |resident| {
+            seen.set(resident);
+            Ok(value)
+        }
+    }
+
+    /// Admission must free a slot BEFORE allocating the new sequence's
+    /// state. On the CUDA path `build` allocates a whole per-block K/V and
+    /// DSA-key set on the device, so building first meant a shard needed
+    /// `max_sequences + 1` of them to rotate at all — and once the
+    /// allocation for one past the cap failed, the victim was never evicted
+    /// (eviction sat downstream of a successful build) and every later
+    /// sequence failed the same way.
+    #[test]
+    fn admit_evicts_before_it_builds() {
+        let mut table: SequenceTable<u64> = SequenceTable::new();
+        let max = 2;
+        // Fill to capacity.
+        for id in 1..=max as u64 {
+            table
+                .admit(id, 0, id, max, "t", |_| Ok(id))
+                .expect("admit within capacity");
+        }
+        assert_eq!(table.map.len(), max);
+
+        // The third sequence: `build` must observe a table already reduced
+        // to `max - 1`, i.e. the slot was freed first.
+        let seen = Cell::new(usize::MAX);
+        table
+            .admit(99, 0, 99, max, "t", recording_build(&seen, 99))
+            .expect("admit past capacity must evict, not fail");
+        assert_eq!(
+            seen.get(),
+            max - 1,
+            "the victim must be gone before the new state is allocated"
+        );
+        assert_eq!(table.map.len(), max);
+        assert_eq!(table.evicted, 1);
+        assert!(table.map.contains_key(&99));
+    }
+
+    /// A failed build must not leave the evicted slot occupied by a
+    /// half-admitted sequence -- and the table must be left admitting again,
+    /// not wedged.
+    ///
+    /// Run at capacity so the eviction branch is actually reached, which is
+    /// where the ordering change bites: the LRU victim is already dropped
+    /// when `build` fails, so an out-of-memory admission costs two
+    /// sequences. That is documented on `admit` and asserted here rather
+    /// than left to be discovered in production -- and the freed slot is
+    /// what makes the retry below succeed.
+    #[test]
+    fn a_failed_build_admits_nothing() {
+        let mut table: SequenceTable<u64> = SequenceTable::new();
+        let max = 2;
+        for id in 1..=max as u64 {
+            table.admit(id, 0, id, max, "t", |_| Ok(id)).unwrap();
+        }
+        assert_eq!(table.map.len(), max);
+
+        let err = table
+            .admit(3, 0, 3, max, "t", |_| {
+                Err(Status::resource_exhausted("no device memory"))
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(!table.map.contains_key(&3), "nothing may be half-admitted");
+        assert!(
+            !table.map.contains_key(&1),
+            "the LRU victim is dropped before the build runs; a failed build \
+             therefore costs it too"
+        );
+        assert!(table.map.contains_key(&2), "a newer sequence is untouched");
+        assert_eq!(table.evicted, 1);
+        assert_eq!(table.map.len(), max - 1, "the freed slot stays free");
+
+        // The point of freeing first: the retry fits without evicting again.
+        let seen = Cell::new(usize::MAX);
+        table
+            .admit(3, 0, 4, max, "t", recording_build(&seen, 3))
+            .expect("the slot the failed build freed must admit the retry");
+        assert_eq!(seen.get(), max - 1, "the retry evicts nobody");
+        assert_eq!(table.evicted, 1, "the retry is not a second eviction");
+        assert!(table.map.contains_key(&3));
+    }
+
+    /// Restarting a live sequence at position 0 must reuse its slot rather
+    /// than hold two states for the same id at once.
+    #[test]
+    fn restarting_a_sequence_frees_its_old_state_first() {
+        let mut table: SequenceTable<u64> = SequenceTable::new();
+        let max = 2;
+        table.admit(7, 0, 1, max, "t", |_| Ok(7)).unwrap();
+        table.admit(8, 0, 2, max, "t", |_| Ok(8)).unwrap();
+
+        let seen = Cell::new(usize::MAX);
+        table
+            .admit(7, 0, 3, max, "t", recording_build(&seen, 70))
+            .unwrap();
+        assert_eq!(
+            seen.get(),
+            1,
+            "sequence 7's old state must be dropped before its new one is built"
+        );
+        assert_eq!(table.map.len(), 2);
+        assert_eq!(table.evicted, 0, "reusing your own slot is not an eviction");
+    }
 }

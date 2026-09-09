@@ -46,6 +46,22 @@ fn find_free_port() -> u16 {
 
 /// Start a shard server on the given port and return a handle to stop it.
 async fn start_shard(name: &str, port: u16) -> tokio::task::JoinHandle<()> {
+    start_shard_with(name, port, false).await
+}
+
+/// Start a shard server that runs its layers on the GPU when one is
+/// available -- the fused CUDA path for MLA models. Needs a real device,
+/// hence the `cuda` gate on its only caller.
+#[cfg(feature = "cuda")]
+async fn start_gpu_shard(name: &str, port: u16) -> tokio::task::JoinHandle<()> {
+    start_shard_with(name, port, true).await
+}
+
+/// Shared body of [`start_shard`] and [`start_gpu_shard`]: same reserved
+/// listener, same shutdown, only `use_gpu` differs. Sharing it is what keeps
+/// the GPU test off `serve(addr)`, which would reintroduce the bind race the
+/// port reservation exists to close.
+async fn start_shard_with(name: &str, port: u16, use_gpu: bool) -> tokio::task::JoinHandle<()> {
     let name = name.to_string();
     let reserved = {
         let mut reserved = RESERVED_PORTS.lock().unwrap();
@@ -60,7 +76,7 @@ async fn start_shard(name: &str, port: u16) -> tokio::task::JoinHandle<()> {
     let listener =
         reserved.unwrap_or_else(|| panic!("port {port} was not reserved by find_free_port"));
     tokio::spawn(async move {
-        let server = ShardServer::new(&name, false);
+        let server = ShardServer::new(&name, use_gpu);
         listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         // Ignore the error when the server is shut down
@@ -1354,6 +1370,149 @@ async fn a_two_shard_local_pipeline_matches_single_node_on_a_glm_dsa_model() {
             &format!("GLM position {pos}"),
         );
     }
+}
+
+/// The GPU twin of `a_two_shard_local_pipeline_matches_single_node_on_a_glm_dsa_model`:
+/// the same split, the same straddled DSA hand-off, but every shard runs its
+/// range through the fused CUDA engine (`ShardLayers::MlaGpu`) instead of
+/// driving the CPU layer code through `CudaBackend`. The oracle is the
+/// single-node fused GPU model, whose `process_tokens` output is what a
+/// chain of `process_hidden` ranges reproduces bit for bit (see
+/// `tests/glm_dsa_gpu.rs`); only the coordinator's CPU-side `output_norm` +
+/// head differ from the device kernels, so the logits are compared with the
+/// same tolerance the CPU test uses and additionally required to agree on
+/// the argmax at every position.
+///
+/// What this pins that the layer-range oracles cannot: the shard actually
+/// SELECTS the fused path when its backend is CUDA (`use_gpu` on both the
+/// shard and the cluster), threads `position` and the carried selection
+/// through the wire correctly, and survives `Reset`.
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_two_gpu_shard_local_pipeline_matches_the_fused_single_node_model() {
+    use llama_rs::backend::cuda::deepseek_gpu::{DeepSeekGpuInference, RowMask, RowSelect};
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    use llama_rs::model::{Model, ModelLoader};
+
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full_scheduled(
+        2,
+        2,
+        common::MtpShape::SharedTables,
+        Some((2, 0)),
+    );
+    let plan = ModelLoader::plan_only(&path).unwrap();
+    let ranges = plan.partition(2);
+    let dsa = plan
+        .config
+        .dsa
+        .as_ref()
+        .expect("GLM fixture carries a DSA schedule");
+    let boundary = ranges[0].end;
+    assert!(
+        dsa.layer_is_scheduled(boundary - 1) && !dsa.layer_is_scheduled(boundary),
+        "the split {ranges:?} must straddle a Full -> Shared boundary"
+    );
+
+    let ports = [find_free_port(), find_free_port()];
+    let _a = start_gpu_shard("glm-gpu-a", ports[0]).await;
+    let _b = start_gpu_shard("glm-gpu-b", ports[1]).await;
+    for port in ports {
+        wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    }
+    let cluster = ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        shards: ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ShardSpec {
+                name: format!("glm-gpu-{i}"),
+                address: format!("127.0.0.1:{p}"),
+                layer_start: None,
+                layer_end: None,
+            })
+            .collect(),
+        use_gpu: true,
+        max_seq_len: 64,
+        local_load: true,
+        ..Default::default()
+    };
+    let distributed = Coordinator::new(cluster)
+        .setup_local()
+        .await
+        .expect("two GPU shards must set up from a local GLM checkpoint");
+
+    // Every shard must report a CUDA backend, or this test is the CPU test
+    // wearing a different name.
+    for port in ports {
+        let mut client = ShardServiceClient::connect(format!("http://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        let health = client.health(HealthRequest {}).await.unwrap().into_inner();
+        assert_eq!(
+            health.backend_name, "cuda",
+            "shard on {port} is not on the GPU"
+        );
+        assert!(health.gpu_available);
+    }
+
+    let loader = ModelLoader::load(&path).unwrap();
+    let single_cpu = llama_rs::model::glm::build_glm_model(&loader).unwrap();
+    let vocab = single_cpu.config().vocab_size;
+    let fused_model = llama_rs::model::glm::build_glm_model(&loader).unwrap();
+    let mut fused = DeepSeekGpuInference::from_model(fused_model, 64, None, None)
+        .expect("fused single-node GPU model must build");
+    let backend: std::sync::Arc<dyn llama_rs::Backend> =
+        std::sync::Arc::from(llama_rs::backend::default_backend());
+    let mut ctx_d = distributed.create_context(backend.clone());
+
+    let prompt = [1u32, 5, 3, 9, 2, 7];
+    let run = |distributed: &llama_rs::distributed::DistributedModel,
+               ctx_d: &mut llama_rs::model::InferenceContext,
+               fused: &mut DeepSeekGpuInference| {
+        for (pos, tok) in prompt.iter().enumerate() {
+            let d = distributed
+                .forward(&[*tok], ctx_d)
+                .expect("distributed GPU forward");
+            let d = d.as_f32().unwrap();
+            let d_last = &d[d.len() - vocab..];
+            let logits = fused
+                .process_tokens(
+                    &[*tok],
+                    RowMask {
+                        logits: RowSelect::Last,
+                        hidden: RowSelect::None,
+                    },
+                )
+                .expect("fused forward")
+                .pop()
+                .unwrap()
+                .logits
+                .unwrap();
+            assert_last_row_matches(d_last, &logits, vocab, &format!("GLM GPU position {pos}"));
+            let argmax = |v: &[f32]| {
+                v.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap()
+            };
+            assert_eq!(
+                argmax(d_last),
+                argmax(&logits),
+                "GLM GPU position {pos}: the pipeline and the fused single node disagree \
+                 on the next token"
+            );
+        }
+    };
+    run(&distributed, &mut ctx_d, &mut fused);
+
+    // A second sequence must not see the first one's KV or DSA key cache: a
+    // fresh context starts at position 0, which makes the distributed model
+    // send `Reset` to every shard, and the fused shard engine must honour it
+    // by rewinding its own position.
+    llama_rs::backend::GpuInference::reset(&mut fused);
+    let mut ctx_d2 = distributed.create_context(backend.clone());
+    run(&distributed, &mut ctx_d2, &mut fused);
 }
 
 /// A partially pinned cluster is a configuration error, not a silent fall

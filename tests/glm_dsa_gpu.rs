@@ -4745,3 +4745,145 @@ fn gpu_without_an_mtp_head_allocates_no_draft_block() {
         "the error must name the missing head, got: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Layer-range (pipeline shard) mode of the fused path
+// ---------------------------------------------------------------------------
+//
+// A distributed shard owns `layers[a..b)` of the stack and receives the hidden
+// state from the previous stage instead of a token. Until now the shard ran
+// those layers through the generic `Backend` trait, which on CUDA re-uploads
+// every weight per op — slower than the CPU. `from_layer_range` +
+// `process_hidden` give the shard the same fused, GPU-resident forward the
+// single-node engine uses. These oracles pin that the range path IS the
+// full path: same kernels, same order, so the hidden states must be
+// bit-identical, including when the DSA selection has to cross a stage
+// boundary as a host-side position list.
+
+/// Per-token final hidden states of the full fused model over `prompt`.
+fn full_model_hidden_per_token(
+    path: &std::path::Path,
+    prompt: &[u32],
+) -> (Vec<Vec<f32>>, llama_rs::model::ModelConfig) {
+    use llama_rs::backend::cuda::deepseek_gpu::{DeepSeekGpuInference, RowMask, RowSelect};
+    let loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
+    let cfg = loader.config().clone();
+    let model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    let mut full = DeepSeekGpuInference::from_model(model, 64, None, None)
+        .expect("fused GPU path must build from the fixture");
+    let mask = RowMask {
+        logits: RowSelect::None,
+        hidden: RowSelect::All,
+    };
+    let mut out = Vec::with_capacity(prompt.len());
+    for &tok in prompt {
+        let row = full
+            .process_tokens(&[tok], mask)
+            .expect("full forward")
+            .pop()
+            .expect("one row per token");
+        out.push(row.hidden.expect("RowSelect::All materializes hidden"));
+    }
+    (out, cfg)
+}
+
+/// Embeddings for `prompt` off the CPU model — what the coordinator hands the
+/// first shard.
+fn embeddings(path: &std::path::Path, prompt: &[u32]) -> Vec<Vec<f32>> {
+    let loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
+    let model = llama_rs::model::build_glm_model(&loader).expect("fixture must build");
+    prompt
+        .iter()
+        .map(|&t| {
+            model
+                .embed_token_pub(t)
+                .expect("embed")
+                .as_f32()
+                .expect("f32 embedding")
+                .to_vec()
+        })
+        .collect()
+}
+
+fn range_inference(
+    path: &std::path::Path,
+    range: std::ops::Range<usize>,
+    cfg: &llama_rs::model::ModelConfig,
+) -> llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference {
+    let loader = llama_rs::model::ModelLoader::load(path).expect("fixture must load");
+    let layers = llama_rs::model::deepseek::load_deepseek_layers_in(&loader, range.clone())
+        .expect("range must build");
+    llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference::from_layer_range(
+        layers,
+        range.start,
+        cfg.clone(),
+        64,
+        None,
+        None,
+        cfg.dsa.as_ref().map(|d| d.index_topk),
+    )
+    .expect("layer-range fused path must build")
+}
+
+#[test]
+fn gpu_layer_range_over_the_whole_stack_matches_the_full_model() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let (want, cfg) = full_model_hidden_per_token(&path, GPU_PROMPT_IDS);
+    let embs = embeddings(&path, GPU_PROMPT_IDS);
+    let mut range = range_inference(&path, 0..cfg.num_layers, &cfg);
+
+    for (pos, emb) in embs.iter().enumerate() {
+        let (got, _carried) = range.process_hidden(emb, pos, None).expect("range forward");
+        assert_eq!(
+            got, want[pos],
+            "position {pos}: a range covering every layer must be the full model, bit for bit"
+        );
+    }
+}
+
+#[test]
+fn gpu_layer_range_split_anywhere_matches_the_full_model_with_carried_selection() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let (want, cfg) = full_model_hidden_per_token(&path, GPU_PROMPT_IDS);
+    let embs = embeddings(&path, GPU_PROMPT_IDS);
+    let n = cfg.num_layers;
+    assert!(n >= 2, "fixture needs at least two layers to split");
+
+    // Every split point, so every kind of boundary (dense->MoE, Full->Shared
+    // DSA layer, Shared->Shared) is exercised at least once.
+    for split in 1..n {
+        let mut a = range_inference(&path, 0..split, &cfg);
+        let mut b = range_inference(&path, split..n, &cfg);
+        for (pos, emb) in embs.iter().enumerate() {
+            let (h1, carried) = a
+                .process_hidden(emb, pos, None)
+                .expect("first stage forward");
+            let (h2, _) = b
+                .process_hidden(&h1, pos, carried.as_deref())
+                .expect("second stage forward");
+            assert_eq!(
+                h2, want[pos],
+                "split {split}, position {pos}: two chained ranges must equal the full model"
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_layer_range_refuses_token_entry_points() {
+    let _guard = DSA_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use llama_rs::backend::GpuInference;
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let loader = llama_rs::model::ModelLoader::load(&path).expect("fixture must load");
+    let cfg = loader.config().clone();
+    let mut range = range_inference(&path, 1..cfg.num_layers, &cfg);
+    let err = range
+        .forward(3)
+        .expect_err("a layer range has no embedding table; token entry must be refused");
+    assert!(
+        format!("{err}").contains("layer range"),
+        "the error must say why: {err}"
+    );
+}
