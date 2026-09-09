@@ -17,6 +17,51 @@ pub struct TensorSpec {
     pub shape: Vec<usize>,
     /// GGUF tensor name (kept for GPU weight-store dispatch and errors).
     pub name: String,
+    /// Set only for a packed NVFP4 SafeTensors weight, whose bytes are not
+    /// directly usable and must be dequantized on every fetch.
+    ///
+    /// When this is `Some`, `dtype` and `shape` describe the tensor the
+    /// fetch MATERIALIZES (BF16, logical `[in, out]`), while `offset` and
+    /// `len` still address the packed payload actually on disk — so
+    /// `len` is a quarter of `shape`'s BF16 footprint, and byte-read
+    /// accounting stays honest about what the device transferred. Boxed so
+    /// the common (GGUF, plain SafeTensors) spec grows by one pointer
+    /// rather than by the whole companion descriptor.
+    pub nvfp4: Option<Box<Nvfp4Spec>>,
+}
+
+/// Where a packed NVFP4 weight's companions live, and the geometry needed
+/// to decode it — everything `ExpertStore` needs to turn the packed
+/// payload into BF16 without going back to the loader.
+///
+/// The per-group `_scale` payload is addressed rather than decoded here.
+/// Decoding it eagerly would mean holding `rows * cols / 16` floats per
+/// projection for the model's lifetime: `register_layer` retains every
+/// expert's spec, so on `GLM-5.3-Flash-NVFP4` (288 experts x 3
+/// projections x 45 layers) that is over a terabyte of scales for a
+/// checkpoint whose whole point is not fitting in RAM. The global scale
+/// IS decoded eagerly — it is one f32, and validating it once at spec
+/// construction is how a corrupt `weight_scale_2` becomes a load error
+/// instead of a fetch error thousands of tokens later.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nvfp4Spec {
+    /// Shard holding the `_scale` companion. Not necessarily the weight's
+    /// own shard: nothing in the SafeTensors format requires a tensor and
+    /// its companion to be written to the same file, and a resharded
+    /// checkpoint can separate them.
+    pub scale_shard: usize,
+    /// `_scale` offset, relative to its shard's tensor-data section.
+    pub scale_offset: u64,
+    /// `_scale` byte length — one E4M3 byte per group.
+    pub scale_len: usize,
+    /// Decoded and validated `_scale_2`, the per-tensor global multiplier.
+    pub global_scale: f32,
+    /// `out_features`.
+    pub rows: usize,
+    /// Logical `in_features` — twice the packed byte width.
+    pub cols: usize,
+    /// Elements per block scale (16 for NVFP4).
+    pub group_size: usize,
 }
 
 /// Which of an expert's three projections a per-expert spec addresses.
@@ -36,11 +81,51 @@ pub struct ExpertSpec {
     pub use_gelu: bool,
 }
 
+/// The single wording of the refusal both `expert_slice` and
+/// `expert_slice_major` return for a packed NVFP4 tensor.
+///
+/// Extracted so the two cannot drift: a caller (and
+/// `nvfp4_fused_slicing_is_refused_by_both_methods`) matches on this text,
+/// and two copies of it is two chances for one to stop naming the tensor.
+fn nvfp4_slice_refusal(name: &str) -> String {
+    format!(
+        "cannot slice a fused expert out of the packed NVFP4 tensor {name}: its \
+         companions describe the whole tensor, and NVFP4 checkpoints store \
+         experts per-expert anyway"
+    )
+}
+
 impl TensorSpec {
+    /// Bytes this spec occupies in the cache once fetched.
+    ///
+    /// NOT the same as [`Self::len`] for a packed NVFP4 weight. There
+    /// `len` addresses the payload ON DISK — a quarter of the BF16
+    /// footprint, two E2M1 values per byte — while a fetch materializes
+    /// the dequantized tensor that `dtype` and `shape` describe, and that
+    /// is what the cache holds and charges against the budget.
+    ///
+    /// Every budget decision must use this and not `len`: summing `len`
+    /// under-counts an NVFP4 expert fourfold, which makes
+    /// `validate_budget` accept a budget too small to hold one layer's
+    /// working set, sizes prefetch chunks four times larger than the
+    /// headroom they were checked against, and lets the pinned tier grow
+    /// to four times its cap before eviction notices.
+    pub fn resident_bytes(&self) -> usize {
+        if self.nvfp4.is_some() {
+            let numel: usize = self.shape.iter().product();
+            self.dtype.size_for_elements(numel)
+        } else {
+            self.len
+        }
+    }
+
     /// Sub-spec addressing one expert inside a fused 3D `[ne0, ne1, n_expert]`
     /// tensor. Byte math must stay identical to `extract_expert_tensor`
     /// (loader.rs) — the bit-identity oracle depends on it.
     pub fn expert_slice(&self, expert_idx: usize) -> Result<TensorSpec, String> {
+        if self.nvfp4.is_some() {
+            return Err(nvfp4_slice_refusal(&self.name));
+        }
         if self.shape.len() != 3 {
             return Err(format!(
                 "expected 3D fused expert tensor for {}, got {:?}",
@@ -93,6 +178,7 @@ impl TensorSpec {
             dtype: self.dtype,
             shape: vec![ne0, ne1],
             name: format!("{}.expert.{}", self.name, expert_idx),
+            nvfp4: None,
         })
     }
 
@@ -115,6 +201,9 @@ impl TensorSpec {
         expert_idx: usize,
         n_experts: usize,
     ) -> Result<TensorSpec, String> {
+        if self.nvfp4.is_some() {
+            return Err(nvfp4_slice_refusal(&self.name));
+        }
         if self.shape.len() != 3 {
             return Err(format!(
                 "expected fused 3D expert tensor for {}, got {:?}",
@@ -195,6 +284,7 @@ impl TensorSpec {
             dtype: self.dtype,
             shape: vec![in_dim, out_dim],
             name: format!("{}.expert.{}", self.name, expert_idx),
+            nvfp4: None,
         })
     }
 }
@@ -202,6 +292,79 @@ impl TensorSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A packed NVFP4 spec exactly as `nvfp4_tensor_spec` builds one:
+    /// `dtype`/`shape` describe the BF16 tensor a fetch materializes,
+    /// while `len` addresses the packed payload on disk (one byte per two
+    /// E2M1 values, so a quarter of the BF16 footprint).
+    fn nvfp4_spec(rows: usize, cols: usize) -> TensorSpec {
+        TensorSpec {
+            shard: 0,
+            offset: 512,
+            len: rows * cols / 2,
+            dtype: DType::BF16,
+            shape: vec![cols, rows],
+            name: "model.layers.0.mlp.experts.0.gate_proj.weight".into(),
+            nvfp4: Some(Box::new(Nvfp4Spec {
+                scale_shard: 0,
+                scale_offset: 64,
+                scale_len: rows * cols / 16,
+                global_scale: 0.25,
+                rows,
+                cols,
+                group_size: 16,
+            })),
+        }
+    }
+
+    /// The fix the last commit exists for: budget accounting must charge
+    /// the BF16 tensor a fetch materializes, not the packed payload it
+    /// reads. Replacing the NVFP4 branch of `resident_bytes` with
+    /// `self.len` must fail here.
+    #[test]
+    fn resident_bytes_charges_the_bf16_expansion_for_nvfp4() {
+        let spec = nvfp4_spec(320, 256);
+        assert_eq!(spec.len, 320 * 128, "len addresses the packed payload");
+        assert_eq!(
+            spec.resident_bytes(),
+            320 * 256 * 2,
+            "an NVFP4 fetch materializes BF16 over the LOGICAL element count"
+        );
+        assert_eq!(
+            spec.resident_bytes(),
+            4 * spec.len,
+            "two E2M1 values per byte in, two bytes per value out"
+        );
+    }
+
+    /// ...and the non-NVFP4 case must still be the on-disk length, or
+    /// every GGUF spec starts over-charging the budget.
+    #[test]
+    fn resident_bytes_is_the_on_disk_length_without_nvfp4() {
+        let spec = fused_spec(8, 4, 3, DType::F32);
+        assert!(spec.nvfp4.is_none());
+        assert_eq!(spec.resident_bytes(), spec.len);
+    }
+
+    /// Neither slicing method may carve an expert out of a packed NVFP4
+    /// tensor: the companions describe the whole tensor, so a byte-offset
+    /// slice would be decoded against the wrong scale run. Both must
+    /// refuse BEFORE the rank check, and both must name the tensor.
+    #[test]
+    fn nvfp4_fused_slicing_is_refused_by_both_methods() {
+        let mut spec = nvfp4_spec(8, 16);
+        // A 3-D shape so the refusal cannot be the rank check firing.
+        spec.shape = vec![16, 8, 2];
+        for err in [
+            spec.expert_slice(0).unwrap_err(),
+            spec.expert_slice_major(0, 2).unwrap_err(),
+        ] {
+            assert!(
+                err.contains("NVFP4") && err.contains(&spec.name),
+                "the refusal must name the scheme and the tensor: {err}"
+            );
+        }
+    }
 
     fn fused_spec(ne0: usize, ne1: usize, n_expert: usize, dtype: DType) -> TensorSpec {
         let numel = ne0 * ne1 * n_expert;
@@ -212,6 +375,7 @@ mod tests {
             dtype,
             shape: vec![ne0, ne1, n_expert],
             name: "blk.0.ffn_gate_exps.weight".into(),
+            nvfp4: None,
         }
     }
 
@@ -256,6 +420,7 @@ mod tests {
             dtype,
             shape: vec![n_experts, out, in_],
             name: "blk.0.ffn_gate_exps.weight".into(),
+            nvfp4: None,
         }
     }
 
@@ -303,6 +468,7 @@ mod tests {
             dtype: DType::F32,
             shape: vec![in_, out, n_experts], // ne-order, experts last
             name: "blk.0.ffn_gate_exps.weight".into(),
+            nvfp4: None,
         };
         let per_bytes = spec.len / n_experts;
         let e2 = spec.expert_slice_major(2, n_experts).unwrap();
@@ -324,6 +490,7 @@ mod tests {
             dtype: DType::F32,
             shape: vec![usize::MAX / 2, 4, 3],
             name: "blk.0.ffn_gate_exps.weight".into(),
+            nvfp4: None,
         };
         let result = std::panic::catch_unwind(|| spec.expert_slice(0));
         assert!(
@@ -351,6 +518,7 @@ mod tests {
             dtype: DType::F32,
             shape: vec![4, 100, 4], // n_experts=4 first, out=100, in=4 (bogus out)
             name: "blk.0.ffn_gate_exps.weight".into(),
+            nvfp4: None,
         };
         let err = spec.expert_slice_major(0, 4).unwrap_err();
         assert!(

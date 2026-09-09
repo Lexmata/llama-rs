@@ -61,6 +61,13 @@ pub struct DatabaseConfig {
     /// Connection timeout in seconds
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
+
+    /// Statement timeout in seconds (0 disables the timeout)
+    ///
+    /// Applied server-side to every pooled connection so a stuck query
+    /// cannot wedge a connection indefinitely.
+    #[serde(default = "default_statement_timeout")]
+    pub statement_timeout_secs: u64,
 }
 
 /// Embeddings table configuration
@@ -149,6 +156,10 @@ fn default_connect_timeout() -> u64 {
     30
 }
 
+fn default_statement_timeout() -> u64 {
+    300
+}
+
 fn default_index_type_str() -> String {
     "hnsw".to_string()
 }
@@ -183,6 +194,7 @@ impl Default for DatabaseConfig {
             connection_string: String::new(),
             pool_size: default_pool_size(),
             connect_timeout_secs: default_connect_timeout(),
+            statement_timeout_secs: default_statement_timeout(),
         }
     }
 }
@@ -353,6 +365,7 @@ impl RagConfig {
     /// Supported variables:
     /// - RAG_DATABASE_URL / DATABASE_URL - Connection string
     /// - RAG_POOL_SIZE - Connection pool size
+    /// - RAG_STATEMENT_TIMEOUT - Statement timeout in seconds (0 disables)
     /// - RAG_TABLE_NAME - Embeddings table name
     /// - RAG_EMBEDDING_DIM - Embedding dimension
     /// - RAG_MAX_RESULTS - Maximum search results
@@ -372,6 +385,12 @@ impl RagConfig {
             config.database.pool_size = size
                 .parse()
                 .map_err(|_| super::RagError::ConfigError("Invalid RAG_POOL_SIZE".into()))?;
+        }
+
+        if let Ok(secs) = std::env::var("RAG_STATEMENT_TIMEOUT") {
+            config.database.statement_timeout_secs = secs.parse().map_err(|_| {
+                super::RagError::ConfigError("Invalid RAG_STATEMENT_TIMEOUT".into())
+            })?;
         }
 
         // Embeddings
@@ -458,6 +477,12 @@ impl RagConfig {
             self.database.pool_size = size
                 .parse()
                 .map_err(|_| super::RagError::ConfigError("Invalid RAG_POOL_SIZE".into()))?;
+        }
+
+        if let Ok(secs) = std::env::var("RAG_STATEMENT_TIMEOUT") {
+            self.database.statement_timeout_secs = secs.parse().map_err(|_| {
+                super::RagError::ConfigError("Invalid RAG_STATEMENT_TIMEOUT".into())
+            })?;
         }
 
         if let Ok(table) = std::env::var("RAG_TABLE_NAME") {
@@ -603,6 +628,11 @@ impl RagConfig {
         self.database.pool_size
     }
 
+    /// Get the statement timeout in seconds (0 means disabled)
+    pub fn statement_timeout_secs(&self) -> u64 {
+        self.database.statement_timeout_secs
+    }
+
     /// Get the configured index type
     pub fn index_type(&self) -> IndexType {
         self.embeddings.index_type()
@@ -644,6 +674,10 @@ pool_size = 10
 
 # Connection timeout in seconds
 connect_timeout_secs = 30
+
+# Statement timeout in seconds applied to every pooled connection (0 disables)
+# Can also be set via the RAG_STATEMENT_TIMEOUT environment variable
+statement_timeout_secs = 300
 
 [embeddings]
 # Name of the table storing embeddings

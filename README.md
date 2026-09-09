@@ -18,7 +18,7 @@ A high-performance Rust implementation of [llama.cpp](https://github.com/ggergan
 - **DeltaNet/SSM** - Gated DeltaNet recurrent layers for hybrid attention/SSM models (Qwen3Next)
 - **Distributed Inference** - Pipeline-parallel inference across multiple nodes via gRPC
 - **RAG** - Retrieval-Augmented Generation with PostgreSQL/pgvector vector store
-- **OpenAI-compatible API** - HTTP server with streaming support
+- **OpenAI- and Anthropic-compatible API** - HTTP server with streaming support; Claude Code can target it via `ANTHROPIC_BASE_URL`
 - **Grouped Query Attention** - Efficient KV cache for GQA models
 - **Streaming Output** - Token-by-token generation
 
@@ -78,7 +78,7 @@ After installation, access documentation with:
 man llama-rs           # Main command overview
 man llama-rs-run       # Run inference
 man llama-rs-chat      # Interactive chat
-man llama-rs-serve     # HTTP server
+man llama-rs-server    # HTTP server
 man llama-rs-rag       # RAG operations
 ```
 
@@ -123,8 +123,8 @@ For MoE models bigger than available RAM, `llama-rs run` can stream routed
 expert weights from disk on demand instead of loading every expert up
 front. Dense/shared weights, attention, and non-MoE layers are always
 resident; only routed experts are fetched lazily through a budget-accounted
-cache. Supports GGUF (all quantization formats) and SafeTensors (BF16, F16, F32
-experts with per-expert lazy resolution) on CPU.
+cache. Supports GGUF (all quantization formats) and SafeTensors (BF16, F16,
+F32 and NVFP4 experts with per-expert lazy resolution) on CPU.
 
 ```bash
 llama-rs run big-moe-model.gguf -p "Hello" -n 50 \
@@ -193,7 +193,10 @@ Flags:
 **Format caveat:** SafeTensors full-precision experts (BF16/F16/F32) are
 2–4× larger per read than quantized GGUF experts (e.g., Q4_K_M); GGUF
 quantized formats remain the recommended choice for streaming workloads
-when model quality permits. SafeTensors MoE streaming currently applies to
+when model quality permits. NVFP4 experts (NVIDIA ModelOpt exports, packed
+two E2M1 values per byte) are the exception: they read at roughly half a
+Q4_K_M expert's bytes and are dequantized to BF16 per fetch, so streaming
+them is not a fallback to an eager whole-checkpoint expansion. SafeTensors MoE streaming currently applies to
 DeepSeek/MLA-family checkpoints (per-expert HF tensor layout); other
 SafeTensors MoE architectures are not yet covered. See
 [docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md](docs/superpowers/specs/2026-07-13-expert-weight-streaming-design.md)
@@ -478,7 +481,7 @@ llama-rs rag search "How does authentication work?" --config rag.toml
 
 Run a multi-round debate across network-connected agents and synthesize a single final answer. Each round, every expert answers in parallel; refinement rounds feed peer answers (anonymized) back to each expert. The council stops early on convergence (cosine similarity over answer embeddings) or when the round cap is hit. A dedicated synthesizer produces the final response.
 
-Agents may be llama-rs servers over gRPC *or* any OpenAI-compatible HTTP endpoint — the existing `llama-rs serve` command works out of the box as a council agent.
+Agents may be llama-rs servers over gRPC *or* any OpenAI-compatible HTTP endpoint — the existing `llama-rs-server` binary works out of the box as a council agent.
 
 **Enable the feature:**
 
@@ -526,7 +529,7 @@ llama-rs council --config council.toml -p "Summarize this contract."
 llama-rs council --config council.toml -p "..." --transcript | jq .
 ```
 
-**HTTP (orchestrator mode):** With the council feature enabled, `llama-rs serve` exposes two extra endpoints:
+**HTTP (orchestrator mode):** With the council feature enabled, `llama-rs-server` exposes two extra endpoints:
 
 - `POST /v1/council/completions` — returns `{ "answer": "..." }` as JSON
 - `POST /v1/council/transcript` — SSE stream of structured events (`expert_token`, `round_completed`, `convergence_check`, `final_token`, ...)
@@ -621,7 +624,6 @@ Commands:
   info         Display model information
   run          Run inference on a model
   chat         Interactive chat mode
-  serve        Start HTTP server (with --features server)
   quantize     Quantize a model
   bench        Benchmark model performance
   embed        Extract embeddings
@@ -647,6 +649,20 @@ Run Options:
       --dsa <on|off>             Enable/disable DSA sparse attention for GLM-5.2 [default: on]
       --dsa-topk <N>             Override DSA top-k selection size (ignored when --dsa off)
 ```
+
+The HTTP server is a separate binary, `llama-rs-server <MODEL> [OPTIONS]` (requires `--features server`); see `man llama-rs-server`.
+
+### Using the server from Claude Code
+
+`llama-rs-server` also speaks the Anthropic Messages API (`POST /v1/messages`, streaming and non-streaming, plus `POST /v1/messages/count_tokens`), so Claude Code can drive a local model directly:
+
+```bash
+llama-rs-server model.gguf --port 8080 --max-context-len 65536
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=unused ANTHROPIC_MODEL=local claude
+```
+
+Prompts are rendered through the model's own GGUF chat template, and tool calls in the model's native markup (GLM `<tool_call>name<arg_key>…`, Hermes/Qwen JSON `<tool_call>`, Qwen3-Coder `<function=…>`, Kimi K2, DeepSeek V3) come back as `tool_use` blocks; `<think>` reasoning comes back as `thinking` blocks. A Claude Code turn carries 15–25k tokens of system prompt and tool schemas before any conversation, so run the server with a context window of 64k or more. The endpoint is unauthenticated, so keep the server on localhost or behind an authenticating proxy. Assistant prefill is supported (end the `messages` array with an assistant turn and the model continues it). Prompt caching is not implemented (usage reports zero cache tokens); image and document blocks are replaced by a text placeholder, and Anthropic server tools are rejected with `invalid_request_error`.
+`llama-rs-server --distributed <cluster.toml>` (requires `--features distributed,server`) serves the model pipeline-parallel across the gRPC shards the cluster TOML names, taking the same `--gpu`, `--ctx-len`, `--dsa`, `--dsa-topk` and `--streaming-*` flags as `llama-rs run --distributed`. The difference from `run` is lifetime: the cluster is set up once at startup and stays warm, so a multi-hundred-GB model pays its load cost once instead of on every invocation. This node holds only the embedding, final norm and LM head. `--max-concurrent` bounds requests in flight; each is a distinct sequence on the shards, so the server clamps it to the cluster's per-shard sequence cap. A distributed server cannot hot-reload its model — `POST /v1/models/load` and `SIGHUP` refuse with an explanation; restart it instead.
 
 `-n`/`--n-predict`, `-t`/`--temperature`, `--top-k`, `--top-p`, and `--repeat-penalty` take no CLI-level default — each is `Option<T>` in clap. The value actually used comes from this precedence: **CLI flag** (if passed) → **config file** (`[generation]` section, or `llama-rs init-config` for the template) → **built-in fallback** if no config file is loaded either. The built-in fallbacks are `n_predict` 512, `temperature` 0.7, `top_k` 40, `top_p` 0.95, `repeat_penalty` 1.1. `bench` follows the same precedence for its own options (`n_prompt` 512, `n_gen` 128, `repetitions` 3). There are no `-k` or `-s` short flags — `--top-k` and `--seed` are long-only.
 

@@ -128,6 +128,17 @@ impl MlaKvCache {
     pub fn reset(&mut self) {
         self.seq_len = 0;
     }
+
+    /// Bytes held by the K, V and DSA indexer caches. What a shard reports
+    /// per sequence; the number `max_sequences` is sized against.
+    pub fn memory_usage(&self) -> usize {
+        self.k_cache
+            .iter()
+            .chain(&self.v_cache)
+            .chain(self.dsa_key_cache.iter().flatten())
+            .map(|t| t.data().len())
+            .sum()
+    }
 }
 
 /// Counts indexer invocations inside the MTP draft block (`MtpHead::forward`
@@ -181,6 +192,25 @@ pub struct MtpHead {
     /// (DeepSeek/Kimi), or a clone of the main model's `token_embd` for
     /// GLM-5.2's partial-block shape. F32 `[vocab, hidden]` either way.
     pub token_embd: Tensor,
+    /// Whether [`Self::token_embd`] is a clone of the MAIN model's
+    /// `token_embd` (GLM-5.2's partial-block shape and the asymmetric
+    /// fallback) rather than the head's own table loaded from
+    /// `blk.{n}.nextn.token_embd` (full-MTP DeepSeek/Kimi).
+    ///
+    /// Recorded by the loader rather than recovered later, because the two
+    /// cases are indistinguishable after the fact: the tables have the same
+    /// shape and the same dtype, and on a checkpoint whose nextn table
+    /// happens to equal the main one they have the same VALUES too. Only the
+    /// loader knows which match arm it took.
+    ///
+    /// Consumers that can only serve the shared form must reject the
+    /// own-table form outright instead of quietly substituting the main
+    /// table — MTP's exactness property means a wrong draft embedding does
+    /// not change the emitted tokens at all, it only collapses the
+    /// acceptance rate, so a silent substitution is undetectable from the
+    /// output. The fused CUDA path does exactly that in
+    /// `DeepSeekGpuInference::from_model`.
+    pub shares_main_token_embd: bool,
     pub block: DeepSeekLayer,
     pub head_norm: RMSNorm,
     pub head: Linear,
@@ -335,6 +365,9 @@ impl MtpHead {
             norm_eps,
             dsa,
             &mut carried_selection,
+            // Phase 7: this is the MTP draft block — its streamed experts must
+            // warm the cache without accumulating routing heat.
+            true,
         )?;
 
         let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
@@ -469,6 +502,19 @@ impl DeepSeekModel {
         self.mtp.is_some()
     }
 
+    /// The loaded MTP draft head, if any.
+    ///
+    /// Exposed for the fused CUDA path, which has to upload the draft
+    /// block's weights and size a cache for it at construction time — it
+    /// cannot go through [`CpuMtpDriver`], which borrows a CPU
+    /// [`MlaKvCache`] the GPU path does not own. `None` for every model
+    /// without a head, including one whose head was dropped at load time
+    /// for being quantized below the MTP floor, so a caller that gates on
+    /// this never uploads weights for a head that will not be used.
+    pub fn mtp(&self) -> Option<&MtpHead> {
+        self.mtp.as_ref()
+    }
+
     /// Output projection (for GPU weight upload).
     pub fn lm_head(&self) -> &Linear {
         &self.lm_head
@@ -517,35 +563,10 @@ impl DeepSeekModel {
     /// loaded (a no-op loop for plain DeepSeek/Kimi-K2 models, which never
     /// populate `dsa`).
     pub fn create_mla_cache(&self) -> MlaKvCache {
-        let mut cache = MlaKvCache::new(
-            self.config.num_layers,
-            self.config.num_heads,
-            self.config.max_seq_len,
-            self.config.mla.qk_head_dim(),
-            self.config.mla.v_head_dim,
-        );
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            if let Some(indexer) = &layer.dsa {
-                // Only a scheduled (`Full`) layer ever writes its own
-                // indexer key cache (see `forward_layer`'s `scheduled` gate,
-                // which is the only place `dsa_key_cache[layer_idx]` is
-                // read); a `Shared` layer reuses the previous `Full` layer's
-                // selection and never touches its own slot, so allocating
-                // one for it would just be dead memory.
-                if self.dsa_layer_is_scheduled(layer_idx) {
-                    cache.enable_dsa_layer(layer_idx, indexer.index_head_dim);
-                }
-                // All DSA layers share the same indexer dims, so one scratch
-                // instance serves them all — allocate it once, on first sight.
-                if cache.dsa_scratch.is_none() {
-                    cache.dsa_scratch = Some(DsaScratch::new(
-                        indexer.index_n_heads,
-                        indexer.index_head_dim,
-                    ));
-                }
-            }
-        }
-        cache
+        // Same constructor the pipeline shards use for a layer range, over
+        // the full range here, so the two cannot size or enable DSA slots
+        // differently.
+        mla_cache_for_layers(&self.layers, 0, &self.config)
     }
 
     /// Look up token embedding. token_embd is stored as
@@ -575,6 +596,37 @@ impl DeepSeekModel {
         Ok(logits)
     }
 
+    /// Embed one token and run every layer at `position`: the per-token body
+    /// shared by the capture and final-hidden paths, so the DSA selection
+    /// reset and the router lookahead cannot drift between them.
+    fn run_layers_for_token(
+        &self,
+        token: u32,
+        cache: &mut MlaKvCache,
+        position: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        let mut hidden = self.embed_token(token)?;
+        // Fresh per token: see `forward_layer`'s doc -- the DSA selection is
+        // only meaningful at the position it was computed at, so it must not
+        // outlive this token.
+        let mut carried_selection: Option<Vec<u32>> = None;
+        for layer_idx in 0..self.config.num_layers {
+            self.forward_layer(
+                layer_idx,
+                &mut hidden,
+                cache,
+                position,
+                backend,
+                &mut carried_selection,
+            )?;
+            if let Some(next) = self.layers.get(layer_idx + 1) {
+                lookahead_prefetch(next, &hidden, backend);
+            }
+        }
+        Ok(hidden)
+    }
+
     /// Run one token through one transformer layer.
     ///
     /// `position` is the slot in the cache to write (and the position
@@ -599,50 +651,27 @@ impl DeepSeekModel {
         carried_selection: &mut Option<Vec<u32>>,
     ) -> ModelResult<()> {
         let layer = &self.layers[layer_idx];
-        // DSA only engages when BOTH the layer carries a loaded indexer AND
-        // the model's runtime top_k is `Some` (the `--dsa off` bypass sets
-        // it to `None`, forcing dense regardless of what's loaded).
-        // Disjoint field borrows of `cache`: `dsa_key_cache[layer_idx]` and
-        // `dsa_scratch` here, `k_cache[layer_idx]`/`v_cache[layer_idx]` in the
-        // forward call below — all four coexist because they name distinct
-        // fields.
-        let scheduled = self.dsa_layer_is_scheduled(layer_idx);
-        let dsa = match (&layer.dsa, self.dsa_top_k) {
-            (Some(indexer), Some(top_k)) if scheduled => {
-                let key_cache = cache.dsa_key_cache[layer_idx].as_mut().ok_or_else(|| {
-                    ModelError::ConfigError(format!(
-                        "layer {layer_idx} has a loaded DSA indexer but no key cache was \
-                         allocated (cache must come from DeepSeekModel::create_mla_cache)"
-                    ))
-                })?;
-                let scratch = cache.dsa_scratch.as_mut().ok_or_else(|| {
-                    ModelError::ConfigError(format!(
-                        "layer {layer_idx} has a loaded DSA indexer but no scratch was \
-                         allocated (cache must come from DeepSeekModel::create_mla_cache)"
-                    ))
-                })?;
-                Some((indexer, key_cache, scratch, top_k))
-            }
-            _ => None,
-        };
-        // A scheduled (`Full`) layer that is nonetheless not running an
-        // indexer — no indexer tensors loaded for it, or `--dsa off` — must
-        // still clear the carried selection. Otherwise it would silently
-        // pass an earlier `Full` layer's selection down the stack while
-        // claiming to be the layer that defines it.
-        if scheduled && dsa.is_none() {
-            *carried_selection = None;
-        }
-        forward_deepseek_layer(
+        // Disjoint field borrows of `cache`: the DSA slots and the K/V slots
+        // name distinct fields, so all four coexist.
+        let MlaKvCache {
+            k_cache,
+            v_cache,
+            dsa_key_cache,
+            dsa_scratch,
+            ..
+        } = cache;
+        forward_deepseek_layer_gated(
             layer,
             hidden,
-            &mut cache.k_cache[layer_idx],
-            &mut cache.v_cache[layer_idx],
+            &mut k_cache[layer_idx],
+            &mut v_cache[layer_idx],
+            &mut dsa_key_cache[layer_idx],
+            dsa_scratch,
             position,
             backend,
-            self.config.hidden_size,
-            self.config.norm_eps,
-            dsa,
+            &self.config,
+            layer_idx,
+            self.dsa_top_k,
             carried_selection,
         )
     }
@@ -698,6 +727,13 @@ fn forward_deepseek_layer(
     norm_eps: f32,
     dsa: DsaLayerArgs<'_>,
     carried_selection: &mut Option<Vec<u32>>,
+    // Phase 7: `true` only for the MTP draft block's forward, so a streamed
+    // MoE fetch warms the cache without accumulating routing heat. The main
+    // stack always passes `false`. (This is the 11th positional arg, under the
+    // pre-existing `#[allow(clippy::too_many_arguments)]`; if this list grows
+    // again, fold `dsa`/`carried_selection`/`speculative` into a
+    // `LayerForwardOpts` struct rather than adding a 12th param.)
+    speculative: bool,
 ) -> ModelResult<()> {
     // Captured before `dsa` is consumed below: distinguishes a `Shared`
     // layer (no indexer args) from a `Full` one for the reuse counter.
@@ -821,7 +857,13 @@ fn forward_deepseek_layer(
                     .map_err(ModelError::Backend)?;
                 out
             }
-            DeepSeekFfn::Moe(moe) => moe.forward(&h_norm2, backend)?,
+            DeepSeekFfn::Moe(moe) => {
+                if speculative {
+                    moe.forward_speculative(&h_norm2, backend)?
+                } else {
+                    moe.forward(&h_norm2, backend)?
+                }
+            }
         };
 
         {
@@ -854,21 +896,7 @@ impl DeepSeekModel {
         let mut out = Vec::with_capacity(tokens.len());
         for (offset, &token) in tokens.iter().enumerate() {
             let position = cache.seq_len + offset;
-            let mut hidden = self.embed_token(token)?;
-            // Fresh per token: see `forward_layer`'s doc — the DSA selection
-            // is only meaningful at the position it was computed at, so it
-            // must not outlive this iteration.
-            let mut carried_selection: Option<Vec<u32>> = None;
-            for layer_idx in 0..self.config.num_layers {
-                self.forward_layer(
-                    layer_idx,
-                    &mut hidden,
-                    cache,
-                    position,
-                    backend,
-                    &mut carried_selection,
-                )?;
-            }
+            let hidden = self.run_layers_for_token(token, cache, position, backend)?;
             let mut normed = Tensor::zeros(vec![self.config.hidden_size], DType::F32);
             self.output_norm
                 .forward(&hidden, &mut normed, backend)
@@ -1125,6 +1153,32 @@ impl Model for DeepSeekModel {
     fn as_deepseek(&self) -> Option<&DeepSeekModel> {
         Some(self)
     }
+
+    /// CPU MTP speculative decoding, via [`CpuMtpDriver`]. `None` when this
+    /// model has no loaded MTP head, or when `ctx` carries no MLA cache to
+    /// drive it against — both are "fall back to plain decode", not errors.
+    fn mtp_generate(
+        &self,
+        prompt: &[u32],
+        ctx: &mut InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<ModelResult<(Vec<u32>, MtpStats)>> {
+        if !self.has_mtp() {
+            return None;
+        }
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.mla_cache.as_mut()?;
+        Some(self.generate_mtp(
+            prompt,
+            cache,
+            backend.as_ref(),
+            max_tokens,
+            eos_token,
+            sampler,
+        ))
+    }
 }
 
 impl DeepSeekModel {
@@ -1165,24 +1219,7 @@ impl DeepSeekModel {
         let mut last_hidden = Tensor::zeros(vec![self.config.hidden_size], DType::F32);
         for (offset, &token) in tokens.iter().enumerate() {
             let position = cache.seq_len + offset;
-            let mut hidden = self.embed_token(token)?;
-            // Fresh per token: see `forward_layer`'s doc — the DSA selection
-            // is only meaningful at the position it was computed at, so it
-            // must not outlive this iteration.
-            let mut carried_selection: Option<Vec<u32>> = None;
-
-            for layer_idx in 0..self.config.num_layers {
-                self.forward_layer(
-                    layer_idx,
-                    &mut hidden,
-                    cache,
-                    position,
-                    backend,
-                    &mut carried_selection,
-                )?;
-            }
-
-            last_hidden = hidden;
+            last_hidden = self.run_layers_for_token(token, cache, position, backend)?;
         }
         cache.seq_len += tokens.len();
 
@@ -1287,12 +1324,16 @@ fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
         DType::F32 => return Ok(t),
         DType::BF16 => t
             .data()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect(),
         DType::F16 => t
             .data()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
             .collect(),
         d if d.is_quantized() => {
@@ -1333,10 +1374,8 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
     // embed_token reads raw f32 rows; convert once (vocab × hidden only).
     let token_embd = tensor_to_f32(source.load_tensor("token_embd.weight")?)?;
 
-    let mut layers = Vec::with_capacity(config.num_layers);
-    for layer_idx in 0..config.num_layers {
-        layers.push(build_deepseek_layer(source, layer_idx, &config, yarn)?);
-    }
+    // Same per-layer path the pipeline shards use for a sub-range.
+    let layers = load_deepseek_layers_in(source, 0..config.num_layers)?;
 
     let output_norm = RMSNorm::new(source.load_tensor("output_norm.weight")?, eps)?;
     let lm_head = Linear::new(source.load_tensor("output.weight")?, None)?;
@@ -1356,9 +1395,9 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
         // `shared_head_norm` but no `nextn.token_embd` and no
         // `nextn.shared_head`, so its MTP block reuses the main model's
         // embedding and output head.
-        let probed_eh = source.try_load_tensor(&format!("{np}.eh_proj.weight"));
-        let probed_token_embd = source.try_load_tensor(&format!("{np}.token_embd.weight"));
-        let probed_head = source.try_load_tensor(&format!("{np}.shared_head.weight"));
+        let probed_eh = source.try_load_tensor(&format!("{np}.eh_proj.weight"))?;
+        let probed_token_embd = source.try_load_tensor(&format!("{np}.token_embd.weight"))?;
+        let probed_head = source.try_load_tensor(&format!("{np}.shared_head.weight"))?;
         match probed_eh {
             None => {
                 // No fuse projection means there is no MTP head to build,
@@ -1408,11 +1447,19 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                     // Arc-backed, so this is a refcount bump, not a copy of a
                     // vocab x hidden table (3.7 GB at GLM's 151k x 6144 in
                     // f32).
-                    let (embd, head, head_path) = match (probed_token_embd, probed_head) {
+                    // The fourth element records whether `embd` is the MAIN
+                    // model's table (shared) or the head's own, which no
+                    // later inspection can recover — see
+                    // `MtpHead::shares_main_token_embd`.
+                    let (embd, head, head_path, shares_main_token_embd) = match (
+                        probed_token_embd,
+                        probed_head,
+                    ) {
                         (Some(t), Some(h)) => (
                             tensor_to_f32(t)?,
                             Linear::new(h, None)?,
                             format!("{np}.shared_head.weight"),
+                            false,
                         ),
                         (None, None) => {
                             // GLM-5.2's real shape: the nextn block reuses the
@@ -1426,6 +1473,7 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                                 token_embd.clone(),
                                 lm_head.clone(),
                                 "output.weight (shared main lm_head)".to_string(),
+                                true,
                             )
                         }
                         (t, h) => {
@@ -1449,6 +1497,7 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                                 lm_head.clone(),
                                 "output.weight (shared main lm_head, asymmetric fallback)"
                                     .to_string(),
+                                true,
                             )
                         }
                     };
@@ -1487,6 +1536,7 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
                             )?,
                             eh_proj: Linear::new(eh_w, None)?,
                             token_embd: embd,
+                            shares_main_token_embd,
                             block: build_deepseek_layer(source, idx, &config, yarn)?,
                             head_norm: RMSNorm::new(
                                 source.load_tensor(&format!("{np}.shared_head_norm.weight"))?,
@@ -1527,6 +1577,213 @@ pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResu
     Ok(model)
 }
 
+/// Build only the DeepSeek/GLM layers in `range`, as a pipeline shard does.
+///
+/// Same per-layer builder and the same YaRN parameters `build_deepseek_model`
+/// uses, so a shard's layers are byte-identical to a single-node build's.
+/// The MTP `nextn` block is not a transformer layer and is never in range.
+pub fn load_deepseek_layers_in(
+    source: &dyn crate::model::ModelSource,
+    range: std::ops::Range<usize>,
+) -> ModelResult<Vec<DeepSeekLayer>> {
+    let config = source.config().clone();
+    if range.end > config.num_layers {
+        return Err(ModelError::ConfigError(format!(
+            "layer range {}..{} exceeds the model's {} layers",
+            range.start, range.end, config.num_layers
+        )));
+    }
+    let rc = &config.rope_config;
+    let yarn = crate::model::rope_yarn::YarnParams {
+        freq_base: rc.freq_base,
+        factor: rc.freq_scale,
+        original_max_position_embeddings: rc.original_max_position_embeddings as f32,
+        beta_fast: rc.yarn_beta_fast,
+        beta_slow: rc.yarn_beta_slow,
+        mscale: rc.yarn_mscale,
+        mscale_all_dim: rc.yarn_mscale_all_dim,
+    };
+    let mut layers = Vec::with_capacity(range.len());
+    for layer_idx in range {
+        layers.push(build_deepseek_layer(source, layer_idx, &config, yarn)?);
+    }
+    Ok(layers)
+}
+
+/// An MLA cache sized for `layers`, which are the model's layers starting at
+/// absolute index `first_layer`.
+///
+/// Slot `i` serves `layers[i]`. DSA key caches are enabled by the model's
+/// schedule at the ABSOLUTE index, because `DsaConfig::layer_is_scheduled`
+/// is defined over the whole model -- a shard that consulted it with local
+/// indices would run a different Full/Shared pattern from the single-node
+/// model and produce silently different output.
+pub fn mla_cache_for_layers(
+    layers: &[DeepSeekLayer],
+    first_layer: usize,
+    config: &ModelConfig,
+) -> MlaKvCache {
+    let mut cache = MlaKvCache::new(
+        layers.len(),
+        config.num_heads,
+        config.max_seq_len,
+        config.mla.qk_head_dim(),
+        config.mla.v_head_dim,
+    );
+    for (local, layer) in layers.iter().enumerate() {
+        if let Some(indexer) = &layer.dsa {
+            let scheduled = config
+                .dsa
+                .as_ref()
+                .is_some_and(|d| d.layer_is_scheduled(first_layer + local));
+            if scheduled {
+                cache.enable_dsa_layer(local, indexer.index_head_dim);
+            }
+            if cache.dsa_scratch.is_none() {
+                cache.dsa_scratch = Some(DsaScratch::new(
+                    indexer.index_n_heads,
+                    indexer.index_head_dim,
+                ));
+            }
+        }
+    }
+    cache
+}
+
+/// Router lookahead for the DeepSeek/GLM stack.
+///
+/// Layer `next` has not run yet, but its input is `hidden` -- the previous
+/// layer's output -- up to that layer's own attention, whose contribution to
+/// the residual is small relative to the routing decision. So apply `next`'s
+/// post-attention norm to `hidden`, run its router, and warm the predicted
+/// experts on the prefetch pool while `next`'s attention actually computes.
+/// Mispredictions only warm the cache: `Priority::Speculative` inserts are
+/// heat-free, so a lookahead run's heat profile equals a plain run's, and the
+/// real fetch in the FFN stays the correctness path (output is bit-identical).
+///
+/// This is the DeepSeek counterpart of the Llama stack's lookahead. Until it
+/// existed, `--streaming-prefetch lookahead` was a no-op for every MLA model,
+/// on one node and on every pipeline shard -- measured on the three-Spark
+/// GLM-5.2 run, where the GPUs sat at 0-5% waiting on expert I/O.
+///
+/// Gated on the store being in `Lookahead` mode, so an `Off` store pays
+/// nothing: no norm, no router matvec, no pool.
+pub fn lookahead_prefetch(next: &DeepSeekLayer, hidden: &Tensor, backend: &dyn Backend) {
+    use crate::model::moe::ExpertBank;
+    use crate::model::streaming::{PrefetchMode, Priority};
+
+    let DeepSeekFfn::Moe(moe) = &next.ffn else {
+        return;
+    };
+    let ExpertBank::Streamed {
+        store, layer_idx, ..
+    } = &moe.routed_experts
+    else {
+        return;
+    };
+    if store.prefetch_mode() != PrefetchMode::Lookahead {
+        return;
+    }
+    // Speculative: nothing below may fail the forward. But every early exit
+    // is logged, because a lookahead that silently never submits looks
+    // exactly like the expert-I/O stall it exists to hide.
+    let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
+    if let Err(e) = next
+        .post_attention_layernorm
+        .forward(hidden, &mut normed, backend)
+    {
+        tracing::debug!("lookahead skipped at layer {layer_idx}: post-attention norm: {e}");
+        return;
+    }
+    let h = match normed.as_f32() {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::debug!("lookahead skipped at layer {layer_idx}: normed readback: {e}");
+            return;
+        }
+    };
+    // One token: route the last row (decode); for a multi-row hidden the union
+    // over rows is what the batched path wants.
+    let hidden_dim = moe.hidden_dim;
+    let mut predicted: Vec<usize> = Vec::new();
+    for row in h.chunks_exact(hidden_dim) {
+        match moe.select_experts(row) {
+            Ok((ids, _)) => predicted.extend(ids),
+            Err(e) => tracing::debug!("lookahead skipped at layer {layer_idx}: router: {e}"),
+        }
+    }
+    predicted.sort_unstable();
+    predicted.dedup();
+    if !predicted.is_empty() {
+        store.prefetch(*layer_idx, &predicted, Priority::Speculative);
+    }
+}
+
+/// One layer's forward against explicit cache slots, with the DSA gating
+/// `DeepSeekModel::forward_layer` applies -- shared with it so the shard and
+/// the single-node model cannot disagree about when the indexer runs or when
+/// a carried selection is cleared.
+///
+/// `abs_layer_idx` is the layer's index in the WHOLE model; the schedule is
+/// defined over that, not over a shard's slice.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_deepseek_layer_gated(
+    layer: &DeepSeekLayer,
+    hidden: &mut Tensor,
+    k_cache: &mut Tensor,
+    v_cache: &mut Tensor,
+    dsa_key_cache: &mut Option<Tensor>,
+    dsa_scratch: &mut Option<DsaScratch>,
+    position: usize,
+    backend: &dyn Backend,
+    config: &ModelConfig,
+    abs_layer_idx: usize,
+    dsa_top_k: Option<usize>,
+    carried_selection: &mut Option<Vec<u32>>,
+) -> ModelResult<()> {
+    let scheduled = config
+        .dsa
+        .as_ref()
+        .is_some_and(|d| d.layer_is_scheduled(abs_layer_idx));
+    let dsa = match (&layer.dsa, dsa_top_k) {
+        (Some(indexer), Some(top_k)) if scheduled => {
+            let key_cache = dsa_key_cache.as_mut().ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "layer {abs_layer_idx} has a loaded DSA indexer but no key cache was \
+                     allocated"
+                ))
+            })?;
+            let scratch = dsa_scratch.as_mut().ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "layer {abs_layer_idx} has a loaded DSA indexer but no scratch was \
+                     allocated"
+                ))
+            })?;
+            Some((indexer, key_cache, scratch, top_k))
+        }
+        _ => None,
+    };
+    // A scheduled layer that is not running an indexer must still clear the
+    // carried selection, or it would pass an earlier Full layer's selection
+    // down the stack while claiming to be the layer that defines it.
+    if scheduled && dsa.is_none() {
+        *carried_selection = None;
+    }
+    forward_deepseek_layer(
+        layer,
+        hidden,
+        k_cache,
+        v_cache,
+        position,
+        backend,
+        config.hidden_size,
+        config.norm_eps,
+        dsa,
+        carried_selection,
+        false,
+    )
+}
+
 /// Build one DeepSeek transformer block from `blk.{layer_idx}.*` tensors.
 /// Used for the main stack and for the MTP head's block (which lives at
 /// layer index `num_layers`).
@@ -1555,7 +1812,7 @@ fn build_deepseek_layer(
 
         // Q path: LoRA triple (V3 / Kimi K2) or direct q_proj (V2-Lite).
         let (q_proj, q_a_proj, q_a_norm, q_b_proj) =
-            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a.weight")) {
+            if let Some(qa) = source.try_load_tensor(&format!("{p}.attn_q_a.weight"))? {
                 (
                     None,
                     Some(Linear::new(qa, None)?),
@@ -1575,7 +1832,7 @@ fn build_deepseek_layer(
             q_b_proj,
             linear("attn_kv_a_mqa.weight")?,
             norm("attn_kv_a_norm.weight")?,
-            match source.try_load_tensor(&format!("{p}.attn_kv_b.weight")) {
+            match source.try_load_tensor(&format!("{p}.attn_kv_b.weight"))? {
                 Some(t) => Linear::new(t, None)?,
                 None => fuse_kv_b(source, &p, &mla, num_heads)?,
             },
@@ -1597,7 +1854,7 @@ fn build_deepseek_layer(
             // Routing math reads raw f32, so convert (n_experts × hidden only).
             let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate_inp.weight"))?)?
                 .reshape(vec![n_exp, hidden])?;
-            let routing_bias = source.try_load_tensor(&format!("{p}.exp_probs_b.bias"));
+            let routing_bias = source.try_load_tensor(&format!("{p}.exp_probs_b.bias"))?;
 
             // Load batched expert weights and split into individual experts,
             // or — when streaming is enabled and the fused tensors resolve
@@ -1710,11 +1967,11 @@ fn build_deepseek_layer(
         let dsa = if let Some(dsa_cfg) = &config.dsa {
             let ip = format!("{p}.indexer");
             let tensors = (
-                source.try_load_tensor(&format!("{ip}.attn_q_b.weight")),
-                source.try_load_tensor(&format!("{ip}.attn_k.weight")),
-                source.try_load_tensor(&format!("{ip}.k_norm.weight")),
-                source.try_load_tensor(&format!("{ip}.k_norm.bias")),
-                source.try_load_tensor(&format!("{ip}.proj.weight")),
+                source.try_load_tensor(&format!("{ip}.attn_q_b.weight"))?,
+                source.try_load_tensor(&format!("{ip}.attn_k.weight"))?,
+                source.try_load_tensor(&format!("{ip}.k_norm.weight"))?,
+                source.try_load_tensor(&format!("{ip}.k_norm.bias"))?,
+                source.try_load_tensor(&format!("{ip}.proj.weight"))?,
             );
             match tensors {
                 (Some(attn_q_b), Some(attn_k), Some(k_norm_w), Some(k_norm_b), Some(proj)) => {
@@ -2109,6 +2366,7 @@ mod tests {
                 vec![vocab, hidden],
             )
             .unwrap(),
+            shares_main_token_embd: false,
             block: mtp_block,
             head_norm: const_norm(hidden, 1.0),
             head: const_linear(vec![hidden, vocab], 0.02),
@@ -2192,11 +2450,11 @@ mod tests {
             Architecture::DeepSeekV2
         }
         fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
-            self.try_load_tensor(name)
+            self.try_load_tensor(name)?
                 .ok_or_else(|| ModelError::MissingTensor(name.to_string()))
         }
-        fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
-            self.tensors.get(name).cloned()
+        fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+            Ok(self.tensors.get(name).cloned())
         }
     }
 

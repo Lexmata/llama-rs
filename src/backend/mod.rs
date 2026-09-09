@@ -294,6 +294,18 @@ pub trait GpuInference: Send {
     /// computing output logits. Used for prompt prefill.
     fn prefill_token(&mut self, token_id: u32) -> BackendResult<()>;
 
+    /// Prefill `tokens` (KV cache only, no logits). The default body is the
+    /// per-token loop every backend used before this method existed; a backend
+    /// that can process several rows in one pass overrides it. Batching prefill
+    /// is why the method exists, so an override must not reintroduce a
+    /// one-token-per-pass loop.
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> BackendResult<()> {
+        for &token in tokens {
+            self.prefill_token(token)?;
+        }
+        Ok(())
+    }
+
     /// Reset all state (KV caches, position counter) for a new sequence.
     fn reset(&mut self);
 
@@ -306,6 +318,22 @@ pub trait GpuInference: Send {
     /// callers (tests, diagnostics) confirm the streamed path actually
     /// uploaded/evicted experts rather than silently falling back.
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        None
+    }
+
+    /// This engine as an MTP [`crate::model::speculative::SpeculativeBackend`],
+    /// if it can draft.
+    ///
+    /// Default `None` — most GPU backends have no MTP head, and `--mtp` must
+    /// fall back to plain decode for them rather than fail. Only the CUDA
+    /// DeepSeek fused path (`DeepSeekGpuInference`) overrides it, and only
+    /// when a head is actually loaded.
+    ///
+    /// Returns a trait object rather than running the loop itself so the
+    /// draft/verify acceptance policy stays in
+    /// [`crate::model::speculative::mtp_generate`] — one rule for both
+    /// backends, which is the entire premise of the trait.
+    fn as_speculative(&mut self) -> Option<&mut dyn crate::model::speculative::SpeculativeBackend> {
         None
     }
 }
@@ -355,9 +383,7 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         }
 
         let last_idx = tokens.len() - 1;
-        for &token in &tokens[..last_idx] {
-            gpu.prefill_token(token)?;
-        }
+        gpu.prefill_tokens(&tokens[..last_idx])?;
 
         let logits_vec = gpu.forward(tokens[last_idx])?;
         ctx.position += tokens.len();
@@ -379,5 +405,50 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     /// reach them through the `dyn Model` handle without downcasting.
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         self.gpu.lock().ok().and_then(|gpu| gpu.vram_cache_stats())
+    }
+
+    /// MTP speculative decoding driven by the wrapped engine's own
+    /// [`GpuInference::as_speculative`]. `None` when it cannot draft, which
+    /// is every GPU backend except a CUDA DeepSeek/GLM path with a loaded
+    /// MTP head.
+    ///
+    /// The engine's position is reset when it holds a previous sequence's
+    /// state, mirroring what `Self::forward` does for the plain path:
+    /// `mtp_generate` prefills from position 0, so a leftover position would
+    /// make the prompt attend over another sequence's KV.
+    ///
+    /// The reset happens only AFTER `as_speculative` has confirmed it will
+    /// return a driver. Returning `None` means "this backend cannot
+    /// speculate, run plain decode instead", and a `None` return that had
+    /// already discarded the engine's position would be a side effect on a
+    /// path the caller is entitled to treat as a no-op. Hence the two
+    /// `as_speculative` calls: the first is the question, the second takes
+    /// the borrow.
+    fn mtp_generate(
+        &self,
+        prompt: &[u32],
+        _ctx: &mut crate::model::InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<crate::model::ModelResult<(Vec<u32>, crate::model::speculative::MtpStats)>> {
+        let mut gpu = match self.gpu.lock() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                return Some(Err(crate::model::ModelError::ConfigError(format!(
+                    "GPU inference lock poisoned: {e}"
+                ))));
+            }
+        };
+        gpu.as_speculative()?;
+        if gpu.position() > 0 {
+            gpu.reset();
+        }
+        let driver = gpu
+            .as_speculative()
+            .expect("as_speculative answered Some a moment ago; reset() cannot revoke a head");
+        Some(crate::model::speculative::mtp_generate(
+            driver, prompt, max_tokens, eos_token, sampler,
+        ))
     }
 }

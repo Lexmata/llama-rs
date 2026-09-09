@@ -95,6 +95,19 @@ impl GpuTensor {
         shape: Vec<usize>,
         dtype: DType,
     ) -> BackendResult<Self> {
+        // `alloc` rejects dtypes the backend has no kernels for; this
+        // constructor stored whatever it was handed, so an FP8 GpuTensor was
+        // constructible and only avoided the byte-size path by not calling
+        // it. Reject the same set here so the two constructors cannot
+        // disagree about what a GpuTensor may contain.
+        if !dtype.is_quantized() && !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(BackendError::UnsupportedDType(dtype));
+        }
+        if matches!(dtype, DType::FP8E4M3) {
+            // Block scales live in a companion tensor the GPU never
+            // receives, so FP8 bytes on-device are undecodable.
+            return Err(BackendError::UnsupportedDType(dtype));
+        }
         let slice = stream
             .clone_htod(data)
             .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
@@ -184,6 +197,17 @@ fn quantized_bytes(numel: usize, dtype: DType) -> usize {
         DType::Q5K => (numel / 256) * 176,
         DType::Q6K => (numel / 256) * 210,
         DType::Q8K => (numel / 256) * 292,
+        // Defensive. `GpuTensor::alloc` -- this function's only caller --
+        // enumerates the quantized types explicitly and drops FP8 into its
+        // `_ => Err(UnsupportedDType)` arm, so the f32 guess below is not
+        // reachable for FP8 today. That is a property of `alloc`'s match,
+        // not an invariant of the type: `GpuTensor::from_bytes` takes a
+        // `dtype` and stores it with no validation at all, so an FP8
+        // `GpuTensor` can already be constructed and only avoids this
+        // function by not calling it. One byte per element is the right
+        // answer whenever a caller does arrive -- the block scales live in
+        // a separate companion tensor, not inline.
+        DType::FP8E4M3 => numel,
         _ => numel * 4, // Assume f32 for unknown
     }
 }
@@ -244,5 +268,28 @@ impl GpuWeightCache {
     /// Get total bytes allocated
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `quantized_bytes` is a pure function and not reachable for FP8 today
+    /// (its only caller, `GpuTensor::alloc`, rejects the dtype first), so
+    /// nothing else pins its FP8 arm -- deleting the arm compiles and
+    /// passes. Pin it here so the trailing `_ => numel * 4` guess cannot
+    /// silently reclaim FP8 when a caller does arrive.
+    ///
+    /// NOTE: this test does not run in CI. No workflow job enables the
+    /// `cuda` feature, so nothing under `src/backend/cuda/` is compiled,
+    /// linted, or executed by the pipeline.
+    #[test]
+    fn fp8_is_one_byte_per_element_not_four() {
+        assert_eq!(quantized_bytes(576 * 7168, DType::FP8E4M3), 576 * 7168);
+        // The wildcard the arm above exists to escape.
+        assert_eq!(quantized_bytes(100, DType::F32), 400);
+        // A real quantized type still routes through its block math.
+        assert_eq!(quantized_bytes(256, DType::Q4K), 144);
     }
 }

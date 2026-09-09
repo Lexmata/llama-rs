@@ -247,18 +247,59 @@ mod tests {
 
     #[test]
     fn pool_runs_demand_before_speculative_and_cancels_stale() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::{Arc, Mutex};
         let order = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
         let ran = Arc::new(AtomicU64::new(0));
+        // Occupy the single worker BEFORE the jobs under test are submitted.
+        //
+        // An earlier version gated inside the callback and claimed that held
+        // the worker "on its first dequeue". It did not: the pop happens
+        // before the callback runs, so a worker that woke between the first
+        // and second `submit` popped the lone speculative job, blocked on the
+        // gate holding it, and ran it first when the gate opened -- exactly
+        // the ordering the test exists to rule out. CI's throttled scheduling
+        // hit that window (PR #41).
+        //
+        // So: submit a plain job first and let the worker block INSIDE it on
+        // the gate. Everything submitted after that is queued while the
+        // worker is busy, and the pool's choice on the next pop -- demand
+        // before speculative -- is what gets observed. No timing involved.
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let blocker_started = Arc::new(AtomicBool::new(false));
         let o2 = Arc::clone(&order);
         let r2 = Arc::clone(&ran);
-        // Single worker so ordering is deterministic; the callback records and counts.
+        let g2 = Arc::clone(&gate_open);
+        let b2 = Arc::clone(&blocker_started);
         let pool = LoaderPool::new(1, move |layer, expert| {
+            if (layer, expert) == (0, 0) {
+                b2.store(true, Ordering::Release);
+                while !g2.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
             o2.lock().unwrap().push((layer, expert));
             r2.fetch_add(1, Ordering::SeqCst);
         });
         let epoch0 = 0;
+        // The blocker. Wait until the worker has actually picked it up, so the
+        // submissions below cannot be popped before it.
+        pool.submit(PrefetchRequest {
+            layer: 0,
+            expert: 0,
+            epoch: epoch0,
+            priority: Priority::Demand,
+        });
+        let mut waited = 0;
+        while !blocker_started.load(Ordering::Acquire) && waited < 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+        }
+        assert!(
+            blocker_started.load(Ordering::Acquire),
+            "worker never picked up the blocker"
+        );
+
         // Submit speculative first, then demand: demand must run first.
         pool.submit(PrefetchRequest {
             layer: 0,
@@ -279,6 +320,7 @@ mod tests {
             epoch: epoch0,
             priority: Priority::Demand,
         });
+        gate_open.store(true, Ordering::Release);
         // `Drop` now discards any still-queued work instead of draining it
         // (M1: shutdown is prompt, not a drain point — see `worker_loop`), so
         // wait until the demand job (0,1) has actually been recorded before

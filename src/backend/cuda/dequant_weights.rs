@@ -328,6 +328,110 @@ fn upload_weight(store: &mut GpuWeightStore, name: &str, tensor: &Tensor) -> Bac
 /// MoE expert weights (512 per layer) are NOT pre-uploaded — they are streamed
 /// on-the-fly (only the 10 active experts per token per layer) via
 /// `upload_expert_weight`.
+/// Upload one transformer block's weights (norms, MLA projections, DSA
+/// indexer, dense FFN or shared experts, and RESIDENT routed experts) into
+/// `store`. Streamed routed experts (`ExpertBank::Streamed`) stay host-side:
+/// the fused forward fetches them per token through the VRAM expert cache.
+/// Shared by [`upload_deepseek_weights`] (every block of a full model) and
+/// [`upload_deepseek_layer_weights`] (a pipeline shard's layer range).
+fn upload_deepseek_block(
+    store: &mut GpuWeightStore,
+    layer: &crate::model::deepseek::DeepSeekLayer,
+) -> BackendResult<()> {
+    let mut up = |t: &Tensor| -> BackendResult<()> {
+        match t.name() {
+            Some(name) => {
+                let name = name.to_string();
+                upload_weight(store, &name, t)
+            }
+            None => Ok(()), // unnamed tensors stay CPU-side
+        }
+    };
+    let up_linear = |store_up: &mut dyn FnMut(&Tensor) -> BackendResult<()>,
+                     l: &crate::model::layers::Linear|
+     -> BackendResult<()> { store_up(&l.weight) };
+
+    // Norm weights (F32, small) — needed by the fused GPU forward.
+    up(&layer.input_layernorm.weight)?;
+    up(&layer.post_attention_layernorm.weight)?;
+    let mla = &layer.mla;
+    up(&mla.kv_a_norm.weight)?;
+    if let Some(ref qn) = mla.q_a_norm {
+        up(&qn.weight)?;
+    }
+    if let Some(ref q) = mla.q_proj {
+        up_linear(&mut up, q)?;
+    }
+    if let Some(ref qa) = mla.q_a_proj {
+        up_linear(&mut up, qa)?;
+    }
+    if let Some(ref qb) = mla.q_b_proj {
+        up_linear(&mut up, qb)?;
+    }
+    up_linear(&mut up, &mla.kv_a_proj_with_mqa)?;
+    up_linear(&mut up, &mla.kv_b_proj)?;
+    up_linear(&mut up, &mla.o_proj)?;
+
+    // DSA lightning indexer (GLM-5.2 only; `None` on every plain
+    // DeepSeek/Kimi layer, so this block is inert there). The fused
+    // forward resolves these by GGUF name, exactly like the MLA weights.
+    if let Some(dsa) = &layer.dsa {
+        up_linear(&mut up, &dsa.attn_q_b)?;
+        up_linear(&mut up, &dsa.attn_k)?;
+        up(&dsa.k_norm.weight)?;
+        // The bias is what makes `norm_gpu` pick the LayerNorm kernel
+        // rather than RMSNorm for `k_norm` — the indexer's key norm is a
+        // true LayerNorm (mean/var + scale/shift).
+        up(&dsa.k_norm.bias)?;
+        up_linear(&mut up, &dsa.proj)?;
+    }
+
+    match &layer.ffn {
+        crate::model::deepseek::DeepSeekFfn::Dense(ffn) => {
+            up_linear(&mut up, &ffn.w_gate)?;
+            up_linear(&mut up, &ffn.w_up)?;
+            up_linear(&mut up, &ffn.w_down)?;
+        }
+        crate::model::deepseek::DeepSeekFfn::Moe(moe) => {
+            // Streaming (spec §3): routed experts are streamed into the
+            // VRAM expert cache on demand during the forward pass, NOT
+            // pre-uploaded here. A `Streamed` bank returns `None`; skip
+            // its pre-upload. A `Resident` bank (streaming off) keeps the
+            // existing eager pre-upload — unchanged.
+            if let Some(routed) = moe.routed_experts.as_resident() {
+                for e in routed {
+                    up(&e.gate_proj)?;
+                    up(&e.up_proj)?;
+                    up(&e.down_proj)?;
+                }
+            }
+            // Shared experts are part of the dense core — always resident
+            // (they run on every token; streaming buys nothing there).
+            for e in &moe.shared_experts {
+                up(&e.gate_proj)?;
+                up(&e.up_proj)?;
+                up(&e.down_proj)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// GPU weight store for a pipeline shard's layer range: `layers` only, no
+/// embedding, output head or MTP head (the shard has none). See
+/// [`upload_deepseek_weights`] for the full-model form.
+pub fn upload_deepseek_layer_weights(
+    stream: Arc<CudaStream>,
+    layers: &[crate::model::deepseek::DeepSeekLayer],
+) -> BackendResult<GpuWeightStore> {
+    let mut store = GpuWeightStore::new(stream);
+    for layer in layers {
+        upload_deepseek_block(&mut store, layer)?;
+    }
+    Ok(store)
+}
+
 /// Upload every matmul weight of a DeepSeek model to the GPU store. The
 /// model stays CPU-orchestrated; CudaBackend's vec_mat/vec_mat_q find these
 /// by tensor name at call time, so the matmul FLOPs (the bulk of the work)
@@ -337,6 +441,17 @@ pub fn upload_deepseek_weights(
     model: &crate::model::deepseek::DeepSeekModel,
 ) -> BackendResult<GpuWeightStore> {
     let mut store = GpuWeightStore::new(stream);
+    // The main stack, then the MTP draft block when one is loaded. The
+    // draft block is stored at `blk.{num_layers}` and carries the identical
+    // tensor set any other block does (attention, indexer, FFN), so it
+    // uploads through the same helper rather than a parallel copy of it.
+    // Gated on a LOADED head, not on `num_nextn_predict_layers > 0`: a head
+    // dropped at load time (e.g. quantized below the MTP floor) will never
+    // be drafted from, and uploading its block would be pure wasted VRAM.
+    let mtp_block = model.mtp().map(|m| &m.block);
+    for layer in model.layers().iter().chain(mtp_block) {
+        upload_deepseek_block(&mut store, layer)?;
+    }
     let mut up = |t: &Tensor| -> BackendResult<()> {
         match t.name() {
             Some(name) => {
@@ -350,73 +465,35 @@ pub fn upload_deepseek_weights(
                      l: &crate::model::layers::Linear|
      -> BackendResult<()> { store_up(&l.weight) };
 
-    for layer in model.layers() {
-        // Norm weights (F32, small) — needed by the fused GPU forward.
-        up(&layer.input_layernorm.weight)?;
-        up(&layer.post_attention_layernorm.weight)?;
-        let mla = &layer.mla;
-        up(&mla.kv_a_norm.weight)?;
-        if let Some(ref qn) = mla.q_a_norm {
-            up(&qn.weight)?;
-        }
-        if let Some(ref q) = mla.q_proj {
-            up_linear(&mut up, q)?;
-        }
-        if let Some(ref qa) = mla.q_a_proj {
-            up_linear(&mut up, qa)?;
-        }
-        if let Some(ref qb) = mla.q_b_proj {
-            up_linear(&mut up, qb)?;
-        }
-        up_linear(&mut up, &mla.kv_a_proj_with_mqa)?;
-        up_linear(&mut up, &mla.kv_b_proj)?;
-        up_linear(&mut up, &mla.o_proj)?;
-
-        // DSA lightning indexer (GLM-5.2 only; `None` on every plain
-        // DeepSeek/Kimi layer, so this block is inert there). The fused
-        // forward resolves these by GGUF name, exactly like the MLA weights.
-        if let Some(dsa) = &layer.dsa {
-            up_linear(&mut up, &dsa.attn_q_b)?;
-            up_linear(&mut up, &dsa.attn_k)?;
-            up(&dsa.k_norm.weight)?;
-            // The bias is what makes `norm_gpu` pick the LayerNorm kernel
-            // rather than RMSNorm for `k_norm` — the indexer's key norm is a
-            // true LayerNorm (mean/var + scale/shift).
-            up(&dsa.k_norm.bias)?;
-            up_linear(&mut up, &dsa.proj)?;
-        }
-
-        match &layer.ffn {
-            crate::model::deepseek::DeepSeekFfn::Dense(ffn) => {
-                up_linear(&mut up, &ffn.w_gate)?;
-                up_linear(&mut up, &ffn.w_up)?;
-                up_linear(&mut up, &ffn.w_down)?;
-            }
-            crate::model::deepseek::DeepSeekFfn::Moe(moe) => {
-                // Streaming (spec §3): routed experts are streamed into the
-                // VRAM expert cache on demand during the forward pass, NOT
-                // pre-uploaded here. A `Streamed` bank returns `None`; skip
-                // its pre-upload. A `Resident` bank (streaming off) keeps the
-                // existing eager pre-upload — unchanged.
-                if let Some(routed) = moe.routed_experts.as_resident() {
-                    for e in routed {
-                        up(&e.gate_proj)?;
-                        up(&e.up_proj)?;
-                        up(&e.down_proj)?;
-                    }
-                }
-                // Shared experts are part of the dense core — always resident
-                // (they run on every token; streaming buys nothing there).
-                for e in &moe.shared_experts {
-                    up(&e.gate_proj)?;
-                    up(&e.up_proj)?;
-                    up(&e.down_proj)?;
-                }
-            }
-        }
-    }
     up_linear(&mut up, model.lm_head())?;
     up(&model.output_norm().weight)?;
+
+    // The MTP draft head's own tensors (everything outside its transformer
+    // block, which the loop above already covered).
+    //
+    // `mtp.token_embd` is deliberately NOT here. On GLM-5.2's shape it is a
+    // clone of the main `token_embd`, which the fused path reads host-side
+    // through `embed_token_pub` and never needs on the device; on a full-MTP
+    // shape it would be a distinct vocab x hidden table (3.7 GB f32 at GLM's
+    // dimensions) that no kernel here consumes. `DeepSeekGpuInference::
+    // from_model` rejects that second shape outright rather than letting the
+    // draft embed from the wrong table — see its `shares_main_token_embd`
+    // guard.
+    if let Some(mtp) = model.mtp() {
+        up(&mtp.enorm.weight)?;
+        up(&mtp.hnorm.weight)?;
+        up_linear(&mut up, &mtp.eh_proj)?;
+        up(&mtp.head_norm.weight)?;
+        // On GLM-5.2's partial-block shape `mtp.head` IS a clone of the main
+        // `lm_head` (same Arc, same `output.weight` name), already uploaded
+        // above; re-uploading it would put a second copy of a
+        // vocab x hidden matrix in VRAM under the same key. Only a
+        // full-MTP block's own `nextn.shared_head` needs uploading, and it
+        // is distinguishable by exactly this: a different tensor name.
+        if mtp.head.weight.name() != model.lm_head().weight.name() {
+            up_linear(&mut up, &mtp.head)?;
+        }
+    }
 
     Ok(store)
 }
@@ -436,7 +513,7 @@ pub fn upload_model_weights(
 
     for (i, layer) in layers.iter().enumerate() {
         if i % 4 == 0 {
-            eprintln!("  Layer {}/{}", i + 1, layers.len());
+            tracing::debug!("layer {}/{}", i + 1, layers.len());
         }
 
         match &layer.attn_layer {
@@ -702,8 +779,8 @@ pub fn upload_model_weights(
     }
 
     let vram_mb = store.vram_usage() as f64 / (1024.0 * 1024.0);
-    eprintln!(
-        "Upload complete: {} weights, {:.1} MB VRAM",
+    tracing::info!(
+        "upload complete: {} weights, {:.1} MB VRAM",
         store.len(),
         vram_mb,
     );

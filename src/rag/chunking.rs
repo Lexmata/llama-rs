@@ -511,23 +511,22 @@ impl Chunker for SlidingWindowSplitter {
         while start < len {
             let mut end = (start + self.window_size).min(len);
 
-            if self.respect_word_boundaries || self.respect_sentence_boundaries {
-                if end < len {
-                    let chunk: String = chars[start..end].iter().collect();
-                    let mut new_end = end;
+            if (self.respect_word_boundaries || self.respect_sentence_boundaries) && end < len {
+                let chunk: String = chars[start..end].iter().collect();
+                let mut new_end = end;
 
-                    if self.respect_sentence_boundaries {
-                        if let Some(idx) = chunk.rfind(|c| c == '.' || c == '!' || c == '?') {
-                            new_end = start + idx + 1;
-                        }
-                    }
-                    if self.respect_word_boundaries && new_end == end {
-                        if let Some(idx) = chunk.rfind(' ') {
-                            new_end = start + idx + 1;
-                        }
-                    }
-                    end = new_end;
+                if self.respect_sentence_boundaries
+                    && let Some(idx) = chunk.rfind(['.', '!', '?'])
+                {
+                    new_end = start + idx + 1;
                 }
+                if self.respect_word_boundaries
+                    && new_end == end
+                    && let Some(idx) = chunk.rfind(' ')
+                {
+                    new_end = start + idx + 1;
+                }
+                end = new_end;
             }
 
             let chunk: String = chars[start..end].iter().collect();
@@ -606,7 +605,7 @@ impl Chunker for SentenceSplitter {
                 format!("{}.", sent)
             };
 
-            if current.len() + to_add.len() + 1 <= self.max_chunk_size || current.is_empty() {
+            if current.len() + to_add.len() < self.max_chunk_size || current.is_empty() {
                 if !current.is_empty() {
                     current.push(' ');
                 }
@@ -723,12 +722,15 @@ impl Chunker for ParagraphSplitter {
                 format!("\n\n{}", para)
             };
 
-            if self.merge_short_paragraphs
-                && current.len() < self.min_paragraph_size
-                && current.len() + to_add.len() <= self.max_chunk_size
-            {
-                current.push_str(&to_add);
-            } else if current.len() + to_add.len() <= self.max_chunk_size {
+            // These were two arms with identical bodies: the
+            // `merge_short_paragraphs && current.len() < min_paragraph_size`
+            // case additionally required the paragraph to fit, and then did
+            // exactly what the plain fits-in-budget case does. It could
+            // therefore never change the outcome. Collapsed as-is rather
+            // than guessing at an intended difference -- behaviour is
+            // unchanged, and `merge_short_paragraphs` still gates the
+            // dedicated short-paragraph handling elsewhere in this file.
+            if current.len() + to_add.len() <= self.max_chunk_size {
                 current.push_str(&to_add);
             } else {
                 if !current.is_empty() {

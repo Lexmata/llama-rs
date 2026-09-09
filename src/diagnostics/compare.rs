@@ -539,7 +539,7 @@ fn unexpected_group_key(name: &str) -> String {
     }
 }
 
-fn layer_index_from_name(name: &str) -> Option<u32> {
+pub(crate) fn layer_index_from_name(name: &str) -> Option<u32> {
     parse_blk_name(name).map(|(l, _)| l)
 }
 

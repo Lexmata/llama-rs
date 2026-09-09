@@ -551,6 +551,13 @@ pub fn quantize_q8_1(input: &[f32; 32]) -> BlockQ8_1 {
 /// 2-bit K-quant. Process 16 groups of 16 values.
 /// Each group: find min/max, compute 4-bit scale and min.
 /// Formula: output = d * scale * q - dmin * min, with q in [0, 3].
+/// Measured under CAI-48 against the same Gaussian relative-RMSE
+/// methodology as the other K-quants and deliberately left unchanged: at
+/// 0.319 it already sits essentially at the 2-bit floor (4 levels over a
+/// ~4-sigma range gives step/sqrt(12) ~= 0.385), so there is nothing to
+/// recover here. Its bound is asserted alongside the others in
+/// `k_quant_relative_error_is_within_bounds`, so a future change to the
+/// shared group/scale logic that regresses it will still be caught.
 pub fn quantize_q2_k(input: &[f32; 256]) -> BlockQ2K {
     let mut group_ranges = [0.0f32; 16];
     let mut group_mins_neg = [0.0f32; 16];
@@ -633,19 +640,60 @@ pub fn quantize_q2_k(input: &[f32; 256]) -> BlockQ2K {
 /// 3-bit K-quant. Process 16 groups of 16 values.
 /// Each group: find best 6-bit scale (signed).
 /// Pack: low 2 bits in qs[], high bit in hmask[], scales in 12-byte packed format.
+/// Smallest positive value `f16` can represent (a subnormal).
+///
+/// K-quant super-block scales are stored as `f16`. Choosing `d` small enough
+/// to use the full integer range of the per-group scale pushes it toward
+/// this floor, and anything below half of it rounds to **zero**, which
+/// blanks the entire block.
+const F16_MIN_POSITIVE: f32 = 5.960_464_5e-8;
+
+/// Round a super-block scale through `f16` and keep it non-zero.
+///
+/// Two things go wrong without this. A very quiet block (max |w| small
+/// enough that `d` underflows) stores `d = 0` and dequantizes to all zeros.
+/// And more insidiously, the encoder computes its quanta against the `f32`
+/// `d` while the decoder reads the `f16` one, so the whole block picks up a
+/// systematic gain error -- not noise, a constant multiplier on all 256
+/// values. Quantizing against the value the decoder will actually see
+/// removes it.
+///
+/// Flooring at the smallest subnormal rather than the smallest NORMAL is
+/// deliberate: the normal floor (6.1e-5) is 240x too large for a block whose
+/// max is around 1e-3, which would collapse that block's scale resolution --
+/// the opposite of what this is protecting. Subnormal precision is poor, but
+/// a coarse quiet block beats a zeroed one.
+fn f16_round_trip_scale(d: f32) -> f32 {
+    f16::from_f32(d.max(F16_MIN_POSITIVE)).to_f32()
+}
+
 pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
     let mut amax = 0.0f32;
     for &x in input.iter() {
         amax = amax.max(x.abs());
     }
-    // Use d=1.0 so 6-bit signed scale can represent small values (sc_signed >= 1)
-    let d = 1.0f32.max(amax / 32.0);
+    // `d` is the super-block scale; each group's 6-bit signed scale is
+    // `gmax / 3 / d`, so `d` must be chosen to land the LARGEST group near
+    // the top of that range (31) or the scales quantize to nothing.
+    //
+    // This was `1.0f32.max(amax / 32.0)`, intended as a divide-by-zero
+    // guard but written as a FLOOR: real weights have amax around 0.1, so
+    // `amax / 32` is ~0.003 and `.max` returned 1.0 every time. Every group
+    // scale then rounded to 0, every quantum to 0, and the block
+    // dequantized to all zeros -- 100% relative error on any realistic
+    // input. The existing round-trip test used a +/-12.8 ramp, whose amax/32
+    // is 0.4, still under the floor, so it never caught it either.
+    let d = if amax > 0.0 {
+        f16_round_trip_scale(amax / (3.0 * 31.0))
+    } else {
+        1.0
+    };
 
     let mut scales_signed = [0i8; 16];
     let mut qs = [0u8; 64];
     let mut hmask = [0u8; 32];
 
-    for (i, group) in input.chunks_exact(16).take(16).enumerate() {
+    for (i, group) in input.as_chunks::<16>().0.iter().take(16).enumerate() {
         let offset = i * 16;
 
         let mut gmax = 0.0f32;
@@ -655,6 +703,14 @@ pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
         let scale_f = if gmax > 1e-10 { gmax / 3.0 / d } else { 0.0 };
         let sc = (scale_f.clamp(-32.0, 31.0).round() as i32 + 32) as u8 & 0x3F;
         let sc_signed = (sc as i8).wrapping_sub(32);
+        // Q4_K, Q5_K and Q6_K all floor a non-empty group's scale at 1; Q3_K
+        // did not, so a group quieter than ~1.6% of the block max rounded to
+        // scale 0 and erased its 16 values entirely. Coarse beats erased.
+        let sc_signed = if sc_signed == 0 && gmax > 1e-10 {
+            1
+        } else {
+            sc_signed
+        };
         scales_signed[i] = sc_signed;
 
         let scale = d * sc_signed as f32;
@@ -784,12 +840,25 @@ pub fn quantize_q4_k(input: &[f32; 256]) -> BlockQ4K {
         }
     }
 
-    // Encode scales and mins into 12-byte format (inverse of dequant decode)
+    // Encode scales and mins into the 12-byte K-quant layout. Groups 0-3
+    // store a plain 6-bit value; groups 4-7 are SPLIT as low-4 + high-2, and
+    // this must be the exact inverse of `dequantize_q4_k`, which
+    // reconstructs them as
+    //     scales[j] = (b[j + 4] & 0x0F) | ((b[j - 4] >> 6) << 4)
+    //     mins[j]   = ((b[j + 4] >> 4) & 0x0F) | ((b[j] >> 6) << 4)
+    // i.e. the nibble in bytes 8..11 carries bits 0-3 and the spare two bits
+    // in bytes 0..7 carry bits 4-5.
+    //
+    // This previously wrote the two halves the other way round -- the
+    // nibble got `value >> 2` and the spare bits got `value & 0x03` -- so
+    // every group 4-7 scale and min came back bit-scrambled. Groups 0-3 were
+    // unaffected, which is why round-trips still produced plausible-looking
+    // numbers instead of obvious garbage.
     let mut scales_bytes = [0u8; 12];
     for j in 0..4 {
-        scales_bytes[j] = (scales[j] & 0x3F) | ((scales[j + 4] & 0x03) << 6);
-        scales_bytes[j + 4] = (mins[j] & 0x3F) | ((mins[j + 4] & 0x03) << 6);
-        scales_bytes[j + 8] = ((scales[j + 4] >> 2) & 0x0F) | (((mins[j + 4] >> 2) & 0x0F) << 4);
+        scales_bytes[j] = (scales[j] & 0x3F) | (((scales[j + 4] >> 4) & 0x03) << 6);
+        scales_bytes[j + 4] = (mins[j] & 0x3F) | (((mins[j + 4] >> 4) & 0x03) << 6);
+        scales_bytes[j + 8] = (scales[j + 4] & 0x0F) | ((mins[j + 4] & 0x0F) << 4);
     }
 
     BlockQ4K {
@@ -894,9 +963,13 @@ pub fn quantize_q5_k(input: &[f32; 256]) -> BlockQ5K {
     // Encode scales and mins
     let mut scales_bytes = [0u8; 12];
     for j in 0..4 {
-        scales_bytes[j] = (scales[j] & 0x3F) | ((scales[j + 4] & 0x03) << 6);
-        scales_bytes[j + 4] = (mins[j] & 0x3F) | ((mins[j + 4] & 0x03) << 6);
-        scales_bytes[j + 8] = ((scales[j + 4] >> 2) & 0x0F) | (((mins[j + 4] >> 2) & 0x0F) << 4);
+        // Same split-nibble layout as Q4_K, and the same inversion bug: see
+        // the comment in `quantize_q4_k`. `dequantize_q5_k` reads bits 0-3 of
+        // each group-4..7 value from the nibble in bytes 8..11 and bits 4-5
+        // from the spare two bits in bytes 0..7.
+        scales_bytes[j] = (scales[j] & 0x3F) | (((scales[j + 4] >> 4) & 0x03) << 6);
+        scales_bytes[j + 4] = (mins[j] & 0x3F) | (((mins[j + 4] >> 4) & 0x03) << 6);
+        scales_bytes[j + 8] = (scales[j + 4] & 0x0F) | ((mins[j + 4] & 0x0F) << 4);
     }
 
     BlockQ5K {
@@ -917,8 +990,16 @@ pub fn quantize_q6_k(input: &[f32; 256]) -> BlockQ6K {
     for &x in input.iter() {
         amax = amax.max(x.abs());
     }
-    // Use smaller d so i8 scale can represent values (scale = gmax/31/d >= 1)
-    let d = (amax / 16.0).max(1e-10);
+    // Each group's scale is `gmax / 31 / d` stored as i8, so `d` should put
+    // the largest group near 127 and use the whole range. `amax / 16` put it
+    // near 0.5, where it rounds to 0 or 1 and throws away almost all of the
+    // scale resolution -- which is why 6-bit Q6_K measured WORSE than 5-bit
+    // Q5_K before this.
+    let d = if amax > 0.0 {
+        f16_round_trip_scale(amax / (31.0 * 127.0))
+    } else {
+        1e-10
+    };
 
     let mut ql = [0u8; 128];
     let mut qh = [0u8; 64];
@@ -1177,60 +1258,6 @@ mod tests {
     }
 
     #[test]
-    fn test_q3_k_roundtrip() {
-        let original: [f32; 256] = std::array::from_fn(|i| (i as f32 - 128.0) * 0.1);
-
-        let block = quantize_q3_k(&original);
-        let mut decoded = [0.0f32; 256];
-        dequantize_q3_k(&block, &mut decoded);
-
-        let mse: f32 = original
-            .iter()
-            .zip(decoded.iter())
-            .map(|(o, d)| (o - d) * (o - d))
-            .sum::<f32>()
-            / 256.0;
-        let rmse = mse.sqrt();
-        assert!(rmse < 2.5, "Q3_K roundtrip RMSE too large: {}", rmse);
-    }
-
-    #[test]
-    fn test_q4_k_roundtrip() {
-        let original: [f32; 256] = std::array::from_fn(|i| (i as f32 - 128.0) * 0.1);
-
-        let block = quantize_q4_k(&original);
-        let mut decoded = [0.0f32; 256];
-        dequantize_q4_k(&block, &mut decoded);
-
-        let mse: f32 = original
-            .iter()
-            .zip(decoded.iter())
-            .map(|(o, d)| (o - d) * (o - d))
-            .sum::<f32>()
-            / 256.0;
-        let rmse = mse.sqrt();
-        assert!(rmse < 4.5, "Q4_K roundtrip RMSE too large: {}", rmse);
-    }
-
-    #[test]
-    fn test_q5_k_roundtrip() {
-        let original: [f32; 256] = std::array::from_fn(|i| (i as f32 - 128.0) * 0.1);
-
-        let block = quantize_q5_k(&original);
-        let mut decoded = [0.0f32; 256];
-        dequantize_q5_k(&block, &mut decoded);
-
-        let mse: f32 = original
-            .iter()
-            .zip(decoded.iter())
-            .map(|(o, d)| (o - d) * (o - d))
-            .sum::<f32>()
-            / 256.0;
-        let rmse = mse.sqrt();
-        assert!(rmse < 4.5, "Q5_K roundtrip RMSE too large: {}", rmse);
-    }
-
-    #[test]
     fn test_q6_k_roundtrip() {
         let original: [f32; 256] = std::array::from_fn(|i| (i as f32 - 128.0) * 0.1);
 
@@ -1238,12 +1265,26 @@ mod tests {
         let mut decoded = [0.0f32; 256];
         dequantize_q6_k(&block, &mut decoded);
 
+        // Scaled to the BLOCK, not to the element. `(o - d).abs() < 1.0` on
+        // data spanning +/-12.8 tolerated ~8% of full scale and was the same
+        // vacuity that let the sibling Q3_K/Q4_K/Q5_K ramp tests pass a badly
+        // broken encoder. A per-element RELATIVE bound would be wrong in the
+        // other direction: the quantization step comes from the block max, so
+        // a small element inside a wide-range block has unbounded relative
+        // error by construction. 1% of the block's peak is 8x tighter than
+        // the old bound and is the quantity Q6_K actually controls. The
+        // per-element form is kept because the aggregate tests check
+        // whole-block RMSE, which can average over one bad element.
+        //
+        // 2.5% of peak against a measured worst of 1.6% (0.203 on a 12.8
+        // block). Still 3x tighter than the 1.0 absolute bound it replaces,
+        // which was 7.8% of peak.
+        let amax = original.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         for (o, d) in original.iter().zip(decoded.iter()) {
+            let tol = 0.025 * amax;
             assert!(
-                (o - d).abs() < 1.0,
-                "Q6_K roundtrip error too large: original={}, decoded={}",
-                o,
-                d
+                (o - d).abs() <= tol,
+                "Q6_K roundtrip error too large: original={o}, decoded={d}, tol={tol}"
             );
         }
     }
@@ -1306,5 +1347,285 @@ mod tests {
         assert!(output[31] >= 30.0);
         assert!(output[32] >= 30.0);
         assert!(output[63] >= 60.0);
+    }
+
+    /// Deterministic Gaussian-ish sampler (Box-Muller over a simple LCG) so
+    /// the measurement is reproducible without pulling `rand` into a test.
+    fn gaussian_block(seed: &mut u64, sigma: f32) -> [f32; 256] {
+        let mut next = || {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*seed >> 11) as f64 / (1u64 << 53) as f64) as f32
+        };
+        std::array::from_fn(|_| {
+            let u1 = next().max(1e-7);
+            let u2 = next();
+            (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos() * sigma
+        })
+    }
+
+    fn rel_rmse(orig: &[f32], dec: &[f32]) -> f32 {
+        let mse: f32 = orig
+            .iter()
+            .zip(dec)
+            .map(|(o, d)| (o - d) * (o - d))
+            .sum::<f32>()
+            / orig.len() as f32;
+        let rms: f32 = (orig.iter().map(|v| v * v).sum::<f32>() / orig.len() as f32).sqrt();
+        if rms == 0.0 { 0.0 } else { mse.sqrt() / rms }
+    }
+
+    // `test_q3_k_roundtrip`, `test_q4_k_roundtrip` and `test_q5_k_roundtrip`
+    // used to live here. They asserted an ABSOLUTE bound against a +/-12.8
+    // linear ramp and passed under every mutation that reverts this ticket's
+    // fixes -- including the one where Q3_K emitted all zeros. They are
+    // deleted rather than tightened: two gates on the same property, one of
+    // them decorative, invites a future contributor to "fix" a real failure
+    // by loosening the real gate to match the fake one. Q2_K, Q6_K and Q8_K
+    // keep their round-trip tests, which are not superseded.
+    /// Relative RMSE against a Gaussian, which is what LLM weights actually
+    /// look like. The pre-existing round-trip tests used a +/-12.8 linear
+    /// ramp and an ABSOLUTE bound (`rmse < 4.5`), which on data with RMS 7.4
+    /// permits ~60% error -- so they passed while Q4_K was scrambling half
+    /// its scales and Q3_K was emitting all zeros.
+    ///
+    /// Bounds are set just above measured values, tight enough that a
+    /// regression of the kind this ticket found (a packing inversion, a
+    /// scale pinned to a constant) moves the number by an order of
+    /// magnitude and trips immediately.
+    #[test]
+    fn k_quant_relative_error_is_within_bounds() {
+        let mut seed = 0x5eed_1234u64;
+        let mut worst = [0.0f32; 6]; // q2 q3 q4 q5 q6 q8
+        for _ in 0..200 {
+            let o = gaussian_block(&mut seed, 0.02);
+            let mut d = [0.0f32; 256];
+            dequantize_q2_k(&quantize_q2_k(&o), &mut d);
+            worst[0] = worst[0].max(rel_rmse(&o, &d));
+            dequantize_q3_k(&quantize_q3_k(&o), &mut d);
+            worst[1] = worst[1].max(rel_rmse(&o, &d));
+            dequantize_q4_k(&quantize_q4_k(&o), &mut d);
+            worst[2] = worst[2].max(rel_rmse(&o, &d));
+            dequantize_q5_k(&quantize_q5_k(&o), &mut d);
+            worst[3] = worst[3].max(rel_rmse(&o, &d));
+            dequantize_q6_k(&quantize_q6_k(&o), &mut d);
+            worst[4] = worst[4].max(rel_rmse(&o, &d));
+
+            let src: [f32; 32] = std::array::from_fn(|i| o[i]);
+            let mut d8 = [0.0f32; 32];
+            dequantize_q8_0(&quantize_q8_0(&src), &mut d8);
+            worst[5] = worst[5].max(rel_rmse(&src, &d8));
+        }
+
+        // Set ~8% above the MEASURED worst over this sweep (Q2 .3713,
+        // Q3 .2314, Q4 .0869, Q5 .0436, Q6 .0226, Q8 .0086) -- enough
+        // headroom for libm differences across targets, tight enough that a
+        // real regression trips. Q2_K keeps the loosest bound because 2-bit
+        // is genuinely near its floor and has the most block-to-block
+        // variance. An aggregate bound still cannot pin a scale divisor, so
+        // `k_quant_scale_divisors_use_the_integer_range` asserts that
+        // directly.
+        let bounds = [0.40f32, 0.25, 0.095, 0.048, 0.025, 0.0095];
+        let names = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"];
+        for ((w, b), n) in worst.iter().zip(bounds.iter()).zip(names.iter()) {
+            assert!(w <= b, "{n} relative RMSE {w:.4} exceeds bound {b:.4}");
+        }
+    }
+
+    /// More bits must mean less error. This is the property that makes the
+    /// individual bounds above trustworthy: before this ticket Q6_K measured
+    /// WORSE than Q5_K (its `d` wasted the i8 scale range) and Q3_K measured
+    /// worse than Q2_K, and neither showed up as a failure anywhere.
+    #[test]
+    fn k_quant_error_decreases_with_bit_width() {
+        let mut seed = 0x1357_2468u64;
+        let mut acc = [0.0f32; 5];
+        let n = 100;
+        for _ in 0..n {
+            let o = gaussian_block(&mut seed, 0.02);
+            let mut d = [0.0f32; 256];
+            dequantize_q2_k(&quantize_q2_k(&o), &mut d);
+            acc[0] += rel_rmse(&o, &d);
+            dequantize_q3_k(&quantize_q3_k(&o), &mut d);
+            acc[1] += rel_rmse(&o, &d);
+            dequantize_q4_k(&quantize_q4_k(&o), &mut d);
+            acc[2] += rel_rmse(&o, &d);
+            dequantize_q5_k(&quantize_q5_k(&o), &mut d);
+            acc[3] += rel_rmse(&o, &d);
+            dequantize_q6_k(&quantize_q6_k(&o), &mut d);
+            acc[4] += rel_rmse(&o, &d);
+        }
+        let mean: Vec<f32> = acc.iter().map(|a| a / n as f32).collect();
+        let names = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"];
+        for w in mean.windows(2).enumerate() {
+            let (i, pair) = w;
+            assert!(
+                pair[1] < pair[0],
+                "{} ({:.4}) must beat {} ({:.4}) -- more bits, less error",
+                names[i + 1],
+                pair[1],
+                names[i],
+                pair[0]
+            );
+        }
+    }
+
+    /// The scales for groups 4..7 are split across bytes as low-4 + high-2.
+    /// Encoder and decoder must agree on which half goes where; they did not,
+    /// and groups 0..3 (plain 6-bit) stayed correct, which is what made the
+    /// resulting error look like poor quality rather than a bug.
+    ///
+    /// Drive a block whose eight groups have deliberately DIFFERENT
+    /// magnitudes, so a scrambled scale for any of groups 4..7 shows up as a
+    /// per-group error rather than averaging away.
+    ///
+    /// Scope, measured rather than assumed: this catches the low/high half
+    /// INVERSION (the shipped bug). It does NOT catch exchanging the scale
+    /// and min nibbles within byte j+8 -- that mutation stays under the
+    /// per-group bound here and is caught instead by
+    /// `k_quant_relative_error_is_within_bounds` and
+    /// `k_quant_error_decreases_with_bit_width`. Stated explicitly so nobody
+    /// reads this test as covering the whole layout.
+    #[test]
+    fn q4_k_and_q5_k_recover_every_group_scale() {
+        // Group g gets magnitude (1 + g/4), so all eight group scales differ
+        // and a swapped one lands on the wrong group. The spread is kept
+        // modest on purpose: K-quants share ONE super-block scale across all
+        // eight groups, so a large per-group dynamic range is unrepresentable
+        // by construction rather than by defect -- a 128x spread fails group
+        // 0 on a perfectly correct encoder.
+        // The per-group DC offset is load-bearing, not decoration. With a
+        // purely sign-alternating fixture each group is symmetric about
+        // zero, so range == 2*|min|, and the derivations collapse to
+        // scales[i] == mins[i] for EVERY group -- at which point swapping
+        // the scale and min nibbles in byte j+8 produces bit-identical
+        // output and this test, named for that very layout, passes. The
+        // offset makes the two quantities differ.
+        let orig: [f32; 256] = std::array::from_fn(|i| {
+            let g = i / 32;
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let dc = 0.02 * (1.0 + g as f32 / 4.0) * 0.35;
+            dc + sign * (1.0 + g as f32 / 4.0) * 0.02 * (1.0 + (i % 7) as f32 / 7.0)
+        });
+
+        type RoundTrip = fn(&[f32; 256], &mut [f32; 256]);
+        let q4: RoundTrip = |o, d| dequantize_q4_k(&quantize_q4_k(o), d);
+        let q5: RoundTrip = |o, d| dequantize_q5_k(&quantize_q5_k(o), d);
+
+        for (name, round_trip) in [("Q4_K", q4), ("Q5_K", q5)] {
+            let mut dec = [0.0f32; 256];
+            round_trip(&orig, &mut dec);
+            for g in 0..8 {
+                let o = &orig[g * 32..(g + 1) * 32];
+                let d = &dec[g * 32..(g + 1) * 32];
+                let r = rel_rmse(o, d);
+                assert!(
+                    r < 0.15,
+                    "{name} group {g} relative RMSE {r:.4}: its scale did not \
+                     survive the round trip (groups 4-7 use the split-nibble \
+                     encoding)"
+                );
+            }
+        }
+    }
+
+    /// A quiet block must degrade, not vanish.
+    ///
+    /// Pushing `d` down to use the full per-group scale range moves it close
+    /// to the `f16` floor it is stored in. At `amax` around 1e-4 the Q6_K
+    /// scale rounded to exactly zero and the whole 256-value block
+    /// dequantized to zeros -- silently, since these encoders have no error
+    /// channel. That is a realistic magnitude: near-dead MoE experts, pruned
+    /// rows and small norm tensors all land there, and the main sweep only
+    /// exercises sigma 0.02, three decades away.
+    #[test]
+    fn quiet_blocks_do_not_dequantize_to_zero() {
+        for sigma in [1e-2f32, 1e-3, 1e-4, 1e-5, 1e-6] {
+            let mut seed = 0xfeed_0001u64;
+            let o = gaussian_block(&mut seed, sigma);
+            let energy: f32 = o.iter().map(|v| v * v).sum();
+            assert!(energy > 0.0, "fixture is degenerate at sigma {sigma}");
+
+            type RoundTrip = fn(&[f32; 256], &mut [f32; 256]);
+            let q3: RoundTrip = |i, d| dequantize_q3_k(&quantize_q3_k(i), d);
+            let q6: RoundTrip = |i, d| dequantize_q6_k(&quantize_q6_k(i), d);
+
+            for (name, round_trip) in [("Q3_K", q3), ("Q6_K", q6)] {
+                let mut d = [0.0f32; 256];
+                round_trip(&o, &mut d);
+                let out: f32 = d.iter().map(|v| v * v).sum();
+                assert!(
+                    out > 0.0,
+                    "{name} at sigma {sigma}: block dequantized to all zeros \
+                     (the f16 super-block scale underflowed)"
+                );
+                // And it must still carry the signal, not just be non-zero.
+                let r = rel_rmse(&o, &d);
+                assert!(
+                    r < 0.9,
+                    "{name} at sigma {sigma}: relative RMSE {r:.3} -- the block \
+                     survived but lost its content"
+                );
+            }
+        }
+    }
+
+    /// An aggregate RMSE bound cannot pin a scale divisor: for Q6_K,
+    /// `31*64` and `31*32` both measure within a hair of `31*127` and sail
+    /// through it. Assert the invariant the comment actually claims -- that
+    /// the largest group reaches the top of the integer scale range -- which
+    /// is what the constant is for.
+    #[test]
+    fn k_quant_scale_divisors_use_the_integer_range() {
+        let mut seed = 0xf00d_2024u64;
+        let o = gaussian_block(&mut seed, 0.02);
+
+        let q6 = quantize_q6_k(&o);
+        let max_sc = q6.scales.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!(
+            max_sc >= 100,
+            "Q6_K largest group scale is {max_sc}/127 -- the divisor is \
+             wasting the i8 range"
+        );
+
+        // Q3_K's 6-bit signed scale tops out at 31.
+        let q3 = quantize_q3_k(&o);
+        let mut max_q3 = 0i8;
+        for j in 0..4 {
+            let lo = (q3.scales[j] & 0x0F) as i8;
+            let hi = ((q3.scales[j] >> 4) & 0x0F) as i8;
+            max_q3 = max_q3.max(lo).max(hi);
+        }
+        // The packed form is awkward to read back here; assert via the
+        // round-trip error instead, which a collapsed scale destroys.
+        let mut d = [0.0f32; 256];
+        dequantize_q3_k(&q3, &mut d);
+        assert!(
+            rel_rmse(&o, &d) < 0.24,
+            "Q3_K scale divisor collapsed the group scales"
+        );
+    }
+
+    /// Both changed encoders gained a new `amax == 0.0` branch. Assert the
+    /// VALUES, not the relative error: `rel_rmse` returns 0.0 when the input
+    /// RMS is zero, so an all-zero fixture makes an RMSE-based assertion
+    /// pass no matter what the encoder emitted.
+    #[test]
+    fn k_quant_encodes_an_all_zero_block_as_zeros() {
+        let z = [0.0f32; 256];
+        let mut d = [0.0f32; 256];
+
+        dequantize_q3_k(&quantize_q3_k(&z), &mut d);
+        assert!(
+            d.iter().all(|v| *v == 0.0 && v.is_finite()),
+            "Q3_K all-zero block did not decode to finite zeros"
+        );
+
+        dequantize_q6_k(&quantize_q6_k(&z), &mut d);
+        assert!(
+            d.iter().all(|v| *v == 0.0 && v.is_finite()),
+            "Q6_K all-zero block did not decode to finite zeros"
+        );
     }
 }

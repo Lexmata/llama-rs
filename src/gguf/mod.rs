@@ -2,9 +2,9 @@
 
 mod constants;
 mod error;
-mod quantize;
+pub(crate) mod quantize;
 mod reader;
-mod split;
+pub(crate) mod split;
 mod types;
 mod writer;
 
@@ -24,12 +24,17 @@ pub struct GgufFile {
     pub data: GgufData,
     mmaps: Vec<memmap2::Mmap>,
     data_offsets: Vec<u64>,
+    /// The open file behind each mmap, kept for positional reads. Copying a
+    /// tensor out of the mmap is driven by page faults and runs at a fraction
+    /// of what the device can deliver; `read_exact_at` on the file issues the
+    /// whole range as one request. Same file, same bytes, one syscall.
+    files: Vec<std::fs::File>,
 }
 
 impl GgufFile {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, GgufError> {
         let resolved = Self::resolve_entry_path(path.as_ref())?;
-        let (opened_data, opened_mmap) = Self::open_shard(&resolved)?;
+        let (opened_data, opened_mmap, opened_file) = Self::open_shard(&resolved)?;
 
         let split_count = opened_data.get_u16("split.count").unwrap_or(0);
         if split_count <= 1 {
@@ -42,6 +47,7 @@ impl GgufFile {
                 data,
                 mmaps: vec![opened_mmap],
                 data_offsets: vec![data_offset],
+                files: vec![opened_file],
             });
         }
 
@@ -68,9 +74,10 @@ impl GgufFile {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let mut pending = Some((split_no, opened_data, opened_mmap));
+        let mut pending = Some((split_no, opened_data, opened_mmap, opened_file));
         let mut shard_datas: Vec<Option<GgufData>> = (0..split_count).map(|_| None).collect();
         let mut mmaps: Vec<Option<memmap2::Mmap>> = (0..split_count).map(|_| None).collect();
+        let mut files: Vec<Option<std::fs::File>> = (0..split_count).map(|_| None).collect();
 
         // `split.no` is 0-indexed per the GGUF split convention, while the
         // shard filename number (`-NNNNN-of-`) is 1-indexed — the first file
@@ -80,8 +87,8 @@ impl GgufFile {
         for split_idx in 0..split_count {
             let file_no = (split_idx + 1) as u32;
             let idx = split_idx as usize;
-            let (shard_data, shard_mmap, shard_path) = match pending.take() {
-                Some((n, d, m)) if n == split_idx => (d, m, resolved.clone()),
+            let (shard_data, shard_mmap, shard_file, shard_path) = match pending.take() {
+                Some((n, d, m, f)) if n == split_idx => (d, m, f, resolved.clone()),
                 other => {
                     pending = other;
                     let shard_path = split::sibling_shard_path(
@@ -90,13 +97,13 @@ impl GgufFile {
                         file_no,
                         split_count as u32,
                     );
-                    let (data, mmap) = Self::open_shard(&shard_path).map_err(|e| {
+                    let (data, mmap, file) = Self::open_shard(&shard_path).map_err(|e| {
                         GgufError::InvalidData(format!(
                             "failed to open split shard {}: {e}",
                             shard_path.display()
                         ))
                     })?;
-                    (data, mmap, shard_path)
+                    (data, mmap, file, shard_path)
                 }
             };
 
@@ -118,6 +125,7 @@ impl GgufFile {
 
             shard_datas[idx] = Some(shard_data);
             mmaps[idx] = Some(shard_mmap);
+            files[idx] = Some(shard_file);
         }
 
         let mut data_offsets = Vec::with_capacity(split_count as usize);
@@ -168,6 +176,10 @@ impl GgufFile {
                 .map(|m| m.expect("every shard index populated by the loop above"))
                 .collect(),
             data_offsets,
+            files: files
+                .into_iter()
+                .map(|f| f.expect("every shard index populated by the loop above"))
+                .collect(),
         })
     }
 
@@ -214,14 +226,40 @@ impl GgufFile {
         }
     }
 
-    fn open_shard(path: &Path) -> Result<(GgufData, memmap2::Mmap), GgufError> {
+    fn open_shard(path: &Path) -> Result<(GgufData, memmap2::Mmap, std::fs::File), GgufError> {
         let file = std::fs::File::open(path)?;
         let data = GgufReader::open(path)?.read()?;
         // SAFETY: memmap2::Mmap ensures safe memory access. The file handle is kept
         // alive for the lifetime of this struct. External modifications to the file
         // could cause undefined behavior, but this is documented in memmap2.
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
-        Ok((data, mmap))
+        Ok((data, mmap, file))
+    }
+
+    /// Read a tensor's bytes straight from the file into `buf` with one
+    /// positional read, bypassing the mmap.
+    ///
+    /// Copying out of the mmap is driven by 4 KiB page faults and the kernel's
+    /// readahead, and on the three-Spark GLM-5.2 run it delivered 400-750
+    /// MB/s per node from drives that do 6.7 GB/s on one stream. Expert
+    /// streaming is bound by exactly this copy, so it goes through the file.
+    /// Returns `None` if the range is out of bounds; the caller falls back to
+    /// the mmap on an I/O error so behaviour never regresses, only speed.
+    pub fn read_tensor_range(
+        &self,
+        shard: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<std::io::Result<()>> {
+        let file = self.files.get(shard)?;
+        let mmap_len = self.mmaps.get(shard)?.len();
+        let data_offset = *self.data_offsets.get(shard)?;
+        let start = data_offset.checked_add(offset)?;
+        let end = start.checked_add(buf.len() as u64)?;
+        if end > mmap_len as u64 {
+            return None;
+        }
+        crate::io::read_exact_at(file, buf, start)
     }
 
     pub fn tensor_data(&self, name: &str) -> Option<&[u8]> {
@@ -269,6 +307,7 @@ impl GgufFile {
             dtype: crate::tensor::DType::from(info.dtype),
             shape: info.dims.iter().map(|&d| d as usize).collect(),
             name: name.to_string(),
+            nvfp4: None,
         })
     }
 }

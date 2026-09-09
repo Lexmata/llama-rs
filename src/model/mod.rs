@@ -28,6 +28,7 @@ mod loader;
 pub mod lora;
 pub mod mamba;
 pub mod mamba2;
+pub(crate) mod mhc;
 pub mod mla;
 pub mod moe;
 pub mod paged;
@@ -43,8 +44,8 @@ pub use cache::{
 };
 pub use config::{
     ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, DsaConfig,
-    IndexerType, MlaConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc,
-    TopkMethod,
+    IndexerType, KdaConfig, MhcConfig, MlaConfig, ModelConfig, RopeConfig, RopeScalingType,
+    RopeType, ScoringFunc, TokenMixer, TopkMethod,
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use deepseek::{DSA_SELECTION_REUSE_COUNT, MTP_INDEXER_INVOCATION_COUNT};
@@ -65,7 +66,10 @@ pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 pub use llama::LlamaModel;
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
-pub use loader::{ModelLoader, ModelSource, build_llama_model, load_llama_model};
+pub use loader::{
+    HeadAndTail, LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model,
+    load_head_and_tail, load_layers_in, load_llama_model,
+};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};
 pub use mamba2::{Mamba2Config, Mamba2Layer, Mamba2State};
@@ -329,6 +333,21 @@ pub struct InferenceContext {
     /// MLA KV cache for DeepSeek-family models (K/V head dims differ, so the
     /// standard `KVCache` cannot hold them). `None` for non-MLA models.
     pub mla_cache: Option<deepseek::MlaKvCache>,
+    /// Identity of this sequence for state held elsewhere: distributed
+    /// shards keep one KV cache per id. Random and never 0, so two
+    /// coordinator processes reaching one shard do not collide, and the id
+    /// cannot be guessed by counting -- a shard has no other notion of who
+    /// owns a sequence.
+    pub sequence_id: u64,
+}
+
+fn next_sequence_id() -> u64 {
+    loop {
+        let id: u64 = rand::random();
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 fn build_kv_cache(config: &ModelConfig) -> KVCache {
@@ -358,6 +377,7 @@ impl InferenceContext {
             recurrent_state: None,
             tq_cache: None,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 
@@ -384,6 +404,7 @@ impl InferenceContext {
             recurrent_state: None,
             tq_cache,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 
@@ -402,6 +423,7 @@ impl InferenceContext {
             recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),
             tq_cache: None,
             mla_cache: None,
+            sequence_id: next_sequence_id(),
         }
     }
 
@@ -485,14 +507,58 @@ pub trait Model: Send + Sync {
         InferenceContext::new(self.config(), backend)
     }
 
+    /// Release whatever per-sequence state this model keeps OUTSIDE `ctx` for
+    /// `ctx.sequence_id`.
+    ///
+    /// A local model keeps everything in the context, so the default is a
+    /// no-op. `DistributedModel` overrides it: the shards hold one KV cache
+    /// per sequence id, capped at `max_sequences`, and a context that simply
+    /// goes away holds its slot until it is evicted -- so every caller that
+    /// knows a sequence is finished (an HTTP request that answered, or whose
+    /// client hung up) must say so. Callers should treat a failure as
+    /// advisory: the sequence is already unusable, and the shard's LRU will
+    /// reclaim the slot eventually.
+    fn release_sequence(&self, ctx: &InferenceContext) -> ModelResult<()> {
+        let _ = ctx;
+        Ok(())
+    }
+
     /// Get vocabulary size
     fn vocab_size(&self) -> usize {
         self.config().vocab_size
     }
 
-    /// Downcast hook for DeepSeek-specific capabilities (MTP speculative
-    /// decoding). Default None; only DeepSeekModel overrides.
+    /// Downcast hook for DeepSeek-specific capabilities. Default None; only
+    /// DeepSeekModel overrides.
     fn as_deepseek(&self) -> Option<&deepseek::DeepSeekModel> {
+        None
+    }
+
+    /// Generate with MTP speculative decoding, or `None` when this
+    /// model/backend pair cannot: no loaded MTP head, or (on the CPU path) no
+    /// MLA cache in `ctx`.
+    ///
+    /// A "run it" hook rather than a `&mut dyn SpeculativeBackend`
+    /// accessor because the two implementors reach their driver differently
+    /// and neither can hand out a bare reference: the CPU path builds a
+    /// `CpuMtpDriver` borrowing `ctx`'s cache plus per-run state that must not
+    /// outlive one generation, and the GPU path's engine sits behind a
+    /// `Mutex` whose guard cannot be outlived by a reference into it. Both
+    /// still run the SAME acceptance policy —
+    /// [`speculative::mtp_generate`] — so this hook chooses a backend, never
+    /// a rule.
+    ///
+    /// `None` is the "fall back to plain decode" signal, not an error: `--mtp`
+    /// on a model without a head must still generate.
+    fn mtp_generate(
+        &self,
+        prompt: &[u32],
+        ctx: &mut InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<ModelResult<(Vec<u32>, speculative::MtpStats)>> {
+        let _ = (prompt, ctx, max_tokens, eos_token, sampler);
         None
     }
 

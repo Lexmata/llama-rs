@@ -515,8 +515,8 @@ impl LlamaModel {
         if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
             let h = hiddens.last().unwrap().as_f32().unwrap();
             let n = h.len().min(8);
-            eprintln!("[DBG] tokens: {:?}", tokens);
-            eprintln!("[DBG] embed[0..{}]: {:?}", n, &h[..n]);
+            tracing::debug!("tokens: {:?}", tokens);
+            tracing::debug!("embed[0..{}]: {:?}", n, &h[..n]);
         }
 
         // Gemma scales token embeddings by sqrt(hidden_size)
@@ -726,9 +726,14 @@ impl LlamaModel {
                 if show {
                     let h = hiddens.last().unwrap().as_f32().unwrap();
                     let rms: f32 = (h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32).sqrt();
-                    eprintln!(
-                        "[DBG] layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
-                        layer_idx, rms, h[0], h[1], h[2], h[3]
+                    tracing::debug!(
+                        "layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
+                        layer_idx,
+                        rms,
+                        h[0],
+                        h[1],
+                        h[2],
+                        h[3]
                     );
                 }
             }

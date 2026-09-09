@@ -125,6 +125,13 @@ pub struct EngineConfig {
     #[serde(skip)]
     pub streaming: Option<crate::model::streaming::StreamingConfig>,
 
+    /// Path to a cluster TOML. When set, the model runs pipeline-parallel
+    /// across the shards it names instead of locally; `model_path` is the
+    /// checkpoint on THIS node, and with `local_load` every shard reads its
+    /// own copy at the same path. CLI-only (`run --distributed`).
+    #[serde(skip)]
+    pub distributed_cluster: Option<String>,
+
     /// Enable DSA (DeepSeek Sparse Attention) sparse selection for GLM-5.2
     /// models. `true` (the default) engages sparse top-k attention whenever
     /// the loaded model carries DSA indexer weights; `false` forces every
@@ -159,6 +166,7 @@ impl Default for EngineConfig {
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
             streaming: None,
+            distributed_cluster: None,
             dsa_enabled: true,
             dsa_top_k: None,
         }
@@ -363,6 +371,21 @@ impl ChatTemplate {
         }
     }
 
+    /// Render a completed assistant turn from history, closing it with the
+    /// template's end-of-turn marker so the next `format_continuation` does
+    /// not run straight into the assistant text.
+    pub fn format_assistant_turn(&self, content: &str) -> String {
+        match self {
+            // `format_continuation` opens with `<|user|>`, which is also the
+            // end-of-turn marker for this family.
+            ChatTemplate::UserAssistant => content.to_string(),
+            ChatTemplate::ChatML => format!("{content}<|im_end|>\n"),
+            ChatTemplate::Llama2 => format!(" {content}</s>"),
+            ChatTemplate::MoonshotChatML => format!("{content}<|im_end|>"),
+            ChatTemplate::None => content.to_string(),
+        }
+    }
+
     /// Patterns that indicate the model is trying to generate a new user turn
     /// (i.e., the response is complete).
     pub fn stop_patterns(&self) -> &[&str] {
@@ -395,6 +418,40 @@ pub struct Engine {
     add_bos: bool,
     engine_config: EngineConfig,
     expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+    /// The cluster TOML's `max_sequences`, when this engine drives a shard
+    /// cluster. Carried out of the [`ClusterConfig`](crate::distributed::ClusterConfig)
+    /// this load already parsed and validated, so a caller that has to bound
+    /// its concurrency by it (the HTTP server) never re-reads the file --
+    /// a second read can fail on its own, and failing open there would
+    /// silently drop the clamp that keeps shards from evicting a sequence
+    /// that is still generating.
+    cluster_max_sequences: Option<usize>,
+}
+
+/// A dismantled [`Engine`]: see [`Engine::into_parts`].
+pub struct EngineParts {
+    /// The loaded model, shareable across request workers.
+    pub model: Arc<dyn Model>,
+    /// The tokenizer built from the checkpoint.
+    pub tokenizer: Tokenizer,
+    /// The model's configuration, with any context-length override applied.
+    pub config: ModelConfig,
+    /// The backend the coordinator's own tensor work runs on.
+    pub backend: Arc<dyn Backend>,
+    /// The chat template detected from the checkpoint's metadata.
+    pub chat_template: ChatTemplate,
+    /// The streaming expert store, when this load enabled streaming.
+    pub expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+    /// The cluster's per-shard sequence cap, when this engine was loaded
+    /// across a shard cluster. `None` for a locally loaded model.
+    pub cluster_max_sequences: Option<usize>,
+}
+
+/// See `Engine::gguf_tail`.
+struct GgufTail {
+    chat_template: ChatTemplate,
+    add_bos: bool,
+    sampler_config: SamplerConfig,
 }
 
 /// Auto-pin hottest experts from the usage file, now that the store's
@@ -405,11 +462,11 @@ pub struct Engine {
 fn auto_pin_store(store: &Option<Arc<crate::model::streaming::ExpertStore>>) {
     if let Some(store) = store {
         let pinned = store.auto_pin().unwrap_or_else(|e| {
-            eprintln!("warning: streaming: auto_pin failed: {e}");
+            tracing::warn!("streaming: auto_pin failed: {e}");
             0
         });
         if pinned > 0 {
-            eprintln!("Streaming: auto-pinned {pinned} bytes from usage file");
+            tracing::info!("streaming: auto-pinned {pinned} bytes from usage file");
         }
     }
 }
@@ -461,6 +518,29 @@ fn validate_gpu_streaming(
              (ViewOnly mmap experts own no device buffer, so the VRAM budget \
              cannot evict them and would grow unbounded)"
                 .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse an architecture whose configuration llama-rs can read but whose
+/// forward path is not implemented yet.
+///
+/// `Architecture::uses_mla()` is true for GLM-5.3-Flash because its
+/// full-attention layers really are MLA — but only 11 of its 45 layers are
+/// full attention, and the other 34 carry KDA linear-attention tensors and
+/// nothing the DeepSeek builder knows how to load. Without this the
+/// `uses_mla()` arm below would hand the whole stack to
+/// `build_deepseek_model`, which would fail deep inside a tensor lookup
+/// with a missing-weight error naming a layer, rather than saying plainly
+/// that the architecture is not supported.
+///
+/// The reason text lives on [`Architecture`] because the shard server has
+/// to make the same refusal in its own process.
+fn reject_unimplemented_forward_path(arch: Architecture) -> Result<(), EngineError> {
+    if let Some(reason) = arch.unimplemented_forward_path_reason() {
+        return Err(EngineError::Model(
+            crate::model::ModelError::UnsupportedArchitecture(reason),
         ));
     }
     Ok(())
@@ -542,6 +622,19 @@ impl Engine {
         let path = std::path::Path::new(&config.model_path);
 
         // Detect format by extension or directory contents
+        // Only the GGUF constructor honours `distributed_cluster`. State that
+        // positively: an enumerated list of unsupported formats let `.onnx`
+        // through to a single-node load that silently ignored the cluster.
+        if config.distributed_cluster.is_some() {
+            let p = std::path::Path::new(&config.model_path);
+            let is_gguf = p.extension().and_then(|e| e.to_str()) == Some("gguf");
+            if !is_gguf {
+                return Err(EngineError::Other(format!(
+                    "--distributed requires a GGUF checkpoint (.gguf); got {}",
+                    p.display()
+                )));
+            }
+        }
         match path.extension().and_then(|e| e.to_str()) {
             #[cfg(feature = "onnx")]
             Some("onnx") => Self::load_onnx(config),
@@ -558,8 +651,191 @@ impl Engine {
         }
     }
 
+    /// Build an engine whose model runs across a cluster.
+    ///
+    /// The tokenizer and chat template come from the local GGUF exactly as in
+    /// the single-node path; only the model differs. With `local_load` the
+    /// coordinator's resident footprint is the embedding, final norm and
+    /// output projection -- the checkpoint never has to fit here. Without it
+    /// the legacy `setup` path streams every tensor from this node, which
+    /// works for dense models that fit and nothing else.
+    ///
+    /// Requires a multi-thread tokio runtime on the calling thread:
+    /// `DistributedModel::forward` bridges into async with `block_in_place`,
+    /// and so does cluster setup here.
+    #[cfg(feature = "distributed")]
+    fn load_distributed(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::{ClusterConfig, Coordinator};
+
+        let mut cluster = ClusterConfig::from_file(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        // The TOML's `model_path` is where the SHARDS find the checkpoint; the
+        // CLI argument is the coordinator's copy. They are usually the same
+        // path on every node, so an empty TOML value falls back to the
+        // argument -- but a TOML value is never overwritten, because it is
+        // the only place a different shard-side location can be named.
+        if cluster.model_path.is_empty() {
+            cluster.model_path = config.model_path.clone();
+        } else if cluster.model_path != config.model_path {
+            tracing::info!(
+                "shards will open {} while this node opens {}",
+                cluster.model_path,
+                config.model_path
+            );
+        }
+        // `use_gpu` in the TOML governs the SHARDS and is left alone: the
+        // coordinator's --gpu says nothing about what the worker nodes have.
+        if let Some(n) = config.max_context_len {
+            cluster.max_seq_len = n;
+        }
+        // The CLI's DSA and streaming flags reach the shards, or they are
+        // parsed, validated and silently dropped -- `--dsa off` exists to
+        // isolate DSA bugs and was a no-op here.
+        // CLI flags override the TOML only when the operator actually set
+        // them; the defaults (`--dsa on`, no top-k) must not clobber a TOML
+        // that says otherwise.
+        if !config.dsa_enabled {
+            cluster.dsa_enabled = false;
+        }
+        if let Some(k) = config.dsa_top_k {
+            cluster.dsa_top_k = k as u32;
+        }
+        if let Some(st) = &config.streaming
+            && st.enabled
+        {
+            cluster.streaming = true;
+            if let Some(b) = st.budget_bytes {
+                cluster.streaming_budget_bytes = b;
+            }
+            cluster.streaming_config = Some(st.clone());
+        }
+        if config.kv_cache_type != crate::model::KVCacheType::F32 {
+            return Err(EngineError::Other(
+                "--kv-cache-type is not supported with --distributed: the shards own the \
+                 KV caches and hold them in F32"
+                    .into(),
+            ));
+        }
+        if config.use_mtp {
+            tracing::warn!(
+                "--mtp is not available on the distributed path; decoding one token \
+                 at a time"
+            );
+        }
+
+        let handle = crate::distributed::multi_thread_runtime().ok_or_else(|| {
+            EngineError::Other("distributed inference requires a multi-thread tokio runtime".into())
+        })?;
+        let coordinator = Coordinator::new(cluster.clone());
+        let model = tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                if cluster.local_load {
+                    coordinator.setup_local().await
+                } else {
+                    coordinator.setup().await
+                }
+            })
+        })
+        .map_err(|e| EngineError::Other(format!("cluster setup failed: {e}")))?;
+
+        let model_config = model.config().clone();
+        tracing::info!(
+            "distributed model: {} layers across {} shards ({} load)",
+            model_config.num_layers,
+            cluster.shards.len(),
+            if cluster.local_load {
+                "local"
+            } else {
+                "streamed"
+            }
+        );
+
+        // The coordinator's own compute is the LM head matvec and the final
+        // norm; `--gpu` applies to it like anywhere else.
+        let backend: Arc<dyn Backend> = if config.use_gpu {
+            Self::coordinator_gpu_backend()
+        } else {
+            Arc::new(crate::backend::cpu::CpuBackend::new())
+        };
+        let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
+        Ok(Self {
+            gguf: Some(gguf),
+            model: Box::new(model),
+            tokenizer,
+            config: model_config,
+            backend,
+            sampler_config: tail.sampler_config,
+            chat_template: tail.chat_template,
+            add_bos: tail.add_bos,
+            engine_config: config,
+            expert_store: None,
+            cluster_max_sequences: Some(cluster.max_sequences),
+        })
+    }
+
+    /// A GPU backend for the coordinator when one is compiled in and usable,
+    /// else CPU with a note -- never silently.
+    #[cfg(feature = "distributed")]
+    fn coordinator_gpu_backend() -> Arc<dyn Backend> {
+        #[cfg(feature = "cuda")]
+        {
+            match crate::backend::cuda::CudaBackend::new() {
+                Ok(b) => return Arc::new(b),
+                Err(e) => tracing::warn!(
+                    "--gpu requested but CUDA unavailable on the coordinator ({e}); using CPU"
+                ),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        tracing::warn!("--gpu requested but this build has no GPU backend; coordinator uses CPU");
+        Arc::new(crate::backend::cpu::CpuBackend::new())
+    }
+
+    /// The parts of an engine that come from the GGUF and the request rather
+    /// than from the model: chat template, BOS policy, sampler settings.
+    /// Shared by every GGUF-backed constructor so they cannot drift.
+    fn gguf_tail(gguf: &GgufFile, tokenizer: &Tokenizer, config: &EngineConfig) -> GgufTail {
+        let chat_template = ChatTemplate::detect(gguf);
+        // If the GGUF explicitly says add_bos_token, use that. Otherwise only
+        // add BOS when the model actually defines a bos_token_id.
+        let add_bos = gguf
+            .data
+            .get_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(tokenizer.has_explicit_bos);
+        let sampler_config = SamplerConfig {
+            temperature: config.temperature,
+            top_k: config.top_k,
+            top_p: config.top_p,
+            repeat_penalty: config.repeat_penalty,
+            seed: config.seed,
+            ..Default::default()
+        };
+        GgufTail {
+            chat_template,
+            add_bos,
+            sampler_config,
+        }
+    }
+
+    #[cfg(not(feature = "distributed"))]
+    fn load_distributed(
+        _config: EngineConfig,
+        _gguf: GgufFile,
+        _tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        Err(EngineError::Other(format!(
+            "--distributed {cluster_path} requires a build with --features distributed"
+        )))
+    }
+
     /// Load from a GGUF model file (existing path).
-    fn load_gguf(config: EngineConfig) -> Result<Self, EngineError> {
+    fn load_gguf(mut config: EngineConfig) -> Result<Self, EngineError> {
         tracing::info!("Loading GGUF model from: {}", config.model_path);
 
         // Load GGUF file
@@ -580,19 +856,48 @@ impl Engine {
         };
         tracing::info!("Vocabulary size: {}", tokenizer.vocab_size);
 
+        // Before the distributed fork, not after: `load_distributed` never
+        // reaches the `ModelLoader` guard below, and each shard would
+        // instead discover the unsupported architecture as a missing tensor
+        // deep inside its own process, reported back across gRPC as an
+        // internal error naming a layer. The shard checks again on its own
+        // (a shard can be driven by any coordinator), but the coordinator
+        // holds the file here and can say plainly what is wrong.
+        if let Some(arch_str) = gguf.data.get_string("general.architecture") {
+            reject_unimplemented_forward_path(Architecture::from_gguf_str(arch_str))?;
+        }
+
+        if let Some(cluster_path) = config.distributed_cluster.clone() {
+            return Self::load_distributed(config, gguf, tokenizer, &cluster_path);
+        }
+
         // Load model weights
         tracing::info!("Loading model weights...");
         let mut loader = ModelLoader::load(&config.model_path)?;
         if let Some(streaming_cfg) = config.streaming.clone()
             && streaming_cfg.enabled
         {
-            tracing::info!(
-                "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
-                streaming_cfg.budget_bytes,
-                streaming_cfg.io_threads,
-                streaming_cfg.cache,
-            );
             loader.set_streaming(streaming_cfg);
+            // Read back rather than trusting the request. The SafeTensors
+            // loader turns streaming off for an FP8 checkpoint, whose
+            // block-scale companions `TensorSpec` cannot address. Logging
+            // beforehand announced streaming that never happened, and
+            // leaving `config.streaming` set made every later consumer act
+            // on a request the loader had already declined -- most visibly
+            // `reject_non_mla_gpu_streaming`, which refused a non-MLA FP8
+            // MoE under `--gpu --streaming` even though the eager path it
+            // had just fallen back to would have worked, and the VRAM
+            // budget, which sized a cache for a store that is now None.
+            let effective = loader.streaming_config().clone();
+            if effective.enabled {
+                tracing::info!(
+                    "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
+                    effective.budget_bytes,
+                    effective.io_threads,
+                    effective.cache,
+                );
+            }
+            config.streaming = Some(effective);
         }
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
@@ -605,6 +910,9 @@ impl Engine {
         );
 
         let arch = loader.architecture();
+        // Before any dispatch: an architecture we can configure but cannot
+        // run must be refused here, not discovered as a missing tensor.
+        reject_unimplemented_forward_path(arch)?;
 
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if arch.is_encoder_only() {
             tracing::info!("Detected encoder-only architecture: {:?}", arch);
@@ -644,27 +952,8 @@ impl Engine {
         auto_pin_store(&expert_store);
 
         // Detect chat template
-        let chat_template = ChatTemplate::detect(&gguf);
-        tracing::info!("Chat template: {:?}", chat_template);
-
-        // Check BOS token preference.
-        // If the GGUF explicitly says add_bos_token, use that. Otherwise only
-        // add BOS when the model actually defines a bos_token_id.
-        let add_bos = gguf
-            .data
-            .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(tokenizer.has_explicit_bos);
-
-        // Build sampler config
-        let sampler_config = SamplerConfig {
-            temperature: config.temperature,
-            top_k: config.top_k,
-            top_p: config.top_p,
-            repeat_penalty: config.repeat_penalty,
-            seed: config.seed,
-            ..Default::default()
-        };
-
+        let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
+        tracing::info!("Chat template: {:?}", tail.chat_template);
         tracing::info!("Engine ready");
 
         Ok(Self {
@@ -673,11 +962,12 @@ impl Engine {
             tokenizer,
             config: model_config,
             backend,
-            sampler_config,
-            chat_template,
-            add_bos,
+            sampler_config: tail.sampler_config,
+            chat_template: tail.chat_template,
+            add_bos: tail.add_bos,
             engine_config: config,
             expert_store,
+            cluster_max_sequences: None,
         })
     }
 
@@ -686,7 +976,7 @@ impl Engine {
     /// Expects a directory containing `config.json`, `tokenizer.json`, and one
     /// or more `.safetensors` weight files.  Also accepts a path pointing to a
     /// specific `.safetensors` file, in which case the parent directory is used.
-    fn load_safetensors(config: EngineConfig) -> Result<Self, EngineError> {
+    fn load_safetensors(mut config: EngineConfig) -> Result<Self, EngineError> {
         tracing::info!("Loading SafeTensors model from: {}", config.model_path);
 
         let path = std::path::Path::new(&config.model_path);
@@ -752,13 +1042,27 @@ impl Engine {
         if let Some(streaming_cfg) = config.streaming.clone()
             && streaming_cfg.enabled
         {
-            tracing::info!(
-                "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
-                streaming_cfg.budget_bytes,
-                streaming_cfg.io_threads,
-                streaming_cfg.cache,
-            );
-            loader.set_streaming(streaming_cfg);
+            loader.set_streaming(streaming_cfg)?;
+            // Read back rather than trusting the request. The SafeTensors
+            // loader turns streaming off for an FP8 checkpoint, whose
+            // block-scale companions `TensorSpec` cannot address. Logging
+            // beforehand announced streaming that never happened, and
+            // leaving `config.streaming` set made every later consumer act
+            // on a request the loader had already declined -- most visibly
+            // `reject_non_mla_gpu_streaming`, which refused a non-MLA FP8
+            // MoE under `--gpu --streaming` even though the eager path it
+            // had just fallen back to would have worked, and the VRAM
+            // budget, which sized a cache for a store that is now None.
+            let effective = loader.streaming_config().clone();
+            if effective.enabled {
+                tracing::info!(
+                    "Weight streaming enabled: budget={:?} io_threads={} cache={:?}",
+                    effective.budget_bytes,
+                    effective.io_threads,
+                    effective.cache,
+                );
+            }
+            config.streaming = Some(effective);
         }
 
         // Clamp context length if configured
@@ -796,6 +1100,7 @@ impl Engine {
         // wrapper), so the per-arm dispatch below does not duplicate that check.
         // GLM currently delegates to `build_deepseek_model`; its dedicated arm
         // is the seam where the DSA forward path diverges (milestone 6b).
+        reject_unimplemented_forward_path(architecture)?;
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) =
             if architecture == Architecture::GlmMoeDsa {
                 let ds_model = crate::model::glm::build_glm_model(&loader)?;
@@ -872,6 +1177,7 @@ impl Engine {
             add_bos,
             engine_config: config,
             expert_store,
+            cluster_max_sequences: None,
         })
     }
 
@@ -968,6 +1274,7 @@ impl Engine {
             add_bos,
             engine_config: config,
             expert_store: None,
+            cluster_max_sequences: None,
         })
     }
 
@@ -1017,9 +1324,9 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error: CUDA GPU inference init failed: {}", e);
-                        eprintln!(
-                            "The model was consumed during init. Please restart without --gpu."
+                        tracing::error!("CUDA GPU inference init failed: {}", e);
+                        tracing::error!(
+                            "the model was consumed during init; restart without --gpu"
                         );
                         std::process::exit(1);
                     }
@@ -1047,9 +1354,9 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error: Vulkan GPU inference init failed: {}", e);
-                        eprintln!(
-                            "The model was consumed during init. Please restart without --gpu."
+                        tracing::error!("Vulkan GPU inference init failed: {}", e);
+                        tracing::error!(
+                            "the model was consumed during init; restart without --gpu"
                         );
                         std::process::exit(1);
                     }
@@ -1077,9 +1384,9 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error: Metal GPU inference init failed: {}", e);
-                        eprintln!(
-                            "The model was consumed during init. Please restart without --gpu."
+                        tracing::error!("Metal GPU inference init failed: {}", e);
+                        tracing::error!(
+                            "the model was consumed during init; restart without --gpu"
                         );
                         std::process::exit(1);
                     }
@@ -1107,9 +1414,9 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error: DX12 GPU inference init failed: {}", e);
-                        eprintln!(
-                            "The model was consumed during init. Please restart without --gpu."
+                        tracing::error!("DX12 GPU inference init failed: {}", e);
+                        tracing::error!(
+                            "the model was consumed during init; restart without --gpu"
                         );
                         std::process::exit(1);
                     }
@@ -1142,9 +1449,9 @@ impl Engine {
                             );
                         }
                         Err(e) => {
-                            eprintln!("Error: Hailo inference init failed: {}", e);
-                            eprintln!(
-                                "The model was consumed during init. Please restart without --hailo."
+                            tracing::error!("Hailo inference init failed: {}", e);
+                            tracing::error!(
+                                "the model was consumed during init; restart without --hailo"
                             );
                             std::process::exit(1);
                         }
@@ -1275,6 +1582,32 @@ impl Engine {
         &self.backend
     }
 
+    /// Take the engine apart into the pieces a long-lived service needs to
+    /// hold behind its own locks.
+    ///
+    /// `Engine` owns its model as a `Box` and generates from `&self`, which is
+    /// everything a CLI run needs. An HTTP server instead needs the model as
+    /// an `Arc<dyn Model>` (cloned into every request's blocking worker) and
+    /// the tokenizer, template and config in `RwLock`s it can swap. Handing
+    /// those out rather than reimplementing loading is what lets
+    /// `llama-rs-server --distributed` reuse `Engine::load` -- and with it
+    /// every cluster validation and CLI-flag merge -- instead of carrying a
+    /// second copy of the setup path.
+    ///
+    /// The sampler config and BOS policy are deliberately not part of this:
+    /// a server takes those per request.
+    pub fn into_parts(self) -> EngineParts {
+        EngineParts {
+            model: Arc::from(self.model),
+            tokenizer: self.tokenizer,
+            config: self.config,
+            backend: self.backend,
+            chat_template: self.chat_template,
+            expert_store: self.expert_store,
+            cluster_max_sequences: self.cluster_max_sequences,
+        }
+    }
+
     /// VRAM expert-cache counters (spec §3) if this engine is running the
     /// CUDA DeepSeek fused streaming path (`GpuModelWrapper<DeepSeekGpuInference>`);
     /// `None` for every other model/backend combination. Delegates through
@@ -1304,6 +1637,54 @@ impl Engine {
         self.expert_store.as_ref()
     }
 
+    /// Report an MTP run's counters and decode its tokens, shared by every
+    /// backend so `--mtp --gpu` and `--mtp` on CPU cannot drift in what they
+    /// print or how they trim.
+    fn finish_mtp(
+        &self,
+        generated: &[u32],
+        stats: crate::model::speculative::MtpStats,
+        eos: u32,
+    ) -> Result<String, EngineError> {
+        // eprintln, not tracing: this is requested output, not a log
+        // record. The acceptance rate is the point of --mtp, so it must
+        // appear whatever RUST_LOG says.
+        //
+        // The timings ride on the same line because acceptance rate alone
+        // cannot answer whether MTP was a net win: a run at 90% acceptance
+        // still loses if the draft head cost more than the main-model pass
+        // it saved. Reported in milliseconds rather than `Duration`'s Debug
+        // form, which switches units between runs (`1.2ms` vs `450µs`) and
+        // so cannot be eyeballed or diffed across two runs.
+        eprintln!(
+            "MTP: drafted {} accepted {} ({:.0}% acceptance), \
+             draft {:.1}ms verify {:.1}ms",
+            stats.drafted,
+            stats.accepted,
+            100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
+            stats.draft_time.as_secs_f64() * 1000.0,
+            stats.verify_time.as_secs_f64() * 1000.0,
+        );
+        let end = generated
+            .iter()
+            .position(|&t| t == eos)
+            .unwrap_or(generated.len());
+        // Also honor stop patterns, same as the plain path — otherwise a
+        // model emitting a stop pattern under --mtp leaks chat scaffolding
+        // that the plain path would have trimmed, breaking the
+        // "token-identical to the plain path by design" property.
+        let decoded = self.tokenizer.decode(&generated[..end])?;
+        let mut trimmed = decoded.as_str();
+        for pattern in self.chat_template.stop_patterns() {
+            if let Some(idx) = trimmed.find(pattern) {
+                trimmed = &trimmed[..idx];
+                break;
+            }
+        }
+        // Match the plain path's trim (engine.rs returns output.trim()).
+        Ok(trimmed.trim().to_string())
+    }
+
     /// Generate text from a prompt.
     ///
     /// The prompt is automatically wrapped with the detected chat template
@@ -1324,8 +1705,10 @@ impl Engine {
 
     /// Model + backend selection for DeepSeek-family models. With `use_gpu`
     /// and the cuda feature, the model is consumed into the fused full-GPU
-    /// forward (resident activations, MLA kernels); MTP speculative decoding
-    /// is unavailable on the GPU path (the plain fused decode runs instead).
+    /// forward (resident activations, MLA kernels). MTP speculative decoding
+    /// runs on that path too, through `Model::mtp_generate` ->
+    /// `GpuInference::as_speculative` -> the shared
+    /// `speculative::mtp_generate` policy.
     fn select_deepseek_model(
         mut model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
@@ -1369,12 +1752,6 @@ impl Engine {
                 vram_budget,
             ) {
                 Ok(gpu) => {
-                    if engine_config.use_mtp {
-                        eprintln!(
-                            "note: --mtp is not available on the fused GPU path; \
-                             running plain GPU decoding"
-                        );
-                    }
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, model_config, architecture);
                     (
@@ -1383,15 +1760,15 @@ impl Engine {
                     )
                 }
                 Err(e) => {
-                    eprintln!("Error: DeepSeek GPU inference init failed: {}", e);
-                    eprintln!("The model was consumed during init. Please restart without --gpu.");
+                    tracing::error!("DeepSeek GPU inference init failed: {}", e);
+                    tracing::error!("the model was consumed during init; restart without --gpu");
                     std::process::exit(1);
                 }
             }
         }
         #[cfg(not(feature = "cuda"))]
         {
-            eprintln!("GPU requested but the cuda feature is not enabled; using CPU");
+            tracing::warn!("GPU requested but the cuda feature is not enabled; using CPU");
             let _ = config;
             let _ = expert_store;
             (
@@ -1428,80 +1805,39 @@ impl Engine {
         // setting where the identity is literally checkable.
         if self.engine_config.use_mtp {
             if self.sampler_config.temperature != 0.0 {
-                eprintln!(
-                    "note: --mtp requires greedy decoding (temperature 0); \
+                tracing::warn!(
+                    "--mtp requires greedy decoding (temperature 0); \
                      running plain decode"
                 );
-            } else if let Some(ds) = self.model.as_deepseek() {
-                if !ds.has_mtp() {
-                    eprintln!(
-                        "note: --mtp requested but the loaded model has no MTP \
-                         head; running plain decode"
-                    );
-                } else if let Some(cache) = ctx.mla_cache.as_mut() {
-                    let eos = self.tokenizer.special_tokens.eos_token_id;
-                    let (generated, stats) = ds
-                        .generate_mtp(
-                            &tokens,
-                            cache,
-                            ctx.backend.as_ref(),
-                            max_tokens,
-                            eos,
-                            &mut sampler,
-                        )
-                        .map_err(EngineError::Model)?;
-                    // eprintln (not tracing): the CLI installs no subscriber, and
-                    // the acceptance rate is the user-facing point of --mtp.
-                    //
-                    // The timings ride on the same line because acceptance rate alone
-                    // cannot answer whether MTP was a net win: a run at 90% acceptance
-                    // still loses if the draft head cost more than the main-model pass
-                    // it saved. Reported in milliseconds rather than `Duration`'s Debug
-                    // form, which switches units between runs (`1.2ms` vs `450µs`) and
-                    // so cannot be eyeballed or diffed across two runs.
-                    eprintln!(
-                        "MTP: drafted {} accepted {} ({:.0}% acceptance), \
-                         draft {:.1}ms verify {:.1}ms",
-                        stats.drafted,
-                        stats.accepted,
-                        100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
-                        stats.draft_time.as_secs_f64() * 1000.0,
-                        stats.verify_time.as_secs_f64() * 1000.0,
-                    );
-                    let end = generated
-                        .iter()
-                        .position(|&t| t == eos)
-                        .unwrap_or(generated.len());
-                    // Also honor stop patterns, same as the plain path below —
-                    // otherwise a model emitting a stop pattern under --mtp
-                    // leaks chat scaffolding that the plain path would have
-                    // trimmed, breaking the "token-identical to the plain
-                    // path by design" comment this block used to make untrue.
-                    let decoded = self.tokenizer.decode(&generated[..end])?;
-                    let mut trimmed = decoded.as_str();
-                    for pattern in self.chat_template.stop_patterns() {
-                        if let Some(idx) = trimmed.find(pattern) {
-                            trimmed = &trimmed[..idx];
-                            break;
-                        }
-                    }
-                    // Match the plain path's trim (engine.rs returns output.trim()).
-                    return Ok(trimmed.trim().to_string());
-                } else {
-                    eprintln!(
-                        "note: --mtp requires an MLA cache; \
-                         running plain decode"
-                    );
-                }
             } else {
-                eprintln!(
-                    "note: --mtp requires a DeepSeek/GLM-5.2 model; \
-                     running plain decode"
-                );
+                let eos = self.tokenizer.special_tokens.eos_token_id;
+                // One hook for both backends (`Model::mtp_generate`): the CPU
+                // DeepSeek model drives `CpuMtpDriver`, the fused CUDA path
+                // drives `DeepSeekGpuInference` through
+                // `GpuInference::as_speculative`, and BOTH run the single
+                // acceptance policy in `speculative::mtp_generate`. `None`
+                // means "this model/backend pair cannot draft" — no head, or
+                // no MLA cache on the CPU path — and is a fall-back, not an
+                // error.
+                match self
+                    .model
+                    .mtp_generate(&tokens, &mut ctx, max_tokens, eos, &mut sampler)
+                {
+                    Some(run) => {
+                        let (generated, stats) = run.map_err(EngineError::Model)?;
+                        return self.finish_mtp(&generated, stats, eos);
+                    }
+                    None => tracing::warn!(
+                        "--mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
+                         head (and, on the CPU path, an MLA cache); running plain decode"
+                    ),
+                }
             }
         }
 
         let mut output = String::new();
+        let stop_patterns = self.chat_template.stop_patterns();
+        let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
 
         for _ in 0..max_tokens {
             // Check if we hit EOS
@@ -1528,26 +1864,32 @@ impl Engine {
 
             // Decode token
             if let Ok(text) = self.tokenizer.decode(&[next_token]) {
-                // Check for stop patterns
-                let combined = format!("{}{}", output, text);
-                let stop = self
-                    .chat_template
-                    .stop_patterns()
-                    .iter()
-                    .any(|p| combined.contains(p));
-
-                if stop {
-                    // Add only the text before the stop pattern
-                    for pattern in self.chat_template.stop_patterns() {
-                        if let Some(idx) = combined.find(pattern) {
-                            output = combined[..idx].to_string();
-                            return Ok(output.trim().to_string());
-                        }
+                // Check for stop patterns. Prior iterations guarantee `output`
+                // holds no full pattern, so any new match must end in `text`:
+                // scanning the last `max_stop_len - 1` bytes of the old output
+                // plus the new text covers every possible match.
+                let prev_len = output.len();
+                output.push_str(&text);
+                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
+                // The byte-offset subtraction may land inside a multi-byte
+                // UTF-8 char; back up to a char boundary before slicing.
+                while !output.is_char_boundary(window_start) {
+                    window_start -= 1;
+                }
+                let window = &output[window_start..];
+                let mut stop_idx = None;
+                for pattern in stop_patterns {
+                    if let Some(idx) = window.find(pattern) {
+                        stop_idx = Some(window_start + idx);
+                        break;
                     }
-                    break;
                 }
 
-                output.push_str(&text);
+                if let Some(idx) = stop_idx {
+                    // Keep only the text before the stop pattern
+                    output.truncate(idx);
+                    return Ok(output.trim().to_string());
+                }
             }
 
             tokens.push(next_token);
@@ -1601,22 +1943,22 @@ impl<'a> GenerationStream<'a> {
 
         let formatted = engine.chat_template.wrap_prompt(prompt);
         if std::env::var("LLAMA_DEBUG").is_ok() {
-            eprintln!("[DEBUG] formatted prompt: {:?}", formatted);
-            eprintln!("[DEBUG] add_bos: {}", engine.add_bos);
+            tracing::debug!("formatted prompt: {:?}", formatted);
+            tracing::debug!("add_bos: {}", engine.add_bos);
         }
         let tokens = engine
             .tokenizer
             .encode(&formatted, engine.add_bos)
             .unwrap_or_default();
         if std::env::var("LLAMA_DEBUG").is_ok() {
-            eprintln!(
-                "[DEBUG] encoded {} tokens: {:?}",
+            tracing::debug!(
+                "encoded {} tokens: {:?}",
                 tokens.len(),
                 &tokens[..tokens.len().min(50)]
             );
             for (i, &tid) in tokens.iter().enumerate() {
                 if let Some(s) = engine.tokenizer.get_token(tid) {
-                    eprintln!("[DEBUG]   token[{}] = {} -> {:?}", i, tid, s);
+                    tracing::debug!("  token[{}] = {} -> {:?}", i, tid, s);
                 }
             }
         }
@@ -1672,21 +2014,22 @@ impl<'a> Iterator for GenerationStream<'a> {
             let mut indexed: Vec<(usize, f32)> = logit_data.iter().copied().enumerate().collect();
             indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             let step = self.tokens.len();
-            eprint!("[LOGIT] step={} top5:", step);
+            let mut top5 = String::new();
+            use std::fmt::Write as _;
             for (id, score) in indexed.iter().take(5) {
                 let tok_str = self
                     .engine
                     .tokenizer
                     .get_token(*id as u32)
                     .unwrap_or_default();
-                eprint!(" {}({:.2})={:?}", id, score, tok_str);
+                let _ = write!(top5, " {}({:.2})={:?}", id, score, tok_str);
             }
             let chosen_str = self
                 .engine
                 .tokenizer
                 .get_token(next_token)
                 .unwrap_or_default();
-            eprintln!(" → chosen={}({:?})", next_token, chosen_str);
+            tracing::debug!("step={step} top5:{top5} -> chosen={next_token}({chosen_str:?})");
         }
 
         // Check EOS
@@ -1710,22 +2053,33 @@ impl<'a> Iterator for GenerationStream<'a> {
                     return self.next();
                 }
 
-                // Check stop patterns
-                let combined = format!("{}{}", self.accumulated, text);
-                for pattern in self.engine.chat_template.stop_patterns() {
-                    if combined.contains(pattern) {
+                // Check stop patterns. Prior iterations guarantee `accumulated`
+                // holds no full pattern, so any new match must end in `text`:
+                // scanning the last `max_stop_len - 1` bytes of the old
+                // accumulated text plus the new text covers every match.
+                let stop_patterns = self.engine.chat_template.stop_patterns();
+                let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+                let prev_len = self.accumulated.len();
+                self.accumulated.push_str(&text);
+                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
+                // The byte-offset subtraction may land inside a multi-byte
+                // UTF-8 char; back up to a char boundary before slicing.
+                while !self.accumulated.is_char_boundary(window_start) {
+                    window_start -= 1;
+                }
+                let window = &self.accumulated[window_start..];
+                for pattern in stop_patterns {
+                    if let Some(win_idx) = window.find(pattern) {
+                        let idx = window_start + win_idx;
                         self.done = true;
-                        if let Some(idx) = combined.find(pattern)
-                            && idx > self.accumulated.len()
-                        {
-                            let before = &combined[self.accumulated.len()..idx];
+                        if idx > prev_len {
+                            let before = &self.accumulated[prev_len..idx];
                             return Some(Ok(before.to_string()));
                         }
                         return None;
                     }
                 }
 
-                self.accumulated.push_str(&text);
                 Some(Ok(text))
             }
             Err(e) => {
@@ -2126,23 +2480,34 @@ impl<'a> Iterator for ChatStream<'a> {
 
         match self.chat_engine.engine.tokenizer.decode(&[next_token]) {
             Ok(text) => {
-                // Check stop patterns in accumulated + new text
-                let combined = format!("{}{}", self.accumulated, text);
-                for pattern in self.chat_engine.engine.chat_template.stop_patterns() {
-                    if combined.contains(pattern) {
+                // Check stop patterns in accumulated + new text. Prior
+                // iterations guarantee `accumulated` holds no full pattern,
+                // so any new match must end in `text`: scanning the last
+                // `max_stop_len - 1` bytes of the old accumulated text plus
+                // the new text covers every match.
+                let stop_patterns = self.chat_engine.engine.chat_template.stop_patterns();
+                let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+                let prev_len = self.accumulated.len();
+                self.accumulated.push_str(&text);
+                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
+                // The byte-offset subtraction may land inside a multi-byte
+                // UTF-8 char; back up to a char boundary before slicing.
+                while !self.accumulated.is_char_boundary(window_start) {
+                    window_start -= 1;
+                }
+                let window = &self.accumulated[window_start..];
+                for pattern in stop_patterns {
+                    if let Some(win_idx) = window.find(pattern) {
+                        let idx = window_start + win_idx;
                         self.done = true;
-                        if let Some(idx) = combined.find(pattern) {
-                            let before = &combined[self.accumulated.len()..idx];
-                            self.chat_engine.conversation_tokens.push(next_token);
-                            if !before.is_empty() {
-                                return Some(Ok(before.to_string()));
-                            }
+                        let before = &self.accumulated[prev_len..idx];
+                        self.chat_engine.conversation_tokens.push(next_token);
+                        if !before.is_empty() {
+                            return Some(Ok(before.to_string()));
                         }
                         return None;
                     }
                 }
-
-                self.accumulated.push_str(&text);
                 self.chat_engine.conversation_tokens.push(next_token);
                 self.remaining -= 1;
                 Some(Ok(text))
@@ -2592,5 +2957,47 @@ mod phase5_guard_tests {
         assert!(validate_dsa_top_k(true, Some(2048)).is_ok());
         // Unset: the model's own `index_topk` metadata wins.
         assert!(validate_dsa_top_k(true, None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod unimplemented_forward_path_tests {
+    use super::reject_unimplemented_forward_path;
+    use crate::model::Architecture;
+
+    /// `Architecture::uses_mla()` is true for Glm5Next because its
+    /// full-attention layers really are MLA. Without an explicit refusal
+    /// the `uses_mla()` arm in both model-build paths would hand the whole
+    /// 45-layer stack to `build_deepseek_model`, which would fail deep in a
+    /// tensor lookup for one of the 34 KDA layers that carry no MLA weights
+    /// at all — if it failed at all.
+    #[test]
+    fn a_hybrid_linear_attention_architecture_is_refused_by_name() {
+        let err = reject_unimplemented_forward_path(Architecture::Glm5Next)
+            .expect_err("Glm5Next has no forward path yet and must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("glm5_next"),
+            "the refusal must name the architecture: {msg}"
+        );
+        assert!(
+            msg.contains("linear-attention"),
+            "the refusal must say why: {msg}"
+        );
+    }
+
+    #[test]
+    fn architectures_with_a_forward_path_are_not_refused() {
+        for arch in [
+            Architecture::GlmMoeDsa,
+            Architecture::DeepSeekV3,
+            Architecture::KimiK2,
+            Architecture::Llama,
+        ] {
+            assert!(
+                reject_unimplemented_forward_path(arch).is_ok(),
+                "{arch:?} has a forward path and must load"
+            );
+        }
     }
 }

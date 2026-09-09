@@ -279,10 +279,8 @@ async fn update_shard_failure(
         (new_status, should_notify)
     };
 
-    if should_notify {
-        if let Some(cb) = on_failure.as_ref() {
-            cb(name, new_status);
-        }
+    if should_notify && let Some(cb) = on_failure.as_ref() {
+        cb(name, new_status);
     }
 }
 
@@ -313,8 +311,8 @@ impl RecoveryManager {
             match endpoint.connect().await {
                 Ok(channel) => {
                     let client = ShardServiceClient::new(channel)
-                        .max_decoding_message_size(256 * 1024 * 1024)
-                        .max_encoding_message_size(256 * 1024 * 1024);
+                        .max_decoding_message_size(super::MAX_MESSAGE_BYTES)
+                        .max_encoding_message_size(super::MAX_MESSAGE_BYTES);
                     return Ok(client);
                 }
                 Err(e) => {

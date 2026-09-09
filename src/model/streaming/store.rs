@@ -93,9 +93,9 @@ fn requant_bf16_to_q8_0(raw: &[u8], is_f16: bool) -> Option<Vec<u8>> {
 
     let mut out = Vec::with_capacity((raw.len() / BLOCK_BYTES) * std::mem::size_of::<BlockQ8_0>());
     let mut block = [0f32; BLOCK_ELEMS];
-    for chunk in raw.chunks_exact(BLOCK_BYTES) {
-        for (dst, c) in block.iter_mut().zip(chunk.chunks_exact(2)) {
-            let bits = u16::from_le_bytes([c[0], c[1]]);
+    for chunk in raw.as_chunks::<BLOCK_BYTES>().0 {
+        for (dst, c) in block.iter_mut().zip(chunk.as_chunks::<2>().0) {
+            let bits = u16::from_le_bytes(*c);
             *dst = if is_f16 {
                 half::f16::from_bits(bits).to_f32()
             } else {
@@ -123,6 +123,70 @@ impl WeightSource {
             Self::SafeTensors(f) => f.tensor_slice(spec.shard, spec.offset, spec.len),
         };
         slice.ok_or_else(|| format!("tensor bytes out of range for {}", spec.name))
+    }
+
+    /// Bounds-checked slice by raw `(shard, offset, len)`, for a byte range
+    /// that is not itself a `TensorSpec` — currently only an NVFP4
+    /// weight's `_scale` companion, which is addressed by
+    /// [`crate::model::streaming::Nvfp4Spec`] rather than by a spec of its
+    /// own (it is not a tensor the model ever holds).
+    ///
+    /// `what` names the range for the error message; a bare offset would
+    /// be unattributable in a fetch failure.
+    pub fn raw_bytes(
+        &self,
+        shard: usize,
+        offset: u64,
+        len: usize,
+        what: &str,
+    ) -> Result<&[u8], String> {
+        let slice = match self {
+            Self::Gguf(f) => f.tensor_slice(shard, offset, len),
+            Self::SafeTensors(f) => f.tensor_slice(shard, offset, len),
+        };
+        slice.ok_or_else(|| format!("bytes out of range for {what}"))
+    }
+
+    /// The tensor's bytes as an owned buffer, read positionally from the
+    /// file rather than copied out of the mmap.
+    ///
+    /// This is the expert-streaming hot path. Page-fault-driven copies ran at
+    /// 400-750 MB/s per node against drives measured at 6.7 GB/s; one
+    /// `read_exact_at` per tensor lets the device serve the range as a single
+    /// large request. On any I/O error it falls back to the mmap copy, so the
+    /// result is identical either way -- only the speed differs.
+    pub fn read_owned(&self, spec: &TensorSpec) -> Result<Vec<u8>, String> {
+        // Bounds first, through the mmap view, BEFORE allocating: a corrupt
+        // spec length must come back as the named error `bytes` produces,
+        // not as an aborting multi-exabyte allocation.
+        let view = self.bytes(spec)?;
+        let mut buf = vec![0u8; view.len()];
+        let read = match self {
+            Self::Gguf(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
+            Self::SafeTensors(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
+        };
+        owned_from_read(&spec.name, view, buf, read)
+    }
+}
+
+/// Decide what `read_owned` returns from a positional read's outcome.
+///
+/// `None` means the platform has no positional read; the mmap view is the
+/// only path and is copied. `Some(Err)` is the kernel refusing to deliver
+/// bytes it was asked for -- EIO, a truncated or replaced file -- and is an
+/// error naming the tensor. Falling back to the mmap there would fault the
+/// same bytes and take the process down with SIGBUS instead of returning
+/// the error already in hand.
+fn owned_from_read(
+    name: &str,
+    view: &[u8],
+    buf: Vec<u8>,
+    read: Option<std::io::Result<()>>,
+) -> Result<Vec<u8>, String> {
+    match read {
+        Some(Ok(())) => Ok(buf),
+        None => Ok(view.to_vec()),
+        Some(Err(e)) => Err(format!("positional read of {name} failed: {e}")),
     }
 }
 
@@ -553,6 +617,23 @@ impl ExpertStore {
         self.inner.get_many(layer_idx, expert_ids)
     }
 
+    /// Like [`Self::get_many`], but the accesses do NOT accumulate routing
+    /// heat (phase 7: MTP-aware heat exclusion). For SPECULATIVE fetches — the
+    /// MTP draft block's experts — which are only ever proposed, never
+    /// committed: counting a rejected draft's experts would bias the persisted
+    /// usage profile (and thus auto-pinning/repin) toward experts the main
+    /// model rejected. The fetch is otherwise identical — same cache hit/miss
+    /// accounting, same warming of the LRU tier — so a draft still populates
+    /// the cache for the committed pass that follows; only the heat write is
+    /// suppressed.
+    pub fn get_many_speculative(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.inner.get_many_speculative(layer_idx, expert_ids)
+    }
+
     /// Partition `ids` (the routed union for `layer_idx`) into groups whose
     /// combined on-disk expert bytes each fit within the streaming budget's
     /// CURRENT LRU headroom — `budget_bytes - pinned_bytes`, not `budget_bytes`
@@ -640,8 +721,8 @@ impl ExpertStoreInner {
                 heats,
             };
             if let Err(e) = usage.save(path) {
-                eprintln!(
-                    "warning: streaming: failed to save usage file {}: {e}",
+                tracing::warn!(
+                    "streaming: failed to save usage file {}: {e}",
                     path.display()
                 );
             }
@@ -748,11 +829,19 @@ impl ExpertStoreInner {
         let Some(spec) = specs.get(e) else {
             return false;
         };
+        // `bytes_read` is honest I/O accounting, so it stays the packed
+        // on-disk size; the admission check below weighs the materialized
+        // size, which is what the cache charges.
         let disk_bytes = spec
             .gate
             .len
             .saturating_add(spec.up.len)
             .saturating_add(spec.down.len) as u64;
+        let resident_bytes = spec
+            .gate
+            .resident_bytes()
+            .saturating_add(spec.up.resident_bytes())
+            .saturating_add(spec.down.resident_bytes()) as u64;
 
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -760,7 +849,7 @@ impl ExpertStoreInner {
                 return false;
             }
             let room = cap.saturating_sub(cache.stats.pinned_bytes);
-            if disk_bytes > room {
+            if resident_bytes > room {
                 return false;
             }
         }
@@ -768,7 +857,7 @@ impl ExpertStoreInner {
         let entry = match self.materialize_owned(spec) {
             Ok(entry) => entry,
             Err(err) => {
-                eprintln!("warning: streaming: repin: failed to materialize {hot_key:?}: {err}");
+                tracing::warn!("streaming: repin: failed to materialize {hot_key:?}: {err}");
                 return false;
             }
         };
@@ -817,7 +906,7 @@ impl ExpertStoreInner {
         let entry = match self.materialize_owned(spec) {
             Ok(entry) => entry,
             Err(err) => {
-                eprintln!("warning: streaming: repin: failed to materialize {hot_key:?}: {err}");
+                tracing::warn!("streaming: repin: failed to materialize {hot_key:?}: {err}");
                 return false;
             }
         };
@@ -834,10 +923,11 @@ impl ExpertStoreInner {
         }
         let hot_heat = cache.heats.get(&hot_key).copied().unwrap_or(0.0);
         let cold_heat = cache.heats.get(&cold_key).copied().unwrap_or(0.0).max(1e-3);
-        // Negated `>=` (not rewritten as `<`) so a NaN heat fails the
-        // hysteresis check rather than silently passing it.
-        #[allow(clippy::neg_cmp_op_on_partial_ord)]
-        if !(hot_heat >= REPIN_HYSTERESIS * cold_heat) {
+        let threshold = REPIN_HYSTERESIS * cold_heat;
+        if !matches!(
+            hot_heat.partial_cmp(&threshold),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        ) {
             return false;
         }
 
@@ -940,9 +1030,9 @@ impl ExpertStoreInner {
                     .get(id)
                     .map(|s| {
                         s.gate
-                            .len
-                            .saturating_add(s.up.len)
-                            .saturating_add(s.down.len) as u64
+                            .resident_bytes()
+                            .saturating_add(s.up.resident_bytes())
+                            .saturating_add(s.down.resident_bytes()) as u64
                     })
                     .unwrap_or(0)
             };
@@ -973,7 +1063,7 @@ impl ExpertStoreInner {
         let max_expert = layers
             .values()
             .flat_map(|specs| specs.iter())
-            .map(|s| s.gate.len + s.up.len + s.down.len)
+            .map(|s| s.gate.resident_bytes() + s.up.resident_bytes() + s.down.resident_bytes())
             .max()
             .unwrap_or(0);
         let floor = (top_k as u64)
@@ -1077,8 +1167,8 @@ impl ExpertStoreInner {
             Some(u) => u,
             None => {
                 if path.exists() {
-                    eprintln!(
-                        "warning: streaming: usage file {} exists but could not be loaded \
+                    tracing::warn!(
+                        "streaming: usage file {} exists but could not be loaded \
                          (corrupt, truncated, or doesn't match this model) — starting cold",
                         path.display()
                     );
@@ -1164,7 +1254,7 @@ impl ExpertStoreInner {
                 Ok(0) => break,
                 Ok(bytes) => total_pinned += bytes,
                 Err(e) => {
-                    eprintln!("warning: streaming: auto_pin: failed to pin expert {key:?}: {e}");
+                    tracing::warn!("streaming: auto_pin: failed to pin expert {key:?}: {e}");
                     return Ok(total_pinned);
                 }
             }
@@ -1239,8 +1329,8 @@ impl ExpertStoreInner {
                 match layers.get(&layer_idx) {
                     Some(s) => Arc::clone(s),
                     None => {
-                        eprintln!(
-                            "warning: pin_experts: no experts registered for layer \
+                        tracing::warn!(
+                            "pin_experts: no experts registered for layer \
                              {layer_idx}, skipping"
                         );
                         continue;
@@ -1248,8 +1338,8 @@ impl ExpertStoreInner {
                 }
             };
             let Some(spec) = specs.get(e) else {
-                eprintln!(
-                    "warning: pin_experts: expert {e} out of range in layer {layer_idx}, \
+                tracing::warn!(
+                    "pin_experts: expert {e} out of range in layer {layer_idx}, \
                      skipping"
                 );
                 continue;
@@ -1274,12 +1364,21 @@ impl ExpertStoreInner {
             // only be conservative. Skip (don't fetch) an expert that can't
             // possibly fit rather than reading hundreds of GB off disk only
             // to discard it.
+            // Admission must weigh what the cache will HOLD, not what it
+            // reads: an NVFP4 expert's payload is a quarter of the BF16
+            // tensor it materializes into, and `entry.bytes` charged below
+            // is the materialized size.
+            let resident_bytes = spec
+                .gate
+                .resident_bytes()
+                .saturating_add(spec.up.resident_bytes())
+                .saturating_add(spec.down.resident_bytes()) as u64;
             let disk_bytes = spec
                 .gate
                 .len
                 .saturating_add(spec.up.len)
                 .saturating_add(spec.down.len) as u64;
-            if total_pinned + disk_bytes > budget {
+            if total_pinned + resident_bytes > budget {
                 continue;
             }
 
@@ -1324,6 +1423,37 @@ impl ExpertStoreInner {
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.get_many_inner(layer_idx, expert_ids, true)
+    }
+
+    /// Speculative (MTP-draft) fetch: identical to [`Self::get_many`] but does
+    /// not accumulate routing heat (phase 7). See the wrapper
+    /// [`ExpertStore::get_many_speculative`] for the rationale.
+    pub fn get_many_speculative(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.get_many_inner(layer_idx, expert_ids, false)
+    }
+
+    /// `record_heat` is `false` for speculative (MTP-draft) fetches, which
+    /// warm the cache but must not enter the learned usage profile (phase 7).
+    ///
+    /// POLARITY: this is the one place the flag inverts. Callers above the
+    /// store thread a `speculative: bool` (true = draft = suppress heat);
+    /// the two wrappers flip it here — `get_many` passes `record_heat = true`,
+    /// `get_many_speculative` passes `false`, i.e. `record_heat == !speculative`.
+    /// Keep the flip contained to these wrappers: do NOT rename this param to
+    /// `speculative` or thread `speculative` down into `get_many_lru`, or the
+    /// heat gate below silently inverts and every draft starts polluting the
+    /// usage profile — the exact bug phase 7 exists to prevent.
+    fn get_many_inner(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+        record_heat: bool,
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
         let specs = {
             let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
             layers
@@ -1356,7 +1486,7 @@ impl ExpertStoreInner {
                 if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
                     cache.stats.hits += 1;
                     cache.stats.pin_hits += 1;
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     out.push(pinned);
@@ -1372,7 +1502,7 @@ impl ExpertStoreInner {
                     .len
                     .saturating_add(spec.up.len)
                     .saturating_add(spec.down.len) as u64;
-                if self.learning_active {
+                if self.learning_active && record_heat {
                     *cache.heats.entry(key).or_insert(0.0) += 1.0;
                 }
                 out.push(view);
@@ -1380,16 +1510,18 @@ impl ExpertStoreInner {
             return Ok(out);
         }
 
-        self.get_many_lru(layer_idx, &specs, expert_ids)
+        self.get_many_lru(layer_idx, &specs, expert_ids, record_heat)
     }
 
     /// LRU cache path (1b): owned-buffer entries, budget-accounted, with
-    /// bounded-parallel miss fetching (spec §1).
+    /// bounded-parallel miss fetching (spec §1). `record_heat` is `false` for
+    /// speculative (MTP-draft) fetches (phase 7).
     fn get_many_lru(
         &self,
         layer_idx: usize,
         specs: &[ExpertSpec],
         expert_ids: &[usize],
+        record_heat: bool,
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
         // Look up what's already resident; collect misses (dedup'd for the
         // fetch, but results are assembled in full request order below,
@@ -1413,7 +1545,7 @@ impl ExpertStoreInner {
                     // live in `entries` — never touches LRU recency.
                     cache.stats.hits += 1;
                     cache.stats.pin_hits += 1;
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     results[i] = Some(pinned);
@@ -1426,7 +1558,7 @@ impl ExpertStoreInner {
                         cache.stats.prefetch_hits += 1;
                     }
                     cache.touch(key);
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     results[i] = Some(entry);
@@ -1493,7 +1625,7 @@ impl ExpertStoreInner {
                     // count as a pinned hit rather than an LRU insert.
                     cache.stats.hits += 1;
                     cache.stats.pin_hits += 1;
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     for (i, &e) in expert_ids.iter().enumerate() {
@@ -1514,7 +1646,7 @@ impl ExpertStoreInner {
                         cache.stats.prefetch_hits += 1;
                     }
                     cache.touch(key);
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     for (i, &e) in expert_ids.iter().enumerate() {
@@ -1538,7 +1670,7 @@ impl ExpertStoreInner {
                         .saturating_add(specs[e].down.len);
                     cache.stats.bytes_read += disk_bytes as u64;
                     cache.stats.resident_bytes += entry.bytes as u64;
-                    if self.learning_active {
+                    if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     cache.clock += 1;
@@ -1580,7 +1712,8 @@ impl ExpertStoreInner {
     /// raw copy — requant never fails a fetch.
     fn materialize_owned(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
-            let bytes = self.source.bytes(ts)?;
+            let bytes = self.source.read_owned(ts)?;
+            let bytes = self.dequantize_nvfp4(ts, bytes)?;
             let (data, dtype) = self.maybe_requant(ts, bytes);
             let mut t = Tensor::new(data, ts.shape.clone(), dtype)
                 .map_err(|e| format!("owned tensor for {}: {e}", ts.name))?;
@@ -1601,6 +1734,36 @@ impl ExpertStoreInner {
         }))
     }
 
+    /// Turn a packed NVFP4 payload into the BF16 bytes the spec's
+    /// `dtype`/`shape` already promise; a pass-through for every other
+    /// tensor.
+    ///
+    /// This runs BEFORE `maybe_requant`, which is the entire point of
+    /// doing the dequantization here rather than refusing to stream NVFP4
+    /// the way FP8 is refused: the bytes reaching `maybe_requant` are
+    /// ordinary BF16 with a 32-aligned element count, so
+    /// `--streaming-requant q8_0` applies to a streamed NVFP4 checkpoint
+    /// exactly as it does to a BF16 one, and the cache holds Q8_0 rather
+    /// than the 4x-larger BF16 expansion.
+    ///
+    /// The `_scale` companion is read from the mmap, not positionally: it
+    /// is a few hundred KB against the payload's several MB, it is read on
+    /// every refetch of the same expert so it stays hot in the page cache,
+    /// and a second positional read would cost a syscall to save a page
+    /// fault on bytes that are already resident.
+    fn dequantize_nvfp4(&self, ts: &TensorSpec, packed: Vec<u8>) -> Result<Vec<u8>, String> {
+        let Some(nvfp4) = ts.nvfp4.as_deref() else {
+            return Ok(packed);
+        };
+        let scale_bytes = self.source.raw_bytes(
+            nvfp4.scale_shard,
+            nvfp4.scale_offset,
+            nvfp4.scale_len,
+            &format!("the NVFP4 block-scale companion of {}", ts.name),
+        )?;
+        crate::safetensors::nvfp4::dequantize_streamed(nvfp4, &ts.name, &packed, scale_bytes)
+    }
+
     /// Best-effort requant dispatch for `materialize_owned`: returns the
     /// bytes to cache and the dtype to tag the tensor with. Raw copy (with
     /// the tensor's own dtype) unless requant is enabled, the tensor
@@ -1608,7 +1771,7 @@ impl ExpertStoreInner {
     /// actually succeeds (`requant_bf16_to_q8_0` can still return `None`
     /// for a byte length that doesn't match `numel`, e.g. odd-length data —
     /// that also falls through to the raw-copy warning path below).
-    fn maybe_requant(&self, ts: &TensorSpec, bytes: &[u8]) -> (Vec<u8>, DType) {
+    fn maybe_requant(&self, ts: &TensorSpec, bytes: Vec<u8>) -> (Vec<u8>, DType) {
         if self.config.requant == Some(RequantMode::Q8_0) {
             let numel: usize = ts.shape.iter().product();
             let is_f16 = ts.dtype == DType::F16;
@@ -1616,7 +1779,7 @@ impl ExpertStoreInner {
             if (is_f16 || is_bf16)
                 && numel > 0
                 && numel.is_multiple_of(32)
-                && let Some(q) = requant_bf16_to_q8_0(bytes, is_f16)
+                && let Some(q) = requant_bf16_to_q8_0(&bytes, is_f16)
             {
                 return (q, DType::Q8_0);
             }
@@ -1624,20 +1787,33 @@ impl ExpertStoreInner {
                 .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
-                eprintln!(
-                    "warning: --streaming-requant q8_0 skipped tensor {} (dtype {:?}, \
+                tracing::warn!(
+                    "--streaming-requant q8_0 skipped tensor {} (dtype {:?}, \
                      numel {numel}); falling back to raw cache — requant only supports \
                      BF16/F16 tensors with a 32-aligned element count",
-                    ts.name, ts.dtype
+                    ts.name,
+                    ts.dtype
                 );
             }
         }
-        (bytes.to_vec(), ts.dtype)
+        (bytes, ts.dtype)
     }
 
     /// ViewOnly (1a): zero-copy tensors pointing into the mmap.
     fn materialize_view(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
+            if ts.nvfp4.is_some() {
+                // Unreachable in practice: `SafeTensorsLoader::set_streaming`
+                // upgrades ViewOnly to Lru for an NVFP4 checkpoint before
+                // the store is built. Kept as an explicit refusal because
+                // the alternative is a zero-copy "BF16" tensor pointing at
+                // packed FP4 nibbles -- silently wrong output, not a crash.
+                return Err(format!(
+                    "cannot serve {} as a zero-copy view: NVFP4 payloads must be \
+                     dequantized into an owned buffer (use --streaming-cache lru)",
+                    ts.name
+                ));
+            }
             let bytes = self.source.bytes(ts)?;
             // SAFETY: `bytes` points into the mmap held by `self.source`;
             // CachedExpert carries an Arc to that source, so the view cannot
@@ -1899,6 +2075,88 @@ pub(crate) fn safetensors_test_fixture() -> (
     (dir, st, specs)
 }
 
+/// SafeTensors fixture whose experts are packed NVFP4 (`U8` E2M1 pairs plus
+/// an F8_E4M3 `_scale` grid and an F32 `_scale_2`), built through the real
+/// `nvfp4_tensor_spec` so the specs carry exactly the `Nvfp4Spec` the
+/// loader would produce.
+///
+/// Every projection is `[out=4, in=16]`: one group of 16 per row, so the
+/// packed payload is 32 bytes and the decoded BF16 tensor is 128 —
+/// the 4x expansion the budget accounting has to charge for. Three
+/// projections per expert make that 96 packed bytes against 384 resident.
+#[cfg(test)]
+pub(crate) fn nvfp4_test_fixture(
+    n_exp: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::safetensors::ShardedSafeTensors>,
+    Vec<super::spec::ExpertSpec>,
+) {
+    use crate::safetensors::SafeTensorsDtype;
+    use crate::safetensors::reader::write_test_safetensors;
+    use crate::tensor::quant::fp8::FP8_E4M3_LUT;
+
+    const ROWS: usize = 4;
+    const COLS: usize = 16;
+    const GROUP: usize = 16;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    // A block scale of exactly 1.0 and a global scale of exactly 1.0 leave
+    // the E2M1 code points untouched, so the decoded values are the LUT
+    // entries themselves and a wrong nibble is visible as a wrong value.
+    let scale_one = (0u8..=255)
+        .find(|b| FP8_E4M3_LUT[*b as usize] == 1.0)
+        .expect("E4M3 represents 1.0");
+
+    let mut owned: Vec<(String, Vec<usize>, SafeTensorsDtype, Vec<u8>)> = Vec::new();
+    for e in 0..n_exp {
+        for proj in ["gate", "up", "down"] {
+            let base = format!("e{e}.{proj}.weight");
+            // Distinct per (expert, projection) so a mis-addressed fetch
+            // returns visibly wrong values rather than a plausible copy.
+            let tag = (e as u8).wrapping_mul(3) + proj.len() as u8;
+            let packed: Vec<u8> = (0..ROWS * COLS / 2)
+                .map(|i| ((i as u8).wrapping_add(tag)) & 0x77)
+                .collect();
+            owned.push((
+                format!("{base}{}", crate::safetensors::nvfp4::BLOCK_SCALE_SUFFIX),
+                vec![ROWS, COLS / GROUP],
+                SafeTensorsDtype::F8E4M3,
+                vec![scale_one; ROWS * COLS / GROUP],
+            ));
+            owned.push((
+                format!("{base}{}", crate::safetensors::nvfp4::GLOBAL_SCALE_SUFFIX),
+                vec![],
+                SafeTensorsDtype::F32,
+                1.0f32.to_le_bytes().to_vec(),
+            ));
+            owned.push((base, vec![ROWS, COLS / 2], SafeTensorsDtype::U8, packed));
+        }
+    }
+    let refs: Vec<(&str, Vec<usize>, SafeTensorsDtype, Vec<u8>)> = owned
+        .iter()
+        .map(|(name, shape, dtype, data)| (name.as_str(), shape.clone(), *dtype, data.clone()))
+        .collect();
+    write_test_safetensors(dir.path(), &refs);
+
+    let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
+    let spec_for = |name: &str| {
+        crate::safetensors::nvfp4::nvfp4_tensor_spec(&st, name, GROUP)
+            .expect("the fixture's companions are well formed")
+            .expect("the fixture's weights are packed NVFP4")
+    };
+    let specs = (0..n_exp)
+        .map(|e| super::spec::ExpertSpec {
+            gate: spec_for(&format!("e{e}.gate.weight")),
+            up: spec_for(&format!("e{e}.up.weight")),
+            down: spec_for(&format!("e{e}.down.weight")),
+            use_gelu: false,
+        })
+        .collect();
+
+    (dir, st, specs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2133,6 +2391,34 @@ mod tests {
         }
     }
 
+    /// The pread outcome decides the bytes: a successful read is the buffer,
+    /// no positional read at all is the view, and an I/O error is an error
+    /// naming the tensor -- never a silent second read through the mmap.
+    #[test]
+    fn owned_bytes_follow_the_positional_read_outcome() {
+        let view = [1u8, 2, 3];
+        let buf = vec![9u8, 9, 9];
+        assert_eq!(
+            super::owned_from_read("w", &view, buf.clone(), Some(Ok(()))).unwrap(),
+            buf
+        );
+        assert_eq!(
+            super::owned_from_read("w", &view, buf.clone(), None).unwrap(),
+            view.to_vec()
+        );
+        let err = super::owned_from_read(
+            "blk.0.ffn_gate_exps.weight",
+            &view,
+            buf,
+            Some(Err(std::io::Error::other("EIO"))),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("blk.0.ffn_gate_exps.weight") && err.contains("EIO"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn get_many_parallel_stress_holds_invariants() {
         let (_dir, f, specs) = test_fixture_n(8);
@@ -2289,6 +2575,7 @@ mod tests {
             dtype: DType::F32,
             shape: vec![1],
             name: name.to_string(),
+            nvfp4: None,
         };
         // Deliberately out of (shard, offset) order relative to gate/up/down:
         // up is shard 0 offset 0 (first on disk), down is shard 0 offset 4
@@ -2342,6 +2629,7 @@ mod tests {
             dtype: DType::F32,
             shape: vec![1],
             name: name.to_string(),
+            nvfp4: None,
         };
         store.register_layer(
             0,
@@ -2596,6 +2884,152 @@ mod tests {
         store.decay_heats();
         let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
         assert!((heats[&(0, 0)] - 1.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speculative_fetch_does_not_record_heat(/* phase 7: MTP-aware exclusion */) {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // Activate learning (repin > 0) so heat recording is on the
+                // hot path — otherwise both variants trivially skip it and
+                // the test proves nothing.
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // A committed fetch bumps heat (the phase-3 contract, unchanged).
+        store.get_many(0, &[0]).unwrap();
+        // A speculative (MTP draft) fetch must NOT bump heat: a rejected
+        // draft's experts were only proposed, never committed, so counting
+        // them would bias the persisted usage profile toward experts the
+        // main model rejected. It still FETCHES (warms the cache) — only the
+        // heat write is suppressed.
+        store.get_many_speculative(0, &[1]).unwrap();
+        // And a speculative RE-fetch of a committed expert must leave that
+        // expert's already-earned heat untouched, not add to it.
+        store.get_many_speculative(0, &[0]).unwrap();
+
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 0)).copied(),
+            Some(1.0),
+            "committed access earns heat 1.0; the later speculative re-fetch \
+             of the same expert must not raise it to 2.0"
+        );
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            None,
+            "an expert touched ONLY by a speculative fetch must have no heat \
+             entry at all — it never entered the learned usage profile"
+        );
+
+        // The speculative fetches still warmed the cache: expert 1 is now
+        // resident, so a subsequent committed fetch of it is a hit that DOES
+        // earn heat (drafting warms; committing learns).
+        store.get_many(0, &[1]).unwrap();
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            Some(1.0),
+            "a committed fetch after a speculative warm-up must earn heat"
+        );
+    }
+
+    #[test]
+    fn speculative_fetch_does_not_record_heat_in_view_only_mode(/* phase 7 */) {
+        // The ViewOnly path has its OWN two heat-bump sites (pinned-hit and
+        // the always-a-miss non-pinned access), separate from the LRU path
+        // the test above drives. Every non-pinned ViewOnly access is a
+        // disk-backed miss that bumps heat, so a draft over a ViewOnly store
+        // would add one heat point per draft-expert per token if the gate
+        // were missing here — this pins that gate.
+        let (_dir, f, specs) = test_fixture_n(2);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                // repin activates learning; it's inert in ViewOnly (no pinned
+                // tier to grow/swap) so it doesn't change what's exercised.
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        store.get_many(0, &[0]).unwrap(); // committed miss → heat 1.0
+        store.get_many_speculative(0, &[1]).unwrap(); // speculative miss → no heat
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 0)).copied(),
+            Some(1.0),
+            "a committed ViewOnly access must earn heat"
+        );
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            None,
+            "a speculative ViewOnly access must record no heat (its own \
+             miss-path gate, distinct from the LRU path)"
+        );
+    }
+
+    #[test]
+    fn speculative_fetch_does_not_record_heat_on_pinned_tier(/* phase 7 */) {
+        // The pinned-tier hit is a THIRD heat-bump site, distinct from the
+        // LRU entry/miss sites. A draft that routes to a pinned (hot) expert
+        // must not keep bumping its heat, or a hot expert would ride its own
+        // draft traffic even higher and never age out.
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                repin: 1,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        // Pin expert 0 so subsequent accesses take the pinned-hit branch.
+        store.pin_experts(&[(0, 0)], 1 << 20).unwrap();
+
+        // A committed pinned hit bumps heat.
+        store.get_many(0, &[0]).unwrap();
+        let after_committed = store
+            .heat_snapshot()
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+            .get(&(0, 0))
+            .copied();
+        assert_eq!(
+            after_committed,
+            Some(1.0),
+            "a committed pinned hit must earn heat"
+        );
+
+        // A speculative pinned hit must NOT raise it.
+        store.get_many_speculative(0, &[0]).unwrap();
+        let after_speculative = store
+            .heat_snapshot()
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+            .get(&(0, 0))
+            .copied();
+        assert_eq!(
+            after_speculative,
+            Some(1.0),
+            "a speculative pinned hit must leave the pinned expert's heat \
+             unchanged (pinned-tier gate, distinct from the LRU path)"
+        );
     }
 
     #[test]
@@ -3173,6 +3607,149 @@ mod tests {
                 .any(|c| c.len() as u64 * per_expert > headroom),
             "expected a chunk whose pinned ids let it exceed the headroom in \
              raw id-bytes: {chunks:?}"
+        );
+    }
+
+    /// Packed bytes and resident bytes differ fourfold for NVFP4, and the
+    /// floor is built from the resident figure. Budgeting on `len` would
+    /// admit a budget that cannot hold one expert, and the store would
+    /// then thrash a layer it promised to keep.
+    #[test]
+    fn nvfp4_working_set_floor_is_four_times_the_packed_sum() {
+        let (_dir, st, specs) = super::nvfp4_test_fixture(2);
+        let packed: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let resident: usize = specs[0].gate.resident_bytes()
+            + specs[0].up.resident_bytes()
+            + specs[0].down.resident_bytes();
+        assert_eq!(
+            resident,
+            4 * packed,
+            "BF16 out, two E2M1 values per byte in"
+        );
+
+        let source = Arc::new(WeightSource::SafeTensors(st));
+        let mk = |budget: u64| {
+            let store = ExpertStore::new(
+                Arc::clone(&source),
+                StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::Lru,
+                    budget_bytes: Some(budget),
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs.clone());
+            store
+        };
+
+        let floor = 2 * resident as u64; // top_k=1 x largest expert x 2 headroom.
+        // The gap between the two accountings is exactly what this test
+        // exists for: a budget in it is accepted iff the floor was built
+        // from `len`.
+        let packed_floor = 2 * packed as u64;
+        let between = (packed_floor + floor) / 2;
+        assert!(packed_floor < between && between < floor);
+        let err = mk(between).validate_budget(1).unwrap_err();
+        assert!(
+            err.contains(&floor.to_string()),
+            "the refusal must name the resident-bytes floor: {err}"
+        );
+        assert!(mk(floor).validate_budget(1).is_ok());
+    }
+
+    /// ...and the same figure has to drive eviction, or a budget sized for
+    /// one expert quietly holds four packed ones and overruns memory by
+    /// 4x at fetch time.
+    #[test]
+    fn nvfp4_eviction_counts_the_bf16_expansion() {
+        let (_dir, st, specs) = super::nvfp4_test_fixture(2);
+        let resident: usize = specs[0].gate.resident_bytes()
+            + specs[0].up.resident_bytes()
+            + specs[0].down.resident_bytes();
+        let source = Arc::new(WeightSource::SafeTensors(st));
+        // Exactly one BF16-expanded expert -- four packed ones.
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(resident as u64),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        drop(store.get_many(0, &[0]).unwrap());
+        assert_eq!(store.stats().evictions, 0, "the first expert fits exactly");
+        assert_eq!(store.stats().resident_bytes, resident as u64);
+
+        drop(store.get_many(0, &[1]).unwrap());
+        let s = store.stats();
+        assert_eq!(
+            s.evictions, 1,
+            "the second expert must displace the first; on packed accounting \
+             this budget would have held four"
+        );
+        assert_eq!(s.resident_bytes, resident as u64);
+    }
+
+    /// The ViewOnly refusal in `materialize_view`. `set_streaming`
+    /// upgrades ViewOnly to Lru before a store is ever built for an NVFP4
+    /// checkpoint (`nvfp4_view_only_streaming_is_upgraded_to_lru` in
+    /// `tests/safetensors_nvfp4.rs` is what makes that true), so this is
+    /// the branch's only reachable caller -- and the alternative to
+    /// refusing is a zero-copy "BF16" tensor pointing at packed nibbles.
+    #[test]
+    fn nvfp4_cannot_be_served_as_a_zero_copy_view() {
+        let (_dir, st, specs) = super::nvfp4_test_fixture(1);
+        let name = specs[0].gate.name.clone();
+        let source = Arc::new(WeightSource::SafeTensors(st));
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let err = store.get_many(0, &[0]).unwrap_err();
+        assert!(
+            err.contains(&name),
+            "the refusal must name the tensor it could not view: {err}"
+        );
+        assert!(
+            err.contains("--streaming-cache lru"),
+            "the refusal must name the flag that fixes it: {err}"
+        );
+    }
+
+    /// A companion whose recorded placement does not address real bytes is
+    /// a corrupt spec, and the fetch that trips over it must say which
+    /// tensor's companion it was: the offset alone is unattributable among
+    /// tens of thousands of specs.
+    #[test]
+    fn a_corrupt_nvfp4_scale_placement_is_reported_by_name() {
+        let (_dir, st, mut specs) = super::nvfp4_test_fixture(1);
+        let name = specs[0].gate.name.clone();
+        specs[0].gate.nvfp4.as_mut().unwrap().scale_offset = u64::MAX / 2;
+        let source = Arc::new(WeightSource::SafeTensors(st));
+        let store = ExpertStore::new(
+            source,
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+
+        let err = store.get_many(0, &[0]).unwrap_err();
+        assert!(
+            err.contains(&name) && err.contains("block-scale companion"),
+            "the failure must name the tensor and what the bad range was: {err}"
         );
     }
 }

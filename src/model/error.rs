@@ -39,6 +39,21 @@ pub enum ModelError {
     #[error("Context length exceeded: {current} > {max}")]
     ContextLengthExceeded { current: usize, max: usize },
 
+    /// A distributed forward failed on the wire or on a shard. Distinct from
+    /// `ConfigError` so a server can tell a transient shard fault from a
+    /// misconfiguration.
+    #[error("Distributed inference failed: {0}")]
+    Distributed(String),
+
+    /// The shards no longer hold this sequence's KV state (evicted under
+    /// `max_sequences`, or never started there). The session must restart
+    /// from position 0; retrying the same token cannot succeed.
+    #[error(
+        "sequence {sequence_id} was evicted from the shards' KV caches; restart it from \
+         position 0 or raise max_sequences"
+    )]
+    SequenceEvicted { sequence_id: u64 },
+
     #[error("KV cache error: {0}")]
     KVCacheError(String),
 

@@ -6,11 +6,15 @@
 //!
 //! # Architecture
 //!
-//! - **Coordinator**: Loads the GGUF model, partitions layers across shards,
-//!   holds token embedding and output projection locally, orchestrates the
-//!   forward pass pipeline.
-//! - **Shard**: Receives assigned layers from the coordinator, runs forward
-//!   passes on its local backend (CPU/GPU), manages its own KV cache.
+//! - **Coordinator**: Partitions layers across shards, holds token embedding
+//!   and output projection locally, orchestrates the forward pass pipeline.
+//!   With `local_load` it plans from the GGUF header alone and never
+//!   materializes the model.
+//! - **Shard**: Either receives dense layers from the coordinator
+//!   (`LoadLayers`) or, with `local_load`, builds its assigned range from a
+//!   copy of the checkpoint on its own disk (`LoadLocal`) -- the only path
+//!   that carries MoE, MLA and DSA layers. Runs forward passes on its local
+//!   backend (CPU/GPU), manages its own KV cache.
 //!
 //! # Usage
 //!
@@ -57,6 +61,31 @@ pub use tensor_parallel_distributed::{
     DistributedTP, ParallelismMode, TPGroup, TPGroupMember, compute_tp_groups,
 };
 
+/// The wire protocol version both ends of `Configure` must agree on.
+///
+/// 1: one KV cache per shard, single-row DSA selection fields.
+/// 2: per-sequence KV caches (`sequence_id`), per-row `row_selections`
+///    only, the shard resets a sequence itself at position 0.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// gRPC message cap for every channel in the cluster. A prefill carries
+/// `[T, hidden]` f32 -- tens of MB for a long prompt on a 6144-wide model --
+/// and the wire-transfer load path carries whole layers; tonic's 4 MB
+/// default rejects both. One constant so client and server never disagree.
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// The current tokio runtime handle, only if it is the multi-thread flavor.
+///
+/// `Handle::try_current()` also succeeds inside a `current_thread` runtime,
+/// where `block_in_place` -- which the coordinator and `DistributedModel`
+/// use to bridge into async from sync `Model::forward` -- panics. Every
+/// bridge point checks THIS, so the predicate exists once.
+pub fn multi_thread_runtime() -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
 /// Errors that can occur during distributed inference.
 #[derive(thiserror::Error, Debug)]
 pub enum DistributedError {
@@ -65,6 +94,16 @@ pub enum DistributedError {
 
     #[error("gRPC status error: {0}")]
     Status(#[from] tonic::Status),
+
+    /// A shard has no KV state for the sequence a forward continued: it was
+    /// evicted to make room (`max_sequences`), or never started there. The
+    /// sequence has to restart from position 0; nothing else recovers it.
+    #[error("sequence {sequence_id} has no KV state on shard '{shard}': {message}")]
+    SequenceLost {
+        sequence_id: u64,
+        shard: String,
+        message: String,
+    },
 
     #[error("shard error: {0}")]
     Shard(String),

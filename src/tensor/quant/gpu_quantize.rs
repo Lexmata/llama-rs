@@ -1,9 +1,10 @@
-//! GPU-side quantization
+//! Quantization support for GPU upload paths
 //!
-//! Quantize F32 tensors directly on GPU without downloading to host.
-//! Supports Q8_0, Q4_K, and Q6_K on all GPU backends.
+//! Currently provides a CPU implementation ([`quantize_cpu_fallback`]) that
+//! quantizes F32 tensors to Q8_0, Q4_K, or Q6_K on the host. No backend
+//! performs on-device quantization yet.
 
-use crate::backend::{Backend, BackendError, BackendResult};
+use crate::backend::{BackendError, BackendResult};
 use crate::tensor::{DType, Tensor};
 
 /// Supported GPU quantization formats
@@ -22,15 +23,6 @@ impl GpuQuantFormat {
             Self::Q6K => DType::Q6K,
         }
     }
-}
-
-/// Trait for backends that support GPU-side quantization
-pub trait GpuQuantize: Backend {
-    /// Quantize an F32 tensor to the given format on the GPU
-    fn quantize_on_device(&self, input: &Tensor, format: GpuQuantFormat) -> BackendResult<Tensor>;
-
-    /// Check if this backend supports GPU quantization for a given format
-    fn supports_gpu_quantize(&self, format: GpuQuantFormat) -> bool;
 }
 
 /// CPU fallback implementation of GPU quantization

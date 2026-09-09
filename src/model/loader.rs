@@ -47,7 +47,16 @@ pub trait ModelSource {
     fn load_tensor(&self, name: &str) -> ModelResult<Tensor>;
 
     /// Try to load a tensor (None if not found).
-    fn try_load_tensor(&self, name: &str) -> Option<Tensor>;
+    /// Load `name` if the checkpoint has it.
+    ///
+    /// `Ok(None)` means the tensor is genuinely absent -- the question this
+    /// method exists to ask. `Err` means it is present but could not be
+    /// decoded (damaged block-scale companion, foreign FP8 scheme, shape
+    /// mismatch). Those must not collapse into `None`: callers read `None`
+    /// as "the checkpoint does not have this" and silently build a
+    /// different model, degrading a DSA indexer to dense attention or
+    /// reporting a missing tensor the checkpoint never lacked.
+    fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>>;
 
     /// Streaming configuration for this source. Defaults to a disabled
     /// static config; formats that don't support streaming never need to
@@ -126,6 +135,86 @@ impl ModelLoader {
         })
     }
 
+    /// Describe the model's layer partition WITHOUT materializing it.
+    ///
+    /// `build_model` reads every tensor. For a 744 GB checkpoint that means
+    /// the coordinator must hold the whole model before any shard receives a
+    /// byte, which is the single reason distributed inference cannot reach
+    /// the models expert streaming exists for.
+    ///
+    /// The GGUF is already mmapped and its tensor inventory -- name, shape,
+    /// dtype, offset -- lives in the header. Sizes therefore come from
+    /// metadata arithmetic and no tensor data is faulted in, the same move
+    /// `convert::hub` uses to plan a 756 GB conversion from SafeTensors
+    /// headers alone.
+    pub fn plan_only<P: AsRef<Path>>(path: P) -> ModelResult<ModelPlan> {
+        let loader = Self::load(path)?;
+        Ok(loader.plan())
+    }
+
+    /// The plan for an already-opened loader.
+    pub fn plan(&self) -> ModelPlan {
+        let mut layers: Vec<LayerPlan> = (0..self.config.num_layers)
+            .map(|index| LayerPlan {
+                index,
+                bytes: 0,
+                tensors: 0,
+            })
+            .collect();
+        let mut shared_bytes = 0u64;
+        let mut shared_tensors = 0usize;
+
+        for t in &self.gguf.data.tensors {
+            let bytes = t.data_size() as u64;
+            match layer_index_of(&t.name) {
+                // A `blk.N.` tensor whose N is past the declared layer count
+                // is counted as shared rather than dropped. Dropping it would
+                // understate the model and silently leave a weight unassigned
+                // -- the failure mode this plan exists to prevent.
+                Some(i) if i < layers.len() => {
+                    layers[i].bytes += bytes;
+                    layers[i].tensors += 1;
+                }
+                _ => {
+                    shared_bytes += bytes;
+                    shared_tensors += 1;
+                }
+            }
+        }
+
+        ModelPlan {
+            architecture: self.architecture,
+            config: self.config.clone(),
+            layers,
+            shared_bytes,
+            shared_tensors,
+        }
+    }
+
+    /// Build only the layers in `range`, as a pipeline shard does.
+    ///
+    /// Runs the same expert-budget validation `build_model` does, so a
+    /// streaming configuration the full build would refuse is refused here
+    /// too rather than being discovered on the first forward.
+    pub fn build_layers(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> ModelResult<Vec<TransformerLayer>> {
+        let layers = load_layers_in(self, range)?;
+        if let Some(store) = &self.expert_store {
+            store
+                .validate_budget(self.config.num_experts_per_token)
+                .map_err(ModelError::ConfigError)?;
+        }
+        Ok(layers)
+    }
+
+    /// Load the embedding, final norm and output projection -- the
+    /// coordinator's share of a pipeline-parallel model.
+    pub fn build_head_and_tail(&self) -> ModelResult<HeadAndTail> {
+        load_head_and_tail(self)
+    }
+
     /// Enable expert-weight streaming for this load. Must be called before
     /// `build_model`/`build_bert_model` — those consume `self` and the
     /// expert store is only wired into `load_moe_layer` at build time.
@@ -143,7 +232,14 @@ impl ModelLoader {
     }
 
     /// Parse model configuration from GGUF metadata
-    fn parse_config(gguf: &GgufFile, architecture: &Architecture) -> ModelResult<ModelConfig> {
+    /// `pub(crate)` so the GGUF metadata emitter in `crate::convert` can
+    /// round-trip against the real reader rather than a reimplementation of
+    /// it -- an emitter checked against a copy of the parser proves only
+    /// that the copy agrees with itself.
+    pub(crate) fn parse_config(
+        gguf: &GgufFile,
+        architecture: &Architecture,
+    ) -> ModelResult<ModelConfig> {
         // GLM-5.2's real GGUF (unsloth/GLM-5.2-GGUF) declares
         // `general.architecture = "glm-dsa"` and namespaces every key under
         // `glm-dsa.*` — that literal string, not `as_str()`'s HF-style
@@ -603,6 +699,8 @@ impl ModelLoader {
             mla,
             deepseek_moe,
             dsa: None,
+            kda: None,
+            mhc: None,
             num_nextn_predict_layers: nextn_predict_layers,
         };
 
@@ -960,12 +1058,12 @@ impl ModelLoader {
     pub fn build_bert_model(self) -> ModelResult<BertModel> {
         let token_embedding = self.load_tensor("token_embd.weight")?;
 
-        let position_embedding = self.try_load_tensor("position_embd.weight");
-        let token_type_embedding = self.try_load_tensor("token_types.weight");
+        let position_embedding = self.try_load_tensor("position_embd.weight")?;
+        let token_type_embedding = self.try_load_tensor("token_types.weight")?;
 
         // Embedding normalization
-        let embed_norm = if let Some(w) = self.try_load_tensor("token_embd_norm.weight") {
-            if let Some(b) = self.try_load_tensor("token_embd_norm.bias") {
+        let embed_norm = if let Some(w) = self.try_load_tensor("token_embd_norm.weight")? {
+            if let Some(b) = self.try_load_tensor("token_embd_norm.bias")? {
                 Some(NormLayer::Layer(LayerNorm::new(
                     w,
                     b,
@@ -983,13 +1081,17 @@ impl ModelLoader {
             let prefix = format!("blk.{}", i);
 
             // Attention normalization: try attn_output_norm (BERT) then attn_norm
-            let attn_norm_w = self
-                .try_load_tensor(&format!("{}.attn_output_norm.weight", prefix))
-                .or_else(|| self.try_load_tensor(&format!("{}.attn_norm.weight", prefix)))
+            let attn_norm_w =
+                match self.try_load_tensor(&format!("{}.attn_output_norm.weight", prefix))? {
+                    Some(t) => Some(t),
+                    None => self.try_load_tensor(&format!("{}.attn_norm.weight", prefix))?,
+                }
                 .ok_or_else(|| ModelError::MissingTensor(format!("{}.attn_norm.weight", prefix)))?;
-            let attn_norm_b = self
-                .try_load_tensor(&format!("{}.attn_output_norm.bias", prefix))
-                .or_else(|| self.try_load_tensor(&format!("{}.attn_norm.bias", prefix)));
+            let attn_norm_b =
+                match self.try_load_tensor(&format!("{}.attn_output_norm.bias", prefix))? {
+                    Some(t) => Some(t),
+                    None => self.try_load_tensor(&format!("{}.attn_norm.bias", prefix))?,
+                };
             let attn_norm = if let Some(b) = attn_norm_b {
                 NormLayer::Layer(LayerNorm::new(attn_norm_w, b, self.config.norm_eps)?)
             } else {
@@ -998,7 +1100,7 @@ impl ModelLoader {
 
             // Load Q, K, V (combined or separate)
             let (wq, wk, wv) =
-                if let Some(qkv) = self.try_load_tensor(&format!("{}.attn_qkv.weight", prefix)) {
+                if let Some(qkv) = self.try_load_tensor(&format!("{}.attn_qkv.weight", prefix))? {
                     // Split combined QKV for BERT
                     let num_heads = self.config.num_heads;
                     let head_dim = self.config.head_dim;
@@ -1024,7 +1126,7 @@ impl ModelLoader {
                     let k_start_off = q_size * hidden;
                     let v_start_off = (q_size + k_size) * hidden;
 
-                    let qkv_bias = self.try_load_tensor(&format!("{}.attn_qkv.bias", prefix));
+                    let qkv_bias = self.try_load_tensor(&format!("{}.attn_qkv.bias", prefix))?;
                     let (qb, kb, vb) = if let Some(ref b) = qkv_bias {
                         let bd = b.as_f32()?;
                         (
@@ -1063,9 +1165,9 @@ impl ModelLoader {
                         )?,
                     )
                 } else {
-                    let qb = self.try_load_tensor(&format!("{}.attn_q.bias", prefix));
-                    let kb = self.try_load_tensor(&format!("{}.attn_k.bias", prefix));
-                    let vb = self.try_load_tensor(&format!("{}.attn_v.bias", prefix));
+                    let qb = self.try_load_tensor(&format!("{}.attn_q.bias", prefix))?;
+                    let kb = self.try_load_tensor(&format!("{}.attn_k.bias", prefix))?;
+                    let vb = self.try_load_tensor(&format!("{}.attn_v.bias", prefix))?;
                     (
                         Linear::new(self.load_tensor(&format!("{}.attn_q.weight", prefix))?, qb)?,
                         Linear::new(self.load_tensor(&format!("{}.attn_k.weight", prefix))?, kb)?,
@@ -1073,32 +1175,36 @@ impl ModelLoader {
                     )
                 };
 
-            let wo_bias = self.try_load_tensor(&format!("{}.attn_output.bias", prefix));
+            let wo_bias = self.try_load_tensor(&format!("{}.attn_output.bias", prefix))?;
             let wo = Linear::new(
                 self.load_tensor(&format!("{}.attn_output.weight", prefix))?,
                 wo_bias,
             )?;
 
             // FFN normalization: try layer_output_norm (BERT) then ffn_norm
-            let ffn_norm_w = self
-                .try_load_tensor(&format!("{}.layer_output_norm.weight", prefix))
-                .or_else(|| self.try_load_tensor(&format!("{}.ffn_norm.weight", prefix)))
+            let ffn_norm_w =
+                match self.try_load_tensor(&format!("{}.layer_output_norm.weight", prefix))? {
+                    Some(t) => Some(t),
+                    None => self.try_load_tensor(&format!("{}.ffn_norm.weight", prefix))?,
+                }
                 .ok_or_else(|| ModelError::MissingTensor(format!("{}.ffn_norm.weight", prefix)))?;
-            let ffn_norm_b = self
-                .try_load_tensor(&format!("{}.layer_output_norm.bias", prefix))
-                .or_else(|| self.try_load_tensor(&format!("{}.ffn_norm.bias", prefix)));
+            let ffn_norm_b =
+                match self.try_load_tensor(&format!("{}.layer_output_norm.bias", prefix))? {
+                    Some(t) => Some(t),
+                    None => self.try_load_tensor(&format!("{}.ffn_norm.bias", prefix))?,
+                };
             let ffn_norm = if let Some(b) = ffn_norm_b {
                 NormLayer::Layer(LayerNorm::new(ffn_norm_w, b, self.config.norm_eps)?)
             } else {
                 NormLayer::RMS(RMSNorm::new(ffn_norm_w, self.config.norm_eps)?)
             };
 
-            let ffn_up_bias = self.try_load_tensor(&format!("{}.ffn_up.bias", prefix));
+            let ffn_up_bias = self.try_load_tensor(&format!("{}.ffn_up.bias", prefix))?;
             let ffn_up = Linear::new(
                 self.load_tensor(&format!("{}.ffn_up.weight", prefix))?,
                 ffn_up_bias,
             )?;
-            let ffn_down_bias = self.try_load_tensor(&format!("{}.ffn_down.bias", prefix));
+            let ffn_down_bias = self.try_load_tensor(&format!("{}.ffn_down.bias", prefix))?;
             let ffn_down = Linear::new(
                 self.load_tensor(&format!("{}.ffn_down.weight", prefix))?,
                 ffn_down_bias,
@@ -1220,8 +1326,10 @@ impl ModelSource for ModelLoader {
         self.gguf_load_tensor(name)
     }
 
-    fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
-        self.gguf_try_load_tensor(name)
+    fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+        // GGUF has no block-scale companions, so absence is the only way
+        // this can fail to produce a tensor.
+        Ok(self.gguf_try_load_tensor(name))
     }
 
     fn streaming_config(&self) -> &StreamingConfig {
@@ -1250,16 +1358,13 @@ impl ModelSource for ModelLoader {
 /// token embeddings, transformer layers, output normalization, output
 /// projection, and PLIE tensors from the given source.
 pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
-    // Load token embeddings
-    let token_embedding = source.load_tensor("token_embd.weight")?;
-
-    // Load transformer layers
     let config = source.config();
-    let mut layers = Vec::with_capacity(config.num_layers);
-    for i in 0..config.num_layers {
-        let layer = load_transformer_layer(source, i)?;
-        layers.push(layer);
-    }
+    let layers = load_layers_in(source, 0..config.num_layers)?;
+    let HeadAndTail {
+        token_embedding,
+        norm,
+        output,
+    } = load_head_and_tail(source)?;
 
     // Log recurrent layer summary
     let recurrent_count = layers.iter().filter(|l| l.is_recurrent()).count();
@@ -1271,28 +1376,10 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
         );
     }
 
-    // Load final normalization (LayerNorm if bias exists, else RMSNorm)
-    let norm_weight = apply_gemma_norm_weight_offset(source.load_tensor("output_norm.weight")?)?;
-    let norm = if let Some(bias) = source.try_load_tensor("output_norm.bias") {
-        NormLayer::Layer(LayerNorm::new(norm_weight, bias, config.norm_eps)?)
-    } else {
-        NormLayer::RMS(RMSNorm::new(norm_weight, config.norm_eps)?)
-    };
-
-    // Load output projection (may be tied to embeddings)
-    let output_bias = source.try_load_tensor("output.bias");
-    let output = if config.tie_word_embeddings || source.try_load_tensor("output.weight").is_none()
-    {
-        Linear::new(token_embedding.clone(), output_bias)?
-    } else {
-        let output_weight = source.load_tensor("output.weight")?;
-        Linear::new(output_weight, output_bias)?
-    };
-
     // Gemma 4 PLIE: load shared per-layer embedding tensors
-    let per_layer_token_embd = source.try_load_tensor("per_layer_token_embd.weight");
+    let per_layer_token_embd = source.try_load_tensor("per_layer_token_embd.weight")?;
     let per_layer_model_proj = source
-        .try_load_tensor("per_layer_model_proj.weight")
+        .try_load_tensor("per_layer_model_proj.weight")?
         .map(|w| {
             // This tensor is often BF16; dequantize to F32 at load time
             if w.dtype() != DType::F32 {
@@ -1312,7 +1399,7 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
         })
         .transpose()?;
     let per_layer_proj_norm = source
-        .try_load_tensor("per_layer_proj_norm.weight")
+        .try_load_tensor("per_layer_proj_norm.weight")?
         .map(|w| RMSNorm::new(w, config.norm_eps))
         .transpose()?;
 
@@ -1345,6 +1432,73 @@ pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
     )
 }
 
+/// The pieces of a model that are not layers: embedding, final norm, output.
+///
+/// These are what a pipeline coordinator keeps locally while the layers live
+/// on other nodes.
+pub struct HeadAndTail {
+    pub token_embedding: Tensor,
+    pub norm: NormLayer,
+    pub output: Linear,
+}
+
+/// Build the transformer layers in `range` and nothing else.
+///
+/// This is the whole of what a pipeline shard needs from a checkpoint, and
+/// it is the same function `build_llama_model` uses for the full range -- so
+/// a shard that loads layers 26..52 locally gets byte-identical layers to the
+/// ones a single-node load would have built, MoE experts and expert
+/// streaming included. There is deliberately no second code path.
+pub fn load_layers_in(
+    source: &dyn ModelSource,
+    range: std::ops::Range<usize>,
+) -> ModelResult<Vec<TransformerLayer>> {
+    let num_layers = source.config().num_layers;
+    if range.end > num_layers {
+        return Err(ModelError::ConfigError(format!(
+            "layer range {}..{} exceeds the model's {num_layers} layers",
+            range.start, range.end
+        )));
+    }
+    let mut layers = Vec::with_capacity(range.len());
+    for i in range {
+        layers.push(load_transformer_layer(source, i)?);
+    }
+    Ok(layers)
+}
+
+/// Load the token embedding, final norm and output projection.
+///
+/// Three tensors, whatever the model's size -- the coordinator's entire
+/// resident footprint for a pipeline-parallel run.
+pub fn load_head_and_tail(source: &dyn ModelSource) -> ModelResult<HeadAndTail> {
+    let config = source.config();
+    let token_embedding = source.load_tensor("token_embd.weight")?;
+
+    // Final normalization: LayerNorm if a bias exists, else RMSNorm.
+    let norm_weight = apply_gemma_norm_weight_offset(source.load_tensor("output_norm.weight")?)?;
+    let norm = if let Some(bias) = source.try_load_tensor("output_norm.bias")? {
+        NormLayer::Layer(LayerNorm::new(norm_weight, bias, config.norm_eps)?)
+    } else {
+        NormLayer::RMS(RMSNorm::new(norm_weight, config.norm_eps)?)
+    };
+
+    // Output projection, possibly tied to the embedding.
+    let output_bias = source.try_load_tensor("output.bias")?;
+    let output = if config.tie_word_embeddings || source.try_load_tensor("output.weight")?.is_none()
+    {
+        Linear::new(token_embedding.clone(), output_bias)?
+    } else {
+        Linear::new(source.load_tensor("output.weight")?, output_bias)?
+    };
+
+    Ok(HeadAndTail {
+        token_embedding,
+        norm,
+        output,
+    })
+}
+
 /// Load a single transformer layer from any [`ModelSource`].
 fn load_transformer_layer(
     source: &dyn ModelSource,
@@ -1356,14 +1510,16 @@ fn load_transformer_layer(
     let is_mamba = matches!(arch, Architecture::Mamba | Architecture::Mamba2);
 
     // Attention normalization (Mamba may use norm.weight or attn_norm.weight)
-    let attn_norm_weight = source
-        .try_load_tensor(&format!("{}.attn_norm.weight", prefix))
-        .or_else(|| source.try_load_tensor(&format!("{}.norm.weight", prefix)))
-        .ok_or_else(|| ModelError::MissingTensor(format!("{}.attn_norm.weight", prefix)))?;
+    let attn_norm_weight = match source.try_load_tensor(&format!("{}.attn_norm.weight", prefix))? {
+        Some(t) => Some(t),
+        None => source.try_load_tensor(&format!("{}.norm.weight", prefix))?,
+    }
+    .ok_or_else(|| ModelError::MissingTensor(format!("{}.attn_norm.weight", prefix)))?;
     let attn_norm_weight = apply_gemma_norm_weight_offset(attn_norm_weight)?;
-    let attn_norm_bias = source
-        .try_load_tensor(&format!("{}.attn_norm.bias", prefix))
-        .or_else(|| source.try_load_tensor(&format!("{}.norm.bias", prefix)));
+    let attn_norm_bias = match source.try_load_tensor(&format!("{}.attn_norm.bias", prefix))? {
+        Some(t) => Some(t),
+        None => source.try_load_tensor(&format!("{}.norm.bias", prefix))?,
+    };
     let attn_norm = if let Some(bias) = attn_norm_bias {
         NormLayer::Layer(LayerNorm::new(attn_norm_weight, bias, config.norm_eps)?)
     } else {
@@ -1385,10 +1541,10 @@ fn load_transformer_layer(
     // We disambiguate by checking whether a dedicated `ffn_norm` tensor is
     // present: if both exist we follow the Gemma convention; if only
     // `post_attention_norm` exists we remap it to `ffn_norm`.
-    let ffn_norm_weight = source.try_load_tensor(&format!("{}.ffn_norm.weight", prefix));
-    let ffn_norm_bias = source.try_load_tensor(&format!("{}.ffn_norm.bias", prefix));
-    let post_attn_w = source.try_load_tensor(&format!("{}.post_attention_norm.weight", prefix));
-    let post_attn_b = source.try_load_tensor(&format!("{}.post_attention_norm.bias", prefix));
+    let ffn_norm_weight = source.try_load_tensor(&format!("{}.ffn_norm.weight", prefix))?;
+    let ffn_norm_bias = source.try_load_tensor(&format!("{}.ffn_norm.bias", prefix))?;
+    let post_attn_w = source.try_load_tensor(&format!("{}.post_attention_norm.weight", prefix))?;
+    let post_attn_b = source.try_load_tensor(&format!("{}.post_attention_norm.bias", prefix))?;
 
     let (ffn_norm, post_attn_norm) = if let Some(w) = ffn_norm_weight {
         let w = apply_gemma_norm_weight_offset(w)?;
@@ -1447,7 +1603,7 @@ fn load_transformer_layer(
         }
     } else if is_mamba
         && source
-            .try_load_tensor(&format!("{}.ffn_up.weight", prefix))
+            .try_load_tensor(&format!("{}.ffn_up.weight", prefix))?
             .is_none()
     {
         FfnLayer::Identity
@@ -1487,11 +1643,11 @@ fn load_transformer_layer(
         } else {
             let w_up = Linear::new(
                 up_tensor,
-                source.try_load_tensor(&format!("{}.ffn_up.bias", prefix)),
+                source.try_load_tensor(&format!("{}.ffn_up.bias", prefix))?,
             )?;
             let w_down = Linear::new(
                 source.load_tensor(&format!("{}.ffn_down.weight", prefix))?,
-                source.try_load_tensor(&format!("{}.ffn_down.bias", prefix)),
+                source.try_load_tensor(&format!("{}.ffn_down.bias", prefix))?,
             )?;
             FfnLayer::NoGate(NoGateFeedForward::new(w_up, w_down, config.uses_gelu))
         }
@@ -1515,9 +1671,9 @@ fn load_transformer_layer(
 
     // Post-FFN normalization (Gemma2, Cohere2)
     let post_ffn_norm =
-        if let Some(w) = source.try_load_tensor(&format!("{}.post_ffw_norm.weight", prefix)) {
+        if let Some(w) = source.try_load_tensor(&format!("{}.post_ffw_norm.weight", prefix))? {
             let w = apply_gemma_norm_weight_offset(w)?;
-            let b = source.try_load_tensor(&format!("{}.post_ffw_norm.bias", prefix));
+            let b = source.try_load_tensor(&format!("{}.post_ffw_norm.bias", prefix))?;
             Some(if let Some(bias) = b {
                 NormLayer::Layer(LayerNorm::new(w, bias, config.norm_eps)?)
             } else {
@@ -1535,19 +1691,19 @@ fn load_transformer_layer(
 
     // Gemma 4 PLIE per-layer tensors
     let plie_inp_gate = source
-        .try_load_tensor(&format!("{}.inp_gate.weight", prefix))
+        .try_load_tensor(&format!("{}.inp_gate.weight", prefix))?
         .map(|w| Linear::new(w, None))
         .transpose()?;
     let plie_proj = source
-        .try_load_tensor(&format!("{}.proj.weight", prefix))
+        .try_load_tensor(&format!("{}.proj.weight", prefix))?
         .map(|w| Linear::new(w, None))
         .transpose()?;
     let plie_post_norm = source
-        .try_load_tensor(&format!("{}.post_norm.weight", prefix))
+        .try_load_tensor(&format!("{}.post_norm.weight", prefix))?
         .map(|w| RMSNorm::new(w, config.norm_eps))
         .transpose()?;
     let layer_output_scale = source
-        .try_load_tensor(&format!("{}.layer_output_scale.weight", prefix))
+        .try_load_tensor(&format!("{}.layer_output_scale.weight", prefix))?
         .and_then(|t| {
             if t.dtype() == crate::tensor::DType::F32 {
                 t.as_f32().ok().map(|d| d[0])
@@ -1585,11 +1741,12 @@ fn load_attention_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResu
     let prefix = format!("blk.{}", layer_idx);
     let config = source.config();
 
-    if let Some(wq_weight) = source.try_load_tensor(&format!("{}.attn_q.weight", prefix)) {
+    if let Some(wq_weight) = source.try_load_tensor(&format!("{}.attn_q.weight", prefix))? {
         // Separate Q/K/V projections - standard LLaMA-like
         let attn = load_full_attention(source, layer_idx, wq_weight)?;
         Ok(AttentionLayer::FullAttention(attn))
-    } else if let Some(qkv_weight) = source.try_load_tensor(&format!("{}.attn_qkv.weight", prefix))
+    } else if let Some(qkv_weight) =
+        source.try_load_tensor(&format!("{}.attn_qkv.weight", prefix))?
     {
         if config.has_ssm() {
             // DeltaNet recurrent layer (Qwen3Next hybrid)
@@ -1602,7 +1759,7 @@ fn load_attention_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResu
         }
     } else if config.has_ssm()
         && source
-            .try_load_tensor(&format!("{}.ssm_in.weight", prefix))
+            .try_load_tensor(&format!("{}.ssm_in.weight", prefix))?
             .is_some()
     {
         // Pure Mamba/Mamba2 SSM layer (no attention tensors at all)
@@ -1650,13 +1807,13 @@ fn load_full_attention(
             (config.num_kv_heads, config.head_dim, kl, vl, rope_dims)
         };
 
-    let wq_bias = source.try_load_tensor(&format!("{}.attn_q.bias", prefix));
+    let wq_bias = source.try_load_tensor(&format!("{}.attn_q.bias", prefix))?;
     let actual_q_out = wq_weight.shape()[1];
     let has_attention_gate = actual_q_out == config.num_heads * (kl + vl);
 
     let wq = Linear::new(wq_weight, wq_bias)?;
 
-    let wk_bias = source.try_load_tensor(&format!("{}.attn_k.bias", prefix));
+    let wk_bias = source.try_load_tensor(&format!("{}.attn_k.bias", prefix))?;
     let wk = Linear::new(
         source.load_tensor(&format!("{}.attn_k.weight", prefix))?,
         wk_bias,
@@ -1666,13 +1823,13 @@ fn load_full_attention(
     // alias it to the key projection. The forward pass applies k-norm and RoPE only
     // to the K buffer and `normalize_v` only to the V buffer, so reusing `attn_k`
     // here reproduces `value = v_norm(k_proj(x))` with no k-norm or RoPE on V.
-    let wv_bias = source.try_load_tensor(&format!("{}.attn_v.bias", prefix));
-    let wv_weight = match source.try_load_tensor(&format!("{}.attn_v.weight", prefix)) {
+    let wv_bias = source.try_load_tensor(&format!("{}.attn_v.bias", prefix))?;
+    let wv_weight = match source.try_load_tensor(&format!("{}.attn_v.weight", prefix))? {
         Some(w) => w,
         None => source.load_tensor(&format!("{}.attn_k.weight", prefix))?,
     };
     let wv = Linear::new(wv_weight, wv_bias)?;
-    let wo_bias = source.try_load_tensor(&format!("{}.attn_output.bias", prefix));
+    let wo_bias = source.try_load_tensor(&format!("{}.attn_output.bias", prefix))?;
     let wo = Linear::new(
         source.load_tensor(&format!("{}.attn_output.weight", prefix))?,
         wo_bias,
@@ -1695,8 +1852,8 @@ fn load_full_attention(
 
     if arch.uses_qk_norm()
         && let (Some(q_norm_w), Some(k_norm_w)) = (
-            source.try_load_tensor(&format!("{}.attn_q_norm.weight", prefix)),
-            source.try_load_tensor(&format!("{}.attn_k_norm.weight", prefix)),
+            source.try_load_tensor(&format!("{}.attn_q_norm.weight", prefix))?,
+            source.try_load_tensor(&format!("{}.attn_k_norm.weight", prefix))?,
         )
     {
         let q_norm = RMSNorm::new(q_norm_w, config.norm_eps)?;
@@ -1771,7 +1928,7 @@ fn load_combined_qkv_attention(
     let v_size = num_kv_heads * head_dim;
 
     // QKV bias
-    let qkv_bias = source.try_load_tensor(&format!("{}.attn_qkv.bias", prefix));
+    let qkv_bias = source.try_load_tensor(&format!("{}.attn_qkv.bias", prefix))?;
 
     if qkv_weight.dtype() == DType::F32 {
         let qkv_f32 = qkv_weight.as_f32()?;
@@ -1811,7 +1968,7 @@ fn load_combined_qkv_attention(
         let wk = Linear::new(k_tensor, k_bias)?;
         let wv = Linear::new(v_tensor, v_bias)?;
 
-        let wo_bias = source.try_load_tensor(&format!("{}.attn_output.bias", prefix));
+        let wo_bias = source.try_load_tensor(&format!("{}.attn_output.bias", prefix))?;
         let wo = Linear::new(
             source.load_tensor(&format!("{}.attn_output.weight", prefix))?,
             wo_bias,
@@ -1874,7 +2031,7 @@ fn load_combined_qkv_attention(
         let wk = Linear::new(k_tensor, k_bias)?;
         let wv = Linear::new(v_tensor, v_bias)?;
 
-        let wo_bias = source.try_load_tensor(&format!("{}.attn_output.bias", prefix));
+        let wo_bias = source.try_load_tensor(&format!("{}.attn_output.bias", prefix))?;
         let wo = Linear::new(
             source.load_tensor(&format!("{}.attn_output.weight", prefix))?,
             wo_bias,
@@ -1935,7 +2092,7 @@ fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResul
     )?;
 
     let ssm_ba =
-        if let Some(ba_weight) = source.try_load_tensor(&format!("{}.ssm_ba.weight", prefix)) {
+        if let Some(ba_weight) = source.try_load_tensor(&format!("{}.ssm_ba.weight", prefix))? {
             BetaAlphaProjection::Combined(Linear::new(ba_weight, None)?)
         } else {
             let beta_w = source.load_tensor(&format!("{}.ssm_beta.weight", prefix))?;
@@ -2006,7 +2163,7 @@ fn load_mamba_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<M
     )?;
 
     let ssm_conv1d_weight = source.load_tensor(&format!("{}.ssm_conv1d.weight", prefix))?;
-    let ssm_conv1d_bias = source.try_load_tensor(&format!("{}.ssm_conv1d.bias", prefix));
+    let ssm_conv1d_bias = source.try_load_tensor(&format!("{}.ssm_conv1d.bias", prefix))?;
 
     let ssm_x = Linear::new(
         source.load_tensor(&format!("{}.ssm_x.weight", prefix))?,
@@ -2020,9 +2177,9 @@ fn load_mamba_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<M
 
     let ssm_dt_bias = source.load_tensor(&format!("{}.ssm_dt.bias", prefix))?;
     let ssm_a = source.load_tensor(&format!("{}.ssm_a", prefix))?;
-    let ssm_d = source.try_load_tensor(&format!("{}.ssm_d", prefix));
+    let ssm_d = source.try_load_tensor(&format!("{}.ssm_d", prefix))?;
 
-    let ssm_norm = match source.try_load_tensor(&format!("{}.ssm_norm.weight", prefix)) {
+    let ssm_norm = match source.try_load_tensor(&format!("{}.ssm_norm.weight", prefix))? {
         Some(w) => Some(RMSNorm::new(w, cfg.norm_eps)?),
         None => None,
     };
@@ -2132,7 +2289,7 @@ fn load_mamba2_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<
         &ssm_conv1d_weight,
         mamba2_config.conv_kernel * conv_ch,
     )?;
-    let ssm_conv1d_bias = source.try_load_tensor(&format!("{}.ssm_conv1d.bias", prefix));
+    let ssm_conv1d_bias = source.try_load_tensor(&format!("{}.ssm_conv1d.bias", prefix))?;
 
     let ssm_dt_bias = source.load_tensor(&format!("{}.ssm_dt.bias", prefix))?;
     check_numel("ssm_dt.bias", &ssm_dt_bias, n_heads)?;
@@ -2140,7 +2297,7 @@ fn load_mamba2_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<
     let ssm_a = source.load_tensor(&format!("{}.ssm_a", prefix))?;
     check_numel("ssm_a", &ssm_a, n_heads)?;
 
-    let ssm_d = source.try_load_tensor(&format!("{}.ssm_d", prefix));
+    let ssm_d = source.try_load_tensor(&format!("{}.ssm_d", prefix))?;
     if let Some(ref d) = ssm_d {
         check_numel("ssm_d", d, n_heads)?;
     }
@@ -2290,9 +2447,9 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     // Load shared experts if present (Qwen3Next)
     let mut shared_experts = Vec::new();
     if let (Some(mut gate_shexp), Some(mut up_shexp), Some(mut down_shexp)) = (
-        source.try_load_tensor(&format!("{}.ffn_gate_shexp.weight", prefix)),
-        source.try_load_tensor(&format!("{}.ffn_up_shexp.weight", prefix)),
-        source.try_load_tensor(&format!("{}.ffn_down_shexp.weight", prefix)),
+        source.try_load_tensor(&format!("{}.ffn_gate_shexp.weight", prefix))?,
+        source.try_load_tensor(&format!("{}.ffn_up_shexp.weight", prefix))?,
+        source.try_load_tensor(&format!("{}.ffn_down_shexp.weight", prefix))?,
     ) {
         gate_shexp.set_name(format!("blk.{}.ffn_gate_shexp.0.weight", layer_idx));
         up_shexp.set_name(format!("blk.{}.ffn_up_shexp.0.weight", layer_idx));
@@ -2308,7 +2465,7 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     // Load shared expert gate weight if present (Qwen3Next).
     // This tensor may be BF16/F16 — convert to F32 for inference.
     let shared_expert_gate = source
-        .try_load_tensor(&format!("{}.ffn_gate_inp_shexp.weight", prefix))
+        .try_load_tensor(&format!("{}.ffn_gate_inp_shexp.weight", prefix))?
         .map(shared_expert_gate_to_f32);
     if shared_expert_gate.is_some() {
         tracing::debug!("Layer {}: loaded shared expert gate", layer_idx);
@@ -2415,9 +2572,9 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
 
     let mut shared_experts = Vec::new();
     if let (Some(mut gate_shexp), Some(mut up_shexp), Some(mut down_shexp)) = (
-        source.try_load_tensor(&format!("{}.ffn_gate_shexp.weight", prefix)),
-        source.try_load_tensor(&format!("{}.ffn_up_shexp.weight", prefix)),
-        source.try_load_tensor(&format!("{}.ffn_down_shexp.weight", prefix)),
+        source.try_load_tensor(&format!("{}.ffn_gate_shexp.weight", prefix))?,
+        source.try_load_tensor(&format!("{}.ffn_up_shexp.weight", prefix))?,
+        source.try_load_tensor(&format!("{}.ffn_down_shexp.weight", prefix))?,
     ) {
         gate_shexp.set_name(format!("blk.{}.ffn_gate_shexp.0.weight", layer_idx));
         up_shexp.set_name(format!("blk.{}.ffn_up_shexp.0.weight", layer_idx));
@@ -2434,7 +2591,7 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
     // Hunyuan-v1-MoE (Greedy). Try-load unconditionally — DeepSeekMoeLayer::new
     // itself validates that NoauxTc requires this tensor, so no architecture
     // check is needed here.
-    let expert_routing_bias = source.try_load_tensor(&format!("{}.ffn_expert_bias", prefix));
+    let expert_routing_bias = source.try_load_tensor(&format!("{}.ffn_expert_bias", prefix))?;
 
     let moe = DeepSeekMoeLayer::new(
         config.deepseek_moe.clone(),
@@ -2612,8 +2769,8 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| ModelError::MissingTensor(name.to_string()))
         }
-        fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
-            self.tensors.get(name).cloned()
+        fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+            Ok(self.tensors.get(name).cloned())
         }
     }
 
@@ -3682,5 +3839,204 @@ mod tests {
             msg.contains("index_n_heads") && msg.contains("exceeds supported maximum"),
             "error must name index_n_heads and its ceiling, got: {msg}"
         );
+    }
+}
+
+/// One layer's contribution to the partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerPlan {
+    pub index: usize,
+    /// On-disk bytes of every tensor belonging to this layer, experts
+    /// included. Experts are ~99% of a MoE layer, so a partition computed
+    /// without them balances on noise.
+    pub bytes: u64,
+    pub tensors: usize,
+}
+
+/// What a model looks like, without the model.
+#[derive(Debug, Clone)]
+pub struct ModelPlan {
+    pub architecture: Architecture,
+    pub config: ModelConfig,
+    pub layers: Vec<LayerPlan>,
+    /// Token embedding, final norm and output projection -- the pieces that
+    /// stay on the coordinator rather than belonging to any stage.
+    pub shared_bytes: u64,
+    pub shared_tensors: usize,
+}
+
+impl ModelPlan {
+    /// Total on-disk bytes of every tensor.
+    pub fn total_bytes(&self) -> u64 {
+        self.layers.iter().map(|l| l.bytes).sum::<u64>() + self.shared_bytes
+    }
+
+    /// Split the layers into `parts` contiguous ranges of roughly equal
+    /// BYTES.
+    ///
+    /// Equal layer counts would be wrong for the architectures this targets:
+    /// DeepSeek and GLM leave the first few layers dense, so those layers are
+    /// a couple of orders of magnitude smaller than the MoE layers after
+    /// them, and a count-balanced split hands one node the dense prefix and
+    /// nearly nothing else.
+    ///
+    /// Contiguity is not negotiable -- the stages form a pipeline, so a stage
+    /// must own a run of consecutive layers.
+    pub fn partition(&self, parts: usize) -> Vec<std::ops::Range<usize>> {
+        let n = self.layers.len();
+        // Never return an empty stage: a node assigned zero layers is a
+        // network hop that computes nothing.
+        // `n.max(1)` keeps the clamp valid for a layerless model: parts
+        // becomes 1, and the final-stage branch below emits `0..0`. No
+        // special case needed.
+        let parts = parts.clamp(1, n.max(1));
+        let total: u64 = self.layers.iter().map(|l| l.bytes).sum();
+        let mut ranges = Vec::with_capacity(parts);
+        let mut start = 0usize;
+        let mut acc = 0u64;
+
+        for p in 0..parts {
+            // Leave at least one layer for each remaining stage.
+            let remaining_stages = parts - p - 1;
+            let max_end = n - remaining_stages;
+            if p == parts - 1 {
+                ranges.push(start..n);
+                break;
+            }
+            // Target the running cumulative share rather than a per-stage
+            // quota, so rounding error cannot accumulate across stages.
+            let target = total * (p as u64 + 1) / parts as u64;
+            let mut end = start;
+            // Stop at whichever boundary sits CLOSER to the target, rather
+            // than at the first one past it. Stopping only after crossing
+            // overshoots badly when layers are uneven -- with a dense prefix
+            // and three huge MoE layers, "first past the target" swallowed
+            // five of six layers. Always take at least one layer, or a stage
+            // would be empty.
+            while end < max_end {
+                let after = acc + self.layers[end].bytes;
+                let closer = target.abs_diff(after) < target.abs_diff(acc);
+                if end > start && !closer {
+                    break;
+                }
+                acc = after;
+                end += 1;
+            }
+            ranges.push(start..end);
+            start = end;
+        }
+        ranges
+    }
+}
+
+/// Extract `N` from an internal tensor name like `blk.12.attn_q.weight`.
+/// Delegates to the diagnostics parser so there is one `blk.N` grammar.
+fn layer_index_of(name: &str) -> Option<usize> {
+    crate::diagnostics::compare::layer_index_from_name(name).map(|n| n as usize)
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    fn plan_with(sizes: &[u64]) -> ModelPlan {
+        ModelPlan {
+            architecture: Architecture::Llama,
+            config: ModelConfig::default(),
+            layers: sizes
+                .iter()
+                .enumerate()
+                .map(|(index, &bytes)| LayerPlan {
+                    index,
+                    bytes,
+                    tensors: 1,
+                })
+                .collect(),
+            shared_bytes: 0,
+            shared_tensors: 0,
+        }
+    }
+
+    /// The split must follow BYTES, not layer counts.
+    ///
+    /// This is the whole reason the plan measures sizes. DeepSeek and GLM
+    /// leave the first layers dense, so those layers are orders of magnitude
+    /// smaller than the MoE layers behind them; a count-balanced split hands
+    /// one node the dense prefix and almost no work.
+    ///
+    /// Six layers, with all the weight at the end: a count split would cut at
+    /// layer 3 and give stage 0 three tiny layers against stage 1's three
+    /// huge ones.
+    #[test]
+    fn the_partition_follows_bytes_not_layer_count() {
+        let plan = plan_with(&[1, 1, 1, 1000, 1000, 1000]);
+        let ranges = plan.partition(2);
+
+        let bytes_of = |r: &std::ops::Range<usize>| -> u64 {
+            plan.layers[r.clone()].iter().map(|l| l.bytes).sum()
+        };
+        let (a, b) = (bytes_of(&ranges[0]), bytes_of(&ranges[1]));
+
+        assert_ne!(
+            ranges[0],
+            0..3,
+            "cut at the midpoint by COUNT; the sizes were ignored"
+        );
+        // Perfect balance is impossible with these sizes; the requirement is
+        // that the heavier side is not more than ~2x the lighter, which a
+        // count split (3 vs 3000) violates by three orders of magnitude.
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        assert!(
+            hi <= lo * 2,
+            "unbalanced split: {a} vs {b} bytes for {ranges:?}"
+        );
+    }
+
+    /// Contiguity and coverage: a pipeline stage owns a run of consecutive
+    /// layers, and no layer may be dropped or shared between stages.
+    #[test]
+    fn every_layer_lands_in_exactly_one_contiguous_stage() {
+        for parts in 1..=5 {
+            let plan = plan_with(&[5, 1, 9, 3, 7, 2, 8, 4]);
+            let ranges = plan.partition(parts);
+            assert_eq!(ranges[0].start, 0);
+            assert_eq!(ranges.last().unwrap().end, 8);
+            for w in ranges.windows(2) {
+                assert_eq!(w[0].end, w[1].start, "gap or overlap in {ranges:?}");
+            }
+            assert!(
+                ranges.iter().all(|r| r.end > r.start),
+                "empty stage in {ranges:?}"
+            );
+        }
+    }
+
+    /// A layerless model yields one empty stage, not zero stages -- callers
+    /// zipping stages against nodes would otherwise silently get nothing.
+    #[test]
+    fn a_layerless_model_still_yields_one_stage() {
+        let ranges = plan_with(&[]).partition(4);
+        assert_eq!(ranges, vec![0..0]);
+    }
+
+    /// More stages than layers must collapse, not emit empty stages.
+    #[test]
+    fn asking_for_more_stages_than_layers_collapses() {
+        let plan = plan_with(&[1, 2, 3]);
+        let ranges = plan.partition(10);
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges.iter().all(|r| r.end == r.start + 1));
+    }
+
+    /// A layer whose index is past the declared count is counted as shared
+    /// rather than dropped -- an unassigned weight is the failure this whole
+    /// plan exists to prevent.
+    #[test]
+    fn a_tensor_name_without_a_layer_prefix_is_shared() {
+        assert_eq!(layer_index_of("blk.12.attn_q.weight"), Some(12));
+        assert_eq!(layer_index_of("token_embd.weight"), None);
+        assert_eq!(layer_index_of("output_norm.weight"), None);
+        assert_eq!(layer_index_of("blk.notanumber.weight"), None);
+        assert_eq!(layer_index_of("blk."), None);
     }
 }

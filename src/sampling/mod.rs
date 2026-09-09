@@ -212,6 +212,18 @@ impl Sampler {
             return self.sample_mirostat(&mut probs, mirostat.clone());
         }
 
+        // Greedy decoding: argmax is invariant under temperature scaling and
+        // softmax (both monotonic), so pick straight from the penalized logits
+        // and skip those transforms entirely.
+        if self.config.temperature == 0.0 || self.config.top_k == 1 {
+            return probs
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
+        }
+
         // Apply temperature
         if self.config.temperature > 0.0 && self.config.temperature != 1.0 {
             let inv_temp = 1.0 / self.config.temperature;
@@ -231,23 +243,48 @@ impl Sampler {
             *p /= sum;
         }
 
-        // Greedy decoding
-        if self.config.temperature == 0.0 || self.config.top_k == 1 {
-            return probs
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+        // No rank-dependent filter is active, so the candidate set is the
+        // whole vocabulary and its order is irrelevant to a multinomial draw.
+        // Sample straight from `probs` rather than sorting every entry --
+        // an unbounded `top_k` on a 150k vocabulary is an O(V log V) sort on
+        // the per-token hot path, which is what the Anthropic endpoint asks
+        // for when a client sends neither `top_k` nor `top_p`.
+        let ranked_filter = (self.config.top_k > 0 && self.config.top_k < vocab_size)
+            || self.config.min_p > 0.0
+            || self.config.top_p < 1.0;
+        if !ranked_filter {
+            let r: f32 = self.rng.random::<f32>();
+            let mut cumsum = 0.0f32;
+            let mut chosen = vocab_size - 1;
+            for (i, p) in probs.iter().enumerate() {
+                cumsum += *p;
+                if r < cumsum {
+                    chosen = i;
+                    break;
+                }
+            }
+            self.token_counts[chosen] += 1;
+            return chosen as u32;
         }
 
-        // Create sorted indices by probability
+        // Create sorted indices by probability. When top-k bounds the
+        // candidate set, partition the k largest with select_nth_unstable
+        // and fully sort only that prefix — downstream min-p/top-p filters
+        // combined with the top-k truncation below never keep anything past
+        // the first top_k entries, so the tail's order is irrelevant.
         let mut indices: Vec<usize> = (0..vocab_size).collect();
-        indices.sort_by(|&a, &b| {
-            probs[b]
-                .partial_cmp(&probs[a])
+        let by_prob_desc = |a: &usize, b: &usize| {
+            probs[*b]
+                .partial_cmp(&probs[*a])
                 .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        };
+        let top_k = self.config.top_k;
+        if top_k > 0 && top_k < vocab_size {
+            indices.select_nth_unstable_by(top_k - 1, by_prob_desc);
+            indices[..top_k].sort_by(by_prob_desc);
+        } else {
+            indices.sort_by(by_prob_desc);
+        }
 
         // Apply min-p filtering
         if self.config.min_p > 0.0 {

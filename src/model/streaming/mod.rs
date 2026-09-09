@@ -13,7 +13,7 @@ pub use config::{
     streaming_config_from_flags,
 };
 pub(crate) use prefetch::{LoaderPool, PrefetchRequest, Priority};
-pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
+pub use spec::{ExpertProj, ExpertSpec, Nvfp4Spec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;
 pub use vram_cache::VramCacheStats;
@@ -67,6 +67,10 @@ pub(crate) enum FusedLayoutConvention {
     EitherAxis,
 }
 
+// ponytail: one parameter per piece of per-layer/per-tensor context the
+// loader already has in hand; a wrapper struct would just move these fields
+// one level out for its call sites. Revisit if the call sites converge on a
+// shared builder.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_streamed_layer(
     source: &dyn crate::model::loader::ModelSource,
@@ -194,8 +198,11 @@ mod tests {
             fn load_tensor(&self, name: &str) -> crate::model::ModelResult<crate::tensor::Tensor> {
                 Err(crate::model::ModelError::MissingTensor(name.into()))
             }
-            fn try_load_tensor(&self, _name: &str) -> Option<crate::tensor::Tensor> {
-                None
+            fn try_load_tensor(
+                &self,
+                _name: &str,
+            ) -> crate::model::ModelResult<Option<crate::tensor::Tensor>> {
+                Ok(None)
             }
             // fused path misses (default try_tensor_spec -> None)
             fn try_per_expert_spec(
@@ -270,8 +277,11 @@ mod tests {
             fn load_tensor(&self, name: &str) -> crate::model::ModelResult<crate::tensor::Tensor> {
                 Err(crate::model::ModelError::MissingTensor(name.into()))
             }
-            fn try_load_tensor(&self, _name: &str) -> Option<crate::tensor::Tensor> {
-                None
+            fn try_load_tensor(
+                &self,
+                _name: &str,
+            ) -> crate::model::ModelResult<Option<crate::tensor::Tensor>> {
+                Ok(None)
             }
             fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
                 // Fused tensor encodes 4 experts; caller below asks for 2.
@@ -282,6 +292,7 @@ mod tests {
                     dtype: crate::tensor::DType::F32,
                     shape: vec![2, 2, 4],
                     name: name.to_string(),
+                    nvfp4: None,
                 })
             }
         }

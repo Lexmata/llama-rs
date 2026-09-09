@@ -15,7 +15,11 @@ use super::tensor_parallel_distributed::ParallelismMode;
 /// Configuration for a distributed inference cluster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterConfig {
-    /// Path to the GGUF model file (on the coordinator node)
+    /// Path to the GGUF checkpoint AS THE SHARDS SEE IT. With `local_load`
+    /// every shard opens this path on its own disk. The coordinator uses the
+    /// CLI's model argument for its own copy; when this is empty it falls
+    /// back to that argument (same path on every node).
+    #[serde(default)]
     pub model_path: String,
 
     /// Ordered list of shard nodes
@@ -25,9 +29,17 @@ pub struct ClusterConfig {
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
 
-    /// Timeout for individual RPC requests (seconds)
+    /// Timeout for individual RPC requests (seconds). A forward's bound is
+    /// this times the rows it carries, capped by `max_forward_timeout_secs`.
     #[serde(default = "default_request_timeout")]
     pub request_timeout_secs: u64,
+
+    /// Ceiling on any single forward's timeout (seconds). Without it a
+    /// long prompt's row-scaled bound is hours, and a wedged shard is
+    /// indistinguishable from a slow one. Raise it for streamed prefills of
+    /// thousands of tokens, where a stage legitimately takes that long.
+    #[serde(default = "default_max_forward_timeout")]
+    pub max_forward_timeout_secs: u64,
 
     /// Whether to use GPU on shards when available
     #[serde(default = "default_true")]
@@ -36,6 +48,14 @@ pub struct ClusterConfig {
     /// Maximum sequence length override (0 = use model default)
     #[serde(default)]
     pub max_seq_len: usize,
+
+    /// How many sequences each shard keeps KV state for at once. Sequences
+    /// pipeline through the stages independently, so throughput grows with
+    /// the number in flight up to the number of stages; every extra one
+    /// costs a full KV cache per shard. Past the cap the least recently
+    /// used sequence is evicted and its next request fails.
+    #[serde(default = "default_max_sequences")]
+    pub max_sequences: usize,
 
     /// Parallelism mode: pipeline (default), tensor_parallel, or hybrid
     #[serde(default)]
@@ -48,14 +68,68 @@ pub struct ClusterConfig {
     /// Fault tolerance configuration
     #[serde(default)]
     pub fault_tolerance: Option<super::fault::FaultConfig>,
+
+    /// Shards load their layers from `model_path` on THEIR OWN disk instead
+    /// of receiving tensors from the coordinator.
+    ///
+    /// This is the only mode that can serve a model larger than the
+    /// coordinator's memory, and the only one that carries MoE layers: the
+    /// shard builds its range with the same loader a single-node run uses,
+    /// so nothing about the layer has to be expressible on the wire. The
+    /// checkpoint must be present at `model_path` on every node.
+    #[serde(default)]
+    pub local_load: bool,
+
+    /// With `local_load`, enable expert-weight streaming on each shard.
+    #[serde(default)]
+    pub streaming: bool,
+
+    /// With `streaming`, the per-shard expert cache budget in bytes. Required
+    /// when `streaming` is set -- the cache has no default size, and both the
+    /// coordinator and the shard refuse zero.
+    #[serde(default)]
+    pub streaming_budget_bytes: u64,
+
+    /// Run DSA sparse attention on GLM-5.2-class shards (default true); the
+    /// CLI's `--dsa off` clears it.
+    #[serde(default = "default_true")]
+    pub dsa_enabled: bool,
+
+    /// Override the DSA top-k (0 = the model's own).
+    #[serde(default)]
+    pub dsa_top_k: u32,
+
+    /// Ceiling on a single shard's `LoadLocal`, in seconds (default one hour;
+    /// 0 = no bound). Loads are minutes of I/O and must not ride the 30 s
+    /// request timeout, but a shard stuck on a dead disk must not hang setup
+    /// forever either.
+    #[serde(default = "default_load_timeout")]
+    pub load_timeout_secs: u64,
+
+    /// Full streaming configuration when driven from the CLI; TOML users get
+    /// the loader defaults beyond `streaming`/`streaming_budget_bytes`.
+    #[serde(skip)]
+    pub streaming_config: Option<crate::model::streaming::StreamingConfig>,
 }
 
 fn default_connect_timeout() -> u64 {
     10
 }
 
+fn default_max_sequences() -> usize {
+    4
+}
+
+fn default_max_forward_timeout() -> u64 {
+    7200
+}
+
 fn default_request_timeout() -> u64 {
     30
+}
+
+fn default_load_timeout() -> u64 {
+    3600
 }
 
 fn default_true() -> bool {
@@ -98,11 +172,20 @@ impl Default for ClusterConfig {
             shards: Vec::new(),
             connect_timeout_secs: default_connect_timeout(),
             request_timeout_secs: default_request_timeout(),
+            max_forward_timeout_secs: default_max_forward_timeout(),
             use_gpu: true,
             max_seq_len: 0,
+            max_sequences: default_max_sequences(),
             parallelism: ParallelismMode::default(),
             auto_shard: false,
             fault_tolerance: None,
+            local_load: false,
+            streaming: false,
+            streaming_budget_bytes: 0,
+            dsa_enabled: true,
+            dsa_top_k: 0,
+            load_timeout_secs: default_load_timeout(),
+            streaming_config: None,
         }
     }
 }
@@ -124,8 +207,18 @@ impl ClusterConfig {
     }
 
     /// Request timeout as a Duration.
+    /// `None` when unbounded.
+    pub fn load_timeout(&self) -> Option<std::time::Duration> {
+        (self.load_timeout_secs > 0).then(|| std::time::Duration::from_secs(self.load_timeout_secs))
+    }
+
     pub fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.request_timeout_secs)
+    }
+
+    /// Ceiling for a single forward, however many rows it carries.
+    pub fn max_forward_timeout(&self) -> Duration {
+        Duration::from_secs(self.max_forward_timeout_secs)
     }
 
     /// Validate the configuration.
@@ -152,13 +245,13 @@ impl ClusterConfig {
                 )));
             }
 
-            if let (Some(start), Some(end)) = (shard.layer_start, shard.layer_end) {
-                if start >= end {
-                    return Err(DistributedError::Config(format!(
-                        "shard '{}': layer_start ({}) must be less than layer_end ({})",
-                        shard.name, start, end
-                    )));
-                }
+            if let (Some(start), Some(end)) = (shard.layer_start, shard.layer_end)
+                && start >= end
+            {
+                return Err(DistributedError::Config(format!(
+                    "shard '{}': layer_start ({}) must be less than layer_end ({})",
+                    shard.name, start, end
+                )));
             }
         }
 
@@ -200,6 +293,57 @@ impl ClusterConfig {
                 });
             }
 
+            // The sum alone does not mean the model is covered. Two shards
+            // both assigned `0..16` of a 32-layer model sum to 32 and pass
+            // the check above, while layers 16..32 are never sent to anyone
+            // and layers 0..16 run twice. The coordinator then filters each
+            // shard's layers by range and streams whatever matches, so the
+            // result is a silently half-executed model rather than an error.
+            //
+            // Check actual coverage: sorted by start, the ranges must tile
+            // `0..num_layers` exactly.
+            // Shard order IS pipeline order: `PipelineExecutor` runs stages in
+            // the order the coordinator connected them, which is config
+            // order, and never reorders. So an assignment listed out of layer
+            // order would run later layers on the raw embedding. Require the
+            // ranges to already be sorted rather than sorting a copy for the
+            // check and returning the original -- that combination validated
+            // coverage while enshrining the wrong execution order.
+            if let Some(r) = ranges.iter().find(|r| r.is_empty()) {
+                return Err(DistributedError::Config(format!(
+                    "manual layer assignment {}..{} is empty; a stage with no layers is a \
+                     network hop that computes nothing",
+                    r.start, r.end
+                )));
+            }
+            for w in ranges.windows(2) {
+                if w[1].start < w[0].start {
+                    return Err(DistributedError::Config(format!(
+                        "manual layer assignments must be listed in layer order, because \
+                         shard order is pipeline order: {}..{} is listed after {}..{}",
+                        w[1].start, w[1].end, w[0].start, w[0].end
+                    )));
+                }
+            }
+            let mut expected = 0usize;
+            for r in &ranges {
+                if r.start != expected {
+                    return Err(DistributedError::Config(format!(
+                        "manual layer assignments do not tile the model: expected a \
+                         range starting at {expected}, found {}..{}. Every layer must \
+                         be assigned to exactly one shard",
+                        r.start, r.end
+                    )));
+                }
+                expected = r.end;
+            }
+            if expected != num_layers {
+                return Err(DistributedError::Config(format!(
+                    "manual layer assignments cover 0..{expected} but the model has \
+                     {num_layers} layers"
+                )));
+            }
+
             return Ok(ranges);
         }
 
@@ -232,6 +376,96 @@ mod tests {
             layer_start: None,
             layer_end: None,
         }
+    }
+
+    fn manual(name: &str, start: usize, end: usize) -> ShardSpec {
+        ShardSpec {
+            name: name.into(),
+            address: format!("{name}:50051"),
+            layer_start: Some(start),
+            layer_end: Some(end),
+        }
+    }
+
+    /// Overlapping manual ranges must be refused.
+    ///
+    /// The sum check alone passes here -- two 16-layer ranges over a 32-layer
+    /// model total 32 -- while layers 16..32 are assigned to nobody and 0..16
+    /// run twice. The coordinator filters each shard's layers by its range and
+    /// streams the matches, so this produces a silently half-executed model
+    /// rather than any error.
+    #[test]
+    fn overlapping_manual_ranges_are_refused_despite_summing_correctly() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("a", 0, 16), manual("b", 0, 16)],
+            ..Default::default()
+        };
+        let err = config
+            .compute_layer_assignments(32)
+            .expect_err("overlapping ranges must not be accepted");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tile") || msg.contains("cover"),
+            "the error must say the assignments do not cover the model: {msg}"
+        );
+    }
+
+    /// An empty range sums and tiles correctly and must still be refused.
+    #[test]
+    fn an_empty_manual_range_is_refused() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("a", 0, 0), manual("b", 0, 32)],
+            ..Default::default()
+        };
+        let err = config
+            .compute_layer_assignments(32)
+            .expect_err("0..0 must be refused");
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    /// A gap between ranges is the same failure with the opposite sign.
+    #[test]
+    fn a_gap_between_manual_ranges_is_refused() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            // 0..8 and 16..40 sum to 32, but 8..16 is assigned to nobody.
+            shards: vec![manual("a", 0, 8), manual("b", 16, 40)],
+            ..Default::default()
+        };
+        assert!(config.compute_layer_assignments(32).is_err());
+    }
+
+    /// Contiguous, in-order manual ranges must still work.
+    #[test]
+    fn manual_ranges_that_tile_the_model_are_accepted() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("a", 0, 10), manual("b", 10, 32)],
+            ..Default::default()
+        };
+        assert_eq!(
+            config.compute_layer_assignments(32).unwrap(),
+            vec![0..10, 10..32]
+        );
+    }
+
+    /// Out-of-order ranges are refused, not reordered. `PipelineExecutor` runs
+    /// stages in config order and never sorts them, so accepting `[10..32,
+    /// 0..10]` -- which an earlier version of this test asserted -- ran layers
+    /// 10..32 on the raw embedding and 0..10 on their output, with no error.
+    #[test]
+    fn manual_ranges_given_out_of_order_are_refused() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("b", 10, 32), manual("a", 0, 10)],
+            ..Default::default()
+        };
+        let err = config
+            .compute_layer_assignments(32)
+            .expect_err("shard order is pipeline order; out-of-order ranges must be refused");
+        assert!(err.to_string().contains("layer order"), "{err}");
     }
 
     #[test]

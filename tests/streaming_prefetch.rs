@@ -37,20 +37,37 @@ use llama_rs::safetensors::SafeTensorsLoader;
 /// it) so the two never drift apart again.
 const PREFETCH_WAIT_MS: u64 = 2000;
 
-/// Bounded wait for the background prefetch pool to land at least one load,
+/// Bounded wait for the background prefetch pool to land its loads,
 /// mirroring `store.rs`'s own `prefetch_populates_cache_without_heat_and_demand_gets_prefetch_hit`
-/// unit test. Returns the final stats snapshot regardless of whether the
-/// wait condition was met — callers assert on the result.
-///
-/// NOTE (CAI-34): this waits on `prefetch_loads` (background-thread
-/// completion), which is scheduler-dependent and NOT the property the two
-/// `..._bit_identical_all_modes` tests below actually need — see their
-/// `prefetch_submitted` assertions and the comment there for why.
+/// unit test (2000 x 1ms spin) for the "at least one" half. On top of that,
+/// once the count goes non-zero this also waits for it to stop growing for a
+/// short quiet window (`QUIET_MS`) before returning — a multi-chunk deferred
+/// tail lands several loads across several pool wake-ups, so "count != 0"
+/// alone can return while more are still in flight (observed on a loaded CI
+/// runner: exactly one chunk's worth had landed when the caller's stronger
+/// "> one chunk" assertion fired). Returns the final stats snapshot
+/// regardless of whether either wait condition was met — callers assert on
+/// the result.
 fn wait_for_prefetch_loads(store: &Arc<llama_rs::model::streaming::ExpertStore>) -> StoreStats {
     let mut waited = 0;
     while store.stats().prefetch_loads == 0 && waited < PREFETCH_WAIT_MS {
         std::thread::sleep(Duration::from_millis(1));
         waited += 1;
+    }
+
+    const QUIET_MS: u64 = 50;
+    let mut last = store.stats().prefetch_loads;
+    let mut quiet_for = 0;
+    while quiet_for < QUIET_MS && waited < 2000 {
+        std::thread::sleep(Duration::from_millis(1));
+        waited += 1;
+        let now = store.stats().prefetch_loads;
+        if now == last {
+            quiet_for += 1;
+        } else {
+            last = now;
+            quiet_for = 0;
+        }
     }
     store.stats()
 }
@@ -101,7 +118,7 @@ fn greedy_run_safetensors_llama_waiting_for_prefetch(
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
     if let Some(cfg) = streaming {
-        loader.set_streaming(cfg);
+        loader.set_streaming(cfg).unwrap();
     }
     let store: Option<Arc<llama_rs::model::streaming::ExpertStore>> = loader.expert_store();
     let model = build_llama_model(&loader).unwrap();

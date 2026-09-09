@@ -21,10 +21,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::model::hf_config::HfConfig;
-use crate::model::streaming::{ExpertProj, ExpertStore, StreamingConfig, TensorSpec, WeightSource};
+use crate::model::streaming::{
+    CacheMode, ExpertProj, ExpertStore, StreamingConfig, TensorSpec, WeightSource,
+};
 use crate::model::{Architecture, ModelConfig, ModelError, ModelResult, ModelSource};
 use crate::tensor::Tensor;
 
+use super::fp8;
+use super::nvfp4;
 use super::reader::{SafeTensorsDtype, bf16_to_f32, f16_to_f32};
 use super::{ShardedSafeTensors, TensorNameMapper};
 
@@ -48,6 +52,28 @@ pub struct SafeTensorsLoader {
     streaming: StreamingConfig,
     /// Expert store constructed by `set_streaming`, if streaming is enabled.
     expert_store: Option<Arc<ExpertStore>>,
+    /// `[block_rows, block_cols]` for block-scaled F8_E4M3 weights, from
+    /// `config.json`'s `quantization_config.weight_block_size` (defaulting
+    /// to `[128, 128]`). Threaded rather than hardcoded so a fixture can
+    /// exercise real multi-block indexing and partial tail tiles at
+    /// fixture scale.
+    ///
+    /// `None` on the NVFP4 arms: an NVFP4 checkpoint has no FP8
+    /// block-scale geometry to resolve, and the value the neighbouring
+    /// arm refuses BY NAME as "a GUESS" must not be quietly assigned
+    /// here just to fill the field. The consumers therefore have to face
+    /// the absence, and refusing is the honest answer -- see
+    /// `fp8_block_or_refuse`.
+    fp8_block: Option<[usize; 2]>,
+    /// `Some(group_size)` when `config.json` declares NVIDIA ModelOpt
+    /// NVFP4 (`quant_method: "modelopt"`, `quant_algo: "NVFP4"`) AND the
+    /// checkpoint actually carries a packed `U8` payload.
+    ///
+    /// `None` means no tensor in this checkpoint is treated as NVFP4, no
+    /// matter what companions happen to exist: the config gate comes
+    /// first, so a `U8` tensor in an unrelated checkpoint is never
+    /// reinterpreted as packed FP4.
+    nvfp4_group_size: Option<usize>,
 }
 
 impl SafeTensorsLoader {
@@ -72,6 +98,164 @@ impl SafeTensorsLoader {
             ModelError::ConfigError(format!("Failed to read {}: {e}", config_path.display()))
         })?;
         let hf_config = HfConfig::from_json(&config_str)?;
+
+        // 3b. Refuse an unsupported quantization scheme up front. Without
+        // this, a legitimate GLM-4.5-FP8 / GLM-4.6-FP8 checkpoint
+        // (llm-compressor / compressed-tensors, channel-wise `weight_scale`
+        // companions of shape [out, 1]) fails as a confusing per-tensor
+        // scale-grid shape mismatch tens of gigabytes into the load. The
+        // per-tensor `{name}_scale` probe in `fp8::load_fp8_tensor` stays
+        // as the backstop for a config that lies about itself.
+        // Gate on the PAYLOAD, not on config.json alone. Keying off
+        // `quantization_config` by itself rejected checkpoints that are
+        // entirely loadable: a BF16 export whose config carries a
+        // sparsity-only or KV-cache-only compressed-tensors block, or a
+        // vestigial torchao/bnb block, has no FP8 tensor in it and nothing
+        // to refuse. Conversely an absent `quant_method` alongside real FP8
+        // tensors is not a pass -- it is an unidentified scheme, and
+        // guessing block-scaled is how AutoFP8 got misdiagnosed as GLM
+        // compressed-tensors.
+        //
+        // NVFP4 is matched FIRST, and that ordering is load-bearing: an
+        // NVFP4 checkpoint's `weight_scale` companions are themselves
+        // F8_E4M3, so `has_fp8_payload` is true for every NVFP4 checkpoint
+        // and the FP8 arm below would reject it with "quant_method
+        // \"modelopt\" is not supported" — a true statement about the wrong
+        // scheme. Nothing in an NVFP4 export stores FP8 *weights*: the
+        // modules ModelOpt leaves alone (its `ignore` globs) stay BF16.
+        let has_fp8_payload = files.contains_dtype(SafeTensorsDtype::F8E4M3);
+        let has_packed_payload = files.contains_dtype(SafeTensorsDtype::U8);
+        let mut nvfp4_group_size = None;
+        let fp8_block = match hf_config.quantization_config.as_ref() {
+            // Declared NVFP4 with a packed payload to go with it.
+            Some(quant) if quant.is_nvfp4() && has_packed_payload => {
+                nvfp4_group_size = Some(quant.nvfp4_group_size()?);
+                None
+            }
+            // Declared NVFP4, no `U8` tensor, but F8_E4M3 tensors present.
+            // The config and the payload disagree: a partially materialized
+            // export, or weights re-quantized to FP8 without the config
+            // being updated. Falling through to the FP8 arm would decode
+            // them against FP8_DEFAULT_BLOCK -- a GUESS -- while skipping
+            // every one of that arm's validations, so the scale grid would
+            // be indexed with the wrong tile size and fail tens of
+            // gigabytes into the load, or silently produce noise.
+            Some(quant) if quant.is_nvfp4() && has_fp8_payload => {
+                return Err(ModelError::ConfigError(format!(
+                    "config.json declares quant_method=\"{}\" with \
+                     quant_algo=\"{}\", but the checkpoint carries F8_E4M3 \
+                     tensors and no packed U8 payload. NVFP4 weights are \
+                     stored U8 (two E2M1 values per byte), so the config and \
+                     the weights disagree; refusing rather than decoding \
+                     FP8 against a guessed block size",
+                    nvfp4::QUANT_METHOD,
+                    nvfp4::QUANT_ALGO,
+                )));
+            }
+            // Declared NVFP4 with no quantized payload at all. Not an
+            // error: the same `text_config` wrapper can be reused for a
+            // BF16 re-export, and there is nothing here to decode.
+            Some(quant) if quant.is_nvfp4() => None,
+            // ModelOpt, but some other algorithm. Named explicitly so the
+            // error says which algorithm was found instead of blaming
+            // DeepSeek's FP8 scheme for a checkpoint that never claimed it.
+            Some(quant)
+                if quant.quant_method.as_deref() == Some(nvfp4::QUANT_METHOD)
+                    && (has_fp8_payload || has_packed_payload) =>
+            {
+                let algo = quant.quant_algo.as_deref().unwrap_or("unspecified");
+                return Err(ModelError::ConfigError(format!(
+                    "config.json declares quantization_config.quant_method=\"{}\" with \
+                     quant_algo=\"{algo}\"; the only NVIDIA ModelOpt algorithm this \
+                     loader implements is \"{}\" (U8-packed E2M1 weights with \
+                     `*.weight_scale` and `*.weight_scale_2` companions)",
+                    nvfp4::QUANT_METHOD,
+                    nvfp4::QUANT_ALGO,
+                )));
+            }
+            Some(quant) if has_fp8_payload => {
+                match quant.quant_method.as_deref() {
+                    Some("fp8") => {}
+                    Some(method) => {
+                        return Err(ModelError::ConfigError(format!(
+                            "config.json declares quantization_config.quant_method=\"{method}\", \
+                             which is not supported; only DeepSeek-style block-scaled FP8 \
+                             (quant_method \"fp8\", fmt \"e4m3\", `*.weight_scale_inv` \
+                             companions) is implemented"
+                        )));
+                    }
+                    None => {
+                        return Err(ModelError::ConfigError(
+                            "checkpoint stores F8_E4M3 tensors but config.json's \
+                             quantization_config declares no quant_method, so the FP8 \
+                             scheme cannot be identified; only DeepSeek-style \
+                             block-scaled FP8 (quant_method \"fp8\", fmt \"e4m3\", \
+                             `*.weight_scale_inv` companions) is implemented"
+                                .to_string(),
+                        ));
+                    }
+                }
+                if let Some(fmt) = quant.fmt.as_deref()
+                    && fmt != "e4m3"
+                {
+                    return Err(ModelError::ConfigError(format!(
+                        "quantization_config.fmt=\"{fmt}\" is not supported (expected \"e4m3\")"
+                    )));
+                }
+                // An absent weight_block_size means the checkpoint is not
+                // block-scaled at all -- per-tensor AutoFP8 is the common
+                // case -- so defaulting to [128, 128] here sent it down the
+                // block-scale path to die later blaming GLM's
+                // compressed-tensors, a different vendor entirely. Name the
+                // scheme its own config describes.
+                if quant.weight_block_size.is_none() {
+                    let scheme = quant.activation_scheme.as_deref().unwrap_or("unspecified");
+                    return Err(ModelError::ConfigError(format!(
+                        "config.json declares FP8 with no weight_block_size, i.e. \
+                         per-tensor (AutoFP8-style, activation_scheme=\"{scheme}\") \
+                         scaling; only block-scaled FP8 with `*.weight_scale_inv` \
+                         companions is implemented"
+                    )));
+                }
+                Some(quant.weight_block()?)
+            }
+            // No FP8 tensors: whatever the config says about quantization
+            // describes something this loader never touches.
+            _ => Some(fp8::FP8_DEFAULT_BLOCK),
+        };
+
+        // A packed NVFP4 payload with no config to identify it is refused,
+        // not guessed. `U8` is a general-purpose dtype and the companion
+        // names alone cannot say whether the payload is E2M1 (NVFP4),
+        // E3M2/E2M3 (MXFP6) or INT4 — every one of which would decode
+        // through a different table and produce plausible-looking noise
+        // rather than an error.
+        if nvfp4_group_size.is_none()
+            && has_packed_payload
+            && let Some(name) = files
+                .tensor_names()
+                .into_iter()
+                .find(|n| nvfp4::is_nvfp4_weight(&files, n))
+        {
+            let declared = hf_config
+                .quantization_config
+                .as_ref()
+                .and_then(|q| q.quant_method.clone());
+            return Err(ModelError::ConfigError(format!(
+                "{name} is stored U8 with both `{}` and `{}` companions, which is the \
+                 NVFP4 layout, but config.json declares quant_method={} instead of \
+                 quant_method=\"{}\" with quant_algo=\"{}\", so the packing of the \
+                 4-bit payload cannot be identified; refusing to guess",
+                nvfp4::block_scale_name(&name),
+                nvfp4::global_scale_name(&name),
+                declared
+                    .as_deref()
+                    .map(|m| format!("\"{m}\""))
+                    .unwrap_or_else(|| "nothing".to_string()),
+                nvfp4::QUANT_METHOD,
+                nvfp4::QUANT_ALGO,
+            )));
+        }
 
         // 4. Detect architecture from model_type
         let architecture = hf_config.architecture();
@@ -104,14 +288,124 @@ impl SafeTensorsLoader {
             architecture,
             streaming: StreamingConfig::default(),
             expert_store: None,
+            fp8_block,
+            nvfp4_group_size,
         })
+    }
+
+    /// Internal (GGUF-style) names of every tensor this checkpoint holds,
+    /// in a stable order.
+    ///
+    /// The converter enumerates these rather than the HuggingFace names
+    /// because `load_tensor` is keyed on the internal name and already
+    /// applies the FP8 -> BF16 dequantization; a tensor the mapper cannot
+    /// place has no GGUF name to be written under and is skipped by the
+    /// caller with a warning rather than silently dropped here.
+    pub fn internal_tensor_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .files
+            .tensor_names()
+            .iter()
+            .filter_map(|hf| self.name_mapper.to_internal(hf))
+            .map(|s| s.to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// HuggingFace names with no internal mapping, so the caller can report
+    /// what it is not converting instead of silently producing a smaller
+    /// model.
+    pub fn unmapped_tensor_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .files
+            .tensor_names()
+            .into_iter()
+            .filter(|hf| self.name_mapper.to_internal(hf).is_none())
+            .collect();
+        names.sort();
+        names
     }
 
     /// Enable expert-weight streaming for this load. Mirrors
     /// `ModelLoader::set_streaming`: when `config.enabled`, constructs an
     /// `Arc<ExpertStore>` over the already-retained `Arc<ShardedSafeTensors>`
     /// (no re-open, no extra mmap). Must be called before `build_model`.
-    pub fn set_streaming(&mut self, config: StreamingConfig) {
+    /// Returns `Err` when streaming was requested for an FP8 checkpoint
+    /// whose eager fallback would not fit in RAM -- see the guard below.
+    pub fn set_streaming(&mut self, mut config: StreamingConfig) -> ModelResult<()> {
+        // Streaming addresses a tensor as (shard, offset, len), which can
+        // slice an E4M3 element stream but cannot locate its
+        // `*.weight_scale_inv` companion, so `to_dtype()` returns None for
+        // FP8 and no `TensorSpec` is ever produced. Leaving `enabled` set
+        // would send `register_streamed_layer` looking for specs that
+        // cannot exist and abort the load with "no fused or per-expert
+        // spec for layer 0 expert 0 (gate)" -- the exact opposite of what
+        // this warning promises. Turn streaming off so the eager
+        // per-expert dequant in `load_batched_expert_tensor` runs instead.
+        //
+        // The probe is checkpoint-wide, so a checkpoint whose attention
+        // projections are FP8 but whose experts are not loses streaming it
+        // could technically have kept. That is the safe direction to err
+        // in (a slower load, never a wrong one), and no such checkpoint is
+        // known -- FP8 exports quantize the expert projections too.
+        // NVFP4 IS streamable, unlike block-scaled FP8: `TensorSpec`
+        // carries an `Nvfp4Spec` locating both companions, and the fetch
+        // path dequantizes per expert (see
+        // `ExpertStore::dequantize_nvfp4`). The one thing it cannot do is
+        // hand out zero-copy views of packed nibbles, so an explicit
+        // `--streaming-cache off` is upgraded rather than silently
+        // producing garbage experts.
+        if config.enabled && self.nvfp4_group_size.is_some() {
+            if config.cache == CacheMode::ViewOnly {
+                tracing::warn!(
+                    "--streaming-cache off requests zero-copy mmap views, which \
+                     cannot represent this checkpoint's packed NVFP4 experts (they are \
+                     dequantized to BF16 on fetch); using the LRU cache instead."
+                );
+                config.cache = CacheMode::Lru;
+            }
+        } else if config.enabled && self.files.contains_dtype(SafeTensorsDtype::F8E4M3) {
+            // The fallback discards the user's memory budget: streaming
+            // exists so a checkpoint larger than RAM can run, and the eager
+            // path materialises every expert as BF16 with no cap. Estimate
+            // it and refuse up front rather than being OOM-killed tens of
+            // gigabytes in, which is what happens on a real FP8 checkpoint
+            // (DeepSeek-V3-FP8 is ~671 GB on disk and ~1.3 TB as BF16).
+            // FP8 is one byte per element; BF16 is two.
+            let resident = self
+                .files
+                .bytes_with_dtype(SafeTensorsDtype::F8E4M3)
+                .saturating_mul(2);
+            let available = crate::model::streaming::available_ram_bytes();
+            if resident > available {
+                return Err(ModelError::ConfigError(format!(
+                    "checkpoint stores F8_E4M3 tensors, and expert-weight streaming \
+                     cannot address their block-scale companions, so it would fall \
+                     back to eager BF16 dequantization needing about {:.1} GiB \
+                     resident — more than the {:.1} GiB available. Streaming was \
+                     requested precisely to avoid this, so failing here rather than \
+                     silently ignoring --streaming-budget and being OOM-killed \
+                     mid-load. Use a GGUF quantization of this model for streaming.",
+                    resident as f64 / (1024.0 * 1024.0 * 1024.0),
+                    available as f64 / (1024.0 * 1024.0 * 1024.0),
+                )));
+            }
+            // The binaries install a `tracing` subscriber (see
+            // `install_tracing`), so this reaches an operator as a warning
+            // record and an embedding process can route or suppress it --
+            // which an `eprintln!` to the host's stderr could not.
+            tracing::warn!(
+                "checkpoint contains F8_E4M3 tensors; expert-weight \
+                 streaming is unavailable for FP8 (block-scale companions cannot \
+                 be expressed by TensorSpec) — falling back to eager BF16 \
+                 dequantization for the whole checkpoint (~{:.1} GiB resident). \
+                 --streaming-budget does not apply to this path.",
+                resident as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            config.enabled = false;
+        }
         if config.enabled {
             let source = Arc::new(WeightSource::SafeTensors(Arc::clone(&self.files)));
             self.expert_store = Some(Arc::new(ExpertStore::new(source, config.clone())));
@@ -119,10 +413,11 @@ impl SafeTensorsLoader {
             self.expert_store = None;
         }
         self.streaming = config;
+        Ok(())
     }
 
     /// Resolve the HuggingFace per-expert tensor name for `{layer}/{expert}/{proj}`,
-    /// probing the same `model.`/`language_model.model.` prefixes as
+    /// probing the same `model.`/`language_model.model.`/`model.language_model.` prefixes as
     /// `load_batched_expert_tensor`. Shared by both so the eager fusion path
     /// and the lazy per-expert spec path can never drift.
     fn expert_tensor_name(
@@ -133,10 +428,83 @@ impl SafeTensorsLoader {
     ) -> Option<String> {
         let name_for =
             |prefix: &str| format!("{prefix}layers.{layer_idx}.mlp.experts.{expert_idx}.{proj}");
-        ["model.", "language_model.model."]
+        // Three wrappers seen in the wild for the same text backbone:
+        // plain (`model.layers.N`), Kimi-VL / Kimi-K2.5
+        // (`language_model.model.layers.N`), and the GLM-5.3 multimodal
+        // export (`model.language_model.layers.N`, which pairs with the
+        // `text_config` nesting in its config.json).
+        ["model.", "language_model.model.", "model.language_model."]
             .into_iter()
             .map(name_for)
             .find(|name| self.files.tensor_info(name).is_some())
+    }
+
+    /// Streaming spec for `hf_name`, or `None` when the tensor cannot be
+    /// streamed at all.
+    ///
+    /// The NVFP4 branch is UNCONDITIONAL once the checkpoint has declared
+    /// NVFP4 and `hf_name` is a packed (`U8`) payload: either
+    /// `nvfp4_tensor_spec` produces a spec carrying an `Nvfp4Spec` that
+    /// locates both companions, or there is no spec. It deliberately does
+    /// NOT fall through to `ShardedSafeTensors::tensor_spec`.
+    ///
+    /// The fallthrough looked safe -- `SafeTensorsDtype::to_dtype()`
+    /// returns `None` for `U8`, so `tensor_spec` yields `None` for a
+    /// packed payload anyway -- but that made a refusal in THIS module
+    /// depend on a dtype table in another one, with no test tying them
+    /// together. The day `U8` gains a `to_dtype()` mapping, the
+    /// fallthrough would hand the streaming layer a spec describing
+    /// packed FP4 nibbles as a decoded dtype: silently wrong experts, no
+    /// error anywhere. Refusing here removes the dependency.
+    ///
+    /// A malformed companion pairing therefore degrades to `None` rather
+    /// than aborting, because the caller's contract (`try_tensor_spec`,
+    /// `try_per_expert_spec`) is `Option` -- but it is not silent: the
+    /// eager path is what runs next, and `load_tensor` re-resolves the
+    /// same companions and fails there with the full structured message.
+    /// The warning here exists so the reason streaming was skipped for
+    /// this tensor is visible even in the case where the eager path
+    /// happens to succeed.
+    fn streaming_spec(&self, hf_name: &str) -> Option<TensorSpec> {
+        if let Some(group_size) = self.nvfp4_group_size
+            && nvfp4::is_nvfp4_payload(&self.files, hf_name)
+        {
+            return match nvfp4::nvfp4_tensor_spec(&self.files, hf_name, group_size) {
+                Ok(spec) => spec,
+                Err(e) => {
+                    tracing::warn!("cannot stream NVFP4 tensor {hf_name}: {e}");
+                    None
+                }
+            };
+        }
+        self.files.tensor_spec(hf_name)
+    }
+
+    /// The FP8 block-scale geometry, or a refusal naming why there is
+    /// none.
+    ///
+    /// `fp8_block` is `None` exactly when `config.json` declared NVFP4, in
+    /// which case nothing in the checkpoint is supposed to be an FP8
+    /// *weight* (ModelOpt's `ignore` globs leave modules BF16, and the
+    /// `weight_scale` companions are F8_E4M3 but are never loaded as
+    /// tensors). Reaching here means the config and the payload disagree
+    /// about a tensor that IS being loaded, and the only block size on
+    /// offer would be the `[128, 128]` default -- the guess the NVFP4/FP8
+    /// disagreement arm in `load` already refuses by name. Refuse it here
+    /// too rather than decoding a scale grid against invented tiles.
+    fn fp8_block_or_refuse(&self, name: &str) -> ModelResult<[usize; 2]> {
+        self.fp8_block.ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "{name} is stored F8_E4M3, but config.json declares \
+                 quant_method=\"{}\" with quant_algo=\"{}\", which resolves no FP8 \
+                 block-scale geometry. Decoding it would mean guessing the \
+                 {:?} default tile, which indexes the scale grid wrongly and \
+                 produces noise rather than an error; refusing instead",
+                nvfp4::QUANT_METHOD,
+                nvfp4::QUANT_ALGO,
+                fp8::FP8_DEFAULT_BLOCK,
+            ))
+        })
     }
 
     /// Whether this architecture requires Gemma-style norm weight offset (+1).
@@ -226,6 +594,46 @@ impl ModelSource for SafeTensorsLoader {
             .tensor_data(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
 
+        // Block-scaled FP8: dequantize to BF16 here, before anything
+        // touches `info.shape`. The grid must be built from the STORED
+        // PyTorch [out, in] header shape; the [in, out] swap below is
+        // metadata-only and applying it to the scale grid would transpose
+        // the grid and silently corrupt every weight. FP8 tensors are 2-D
+        // projections in every checkpoint inspected (embeddings and all
+        // layernorms stay BF16 even inside FP8 shards), so this
+        // deliberately bypasses the Gemma norm offset — which is a no-op
+        // anyway, see `needs_gemma_norm_offset`.
+        if info.dtype == SafeTensorsDtype::F8E4M3 {
+            let block = self.fp8_block_or_refuse(hf_name)?;
+            let bf16 = fp8::load_fp8_tensor(&self.files, hf_name, info, data, block)
+                .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+            let shape = vec![info.shape[1], info.shape[0]];
+            let mut tensor = Tensor::new(bf16, shape, crate::tensor::DType::BF16)?;
+            tensor.set_name(name);
+            return Ok(tensor);
+        }
+
+        // Packed NVFP4: same discipline as the FP8 branch above, and for
+        // the same reason it sits here — the scale grid is indexed in
+        // STORED `[out, in]` orientation, so it must be built before the
+        // metadata swap. The stored header shape is `[out, in / 2]`, so
+        // the GGML shape comes from the grid's own logical column count
+        // rather than from `info.shape`, which would stamp a tensor half
+        // as wide as the bytes it carries.
+        if let Some(group_size) = self.nvfp4_group_size
+            && info.dtype == SafeTensorsDtype::U8
+            && nvfp4::is_nvfp4_payload(&self.files, hf_name)
+        {
+            let bf16 = nvfp4::load_nvfp4_tensor(&self.files, hf_name, info, data, group_size)
+                .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+            let grid = nvfp4::Nvfp4Grid::new(hf_name, info.shape[0], info.shape[1], group_size)
+                .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+            let mut tensor =
+                Tensor::new(bf16, grid.ggml_shape().to_vec(), crate::tensor::DType::BF16)?;
+            tensor.set_name(name);
+            return Ok(tensor);
+        }
+
         // Keep 2D half-precision weights native: every matmul consumer
         // (Linear, MoeExpert) routes non-F32 dtypes through the
         // half-capable vec_mat_q, and converting a bf16 checkpoint to F32
@@ -252,7 +660,9 @@ impl ModelSource for SafeTensorsLoader {
                 // Parse F32 values from raw bytes. We avoid bytemuck::cast_slice
                 // because the data offset within the mmap may not be 4-byte aligned,
                 // causing an alignment panic.
-                data.chunks_exact(4)
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect()
             }
@@ -289,8 +699,16 @@ impl ModelSource for SafeTensorsLoader {
         Ok(tensor)
     }
 
-    fn try_load_tensor(&self, name: &str) -> Option<Tensor> {
-        self.load_tensor(name).ok()
+    fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+        match self.load_tensor(name) {
+            Ok(t) => Ok(Some(t)),
+            // Absence is the question this method asks.
+            Err(ModelError::MissingTensor(_)) => Ok(None),
+            // Present but undecodable -- a damaged `_scale_inv`, a foreign
+            // FP8 scheme, a shape mismatch. Reporting None here would make
+            // the caller build a different model in silence.
+            Err(e) => Err(e),
+        }
     }
 
     fn streaming_config(&self) -> &StreamingConfig {
@@ -309,7 +727,7 @@ impl ModelSource for SafeTensorsLoader {
             return None;
         }
         let hf_name = self.name_mapper.to_hf(name)?;
-        self.files.tensor_spec(hf_name)
+        self.streaming_spec(hf_name)
     }
 
     fn try_per_expert_spec(
@@ -320,7 +738,7 @@ impl ModelSource for SafeTensorsLoader {
     ) -> Option<TensorSpec> {
         let proj_name = expert_proj_hf_suffix(proj);
         let hf_name = self.expert_tensor_name(layer_idx, expert_idx, proj_name)?;
-        self.files.tensor_spec(&hf_name)
+        self.streaming_spec(&hf_name)
     }
 }
 
@@ -385,12 +803,78 @@ impl SafeTensorsLoader {
 
         let out_dim = first_info.shape[0];
         let in_dim = first_info.shape[1];
-        let expert_size = out_dim * in_dim;
         let first_dtype = first_info.dtype;
 
         // Raw bytes, expert-major; dtype preserved (see below).
-        let mut batched_data: Vec<u8> =
-            Vec::with_capacity(n_experts * expert_size * first_dtype.element_size());
+        // NVFP4 experts are packed two elements per byte, so the header's
+        // `in_dim` is half the logical width; resolve the geometry once
+        // here so the capacity hint, the shape validation and the stamped
+        // shape all speak in logical elements.
+        let nvfp4_group_size = self
+            .nvfp4_group_size
+            .filter(|_| nvfp4::is_nvfp4_payload(&self.files, &first_hf_name));
+        let logical_in_dim = match nvfp4_group_size {
+            Some(_) => in_dim.checked_mul(2).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "NVFP4 expert {first_hf_name} declares {in_dim} packed columns, \
+                     whose logical width overflows"
+                ))
+            })?,
+            None => in_dim,
+        };
+        // Dequantized outputs are BF16 (2 bytes/element) regardless of how
+        // narrow the source encoding was, so the capacity hint uses the
+        // OUTPUT element size and the LOGICAL element count.
+        let out_element_size =
+            if first_dtype == SafeTensorsDtype::F8E4M3 || nvfp4_group_size.is_some() {
+                2
+            } else {
+                first_dtype.element_size()
+            };
+        // Pin the declared shape to the bytes the header actually reserves
+        // for the tensor BEFORE it is used to size anything. `out_dim`,
+        // `in_dim` and `n_experts` all come from attacker-controlled
+        // `config.json` / SafeTensors header input, and a crafted header
+        // can claim any dimensions it likes; the `data_offsets` span is
+        // the one number the rest of the file has to agree with. Checking
+        // here also means the `checked_mul` chain below is bounding a
+        // shape that is already known to be real.
+        let declared_span = out_dim
+            .checked_mul(in_dim)
+            .and_then(|numel| numel.checked_mul(first_dtype.element_size()))
+            .ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "expert {first_hf_name} declares shape [{out_dim}, {in_dim}], \
+                     whose byte size overflows"
+                ))
+            })?;
+        let actual_span = first_info.data_end.saturating_sub(first_info.data_start);
+        if declared_span != actual_span {
+            return Err(ModelError::ConfigError(format!(
+                "expert {first_hf_name} declares shape [{out_dim}, {in_dim}] of \
+                 {first_dtype:?}, which needs {declared_span} bytes, but its \
+                 data_offsets span {actual_span} bytes"
+            )));
+        }
+        // Capacity for the DEQUANTIZED buffer. Every factor is
+        // header-derived, so the product is chained through `checked_mul`:
+        // `Vec::with_capacity` does not return a `Result` on an absurd
+        // request, it calls `handle_alloc_error`, which ABORTS the process
+        // -- turning a corrupt header into a crash with no diagnostic
+        // instead of the `ModelError` every other malformed-input path
+        // here produces.
+        let capacity = out_dim
+            .checked_mul(logical_in_dim)
+            .and_then(|expert_size| expert_size.checked_mul(out_element_size))
+            .and_then(|expert_bytes| expert_bytes.checked_mul(n_experts))
+            .ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "{n_experts} experts of [{out_dim}, {logical_in_dim}] at \
+                     {out_element_size} bytes/element (from {first_hf_name}) overflow \
+                     the addressable buffer size"
+                ))
+            })?;
+        let mut batched_data: Vec<u8> = Vec::with_capacity(capacity);
 
         // Load and concatenate all experts
         for expert_idx in 0..n_experts {
@@ -411,6 +895,16 @@ impl SafeTensorsLoader {
                 .tensor_data(&hf_name)
                 .ok_or_else(|| ModelError::MissingTensor(hf_name.clone()))?;
 
+            // Rank first: only expert 0's rank was checked above, and `||`
+            // short-circuits on the left, so an expert of shape [out_dim]
+            // reaches `info.shape[1]` and panics on file-controlled data
+            // three lines before the ConfigError below could catch it.
+            if info.shape.len() != 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "Expert {} has shape {:?}, expected 2D",
+                    hf_name, info.shape
+                )));
+            }
             // Validate shape consistency
             if info.shape[0] != out_dim || info.shape[1] != in_dim {
                 return Err(ModelError::ConfigError(format!(
@@ -427,13 +921,40 @@ impl SafeTensorsLoader {
                     hf_name, info.dtype, first_dtype
                 )));
             }
-            batched_data.extend_from_slice(data);
+            if let Some(group_size) = nvfp4_group_size {
+                // Every NVFP4 expert carries its own `weight_scale` grid
+                // AND its own `weight_scale_2` global scale, so the fused
+                // buffer cannot be dequantized after the fact from a
+                // single companion pair — it has to happen here, per
+                // expert, before the bytes are appended.
+                let dequantized =
+                    nvfp4::load_nvfp4_tensor(&self.files, &hf_name, info, data, group_size)
+                        .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+                batched_data.extend_from_slice(&dequantized);
+            } else if first_dtype == SafeTensorsDtype::F8E4M3 {
+                // Every FP8 expert carries its OWN independent scale grid,
+                // so the fused buffer cannot be dequantized after the fact
+                // with a single companion — it has to happen here, per
+                // expert, before the bytes are appended.
+                let block = self.fp8_block_or_refuse(&hf_name)?;
+                let dequantized = fp8::load_fp8_tensor(&self.files, &hf_name, info, data, block)
+                    .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+                batched_data.extend_from_slice(&dequantized);
+            } else {
+                batched_data.extend_from_slice(data);
+            }
         }
 
         let dtype = match first_dtype {
             SafeTensorsDtype::F32 => crate::tensor::DType::F32,
             SafeTensorsDtype::BF16 => crate::tensor::DType::BF16,
             SafeTensorsDtype::F16 => crate::tensor::DType::F16,
+            // Dequantized above, per expert.
+            SafeTensorsDtype::F8E4M3 => crate::tensor::DType::BF16,
+            // Likewise, but only when the NVFP4 gate above actually fired;
+            // a `U8` expert in a checkpoint that is not NVFP4 falls to the
+            // unsupported arm below rather than being read as packed FP4.
+            SafeTensorsDtype::U8 if nvfp4_group_size.is_some() => crate::tensor::DType::BF16,
             other => {
                 return Err(ModelError::ConfigError(format!(
                     "Unsupported expert dtype {other:?} for {internal_name}"
@@ -447,7 +968,7 @@ impl SafeTensorsLoader {
         // sole consumer) needs only one convention. Each PyTorch row-major
         // [out, in] block is byte-identical to GGML [in, out]; bytes stay
         // expert-major (unchanged) — only the shape *metadata* changes here.
-        let shape = vec![in_dim, out_dim, n_experts];
+        let shape = vec![logical_in_dim, out_dim, n_experts];
         let mut tensor = Tensor::new(batched_data, shape, dtype)?;
         tensor.set_name(internal_name);
         Ok(tensor)
@@ -671,8 +1192,21 @@ pub(crate) mod tests {
         );
 
         let loader = SafeTensorsLoader::load(dir_path).unwrap();
-        assert!(loader.try_load_tensor("nonexistent.weight").is_none());
-        assert!(loader.try_load_tensor("token_embd.weight").is_some());
+        // Ok(None) for a genuinely absent tensor, Ok(Some) for a present
+        // one. A decode failure is now a third, distinct outcome and would
+        // panic this unwrap rather than masquerading as absence.
+        assert!(
+            loader
+                .try_load_tensor("nonexistent.weight")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            loader
+                .try_load_tensor("token_embd.weight")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -890,11 +1424,13 @@ pub(crate) mod tests {
 
         let (dir, n_experts) = write_tiny_moe_safetensors_fixture();
         let mut loader = SafeTensorsLoader::load(dir.path()).unwrap();
-        loader.set_streaming(StreamingConfig {
-            enabled: true,
-            cache: CacheMode::ViewOnly,
-            ..Default::default()
-        });
+        loader
+            .set_streaming(StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            })
+            .unwrap();
         assert!(loader.expert_store().is_some());
         for e in 0..n_experts {
             for proj in [ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down] {
@@ -914,7 +1450,7 @@ pub(crate) mod tests {
         assert_eq!(down_spec.shape, vec![8, 4]);
 
         // Disabled config clears the store.
-        loader.set_streaming(StreamingConfig::default());
+        loader.set_streaming(StreamingConfig::default()).unwrap();
         assert!(loader.expert_store().is_none());
     }
 }

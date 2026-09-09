@@ -9,8 +9,6 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::RagResult;
-
 /// Content types supported by the RAG system
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentType {
@@ -195,7 +193,7 @@ impl ContentExtractor {
 
     /// Detect content type from text
     pub fn detect_content_type(text: &str) -> ContentType {
-        let has_table = text.lines().any(|l| is_table_line(l));
+        let has_table = text.lines().any(is_table_line);
         let has_code = text.contains("```");
         let has_image = text.contains("![") && text.contains("](");
         // "Other text" = content that isn't solely table, code block, or image
@@ -427,25 +425,6 @@ fn parse_table(lines: &[String], source_uri: &str) -> (ContentElement, usize) {
         metadata,
     };
     (element, 0)
-}
-
-/// Trait for generating embeddings from different content types
-pub trait EmbeddingProvider: Send + Sync {
-    /// Generate embedding for text content
-    fn embed_text(&self, text: &str) -> RagResult<Vec<f32>>;
-
-    /// Generate embedding for an image (returns None if not supported)
-    fn embed_image(&self, _image_data: &[u8]) -> RagResult<Option<Vec<f32>>> {
-        Ok(None) // Default: not supported
-    }
-
-    /// Get the embedding dimension
-    fn dimension(&self) -> usize;
-
-    /// Supported content types
-    fn supported_types(&self) -> Vec<ContentType> {
-        vec![ContentType::Text]
-    }
 }
 
 #[cfg(test)]

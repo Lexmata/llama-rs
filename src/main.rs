@@ -1,23 +1,15 @@
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use llama_rs::Model;
-use llama_rs::config::Config;
+use llama_rs::cli_args::DistributedArgs;
+use llama_rs::config::{Config, resolve_model_path};
 use llama_rs::engine::{ChatEngine, Engine, EngineConfig};
 use llama_rs::gguf::{GgufFile, MetadataValue};
 #[cfg(feature = "huggingface")]
 use llama_rs::huggingface::{HfClient, RepoType, format_bytes};
 use llama_rs::model::ModelLoader;
-
-/// `--dsa on|off` toggle. A `ValueEnum` (rather than a free-form `String`)
-/// so the parser rejects unrecognized values — a mistyped `--dsa of` errors
-/// instead of silently enabling DSA.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, ValueEnum)]
-enum DsaToggle {
-    On,
-    Off,
-}
 
 #[derive(Parser)]
 #[command(name = "llama-rs")]
@@ -43,6 +35,41 @@ enum Commands {
         /// Show all metadata (verbose)
         #[arg(short, long)]
         verbose: bool,
+    },
+
+    /// Convert a SafeTensors checkpoint to GGUF, quantizing as it goes
+    Convert {
+        /// Source: a local SafeTensors directory, or `owner/repo` to fetch
+        /// from HuggingFace
+        source: String,
+
+        /// Output .gguf path. With --max-shard-size this is the stem the
+        /// `-00001-of-000NN` names are derived from.
+        #[arg(short, long)]
+        output: String,
+
+        /// Quantization for ordinary 2-D weights. Routers and the MTP head
+        /// are always Q8_0, 1-D tensors stay F32, and anything the block
+        /// size cannot divide steps down a tier.
+        #[arg(long, default_value = "q4_k")]
+        quantize: String,
+
+        /// Split the output once a shard reaches this size, e.g. `4G`
+        #[arg(long)]
+        max_shard_size: Option<String>,
+
+        /// Where to put downloaded shards when SOURCE is a repo id.
+        /// Needs room for one input shard, not the whole checkpoint.
+        #[arg(long)]
+        scratch: Option<String>,
+
+        /// Start over rather than continuing from an existing manifest
+        #[arg(long)]
+        no_resume: bool,
+
+        /// Quantization worker threads [default: every core]
+        #[arg(long)]
+        threads: Option<usize>,
     },
 
     /// Run inference on a model
@@ -78,32 +105,10 @@ enum Commands {
         #[arg(long)]
         seed: Option<u64>,
 
-        /// Use GPU acceleration (CUDA)
-        #[arg(long)]
-        gpu: bool,
-
-        /// Max context length for KV cache (reduces VRAM usage)
-        #[arg(long)]
-        ctx_len: Option<usize>,
-
         /// MTP speculative decoding (DeepSeek V3 models with an MTP head;
         /// greedy sampling only)
         #[arg(long)]
         mtp: bool,
-
-        /// Enable/disable DSA (DeepSeek Sparse Attention) sparse selection
-        /// for GLM-5.2 models. Default: on. Has no effect on non-GLM models.
-        /// Unrecognized values are rejected by the parser (not silently
-        /// treated as "on").
-        #[arg(long, default_value_t = DsaToggle::On, value_enum)]
-        dsa: DsaToggle,
-
-        /// Override DSA's top-k selection size (default: from the model's
-        /// own metadata). Must be at least 1 — `0` is rejected, since it
-        /// would select no positions at all; use `--dsa off` to disable DSA.
-        /// Ignored when `--dsa off`.
-        #[arg(long, value_name = "N")]
-        dsa_topk: Option<usize>,
 
         /// Use Hailo AI accelerator for inference
         #[arg(long)]
@@ -122,59 +127,15 @@ enum Commands {
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
 
-        /// Stream MoE expert weights from disk instead of loading them into RAM
-        /// (for models larger than RAM). Opt-in; see docs.
-        #[arg(long, default_value_t = false)]
-        streaming: bool,
-
-        /// RAM budget for the streaming expert cache: "50%", "24G", "512M", or bytes.
-        /// Default: 50% of available RAM.
-        #[arg(long, value_name = "SIZE")]
-        streaming_budget: Option<String>,
-
-        /// Loader threads for streaming fetches.
-        #[arg(long, default_value_t = 8)]
-        streaming_io_threads: usize,
-
-        /// Streaming cache mode: "lru" (default) or "off" (zero-copy debug mode).
-        #[arg(long, default_value = "lru")]
-        streaming_cache: String,
-
-        /// Requantize cached expert weights to shrink resident cache footprint.
-        /// Only "q8_0" is supported; requires --streaming-cache lru (default: off).
-        #[arg(long, value_name = "MODE")]
-        streaming_requant: Option<String>,
-
-        /// Path to the expert-usage learning cache, or "off" to disable
-        /// persistence. Default: `<model>.llrs-usage` next to the model.
-        #[arg(long, value_name = "PATH|off")]
-        streaming_usage_file: Option<String>,
-
-        /// RAM budget for pinning "hot" experts predicted from the usage
-        /// file: "50%", "24G", "512M", or bytes. Default: streaming budget
-        /// minus working-set headroom when a usage file exists.
-        #[arg(long, value_name = "SIZE")]
-        streaming_pin_budget: Option<String>,
-
-        /// Re-pin this many experts per generation step based on updated
-        /// usage stats (default: 0, off).
-        #[arg(long, default_value_t = 0)]
-        streaming_repin: usize,
-
-        /// Prefetch mode: off | deferred (background-fetch the routed union
-        /// during multi-token prefill; no effect on decode) | lookahead (also
-        /// speculatively fetch the next layer's predicted experts,
-        /// experimental).
-        #[arg(long, default_value = "off")]
-        streaming_prefetch: String,
-
-        /// VRAM budget for the CUDA hybrid expert cache: "18G", "512M", or
-        /// bytes. Only used with --gpu + --streaming on a DeepSeek model.
-        /// Default: a fixed 12 GiB cap (device-aware free-VRAM sizing is not
-        /// yet implemented). On GPUs with <24 GB VRAM the default can
-        /// over-commit — pass an explicit value on smaller cards.
-        #[arg(long, value_name = "SIZE")]
-        streaming_vram_budget: Option<String>,
+        /// `--distributed`, `--gpu`, `--ctx-len`, `--dsa[-topk]` and the
+        /// streaming knobs, declared once in the library so
+        /// `llama-rs-server` takes exactly the same flags.
+        #[command(flatten)]
+        // Boxed: this bundles ~450 bytes of streaming and cluster options,
+        // and every other `Commands` variant would otherwise carry that
+        // weight too (clippy::large_enum_variant). `clap` flattens through
+        // a `Box` and field access derefs, so nothing else changes.
+        dist: Box<DistributedArgs>,
     },
 
     /// Interactive chat mode (local model or remote server)
@@ -239,32 +200,6 @@ enum Commands {
         /// KV cache type: f32 (default), turboquant2, turboquant3, turboquant2-qjl, turboquant3-qjl
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
-    },
-
-    /// Start HTTP server with OpenAI-compatible API
-    #[cfg(feature = "server")]
-    Serve {
-        /// Path to the GGUF model file
-        model: String,
-
-        /// Host address to bind to
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-
-        /// Port to listen on
-        #[arg(short, long, default_value = "8080")]
-        port: u16,
-
-        /// Enable RAG with PostgreSQL/pgvector database URL
-        /// Format: postgres://user:pass@host:port/database
-        #[cfg(feature = "rag")]
-        #[arg(long, env = "RAG_DATABASE_URL")]
-        rag_database_url: Option<String>,
-
-        /// Path to RAG config file (alternative to --rag-database-url)
-        #[cfg(feature = "rag")]
-        #[arg(long)]
-        rag_config: Option<String>,
     },
 
     /// Quantize a model to a different format
@@ -736,6 +671,7 @@ enum ModelAction {
 }
 
 fn main() {
+    llama_rs::logging::install_tracing();
     let cli = Cli::parse();
 
     // Load configuration with precedence: CLI > env > config file > defaults
@@ -752,6 +688,29 @@ fn main() {
     };
 
     match cli.command {
+        Commands::Convert {
+            source,
+            output,
+            quantize,
+            max_shard_size,
+            scratch,
+            no_resume,
+            threads,
+        } => {
+            if let Err(e) = run_convert(
+                &source,
+                &output,
+                &quantize,
+                max_shard_size.as_deref(),
+                scratch.as_deref(),
+                !no_resume,
+                threads,
+            ) {
+                eprintln!("Conversion failed: {e}");
+                std::process::exit(1);
+            }
+        }
+
         Commands::Info { model, verbose } => {
             let model_path = resolve_model_path(&model, &cfg);
             if let Err(e) = show_info(&model_path, verbose) {
@@ -768,25 +727,12 @@ fn main() {
             top_p,
             repeat_penalty,
             seed,
-            gpu,
-            ctx_len,
             mtp,
-            dsa,
-            dsa_topk,
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
             kv_cache_type,
-            streaming,
-            streaming_budget,
-            streaming_io_threads,
-            streaming_cache,
-            streaming_requant,
-            streaming_usage_file,
-            streaming_pin_budget,
-            streaming_repin,
-            streaming_prefetch,
-            streaming_vram_budget,
+            dist,
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
@@ -796,58 +742,15 @@ fn main() {
             config.top_p = top_p.unwrap_or(config.top_p);
             config.repeat_penalty = repeat_penalty.unwrap_or(config.repeat_penalty);
             config.seed = seed.or(config.seed);
-            config.use_gpu = gpu || config.use_gpu;
             config.tokenizer_path = tokenizer;
-            config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
-            config.dsa_enabled = matches!(dsa, DsaToggle::On);
-            config.dsa_top_k = dsa_topk.or(config.dsa_top_k);
             let model_path = resolve_model_path(&model, &cfg);
-            match llama_rs::model::streaming::streaming_config_from_flags(
-                streaming,
-                streaming_budget.as_deref(),
-                streaming_io_threads,
-                &streaming_cache,
-                streaming_requant.as_deref(),
-                streaming_usage_file.as_deref(),
-                streaming_pin_budget.as_deref(),
-                streaming_repin,
-                &streaming_prefetch,
-                streaming_vram_budget.as_deref(),
-                llama_rs::model::streaming::available_ram_bytes(),
-            ) {
-                Ok(mut streaming_cfg) => {
-                    // The config builder doesn't know the model path, so the
-                    // default usage-file location (derived from it) is
-                    // filled in here — but only when the flag wasn't
-                    // explicitly "off".
-                    if streaming_cfg.enabled
-                        && streaming_cfg.usage_file.is_none()
-                        && streaming_usage_file.as_deref() != Some("off")
-                    {
-                        let model_path_buf = std::path::Path::new(&model_path);
-                        streaming_cfg.usage_file = Some(if model_path_buf.is_dir() {
-                            model_path_buf.join("llrs-usage")
-                        } else {
-                            let stem = model_path_buf
-                                .file_stem()
-                                .map(std::ffi::OsStr::to_os_string)
-                                .unwrap_or_else(|| model_path_buf.as_os_str().to_os_string());
-                            let mut file_name = stem;
-                            file_name.push(".llrs-usage");
-                            model_path_buf
-                                .parent()
-                                .filter(|p| !p.as_os_str().is_empty())
-                                .map(|p| p.join(&file_name))
-                                .unwrap_or_else(|| std::path::PathBuf::from(&file_name))
-                        });
-                    }
-                    config.streaming = Some(streaming_cfg);
-                }
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
-                }
+            // `--distributed`, `--gpu`, `--ctx-len`, `--dsa[-topk]` and the
+            // streaming knobs are folded in by the shared group so this and
+            // `llama-rs-server` cannot disagree about what they mean.
+            if let Err(e) = dist.apply(&mut config, &model_path, dist.distributed.as_deref()) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
             }
             #[cfg(feature = "hailo")]
             {
@@ -955,65 +858,6 @@ fn main() {
                     eprintln!("Error: {}", e);
                     std::process::exit(1);
                 }
-            }
-        }
-        #[cfg(feature = "server")]
-        Commands::Serve {
-            model,
-            host,
-            port,
-            #[cfg(feature = "rag")]
-            rag_database_url,
-            #[cfg(feature = "rag")]
-            rag_config,
-        } => {
-            let model_path = resolve_model_path(&model, &cfg);
-            let host = if host == "127.0.0.1" && cfg.server.host != "127.0.0.1" {
-                cfg.server.host.clone()
-            } else {
-                host
-            };
-            let port = if port == 8080 && cfg.server.port != 8080 {
-                cfg.server.port
-            } else {
-                port
-            };
-
-            // Determine RAG database URL
-            #[cfg(feature = "rag")]
-            let rag_url = if let Some(url) = rag_database_url {
-                Some(url)
-            } else if let Some(config_path) = rag_config {
-                match llama_rs::rag::RagConfig::load(Some(&config_path)) {
-                    Ok(config) => Some(config.connection_string().to_string()),
-                    Err(e) => {
-                        eprintln!("Warning: Failed to load RAG config: {}", e);
-                        cfg.server.rag_database_url.clone()
-                    }
-                }
-            } else if cfg.server.rag_database_url.is_some() {
-                cfg.server.rag_database_url.clone()
-            } else {
-                match llama_rs::rag::RagConfig::load(None::<&str>) {
-                    Ok(config) if !config.connection_string().is_empty() => {
-                        Some(config.connection_string().to_string())
-                    }
-                    _ => None,
-                }
-            };
-
-            #[cfg(not(feature = "rag"))]
-            let rag_url: Option<String> = None;
-
-            if let Err(e) = run_server(
-                &model_path,
-                &host,
-                port,
-                cfg.generation.max_context_len,
-                rag_url,
-            ) {
-                eprintln!("Error: {}", e);
-                std::process::exit(1);
             }
         }
         Commands::Quantize {
@@ -1237,46 +1081,35 @@ fn generate_manpages(output_dir: &str) -> Result<(), Box<dyn std::error::Error>>
 // treated a match as "not passed", so `--top-k 40` (or any flag explicitly
 // set to its own default) silently lost to the config file.
 
-/// Resolve the model path: CLI positional arg wins, then config file, then empty.
-fn resolve_model_path(cli_model: &str, cfg: &Config) -> String {
-    if !cli_model.is_empty() {
-        cli_model.to_string()
-    } else {
-        cfg.model.path.clone().unwrap_or_default()
-    }
-}
-
-#[cfg(feature = "server")]
-fn run_server(
-    model_path: &str,
-    host: &str,
-    port: u16,
-    max_context_len: usize,
-    rag_database_url: Option<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(feature = "rag"))]
-    let _ = rag_database_url;
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
-        llama_rs::server::run_server(llama_rs::server::ServerConfig {
-            host: host.to_string(),
-            port,
-            model_path: model_path.to_string(),
-            max_concurrent: 1,
-            max_queue_depth: 64,
-            max_context_len,
-            #[cfg(feature = "rag")]
-            rag_database_url,
-        })
-        .await
-    })
-}
-
 fn run_inference(
     model_path: &str,
     prompt: Option<&str>,
     config: EngineConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // A distributed model bridges into async with `block_in_place` on every
+    // forward, which needs a multi-thread runtime worker underneath it. Enter
+    // one here and re-enter this function inside it; the second pass finds a
+    // runtime and proceeds normally.
+    #[cfg(feature = "distributed")]
+    if config.distributed_cluster.is_some()
+        && llama_rs::distributed::multi_thread_runtime().is_none()
+    {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let owned_path = model_path.to_string();
+        let owned_prompt = prompt.map(str::to_string);
+        return rt.block_on(async move {
+            tokio::task::block_in_place(move || {
+                run_inference(&owned_path, owned_prompt.as_deref(), config)
+            })
+        });
+    }
+    #[cfg(not(feature = "distributed"))]
+    if config.distributed_cluster.is_some() {
+        return Err("--distributed requires a build with --features distributed".into());
+    }
+
     if let Ok(gguf) = GgufFile::open(model_path)
         && let Some(arch_str) = gguf.data.get_string("general.architecture")
     {
@@ -1294,6 +1127,9 @@ fn run_inference(
     }
 
     let n_predict = config.max_tokens;
+    // Captured before the move: the run summary below needs to know whether
+    // this was a cluster run to attribute its GPU counters correctly.
+    let is_distributed = config.distributed_cluster.is_some();
     let mut engine_config = config;
     engine_config.model_path = model_path.to_string();
     let use_mtp = engine_config.use_mtp;
@@ -1327,13 +1163,27 @@ fn run_inference(
     println!();
     eprintln!("\nGenerated {} tokens", count);
     if let Some((hits, fallbacks)) = engine.backend().gpu_stats() {
-        eprintln!("GPU dispatch: {hits} hits, {fallbacks} cpu fallbacks");
+        // These count THIS process's own dispatches. In a cluster run the
+        // transformer layers execute on the shards, and all this backend
+        // does locally is the embedding, final norm and LM head -- so the
+        // line reads "0 hits, N cpu fallbacks" even when every shard is
+        // running its layers on its GPU. Say whose numbers they are, or
+        // the next person reads a working GPU cluster as a broken one.
+        if is_distributed {
+            eprintln!(
+                "GPU dispatch (this node's embedding/LM head only; the shards \
+                 report their own): {hits} hits, {fallbacks} cpu fallbacks"
+            );
+        } else {
+            eprintln!("GPU dispatch: {hits} hits, {fallbacks} cpu fallbacks");
+        }
     }
     if let Some(store) = engine.expert_store() {
         store.on_generation_end();
         let stats = store.stats();
-        // eprintln (not tracing): the CLI installs no subscriber, and
-        // the perf report reads these counters.
+        // eprintln, not tracing: this is requested output, not a log
+        // record -- the perf report reads these counters, so they must
+        // appear whatever RUST_LOG says.
         eprintln!("Streaming expert store stats: {:?}", stats);
     }
 
@@ -3067,4 +2917,119 @@ fn run_council(
         }
         Ok(())
     })
+}
+
+/// `llama-rs convert` — SafeTensors to GGUF.
+///
+/// A bare `owner/repo` SOURCE is fetched from HuggingFace; anything that
+/// exists as a directory is converted in place. The distinction is made by
+/// looking at the filesystem first, so a local directory called `a/b` is
+/// never mistaken for a repo id.
+fn run_convert(
+    source: &str,
+    output: &str,
+    quantize: &str,
+    max_shard_size: Option<&str>,
+    scratch: Option<&str>,
+    resume: bool,
+    threads: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use llama_rs::convert::run::{ConvertOptions, convert_directory};
+    use llama_rs::gguf::GgmlType;
+
+    let target = match quantize.to_lowercase().as_str() {
+        "q4_k" | "q4k" => GgmlType::Q4K,
+        "q5_k" | "q5k" => GgmlType::Q5K,
+        "q6_k" | "q6k" => GgmlType::Q6K,
+        "q8_0" | "q8" => GgmlType::Q8_0,
+        "f32" => GgmlType::F32,
+        other => {
+            return Err(format!(
+                "unknown quantization {other:?}; expected one of q4_k, q5_k, q6_k, q8_0, f32"
+            )
+            .into());
+        }
+    };
+
+    let max_shard_bytes = match max_shard_size {
+        Some(spec) => Some(parse_size(spec)?),
+        None => None,
+    };
+
+    let opts = ConvertOptions {
+        target,
+        max_shard_bytes,
+        resume,
+        threads,
+    };
+    let out_path = std::path::Path::new(output);
+
+    let src_path = std::path::Path::new(source);
+    let summary = if src_path.is_dir() {
+        convert_directory(src_path, out_path, &opts)?
+    } else {
+        #[cfg(not(feature = "huggingface"))]
+        {
+            let _ = scratch;
+            return Err(format!(
+                "{source} is not a directory, and this build has no HuggingFace \
+                 support to fetch it as a repository (build with --features \
+                 huggingface)"
+            )
+            .into());
+        }
+        #[cfg(feature = "huggingface")]
+        let scratch = scratch.map(std::path::PathBuf::from).unwrap_or_else(|| {
+            out_path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("llama-rs-convert-scratch")
+        });
+        #[cfg(feature = "huggingface")]
+        {
+            eprintln!(
+                "streaming {source} through {} -- one input shard resident at a time",
+                scratch.display()
+            );
+            llama_rs::convert::hub::convert_from_hub(source, out_path, &scratch, &opts, true)?
+        }
+    };
+
+    println!(
+        "Converted {} tensor(s) into {} shard(s) ({} already done)",
+        summary.tensors, summary.shards_written, summary.shards_skipped
+    );
+    if !summary.index_restored {
+        eprintln!(
+            "warning: the source checkpoint's model.safetensors.index.json was \
+             narrowed during conversion and could not be restored; fix it before \
+             anything else reads that directory"
+        );
+    }
+    if !summary.unmapped.is_empty() {
+        eprintln!(
+            "warning: {} source tensor(s) had no GGUF name and were NOT written:",
+            summary.unmapped.len()
+        );
+        for n in &summary.unmapped {
+            eprintln!("  {n}");
+        }
+    }
+    Ok(())
+}
+
+/// Parse a size like `4G`, `512M`, or a raw byte count.
+fn parse_size(spec: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let s = spec.trim();
+    let (digits, mult) = match s.chars().last() {
+        Some('G') | Some('g') => (&s[..s.len() - 1], 1024u64 * 1024 * 1024),
+        Some('M') | Some('m') => (&s[..s.len() - 1], 1024u64 * 1024),
+        Some('K') | Some('k') => (&s[..s.len() - 1], 1024u64),
+        _ => (s, 1),
+    };
+    let n: u64 = digits.trim().parse().map_err(|_| {
+        format!("cannot parse size {spec:?}; expected e.g. 4G, 512M or a byte count")
+    })?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("size {spec:?} overflows").into())
 }

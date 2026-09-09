@@ -2,6 +2,7 @@
 
 mod blocks;
 mod dequant;
+pub(crate) mod fp8;
 mod gpu_quantize;
 mod iq_grids;
 mod iq_quants;

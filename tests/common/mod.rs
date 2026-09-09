@@ -301,10 +301,266 @@ fn st_bf16_bytes(vals: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// Per-expert projection dtype for a SafeTensors MoE fixture.
+///
+/// An enum rather than two bools: "F32 and FP8 at once" is not a thing,
+/// and the enum rules it out at compile time instead of needing a runtime
+/// assert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StExpertDtype {
+    /// The original DeepSeek-V2-Lite / Qwen3-MoE fixture convention.
+    Bf16,
+    /// GLM fixture.
+    F32,
+    /// DeepSeek-style block-scaled `F8_E4M3` with `*.weight_scale_inv`
+    /// companions, at [`ST_FP8_BLOCK`] geometry.
+    Fp8,
+    /// NVIDIA ModelOpt NVFP4: packed `U8` (two E2M1 per byte) with
+    /// `*.weight_scale` (`F8_E4M3`, one per [`ST_NVFP4_GROUP`] elements)
+    /// and scalar `*.weight_scale_2` (`F32`) companions.
+    Nvfp4,
+}
+
+/// Group size for the NVFP4 fixture. NVFP4 is defined at 16 and
+/// `SafeTensorsLoader` refuses anything else, so the fixture's tensors are
+/// all a multiple of 16 wide (unlike the 8-wide FP8/BF16 fixtures).
+pub const ST_NVFP4_GROUP: usize = 16;
+
+/// E2M1 nibble/value pairs, each exact in f32 so expectations need no
+/// tolerance.
+///
+/// SEVEN entries, not eight, for the same reason `ST_FP8_BLOCK` is 3x3 and
+/// not 128x128: the table length must not divide the strides the fixture
+/// indexes it by, or the generated data aliases and the tests stop being
+/// able to fail. With eight entries and a per-expert seed stride of 1000
+/// (`8 | 1000`) every expert in a layer came out byte-identical, so a
+/// loader that decoded every expert against expert 0's scales passed; and
+/// with a 256-wide row (`8 | 256`) every row came out identical, so a
+/// dequantizer that read row 0 for every row passed too. Seven divides
+/// neither.
+const ST_NVFP4_NIBBLES: [(u8, f32); 7] = [
+    (0x1, 0.5),
+    (0x2, 1.0),
+    (0x3, 1.5),
+    (0x9, -0.5),
+    (0xA, -1.0),
+    (0xD, -3.0),
+    (0x7, 6.0),
+];
+
+/// Non-negative E4M3 block scales for the NVFP4 fixture.
+///
+/// THREE entries, chosen against the coefficients the generator below
+/// actually indexes this table by — `(r * 2 + g + seed) % 3`, not the
+/// `groups_per_row` an earlier version of this comment claimed:
+///
+/// - adjacent EXPERTS differ because the per-expert seed stride is 1000
+///   and `1000 % 3 == 1`, so consecutive experts start the sequence at
+///   different phases;
+/// - adjacent ROWS differ because the row coefficient is 2 and
+///   `2 % 3 != 0`, so row `r + 1` is row `r`'s scale run rotated by two.
+///   A rotation only matters if the run is long enough to notice it, and
+///   it is: a length-`groups_per_row` window of a period-3 sequence
+///   shifted by 2 is never equal to itself for any window length, since
+///   equality would need `3 | 2`.
+///
+/// Change either coefficient and re-check both conditions — three
+/// divides neither 1000 nor 2 today, and the tests built on this fixture
+/// stop being able to fail if that ever ceases to hold.
+///
+/// They must be non-negative — a symmetric per-group quantizer's
+/// scale is `amax / 6`, and the loader refuses a negative one.
+const ST_NVFP4_SCALES: [(u8, f32); 3] = [(0x38, 1.0), (0x30, 0.5), (0x3C, 1.5)];
+
+/// One synthetic NVFP4 tensor: the packed payload, both companions as
+/// they are stored, and the exact values a correct decode must produce.
+pub struct Nvfp4Fixture {
+    /// Two E2M1 values per byte, row-major.
+    pub packed: Vec<u8>,
+    /// `_scale` payload: one E4M3 byte per group.
+    pub block_scales: Vec<u8>,
+    /// Shape the `_scale` companion declares, `[rows, groups_per_row]`.
+    pub block_scale_shape: Vec<usize>,
+    /// `_scale_2` payload: one little-endian f32.
+    pub global_scale: Vec<u8>,
+    /// Exact dequantized values, row-major over the LOGICAL shape.
+    pub expected: Vec<f32>,
+}
+
+/// Build an NVFP4 tensor plus both scale companions.
+///
+/// `rows`/`cols` are the LOGICAL PyTorch `[out_features, in_features]`
+/// dimensions; `cols` must be a multiple of `ST_NVFP4_GROUP`. The expected
+/// values are exact, so an integration test recomputes them by calling
+/// this with the same arguments rather than duplicating the decode rule.
+///
+/// The low nibble of byte `i` is logical column `2i` — the order
+/// `llama_rs::safetensors::nvfp4` documents and verifies against the real
+/// checkpoint.
+pub fn st_nvfp4_packed(rows: usize, cols: usize, seed: u32) -> Nvfp4Fixture {
+    assert!(rows > 0 && cols > 0);
+    assert!(
+        cols.is_multiple_of(ST_NVFP4_GROUP),
+        "NVFP4 fixture columns must be a multiple of {ST_NVFP4_GROUP}"
+    );
+    let groups_per_row = cols / ST_NVFP4_GROUP;
+    // A global scale that is a power of two, so every product stays exact.
+    let global: f32 = 0.25;
+
+    // Index by `r` and `g` with coefficients coprime to the table length,
+    // so the row dependence survives and neither rows nor experts alias.
+    let block: Vec<(u8, f32)> = (0..rows * groups_per_row)
+        .map(|i| {
+            let (r, g) = (i / groups_per_row, i % groups_per_row);
+            ST_NVFP4_SCALES[(r * 2 + g + seed as usize) % ST_NVFP4_SCALES.len()]
+        })
+        .collect();
+
+    let mut packed = Vec::with_capacity(rows * cols / 2);
+    let mut expected = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in (0..cols).step_by(2) {
+            // `r * 3` rather than `r * cols`: `cols` is a multiple of the
+            // table length for every realistic width, which would erase the
+            // row dependence entirely. 3 is coprime to 7.
+            let n = ST_NVFP4_NIBBLES.len();
+            let (lo_n, lo_v) = ST_NVFP4_NIBBLES[(r * 3 + c + seed as usize) % n];
+            let (hi_n, hi_v) = ST_NVFP4_NIBBLES[(r * 3 + c + 1 + seed as usize) % n];
+            packed.push((hi_n << 4) | lo_n);
+            let scale = block[r * groups_per_row + c / ST_NVFP4_GROUP].1 * global;
+            expected.push(lo_v * scale);
+            expected.push(hi_v * scale);
+        }
+    }
+
+    Nvfp4Fixture {
+        packed,
+        block_scales: block.iter().map(|(b, _)| *b).collect(),
+        block_scale_shape: vec![rows, groups_per_row],
+        global_scale: global.to_le_bytes().to_vec(),
+        expected,
+    }
+}
+
+/// Scale-block geometry for the FP8 fixture.
+///
+/// Deliberately NOT 128x128: the SafeTensors fixtures are hidden=8 /
+/// expert_ffn=8, so a 128x128 block would give one degenerate 1x1 grid per
+/// tensor and exercise neither multi-block row-major indexing nor partial
+/// tail tiles. 3x3 over an 8-wide axis gives a 3x3 grid whose last row-
+/// and column-block is a real 2-wide tail. The loader reads this from
+/// `config.json`'s `quantization_config.weight_block_size`.
+pub const ST_FP8_BLOCK: [usize; 2] = [3, 3];
+
+/// E4M3 byte patterns whose decoded values are exact binary fractions.
+///
+/// Paired with the power-of-two scales below, every dequantized product is
+/// exactly representable and survives the loader's BF16 narrowing
+/// bit-for-bit — so FP8 fixture assertions can be exact equality rather
+/// than a tolerance.
+///
+/// SEVEN entries, and seven scale variants, deliberately: consecutive
+/// experts are seeded 1000 apart, and 1000 is 2^3 * 5^3, so a table length
+/// of 8 (or 5 scale variants) would make every expert's payload IDENTICAL
+/// to its neighbour's — which would quietly defeat the whole point of the
+/// per-expert scale-grid test. 7 divides neither.
+const ST_FP8_BYTES: [(u8, f32); 7] = [
+    (0x00, 0.0),
+    (0x38, 1.0),
+    (0xB8, -1.0),
+    (0x30, 0.5),
+    (0xB0, -0.5),
+    (0x3C, 1.5),
+    (0x34, 0.75),
+];
+
+/// Number of distinct per-tile scales. See [`ST_FP8_BYTES`] for why 7.
+const ST_FP8_SCALE_VARIANTS: usize = 7;
+
+/// Build a block-scaled FP8 tensor plus its `_scale_inv` companion.
+///
+/// `rows`/`cols` are the STORED PyTorch `[out_features, in_features]`
+/// dimensions. Returns `(fp8_bytes, scale_f32_le_bytes, scale_shape,
+/// exact_expected_values)`, where the expected values are in the same
+/// row-major order as the weight and are exact — an integration test can
+/// recompute them by calling this with the same arguments, without
+/// touching any crate-internal quantizer.
+///
+/// Scales are powers of two that vary with BOTH the tile index and
+/// `seed`, so a cross-expert scale bleed or a transposed grid read changes
+/// the values instead of going unnoticed. Magnitudes stay near the
+/// `st_gen_vals` range so an FP8 fixture is still safe to run a forward
+/// pass through.
+pub fn st_fp8_block_scaled(
+    rows: usize,
+    cols: usize,
+    block: [usize; 2],
+    seed: u32,
+) -> (Vec<u8>, Vec<u8>, Vec<usize>, Vec<f32>) {
+    let [block_rows, block_cols] = block;
+    assert!(block_rows > 0 && block_cols > 0 && rows > 0 && cols > 0);
+    let grid_rows = rows.div_ceil(block_rows);
+    let grid_cols = cols.div_ceil(block_cols);
+
+    let scales: Vec<f32> = (0..grid_rows * grid_cols)
+        .map(|i| 2f32.powi(-8 + ((i + seed as usize) % ST_FP8_SCALE_VARIANTS) as i32))
+        .collect();
+
+    let mut fp8 = Vec::with_capacity(rows * cols);
+    let mut expected = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            let (byte, value) = ST_FP8_BYTES[(r * cols + c + seed as usize) % ST_FP8_BYTES.len()];
+            fp8.push(byte);
+            expected.push(value * scales[(r / block_rows) * grid_cols + (c / block_cols)]);
+        }
+    }
+
+    let scale_bytes = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    (fp8, scale_bytes, vec![grid_rows, grid_cols], expected)
+}
+
+/// Emit one per-expert projection in `dtype`, plus its `_scale_inv`
+/// companion when the dtype is FP8.
+fn push_expert_projection(
+    entries: &mut Vec<StEntry>,
+    name: String,
+    rows: usize,
+    cols: usize,
+    vals: &[f32],
+    dtype: StExpertDtype,
+    seed: u32,
+) {
+    let shape = vec![rows, cols];
+    match dtype {
+        StExpertDtype::Bf16 => entries.push((name, shape, "BF16", st_bf16_bytes(vals))),
+        StExpertDtype::F32 => entries.push((name, shape, "F32", st_f32_bytes(vals))),
+        StExpertDtype::Fp8 => {
+            let (fp8_bytes, scale_bytes, scale_shape, _) =
+                st_fp8_block_scaled(rows, cols, ST_FP8_BLOCK, seed);
+            entries.push((format!("{name}_scale_inv"), scale_shape, "F32", scale_bytes));
+            entries.push((name, shape, "F8_E4M3", fp8_bytes));
+        }
+        StExpertDtype::Nvfp4 => {
+            let fx = st_nvfp4_packed(rows, cols, seed);
+            entries.push((
+                format!("{name}_scale"),
+                fx.block_scale_shape,
+                "F8_E4M3",
+                fx.block_scales,
+            ));
+            // ModelOpt writes the global scale rank-0.
+            entries.push((format!("{name}_scale_2"), vec![], "F32", fx.global_scale));
+            // The payload is half as wide as the logical tensor.
+            entries.push((name, vec![rows, cols / 2], "U8", fx.packed));
+        }
+    }
+}
+
 /// Deterministic small-magnitude values, decorrelated per tensor via `seed`
 /// (same convention as `gen_vals` above) — keeps the forward pass finite
 /// regardless of how many layers/experts/tokens are chained.
-fn st_gen_vals(n: usize, seed: u32) -> Vec<f32> {
+pub fn st_gen_vals(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
         .map(|i| {
             let x = (i as f32) * 0.7 + (seed as f32) * 1.3;
@@ -316,9 +572,9 @@ fn st_gen_vals(n: usize, seed: u32) -> Vec<f32> {
 /// One tensor entry destined for the SafeTensors file: HF name, shape
 /// (as stored, PyTorch `[out, in]` convention for 2D weights), dtype tag,
 /// and raw little-endian bytes.
-type StEntry = (String, Vec<usize>, &'static str, Vec<u8>);
+pub type StEntry = (String, Vec<usize>, &'static str, Vec<u8>);
 
-fn write_mixed_safetensors(path: &std::path::Path, entries: &[StEntry]) {
+pub fn write_mixed_safetensors(path: &std::path::Path, entries: &[StEntry]) {
     let mut data_buf = Vec::new();
     let mut header = serde_json::Map::new();
 
@@ -590,9 +846,11 @@ pub struct MoeFixtureDims {
     /// tensor (GLM/DeepSeek-V3 aux-loss-free routing bias). `false` by
     /// default.
     pub score_correction_bias: bool,
-    /// Per-expert projection dtype: `true` emits F32 (GLM fixture), `false`
-    /// (default, every pre-existing fixture) keeps the original BF16.
-    pub experts_f32: bool,
+    /// Per-expert projection dtype. `Bf16` is the original DeepSeek-V2-Lite
+    /// / Qwen3-MoE convention, `F32` the GLM fixture, `Fp8` the
+    /// block-scaled FP8 fixture (which additionally emits a
+    /// `*.weight_scale_inv` companion per projection).
+    pub expert_dtype: StExpertDtype,
     /// `Some(col)` biases `lm_head.weight` so column `col` dominates every
     /// row (`+= 5.0 + row * 0.01`), making greedy-argmax decode
     /// deterministic under any f32 reduction order — needed by fixtures
@@ -628,7 +886,7 @@ fn write_moe_safetensors_common(
         dense_intermediate,
         n_shared_experts,
         score_correction_bias,
-        experts_f32,
+        expert_dtype,
         lm_head_dominant_col,
     } = dims;
     std::fs::write(
@@ -765,9 +1023,11 @@ fn write_moe_safetensors_common(
         // Per-expert projections, distinct per-expert values (phase-1
         // fixture convention: seed the small-magnitude generator with
         // `e * 1000` so experts are distinguishable without blowing up the
-        // forward pass with raw weight magnitudes of that size). BF16 by
-        // default (existing DeepSeek-V2-Lite/Qwen3-MoE convention); F32 when
-        // `experts_f32` (GLM fixture).
+        // forward pass with raw weight magnitudes of that size). See
+        // `MoeFixtureDims::expert_dtype` for the dtype choice; the FP8 arm
+        // ignores the generated values and uses exactly-representable
+        // E4M3 patterns instead (see `st_fp8_block_scaled`), seeded the
+        // same way so experts stay distinguishable.
         for e in 0..num_experts {
             let expert_seed = seed + 10 + (e as u32) * 1000;
             let (gate_vals, up_vals, down_vals) = (
@@ -775,39 +1035,33 @@ fn write_moe_safetensors_common(
                 st_gen_vals(expert_ffn * hidden, expert_seed + 1),
                 st_gen_vals(hidden * expert_ffn, expert_seed + 2),
             );
-            let (dtype, gate_bytes, up_bytes, down_bytes) = if experts_f32 {
-                (
-                    "F32",
-                    st_f32_bytes(&gate_vals),
-                    st_f32_bytes(&up_vals),
-                    st_f32_bytes(&down_vals),
-                )
-            } else {
-                (
-                    "BF16",
-                    st_bf16_bytes(&gate_vals),
-                    st_bf16_bytes(&up_vals),
-                    st_bf16_bytes(&down_vals),
-                )
-            };
-            entries.push((
+            push_expert_projection(
+                &mut entries,
                 format!("{p}.mlp.experts.{e}.gate_proj.weight"),
-                vec![expert_ffn, hidden],
-                dtype,
-                gate_bytes,
-            ));
-            entries.push((
+                expert_ffn,
+                hidden,
+                &gate_vals,
+                expert_dtype,
+                expert_seed,
+            );
+            push_expert_projection(
+                &mut entries,
                 format!("{p}.mlp.experts.{e}.up_proj.weight"),
-                vec![expert_ffn, hidden],
-                dtype,
-                up_bytes,
-            ));
-            entries.push((
+                expert_ffn,
+                hidden,
+                &up_vals,
+                expert_dtype,
+                expert_seed + 1,
+            );
+            push_expert_projection(
+                &mut entries,
                 format!("{p}.mlp.experts.{e}.down_proj.weight"),
-                vec![hidden, expert_ffn],
-                dtype,
-                down_bytes,
-            ));
+                hidden,
+                expert_ffn,
+                &down_vals,
+                expert_dtype,
+                expert_seed + 2,
+            );
         }
     }
 
@@ -863,7 +1117,7 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
             dense_intermediate: None,
             n_shared_experts: 0,
             score_correction_bias: false,
-            experts_f32: false,
+            expert_dtype: StExpertDtype::Bf16,
             lm_head_dominant_col: None,
         },
         AttnBlock::Mla {
@@ -877,6 +1131,220 @@ pub fn write_tiny_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
     );
     let path = dir.path().to_path_buf();
     (dir, path)
+}
+
+/// The same DeepSeek-V2-Lite-shaped fixture as
+/// [`write_tiny_moe_safetensors`], but with every per-expert projection
+/// stored as block-scaled `F8_E4M3` plus a `*.weight_scale_inv` companion,
+/// and a `quantization_config` declaring [`ST_FP8_BLOCK`].
+///
+/// Every expert carries its OWN scale grid (seeded distinctly), so a fused
+/// load that reused one expert's scales for another produces wrong values
+/// rather than passing by accident. Attention, norms, router and
+/// embeddings stay F32/BF16 — exactly like a real DeepSeek-V3 shard, where
+/// `embed_tokens` and the layernorms are BF16 alongside FP8 projections.
+pub fn write_tiny_fp8_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "deepseek_v2",
+        "hidden_size": ST_HIDDEN,
+        "intermediate_size": ST_HIDDEN * 2,
+        "num_hidden_layers": ST_N_LAYERS,
+        "num_attention_heads": ST_N_HEADS,
+        "num_key_value_heads": ST_N_HEADS,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": ST_VOCAB,
+        "kv_lora_rank": ST_KV_LORA,
+        "qk_nope_head_dim": ST_QK_NOPE,
+        "qk_rope_head_dim": ST_QK_ROPE,
+        "v_head_dim": ST_V_HEAD,
+        "moe_intermediate_size": ST_EXPERT_FFN,
+        "n_routed_experts": ST_NUM_EXPERTS,
+        "num_experts_per_tok": ST_TOP_K,
+        "n_shared_experts": 0,
+        "first_k_dense_replace": 0,
+        "moe_layer_freq": 1,
+        "scoring_func": "softmax",
+        "topk_method": "greedy",
+        "quantization_config": {
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "quant_method": "fp8",
+            "weight_block_size": ST_FP8_BLOCK,
+        },
+    });
+
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        MoeFixtureDims {
+            vocab: ST_VOCAB,
+            hidden: ST_HIDDEN,
+            n_layers: ST_N_LAYERS,
+            n_heads: ST_N_HEADS,
+            num_experts: ST_NUM_EXPERTS,
+            expert_ffn: ST_EXPERT_FFN,
+            dense_layers: Vec::new(),
+            dense_intermediate: None,
+            n_shared_experts: 0,
+            score_correction_bias: false,
+            expert_dtype: StExpertDtype::Fp8,
+            lm_head_dominant_col: None,
+        },
+        AttnBlock::Mla {
+            q_lora: None,
+            kv_lora: ST_KV_LORA,
+            qk_nope: ST_QK_NOPE,
+            qk_rope: ST_QK_ROPE,
+            v_head: ST_V_HEAD,
+            indexer: None,
+        },
+    );
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+/// Dimensions for the NVFP4 fixture. Wider than the FP8/BF16 fixtures
+/// because NVFP4's group size is 16 and every quantized axis must be a
+/// multiple of it.
+const ST_NVFP4_HIDDEN: usize = 16;
+const ST_NVFP4_EXPERT_FFN: usize = 32;
+
+/// A tiny MoE checkpoint whose expert projections are NVFP4, with a
+/// ModelOpt-shaped `quantization_config`.
+///
+/// Attention and the router stay F32: they are in ModelOpt's `ignore` list
+/// on the real export, and keeping them unquantized here is what makes the
+/// fixture prove that quantization is decided per tensor from the header
+/// dtype and the companions, not from the glob list.
+pub fn write_tiny_nvfp4_moe_safetensors() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    let config = serde_json::json!({
+        "model_type": "deepseek_v2",
+        "hidden_size": ST_NVFP4_HIDDEN,
+        "intermediate_size": ST_NVFP4_HIDDEN * 2,
+        "num_hidden_layers": ST_N_LAYERS,
+        "num_attention_heads": ST_N_HEADS,
+        "num_key_value_heads": ST_N_HEADS,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": ST_VOCAB,
+        "kv_lora_rank": ST_KV_LORA,
+        "qk_nope_head_dim": ST_QK_NOPE,
+        "qk_rope_head_dim": ST_QK_ROPE,
+        "v_head_dim": ST_V_HEAD,
+        "moe_intermediate_size": ST_NVFP4_EXPERT_FFN,
+        "n_routed_experts": ST_NUM_EXPERTS,
+        "num_experts_per_tok": ST_TOP_K,
+        "n_shared_experts": 0,
+        "first_k_dense_replace": 0,
+        "moe_layer_freq": 1,
+        "scoring_func": "softmax",
+        "topk_method": "greedy",
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "producer": {"name": "modelopt", "version": "0.45.0"},
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "float",
+                        "group_size": ST_NVFP4_GROUP,
+                        "dynamic": false,
+                        "symmetric": true
+                    },
+                    "input_activations": null,
+                    "output_activations": null
+                }
+            },
+            "kv_cache_scheme": null,
+            "ignore": ["lm_head", "*.self_attn.q_proj", "*.mlp.gate"],
+        },
+    });
+
+    write_moe_safetensors_common(
+        dir.path(),
+        config,
+        MoeFixtureDims {
+            vocab: ST_VOCAB,
+            hidden: ST_NVFP4_HIDDEN,
+            n_layers: ST_N_LAYERS,
+            n_heads: ST_N_HEADS,
+            num_experts: ST_NUM_EXPERTS,
+            expert_ffn: ST_NVFP4_EXPERT_FFN,
+            dense_layers: Vec::new(),
+            dense_intermediate: None,
+            n_shared_experts: 0,
+            score_correction_bias: false,
+            expert_dtype: StExpertDtype::Nvfp4,
+            lm_head_dominant_col: None,
+        },
+        AttnBlock::Mla {
+            q_lora: None,
+            kv_lora: ST_KV_LORA,
+            qk_nope: ST_QK_NOPE,
+            qk_rope: ST_QK_ROPE,
+            v_head: ST_V_HEAD,
+            indexer: None,
+        },
+    );
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+/// The router (`mlp.gate.weight`) `write_tiny_nvfp4_moe_safetensors`
+/// wrote for `layer`: its stored `[out, in]` shape and its exact F32
+/// values.
+///
+/// The router is in ModelOpt's `ignore` list, so it stays F32 with no
+/// companions. Exposed as an oracle so a test can assert the loader
+/// produced THESE values, rather than settling for "the buffer is not
+/// empty" — which an F32 router mistakenly run through the NVFP4 decoder
+/// would also satisfy. Mirrors `write_moe_safetensors_common`'s per-layer
+/// seed (`100 * (layer + 1)`) and its `+ 5` router offset.
+pub fn st_nvfp4_router_params(layer: usize) -> (usize, usize, Vec<f32>) {
+    let seed = 100 * (layer as u32 + 1) + 5;
+    (
+        ST_NUM_EXPERTS,
+        ST_NVFP4_HIDDEN,
+        st_gen_vals(ST_NUM_EXPERTS * ST_NVFP4_HIDDEN, seed),
+    )
+}
+
+/// The `(rows, cols, seed)` triple `write_tiny_nvfp4_moe_safetensors` used
+/// for one expert projection, so a test recomputes the exact expected
+/// values via `st_nvfp4_packed` without duplicating the seeding rule.
+pub fn st_nvfp4_expert_params(layer: usize, expert: usize, proj: &str) -> (usize, usize, u32) {
+    let expert_seed = 100 * (layer as u32 + 1) + 10 + (expert as u32) * 1000;
+    match proj {
+        "gate" => (ST_NVFP4_EXPERT_FFN, ST_NVFP4_HIDDEN, expert_seed),
+        "up" => (ST_NVFP4_EXPERT_FFN, ST_NVFP4_HIDDEN, expert_seed + 1),
+        "down" => (ST_NVFP4_HIDDEN, ST_NVFP4_EXPERT_FFN, expert_seed + 2),
+        other => panic!("unknown projection {other}"),
+    }
+}
+
+/// The `(rows, cols, seed)` triple `write_tiny_fp8_moe_safetensors` used
+/// for one expert projection, so a test can recompute the exact expected
+/// values via `st_fp8_block_scaled` without duplicating the seeding rule.
+///
+/// `proj` is `"gate"`, `"up"` or `"down"`; the seed offsets mirror
+/// `write_moe_safetensors_common`'s per-expert loop.
+pub fn st_fp8_expert_params(layer: usize, expert: usize, proj: &str) -> (usize, usize, u32) {
+    // Mirrors `write_moe_safetensors_common`: per-layer seed
+    // `100 * (layer + 1)`, then `+ 10 + expert * 1000` per expert.
+    let expert_seed = 100 * (layer as u32 + 1) + 10 + (expert as u32) * 1000;
+    match proj {
+        "gate" => (ST_EXPERT_FFN, ST_HIDDEN, expert_seed),
+        "up" => (ST_EXPERT_FFN, ST_HIDDEN, expert_seed + 1),
+        "down" => (ST_HIDDEN, ST_EXPERT_FFN, expert_seed + 2),
+        other => panic!("unknown projection {other}"),
+    }
 }
 
 /// The exact floor `ExpertStore::validate_budget(top_k)` computes for this
@@ -902,7 +1370,7 @@ pub fn greedy_tokens_bytes_safetensors(
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
     if let Some(cfg) = streaming {
-        loader.set_streaming(cfg);
+        loader.set_streaming(cfg).unwrap();
     }
     let model = llama_rs::model::deepseek::build_deepseek_model(&loader).unwrap();
     greedy_tokens_bytes_from_model(&model, prompt, n)
@@ -924,7 +1392,7 @@ pub fn greedy_tokens_bytes_safetensors_llama(
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
     if let Some(cfg) = streaming {
-        loader.set_streaming(cfg);
+        loader.set_streaming(cfg).unwrap();
     }
     let model = build_llama_model(&loader).unwrap();
     greedy_tokens_bytes_from_model(&model, prompt, n)
@@ -1044,7 +1512,7 @@ pub fn greedy_run_with_store_safetensors_llama(
 
     let mut loader = SafeTensorsLoader::load(path).unwrap();
     if let Some(cfg) = streaming {
-        loader.set_streaming(cfg);
+        loader.set_streaming(cfg).unwrap();
     }
     let store: Option<std::sync::Arc<llama_rs::model::streaming::ExpertStore>> =
         loader.expert_store();
@@ -1117,7 +1585,7 @@ pub fn write_tiny_qwen3_moe_safetensors() -> (tempfile::TempDir, std::path::Path
             dense_intermediate: None,
             n_shared_experts: 0,
             score_correction_bias: false,
-            experts_f32: false,
+            expert_dtype: StExpertDtype::Bf16,
             lm_head_dominant_col: None,
         },
         AttnBlock::Direct {
@@ -1182,7 +1650,7 @@ pub fn write_tiny_qwen3_moe_safetensors_dense_layer0() -> (tempfile::TempDir, st
             dense_intermediate: None,
             n_shared_experts: 0,
             score_correction_bias: false,
-            experts_f32: false,
+            expert_dtype: StExpertDtype::Bf16,
             lm_head_dominant_col: None,
         },
         AttnBlock::Direct {
@@ -1304,7 +1772,7 @@ pub fn write_tiny_glm_safetensors_scheduled(
             dense_intermediate: Some(GLM_DENSE_FFN),
             n_shared_experts: GLM_N_SHARED_EXPERTS,
             score_correction_bias: true,
-            experts_f32: true,
+            expert_dtype: StExpertDtype::F32,
             lm_head_dominant_col: Some(3),
         },
         AttnBlock::Mla {
@@ -1512,7 +1980,74 @@ pub fn write_tiny_glm_dsa_gguf_with_layer_counts(
 /// path). `index_topk` becomes `glm-dsa.attention.indexer.top_k`, so callers
 /// choose whether DSA is dense-equivalent (large) or genuinely sparse (small)
 /// for their prompt length.
+///
+/// MoE routing is top-2 over 4 experts. Callers that need a different
+/// `expert_used_count` — three positions per row is the smallest width at
+/// which a routed-expert reduce is associativity-sensitive, and so the
+/// smallest at which reduce ORDER is observable at all — use
+/// [`write_tiny_glm_dsa_gguf_full_expert_top_k`] directly.
 pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_dsa_gguf_full_expert_top_k(index_topk, 2)
+}
+
+/// Which MTP/`nextn` shape [`write_tiny_glm_dsa_gguf_full_mtp_shape`] writes.
+///
+/// The three arms are not stylistic variants — they select three different
+/// code paths in `build_deepseek_model`'s nextn probe, and only the loader
+/// can tell them apart afterwards (the tables have identical dims and dtype;
+/// see `MtpHead::shares_main_token_embd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtpShape {
+    /// GLM-5.2's real partial-block shape: `enorm`/`hnorm`/`eh_proj`/
+    /// `shared_head_norm` plus a full block, and NO `nextn.token_embd` /
+    /// `nextn.shared_head`, so the head shares the main model's table and
+    /// `lm_head`. The default for every fixture caller.
+    SharedTables,
+    /// The full-MTP DeepSeek-V3/Kimi shape: the same partial-block tensors
+    /// PLUS the head's own `nextn.token_embd` and `nextn.shared_head`. Values
+    /// deliberately differ from the main tensors, so a consumer that
+    /// substitutes the main table computes something different — which is the
+    /// silent divergence the fused GPU path refuses to perform.
+    OwnTables,
+    /// No MTP at all: `nextn_predict_layers = 0`, `block_count = N_LAYERS`,
+    /// and no `blk.{N_LAYERS}` written. The scope gate every MTP allocation
+    /// is supposed to sit behind.
+    NoMtp,
+}
+
+/// [`write_tiny_glm_dsa_gguf_full`] with `glm-dsa.expert_used_count` under
+/// caller control. `expert_top_k` must not exceed the fixture's 4 experts.
+pub fn write_tiny_glm_dsa_gguf_full_expert_top_k(
+    index_topk: usize,
+    expert_top_k: usize,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_dsa_gguf_full_mtp_shape(index_topk, expert_top_k, MtpShape::SharedTables)
+}
+
+/// [`write_tiny_glm_dsa_gguf_full_expert_top_k`] with the MTP/`nextn` block's
+/// shape under caller control. See [`MtpShape`].
+pub fn write_tiny_glm_dsa_gguf_full_mtp_shape(
+    index_topk: usize,
+    expert_top_k: usize,
+    mtp_shape: MtpShape,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_glm_dsa_gguf_full_scheduled(index_topk, expert_top_k, mtp_shape, None)
+}
+
+/// [`write_tiny_glm_dsa_gguf_full_mtp_shape`] with an explicit DSA schedule.
+///
+/// `schedule` is `(index_topk_freq, index_skip_topk_offset)`. Without it the
+/// GGUF carries neither key and the loader falls back to GLM-5.2's real
+/// values (freq 4, skip 3) -- which, on a four-layer fixture, means NO layer
+/// past the dense prefix ever runs the indexer. A test that needs a `Full`
+/// layer followed by a `Shared` one (a DSA selection actually being carried)
+/// has to say so here; `(2, 0)` gives Full at 1 and 3, Shared at 2.
+pub fn write_tiny_glm_dsa_gguf_full_scheduled(
+    index_topk: usize,
+    expert_top_k: usize,
+    mtp_shape: MtpShape,
+    schedule: Option<(usize, usize)>,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     const HIDDEN: usize = 32;
     const N_LAYERS: usize = 4;
     const N_HEADS: usize = 2;
@@ -1523,7 +2058,6 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
     const QK_NOPE: usize = 8; // key_length_mla (16) - rope.dimension_count (8)
     const V_HEAD: usize = 16;
     const N_EXPERTS: usize = 4;
-    const TOP_K: usize = 2;
     const EXPERT_FFN: usize = 16;
     const DENSE_FFN: usize = 24;
     const FIRST_K_DENSE: usize = 1;
@@ -1535,6 +2069,11 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
     // offset is always 0 and no fixture-based test can distinguish partial rope
     // from full rope.
     const IDX_DIM: usize = 16;
+
+    assert!(
+        (1..=N_EXPERTS).contains(&expert_top_k),
+        "expert_top_k {expert_top_k} must be in 1..={N_EXPERTS}"
+    );
 
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("tiny_glm_dsa_full.gguf");
@@ -1571,11 +2110,17 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
         )
         .metadata(
             format!("{arch}.block_count"),
-            MetadataValue::Uint32((N_LAYERS + 1) as u32),
+            MetadataValue::Uint32(match mtp_shape {
+                MtpShape::NoMtp => N_LAYERS as u32,
+                _ => (N_LAYERS + 1) as u32,
+            }),
         )
         .metadata(
             format!("{arch}.nextn_predict_layers"),
-            MetadataValue::Uint32(1),
+            MetadataValue::Uint32(match mtp_shape {
+                MtpShape::NoMtp => 0,
+                _ => 1,
+            }),
         )
         .metadata(
             format!("{arch}.attention.head_count"),
@@ -1635,7 +2180,7 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
         )
         .metadata(
             format!("{arch}.expert_used_count"),
-            MetadataValue::Uint32(TOP_K as u32),
+            MetadataValue::Uint32(expert_top_k as u32),
         )
         .metadata(
             format!("{arch}.expert_shared_count"),
@@ -1689,6 +2234,17 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
                     .collect(),
             }),
         );
+    if let Some((freq, skip)) = schedule {
+        b = b
+            .metadata(
+                format!("{arch}.attention.indexer.topk_frequency"),
+                MetadataValue::Uint32(freq as u32),
+            )
+            .metadata(
+                format!("{arch}.attention.indexer.skip_topk_offset"),
+                MetadataValue::Uint32(skip as u32),
+            );
+    }
 
     b = b.tensor(f32t(
         "token_embd.weight".into(),
@@ -1880,9 +2436,17 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
     // plus a full block, but NO nextn.token_embd and NO nextn.shared_head.
     // GLM-5.2 reuses the main token_embd/lm_head, so omitting them here is
     // what exercises the sharing path rather than the own-tensor path. Do
-    // NOT "fix" this by adding them: a fixture that supplies its own copies
-    // makes the shared and own-tensor paths indistinguishable, which is the
-    // same class of mistake as IDX_DIM == QK_ROPE masking partial rope.
+    // NOT "fix" this by adding them for the default shape: a fixture that
+    // supplies its own copies makes the shared and own-tensor paths
+    // indistinguishable, which is the same class of mistake as
+    // IDX_DIM == QK_ROPE masking partial rope. `MtpShape::OwnTables` adds
+    // them deliberately, as a SEPARATE fixture, for the one test that needs
+    // the full-MTP shape.
+    if mtp_shape == MtpShape::NoMtp {
+        b.write_to_file(&path)
+            .expect("write runnable tiny glm-dsa gguf");
+        return (dir, path);
+    }
     let mtp = N_LAYERS;
     b = b.tensor(f32t(
         format!("blk.{mtp}.nextn.enorm.weight"),
@@ -1906,6 +2470,25 @@ pub fn write_tiny_glm_dsa_gguf_full(index_topk: usize) -> (tempfile::TempDir, st
         vec![(2 * HIDDEN) as u64, HIDDEN as u64],
         vals(2 * HIDDEN * HIDDEN, 900),
     ));
+    if mtp_shape == MtpShape::OwnTables {
+        // Full-MTP (DeepSeek-V3/Kimi) shape: the head brings its own
+        // embedding table and its own output projection. Seeded differently
+        // from the main `token_embd` (seed 1) and `output.weight` on purpose
+        // — a consumer that silently substitutes the main tensors must
+        // compute something OTHER than what the CPU `MtpHead::forward`
+        // computes here, or the fixture proves nothing.
+        b = b.tensor(f32t(
+            format!("blk.{mtp}.nextn.token_embd.weight"),
+            vec![HIDDEN as u64, VOCAB as u64],
+            vals(HIDDEN * VOCAB, 901),
+        ));
+        b = b.tensor(f32t(
+            format!("blk.{mtp}.nextn.shared_head.weight"),
+            vec![HIDDEN as u64, VOCAB as u64],
+            vals(HIDDEN * VOCAB, 902),
+        ));
+    }
+
     // The MTP block's own transformer block (attention, indexer, MoE FFN) —
     // the real GLM-5.2 GGUF carries `blk.78.indexer.*` for its MTP block too.
     b = emit_block(b, mtp);

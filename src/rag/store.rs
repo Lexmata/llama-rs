@@ -243,6 +243,11 @@ impl MetadataFilter {
     }
 
     /// Create a NOT filter
+    /// Named `not` to match `and`/`or` in this builder. Implementing
+    /// `std::ops::Not` instead would be wrong: this constructs a filter
+    /// node from an argument rather than negating `self`, and `!filter`
+    /// would read as an operation on a value that does not exist yet.
+    #[allow(clippy::should_implement_trait)]
     pub fn not(filter: MetadataFilter) -> Self {
         Self::Not {
             filter: Box::new(filter),
@@ -450,11 +455,11 @@ impl MetadataFilter {
         let s = s.trim();
 
         // Check for exists/not exists
-        if s.ends_with('?') {
-            if s.starts_with('!') {
-                return Ok(Self::not_exists(&s[1..s.len() - 1]));
+        if let Some(key) = s.strip_suffix('?') {
+            if let Some(key) = key.strip_prefix('!') {
+                return Ok(Self::not_exists(key));
             }
-            return Ok(Self::exists(&s[..s.len() - 1]));
+            return Ok(Self::exists(key));
         }
 
         // Try to find operator
@@ -610,6 +615,22 @@ impl RagStore {
         pg_config.password = url.password().map(String::from);
         pg_config.dbname = Some(url.path().trim_start_matches('/').to_string());
 
+        // Wire pool sizing and connection timeout from the config; without
+        // these the `pool_size` / `connect_timeout_secs` knobs are silently
+        // ignored and deadpool falls back to its own defaults.
+        pg_config.pool = Some(deadpool_postgres::PoolConfig::new(config.pool_size()));
+        pg_config.connect_timeout = Some(std::time::Duration::from_secs(
+            config.database.connect_timeout_secs,
+        ));
+
+        // Apply a server-side statement timeout via PostgreSQL startup
+        // options so a stuck query cannot wedge a pooled connection
+        // indefinitely. The value is in milliseconds; 0 disables the timeout.
+        pg_config.options = Some(format!(
+            "-c statement_timeout={}",
+            config.statement_timeout_secs().saturating_mul(1000)
+        ));
+
         let pool = pg_config
             .create_pool(Some(Runtime::Tokio1), NoTls)
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
@@ -712,26 +733,42 @@ impl RagStore {
         let (method, ops_class, with_clause) = index_type.index_sql(ops);
 
         if !method.is_empty() {
+            let index_name = format!("{}_embedding_idx", self.config.table_name());
             let create_vec_idx = format!(
-                "CREATE INDEX IF NOT EXISTS {table}_embedding_idx ON {table} USING {method} (embedding {ops_class}) {with_clause}",
+                "CREATE INDEX IF NOT EXISTS {index_name} ON {table} USING {method} (embedding {ops_class}) {with_clause}",
                 table = self.config.table_name(),
                 method = method,
                 ops_class = ops_class,
                 with_clause = with_clause,
             );
 
-            // Index creation may fail if table is empty (IVFFlat); that's okay
-            let _ = client.execute(&create_vec_idx, &[]).await;
+            // Index creation may fail legitimately (e.g. IVFFlat on an empty
+            // table), so don't propagate the error — but warn so silent
+            // seq-scan degradation is visible.
+            if let Err(e) = client.execute(&create_vec_idx, &[]).await {
+                tracing::warn!(
+                    index = %index_name,
+                    error = %e,
+                    "failed to create vector index; searches will fall back to a sequential scan"
+                );
+            }
         }
 
         // GIN index for hybrid text search
         if self.config.search_type() == super::SearchType::Hybrid {
+            let index_name = format!("{}_content_tsv_idx", self.config.table_name());
             let create_gin_idx = format!(
-                "CREATE INDEX IF NOT EXISTS {}_content_tsv_idx ON {} USING gin (content_tsv)",
-                self.config.table_name(),
+                "CREATE INDEX IF NOT EXISTS {} ON {} USING gin (content_tsv)",
+                index_name,
                 self.config.table_name(),
             );
-            let _ = client.execute(&create_gin_idx, &[]).await;
+            if let Err(e) = client.execute(&create_gin_idx, &[]).await {
+                tracing::warn!(
+                    index = %index_name,
+                    error = %e,
+                    "failed to create GIN index; hybrid keyword search will fall back to a sequential scan"
+                );
+            }
         }
 
         Ok(())

@@ -1,5 +1,13 @@
 //! HEF auto-compile module: ONNX subgraph export and DFC invocation.
 
+// Offline HEF-compilation toolchain: ONNX export, DFC invocation, and the
+// per-layer/whole-model compile drivers. It is complete and working, but no
+// runtime path calls it yet -- only `check_cache`, `model_config_hash` and
+// `resolve_hef_path` are re-exported from `mod.rs`. Kept rather than deleted
+// because compiling HEFs is the prerequisite for the Hailo backend running
+// at all, and re-deriving this is far more expensive than carrying it.
+#![allow(dead_code)]
+
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};

@@ -211,6 +211,26 @@ pub struct ServerSection {
 
     /// Path to RAG configuration file.
     pub rag_config: Option<String>,
+
+    /// Path to a cluster TOML. When set, the server serves the model
+    /// pipeline-parallel across the gRPC shards it names instead of loading
+    /// the checkpoint locally (`--distributed`).
+    pub distributed: Option<String>,
+
+    /// Inference requests served at once.
+    ///
+    /// A LOCALLY loaded model is forced to 1 regardless of what is set here:
+    /// the model wrapper holds one KV cache and resets it whenever a request
+    /// arrives at position 0, so a second concurrent request wipes the
+    /// first's cache mid-generation. The server warns and clamps at startup.
+    ///
+    /// A distributed server does serve this many at once, but each request is
+    /// its own sequence on the shards, so it is additionally capped by the
+    /// cluster TOML's `max_sequences` (less a slot of headroom).
+    pub max_concurrent: usize,
+
+    /// Requests allowed to wait for a slot before the server answers 429.
+    pub max_queue_depth: usize,
 }
 
 impl Default for ServerSection {
@@ -220,6 +240,9 @@ impl Default for ServerSection {
             port: 8080,
             rag_database_url: None,
             rag_config: None,
+            distributed: None,
+            max_concurrent: DEFAULT_MAX_CONCURRENT,
+            max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
         }
     }
 }
@@ -309,80 +332,25 @@ impl Default for EmbedSection {
 pub const DEFAULT_CONFIG_PATHS: &[&str] =
     &["llama-rs.toml", "config/llama-rs.toml", ".llama-rs.toml"];
 
+/// Inference requests served at once when nothing says otherwise -- what the
+/// server did before `[server].max_concurrent` existed.
+///
+/// Named rather than repeated: [`ServerSection::default`], the embedded TOML
+/// template and [`resolve_max_concurrent`] all have to state the same number,
+/// and three literals drift.
+pub const DEFAULT_MAX_CONCURRENT: usize = 1;
+
+/// Requests allowed to wait for a slot before the server answers 429 when
+/// nothing says otherwise. Shared by [`ServerSection::default`], the embedded
+/// TOML template and [`resolve_max_queue_depth`].
+pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 64;
+
 impl Config {
     /// Load configuration from a TOML file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let content = std::fs::read_to_string(path.as_ref())?;
         let config: Self = toml::from_str(&content)?;
         Ok(config)
-    }
-
-    /// Load configuration from environment variables.
-    ///
-    /// Supported variables:
-    /// - `LLAMA_MODEL_PATH` - Path to GGUF model file
-    /// - `LLAMA_GPU` - Enable GPU acceleration ("1", "true", "yes")
-    /// - `LLAMA_TEMPERATURE` - Sampling temperature
-    /// - `LLAMA_TOP_K` - Top-K sampling value
-    /// - `LLAMA_TOP_P` - Top-P sampling value
-    /// - `LLAMA_REPEAT_PENALTY` - Repetition penalty
-    /// - `LLAMA_MAX_TOKENS` - Maximum tokens to generate
-    /// - `LLAMA_SEED` - Random seed
-    /// - `LLAMA_HOST` - Server host address
-    /// - `LLAMA_PORT` - Server port
-    /// - `LLAMA_SYSTEM_PROMPT` - Default system prompt for chat
-    pub fn from_env() -> Self {
-        let mut config = Self::default();
-
-        if let Ok(path) = std::env::var("LLAMA_MODEL_PATH") {
-            config.model.path = Some(path);
-        }
-        if let Ok(gpu) = std::env::var("LLAMA_GPU") {
-            config.model.gpu = matches!(gpu.to_lowercase().as_str(), "1" | "true" | "yes");
-        }
-        if let Ok(val) = std::env::var("LLAMA_TEMPERATURE")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.temperature = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_TOP_K")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.top_k = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_TOP_P")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.top_p = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_REPEAT_PENALTY")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.repeat_penalty = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_MAX_TOKENS")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.max_tokens = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_SEED")
-            && let Ok(v) = val.parse()
-        {
-            config.generation.seed = Some(v);
-        }
-        if let Ok(val) = std::env::var("LLAMA_HOST") {
-            config.server.host = val;
-        }
-        if let Ok(val) = std::env::var("LLAMA_PORT")
-            && let Ok(v) = val.parse()
-        {
-            config.server.port = v;
-        }
-        if let Ok(val) = std::env::var("LLAMA_SYSTEM_PROMPT") {
-            config.chat.system_prompt = Some(val);
-        }
-
-        config
     }
 
     /// Load configuration with full precedence chain.
@@ -421,6 +389,19 @@ impl Config {
     }
 
     /// Apply environment variable overrides to the current configuration.
+    ///
+    /// Supported variables:
+    /// - `LLAMA_MODEL_PATH` - Path to GGUF model file
+    /// - `LLAMA_GPU` - Enable GPU acceleration ("1", "true", "yes")
+    /// - `LLAMA_TEMPERATURE` - Sampling temperature
+    /// - `LLAMA_TOP_K` - Top-K sampling value
+    /// - `LLAMA_TOP_P` - Top-P sampling value
+    /// - `LLAMA_REPEAT_PENALTY` - Repetition penalty
+    /// - `LLAMA_MAX_TOKENS` - Maximum tokens to generate
+    /// - `LLAMA_SEED` - Random seed
+    /// - `LLAMA_HOST` - Server host address
+    /// - `LLAMA_PORT` - Server port
+    /// - `LLAMA_SYSTEM_PROMPT` - Default system prompt for chat
     pub fn apply_env(&mut self) {
         if let Ok(path) = std::env::var("LLAMA_MODEL_PATH") {
             self.model.path = Some(path);
@@ -503,6 +484,7 @@ impl Config {
             kv_cache_type: parse_kv_cache_type(&self.model.kv_cache_type),
             use_mtp: false,
             streaming: None,
+            distributed_cluster: None,
             dsa_enabled: true,
             dsa_top_k: None,
         }
@@ -533,6 +515,76 @@ impl Config {
 
         config
     }
+}
+
+/// Resolve the model path: CLI positional arg wins, then config file, then empty.
+pub fn resolve_model_path(cli_model: &str, cfg: &Config) -> String {
+    if !cli_model.is_empty() {
+        cli_model.to_string()
+    } else {
+        cfg.model.path.clone().unwrap_or_default()
+    }
+}
+
+/// Resolve the server host: an explicit CLI value wins, otherwise the config
+/// value is used (which itself defaults to `127.0.0.1` via
+/// [`ServerSection::default`]).
+pub fn resolve_host(cli_host: Option<String>, cfg: &Config) -> String {
+    cli_host.unwrap_or_else(|| cfg.server.host.clone())
+}
+
+/// Resolve the server port: an explicit CLI value wins, otherwise the config
+/// value is used (which itself defaults to `8080` via
+/// [`ServerSection::default`]).
+pub fn resolve_port(cli_port: Option<u16>, cfg: &Config) -> u16 {
+    cli_port.unwrap_or(cfg.server.port)
+}
+
+/// Resolve the cluster TOML for a distributed server: an explicit
+/// `--distributed` wins, otherwise `[server].distributed` from the config
+/// file. `None` means serve the checkpoint from this node alone.
+pub fn resolve_distributed_cluster(cli_cluster: Option<String>, cfg: &Config) -> Option<String> {
+    cli_cluster.or_else(|| cfg.server.distributed.clone())
+}
+
+/// Resolve how many inference requests run at once. A flag wins; then
+/// `[server].max_concurrent`; `0` is meaningless (it would admit nothing) and
+/// is treated as [`DEFAULT_MAX_CONCURRENT`], matching what the server did
+/// before the key existed.
+///
+/// This is the ONE place the zero-means-default rule lives: `build_app_state`
+/// takes the resolved number and only applies the clamps that need a loaded
+/// model (the local single-KV-cache clamp and the cluster's `max_sequences`).
+pub fn resolve_max_concurrent(cli_value: Option<usize>, cfg: &Config) -> usize {
+    match cli_value.unwrap_or(cfg.server.max_concurrent) {
+        0 => DEFAULT_MAX_CONCURRENT,
+        n => n,
+    }
+}
+
+/// Resolve the queue depth. Same precedence; `0` falls back to
+/// [`DEFAULT_MAX_QUEUE_DEPTH`] rather than rejecting every request that
+/// cannot start immediately. Like [`resolve_max_concurrent`], the only owner
+/// of that fallback.
+pub fn resolve_max_queue_depth(cli_value: Option<usize>, cfg: &Config) -> usize {
+    match cli_value.unwrap_or(cfg.server.max_queue_depth) {
+        0 => DEFAULT_MAX_QUEUE_DEPTH,
+        n => n,
+    }
+}
+
+/// Return the first default config file that exists on disk — the file
+/// [`Config::load`] would pick up when no explicit path is given — or
+/// `None` if no default config file is present.
+///
+/// Searches [`DEFAULT_CONFIG_PATHS`] in order, relative to the current
+/// working directory.
+pub fn discover_config_path() -> Option<std::path::PathBuf> {
+    DEFAULT_CONFIG_PATHS
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .map(Path::to_path_buf)
 }
 
 // ============================================================================
@@ -615,6 +667,20 @@ host = "127.0.0.1"
 # Also: LLAMA_PORT
 port = 8080
 
+# Serve the model pipeline-parallel across a gRPC shard cluster instead of
+# loading it on this node (same file `llama-rs run --distributed` takes).
+# Equivalent to `llama-rs-server --distributed`.
+# distributed = "cluster.toml"
+
+# Inference requests served at once. A LOCALLY loaded model is forced to 1
+# whatever this says -- it has one KV cache, shared. A distributed server
+# serves this many, capped by the cluster TOML's `max_sequences` less a slot
+# of headroom.
+max_concurrent = 1
+
+# Requests allowed to wait for a slot before the server answers 429.
+max_queue_depth = 64
+
 # PostgreSQL/pgvector URL for RAG (requires `rag` feature)
 # Also: RAG_DATABASE_URL
 # rag_database_url = "postgres://user:pass@localhost:5432/mydb"
@@ -673,6 +739,72 @@ pub fn parse_kv_cache_type(s: &str) -> crate::model::KVCacheType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distributed_cluster_prefers_the_flag_then_the_config() {
+        let mut cfg = Config::default();
+        // Neither: serve the checkpoint from this node alone.
+        assert_eq!(resolve_distributed_cluster(None, &cfg), None);
+        // Config file only.
+        cfg.server.distributed = Some("/etc/cluster.toml".into());
+        assert_eq!(
+            resolve_distributed_cluster(None, &cfg).as_deref(),
+            Some("/etc/cluster.toml")
+        );
+        // The flag wins over the config file.
+        assert_eq!(
+            resolve_distributed_cluster(Some("/tmp/other.toml".into()), &cfg).as_deref(),
+            Some("/tmp/other.toml")
+        );
+    }
+
+    #[test]
+    fn max_concurrent_layers_flag_over_config_and_treats_zero_as_the_default() {
+        let mut cfg = Config::default();
+        // Built-in default: one request at a time, as before the key existed.
+        assert_eq!(resolve_max_concurrent(None, &cfg), 1);
+        cfg.server.max_concurrent = 4;
+        assert_eq!(resolve_max_concurrent(None, &cfg), 4);
+        assert_eq!(resolve_max_concurrent(Some(2), &cfg), 2);
+        // Zero would admit nothing at all, so it means "use the default".
+        cfg.server.max_concurrent = 0;
+        assert_eq!(resolve_max_concurrent(None, &cfg), 1);
+        assert_eq!(resolve_max_concurrent(Some(0), &cfg), 1);
+    }
+
+    #[test]
+    fn max_queue_depth_layers_flag_over_config_and_treats_zero_as_the_default() {
+        let mut cfg = Config::default();
+        assert_eq!(resolve_max_queue_depth(None, &cfg), 64);
+        cfg.server.max_queue_depth = 8;
+        assert_eq!(resolve_max_queue_depth(None, &cfg), 8);
+        assert_eq!(resolve_max_queue_depth(Some(16), &cfg), 16);
+        // Zero would 429 every request that cannot start immediately.
+        cfg.server.max_queue_depth = 0;
+        assert_eq!(resolve_max_queue_depth(None, &cfg), 64);
+        assert_eq!(resolve_max_queue_depth(Some(0), &cfg), 64);
+    }
+
+    #[test]
+    fn server_section_defaults_match_the_pre_existing_server_behaviour() {
+        let cfg = Config::default();
+        assert_eq!(cfg.server.distributed, None);
+        assert_eq!(cfg.server.max_concurrent, DEFAULT_MAX_CONCURRENT);
+        assert_eq!(cfg.server.max_queue_depth, DEFAULT_MAX_QUEUE_DEPTH);
+
+        // Omitted keys deserialize to the same values, so an existing config
+        // file cannot start serving a cluster (or a different concurrency)
+        // by accident.
+        let parsed: Config = toml::from_str(
+            "[server]
+port = 9001
+",
+        )
+        .unwrap();
+        assert!(parsed.server.distributed.is_none());
+        assert_eq!(parsed.server.max_concurrent, DEFAULT_MAX_CONCURRENT);
+        assert_eq!(parsed.server.max_queue_depth, DEFAULT_MAX_QUEUE_DEPTH);
+    }
 
     #[test]
     fn test_default_config() {
@@ -806,6 +938,66 @@ temperature = 0.3
     }
 
     #[test]
+    fn test_resolve_model_path() {
+        let cfg = Config {
+            model: ModelSection {
+                path: Some("/config/model.gguf".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // CLI positional arg wins
+        assert_eq!(
+            resolve_model_path("/cli/model.gguf", &cfg),
+            "/cli/model.gguf"
+        );
+        // Empty CLI arg falls back to the config value
+        assert_eq!(resolve_model_path("", &cfg), "/config/model.gguf");
+        // Empty CLI arg and no config value yields the empty string
+        assert_eq!(resolve_model_path("", &Config::default()), "");
+    }
+
+    #[test]
+    fn test_resolve_host() {
+        let cfg = Config {
+            server: ServerSection {
+                host: "0.0.0.0".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Explicit CLI value wins, even when it matches the built-in default
+        assert_eq!(
+            resolve_host(Some("127.0.0.1".to_string()), &cfg),
+            "127.0.0.1"
+        );
+        // No CLI value takes the config value
+        assert_eq!(resolve_host(None, &cfg), "0.0.0.0");
+        // Unset everywhere yields the built-in default
+        assert_eq!(resolve_host(None, &Config::default()), "127.0.0.1");
+    }
+
+    #[test]
+    fn test_resolve_port() {
+        let cfg = Config {
+            server: ServerSection {
+                port: 9999,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Explicit CLI value wins, even when it matches the built-in default
+        assert_eq!(resolve_port(Some(8080), &cfg), 8080);
+        // No CLI value takes the config value
+        assert_eq!(resolve_port(None, &cfg), 9999);
+        // Unset everywhere yields the built-in default
+        assert_eq!(resolve_port(None, &Config::default()), 8080);
+    }
+
+    #[test]
     fn test_parse_kv_cache_type() {
         use crate::model::KVCacheType;
         assert_eq!(parse_kv_cache_type("f32"), KVCacheType::F32);
@@ -826,5 +1018,35 @@ temperature = 0.3
             KVCacheType::TurboQuantProd { bits: 3 }
         );
         assert_eq!(parse_kv_cache_type(""), KVCacheType::F32);
+    }
+
+    // ------------------------------------------------------------------
+    // Server config layering (CAI-60)
+    // ------------------------------------------------------------------
+
+    /// A server section carrying the distributed keys must survive a TOML
+    /// round-trip: the whole point of `[server].distributed` is that an
+    /// operator writes it in a file instead of on the command line.
+    #[test]
+    fn server_section_roundtrips_the_distributed_keys() {
+        let parsed: Config = toml::from_str(
+            r#"
+[server]
+host = "0.0.0.0"
+port = 9001
+distributed = "/etc/llama-rs/cluster.toml"
+max_concurrent = 3
+max_queue_depth = 128
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.server.host, "0.0.0.0");
+        assert_eq!(parsed.server.port, 9001);
+        assert_eq!(
+            parsed.server.distributed.as_deref(),
+            Some("/etc/llama-rs/cluster.toml")
+        );
+        assert_eq!(parsed.server.max_concurrent, 3);
+        assert_eq!(parsed.server.max_queue_depth, 128);
     }
 }

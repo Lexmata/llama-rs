@@ -9,6 +9,13 @@ service ShardService {
     // Stream model layer weights from coordinator to shard.
     rpc LoadLayers(stream LayerData) returns (LoadResponse);
 
+    // Load this shard's configured layer range from a checkpoint on the
+    // shard's own disk. Nothing but the path crosses the wire; the shard
+    // builds its layers with the same loader a single-node run uses, so MoE
+    // experts and expert streaming come for free and the coordinator never
+    // has to hold weights it will not run.
+    rpc LoadLocal(LoadLocalRequest) returns (LoadResponse);
+
     // Run a forward pass through this shard's assigned layers.
     rpc Forward(ForwardRequest) returns (ForwardResponse);
 
@@ -63,6 +70,41 @@ message LayerData {
     repeated NamedTensor tensors = 2;
 }
 
+// Load the configured layer range from a local checkpoint.
+// The range itself comes from the preceding Configure call, so there is a
+// single source of truth for which layers this shard owns.
+message LoadLocalRequest {
+    // Path to the GGUF on the SHARD's filesystem.
+    string model_path = 1;
+    // Enable expert-weight streaming for MoE layers in the range.
+    bool streaming = 2;
+    // Streaming cache budget in bytes. Required when streaming is set: the
+    // LRU expert cache has no default size, and a shard cannot guess how
+    // much of its node's memory it may take.
+    uint64 streaming_budget_bytes = 3;
+    // DSA controls, mirroring the CLI's --dsa / --dsa-topk. The shard derives
+    // the schedule from its own checkpoint; these say whether to run it at
+    // all and with what top-k (0 = the model's own).
+    bool dsa_enabled = 4;
+    uint32 dsa_top_k = 5;
+    // The rest of the streaming configuration, so the CLI's knobs reach the
+    // shard instead of being replaced by defaults there. `streaming_requant`
+    // in particular changes numerics; dropping it made a distributed run
+    // compute a different model than the flags described.
+    uint32 streaming_io_threads = 6;
+    string streaming_cache = 7;      // "lru" | "view"
+    string streaming_requant = 8;    // "" | "q8_0"
+    string streaming_prefetch = 9;   // "off" | "deferred" | "lookahead"
+    uint64 streaming_pin_budget = 10;
+    uint32 streaming_repin = 11;
+    uint64 streaming_vram_budget = 12;
+    // Identity of the model the coordinator planned from, beyond the head
+    // geometry Configure carries. Two checkpoints can share every dimension
+    // Configure names and still be different models.
+    string expected_architecture = 13;
+    uint32 expected_vocab_size = 14;
+}
+
 message LoadResponse {
     bool success = 1;
     string message = 2;
@@ -81,6 +123,28 @@ message ForwardRequest {
     uint32 position = 2;
     // Current sequence length (number of valid KV cache entries after this step)
     uint32 seq_len = 3;
+    // The single-row DSA selection fields of protocol 1. Removed rather than
+    // kept as a fallback: a peer that only understands them is refused at
+    // Configure (see `protocol_version`), never served wrong attention.
+    reserved 4, 5;
+    // DSA (DeepSeek Sparse Attention) selection in force for each row, as
+    // left by the previous stage. Per-row state, not configuration: a `Full`
+    // layer computes it and every following `Shared` layer attends over it,
+    // so when a stage boundary falls between them it has to travel with the
+    // hidden state or the receiving stage attends over nothing. One entry per
+    // row of `hidden_state`; `present = false` means none in force.
+    repeated CarriedSelection row_selections = 6;
+    // Which sequence this request belongs to. Shards keep one KV cache per
+    // id, so several sequences can be in flight through the pipeline at once
+    // (stage i on sequence j while stage i+1 finishes j-1). `position == 0`
+    // starts the sequence: whatever the shard held for this id is dropped.
+    uint64 sequence_id = 7;
+}
+
+// One row's DSA selection in force. `present = false` means none.
+message CarriedSelection {
+    bool present = 1;
+    repeated uint32 selection = 2;
 }
 
 message ForwardResponse {
@@ -90,13 +154,21 @@ message ForwardResponse {
     string error = 3;
     // Self-reported forward pass latency in microseconds (for load balancing)
     uint64 forward_latency_us = 4;
+    // Protocol 1's single-row selection fields; see ForwardRequest.
+    reserved 5, 6;
+    // The DSA selection in force after this stage's layers, per row, for
+    // the next stage. See ForwardRequest.
+    repeated CarriedSelection row_selections = 7;
 }
 
 // ---------------------------------------------------------------------------
 // KV cache management
 // ---------------------------------------------------------------------------
 
-message ResetRequest {}
+message ResetRequest {
+    // Sequence to forget; 0 forgets every sequence on the shard.
+    uint64 sequence_id = 1;
+}
 
 message ResetResponse {
     bool success = 1;
@@ -121,6 +193,12 @@ message HealthResponse {
     uint64 memory_used = 7;
     // Whether GPU is available
     bool gpu_available = 8;
+    // Per-sequence KV state: how many sequences hold a cache right now, the
+    // cap, and how many have been evicted to make room since the last load.
+    // The eviction count is what makes an undersized `max_sequences` visible.
+    uint32 sequences_live = 9;
+    uint32 max_sequences = 10;
+    uint64 sequences_evicted = 11;
 }
 
 // ---------------------------------------------------------------------------
@@ -147,12 +225,23 @@ message ConfigureRequest {
     uint32 layer_end = 13;
     // Whether to use GPU if available
     bool use_gpu = 14;
+    // How many sequences' KV caches a shard keeps at once (0 = 1). Past this
+    // the least recently used sequence is evicted and a later request for it
+    // fails rather than continuing on an empty cache.
+    uint32 max_sequences = 15;
+    // The wire protocol the coordinator speaks (`distributed::PROTOCOL_VERSION`).
+    // proto3 lets an old peer silently ignore new fields; a shard that would
+    // then attend over nothing, or continue a sequence it never reset, must
+    // refuse instead. Both sides compare this and fail loudly on a mismatch.
+    uint32 protocol_version = 16;
 }
 
 message ConfigureResponse {
     bool success = 1;
     string message = 2;
     string backend_name = 3;
+    // The protocol the shard speaks; 0 from a shard older than this field.
+    uint32 protocol_version = 4;
 }
 
 // ---------------------------------------------------------------------------

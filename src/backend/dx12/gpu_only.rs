@@ -212,14 +212,14 @@ impl Dx12GpuInference {
             _n_epl,
         ) = model.into_parts();
 
-        eprintln!("Initializing DX12 GPU-only inference...");
+        tracing::info!("initializing DX12 GPU-only inference");
 
         let ctx = Dx12Context::new(0, false)?;
         let mut weights = Dx12WeightStore::new();
 
         for (i, layer) in layers.iter().enumerate() {
             if i % 4 == 0 {
-                eprintln!("  Uploading layer {}/{}", i + 1, layers.len());
+                tracing::debug!("uploading layer {}/{}", i + 1, layers.len());
             }
             upload_layer_weights(&ctx, &mut weights, i, layer)?;
         }
@@ -359,9 +359,11 @@ impl Dx12GpuInference {
         let attn_count = has_attention.iter().filter(|&&x| x).count();
         let moe_count = layers.iter().filter(|l| l.moe().is_some()).count();
         let vram_mb = weights.total_bytes as f64 / (1024.0 * 1024.0);
-        eprintln!(
+        tracing::info!(
             "DX12 GPU-only inference ready: {:.1} MB VRAM, {} attn + {} MoE layers",
-            vram_mb, attn_count, moe_count,
+            vram_mb,
+            attn_count,
+            moe_count,
         );
 
         Ok(Self {
@@ -528,9 +530,12 @@ impl Dx12GpuInference {
             BufRef::HiddenNorm,
         )?;
 
-        if matches!(self.layers[layer_idx].attn_layer, AttentionLayer::Mamba(_)) {
+        if !matches!(
+            self.layers[layer_idx].attn_layer,
+            AttentionLayer::FullAttention(_)
+        ) {
             return Err(BackendError::OperationFailed(
-                "Mamba SSM not yet supported on DX12 GPU".into(),
+                "Mamba/Mamba2/DeltaNet SSM layers not yet supported on DX12 GPU".into(),
             ));
         }
 
@@ -1456,9 +1461,9 @@ fn upload_layer_weights(
                 "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the DirectX 12 GPU backend; use the CPU backend for this model".into(),
             ));
         }
-        // Pure-SSM (Mamba) layers carry no FFN weights to upload. Such models
-        // are already rejected earlier in the forward path on DX12, so this is
-        // just here to keep the match exhaustive.
+        // Pure SSM layers (Mamba/Mamba2) have no FFN block, so there are no
+        // weights to upload here. The attention-side SSM rejection above
+        // already errors out before a Mamba/Mamba2 layer's FFN is reached.
         FfnLayer::Identity => {}
     }
 

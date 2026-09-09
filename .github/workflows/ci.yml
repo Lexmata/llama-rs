@@ -24,6 +24,32 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
 
+  cuda-check:
+    # Compile-only. No GitHub-hosted runner has an NVIDIA GPU, so the CUDA
+    # tests cannot execute here -- but nothing under src/backend/cuda/ was
+    # being type-checked, linted, or even parsed by any job, so a plain
+    # compile error in that directory shipped green. Type-checking needs the
+    # toolkit, not a device, and closes that hole.
+    name: CUDA (compile only)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install CUDA toolkit
+        # nvcc + headers only; the driver is not installed and is not needed
+        # to compile.
+        run: sudo apt-get update && sudo apt-get install -y nvidia-cuda-toolkit
+      - name: Install protoc
+        run: sudo apt-get install -y protobuf-compiler
+      # `distributed` too: the shard's capability probe has a cuda-only
+      # branch that nothing else compiles, and it was broken for weeks with
+      # cuda and distributed each green on their own (CAI-55).
+      - run: cargo clippy --features cuda,distributed --all-targets -- -D warnings
+
   test:
     name: Test (${{ matrix.name }})
     needs: check
@@ -82,10 +108,24 @@ jobs:
           FEATURES: ${{ matrix.features }}
         run: cargo build --features "$FEATURES"
 
+      # --tests --lib --bins keeps the ~64 examples out of every matrix job;
+      # they get one compile check (and doctests one run) in the Linux job below.
       - name: Test
         env:
           FEATURES: ${{ matrix.features }}
-        run: cargo test --features "$FEATURES"
+        run: cargo test --tests --lib --bins --features "$FEATURES"
+
+      - name: Doc tests (Linux only)
+        if: runner.os == 'Linux'
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo test --doc --features "$FEATURES"
+
+      - name: Build examples (compile check, Linux only)
+        if: runner.os == 'Linux'
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo build --examples --features "$FEATURES"
 
       - name: Metal integration tests
         if: contains(matrix.features, 'metal')
@@ -95,11 +135,11 @@ jobs:
     name: Features (${{ matrix.name }})
     needs: check
     runs-on: ubuntu-latest
-    # pgvector-enabled Postgres for the rag integration tests
-    # (tests/rag_integration_test.rs, gated on the `rag` feature). Runs for
-    # every matrix entry — GitHub can't scope a service to a subset — but only
-    # the rag/rag-both/all-portable entries connect to it.
     services:
+      # Only consumed by the rag/rag-both/all-portable entries (via
+      # tests/rag_integration_test.rs, which defaults to this exact
+      # host/port/db), but services are job-scoped in Actions, not
+      # matrix-scoped, so every entry pays a small idle-container cost.
       postgres:
         image: pgvector/pgvector:pg16
         env:
@@ -109,7 +149,7 @@ jobs:
         ports:
           - 5434:5432
         options: >-
-          --health-cmd "pg_isready -U postgres"
+          --health-cmd pg_isready
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -161,12 +201,15 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      - name: Install psql client
+        if: contains(matrix.cargo_args, 'rag')
+        run: sudo apt-get install -y postgresql-client
+
       - name: Enable pgvector extension
-        if: matrix.name == 'rag' || matrix.name == 'rag-both' || matrix.name == 'all-portable'
-        run: |
-          sudo apt-get install -y postgresql-client
-          PGPASSWORD=testpass psql -h localhost -p 5434 -U postgres -d ragtest \
-            -c "CREATE EXTENSION IF NOT EXISTS vector;"
+        if: contains(matrix.cargo_args, 'rag')
+        env:
+          PGPASSWORD: testpass
+        run: psql -h localhost -p 5434 -U postgres -d ragtest -c "CREATE EXTENSION IF NOT EXISTS vector;"
 
       - name: Build
         env:
@@ -179,7 +222,12 @@ jobs:
           # Matches the default in tests/rag_integration_test.rs; only the
           # rag-feature jobs actually connect.
           RAG_TEST_DATABASE_URL: postgres://postgres:testpass@localhost:5434/ragtest
-        run: cargo test $CARGO_ARGS
+        run: |
+          if [[ "$CARGO_ARGS" == *rag* ]]; then
+            cargo test --tests --lib --bins $CARGO_ARGS -- --test-threads=1
+          else
+            cargo test --tests --lib --bins $CARGO_ARGS
+          fi
 
   vulkan:
     name: Vulkan (Linux)
@@ -206,7 +254,7 @@ jobs:
         run: cargo build --features vulkan
 
       - name: Test
-        run: cargo test --features vulkan
+        run: cargo test --tests --lib --bins --features vulkan
 
   dx12:
     name: DX12 (Windows)
@@ -243,7 +291,7 @@ jobs:
         run: cargo build --features dx12
 
       - name: Test
-        run: cargo test --features dx12 -- --test-threads=1
+        run: cargo test --tests --lib --bins --features dx12 -- --test-threads=1
 
       - name: DX12 integration tests
         run: cargo test --features dx12 --test dx12_integration -- --test-threads=1

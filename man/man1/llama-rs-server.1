@@ -1,0 +1,222 @@
+.\" Man page for llama-rs-server
+.\" Copyright (c) 2026 Lexmata LLC
+.TH LLAMA-RS-SERVER 1 "July 2026" "llama-rs 0.21.0" "User Commands"
+.SH NAME
+llama-rs-server \- standalone HTTP server with OpenAI-compatible API
+.SH SYNOPSIS
+.B llama-rs-server
+[\fIOPTIONS\fR]
+\fIMODEL\fR
+.SH DESCRIPTION
+Start an HTTP server that provides an OpenAI-compatible API for inference.
+This allows other applications and tools to interact with the model using
+standard OpenAI client libraries.
+.PP
+\fBllama-rs-server\fR is a standalone binary; it replaces the former
+\fBllama-rs serve\fR subcommand. Configuration layering matches the rest of
+the CLI: flags win, then the TOML config file, then built-in defaults.
+.PP
+Requires the \fBserver\fR feature to be compiled in.
+.SH ARGUMENTS
+.TP
+.I MODEL
+Path to the GGUF model file.
+.SH OPTIONS
+.TP
+.BR \-\-host " " \fIHOST\fR
+Host address to bind to. Default: 127.0.0.1.
+Use 0.0.0.0 to accept connections from any interface.
+.TP
+.BR \-p ", " \-\-port " " \fIPORT\fR
+Port to listen on. Default: 8080.
+.TP
+.BR \-c ", " \-\-config " " \fIFILE\fR
+Path to TOML configuration file. Can also be set via the
+\fBLLAMA_CONFIG\fR environment variable. Without an explicit path,
+\fBllama-rs.toml\fR, \fBconfig/llama-rs.toml\fR, and \fB.llama-rs.toml\fR
+are searched in order.
+.TP
+.BR \-\-distributed " " \fICLUSTER_TOML\fR
+Serve the model pipeline-parallel across the gRPC shards named in
+\fICLUSTER_TOML\fR instead of loading the checkpoint on this node.
+The cluster is set up once at startup and stays warm for the life of
+the process, so no request pays the load cost. This node keeps only the
+embedding, final norm and LM head. Can also be set as
+\fBdistributed\fR in the config file's \fB[server]\fR section.
+Requires the \fBdistributed\fR feature.
+.TP
+.BR \-\-gpu
+Run this node's own tensor work on a GPU. For a local model that is the
+whole forward pass; with \fB--distributed\fR it is only the LM head and
+final norm, each shard deciding for itself via the cluster TOML's
+\fBuse_gpu\fR.
+.TP
+.BR \-\-ctx\-len " " \fIN\fR
+Context length to serve at, clamped to the model's native maximum. With
+\fB--distributed\fR it is the length the cluster is set up with;
+locally it caps the KV cache the loader allocates. Wins over
+\fB[generation].max_context_len\fR.
+.TP
+.BR \-\-max\-concurrent " " \fIN\fR
+Inference requests served at once. Default: 1. Can also be set as
+\fBmax_concurrent\fR in the config file's \fB[server]\fR section.
+.IP
+Without \fB--distributed\fR this is FORCED TO 1 whatever you ask for:
+a locally loaded model holds one KV cache, shared by every request, and
+it is reset whenever a request starts at position 0 \(em a second
+concurrent request would wipe the first one's cache mid-generation and
+the first would keep decoding against an empty one, with no error. The
+server warns and clamps at startup.
+.IP
+With \fB--distributed\fR each request is its own sequence on the shards,
+so the server is additionally capped by the cluster TOML's
+\fBmax_sequences\fR, less one slot of headroom: a finished request's
+admission slot is released a moment before its shard-side sequence is,
+and without the spare slot the next request admitted would evict a
+sequence that is still generating. The server clamps to that number and
+says so at startup.
+.TP
+.BR \-\-max\-queue\-depth " " \fIN\fR
+Requests allowed to wait for a slot before the server answers 429.
+Default: 64.
+.TP
+.BR \-\-streaming
+Stream MoE expert weights from disk rather than holding them resident,
+with the same \fB--streaming-*\fR knobs \fBllama-rs run\fR takes
+(\fB--streaming-budget\fR, \fB--streaming-vram-budget\fR,
+\fB--streaming-prefetch\fR, \fB--streaming-io-threads\fR,
+\fB--streaming-requant\fR, \fB--streaming-pin-budget\fR,
+\fB--streaming-repin\fR, \fB--streaming-usage-file\fR,
+\fB--streaming-cache\fR). Requires \fB--distributed\fR; see
+\fBCLUSTER-ONLY FLAGS\fR below.
+.TP
+.BR \-\-dsa " " \fIon|off\fR
+Enable or disable DSA sparse attention. Default: on. \fB--dsa off\fR
+requires \fB--distributed\fR; see \fBCLUSTER-ONLY FLAGS\fR below.
+.TP
+.BR \-\-dsa\-topk " " \fIN\fR
+Override the DSA top-k selection size. Ignored when \fB--dsa off\fR.
+Requires \fB--distributed\fR; see \fBCLUSTER-ONLY FLAGS\fR below.
+.TP
+.BR \-\-rag-database-url " " \fIURL\fR
+Enable RAG with PostgreSQL/pgvector database. Format:
+\fBpostgres://user:pass@host:port/database\fR.
+Can also be set via the \fBRAG_DATABASE_URL\fR environment variable,
+which is preferred for credentials \(em command-line arguments are
+world-readable on most systems.
+Requires the \fBrag\fR feature.
+.TP
+.BR \-\-rag-config " " \fIFILE\fR
+Path to RAG configuration file (alternative to \fB--rag-database-url\fR).
+An explicitly given file that fails to load is a fatal error.
+Requires the \fBrag\fR feature.
+.SH CLUSTER-ONLY FLAGS
+The expert-streaming and DSA flags only mean something when the model is
+served across a shard cluster: they are read by \fBEngine::load\fR, which
+only the \fB--distributed\fR path goes through. A local server builds its
+model through the plain model loader, which has nowhere to put them.
+.PP
+Rather than accept and discard them, \fBllama-rs-server\fR REFUSES to
+start when any of them is given without \fB--distributed\fR (or
+\fB[server].distributed\fR), naming the ones it cannot honour. Silently
+ignoring \fB--streaming --streaming-budget 24G\fR would load the whole
+checkpoint resident and OOM the machine with no explanation.
+.PP
+The refused flags are \fB--streaming\fR, \fB--streaming-budget\fR,
+\fB--streaming-vram-budget\fR, \fB--streaming-requant\fR,
+\fB--streaming-pin-budget\fR, \fB--streaming-repin\fR,
+\fB--streaming-io-threads\fR, \fB--streaming-cache\fR,
+\fB--streaming-prefetch\fR, \fB--streaming-usage-file\fR,
+\fB--dsa off\fR and \fB--dsa-topk\fR. Only values that differ from the
+default are refused, so a plain local start is never rejected, and
+\fB--dsa on\fR is accepted because it is what the local path does anyway.
+.SH DISTRIBUTED SERVING
+A server started with \fB--distributed\fR builds the cluster once and
+holds it. The model cannot be swapped afterwards: \fBPOST
+/v1/models/load\fR and \fBSIGHUP\fR both refuse with an explanation
+rather than silently doing nothing, because re-pointing a live cluster at
+a different checkpoint means re-loading every shard. Restart the server
+with a different cluster TOML or model instead.
+.SH API ENDPOINTS
+.TP
+.B POST /v1/chat/completions
+Chat completion endpoint (OpenAI-compatible).
+.TP
+.B POST /v1/completions
+Text completion endpoint (OpenAI-compatible).
+.TP
+.B POST /v1/embeddings
+Generate embeddings for input text.
+.TP
+.B POST /v1/messages
+Anthropic Messages API (streaming SSE and non-streaming). Lets Claude Code use the
+server through
+.BR ANTHROPIC_BASE_URL .
+Tool calls and <think> blocks in the model's native markup are returned as
+tool_use and thinking content blocks.
+.TP
+.B POST /v1/messages/count_tokens
+Token count for a Messages API request (Anthropic-compatible).
+.TP
+.B GET /v1/models
+List available models.
+.TP
+.B GET /health
+Health check endpoint.
+.PP
+When RAG is enabled, additional endpoints are available under \fB/v1/rag/\fR:
+.TP
+.B POST /v1/rag/retrieve
+Retrieve relevant documents for a query.
+.TP
+.B POST /v1/rag/retrieve-and-generate
+Retrieve documents and generate a response.
+.TP
+.B POST /v1/rag/ingest
+Ingest documents into the knowledge base.
+.SH ENVIRONMENT
+.TP
+.B LLAMA_RS_DUMP_RAW
+When set, print each Messages API request's raw model output to stderr after
+generation, for diagnosing tool-call markup the parser did not recognise.
+.TP
+.B LLAMA_CONFIG
+Path to configuration file (overridden by \fB--config\fR).
+.TP
+.B RAG_DATABASE_URL
+PostgreSQL connection string for RAG (overridden by
+\fB--rag-database-url\fR). Preferred over the flag for credentials.
+.SH EXAMPLES
+Start server on localhost:
+.PP
+.RS
+.B llama-rs-server model.gguf
+.RE
+.PP
+Start server accessible from network:
+.PP
+.RS
+.B llama-rs-server model.gguf --host 0.0.0.0 --port 8080
+.RE
+.PP
+Start server with RAG enabled:
+.PP
+.RS
+.B llama-rs-server model.gguf --rag-database-url postgres://user:pass@localhost/ragdb
+.RE
+.PP
+Use with curl:
+.PP
+.RS
+.nf
+curl http://localhost:8080/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{"messages":[{"role":"user","content":"Hello!"}]}'
+.fi
+.RE
+.SH SEE ALSO
+.BR llama-rs (1),
+.BR llama-rs-chat (1),
+.BR llama-rs-rag (1)
+.SH AUTHORS
+Lexmata LLC <jquinn@lexmata.ai>

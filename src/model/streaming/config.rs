@@ -102,6 +102,9 @@ impl Default for StreamingConfig {
 /// `cache` must be `"lru"` or `"off"` — anything else is a startup error
 /// rather than a silent default, so a typo'd flag doesn't quietly disable
 /// the cache.
+// ponytail: one positional argument per CLI flag it mirrors; a config-struct
+// wrapper would just move the same fields one level out for a single
+// production call site. Revisit if a second production caller appears.
 #[allow(clippy::too_many_arguments)]
 pub fn streaming_config_from_flags(
     streaming: bool,
@@ -215,8 +218,8 @@ pub fn available_ram_bytes() -> u64 {
     const FALLBACK: u64 = 4 * 1024 * 1024 * 1024;
 
     let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
-        eprintln!(
-            "warning: could not determine available RAM (/proc/meminfo unreadable); \
+        tracing::warn!(
+            "could not determine available RAM (/proc/meminfo unreadable); \
              assuming 4 GiB — set --streaming-budget explicitly"
         );
         return FALLBACK;
@@ -225,8 +228,8 @@ pub fn available_ram_bytes() -> u64 {
     match available_ram_from_meminfo(&contents) {
         Some(bytes) => bytes,
         None => {
-            eprintln!(
-                "warning: /proc/meminfo present but unparseable (no MemAvailable/MemTotal); \
+            tracing::warn!(
+                "/proc/meminfo present but unparseable (no MemAvailable/MemTotal); \
                  assuming 4 GiB — set --streaming-budget explicitly"
             );
             FALLBACK

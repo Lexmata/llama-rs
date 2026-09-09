@@ -209,6 +209,11 @@ impl SqliteMetadataFilter {
         Self::Or { filters }
     }
 
+    /// Named `not` to match `and`/`or` in this builder. Implementing
+    /// `std::ops::Not` instead would be wrong: this constructs a filter
+    /// node from an argument rather than negating `self`, and `!filter`
+    /// would read as an operation on a value that does not exist yet.
+    #[allow(clippy::should_implement_trait)]
     pub fn not(filter: SqliteMetadataFilter) -> Self {
         Self::Not {
             filter: Box::new(filter),
@@ -556,19 +561,19 @@ impl HnswIndex {
                 let cand_node = &self.nodes[cand_idx];
                 let layer0 = cand_node
                     .neighbors
-                    .get(0)
+                    .first()
                     .map(|v| v.as_slice())
                     .unwrap_or(&[]);
                 for &nid in layer0 {
                     if self.deleted.contains(&nid) {
                         continue;
                     }
-                    if let Some(&n) = self.id_to_idx.get(&nid) {
-                        if visited.insert(n) {
-                            let d = self.distance(&self.nodes[n].embedding, query);
-                            new_candidates.push((n, d));
-                            changed = true;
-                        }
+                    if let Some(&n) = self.id_to_idx.get(&nid)
+                        && visited.insert(n)
+                    {
+                        let d = self.distance(&self.nodes[n].embedding, query);
+                        new_candidates.push((n, d));
+                        changed = true;
                     }
                 }
             }
@@ -597,11 +602,6 @@ impl HnswIndex {
 
     fn remove(&mut self, id: i64) {
         self.deleted.insert(id);
-    }
-
-    #[allow(dead_code)]
-    fn len(&self) -> usize {
-        self.nodes.len() - self.deleted.len()
     }
 
     fn build_from_store(conn: &Connection, config: &SqliteConfig) -> RagResult<Self> {
@@ -638,6 +638,15 @@ impl HnswIndex {
 // -----------------------------------------------------------------------------
 // SqliteStore
 // -----------------------------------------------------------------------------
+
+/// Serialize optional document metadata to the TEXT column representation
+/// (empty string when absent).
+fn metadata_to_string(metadata: Option<&serde_json::Value>) -> RagResult<String> {
+    metadata
+        .map(|m| serde_json::to_string(m).map_err(|e| RagError::SerializationError(e.to_string())))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
 
 pub struct SqliteStore {
     conn: Connection,
@@ -688,6 +697,15 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// SQL for inserting a single document row, shared between
+    /// [`insert`](Self::insert) and [`insert_batch`](Self::insert_batch).
+    fn insert_sql(&self) -> String {
+        format!(
+            "INSERT INTO {} (content, embedding, metadata) VALUES (?1, ?2, ?3)",
+            self.config.table_name
+        )
+    }
+
     /// Insert a document
     pub fn insert(&mut self, doc: SqliteNewDocument) -> RagResult<i64> {
         if doc.embedding.len() != self.config.dimension {
@@ -697,23 +715,12 @@ impl SqliteStore {
             });
         }
 
-        let metadata_str = doc
-            .metadata
-            .as_ref()
-            .map(|m| {
-                serde_json::to_string(m).map_err(|e| RagError::SerializationError(e.to_string()))
-            })
-            .transpose()?
-            .unwrap_or_default();
-
+        let metadata_str = metadata_to_string(doc.metadata.as_ref())?;
         let embedding_blob = bytemuck::cast_slice::<f32, u8>(&doc.embedding);
 
         self.conn
             .execute(
-                &format!(
-                    "INSERT INTO {} (content, embedding, metadata) VALUES (?1, ?2, ?3)",
-                    self.config.table_name
-                ),
+                &self.insert_sql(),
                 params![doc.content, embedding_blob, metadata_str],
             )
             .map_err(|e| RagError::QueryFailed(e.to_string()))?;
@@ -727,12 +734,55 @@ impl SqliteStore {
         Ok(id)
     }
 
-    /// Insert batch
+    /// Insert a batch of documents inside a single transaction.
+    ///
+    /// The INSERT statement is prepared once and executed per document, so
+    /// large batches don't pay per-row prepare/commit overhead. On error the
+    /// transaction is rolled back and no documents are inserted. Returned ids
+    /// are in the same order as `docs`.
     pub fn insert_batch(&mut self, docs: Vec<SqliteNewDocument>) -> RagResult<Vec<i64>> {
-        let mut ids = Vec::with_capacity(docs.len());
-        for doc in docs {
-            ids.push(self.insert(doc)?);
+        // Validate every embedding dimension upfront so a mid-batch failure
+        // can't leave the in-memory HNSW mirror out of sync with a
+        // rolled-back transaction.
+        for doc in &docs {
+            if doc.embedding.len() != self.config.dimension {
+                return Err(RagError::DimensionMismatch {
+                    expected: self.config.dimension,
+                    actual: doc.embedding.len(),
+                });
+            }
         }
+
+        let sql = self.insert_sql();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| RagError::QueryFailed(e.to_string()))?;
+
+        let mut ids = Vec::with_capacity(docs.len());
+        {
+            let mut stmt = tx
+                .prepare(&sql)
+                .map_err(|e| RagError::QueryFailed(e.to_string()))?;
+
+            for doc in docs {
+                let metadata_str = metadata_to_string(doc.metadata.as_ref())?;
+                let embedding_blob = bytemuck::cast_slice::<f32, u8>(&doc.embedding);
+
+                stmt.execute(params![doc.content, embedding_blob, metadata_str])
+                    .map_err(|e| RagError::QueryFailed(e.to_string()))?;
+
+                let id = tx.last_insert_rowid();
+                if let Some(ref mut idx) = *self.hnsw_index.borrow_mut() {
+                    idx.insert(id, doc.embedding);
+                }
+                ids.push(id);
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| RagError::QueryFailed(e.to_string()))?;
+
         Ok(ids)
     }
 
@@ -950,10 +1000,10 @@ impl SqliteStore {
             .conn
             .execute(&query, params![id])
             .map_err(|e| RagError::QueryFailed(e.to_string()))?;
-        if affected > 0 {
-            if let Some(ref mut idx) = *self.hnsw_index.borrow_mut() {
-                idx.remove(id);
-            }
+        if affected > 0
+            && let Some(ref mut idx) = *self.hnsw_index.borrow_mut()
+        {
+            idx.remove(id);
         }
         Ok(affected > 0)
     }

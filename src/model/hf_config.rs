@@ -291,6 +291,297 @@ pub struct HfConfig {
     /// disagree here.
     #[serde(default)]
     pub index_share_for_mtp_iteration: Option<bool>,
+
+    /// Weight-quantization block from `config.json`, when the checkpoint
+    /// carries one. See [`QuantizationConfig`].
+    #[serde(default)]
+    pub quantization_config: Option<QuantizationConfig>,
+
+    // ---- GLM-5.3-Flash (Glm5Next) ----
+    /// Master switch for mHC multi-stream residuals. The three `hc_*`
+    /// values below are meaningless without it, and a checkpoint that
+    /// carries them with `mhc: false` is using plain residuals.
+    #[serde(default)]
+    pub mhc: Option<bool>,
+
+    /// Number of mHC residual streams (`n` in the paper).
+    #[serde(default)]
+    pub hc_mult: Option<usize>,
+
+    /// Sinkhorn-Knopp iterations projecting the residual mixer onto the
+    /// doubly stochastic manifold.
+    #[serde(default)]
+    pub hc_sinkhorn_iters: Option<usize>,
+
+    /// Numerical floor for the Sinkhorn row/column sums.
+    #[serde(default)]
+    pub hc_eps: Option<f32>,
+
+    /// Per-layer token-mixer schedule. The accepted values are
+    /// `"linear_attention"`, `"deepseek_sparse_attention"` and
+    /// `"full_attention"` — the last two both mean full attention, and the
+    /// checkpoint uses whichever its converter wrote.
+    ///
+    /// Distinct from [`Self::sliding_window_pattern`], which reads the same
+    /// JSON key for Gemma's two-valued sliding/full pattern. The two
+    /// vocabularies overlap on `"full_attention"`, so the model type breaks
+    /// the tie; see the mapping in `from_json`.
+    #[serde(default)]
+    pub layer_types: Option<Vec<String>>,
+
+    /// KDA linear-attention block.
+    #[serde(default)]
+    pub linear_attn_config: Option<LinearAttnConfig>,
+    // NOTE: GLM-5.3-Flash also declares `mla_use_nope`, `index_kpool`,
+    // `index_kpool_compress`, `index_kpool_always_select_tail` and
+    // `swiglu_limit`. They are deliberately NOT parsed yet: nothing reads
+    // them until the NoPE-MLA / k-pool-indexer and MoE phases land, and a
+    // field that is parsed but never read is indistinguishable from one
+    // that is parsed and silently ignored. They arrive with the code that
+    // consumes them, together with their validation and tests.
+}
+
+/// The `linear_attn_config` block of a Glm5Next `config.json`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LinearAttnConfig {
+    /// KDA heads.
+    #[serde(default)]
+    pub num_heads: Option<usize>,
+    /// Per-head key/value dimension.
+    #[serde(default)]
+    pub head_dim: Option<usize>,
+    /// Causal depthwise convolution width applied to q, k and v.
+    #[serde(default)]
+    pub short_conv_kernel_size: Option<usize>,
+    /// Floor on the per-channel log decay.
+    #[serde(default)]
+    pub gate_lower_bound: Option<f32>,
+    /// Absolute indices of the KDA layers. Redundant with
+    /// [`HfConfig::layer_types`]; kept so the two can be cross-checked
+    /// rather than one silently overriding the other.
+    #[serde(default)]
+    pub kda_layers: Option<Vec<usize>>,
+    /// Absolute indices of the full-attention layers.
+    #[serde(default)]
+    pub full_attn_layers: Option<Vec<usize>>,
+}
+
+/// `quantization_config` from config.json.
+///
+/// The shape below is identical across DeepSeek-V3 / V3.1 / V3.2-Exp,
+/// Kimi-K2-Instruct and GLM-5.2-FP8:
+/// `{"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic",
+/// "weight_block_size":[128,128]}`, with V3.1/V3.2 adding
+/// `"scale_fmt":"ue8m0"`.
+///
+/// Every field is optional and unknown fields are ignored, so a checkpoint
+/// using a different scheme entirely (AWQ, GPTQ, compressed-tensors) still
+/// deserializes — it just reports a `quant_method` the loader refuses by
+/// name rather than failing obscurely on the first quantized tensor.
+///
+/// `modules_to_not_convert` (GLM-5.2-FP8's per-module exclusion list) is
+/// deliberately NOT parsed: the per-tensor header dtype is authoritative
+/// and cannot drift from the actual bytes, whereas the list is
+/// model-specific and can. Quantization is decided strictly per tensor —
+/// DeepSeek-V3's shard 1 holds BF16 `embed_tokens` and layernorms
+/// alongside FP8 projections, so a config-driven "this model is FP8" flag
+/// would be flatly wrong.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct QuantizationConfig {
+    /// `"fp8"` for the DeepSeek-style block scheme. Anything else (`"awq"`,
+    /// `"gptq"`, `"compressed-tensors"`) is unsupported.
+    #[serde(default)]
+    pub quant_method: Option<String>,
+    /// Float format of the stored weights; `"e4m3"` is the only supported
+    /// value.
+    #[serde(default)]
+    pub fmt: Option<String>,
+    /// `"dynamic"` in every checkpoint inspected. Not consulted: this
+    /// engine quantizes no activations.
+    #[serde(default)]
+    pub activation_scheme: Option<String>,
+    /// `[block_rows, block_cols]` of the scale grid; `[128, 128]`
+    /// everywhere seen so far. See [`QuantizationConfig::weight_block`].
+    #[serde(default)]
+    pub weight_block_size: Option<Vec<usize>>,
+    /// `"ue8m0"` on V3.1/V3.2. Needs no code path: the scale tensor is
+    /// still F32 with the same grid shape, every value merely happens to
+    /// be an exact power of two. It is a constraint on the payload's
+    /// values, not on its storage format — do not add a u8 scale path.
+    #[serde(default)]
+    pub scale_fmt: Option<String>,
+
+    /// NVIDIA ModelOpt's algorithm selector: `"NVFP4"` for the packed-FP4
+    /// scheme in [`crate::safetensors::nvfp4`]. Paired with
+    /// `quant_method: "modelopt"` — ModelOpt reuses the same
+    /// `quant_method` for every algorithm it emits, so the algorithm name
+    /// is the only thing that distinguishes NVFP4 from FP8 or INT4_AWQ in
+    /// one of its exports.
+    #[serde(default)]
+    pub quant_algo: Option<String>,
+
+    /// compressed-tensors-style per-group scheme description, as ModelOpt
+    /// writes it:
+    /// `{"group_0": {"targets": ["Linear"], "weights": {"num_bits": 4,
+    /// "type": "float", "group_size": 16, ...}}}`.
+    ///
+    /// Only the `weights` block is read, and only to CHECK it against what
+    /// [`crate::safetensors::nvfp4`] implements — the per-tensor header
+    /// dtype and companion presence remain authoritative for whether a
+    /// given tensor is quantized. `targets`/`ignore` are deliberately not
+    /// used for that decision; see [`QuantizationConfig`]'s note on
+    /// `modules_to_not_convert`.
+    #[serde(default)]
+    pub config_groups: Option<std::collections::BTreeMap<String, QuantConfigGroup>>,
+}
+
+/// One entry of [`QuantizationConfig::config_groups`].
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct QuantConfigGroup {
+    /// Module classes the group applies to (`["Linear"]` in every NVFP4
+    /// export inspected). Recorded for error messages only.
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
+    /// Weight-quantization parameters.
+    #[serde(default)]
+    pub weights: Option<QuantWeightsSpec>,
+}
+
+/// The `weights` block of a [`QuantConfigGroup`].
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct QuantWeightsSpec {
+    /// Bits per stored weight element; `4` for NVFP4.
+    #[serde(default)]
+    pub num_bits: Option<u32>,
+    /// `"float"` for NVFP4's E2M1 code points (as opposed to `"int"`).
+    #[serde(rename = "type", default)]
+    pub value_type: Option<String>,
+    /// Elements sharing one block scale; `16` for NVFP4.
+    #[serde(default)]
+    pub group_size: Option<usize>,
+    /// Whether scales are computed per forward pass. NVFP4 weights are
+    /// statically quantized (`false`); a `true` here would mean the stored
+    /// scales are placeholders.
+    #[serde(default)]
+    pub dynamic: Option<bool>,
+    /// Whether the quantizer is zero-centred. NVFP4 is symmetric, and an
+    /// asymmetric export would need a zero-point tensor this module has no
+    /// path for.
+    #[serde(default)]
+    pub symmetric: Option<bool>,
+}
+
+impl QuantizationConfig {
+    /// The `[block_rows, block_cols]` tile geometry, defaulting to
+    /// `[128, 128]` when `weight_block_size` is absent.
+    ///
+    /// Any other positive pair is accepted: the dequant code is fully
+    /// general over block geometry, so refusing a layout it handles
+    /// correctly would be arbitrary.
+    pub fn weight_block(&self) -> ModelResult<[usize; 2]> {
+        let Some(block) = self.weight_block_size.as_deref() else {
+            return Ok(crate::safetensors::fp8::FP8_DEFAULT_BLOCK);
+        };
+        match block {
+            [rows, cols] if *rows > 0 && *cols > 0 => Ok([*rows, *cols]),
+            other => Err(ModelError::ConfigError(format!(
+                "quantization_config.weight_block_size must be two positive \
+                 entries, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Whether this block declares NVIDIA ModelOpt's NVFP4 scheme.
+    ///
+    /// Both fields are required: ModelOpt stamps `quant_method:
+    /// "modelopt"` on every algorithm it exports, so the method alone
+    /// does not identify the payload, and `quant_algo` alone would accept
+    /// an `"NVFP4"` written by some other producer whose companion layout
+    /// has not been verified.
+    pub fn is_nvfp4(&self) -> bool {
+        self.quant_method.as_deref() == Some(crate::safetensors::nvfp4::QUANT_METHOD)
+            && self.quant_algo.as_deref() == Some(crate::safetensors::nvfp4::QUANT_ALGO)
+    }
+
+    /// The NVFP4 group size to decode with, after checking every other
+    /// field of the `config_groups` weight spec against what
+    /// [`crate::safetensors::nvfp4`] implements.
+    ///
+    /// An absent `config_groups` defaults to
+    /// [`crate::safetensors::nvfp4::NVFP4_GROUP_SIZE`]: the group size is
+    /// fixed at 16 by the NVFP4 definition itself, so a config that names
+    /// the algorithm but omits the redundant restatement is still
+    /// unambiguous. Anything that CONTRADICTS the definition is refused by
+    /// name rather than decoded into noise.
+    pub fn nvfp4_group_size(&self) -> ModelResult<usize> {
+        use crate::safetensors::nvfp4::{NVFP4_GROUP_SIZE, NVFP4_NUM_BITS};
+
+        let Some(groups) = self.config_groups.as_ref() else {
+            return Ok(NVFP4_GROUP_SIZE);
+        };
+        // Every export inspected carries exactly one group ("group_0")
+        // targeting `["Linear"]`. Several groups would mean per-module
+        // geometry, which the per-tensor decode path cannot express (it is
+        // handed one group size for the whole checkpoint), so refuse
+        // rather than silently applying the first group everywhere.
+        if groups.len() > 1 {
+            return Err(ModelError::ConfigError(format!(
+                "quantization_config.config_groups declares {} groups ({}); NVFP4 \
+                 loading supports a single group applying to every quantized \
+                 Linear, because the decoder is handed one group size for the \
+                 whole checkpoint",
+                groups.len(),
+                groups.keys().cloned().collect::<Vec<_>>().join(", "),
+            )));
+        }
+        let Some((group_name, group)) = groups.iter().next() else {
+            return Ok(NVFP4_GROUP_SIZE);
+        };
+        let Some(weights) = group.weights.as_ref() else {
+            return Ok(NVFP4_GROUP_SIZE);
+        };
+        let where_ = format!("quantization_config.config_groups.{group_name}.weights");
+        if let Some(bits) = weights.num_bits
+            && bits != NVFP4_NUM_BITS
+        {
+            return Err(ModelError::ConfigError(format!(
+                "{where_}.num_bits={bits} is not supported; NVFP4 stores {NVFP4_NUM_BITS}-bit \
+                 E2M1 values, two packed per U8 byte"
+            )));
+        }
+        if let Some(kind) = weights.value_type.as_deref()
+            && kind != "float"
+        {
+            return Err(ModelError::ConfigError(format!(
+                "{where_}.type=\"{kind}\" is not supported; NVFP4 weights are \
+                 floating-point (E2M1), not integer"
+            )));
+        }
+        if weights.dynamic == Some(true) {
+            return Err(ModelError::ConfigError(format!(
+                "{where_}.dynamic=true is not supported; the stored `weight_scale` \
+                 companions would be placeholders recomputed at runtime, and this \
+                 loader dequantizes statically from them"
+            )));
+        }
+        if weights.symmetric == Some(false) {
+            return Err(ModelError::ConfigError(format!(
+                "{where_}.symmetric=false is not supported; an asymmetric NVFP4 \
+                 export carries a zero-point tensor per group, which this loader \
+                 has no path for"
+            )));
+        }
+        match weights.group_size {
+            None => Ok(NVFP4_GROUP_SIZE),
+            Some(NVFP4_GROUP_SIZE) => Ok(NVFP4_GROUP_SIZE),
+            Some(other) => Err(ModelError::ConfigError(format!(
+                "{where_}.group_size={other} is not supported; NVFP4 is defined at \
+                 {NVFP4_GROUP_SIZE} elements per block scale, and the \
+                 `weight_scale` companions of this checkpoint are shaped \
+                 [rows, cols / {NVFP4_GROUP_SIZE}]"
+            ))),
+        }
+    }
 }
 
 /// RoPE scaling configuration from config.json
@@ -346,18 +637,30 @@ impl HfConfig {
         // For multimodal models, flatten text_config into the top level
         let config_value = if let Some(text_config) = raw.get("text_config") {
             let mut merged = text_config.clone();
+            // `config.json` comes from an untrusted checkpoint, so a
+            // `text_config` that is a string or an array is a malformed
+            // input, not an invariant violation. Resolve the object once
+            // and error out rather than unwrapping at each hoist below.
+            let merged_obj = merged.as_object_mut().ok_or_else(|| {
+                ModelError::ConfigError("config.json: `text_config` must be a JSON object".into())
+            })?;
             // Keep top-level model_type if present (e.g., "gemma4")
             if let Some(mt) = raw.get("model_type") {
-                merged
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("model_type".into(), mt.clone());
+                merged_obj.insert("model_type".into(), mt.clone());
             }
             if let Some(tie) = raw.get("tie_word_embeddings") {
-                merged
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("tie_word_embeddings".into(), tie.clone());
+                merged_obj.insert("tie_word_embeddings".into(), tie.clone());
+            }
+            // `quantization_config` is a whole-checkpoint property that
+            // lives at the top level, never inside `text_config`, so a
+            // multimodal wrapper (Kimi-VL and friends) would otherwise
+            // silently drop it and load FP8 weights with the wrong block
+            // geometry. `entry`, not `insert`: a text_config that does
+            // carry one wins.
+            if let Some(quant) = raw.get("quantization_config") {
+                merged_obj
+                    .entry("quantization_config")
+                    .or_insert_with(|| quant.clone());
             }
             merged
         } else {
@@ -370,8 +673,39 @@ impl HfConfig {
         // Map Gemma 4-specific field names to our generic fields
         if let Some(obj) = config_value.as_object() {
             // layer_types: ["sliding_attention", "full_attention", ...] → sliding_window_pattern
+            //
+            // `layer_types` is not Gemma's alone: Glm5Next uses the same key
+            // for a "linear_attention"/"deepseek_sparse_attention"/
+            // "full_attention" schedule, and mapping that would hand every
+            // consumer an all-false window pattern reading as "this model
+            // has a sliding-window schedule in which no layer slides".
+            //
+            // The vocabulary alone cannot separate them: the two OVERLAP on
+            // "full_attention", so a Glm5Next checkpoint whose layers are
+            // all full attention passes a values-only test and gets exactly
+            // the misreading this guard exists to prevent. The MODEL TYPE
+            // breaks the tie, and it is the only thing that can — so the
+            // key is claimed only for a checkpoint that resolves to a Gemma
+            // architecture.
+            //
+            // The values are still checked, because a Gemma checkpoint
+            // writing something outside the pair is one we do not
+            // understand. What is deliberately NOT required is that some
+            // layer slides: gating on that would drop the field for a
+            // Gemma 4 checkpoint that is entirely "full_attention" — and
+            // since `sliding_window_pattern` is the sole trigger for the
+            // heterogeneous-attention block below (the only place
+            // `attention_layer_configs` and `kv_source_layer` are built),
+            // that would silently cost such a model its partial rotary
+            // factor and its cross-layer KV sharing.
+            const GEMMA_LAYER_TYPES: [&str; 2] = ["sliding_attention", "full_attention"];
             if config.sliding_window_pattern.is_none()
+                && config.architecture().is_gemma()
                 && let Some(layer_types) = obj.get("layer_types").and_then(|v| v.as_array())
+                && !layer_types.is_empty()
+                && layer_types
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| GEMMA_LAYER_TYPES.contains(&s)))
             {
                 config.sliding_window_pattern = Some(
                     layer_types
@@ -472,6 +806,10 @@ impl HfConfig {
             // GLM-5.2: DeepSeek-V3.2-shaped (MLA + sigmoid noaux_tc MoE) plus
             // a DSA "lightning indexer" on top.
             Some("glm_moe_dsa") => Architecture::GlmMoeDsa,
+            // GLM-5.3-Flash. The outer wrapper reports "glm5_next" and the
+            // text block "glm5_next_text"; `from_json` hoists the outer one
+            // over the inner, so both must map here.
+            Some("glm5_next") | Some("glm5_next_text") => Architecture::Glm5Next,
             Some("mixtral") => Architecture::Mixtral,
             // Qwen2/Qwen3 MoE family (non-MLA, per-layer softmax router).
             Some("qwen3_moe") => Architecture::Qwen3Moe,
@@ -700,6 +1038,8 @@ impl HfConfig {
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
             dsa: None,
+            kda: None,
+            mhc: None,
             num_nextn_predict_layers: 0,
         };
 
@@ -1097,7 +1437,293 @@ impl HfConfig {
             };
         }
 
+        if architecture == Architecture::Glm5Next {
+            config.kda = Some(self.build_kda_config(config.num_layers)?);
+            config.mhc = self.build_mhc_config()?;
+        }
+
         Ok(config)
+    }
+
+    /// Build the KDA block for a Glm5Next checkpoint.
+    ///
+    /// The per-layer schedule is taken from `layer_types`, which is the
+    /// authoritative list. `linear_attn_config.kda_layers` /
+    /// `full_attn_layers` say the same thing as index sets; they are
+    /// cross-checked rather than merged, because a checkpoint whose two
+    /// statements of the schedule disagree is one where picking either
+    /// silently runs the wrong operator on some layer.
+    fn build_kda_config(&self, num_layers: usize) -> ModelResult<crate::model::KdaConfig> {
+        use crate::model::TokenMixer;
+
+        let linear = self.linear_attn_config.as_ref().ok_or_else(|| {
+            ModelError::ConfigError(
+                "glm5_next config.json has no `linear_attn_config`; the KDA \
+                 layers cannot be built without their head count and \
+                 convolution width"
+                    .into(),
+            )
+        })?;
+
+        let layer_types = self.layer_types.as_ref().ok_or_else(|| {
+            ModelError::ConfigError(
+                "glm5_next config.json has no `layer_types`; which layers are \
+                 linear-attention and which are full attention cannot be \
+                 inferred from a formula"
+                    .into(),
+            )
+        })?;
+
+        if layer_types.len() != num_layers {
+            return Err(ModelError::ConfigError(format!(
+                "glm5_next `layer_types` lists {} layers but \
+                 `num_hidden_layers` is {num_layers}",
+                layer_types.len()
+            )));
+        }
+
+        let mixers: Vec<TokenMixer> = layer_types
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| match name.as_str() {
+                "linear_attention" => Ok(TokenMixer::LinearAttention),
+                "deepseek_sparse_attention" | "full_attention" => {
+                    Ok(TokenMixer::SparseFullAttention)
+                }
+                other => Err(ModelError::ConfigError(format!(
+                    "glm5_next `layer_types[{idx}]` is \"{other}\"; the \
+                     accepted values are \"linear_attention\", \
+                     \"deepseek_sparse_attention\" and \"full_attention\". \
+                     Refusing to guess which operator that layer runs"
+                ))),
+            })
+            .collect::<ModelResult<_>>()?;
+
+        let num_heads = linear.num_heads.ok_or_else(|| {
+            ModelError::ConfigError("glm5_next `linear_attn_config.num_heads` is missing".into())
+        })?;
+        let head_dim = linear.head_dim.ok_or_else(|| {
+            ModelError::ConfigError("glm5_next `linear_attn_config.head_dim` is missing".into())
+        })?;
+        let short_conv_kernel_size = linear.short_conv_kernel_size.ok_or_else(|| {
+            ModelError::ConfigError(
+                "glm5_next `linear_attn_config.short_conv_kernel_size` is missing".into(),
+            )
+        })?;
+        if num_heads == 0 || head_dim == 0 {
+            return Err(ModelError::ConfigError(format!(
+                "glm5_next KDA geometry is degenerate: num_heads={num_heads}, \
+                 head_dim={head_dim}"
+            )));
+        }
+        // Ceilings, in the style of the DSA indexer's: these numbers come
+        // out of a checkpoint's own config.json, and each of them sizes an
+        // allocation (`num_heads * head_dim * head_dim` of recurrent state
+        // per layer per sequence) or a per-token loop trip count. The real
+        // checkpoint runs 64 heads of 128, so these leave two orders of
+        // magnitude of headroom while keeping a malformed or hostile
+        // config.json from asking for a terabyte of state.
+        const MAX_KDA_NUM_HEADS: usize = 1024;
+        const MAX_KDA_HEAD_DIM: usize = 1024;
+        if num_heads > MAX_KDA_NUM_HEADS {
+            return Err(ModelError::ConfigError(format!(
+                "glm5_next `linear_attn_config.num_heads` is {num_heads}, \
+                 above the supported maximum {MAX_KDA_NUM_HEADS}"
+            )));
+        }
+        if head_dim > MAX_KDA_HEAD_DIM {
+            return Err(ModelError::ConfigError(format!(
+                "glm5_next `linear_attn_config.head_dim` is {head_dim}, \
+                 above the supported maximum {MAX_KDA_HEAD_DIM}"
+            )));
+        }
+        if short_conv_kernel_size == 0 {
+            return Err(ModelError::ConfigError(
+                "glm5_next `short_conv_kernel_size` is 0; the causal \
+                 convolution needs at least the current position"
+                    .into(),
+            ));
+        }
+
+        // Absent means "no floor". 0.0 would be a floor of alpha >= 1,
+        // i.e. no decay at all, so it cannot be the default. NaN is not a
+        // floor at all: every `alpha >= NaN` comparison is false, so a
+        // NaN bound silently disables the clamp it exists to enforce.
+        let gate_lower_bound = match linear.gate_lower_bound {
+            Some(v) if v.is_nan() => {
+                return Err(ModelError::ConfigError(
+                    "glm5_next `linear_attn_config.gate_lower_bound` is NaN; \
+                     a NaN floor compares false against every decay and so \
+                     removes the clamp instead of setting it"
+                        .into(),
+                ));
+            }
+            Some(v) => v,
+            None => f32::NEG_INFINITY,
+        };
+
+        let kda = crate::model::KdaConfig {
+            num_heads,
+            head_dim,
+            short_conv_kernel_size,
+            gate_lower_bound,
+            layer_types: mixers,
+        };
+
+        // Cross-check the redundant index lists when the checkpoint gives
+        // them, so a disagreement is an error rather than a silent choice.
+        // One closure for both lists: they were two copy-pasted loops, and
+        // their messages had already drifted apart from each other.
+        //
+        // The schedule is read back through `KdaConfig::mixer_for_layer`
+        // rather than by indexing `layer_types`, so the "what does layer
+        // `idx` run" rule lives in exactly one place. That accessor answers
+        // "full attention" for an out-of-range index, so the bound is
+        // checked explicitly first — otherwise a `full_attn_layers` entry
+        // past the end of the stack would pass silently.
+        let cross_check =
+            |listed: Option<&Vec<usize>>, expected: TokenMixer, field: &str| -> ModelResult<()> {
+                let Some(listed) = listed else {
+                    return Ok(());
+                };
+                for &idx in listed {
+                    if idx >= num_layers {
+                        return Err(ModelError::ConfigError(format!(
+                            "glm5_next `linear_attn_config.{field}` names layer \
+                         {idx}, past the {num_layers}-layer stack"
+                        )));
+                    }
+                    let actual = kda.mixer_for_layer(idx);
+                    if actual != expected {
+                        return Err(ModelError::ConfigError(format!(
+                            "glm5_next layer {idx} is listed in \
+                         `linear_attn_config.{field}`, so `layer_types[{idx}]` \
+                         should be {}, but it is {}",
+                            layer_type_spelling(expected),
+                            layer_type_spelling(actual)
+                        )));
+                    }
+                }
+                Ok(())
+            };
+        cross_check(
+            linear.kda_layers.as_ref(),
+            TokenMixer::LinearAttention,
+            "kda_layers",
+        )?;
+        cross_check(
+            linear.full_attn_layers.as_ref(),
+            TokenMixer::SparseFullAttention,
+            "full_attn_layers",
+        )?;
+
+        Ok(kda)
+    }
+
+    /// Build the mHC block, or `None` when the checkpoint uses plain
+    /// residuals. `mhc: false` with `hc_*` values present is explicitly
+    /// "off", not "on with these settings".
+    fn build_mhc_config(&self) -> ModelResult<Option<crate::model::MhcConfig>> {
+        if self.mhc != Some(true) {
+            return Ok(None);
+        }
+        let mult = self.hc_mult.ok_or_else(|| {
+            ModelError::ConfigError(
+                "glm5_next sets `mhc: true` but gives no `hc_mult`; the \
+                 residual stream count cannot be guessed"
+                    .into(),
+            )
+        })?;
+        if mult == 0 {
+            return Err(ModelError::ConfigError(
+                "glm5_next `hc_mult` is 0; the residual needs at least one stream".into(),
+            ));
+        }
+        if mult > MAX_HC_MULT {
+            return Err(ModelError::ConfigError(format!(
+                "glm5_next `hc_mult` is {mult}, above the supported maximum \
+                 {MAX_HC_MULT}; the residual is `hc_mult` copies of the whole \
+                 hidden state and the mixer is `hc_mult^2` per block"
+            )));
+        }
+
+        // 0 iterations would leave the mixer un-normalized, i.e. not on the
+        // manifold the whole mechanism is defined by.
+        let sinkhorn_iters = self.hc_sinkhorn_iters.filter(|n| *n > 0).ok_or_else(|| {
+            ModelError::ConfigError(
+                "glm5_next sets `mhc: true` but `hc_sinkhorn_iters` is \
+                 missing or zero; without the projection the residual \
+                 mixer is not doubly stochastic"
+                    .into(),
+            )
+        })?;
+        if sinkhorn_iters > MAX_SINKHORN_ITERS {
+            return Err(ModelError::ConfigError(format!(
+                "glm5_next `hc_sinkhorn_iters` is {sinkhorn_iters}, above the \
+                 supported maximum {MAX_SINKHORN_ITERS}; it is the trip count \
+                 of a loop that runs per mHC block per layer per token, so a \
+                 large value is a wedged core rather than a slow model \
+                 (the reference checkpoint uses 20)"
+            )));
+        }
+
+        // `hc_eps` only floors the Sinkhorn row and column sums, so unlike
+        // `hc_sinkhorn_iters` a missing value has a safe answer and does not
+        // have to be refused. A non-positive or non-finite one does: zero or
+        // negative removes the floor that stops the division by zero, and
+        // NaN poisons every entry of the mixer.
+        let eps = match self.hc_eps {
+            Some(v) if !v.is_finite() || v <= 0.0 => {
+                return Err(ModelError::ConfigError(format!(
+                    "glm5_next `hc_eps` is {v}; the Sinkhorn row/column floor \
+                     must be a positive finite number"
+                )));
+            }
+            Some(v) => v,
+            None => DEFAULT_HC_EPS,
+        };
+
+        Ok(Some(crate::model::MhcConfig {
+            mult,
+            sinkhorn_iters,
+            eps,
+        }))
+    }
+}
+
+/// Ceiling on `hc_mult`, the residual stream count.
+///
+/// The residual becomes `hc_mult` copies of the hidden state and the mixer
+/// `hc_mult^2` coefficients per mHC block, both of which a checkpoint's own
+/// `config.json` would otherwise size without limit. The reference
+/// checkpoint uses 4.
+const MAX_HC_MULT: usize = 16;
+
+/// Ceiling on `hc_sinkhorn_iters`.
+///
+/// It is the trip count of an `O(iters * n^2)` loop that runs once per mHC
+/// block per layer per token, so an absurd value does not load slowly — it
+/// loads fine and then pins a core for the lifetime of the process, holding
+/// an inference permit that is never released. The reference checkpoint
+/// uses 20; Sinkhorn-Knopp on a 4x4 has long converged by 256.
+const MAX_SINKHORN_ITERS: usize = 256;
+
+/// Default Sinkhorn floor when `hc_eps` is absent.
+///
+/// Safe to default, unlike `hc_sinkhorn_iters`: `eps` only stops a division
+/// by zero on a degenerate row or column, so any small positive number
+/// gives the same matrix on well-conditioned input, whereas the iteration
+/// count changes the matrix itself and so must come from the checkpoint.
+const DEFAULT_HC_EPS: f32 = 1e-6;
+
+/// The `layer_types` string a mixer is written as, for error messages that
+/// have to name both what the checkpoint said and what it should have said.
+fn layer_type_spelling(mixer: crate::model::TokenMixer) -> &'static str {
+    match mixer {
+        crate::model::TokenMixer::LinearAttention => "\"linear_attention\"",
+        crate::model::TokenMixer::SparseFullAttention => {
+            "\"deepseek_sparse_attention\" or \"full_attention\""
+        }
     }
 }
 
@@ -2366,5 +2992,715 @@ mod tests {
             msg.contains("max_position_embeddings") && msg.contains("exceeds supported maximum"),
             "error must name max_position_embeddings and its ceiling, got: {msg}"
         );
+    }
+
+    /// The DeepSeek-V3 / Kimi-K2 / GLM-5.2-FP8 block, verbatim.
+    #[test]
+    fn test_quantization_config_fp8_block() {
+        let json = r#"{
+            "model_type": "deepseek_v3",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "quantization_config": {
+                "activation_scheme": "dynamic",
+                "fmt": "e4m3",
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128]
+            }
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let quant = hf.quantization_config.as_ref().unwrap();
+        assert_eq!(quant.quant_method.as_deref(), Some("fp8"));
+        assert_eq!(quant.fmt.as_deref(), Some("e4m3"));
+        assert_eq!(quant.activation_scheme.as_deref(), Some("dynamic"));
+        assert_eq!(quant.scale_fmt, None);
+        assert_eq!(quant.weight_block().unwrap(), [128, 128]);
+    }
+
+    /// V3.1/V3.2 add `scale_fmt: "ue8m0"`. It must parse and change
+    /// nothing: the companion is still F32 with the same grid shape.
+    #[test]
+    fn test_quantization_config_ue8m0_scale_fmt() {
+        let json = r#"{
+            "model_type": "deepseek_v3",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "quantization_config": {
+                "fmt": "e4m3",
+                "quant_method": "fp8",
+                "scale_fmt": "ue8m0",
+                "weight_block_size": [128, 128]
+            }
+        }"#;
+        let quant = HfConfig::from_json(json)
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.scale_fmt.as_deref(), Some("ue8m0"));
+        assert_eq!(quant.weight_block().unwrap(), [128, 128]);
+    }
+
+    #[test]
+    fn test_weight_block_default_and_rejections() {
+        let base = |extra: &str| {
+            format!(
+                r#"{{
+                "model_type": "deepseek_v3",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "quantization_config": {{ "quant_method": "fp8"{extra} }}
+            }}"#
+            )
+        };
+
+        // Absent -> [128, 128].
+        let quant = HfConfig::from_json(&base(""))
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.weight_block().unwrap(), [128, 128]);
+
+        // A non-128 geometry is accepted: the dequant code is fully general.
+        let quant = HfConfig::from_json(&base(r#", "weight_block_size": [3, 3]"#))
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.weight_block().unwrap(), [3, 3]);
+
+        // Wrong arity and zero extents are not.
+        for bad in [
+            r#", "weight_block_size": [64]"#,
+            r#", "weight_block_size": [0, 128]"#,
+        ] {
+            let quant = HfConfig::from_json(&base(bad))
+                .unwrap()
+                .quantization_config
+                .unwrap();
+            let msg = quant.weight_block().unwrap_err().to_string();
+            assert!(
+                msg.contains("weight_block_size"),
+                "error must name the offending key, got: {msg}"
+            );
+        }
+    }
+
+    /// A checkpoint with no `quantization_config` still parses, and the
+    /// field is `None` rather than a default that would be mistaken for a
+    /// declared FP8 scheme.
+    #[test]
+    fn test_absent_quantization_config() {
+        let json = r#"{
+            "model_type": "llama",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4
+        }"#;
+        assert!(
+            HfConfig::from_json(json)
+                .unwrap()
+                .quantization_config
+                .is_none()
+        );
+    }
+
+    /// `quantization_config` is a whole-checkpoint property living at the
+    /// TOP level, but `from_json` flattens `text_config` over the top level
+    /// for multimodal wrappers. Without the explicit hoist the block is
+    /// silently dropped and FP8 weights load with the wrong block geometry.
+    #[test]
+    fn test_quantization_config_survives_text_config_flattening() {
+        let json = r#"{
+            "model_type": "kimi_vl",
+            "quantization_config": {
+                "fmt": "e4m3",
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128]
+            },
+            "text_config": {
+                "model_type": "deepseek_v3",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4
+            }
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let quant = hf
+            .quantization_config
+            .as_ref()
+            .expect("top-level quantization_config must survive the text_config flattening");
+        assert_eq!(quant.quant_method.as_deref(), Some("fp8"));
+        assert_eq!(quant.weight_block().unwrap(), [128, 128]);
+    }
+
+    /// A nested block wins over the top-level one (the hoist uses `entry`,
+    /// not `insert`).
+    #[test]
+    fn test_text_config_quantization_config_wins() {
+        let json = r#"{
+            "model_type": "kimi_vl",
+            "quantization_config": { "quant_method": "fp8", "weight_block_size": [128, 128] },
+            "text_config": {
+                "model_type": "deepseek_v3",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "quantization_config": { "quant_method": "fp8", "weight_block_size": [64, 64] }
+            }
+        }"#;
+        let quant = HfConfig::from_json(json)
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.weight_block().unwrap(), [64, 64]);
+    }
+
+    /// A foreign scheme still deserializes; the loader refuses it by name
+    /// rather than the parser choking.
+    #[test]
+    fn test_foreign_quant_method_parses() {
+        let json = r#"{
+            "model_type": "glm4_moe",
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "config_groups": {}
+            }
+        }"#;
+        let quant = HfConfig::from_json(json)
+            .unwrap()
+            .quantization_config
+            .unwrap();
+        assert_eq!(quant.quant_method.as_deref(), Some("compressed-tensors"));
+        assert_eq!(quant.fmt, None);
+    }
+}
+
+#[cfg(test)]
+mod glm5_next_tests {
+    use super::*;
+    use crate::model::TokenMixer;
+
+    /// A Glm5Next config.json shaped like the real GLM-5.3-Flash one:
+    /// wrapper `model_type` outside, text block nested, a 3:1 KDA/full
+    /// schedule, mHC on.
+    fn flash_config(layers: usize) -> String {
+        let types: Vec<String> = (0..layers)
+            .map(|i| {
+                if (i + 1) % 4 == 0 {
+                    "\"deepseek_sparse_attention\"".to_string()
+                } else {
+                    "\"linear_attention\"".to_string()
+                }
+            })
+            .collect();
+        let kda: Vec<String> = (0..layers)
+            .filter(|i| (i + 1) % 4 != 0)
+            .map(|i| i.to_string())
+            .collect();
+        let full: Vec<String> = (0..layers)
+            .filter(|i| (i + 1) % 4 == 0)
+            .map(|i| i.to_string())
+            .collect();
+        format!(
+            r#"{{
+              "architectures": ["Glm5NextForConditionalGeneration"],
+              "model_type": "glm5_next",
+              "text_config": {{
+                "model_type": "glm5_next_text",
+                "hidden_size": 4096,
+                "intermediate_size": 12288,
+                "num_hidden_layers": {layers},
+                "num_attention_heads": 64,
+                "num_key_value_heads": 64,
+                "vocab_size": 154880,
+                "max_position_embeddings": 1024,
+                "rms_norm_eps": 1e-5,
+                "mhc": true,
+                "hc_mult": 4,
+                "hc_sinkhorn_iters": 20,
+                "hc_eps": 1e-06,
+                "mla_use_nope": true,
+                "qk_rope_head_dim": 0,
+                "qk_nope_head_dim": 256,
+                "v_head_dim": 256,
+                "kv_lora_rank": 512,
+                "q_lora_rank": 1536,
+                "index_head_dim": 128,
+                "index_n_heads": 32,
+                "index_topk": 2048,
+                "index_kpool": 4,
+                "index_kpool_compress": true,
+                "index_kpool_always_select_tail": true,
+                "swiglu_limit": 10.0,
+                "n_routed_experts": 288,
+                "n_shared_experts": 1,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 2048,
+                "first_k_dense_replace": 3,
+                "scoring_func": "sigmoid",
+                "topk_method": "noaux_tc",
+                "routed_scaling_factor": 2.5,
+                "layer_types": [{types}],
+                "linear_attn_config": {{
+                  "num_heads": 64,
+                  "head_dim": 128,
+                  "short_conv_kernel_size": 4,
+                  "gate_lower_bound": -5.0,
+                  "kda_layers": [{kda}],
+                  "full_attn_layers": [{full}]
+                }}
+              }}
+            }}"#,
+            types = types.join(","),
+            kda = kda.join(","),
+            full = full.join(",")
+        )
+    }
+
+    #[test]
+    fn wrapper_model_type_resolves_to_glm5_next() {
+        let cfg = HfConfig::from_json(&flash_config(8)).unwrap();
+        // The outer "glm5_next" is hoisted over the inner
+        // "glm5_next_text"; both must land on the same architecture.
+        assert_eq!(cfg.architecture(), Architecture::Glm5Next);
+        assert!(cfg.architecture().uses_mla());
+        assert!(cfg.architecture().is_hybrid_linear_attention());
+    }
+
+    #[test]
+    fn the_layer_schedule_comes_from_layer_types() {
+        let cfg = HfConfig::from_json(&flash_config(8)).unwrap();
+        let model = cfg.to_model_config().unwrap();
+        let kda = model.kda.expect("glm5_next must carry a KDA config");
+        assert_eq!(kda.layer_types.len(), 8);
+        // 3:1 — layers 3 and 7 are full attention here.
+        for idx in 0..8 {
+            let expected = if (idx + 1) % 4 == 0 {
+                TokenMixer::SparseFullAttention
+            } else {
+                TokenMixer::LinearAttention
+            };
+            assert_eq!(kda.mixer_for_layer(idx), expected, "layer {idx}");
+        }
+    }
+
+    #[test]
+    fn kda_geometry_matches_the_checkpoint() {
+        let model = HfConfig::from_json(&flash_config(8))
+            .unwrap()
+            .to_model_config()
+            .unwrap();
+        let kda = model.kda.unwrap();
+        assert_eq!(kda.num_heads, 64);
+        assert_eq!(kda.head_dim, 128);
+        assert_eq!(kda.short_conv_kernel_size, 4);
+        assert_eq!(kda.gate_lower_bound, -5.0);
+        // 64 * 128 — the width of q/k/v_proj and dt_bias on the real
+        // checkpoint, which stores them [8192, 4096] and [8192].
+        assert_eq!(kda.num_heads * kda.head_dim, 8192);
+    }
+
+    #[test]
+    fn mhc_geometry_predicts_the_checkpoints_fused_tensor() {
+        let model = HfConfig::from_json(&flash_config(8))
+            .unwrap()
+            .to_model_config()
+            .unwrap();
+        let mhc = model.mhc.expect("mhc: true must produce a config");
+        assert_eq!(mhc.mult, 4);
+        assert_eq!(mhc.sinkhorn_iters, 20);
+        assert_eq!(mhc.eps, 1e-6);
+        // The real checkpoint stores hc_attn_fn as [24, 4 * 4096] and
+        // hc_attn_base as [24]; n^2 + 2n must reproduce that 24. The row
+        // layout has exactly one definition — `MhcRows` — and this asserts
+        // against it rather than against a second copy on `MhcConfig`.
+        let rows = crate::model::mhc::MhcRows::new(mhc.mult);
+        assert_eq!(rows.total(), 24);
+        assert_eq!(rows.pre().len(), 4);
+        assert_eq!(rows.post().len(), 4);
+        assert_eq!(rows.res().len(), 16);
+    }
+
+    #[test]
+    fn mhc_false_means_plain_residuals() {
+        let json = flash_config(8).replace("\"mhc\": true", "\"mhc\": false");
+        let model = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .unwrap();
+        assert!(
+            model.mhc.is_none(),
+            "an explicit `mhc: false` must not be read as on"
+        );
+    }
+
+    #[test]
+    fn a_layer_schedule_of_the_wrong_length_is_refused() {
+        // 8 layers of schedule against a 9-layer stack.
+        let json = flash_config(8).replace("\"num_hidden_layers\": 8", "\"num_hidden_layers\": 9");
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("layer_types") && err.contains('9'),
+            "the error must name the mismatch: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_layer_type_is_refused_rather_than_guessed() {
+        let json = flash_config(8).replace("\"linear_attention\"", "\"mamba\"");
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mamba"),
+            "the error must name the operator it will not guess: {err}"
+        );
+    }
+
+    #[test]
+    fn a_schedule_that_contradicts_kda_layers_is_refused() {
+        // Claim layer 3 is KDA while layer_types says it is full attention.
+        let json =
+            flash_config(8).replace("\"kda_layers\": [0,1,2,4,5,6]", "\"kda_layers\": [0,1,2,3]");
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("kda_layers") && err.contains('3'),
+            "a contradiction between the two schedules must be an error: {err}"
+        );
+    }
+
+    #[test]
+    fn mhc_true_without_hc_mult_is_refused() {
+        let json = flash_config(8).replace("\"hc_mult\": 4,", "");
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hc_mult"), "{err}");
+    }
+
+    /// Parse the real GLM-5.3-Flash `config.json`. Gated because the
+    /// checkpoint lives only on the Spark nodes:
+    ///
+    /// ```text
+    /// GLM5_NEXT_MODEL_PATH=~/models/GLM-5.3-Flash-NVFP4 cargo test --lib glm5_next
+    /// ```
+    // `#[ignore]`, not an early `return`: a test that returns early
+    // reports "ok", so a CI run without the checkpoint would show this
+    // real-checkpoint verification as passing when it never ran. Ignored
+    // reports as ignored.
+    #[test]
+    #[ignore = "needs GLM5_NEXT_MODEL_PATH pointing at a GLM-5.3-Flash checkpoint"]
+    fn real_checkpoint_config_parses() {
+        let dir = std::env::var("GLM5_NEXT_MODEL_PATH")
+            .expect("GLM5_NEXT_MODEL_PATH must be set to run this test");
+        let json = std::fs::read_to_string(std::path::Path::new(&dir).join("config.json"))
+            .expect("read the checkpoint's config.json");
+        let cfg = HfConfig::from_json(&json).expect("parse config.json");
+        assert_eq!(cfg.architecture(), Architecture::Glm5Next);
+
+        let model = cfg.to_model_config().expect("build the ModelConfig");
+        assert_eq!(model.num_layers, 45);
+        assert_eq!(model.hidden_size, 4096);
+
+        let kda = model.kda.expect("KDA config");
+        assert_eq!(kda.num_heads, 64);
+        assert_eq!(kda.head_dim, 128);
+        assert_eq!(kda.short_conv_kernel_size, 4);
+        assert_eq!(kda.gate_lower_bound, -5.0);
+        // q/k/v_proj are [8192, 4096] and dt_bias [8192] on disk.
+        assert_eq!(kda.num_heads * kda.head_dim, 8192);
+        // The published 3:1 hybrid: 34 KDA layers, 11 full-attention.
+        let linear = (0..model.num_layers)
+            .filter(|i| kda.mixer_for_layer(*i) == TokenMixer::LinearAttention)
+            .count();
+        assert_eq!(linear, 34, "KDA layers");
+        assert_eq!(model.num_layers - linear, 11, "full-attention layers");
+
+        let mhc = model.mhc.expect("mHC config");
+        assert_eq!(mhc.mult, 4);
+        assert_eq!(mhc.sinkhorn_iters, 20);
+        // hc_attn_fn is stored [24, 16384]; this is where that 24 comes from.
+        assert_eq!(crate::model::mhc::MhcRows::new(mhc.mult).total(), 24);
+        assert_eq!(mhc.mult * model.hidden_size, 16384);
+    }
+
+    #[test]
+    fn glm5_next_layer_types_do_not_become_a_sliding_window_pattern() {
+        let cfg = HfConfig::from_json(&flash_config(8)).unwrap();
+        // Gemma reads the same JSON key. Claiming an all-false pattern here
+        // would tell every consumer this model has a sliding-window
+        // schedule in which no layer slides.
+        assert!(
+            cfg.sliding_window_pattern.is_none(),
+            "a schedule with no sliding layers must not populate the Gemma field"
+        );
+    }
+
+    /// The two `layer_types` vocabularies OVERLAP on "full_attention", so
+    /// a values-only test cannot separate them: a Glm5Next checkpoint whose
+    /// layers are all full attention satisfies `GEMMA_LAYER_TYPES` exactly
+    /// and would be handed the all-false window pattern the guard exists to
+    /// prevent. The model type is what breaks the tie.
+    #[test]
+    fn an_all_full_attention_glm5_next_config_gets_no_window_pattern() {
+        let json = flash_config(8)
+            .replace("\"deepseek_sparse_attention\"", "\"full_attention\"")
+            .replace("\"linear_attention\"", "\"full_attention\"");
+        let cfg = HfConfig::from_json(&json).unwrap();
+        assert!(
+            cfg.architecture().is_hybrid_linear_attention(),
+            "the fixture must still resolve to Glm5Next"
+        );
+        assert!(
+            cfg.sliding_window_pattern.is_none(),
+            "an all-\"full_attention\" Glm5Next schedule is inside Gemma's \
+             vocabulary; only the model type keeps it out of the Gemma field"
+        );
+    }
+
+    /// "full_attention" is a value the schedule parser accepts, so the
+    /// refusal message has to list it. An operator reading a message that
+    /// named only two of the three accepted spellings would "fix" a typo by
+    /// editing away from a value that already works.
+    #[test]
+    fn the_layer_type_refusal_lists_every_accepted_value() {
+        let json = flash_config(8).replace("\"linear_attention\"", "\"kda\"");
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .expect_err("\"kda\" is not a layer type we accept")
+            .to_string();
+        for accepted in [
+            "linear_attention",
+            "deepseek_sparse_attention",
+            "full_attention",
+        ] {
+            assert!(
+                err.contains(accepted),
+                "the refusal must list {accepted}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_attention_is_accepted_in_a_glm5_next_schedule() {
+        let json = flash_config(8).replace("\"deepseek_sparse_attention\"", "\"full_attention\"");
+        let model = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .expect("\"full_attention\" names the same operator");
+        let kda = model.kda.unwrap();
+        assert_eq!(kda.mixer_for_layer(3), TokenMixer::SparseFullAttention);
+        assert_eq!(kda.mixer_for_layer(0), TokenMixer::LinearAttention);
+    }
+
+    /// The cross-check messages must name BOTH what the index list claims
+    /// and what `layer_types` actually says — the two loops were copies of
+    /// each other and one of them had already lost the second half.
+    #[test]
+    fn a_contradicting_full_attn_layers_names_both_sides() {
+        // Claim layer 0 is full attention while layer_types says KDA.
+        let json = flash_config(8).replace(
+            "\"full_attn_layers\": [3,7]",
+            "\"full_attn_layers\": [0,3,7]",
+        );
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .expect_err("the two statements of the schedule disagree")
+            .to_string();
+        assert!(err.contains("full_attn_layers"), "{err}");
+        assert!(err.contains("deepseek_sparse_attention"), "{err}");
+        assert!(err.contains("linear_attention"), "{err}");
+    }
+
+    #[test]
+    fn a_full_attn_layers_index_past_the_stack_is_refused() {
+        let json = flash_config(8).replace(
+            "\"full_attn_layers\": [3,7]",
+            "\"full_attn_layers\": [3,7,99]",
+        );
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .expect_err("layer 99 does not exist in an 8-layer stack")
+            .to_string();
+        assert!(
+            err.contains("99") && err.contains("full_attn_layers"),
+            "{err}"
+        );
+    }
+
+    // ---------------- ceilings on checkpoint-controlled values ----------
+
+    /// `hc_sinkhorn_iters` is the trip count of a loop that runs per mHC
+    /// block per layer per token. A checkpoint declaring a huge value loads
+    /// without complaint and then wedges the core that serves it, holding
+    /// an inference permit that is never released.
+    #[test]
+    fn an_absurd_sinkhorn_iteration_count_is_refused() {
+        let json = flash_config(8).replace(
+            "\"hc_sinkhorn_iters\": 20",
+            "\"hc_sinkhorn_iters\": 100000000",
+        );
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .expect_err("100000000 Sinkhorn iterations per token is a denial of service")
+            .to_string();
+        assert!(err.contains("hc_sinkhorn_iters"), "{err}");
+        assert!(err.contains("256"), "the ceiling must be named: {err}");
+    }
+
+    #[test]
+    fn the_reference_sinkhorn_iteration_count_is_under_the_ceiling() {
+        let model = HfConfig::from_json(&flash_config(8))
+            .unwrap()
+            .to_model_config()
+            .unwrap();
+        assert_eq!(model.mhc.unwrap().sinkhorn_iters, 20);
+    }
+
+    #[test]
+    fn an_absurd_hc_mult_is_refused() {
+        let json = flash_config(8).replace("\"hc_mult\": 4", "\"hc_mult\": 4096");
+        let err = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .expect_err("4096 residual streams is 4096 copies of the hidden state")
+            .to_string();
+        assert!(err.contains("hc_mult") && err.contains("16"), "{err}");
+    }
+
+    #[test]
+    fn an_absurd_kda_geometry_is_refused() {
+        for (field, value) in [
+            ("\"num_heads\": 64", "\"num_heads\": 99999"),
+            ("\"head_dim\": 128", "\"head_dim\": 99999"),
+        ] {
+            let json = flash_config(8).replace(field, value);
+            let err = HfConfig::from_json(&json)
+                .unwrap()
+                .to_model_config()
+                .expect_err("KDA state is heads * head_dim^2 per layer per sequence")
+                .to_string();
+            assert!(err.contains("99999") && err.contains("1024"), "{err}");
+        }
+    }
+
+    // ---------------- hc_eps and gate_lower_bound ----------------
+
+    #[test]
+    fn a_non_positive_or_non_finite_hc_eps_is_refused() {
+        for bad in ["0.0", "-1e-6", "NaN"] {
+            let json = flash_config(8).replace("\"hc_eps\": 1e-06", &format!("\"hc_eps\": {bad}"));
+            // serde_json cannot parse a bare NaN literal, so that case is
+            // exercised through the struct instead of the JSON text.
+            let cfg = match HfConfig::from_json(&json) {
+                Ok(mut cfg) => {
+                    if bad == "NaN" {
+                        cfg.hc_eps = Some(f32::NAN);
+                    }
+                    cfg
+                }
+                Err(_) => {
+                    let mut cfg = HfConfig::from_json(&flash_config(8)).unwrap();
+                    cfg.hc_eps = Some(f32::NAN);
+                    cfg
+                }
+            };
+            let err = cfg
+                .to_model_config()
+                .expect_err("the Sinkhorn floor must be positive and finite")
+                .to_string();
+            assert!(err.contains("hc_eps"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_absent_hc_eps_defaults_rather_than_failing() {
+        let json = flash_config(8).replace("\"hc_eps\": 1e-06,", "");
+        let model = HfConfig::from_json(&json)
+            .unwrap()
+            .to_model_config()
+            .expect("eps only floors a division; a missing one has a safe answer");
+        assert_eq!(model.mhc.unwrap().eps, 1e-6);
+    }
+
+    #[test]
+    fn a_nan_gate_lower_bound_is_refused() {
+        let mut cfg = HfConfig::from_json(&flash_config(8)).unwrap();
+        cfg.linear_attn_config.as_mut().unwrap().gate_lower_bound = Some(f32::NAN);
+        let err = cfg
+            .to_model_config()
+            .expect_err("every `alpha >= NaN` is false, so a NaN floor is no floor")
+            .to_string();
+        assert!(err.contains("gate_lower_bound"), "{err}");
+    }
+
+    /// The Glm5Next guard keys on Gemma's VOCABULARY, not on whether some
+    /// layer slides. Gating on "at least one sliding layer" would drop the
+    /// field for an all-full-attention Gemma 4 config — and because
+    /// `sliding_window_pattern` is the sole trigger for the
+    /// heterogeneous-attention block, that silently costs such a model its
+    /// partial rotary factor and its cross-layer KV sharing.
+    #[test]
+    fn an_all_full_attention_gemma_config_still_gets_a_window_pattern() {
+        let json = r#"{
+          "model_type": "gemma4_text",
+          "hidden_size": 64,
+          "intermediate_size": 128,
+          "num_hidden_layers": 4,
+          "num_attention_heads": 4,
+          "num_key_value_heads": 2,
+          "head_dim": 16,
+          "vocab_size": 256,
+          "max_position_embeddings": 128,
+          "rms_norm_eps": 1e-6,
+          "layer_types": ["full_attention","full_attention","full_attention","full_attention"]
+        }"#;
+        let cfg = HfConfig::from_json(json).unwrap();
+        assert_eq!(
+            cfg.sliding_window_pattern,
+            Some(vec![false, false, false, false]),
+            "an all-full-attention Gemma schedule is still a Gemma schedule"
+        );
+    }
+
+    #[test]
+    fn a_mixed_gemma_schedule_still_maps() {
+        let json = r#"{
+          "model_type": "gemma4_text",
+          "hidden_size": 64,
+          "intermediate_size": 128,
+          "num_hidden_layers": 3,
+          "num_attention_heads": 4,
+          "num_key_value_heads": 2,
+          "head_dim": 16,
+          "vocab_size": 256,
+          "max_position_embeddings": 128,
+          "rms_norm_eps": 1e-6,
+          "layer_types": ["sliding_attention","full_attention","sliding_attention"]
+        }"#;
+        let cfg = HfConfig::from_json(json).unwrap();
+        assert_eq!(cfg.sliding_window_pattern, Some(vec![true, false, true]));
     }
 }

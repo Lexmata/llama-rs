@@ -94,36 +94,6 @@ __global__ void gelu_f32(const float* x, float* out, int n) {
 // Normalization
 // ============================================================================
 
-// RMS normalization - two-pass algorithm (legacy, kept for reference)
-__global__ void rms_norm_sum_sq(const float* x, float* sum_sq, int n) {
-    extern __shared__ float sdata[];
-    
-    int tid = threadIdx.x;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    sdata[tid] = (idx < n) ? x[idx] * x[idx] : 0.0f;
-    __syncthreads();
-    
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] += sdata[tid + s];
-        }
-        __syncthreads();
-    }
-    
-    if (tid == 0) {
-        atomicAdd(sum_sq, sdata[0]);
-    }
-}
-
-__global__ void rms_norm_scale(const float* x, const float* weight, float* out, 
-                                float rms_inv, int n) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        out[idx] = x[idx] * rms_inv * weight[idx];
-    }
-}
-
 // Fused RMS normalization — single kernel, no CPU round-trip.
 // One block processes the entire vector.  Shared memory holds partial
 // sums-of-squares; after reduction we broadcast rms_inv and each
@@ -167,56 +137,13 @@ __global__ void rms_norm_fused(const float* x, const float* weight,
     }
 }
 
-// Fused Layer Normalization — single kernel.
-// out[i] = (x[i] - mean) / sqrt(var + eps) * weight[i] + bias[i]
-__global__ void layer_norm_fused(const float* x, const float* weight,
-                                  const float* bias, float* out, float eps, int n) {
-    extern __shared__ float sdata[];
-
-    int tid = threadIdx.x;
-    int stride = blockDim.x;
-
-    // Step 1: Compute mean
-    float local_sum = 0.0f;
-    for (int i = tid; i < n; i += stride) {
-        local_sum += x[i];
-    }
-    sdata[tid] = local_sum;
-    __syncthreads();
-
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
-        __syncthreads();
-    }
-    float mean = sdata[0] / (float)n;
-    __syncthreads();
-
-    // Step 2: Compute variance
-    float local_var = 0.0f;
-    for (int i = tid; i < n; i += stride) {
-        float d = x[i] - mean;
-        local_var += d * d;
-    }
-    sdata[tid] = local_var;
-    __syncthreads();
-
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        sdata[0] = 1.0f / sqrtf(sdata[0] / (float)n + eps);
-    }
-    __syncthreads();
-
-    float inv_std = sdata[0];
-
-    // Step 3: Normalize and scale
-    for (int i = tid; i < n; i += stride) {
-        out[i] = (x[i] - mean) * inv_std * weight[i] + bias[i];
-    }
-}
+// Fused Layer Normalization used to live here as a single-row kernel. It is
+// now dead code: `layer_norm_gpu` (the only Rust caller) was rewritten to
+// call `layer_norm_fused_rows` directly (n_rows == 1) rather than this
+// kernel, so nothing loads or launches it — GLM-5.2 phase 6d, Task 2's
+// "exactly one implementation" property would otherwise be diluted by an
+// unreachable copy sitting next to the one `norm_gpu_rows` actually calls.
+// See `layer_norm_fused_rows` in the row-batched section below.
 
 // GELU activation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
 __global__ void gelu_inplace(float* data, int n) {
@@ -1250,6 +1177,16 @@ __global__ void mamba2_group_norm(
 // DeepSeek MLA: interleaved RoPE + KV cache row write
 // ============================================================================
 //
+// GLM-5.2 phase 6d, Task 3: `mla_rope_write`/`mla_attn`/`mla_attn_sparse`
+// below have no production launch site anymore — `process_tokens` calls
+// only their `_rows` twins (`mla_rope_write_rows`/`mla_attn_rows`/
+// `mla_attn_sparse_rows`, further down). DO NOT DELETE these three: they are
+// the reference implementation the `*_matches_*_at_one_row` kernel-vs-kernel
+// equality oracles in `tests/glm_dsa_gpu.rs` measure the `_rows` kernels
+// against. A dead-code sweep (or Task 6, which changes the batching again)
+// removing them would silently delete the ground truth those tests compare
+// to, not just unreachable code.
+//
 // One block per head, single thread (head dims are small; parallelism is
 // across heads — the proven deltanet/mamba2 pattern).
 //
@@ -1975,6 +1912,14 @@ __global__ void turboquant_attention_2bit(
 // long, and model::dsa's CPU twin (via apply_yarn_rope) does exactly the same,
 // so this is the parity-preserving behavior rather than an oversight. It is a
 // deliberate no-op on that one dimension, not a dropped write.
+//
+// DO NOT DELETE — see the retention banner above `mla_rope_write`. Since
+// GLM-5.2 phase 6d Task 4 this kernel has no production launch site
+// (`dsa_select_rows` calls `dsa_rope_rows`), but it is the reference
+// implementation `dsa_rope_rows_matches_dsa_rope_at_one_row` measures the
+// batched twin against, and the CPU-parity tests
+// (`dsa_rope_kernel_matches_cpu_interleaved_partial_rope` and the two
+// degenerate-geometry tests) pin its arithmetic to `model::dsa`.
 __global__ void dsa_rope(
     float* data,
     const float* inv_freq,
@@ -2009,6 +1954,13 @@ __global__ void dsa_rope(
 //   I_s = sum_{j<h_i} w_j * ReLU(q_j . k_s)
 // `keys` is the MQA indexer key cache [max_seq, d_i] (one key per token,
 // shared across indexer heads); one thread per key position.
+//
+// DO NOT DELETE — see the retention banner above `mla_rope_write`. Since
+// GLM-5.2 phase 6d Task 4 this kernel has no production launch site
+// (`dsa_select_rows` calls `dsa_scores_rows`), but it is the reference
+// implementation `dsa_scores_rows_matches_dsa_scores_at_one_row` measures the
+// batched twin against, and `dsa_scores_kernel_matches_cpu_reference` pins its
+// arithmetic to the CPU indexer formula.
 __global__ void dsa_scores(
     const float* q,
     const float* keys,
@@ -2033,6 +1985,108 @@ __global__ void dsa_scores(
     scores[s] = acc;
 }
 
+// ============================================================================
+// Row-batched DSA indexer (GLM-5.2 phase 6d, Task 4)
+// ============================================================================
+//
+// Same contract as the row-batched MLA section further down: one launch covers
+// `n_rows` rows of the T-wide indexer scratch (row `i` at offset
+// `i * <stride>`, row-major by row), `blockIdx.y` selects the row, and the
+// absolute causal position of row `i` comes from `positions[row_offset + i]` —
+// a DEVICE ARRAY, never a scalar base plus row. That matters more here than
+// anywhere else in the forward: the indexer's candidate pool is
+// `positions[r] + 1` keys long, so it is one key LONGER for every successive
+// row of the batch. A shared bound would let an earlier row score (and then
+// select) keys belonging to positions it cannot causally see, which stays
+// finite and plausible in the logits.
+//
+// Both kernels are REQUIRED to be byte-identical to their single-row twins
+// (`dsa_rope`/`dsa_scores`) at `n_rows == 1, row_offset == 0`, enforced by
+// `dsa_rope_rows_matches_dsa_rope_at_one_row` and
+// `dsa_scores_rows_matches_dsa_scores_at_one_row` in tests/glm_dsa_gpu.rs.
+
+// Row-batched twin of `dsa_rope`. `data` holds `rows_per_token` consecutive
+// `d_i`-wide rows per batch row (1 for the indexer key, `h_i` for the indexer
+// query rows), so batch row `r` starts at `r * rows_per_token * d_i`.
+__global__ void dsa_rope_rows(
+    float* data,
+    const float* inv_freq,
+    int rows_per_token,
+    int d_i,
+    int rope_dims,
+    const int* positions,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int r = blockIdx.x;
+    if (r >= rows_per_token || threadIdx.x != 0) return;
+    if (rope_dims <= 0) return;
+    // Same belt-and-braces guard as `dsa_rope`: `rope_dims > d_i` would make
+    // the offset below negative and write *ahead* of `data`.
+    if (rope_dims > d_i) return;
+    int actual_row = row_offset + row;
+    int half = rope_dims / 2;
+    float* rowp = data
+        + (size_t)actual_row * rows_per_token * d_i
+        + (size_t)r * d_i
+        + (d_i - rope_dims);
+    float pos = (float)positions[actual_row];
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta);
+        float s = sinf(theta);
+        float x0 = rowp[2 * i];
+        float x1 = rowp[2 * i + 1];
+        rowp[2 * i]     = x0 * c - x1 * s;
+        rowp[2 * i + 1] = x0 * s + x1 * c;
+    }
+}
+
+// Row-batched twin of `dsa_scores`. `q` is [n_rows_total, h_i, d_i], `w` is
+// [n_rows_total, h_i] and `scores` is [n_rows_total, max_seq]; `keys` is the
+// single shared MQA indexer key cache, exactly as in the scalar kernel.
+//
+// The scalar kernel takes `kv_len` as an argument; here each row derives its
+// own from `positions[actual_row] + 1` (the causal window IS the candidate
+// pool) rather than taking a per-row array the host would have to upload.
+// Entries of `scores` past a row's own `kv_len` are left untouched — the host
+// slices each row's scores to that row's `kv_len` before running top-k, and
+// reading further would hand an earlier row positions it cannot see.
+__global__ void dsa_scores_rows(
+    const float* q,
+    const float* keys,
+    const float* w,
+    float* scores,
+    const int* positions,
+    int h_i,
+    int d_i,
+    int max_seq,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int actual_row = row_offset + row;
+    int kv_len = positions[actual_row] + 1;
+    int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= kv_len) return;
+    const float* qr = q + (size_t)actual_row * h_i * d_i;
+    const float* wr = w + (size_t)actual_row * h_i;
+    const float* k = keys + (size_t)s * d_i;
+    float acc = 0.0f;
+    for (int j = 0; j < h_i; j++) {
+        const float* qj = qr + (size_t)j * d_i;
+        float dot = 0.0f;
+        for (int d = 0; d < d_i; d++) {
+            dot += qj[d] * k[d];
+        }
+        acc += wr[j] * fmaxf(dot, 0.0f);
+    }
+    scores[(size_t)actual_row * max_seq + s] = acc;
+}
+
 // mla_attn restricted to the `sel_len` key positions listed in `sel`
 // (ascending, as produced by model::dsa::select_topk). With `sel` covering
 // every causal position this is bit-identical to mla_attn.
@@ -2041,9 +2095,15 @@ __global__ void dsa_scores(
 // both are silent on a GPU: an empty selection (`sel_len <= 0`) would divide by
 // a zero softmax denominator, and an out-of-range `sel[i]` would read (and
 // weight) memory past the end of the key/value caches. Neither is reachable
-// through dsa_select today — it early-returns to dense below top_k and
+// through dsa_select_rows today — it early-returns to dense below top_k and
 // select_topk only ever emits in-range positions — so these guards cost one
 // comparison per selected position and never change a valid launch's result.
+// DO NOT DELETE — see the retention banner above `mla_rope_write`. This
+// kernel has no production launch site (`process_tokens` calls
+// `mla_attn_sparse_rows`), but it is the reference implementation
+// `mla_attn_sparse_rows_matches_mla_attn_sparse_at_one_row` measures the
+// batched twin against. The banner lives ~800 lines up, in a different
+// section, so it is repeated here where a top-down dead-code sweep reads.
 __global__ void mla_attn_sparse(
     const float* q,
     const float* k_cache,
@@ -2115,6 +2175,679 @@ __global__ void mla_attn_sparse(
     }
 }
 
+// ============================================================================
+// Row-batched variants (GLM-5.2 phase 6d, Task 2)
+//
+// Each kernel processes `n_rows` rows out of a row-major-by-row buffer (row
+// `i` at offset `i * n`, never interleaved — see `deepseek_gpu.rs`'s T-row
+// scratch buffers). The row a given block handles comes from `blockIdx.y`
+// (`blockIdx.x` already indexes within a row), guarded by
+// `if (row >= n_rows) return;` so a grid sized larger than the actual row
+// count cannot write out of bounds.
+//
+// `x_row_offset`/`out_row_offset` (norm/matmul kernels) let one launch either
+// batch all T rows of two T-wide buffers in lockstep (offsets 0, n_rows = T)
+// or process exactly one row `r` of a T-wide input against a single-row-sized
+// scratch output at offset 0 (`x_row_offset = r, out_row_offset = 0,
+// n_rows = 1`) — the shape the still-per-row DSA/attention/MoE stages need
+// (Tasks 3-5 batch those; this task only widens their inputs/outputs).
+// add/mul/silu use one `row_offset` since every caller keeps their operand
+// buffers row-aligned. Weights, norm weight/bias, and matmul/bias operands
+// are shared across rows and are never row-indexed.
+//
+// Each kernel is REQUIRED to be byte-identical to its single-row twin at
+// n_rows == 1 (offsets 0) — enforced directly by
+// `rms_norm_fused_rows_matches_rms_norm_fused_at_one_row` and
+// `vec_mat_f32_rows_matches_vec_mat_f32_at_one_row` in tests/glm_dsa_gpu.rs,
+// which launch the plain and the `_rows` kernel independently and compare.
+// (`gpu_batched_t1_is_byte_identical_to_single_token` looks like it checks
+// this too, but both its sides bottom out in the same `process_tokens` call
+// — it is a real smoke check on the public T=1 path, not a kernel-arithmetic
+// regression net.)
+
+__global__ void add_f32_rows(const float* a, const float* b, float* out,
+                              int n, int row_offset, int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    int base = (row_offset + row) * n;
+    out[base + idx] = a[base + idx] + b[base + idx];
+}
+
+// Broadcasts a shared (non-row-indexed) `bias[n]` onto `n_rows` rows read
+// from `out_in` at `in_row_offset` and written to `out` at `out_row_offset`.
+// The two offsets are independent (not one shared `row_offset`) because the
+// caller writes into a small freshly-allocated `out` scratch buffer sized
+// only `n * n_rows` — its own row 0 is `in_row_offset`'s row, not row
+// `in_row_offset` of some larger buffer.
+__global__ void add_bias_rows(const float* out_in, const float* bias,
+                               float* out, int n, int in_row_offset,
+                               int out_row_offset, int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    out[(out_row_offset + row) * n + idx] =
+        out_in[(in_row_offset + row) * n + idx] + bias[idx];
+}
+
+__global__ void mul_f32_rows(const float* a, const float* b, float* out,
+                              int n, int row_offset, int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    int base = (row_offset + row) * n;
+    out[base + idx] = a[base + idx] * b[base + idx];
+}
+
+// `x_row_offset`/`out_row_offset` are independent for the same reason as
+// `add_bias_rows`: [`silu_gpu_rows`] writes into a small freshly-allocated
+// `out` temp buffer (sized `n * n_rows`, its own row 0 at `out_row_offset`)
+// while reading `x` — the real, possibly larger, T-wide buffer — starting at
+// `x_row_offset`.
+__global__ void silu_f32_rows(const float* x, float* out, int n,
+                               int x_row_offset, int out_row_offset,
+                               int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float val = x[(x_row_offset + row) * n + idx];
+    out[(out_row_offset + row) * n + idx] = val / (1.0f + expf(-val));
+}
+
+__global__ void rms_norm_fused_rows(const float* x, const float* weight,
+                                     float* out, float eps, int n,
+                                     int x_row_offset, int out_row_offset,
+                                     int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    const float* xr = x + (x_row_offset + row) * n;
+    float* outr = out + (out_row_offset + row) * n;
+
+    extern __shared__ float sdata[];
+    int tid = threadIdx.x;
+    int stride = blockDim.x;
+
+    float local_sum = 0.0f;
+    for (int i = tid; i < n; i += stride) {
+        float v = xr[i];
+        local_sum += v * v;
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float rms = sqrtf(sdata[0] / (float)n + eps);
+        sdata[0] = 1.0f / rms;
+    }
+    __syncthreads();
+
+    float rms_inv = sdata[0];
+    for (int i = tid; i < n; i += stride) {
+        outr[i] = xr[i] * rms_inv * weight[i];
+    }
+}
+
+__global__ void layer_norm_fused_rows(const float* x, const float* weight,
+                                       const float* bias, float* out,
+                                       float eps, int n,
+                                       int x_row_offset, int out_row_offset,
+                                       int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    const float* xr = x + (x_row_offset + row) * n;
+    float* outr = out + (out_row_offset + row) * n;
+
+    extern __shared__ float sdata[];
+    int tid = threadIdx.x;
+    int stride = blockDim.x;
+
+    float local_sum = 0.0f;
+    for (int i = tid; i < n; i += stride) {
+        local_sum += xr[i];
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    float mean = sdata[0] / (float)n;
+    __syncthreads();
+
+    float local_var = 0.0f;
+    for (int i = tid; i < n; i += stride) {
+        float d = xr[i] - mean;
+        local_var += d * d;
+    }
+    sdata[tid] = local_var;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        sdata[0] = 1.0f / sqrtf(sdata[0] / (float)n + eps);
+    }
+    __syncthreads();
+
+    float inv_std = sdata[0];
+    for (int i = tid; i < n; i += stride) {
+        outr[i] = (xr[i] - mean) * inv_std * weight[i] + bias[i];
+    }
+}
+
+__global__ void vec_mat_f32_rows(const float* vec, const float* mat, float* out,
+                                  int k, int n,
+                                  int x_row_offset, int out_row_offset,
+                                  int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    float sum = 0.0f;
+    for (int i = 0; i < k; i++) {
+        sum += vecr[i] * mat[i + col * k];
+    }
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q4k_rows(const unsigned char* weight, const float* vec,
+                                  float* out, int k, int n,
+                                  int x_row_offset, int out_row_offset,
+                                  int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 256;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 144;
+
+        unsigned short d_bits = block[0] | (block[1] << 8);
+        unsigned short dmin_bits = block[2] | (block[3] << 8);
+        float d = half_to_float(d_bits);
+        float dmin = half_to_float(dmin_bits);
+
+        float scales[8], mins[8];
+        for (int j = 0; j < 4; j++) {
+            scales[j] = (float)(block[4 + j] & 0x3F);
+            mins[j] = (float)(block[4 + j + 4] & 0x3F);
+        }
+        for (int j = 4; j < 8; j++) {
+            scales[j] = (float)((block[4 + j + 4] & 0x0F) | ((block[4 + j - 4] >> 6) << 4));
+            mins[j] = (float)(((block[4 + j + 4] >> 4) & 0x0F) | ((block[4 + j] >> 6) << 4));
+        }
+
+        const unsigned char* qs = block + 16;
+        int vec_base = block_idx * 256;
+        int qs_idx = 0;
+        int is = 0;
+
+        for (int group = 0; group < 4; group++) {
+            float d1 = d * scales[is];
+            float m1 = dmin * mins[is];
+            float d2 = d * scales[is + 1];
+            float m2 = dmin * mins[is + 1];
+
+            for (int l = 0; l < 32; l++) {
+                float q = (float)(qs[qs_idx + l] & 0x0F);
+                float val = d1 * q - m1;
+                sum += vecr[vec_base] * val;
+                vec_base++;
+            }
+
+            for (int l = 0; l < 32; l++) {
+                float q = (float)((qs[qs_idx + l] >> 4) & 0x0F);
+                float val = d2 * q - m2;
+                sum += vecr[vec_base] * val;
+                vec_base++;
+            }
+
+            qs_idx += 32;
+            is += 2;
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q8_0_rows(const unsigned char* weight, const float* vec,
+                                   float* out, int k, int n,
+                                   int x_row_offset, int out_row_offset,
+                                   int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 32;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 34;
+
+        unsigned short d_bits = block[0] | (block[1] << 8);
+        float d = half_to_float(d_bits);
+
+        const signed char* qs = (const signed char*)(block + 2);
+        int vec_base = block_idx * 32;
+
+        for (int i = 0; i < 32; i++) {
+            float val = d * (float)qs[i];
+            sum += vecr[vec_base + i] * val;
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q4_0_rows(const unsigned char* weight, const float* vec,
+                                   float* out, int k, int n,
+                                   int x_row_offset, int out_row_offset,
+                                   int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 32;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 18;
+
+        unsigned short d_bits = block[0] | (block[1] << 8);
+        float d = half_to_float(d_bits);
+
+        const unsigned char* qs = block + 2;
+        int vec_base = block_idx * 32;
+
+        for (int i = 0; i < 16; i++) {
+            unsigned char byte = qs[i];
+            float q_lo = (float)((byte & 0x0F) - 8);
+            float q_hi = (float)(((byte >> 4) & 0x0F) - 8);
+
+            sum += vecr[vec_base + i] * (d * q_lo);
+            sum += vecr[vec_base + i + 16] * (d * q_hi);
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q6k_rows(const unsigned char* weight, const float* vec,
+                                  float* out, int k, int n,
+                                  int x_row_offset, int out_row_offset,
+                                  int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 256;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 210;
+
+        unsigned short d_bits = block[208] | (block[209] << 8);
+        float d = half_to_float(d_bits);
+
+        int vec_base = block_idx * 256;
+
+        for (int ng = 0; ng < 2; ng++) {
+            int ql_base = ng * 64;
+            int qh_base = 128 + ng * 32;
+            int sc_base = 192 + ng * 8;
+            int o_base = ng * 128;
+
+            for (int l = 0; l < 32; l++) {
+                int is_idx = l / 16;
+
+                int q1 = ((block[ql_base + l] & 0x0F) | ((block[qh_base + l] & 0x03) << 4)) - 32;
+                int q2 = ((block[ql_base + l + 32] & 0x0F) | (((block[qh_base + l] >> 2) & 0x03) << 4)) - 32;
+                int q3 = ((block[ql_base + l] >> 4) | (((block[qh_base + l] >> 4) & 0x03) << 4)) - 32;
+                int q4 = ((block[ql_base + l + 32] >> 4) | (((block[qh_base + l] >> 6) & 0x03) << 4)) - 32;
+
+                float sc1 = d * (float)((signed char)block[sc_base + is_idx]);
+                float sc2 = d * (float)((signed char)block[sc_base + is_idx + 2]);
+                float sc3 = d * (float)((signed char)block[sc_base + is_idx + 4]);
+                float sc4 = d * (float)((signed char)block[sc_base + is_idx + 6]);
+
+                sum += vecr[vec_base + o_base + l]      * (sc1 * (float)q1);
+                sum += vecr[vec_base + o_base + l + 32]  * (sc2 * (float)q2);
+                sum += vecr[vec_base + o_base + l + 64]  * (sc3 * (float)q3);
+                sum += vecr[vec_base + o_base + l + 96]  * (sc4 * (float)q4);
+            }
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+__global__ void vec_mat_q5k_rows(const unsigned char* weight, const float* vec,
+                                  float* out, int k, int n,
+                                  int x_row_offset, int out_row_offset,
+                                  int n_rows) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const float* vecr = vec + (x_row_offset + row) * k;
+    int num_blocks = k / 256;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 176;
+
+        unsigned short d_bits = block[0] | (block[1] << 8);
+        unsigned short dmin_bits = block[2] | (block[3] << 8);
+        float d = half_to_float(d_bits);
+        float dmin = half_to_float(dmin_bits);
+
+        float scales[8], mins[8];
+        for (int j = 0; j < 4; j++) {
+            scales[j] = (float)(block[4 + j] & 0x3F);
+            mins[j] = (float)(block[4 + j + 4] & 0x3F);
+        }
+        for (int j = 4; j < 8; j++) {
+            scales[j] = (float)((block[4 + j + 4] & 0x0F) | ((block[4 + j - 4] >> 6) << 4));
+            mins[j] = (float)(((block[4 + j + 4] >> 4) & 0x0F) | ((block[4 + j] >> 6) << 4));
+        }
+
+        const unsigned char* qh = block + 16;
+        const unsigned char* qs = block + 48;
+
+        int vec_base = block_idx * 256;
+        int qs_idx = 0;
+        int is = 0;
+        unsigned char u1 = 1;
+        unsigned char u2 = 2;
+
+        for (int group = 0; group < 4; group++) {
+            float d1 = d * scales[is];
+            float m1 = dmin * mins[is];
+            float d2 = d * scales[is + 1];
+            float m2 = dmin * mins[is + 1];
+
+            for (int l = 0; l < 32; l++) {
+                float lo4 = (float)(qs[qs_idx + l] & 0x0F);
+                float hi5 = (qh[l] & u1) ? 16.0f : 0.0f;
+                sum += vecr[vec_base] * (d1 * (lo4 + hi5) - m1);
+                vec_base++;
+            }
+
+            for (int l = 0; l < 32; l++) {
+                float hi4 = (float)((qs[qs_idx + l] >> 4) & 0x0F);
+                float hi5 = (qh[l] & u2) ? 16.0f : 0.0f;
+                sum += vecr[vec_base] * (d2 * (hi4 + hi5) - m2);
+                vec_base++;
+            }
+
+            qs_idx += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+
+    out[(out_row_offset + row) * n + col] = sum;
+}
+
+// ============================================================================
+// Row-batched MLA attention (GLM-5.2 phase 6d, Task 3)
+// ============================================================================
+//
+// One launch covers `n_rows` rows of the T-wide `q`/`kva`/`kvb`/`scores`/`out`
+// buffers (row `i` at offset `i * <stride>`, same row-major-by-row layout as
+// the Task 2 kernels above), all sharing one `row_offset` since every caller
+// keeps operand buffers row-aligned (the `add_f32_rows` convention, not the
+// `x_row_offset`/`out_row_offset` split used where input and output buffers
+// differ in size). `blockIdx.y` selects the row, `blockIdx.x` the head,
+// guarded by `if (row >= n_rows) return;` / `if (h >= heads) return;` so an
+// oversized grid cannot write out of bounds.
+//
+// Positions and (for the sparse kernel) selection lengths are passed as
+// DEVICE ARRAYS indexed by `row_offset + row`, never a scalar base plus row:
+// causal masking rests entirely on each row's own absolute position
+// (`deepseek_gpu.rs` — the fused forward's causal bound is `position`, not
+// write ordering), so a shared/derived bound would let every row but the
+// last attend past its own position while staying finite and plausible —
+// the exact silent-wrong-output failure mode this design guards against.
+//
+// Each kernel is REQUIRED to be byte-identical to its single-row-loop twin
+// (`mla_rope_write`/`mla_attn`/`mla_attn_sparse`) at `n_rows == 1,
+// row_offset == 0` — enforced by the `*_matches_*_at_one_row` tests in
+// tests/glm_dsa_gpu.rs, following the pattern of
+// `rms_norm_fused_rows_matches_rms_norm_fused_at_one_row`.
+__global__ void mla_rope_write_rows(
+    float* q,
+    const float* kva,
+    const float* kvb,
+    float* k_cache,
+    float* v_cache,
+    const float* inv_freq,
+    float mscale,
+    const int* positions,
+    int heads,
+    int qk_nope,
+    int qk_rope,
+    int v_head,
+    int max_seq,
+    int kv_lora,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    int actual_row = row_offset + row;
+    int qk_head = qk_nope + qk_rope;
+    int half = qk_rope / 2;
+    int position = positions[actual_row];
+    float pos = (float)position;
+
+    // Rope q_pe in place.
+    float* qpe = q + (size_t)actual_row * heads * qk_head + h * qk_head + qk_nope;
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta) * mscale;
+        float s = sinf(theta) * mscale;
+        float x0 = qpe[2 * i];
+        float x1 = qpe[2 * i + 1];
+        qpe[2 * i] = x0 * c - x1 * s;
+        qpe[2 * i + 1] = x0 * s + x1 * c;
+    }
+
+    // K row: [k_nope | rope(k_pe)].
+    float* krow = k_cache + ((size_t)h * max_seq + position) * qk_head;
+    const float* kvb_row = kvb + (size_t)actual_row * heads * (qk_nope + v_head);
+    const float* knope = kvb_row + h * (qk_nope + v_head);
+    for (int d = 0; d < qk_nope; d++) {
+        krow[d] = knope[d];
+    }
+    const float* kpe = kva + (size_t)actual_row * (kv_lora + qk_rope) + kv_lora;
+    for (int i = 0; i < half; i++) {
+        float theta = pos * inv_freq[i];
+        float c = cosf(theta) * mscale;
+        float s = sinf(theta) * mscale;
+        float x0 = kpe[2 * i];
+        float x1 = kpe[2 * i + 1];
+        krow[qk_nope + 2 * i] = x0 * c - x1 * s;
+        krow[qk_nope + 2 * i + 1] = x0 * s + x1 * c;
+    }
+
+    // V row.
+    float* vrow = v_cache + ((size_t)h * max_seq + position) * v_head;
+    const float* v = kvb_row + h * (qk_nope + v_head) + qk_nope;
+    for (int d = 0; d < v_head; d++) {
+        vrow[d] = v[d];
+    }
+}
+
+// Row-batched twin of `mla_attn` — see the section banner above for the
+// shared row/offset/position-array contract.
+__global__ void mla_attn_rows(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* scores,   // [n_rows_total * heads * max_seq] scratch
+    float* out,      // [n_rows_total * heads * v_head]
+    const int* positions,
+    float softmax_scale,
+    int heads,
+    int qk_head,
+    int v_head,
+    int max_seq,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    int actual_row = row_offset + row;
+    int position = positions[actual_row];
+    int kv_len = position + 1;
+    const float* qh = q + (size_t)actual_row * heads * qk_head + h * qk_head;
+    const float* kh = k_cache + (size_t)h * max_seq * qk_head;
+    float* sh = scores + (size_t)actual_row * heads * max_seq + h * max_seq;
+
+    float max_logit = -1e30f;
+    for (int t = 0; t < kv_len; t++) {
+        const float* kt = kh + (size_t)t * qk_head;
+        float dot = 0.0f;
+        for (int d = 0; d < qk_head; d++) {
+            dot += qh[d] * kt[d];
+        }
+        dot *= softmax_scale;
+        sh[t] = dot;
+        if (dot > max_logit) max_logit = dot;
+    }
+    float denom = 0.0f;
+    for (int t = 0; t < kv_len; t++) {
+        sh[t] = expf(sh[t] - max_logit);
+        denom += sh[t];
+    }
+    float inv = 1.0f / denom;
+
+    const float* vh = v_cache + (size_t)h * max_seq * v_head;
+    float* oh = out + (size_t)actual_row * heads * v_head + h * v_head;
+    for (int d = 0; d < v_head; d++) {
+        oh[d] = 0.0f;
+    }
+    for (int t = 0; t < kv_len; t++) {
+        float w = sh[t] * inv;
+        const float* vt = vh + (size_t)t * v_head;
+        for (int d = 0; d < v_head; d++) {
+            oh[d] += w * vt[d];
+        }
+    }
+}
+
+// Row-batched twin of `mla_attn_sparse` — see the section banner above for
+// the shared row/offset/position-array contract. `sel` is `dsa.sel`
+// unsliced ([MAX_BATCH_ROWS * max_seq], row `r` at `r * max_seq` — the same
+// buffer and layout `dsa_select_rows` already writes), and `sel_lens[actual_row]`
+// is that row's selection length (the device-array twin of the scalar
+// `sel_len` the single-row `mla_attn_sparse` takes).
+__global__ void mla_attn_sparse_rows(
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    float* scores,   // [n_rows_total * heads * max_seq] scratch
+    float* out,      // [n_rows_total * heads * v_head]
+    const int* sel,       // [n_rows_total * max_seq], row `r` at `r * max_seq`
+    const int* sel_lens,  // per-row selection length, indexed by actual_row
+    float softmax_scale,
+    int heads,
+    int qk_head,
+    int v_head,
+    int max_seq,
+    int row_offset,
+    int n_rows
+) {
+    int row = blockIdx.y;
+    if (row >= n_rows) return;
+    int h = blockIdx.x;
+    if (h >= heads || threadIdx.x != 0) return;
+    int actual_row = row_offset + row;
+    int sel_len = sel_lens[actual_row];
+    const int* sel_r = sel + (size_t)actual_row * max_seq;
+    const float* qh = q + (size_t)actual_row * heads * qk_head + h * qk_head;
+    const float* kh = k_cache + (size_t)h * max_seq * qk_head;
+    float* sh = scores + (size_t)actual_row * heads * max_seq + h * max_seq;
+    float* oh = out + (size_t)actual_row * heads * v_head + h * v_head;
+
+    // Zero the output first so every bail-out below leaves a defined result,
+    // matching `mla_attn_sparse`'s own defensive-degenerate-input handling.
+    for (int d = 0; d < v_head; d++) {
+        oh[d] = 0.0f;
+    }
+    if (sel_len <= 0) return;
+
+    float max_logit = -1e30f;
+    int valid = 0;
+    for (int i = 0; i < sel_len; i++) {
+        int p = sel_r[i];
+        if (p < 0 || p >= max_seq) {
+            sh[i] = -MY_INFINITY;
+            continue;
+        }
+        const float* kt = kh + (size_t)p * qk_head;
+        float dot = 0.0f;
+        for (int d = 0; d < qk_head; d++) {
+            dot += qh[d] * kt[d];
+        }
+        dot *= softmax_scale;
+        sh[i] = dot;
+        if (dot > max_logit) max_logit = dot;
+        valid++;
+    }
+    if (valid == 0) return;
+
+    float denom = 0.0f;
+    for (int i = 0; i < sel_len; i++) {
+        sh[i] = expf(sh[i] - max_logit);
+        denom += sh[i];
+    }
+    float inv = 1.0f / denom;
+
+    const float* vh = v_cache + (size_t)h * max_seq * v_head;
+    for (int i = 0; i < sel_len; i++) {
+        int p = sel_r[i];
+        if (p < 0 || p >= max_seq) continue;
+        float wgt = sh[i] * inv;
+        const float* vt = vh + (size_t)p * v_head;
+        for (int d = 0; d < v_head; d++) {
+            oh[d] += wgt * vt[d];
+        }
+    }
+}
+
 } // extern "C"
 "#;
 
@@ -2130,12 +2863,8 @@ pub struct CudaKernels {
     pub silu_f32: CudaFunction,
     pub gelu_f32: CudaFunction,
 
-    // Normalization (legacy two-pass)
-    pub rms_norm_sum_sq: CudaFunction,
-    pub rms_norm_scale: CudaFunction,
     // Normalization (fused single-pass)
     pub rms_norm_fused: CudaFunction,
-    pub layer_norm_fused: CudaFunction,
 
     // Activations (in-place)
     pub gelu_inplace: CudaFunction,
@@ -2202,7 +2931,14 @@ pub struct CudaKernels {
     pub mla_attn: CudaFunction,
     pub dsa_rope: CudaFunction,
     pub dsa_scores: CudaFunction,
+    // GLM-5.2 phase 6d, Task 4: row-batched DSA indexer.
+    pub dsa_rope_rows: CudaFunction,
+    pub dsa_scores_rows: CudaFunction,
     pub mla_attn_sparse: CudaFunction,
+    // GLM-5.2 phase 6d, Task 3: row-batched MLA attention.
+    pub mla_rope_write_rows: CudaFunction,
+    pub mla_attn_rows: CudaFunction,
+    pub mla_attn_sparse_rows: CudaFunction,
     pub scale_add_f32: CudaFunction,
     // Mamba2
     pub mamba2_conv1d_silu: CudaFunction,
@@ -2211,6 +2947,20 @@ pub struct CudaKernels {
 
     // MoE accumulation
     pub scaled_add_f32: CudaFunction,
+
+    // Row-batched variants (GLM-5.2 phase 6d, Task 2)
+    pub add_f32_rows: CudaFunction,
+    pub add_bias_rows: CudaFunction,
+    pub mul_f32_rows: CudaFunction,
+    pub silu_f32_rows: CudaFunction,
+    pub rms_norm_fused_rows: CudaFunction,
+    pub layer_norm_fused_rows: CudaFunction,
+    pub vec_mat_f32_rows: CudaFunction,
+    pub vec_mat_q4k_rows: CudaFunction,
+    pub vec_mat_q8_0_rows: CudaFunction,
+    pub vec_mat_q4_0_rows: CudaFunction,
+    pub vec_mat_q6k_rows: CudaFunction,
+    pub vec_mat_q5k_rows: CudaFunction,
 }
 
 impl CudaKernels {
@@ -2256,10 +3006,7 @@ impl CudaKernels {
             scale_f32: load("scale_f32")?,
             silu_f32: load("silu_f32")?,
             gelu_f32: load("gelu_f32")?,
-            rms_norm_sum_sq: load("rms_norm_sum_sq")?,
-            rms_norm_scale: load("rms_norm_scale")?,
             rms_norm_fused: load("rms_norm_fused")?,
-            layer_norm_fused: load("layer_norm_fused")?,
             gelu_inplace: load("gelu_inplace")?,
             softmax_max: load("softmax_max")?,
             softmax_exp_sum: load("softmax_exp_sum")?,
@@ -2299,11 +3046,28 @@ impl CudaKernels {
             mla_attn: load("mla_attn")?,
             dsa_rope: load("dsa_rope")?,
             dsa_scores: load("dsa_scores")?,
+            dsa_rope_rows: load("dsa_rope_rows")?,
+            dsa_scores_rows: load("dsa_scores_rows")?,
             mla_attn_sparse: load("mla_attn_sparse")?,
+            mla_rope_write_rows: load("mla_rope_write_rows")?,
+            mla_attn_rows: load("mla_attn_rows")?,
+            mla_attn_sparse_rows: load("mla_attn_sparse_rows")?,
             scale_add_f32: load("scale_add_f32")?,
             mamba2_conv1d_silu: load("mamba2_conv1d_silu")?,
             mamba2_recurrent: load("mamba2_recurrent")?,
             mamba2_group_norm: load("mamba2_group_norm")?,
+            add_f32_rows: load("add_f32_rows")?,
+            add_bias_rows: load("add_bias_rows")?,
+            mul_f32_rows: load("mul_f32_rows")?,
+            silu_f32_rows: load("silu_f32_rows")?,
+            rms_norm_fused_rows: load("rms_norm_fused_rows")?,
+            layer_norm_fused_rows: load("layer_norm_fused_rows")?,
+            vec_mat_f32_rows: load("vec_mat_f32_rows")?,
+            vec_mat_q4k_rows: load("vec_mat_q4k_rows")?,
+            vec_mat_q8_0_rows: load("vec_mat_q8_0_rows")?,
+            vec_mat_q4_0_rows: load("vec_mat_q4_0_rows")?,
+            vec_mat_q6k_rows: load("vec_mat_q6k_rows")?,
+            vec_mat_q5k_rows: load("vec_mat_q5k_rows")?,
         })
     }
 }

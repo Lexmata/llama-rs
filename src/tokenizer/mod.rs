@@ -47,6 +47,10 @@ pub enum TokenType {
     Normal,
     /// Control token (special)
     Control,
+    /// Added token that is not a control token (HF `added_tokens` with
+    /// `special: false`, e.g. `<think>`, `<tool_call>`). Matched whole during
+    /// encoding like a control token, but rendered as text when decoding.
+    UserDefined,
     /// Byte fallback token
     Byte,
     /// Unknown token
@@ -399,6 +403,33 @@ pub struct Tokenizer {
     pub add_space_prefix: bool,
 }
 
+#[cfg(test)]
+impl Tokenizer {
+    /// An empty tokenizer for tests to fill in with `..`.
+    fn empty_for_test() -> Self {
+        Self {
+            token_to_id: HashMap::new(),
+            id_to_token: Vec::new(),
+            scores: Vec::new(),
+            merges: HashMap::new(),
+            special_tokens: SpecialTokens::default(),
+            tokenizer_type: TokenizerType::SentencePiece,
+            vocab_size: 0,
+            token_types: Vec::new(),
+            gpt2_unicode_to_byte: None,
+            gpt2_byte_to_unicode: None,
+            normalizer: None,
+            pre_tokenizer: None,
+            post_processor: None,
+            wordpiece_prefix: "##".to_string(),
+            tiktoken: None,
+            control_token_strings: Vec::new(),
+            has_explicit_bos: false,
+            add_space_prefix: false,
+        }
+    }
+}
+
 impl Tokenizer {
     /// Load tokenizer from GGUF file
     pub fn from_gguf(gguf: &GgufFile) -> TokenizerResult<Self> {
@@ -459,7 +490,7 @@ impl Tokenizer {
         let mut control_token_strings: Vec<(String, u32)> = token_types
             .iter()
             .enumerate()
-            .filter(|(_, tt)| **tt == TokenType::Control)
+            .filter(|(_, tt)| matches!(tt, TokenType::Control | TokenType::UserDefined))
             .filter_map(|(id, _)| {
                 let s = &id_to_token[id];
                 if !s.is_empty() {
@@ -552,6 +583,7 @@ impl Tokenizer {
                             1 => TokenType::Normal,
                             2 => TokenType::Unknown,
                             3 => TokenType::Control,
+                            4 => TokenType::UserDefined,
                             6 => TokenType::Byte,
                             _ => TokenType::Normal,
                         },
@@ -656,7 +688,11 @@ impl Tokenizer {
     }
 
     /// Encode a plain text segment (no special tokens) using the appropriate algorithm.
-    fn encode_text_segment(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+    /// `space_prefix` is the SentencePiece "dummy prefix". It applies to the
+    /// first text segment only: an added/control token inside the text splits
+    /// the string, but the prefix belongs to the start of the whole prompt,
+    /// not to each fragment (HuggingFace's `prepend_scheme = "first"`).
+    fn encode_text_segment(&self, text: &str, space_prefix: bool) -> TokenizerResult<Vec<u32>> {
         if text.is_empty() {
             return Ok(vec![]);
         }
@@ -688,9 +724,9 @@ impl Tokenizer {
             }
             Ok(tokens)
         } else if !self.merges.is_empty() {
-            self.encode_bpe(text)
+            self.encode_bpe(text, space_prefix)
         } else {
-            self.encode_sentencepiece(text)
+            self.encode_sentencepiece(text, space_prefix)
         }
     }
 
@@ -708,10 +744,13 @@ impl Tokenizer {
         }
 
         let segments = self.split_with_special_tokens(text);
+        let mut first_text = true;
         for segment in segments {
             match segment {
                 TextSegment::Text(t) => {
-                    tokens.extend(self.encode_text_segment(&t)?);
+                    tokens
+                        .extend(self.encode_text_segment(&t, self.add_space_prefix && first_text)?);
+                    first_text = false;
                 }
                 TextSegment::SpecialToken(id) => {
                     tokens.push(id);
@@ -740,11 +779,11 @@ impl Tokenizer {
     }
 
     /// SentencePiece encoding using greedy longest-match algorithm
-    fn encode_sentencepiece(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+    fn encode_sentencepiece(&self, text: &str, space_prefix: bool) -> TokenizerResult<Vec<u32>> {
         let mut result = Vec::new();
 
         // Add space prefix for LLaMA-style tokenizers (when configured)
-        let text_with_prefix = if self.add_space_prefix {
+        let text_with_prefix = if space_prefix {
             format!(" {}", text)
         } else {
             text.to_string()
@@ -818,19 +857,18 @@ impl Tokenizer {
     }
 
     /// BPE encoding algorithm
-    fn encode_bpe(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+    fn encode_bpe(&self, text: &str, space_prefix: bool) -> TokenizerResult<Vec<u32>> {
         if self.gpt2_byte_to_unicode.is_some() {
             return self.encode_bpe_gpt2(text);
         }
 
         let mut result = Vec::new();
 
-        let text_with_prefix =
-            if self.add_space_prefix && !text.starts_with(' ') && !text.is_empty() {
-                format!(" {}", text)
-            } else {
-                text.to_string()
-            };
+        let text_with_prefix = if space_prefix && !text.starts_with(' ') && !text.is_empty() {
+            format!(" {}", text)
+        } else {
+            text.to_string()
+        };
 
         for segment in self.split_into_segments(&text_with_prefix) {
             if segment.is_empty() {
@@ -1042,31 +1080,6 @@ impl Tokenizer {
                     tokens.push(id);
                 } else if let Some(unk_id) = self.special_tokens.unk_token_id {
                     tokens.push(unk_id);
-                }
-            }
-        }
-
-        Ok(tokens)
-    }
-
-    /// Fallback encoding (character/byte level) - kept for potential future use
-    #[allow(dead_code)]
-    fn encode_fallback(&self, text: &str) -> TokenizerResult<Vec<u32>> {
-        let mut tokens = Vec::new();
-
-        for ch in text.chars() {
-            let ch_str = ch.to_string();
-            if let Some(&id) = self.token_to_id.get(&ch_str) {
-                tokens.push(id);
-            } else {
-                // Try byte fallback
-                for byte in ch_str.as_bytes() {
-                    let byte_token = format!("<0x{:02X}>", byte);
-                    if let Some(&id) = self.token_to_id.get(&byte_token) {
-                        tokens.push(id);
-                    } else if let Some(unk_id) = self.special_tokens.unk_token_id {
-                        tokens.push(unk_id);
-                    }
                 }
             }
         }
@@ -1752,6 +1765,7 @@ impl Tokenizer {
         let mut eos_token_id: Option<u32> = None;
         let mut pad_token_id: Option<u32> = None;
         let mut unk_token_id: Option<u32> = None;
+        let mut non_special_added: Vec<String> = Vec::new();
 
         if let Some(added_tokens) = root.get("added_tokens").and_then(|v| v.as_array()) {
             for token_obj in added_tokens {
@@ -1772,6 +1786,9 @@ impl Tokenizer {
                     token_to_id.insert(content.to_string(), id);
                     if (id as usize) < id_to_token.len() {
                         id_to_token[id as usize] = content.to_string();
+                    }
+                    if !special && !content.is_empty() {
+                        non_special_added.push(content.to_string());
                     }
 
                     if special {
@@ -1855,6 +1872,18 @@ impl Tokenizer {
         {
             token_types[unk_id as usize] = TokenType::Control;
         }
+        // Added tokens that are not "special" (`<think>`, `<tool_call>`, ...)
+        // are still matched whole when encoding, exactly as the GGUF loader
+        // treats token type 4. Without this the two loaders would tokenize the
+        // same vocabulary differently.
+        for content in &non_special_added {
+            if let Some(&id) = token_to_id.get(content.as_str())
+                && (id as usize) < token_types.len()
+                && token_types[id as usize] == TokenType::Normal
+            {
+                token_types[id as usize] = TokenType::UserDefined;
+            }
+        }
         for (token, &id) in &token_to_id {
             if token.starts_with("<0x")
                 && token.ends_with('>')
@@ -1912,7 +1941,7 @@ impl Tokenizer {
         let mut control_token_strings: Vec<(String, u32)> = token_types
             .iter()
             .enumerate()
-            .filter(|(_, tt)| **tt == TokenType::Control)
+            .filter(|(_, tt)| matches!(tt, TokenType::Control | TokenType::UserDefined))
             .filter_map(|(id, _)| {
                 let s = &id_to_token[id];
                 if !s.is_empty() {
@@ -2165,9 +2194,178 @@ impl Tokenizer {
     }
 }
 
+impl Tokenizer {
+    /// Emit this tokenizer as GGUF `tokenizer.ggml.*` metadata.
+    ///
+    /// The exact inverse of `Tokenizer::from_gguf`, and it lives next to it
+    /// on purpose: the two must agree about the token-type numbering, the
+    /// `"a b"` merge encoding and the model string, and splitting them
+    /// across modules is how they drift. It is also the only place with
+    /// access to the private vocabulary fields.
+    ///
+    /// Without this the offline converter writes a GGUF that
+    /// `Tokenizer::from_gguf` refuses -- `tokenizer.ggml.tokens` is a hard
+    /// requirement there -- so the file would carry correct weights and be
+    /// unloadable.
+    pub(crate) fn to_gguf_metadata(&self) -> Vec<(String, crate::gguf::MetadataValue)> {
+        use crate::gguf::{MetadataArray, MetadataValue};
+
+        let mut kv: Vec<(String, MetadataValue)> = Vec::new();
+
+        kv.push((
+            "tokenizer.ggml.model".to_string(),
+            MetadataValue::String(self.tokenizer_type.to_gguf_str().to_string()),
+        ));
+
+        kv.push((
+            "tokenizer.ggml.tokens".to_string(),
+            MetadataValue::Array(MetadataArray {
+                values: self
+                    .id_to_token
+                    .iter()
+                    .map(|t| MetadataValue::String(t.clone()))
+                    .collect(),
+            }),
+        ));
+
+        // Scores are Unigram log-probabilities. Emitted unconditionally so
+        // the array lengths line up with `tokens` on reload; an all-zero
+        // score vector is what a BPE vocabulary legitimately has.
+        kv.push((
+            "tokenizer.ggml.scores".to_string(),
+            MetadataValue::Array(MetadataArray {
+                values: self
+                    .scores
+                    .iter()
+                    .map(|s| MetadataValue::Float32(*s))
+                    .collect(),
+            }),
+        ));
+
+        // Int32, and the 1/2/3/6 numbering, both mirror `load_token_types`.
+        kv.push((
+            "tokenizer.ggml.token_type".to_string(),
+            MetadataValue::Array(MetadataArray {
+                values: self
+                    .token_types
+                    .iter()
+                    .map(|t| {
+                        MetadataValue::Int32(match t {
+                            TokenType::Normal => 1,
+                            TokenType::Unknown => 2,
+                            TokenType::Control => 3,
+                            TokenType::UserDefined => 4,
+                            TokenType::Byte => 6,
+                        })
+                    })
+                    .collect(),
+            }),
+        ));
+
+        // Merges are stored as `"<left> <right>"` and must come back out in
+        // priority order, because `load_merges` takes the array index as the
+        // priority. The internal map is keyed by pair, so sort by the stored
+        // priority rather than trusting HashMap iteration order -- otherwise
+        // the same tokenizer round-trips to a different merge ranking on
+        // every run.
+        if !self.merges.is_empty() {
+            /// `(left id, right id)` and `(merged id, priority)`, as stored.
+            type MergeEntry<'a> = (&'a (u32, u32), &'a (u32, usize));
+            let mut ordered: Vec<MergeEntry<'_>> = self.merges.iter().collect();
+            ordered.sort_by_key(|(_, (_, priority))| *priority);
+            kv.push((
+                "tokenizer.ggml.merges".to_string(),
+                MetadataValue::Array(MetadataArray {
+                    values: ordered
+                        .iter()
+                        .filter_map(|((a, b), _)| {
+                            let left = self.id_to_token.get(*a as usize)?;
+                            let right = self.id_to_token.get(*b as usize)?;
+                            Some(MetadataValue::String(format!("{left} {right}")))
+                        })
+                        .collect(),
+                }),
+            ));
+        }
+
+        kv.push((
+            "tokenizer.ggml.bos_token_id".to_string(),
+            MetadataValue::Uint32(self.special_tokens.bos_token_id),
+        ));
+        kv.push((
+            "tokenizer.ggml.eos_token_id".to_string(),
+            MetadataValue::Uint32(self.special_tokens.eos_token_id),
+        ));
+        if let Some(pad) = self.special_tokens.pad_token_id {
+            kv.push((
+                "tokenizer.ggml.padding_token_id".to_string(),
+                MetadataValue::Uint32(pad),
+            ));
+        }
+        if let Some(unk) = self.special_tokens.unk_token_id {
+            kv.push((
+                "tokenizer.ggml.unknown_token_id".to_string(),
+                MetadataValue::Uint32(unk),
+            ));
+        }
+
+        kv
+    }
+}
+
+impl TokenizerType {
+    /// The `tokenizer.ggml.model` string for this type.
+    ///
+    /// Deliberately NOT the inverse of `from_gguf_str`, which is many-to-one
+    /// (`"llama"`, `"bpe"` and `"gpt2"` all map to `BPE`). This picks the
+    /// canonical spelling for each type, and `from_gguf_str` accepts it.
+    pub(crate) fn to_gguf_str(self) -> &'static str {
+        match self {
+            Self::BPE | Self::TikToken | Self::Unknown => "bpe",
+            Self::SentencePiece => "sentencepiece",
+            Self::WordPiece => "wordpiece",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SentencePiece dummy prefix belongs to the start of the prompt, not
+    /// to each fragment an added token splits it into. Prepending it per
+    /// segment inserted spaces the model never saw in training.
+    #[test]
+    fn space_prefix_applies_only_to_the_first_text_segment() {
+        let vocab = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "a",
+            "b",
+            "<tool_call>",
+            "\u{2581}a",
+            "\u{2581}b",
+        ];
+        let mut token_types = vec![TokenType::Normal; vocab.len()];
+        token_types[5] = TokenType::UserDefined;
+        let tok = Tokenizer {
+            token_to_id: vocab
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_string(), i as u32))
+                .collect(),
+            id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
+            token_types,
+            control_token_strings: vec![("<tool_call>".to_string(), 5u32)],
+            add_space_prefix: true,
+            vocab_size: vocab.len(),
+            ..Tokenizer::empty_for_test()
+        };
+        // "a" leads the prompt, so it takes the prefix ("\u{2581}a" = id 6);
+        // "b" follows an added token and must not (plain "b" = id 4).
+        assert_eq!(tok.encode("a<tool_call>b", false).unwrap(), vec![6, 5, 4]);
+    }
 
     #[test]
     fn test_tokenizer_type_parsing() {

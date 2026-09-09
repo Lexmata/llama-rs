@@ -72,9 +72,14 @@
 //! ```
 
 pub mod backend;
+#[cfg(feature = "server")]
+pub mod chat;
+#[cfg(feature = "cli")]
+pub mod cli_args;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod config;
+pub mod convert;
 #[cfg(feature = "council")]
 pub mod council;
 pub mod diagnostics;
@@ -86,6 +91,9 @@ pub mod engine_batched;
 pub mod gguf;
 #[cfg(feature = "huggingface")]
 pub mod huggingface;
+pub mod io;
+#[cfg(feature = "cli")]
+pub mod logging;
 pub mod model;
 #[cfg(feature = "onnx")]
 pub mod onnx;

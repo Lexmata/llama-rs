@@ -18,7 +18,7 @@ a dedicated synthesizer agent produces the final response.
 .PP
 Agents can be llama-rs servers reached over gRPC (\fBgrpc://\fR) or any
 OpenAI-compatible HTTP endpoint (\fBhttp://\fR or \fBhttps://\fR) \(em OpenAI
-itself, vLLM, Ollama, and the existing llama-rs \fBserve\fR command all work.
+itself, vLLM, Ollama, and the existing \fBllama-rs-server\fR binary all work.
 .PP
 Requires the \fBcouncil\fR feature to be compiled in.
 .SH OPTIONS
@@ -95,5 +95,5 @@ Configuration error, quorum loss, synthesizer failure, or embedder failure.
 See the transcript for the specific \fBcouncil_failed\fR frame.
 .SH SEE ALSO
 .BR llama-rs (1),
-.BR llama-rs-serve (1),
+.BR llama-rs-server (1),
 .BR llama-rs-embed (1)

@@ -3,7 +3,15 @@
 use crate::gguf::GgmlType;
 
 /// Data type for tensor elements
+///
+/// `#[non_exhaustive]`: new dtypes arrive whenever a checkpoint format
+/// adds one (FP8E4M3 was the most recent), and each addition would
+/// otherwise be a compile break for every downstream exhaustive match.
+/// Consumers outside this crate need a wildcard arm. Matches *inside* the
+/// crate are unaffected and stay exhaustively checked, which is what keeps
+/// `block_size`, `block_bytes`, `name` and the wire tag table honest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DType {
     // Floating point types
     F32,
@@ -43,15 +51,74 @@ pub enum DType {
     // Ternary quant types
     TQ1_0,
     TQ2_0,
+    /// 8-bit float, OCP E4M3FN (1 sign / 4 exponent / 3 mantissa, no
+    /// infinities, `0x7F` = NaN).
+    ///
+    /// Unlike every other compressed type here, an FP8 element carries no
+    /// scale of its own: DeepSeek-V3 / GLM-style checkpoints store one f32
+    /// per 128x128 tile in a separate `*.weight_scale_inv` companion
+    /// tensor. `block_size` is therefore 1 -- the block structure lives in
+    /// the companion, not in the element stream -- and any consumer that
+    /// wants real values needs the companion too. See
+    /// [`crate::safetensors::fp8`].
+    ///
+    /// There is no GGML type for FP8, so `From<GgmlType>` never yields this
+    /// variant; it only arrives from a SafeTensors header.
+    FP8E4M3,
 }
 
 impl DType {
+    /// Every variant, for exhaustive iteration where the type system cannot
+    /// do it directly (wire-format round-trips, table completeness checks).
+    ///
+    /// Kept honest by `all_lists_every_variant`, whose match is exhaustive:
+    /// adding a variant is a compile error there, and the arm you are forced
+    /// to write says to add it here too.
+    pub const ALL: &'static [Self] = &[
+        Self::F32,
+        Self::F16,
+        Self::BF16,
+        Self::F64,
+        Self::I8,
+        Self::I16,
+        Self::I32,
+        Self::I64,
+        Self::U8,
+        Self::Q4_0,
+        Self::Q4_1,
+        Self::Q5_0,
+        Self::Q5_1,
+        Self::Q8_0,
+        Self::Q8_1,
+        Self::Q2K,
+        Self::Q3K,
+        Self::Q4K,
+        Self::Q5K,
+        Self::Q6K,
+        Self::Q8K,
+        Self::IQ2XXS,
+        Self::IQ2XS,
+        Self::IQ2S,
+        Self::IQ3XXS,
+        Self::IQ3S,
+        Self::IQ4XS,
+        Self::IQ4NL,
+        Self::IQ1S,
+        Self::IQ1M,
+        Self::TQ1_0,
+        Self::TQ2_0,
+        Self::FP8E4M3,
+    ];
+
     /// Block size for this type (number of elements per block)
     pub const fn block_size(&self) -> usize {
         match self {
             // Non-quantized types have block size 1
             Self::F32 | Self::F16 | Self::BF16 | Self::F64 => 1,
             Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::U8 => 1,
+            // FP8: one byte per element; the 128x128 block structure lives
+            // in the companion scale tensor, not in the element stream.
+            Self::FP8E4M3 => 1,
             // Legacy quants: 32 elements per block
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
             // K-quants: 256 elements per block
@@ -77,7 +144,7 @@ impl DType {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
             Self::F64 => 8,
-            Self::I8 | Self::U8 => 1,
+            Self::I8 | Self::U8 | Self::FP8E4M3 => 1,
             Self::I16 => 2,
             Self::I32 => 4,
             Self::I64 => 8,
@@ -107,7 +174,20 @@ impl DType {
         }
     }
 
-    /// Returns true if this is a quantized type
+    /// Whether values need decoding before arithmetic.
+    ///
+    /// This is a negative list, so [`Self::FP8E4M3`] falls through to
+    /// `true` -- which is correct: an E4M3 byte is not directly usable and
+    /// callers must decode it. Two consequences were checked when FP8 was
+    /// added, and both are the wanted behaviour:
+    /// `shard_weight`/`merge_shards` refuse it (FP8 sharding is not
+    /// supported), and the streaming byte-size math takes the quantized
+    /// branch, which with `block_size == 1` and `block_bytes == 1` computes
+    /// exactly `numel` bytes.
+    ///
+    /// It does NOT make FP8 eligible for the CUDA quantized-upload path:
+    /// that is gated by a positive allowlist (`has_quantized_kernel`), and
+    /// there is no FP8 matmul kernel.
     pub const fn is_quantized(&self) -> bool {
         !matches!(
             self,
@@ -158,6 +238,9 @@ impl DType {
             Self::IQ1M => "IQ1_M",
             Self::TQ1_0 => "TQ1_0",
             Self::TQ2_0 => "TQ2_0",
+            // Matches the SafeTensors header spelling so a dtype in a log
+            // line can be grepped straight back to the checkpoint.
+            Self::FP8E4M3 => "F8_E4M3",
         }
     }
 
@@ -319,5 +402,98 @@ mod tests {
         assert_eq!(DType::from(GgmlType::F32), DType::F32);
         assert_eq!(DType::from(GgmlType::Q4_0), DType::Q4_0);
         assert_eq!(DType::from(GgmlType::Q4K), DType::Q4K);
+    }
+
+    /// FP8 is one byte per element with no self-contained block structure:
+    /// the 128x128 tiling lives in a separate companion tensor, so the
+    /// element stream is flat. If `block_size` ever became 128 (a tempting
+    /// misreading of "128x128 block-scaled"), `size_for_elements` would
+    /// under-report by 128x and every FP8 buffer would be allocated far too
+    /// small.
+    #[test]
+    fn fp8_is_one_byte_per_element() {
+        assert_eq!(DType::FP8E4M3.block_size(), 1);
+        assert_eq!(DType::FP8E4M3.block_bytes(), 1);
+        assert_eq!(DType::FP8E4M3.bits_per_weight(), 8);
+        assert_eq!(DType::FP8E4M3.size_for_elements(0), 0);
+        assert_eq!(DType::FP8E4M3.size_for_elements(1), 1);
+        // A real DeepSeek-V3 shape, deliberately not a multiple of 128.
+        assert_eq!(DType::FP8E4M3.size_for_elements(576 * 7168), 4_128_768);
+    }
+
+    /// `is_quantized` is a negative list, so FP8 inherits `true`. That is
+    /// the intended answer -- an E4M3 byte needs decoding -- but it is
+    /// inherited rather than stated, so pin it: flipping it would silently
+    /// change which branch the streaming size math and the tensor-parallel
+    /// guards take.
+    #[test]
+    fn fp8_counts_as_quantized() {
+        assert!(DType::FP8E4M3.is_quantized());
+        // ...and the quantized branch of the streaming size math, which
+        // divides by block_size and multiplies by block_bytes, still yields
+        // exactly one byte per element for FP8.
+        let numel = 4096usize;
+        assert_eq!(
+            (numel / DType::FP8E4M3.block_size()) * DType::FP8E4M3.block_bytes(),
+            numel
+        );
+    }
+
+    #[test]
+    fn fp8_name_matches_the_safetensors_spelling() {
+        assert_eq!(DType::FP8E4M3.name(), "F8_E4M3");
+    }
+
+    /// `ALL` is hand-maintained, so pin it to the variant set. The match is
+    /// exhaustive: a new variant fails to compile here, and fixing that arm
+    /// is the prompt to extend `ALL`.
+    #[test]
+    fn all_lists_every_variant() {
+        for d in DType::ALL {
+            // Exhaustive on purpose -- do not add a `_` arm.
+            match d {
+                DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::F64
+                | DType::I8
+                | DType::I16
+                | DType::I32
+                | DType::I64
+                | DType::U8
+                | DType::Q4_0
+                | DType::Q4_1
+                | DType::Q5_0
+                | DType::Q5_1
+                | DType::Q8_0
+                | DType::Q8_1
+                | DType::Q2K
+                | DType::Q3K
+                | DType::Q4K
+                | DType::Q5K
+                | DType::Q6K
+                | DType::Q8K
+                | DType::IQ2XXS
+                | DType::IQ2XS
+                | DType::IQ2S
+                | DType::IQ3XXS
+                | DType::IQ3S
+                | DType::IQ4XS
+                | DType::IQ4NL
+                | DType::IQ1S
+                | DType::IQ1M
+                | DType::TQ1_0
+                | DType::TQ2_0
+                | DType::FP8E4M3 => {}
+            }
+        }
+        // No duplicates: a copy-paste slip in ALL would otherwise hide a
+        // genuinely missing variant behind a correct-looking length.
+        for (i, a) in DType::ALL.iter().enumerate() {
+            assert!(
+                !DType::ALL[..i].contains(a),
+                "DType::ALL lists {a:?} more than once"
+            );
+        }
     }
 }
