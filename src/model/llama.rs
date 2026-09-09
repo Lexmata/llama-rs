@@ -728,7 +728,12 @@ impl LlamaModel {
                     let rms: f32 = (h.iter().map(|x| x * x).sum::<f32>() / h.len() as f32).sqrt();
                     tracing::debug!(
                         "layer {:>2}: rms={:.6} first4=[{:.6},{:.6},{:.6},{:.6}]",
-                        layer_idx, rms, h[0], h[1], h[2], h[3]
+                        layer_idx,
+                        rms,
+                        h[0],
+                        h[1],
+                        h[2],
+                        h[3]
                     );
                 }
             }

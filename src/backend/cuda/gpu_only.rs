@@ -1186,7 +1186,12 @@ impl GpuOnlyInference {
         let vram_mb = weights.vram_usage() as f64 / (1024.0 * 1024.0);
         tracing::info!(
             "full GPU inference ready: {:.1} MB VRAM, {} attn + {} DeltaNet + {} Mamba + {} Mamba2 + {} MoE layers",
-            vram_mb, attn_count, dn_count, mamba_count, mamba2_count, moe_count,
+            vram_mb,
+            attn_count,
+            dn_count,
+            mamba_count,
+            mamba2_count,
+            moe_count,
         );
 
         Ok(Self {

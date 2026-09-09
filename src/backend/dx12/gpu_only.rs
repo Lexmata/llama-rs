@@ -361,7 +361,9 @@ impl Dx12GpuInference {
         let vram_mb = weights.total_bytes as f64 / (1024.0 * 1024.0);
         tracing::info!(
             "DX12 GPU-only inference ready: {:.1} MB VRAM, {} attn + {} MoE layers",
-            vram_mb, attn_count, moe_count,
+            vram_mb,
+            attn_count,
+            moe_count,
         );
 
         Ok(Self {
