@@ -107,6 +107,12 @@ pub enum Architecture {
     /// GLM-5.2 — GLM4Moe backbone + DeepSeek-style sparse attention (DSA)
     /// with MLA (Q/KV LoRA decomposition, split nope/rope head dims).
     GlmMoeDsa,
+    /// GLM-5.3-Flash — `Glm5NextForConditionalGeneration`. A hybrid stack:
+    /// most layers are KDA linear attention (gated delta rule with a
+    /// per-channel decay), the rest are NoPE MLA with a k-pool DSA indexer,
+    /// and every layer's residual is an `hc_mult`-stream mHC hyper-connection
+    /// rather than a plain sum. MoE is GLM-5.2's, plus a clamped SwiGLU.
+    Glm5Next,
     BitNet,
     T5,
     T5Encoder,
@@ -255,6 +261,8 @@ impl Architecture {
             "glm4moe" => Self::GLM4Moe,
             "glm-dsa" => Self::GlmMoeDsa,
             "glm_moe_dsa" | "glmmoedsaforcausallm" => Self::GlmMoeDsa,
+            "glm5_next" | "glm5_next_text" | "glm5next" => Self::Glm5Next,
+            "glm5nextforcausallm" | "glm5nextforconditionalgeneration" => Self::Glm5Next,
             "bitnet" => Self::BitNet,
             "t5" => Self::T5,
             "t5encoder" => Self::T5Encoder,
@@ -397,6 +405,7 @@ impl Architecture {
             Self::GLM4 => "glm4",
             Self::GLM4Moe => "glm4moe",
             Self::GlmMoeDsa => "glm_moe_dsa",
+            Self::Glm5Next => "glm5_next",
             Self::BitNet => "bitnet",
             Self::T5 => "t5",
             Self::T5Encoder => "t5encoder",
@@ -465,8 +474,42 @@ impl Architecture {
     pub fn uses_mla(&self) -> bool {
         matches!(
             self,
-            Self::DeepSeek | Self::DeepSeekV2 | Self::DeepSeekV3 | Self::KimiK2 | Self::GlmMoeDsa
+            Self::DeepSeek
+                | Self::DeepSeekV2
+                | Self::DeepSeekV3
+                | Self::KimiK2
+                | Self::GlmMoeDsa
+                | Self::Glm5Next
         )
+    }
+
+    /// Whether this architecture interleaves linear-attention layers with
+    /// full-attention ones, so a per-layer schedule decides which operator
+    /// runs. `uses_mla` stays true for these: the full-attention layers
+    /// really are MLA, they are just not every layer.
+    pub fn is_hybrid_linear_attention(&self) -> bool {
+        matches!(self, Self::Glm5Next)
+    }
+
+    /// Why this architecture's forward path cannot be run yet, or `None`
+    /// when it can.
+    ///
+    /// Stated once here rather than at each dispatch site because the
+    /// refusal has to be made in three separate places — the two
+    /// coordinator model-build paths and the shard's own loader, which
+    /// runs in a different process and cannot rely on the coordinator
+    /// having checked. Every one of them must refuse for the same reason
+    /// and say so in the same words.
+    pub fn unimplemented_forward_path_reason(&self) -> Option<String> {
+        if self.is_hybrid_linear_attention() {
+            return Some(format!(
+                "{} interleaves linear-attention and full-attention layers; \
+                 llama-rs can read its configuration but has no forward path \
+                 for it yet, so it cannot be loaded",
+                self.as_str()
+            ));
+        }
+        None
     }
 
     /// Check if this architecture uses Mixture of Experts

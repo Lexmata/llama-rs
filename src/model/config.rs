@@ -202,6 +202,12 @@ pub struct ModelConfig {
     /// DeepSeek Sparse Attention "lightning indexer" parameters (GLM-5.2).
     /// `None` for architectures without a DSA indexer.
     pub dsa: Option<DsaConfig>,
+    /// KDA linear-attention parameters (GLM-5.3-Flash). `None` for
+    /// architectures whose every token-mixing layer is full attention.
+    pub kda: Option<KdaConfig>,
+    /// mHC multi-stream residual parameters (GLM-5.3-Flash). `None` means
+    /// the ordinary single-stream residual sum.
+    pub mhc: Option<MhcConfig>,
 }
 
 impl Default for ModelConfig {
@@ -248,6 +254,8 @@ impl Default for ModelConfig {
             mla: MlaConfig::default(),
             deepseek_moe: DeepSeekMoeConfig::default(),
             dsa: None,
+            kda: None,
+            mhc: None,
         }
     }
 }
@@ -343,6 +351,8 @@ impl ModelConfig {
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
             dsa: None,
+            kda: None,
+            mhc: None,
         }
     }
 
@@ -417,6 +427,8 @@ impl ModelConfig {
             mla: crate::model::MlaConfig::default(),
             deepseek_moe: crate::model::DeepSeekMoeConfig::default(),
             dsa: None,
+            kda: None,
+            mhc: None,
         }
     }
 
@@ -677,6 +689,92 @@ pub struct DeepSeekMoeConfig {
 pub enum IndexerType {
     Full,
     Shared,
+}
+
+/// Which token-mixing operator a layer runs, for architectures that
+/// interleave them (GLM-5.3-Flash).
+///
+/// The schedule is read from the checkpoint's own `layer_types` array
+/// rather than derived from a formula: GLM-5.3-Flash ships an explicit
+/// per-layer list, and inferring the cadence instead has already been a
+/// bug once on the GLM-5.2 DSA path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenMixer {
+    /// KDA gated-delta-rule linear attention.
+    LinearAttention,
+    /// Full MLA attention with the DeepSeek sparse-attention indexer.
+    SparseFullAttention,
+}
+
+/// Kimi Delta Attention (KDA) parameters -- the linear-attention operator
+/// GLM-5.3-Flash runs on most of its layers.
+///
+/// The recurrence is a gated delta rule with a PER-CHANNEL decay:
+///
+/// ```text
+/// S_t = (I - beta_t k_t k_t^T) Diag(alpha_t) S_{t-1} + beta_t k_t v_t^T
+/// o_t = S_t^T q_t
+/// ```
+///
+/// where `beta_t` is one scalar per head (`b_proj`, sigmoid) and `alpha_t`
+/// is a vector per channel produced by a low-rank projection whose rank
+/// equals the head dimension (`f_a_proj` then `f_b_proj`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KdaConfig {
+    /// Linear-attention heads. Independent of `ModelConfig::num_heads`,
+    /// which describes the full-attention layers.
+    pub num_heads: usize,
+    /// Per-head key and value dimension (both, on this architecture).
+    pub head_dim: usize,
+    /// Width of the causal depthwise convolution applied to q, k and v
+    /// before normalization.
+    pub short_conv_kernel_size: usize,
+    /// Floor on the per-channel LOG decay, i.e. `alpha >= exp(bound)`.
+    /// Without it a saturated gate erases the recurrent state outright.
+    pub gate_lower_bound: f32,
+    /// Per-layer operator schedule, indexed by absolute layer number.
+    pub layer_types: Vec<TokenMixer>,
+}
+
+impl KdaConfig {
+    /// The operator layer `idx` runs. Layers past the end of the schedule
+    /// are full attention: that is the conservative direction, since a
+    /// full-attention layer computes the same function a linear one
+    /// approximates, and it never silently drops the KV cache.
+    ///
+    /// The only caller today is the `linear_attn_config` cross-check in
+    /// `HfConfig::build_kda_config`, which reads the schedule back through
+    /// this accessor rather than indexing `layer_types` so that the
+    /// out-of-range rule is stated once. Sizing helpers for the KDA state
+    /// (`inner_dim`, the recurrent and convolution element counts) were
+    /// dropped for now: nothing reads them until the forward path exists,
+    /// and an unread accessor is an unverified one.
+    pub fn mixer_for_layer(&self, idx: usize) -> TokenMixer {
+        self.layer_types
+            .get(idx)
+            .copied()
+            .unwrap_or(TokenMixer::SparseFullAttention)
+    }
+}
+
+/// Manifold-Constrained Hyper-Connections (mHC) parameters.
+///
+/// The residual is `mult` parallel streams rather than one vector, mixed
+/// each layer by a doubly stochastic matrix obtained by Sinkhorn-Knopp
+/// normalization. Per mHC block the checkpoint stores one fused projection
+/// `hc_*_fn` of shape `[n^2 + 2n, mult * hidden]`, a bias `hc_*_base` of
+/// `[n^2 + 2n]`, and three scalars `hc_*_scale`; the `n^2 + 2n` rows split
+/// into the `n x n` residual mixer, the `n` input weights and the `n`
+/// output weights.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MhcConfig {
+    /// Number of residual streams (`hc_mult`, `n` in the paper).
+    pub mult: usize,
+    /// Sinkhorn-Knopp iterations used to project the residual mixer onto
+    /// the doubly stochastic manifold.
+    pub sinkhorn_iters: usize,
+    /// Numerical floor for the Sinkhorn row/column sums.
+    pub eps: f32,
 }
 
 /// DeepSeek Sparse Attention (DSA) "lightning indexer" configuration

@@ -699,6 +699,8 @@ impl ModelLoader {
             mla,
             deepseek_moe,
             dsa: None,
+            kda: None,
+            mhc: None,
             num_nextn_predict_layers: nextn_predict_layers,
         };
 
