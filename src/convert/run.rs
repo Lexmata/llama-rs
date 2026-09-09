@@ -68,7 +68,7 @@ where
         Some(n) if n > 0 => match rayon::ThreadPoolBuilder::new().num_threads(n).build() {
             Ok(pool) => pool.install(f),
             Err(e) => {
-                eprintln!("warning: could not build a {n}-thread pool ({e}); using all cores");
+                tracing::warn!("could not build a {n}-thread pool ({e}); using all cores");
                 f()
             }
         },
@@ -114,20 +114,17 @@ pub fn convert_directory(
             src_dir.display()
         )));
     }
-    // `*_scale_inv` companions are consumed by the FP8 dequantization rather
-    // than written, so they are expected to have no GGUF name. Reporting
-    // them as "not converted" would bury a real omission in two dozen lines
-    // of noise.
-    //
-    // Only that exact suffix. A bare `_scale` was filtered too at first,
-    // which would also have swallowed a genuinely dropped weight whose name
-    // happens to end that way -- and this report exists precisely to catch
-    // dropped weights. The loader already refuses non-`weight_scale_inv` FP8
-    // schemes upstream, so nothing legitimate reaches here needing it.
+    // Scale companions (`*_scale_inv` for block-scaled FP8,
+    // `*.weight_scale` / `*.weight_scale_2` for NVFP4) are consumed by the
+    // dequantization rather than written, so they are expected to have no
+    // GGUF name. Reporting them as "not converted" would bury a real
+    // omission in tens of thousands of lines of noise. See
+    // `safetensors::is_quant_scale_companion` for why the suffixes are
+    // anchored on `weight` rather than testing for a bare `_scale`.
     let unmapped: Vec<String> = loader
         .unmapped_tensor_names()
         .into_iter()
-        .filter(|n| !n.ends_with("_scale_inv"))
+        .filter(|n| !crate::safetensors::is_quant_scale_companion(n))
         .collect();
 
     // Build the plan from the tensors as they will be WRITTEN (internal
@@ -178,8 +175,8 @@ pub fn convert_directory(
             // output, so say so. A tokenizer.json that is PRESENT and
             // unparseable is a different thing entirely and is an error, not
             // this branch; see `load_source_tokenizer`.
-            eprintln!(
-                "warning: {} has no tokenizer.json; the output GGUF will carry no \
+            tracing::warn!(
+                "{} has no tokenizer.json; the output GGUF will carry no \
                  tokenizer and will need --tokenizer to run",
                 src_dir.display()
             );
@@ -236,8 +233,8 @@ pub(crate) fn checkpoint_metadata(
     let mut metadata = model_config_to_metadata(loader.config(), arch);
     match load_source_tokenizer(src_dir)? {
         Some(tok) => metadata.extend(tok.to_gguf_metadata()),
-        None => eprintln!(
-            "warning: {} has no tokenizer.json; the output GGUF will carry no \
+        None => tracing::warn!(
+            "{} has no tokenizer.json; the output GGUF will carry no \
              tokenizer and will need --tokenizer to run",
             src_dir.display()
         ),

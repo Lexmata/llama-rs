@@ -307,6 +307,7 @@ impl GgufFile {
             dtype: crate::tensor::DType::from(info.dtype),
             shape: info.dims.iter().map(|&d| d as usize).collect(),
             name: name.to_string(),
+            nvfp4: None,
         })
     }
 }

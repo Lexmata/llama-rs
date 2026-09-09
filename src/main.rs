@@ -670,7 +670,9 @@ enum ModelAction {
     },
 }
 
+
 fn main() {
+    llama_rs::logging::install_tracing();
     let cli = Cli::parse();
 
     // Load configuration with precedence: CLI > env > config file > defaults
@@ -1180,8 +1182,9 @@ fn run_inference(
     if let Some(store) = engine.expert_store() {
         store.on_generation_end();
         let stats = store.stats();
-        // eprintln (not tracing): the CLI installs no subscriber, and
-        // the perf report reads these counters.
+        // eprintln, not tracing: this is requested output, not a log
+        // record -- the perf report reads these counters, so they must
+        // appear whatever RUST_LOG says.
         eprintln!("Streaming expert store stats: {:?}", stats);
     }
 

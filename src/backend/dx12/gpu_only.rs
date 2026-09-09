@@ -212,14 +212,14 @@ impl Dx12GpuInference {
             _n_epl,
         ) = model.into_parts();
 
-        eprintln!("Initializing DX12 GPU-only inference...");
+        tracing::info!("initializing DX12 GPU-only inference");
 
         let ctx = Dx12Context::new(0, false)?;
         let mut weights = Dx12WeightStore::new();
 
         for (i, layer) in layers.iter().enumerate() {
             if i % 4 == 0 {
-                eprintln!("  Uploading layer {}/{}", i + 1, layers.len());
+                tracing::debug!("uploading layer {}/{}", i + 1, layers.len());
             }
             upload_layer_weights(&ctx, &mut weights, i, layer)?;
         }
@@ -359,7 +359,7 @@ impl Dx12GpuInference {
         let attn_count = has_attention.iter().filter(|&&x| x).count();
         let moe_count = layers.iter().filter(|l| l.moe().is_some()).count();
         let vram_mb = weights.total_bytes as f64 / (1024.0 * 1024.0);
-        eprintln!(
+        tracing::info!(
             "DX12 GPU-only inference ready: {:.1} MB VRAM, {} attn + {} MoE layers",
             vram_mb, attn_count, moe_count,
         );

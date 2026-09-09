@@ -13,7 +13,7 @@ pub use config::{
     streaming_config_from_flags,
 };
 pub(crate) use prefetch::{LoaderPool, PrefetchRequest, Priority};
-pub use spec::{ExpertProj, ExpertSpec, TensorSpec};
+pub use spec::{ExpertProj, ExpertSpec, Nvfp4Spec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;
 pub use vram_cache::VramCacheStats;
@@ -292,6 +292,7 @@ mod tests {
                     dtype: crate::tensor::DType::F32,
                     shape: vec![2, 2, 4],
                     name: name.to_string(),
+                    nvfp4: None,
                 })
             }
         }

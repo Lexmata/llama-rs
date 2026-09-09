@@ -342,6 +342,65 @@ pub struct QuantizationConfig {
     /// values, not on its storage format — do not add a u8 scale path.
     #[serde(default)]
     pub scale_fmt: Option<String>,
+
+    /// NVIDIA ModelOpt's algorithm selector: `"NVFP4"` for the packed-FP4
+    /// scheme in [`crate::safetensors::nvfp4`]. Paired with
+    /// `quant_method: "modelopt"` — ModelOpt reuses the same
+    /// `quant_method` for every algorithm it emits, so the algorithm name
+    /// is the only thing that distinguishes NVFP4 from FP8 or INT4_AWQ in
+    /// one of its exports.
+    #[serde(default)]
+    pub quant_algo: Option<String>,
+
+    /// compressed-tensors-style per-group scheme description, as ModelOpt
+    /// writes it:
+    /// `{"group_0": {"targets": ["Linear"], "weights": {"num_bits": 4,
+    /// "type": "float", "group_size": 16, ...}}}`.
+    ///
+    /// Only the `weights` block is read, and only to CHECK it against what
+    /// [`crate::safetensors::nvfp4`] implements — the per-tensor header
+    /// dtype and companion presence remain authoritative for whether a
+    /// given tensor is quantized. `targets`/`ignore` are deliberately not
+    /// used for that decision; see [`QuantizationConfig`]'s note on
+    /// `modules_to_not_convert`.
+    #[serde(default)]
+    pub config_groups: Option<std::collections::BTreeMap<String, QuantConfigGroup>>,
+}
+
+/// One entry of [`QuantizationConfig::config_groups`].
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct QuantConfigGroup {
+    /// Module classes the group applies to (`["Linear"]` in every NVFP4
+    /// export inspected). Recorded for error messages only.
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
+    /// Weight-quantization parameters.
+    #[serde(default)]
+    pub weights: Option<QuantWeightsSpec>,
+}
+
+/// The `weights` block of a [`QuantConfigGroup`].
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct QuantWeightsSpec {
+    /// Bits per stored weight element; `4` for NVFP4.
+    #[serde(default)]
+    pub num_bits: Option<u32>,
+    /// `"float"` for NVFP4's E2M1 code points (as opposed to `"int"`).
+    #[serde(rename = "type", default)]
+    pub value_type: Option<String>,
+    /// Elements sharing one block scale; `16` for NVFP4.
+    #[serde(default)]
+    pub group_size: Option<usize>,
+    /// Whether scales are computed per forward pass. NVFP4 weights are
+    /// statically quantized (`false`); a `true` here would mean the stored
+    /// scales are placeholders.
+    #[serde(default)]
+    pub dynamic: Option<bool>,
+    /// Whether the quantizer is zero-centred. NVFP4 is symmetric, and an
+    /// asymmetric export would need a zero-point tensor this module has no
+    /// path for.
+    #[serde(default)]
+    pub symmetric: Option<bool>,
 }
 
 impl QuantizationConfig {
@@ -360,6 +419,98 @@ impl QuantizationConfig {
             other => Err(ModelError::ConfigError(format!(
                 "quantization_config.weight_block_size must be two positive \
                  entries, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Whether this block declares NVIDIA ModelOpt's NVFP4 scheme.
+    ///
+    /// Both fields are required: ModelOpt stamps `quant_method:
+    /// "modelopt"` on every algorithm it exports, so the method alone
+    /// does not identify the payload, and `quant_algo` alone would accept
+    /// an `"NVFP4"` written by some other producer whose companion layout
+    /// has not been verified.
+    pub fn is_nvfp4(&self) -> bool {
+        self.quant_method.as_deref() == Some(crate::safetensors::nvfp4::QUANT_METHOD)
+            && self.quant_algo.as_deref() == Some(crate::safetensors::nvfp4::QUANT_ALGO)
+    }
+
+    /// The NVFP4 group size to decode with, after checking every other
+    /// field of the `config_groups` weight spec against what
+    /// [`crate::safetensors::nvfp4`] implements.
+    ///
+    /// An absent `config_groups` defaults to
+    /// [`crate::safetensors::nvfp4::NVFP4_GROUP_SIZE`]: the group size is
+    /// fixed at 16 by the NVFP4 definition itself, so a config that names
+    /// the algorithm but omits the redundant restatement is still
+    /// unambiguous. Anything that CONTRADICTS the definition is refused by
+    /// name rather than decoded into noise.
+    pub fn nvfp4_group_size(&self) -> ModelResult<usize> {
+        use crate::safetensors::nvfp4::{NVFP4_GROUP_SIZE, NVFP4_NUM_BITS};
+
+        let Some(groups) = self.config_groups.as_ref() else {
+            return Ok(NVFP4_GROUP_SIZE);
+        };
+        // Every export inspected carries exactly one group ("group_0")
+        // targeting `["Linear"]`. Several groups would mean per-module
+        // geometry, which the per-tensor decode path cannot express (it is
+        // handed one group size for the whole checkpoint), so refuse
+        // rather than silently applying the first group everywhere.
+        if groups.len() > 1 {
+            return Err(ModelError::ConfigError(format!(
+                "quantization_config.config_groups declares {} groups ({}); NVFP4 \
+                 loading supports a single group applying to every quantized \
+                 Linear, because the decoder is handed one group size for the \
+                 whole checkpoint",
+                groups.len(),
+                groups.keys().cloned().collect::<Vec<_>>().join(", "),
+            )));
+        }
+        let Some((group_name, group)) = groups.iter().next() else {
+            return Ok(NVFP4_GROUP_SIZE);
+        };
+        let Some(weights) = group.weights.as_ref() else {
+            return Ok(NVFP4_GROUP_SIZE);
+        };
+        let where_ = format!("quantization_config.config_groups.{group_name}.weights");
+        if let Some(bits) = weights.num_bits
+            && bits != NVFP4_NUM_BITS
+        {
+            return Err(ModelError::ConfigError(format!(
+                "{where_}.num_bits={bits} is not supported; NVFP4 stores {NVFP4_NUM_BITS}-bit \
+                 E2M1 values, two packed per U8 byte"
+            )));
+        }
+        if let Some(kind) = weights.value_type.as_deref()
+            && kind != "float"
+        {
+            return Err(ModelError::ConfigError(format!(
+                "{where_}.type=\"{kind}\" is not supported; NVFP4 weights are \
+                 floating-point (E2M1), not integer"
+            )));
+        }
+        if weights.dynamic == Some(true) {
+            return Err(ModelError::ConfigError(format!(
+                "{where_}.dynamic=true is not supported; the stored `weight_scale` \
+                 companions would be placeholders recomputed at runtime, and this \
+                 loader dequantizes statically from them"
+            )));
+        }
+        if weights.symmetric == Some(false) {
+            return Err(ModelError::ConfigError(format!(
+                "{where_}.symmetric=false is not supported; an asymmetric NVFP4 \
+                 export carries a zero-point tensor per group, which this loader \
+                 has no path for"
+            )));
+        }
+        match weights.group_size {
+            None => Ok(NVFP4_GROUP_SIZE),
+            Some(NVFP4_GROUP_SIZE) => Ok(NVFP4_GROUP_SIZE),
+            Some(other) => Err(ModelError::ConfigError(format!(
+                "{where_}.group_size={other} is not supported; NVFP4 is defined at \
+                 {NVFP4_GROUP_SIZE} elements per block scale, and the \
+                 `weight_scale` companions of this checkpoint are shaped \
+                 [rows, cols / {NVFP4_GROUP_SIZE}]"
             ))),
         }
     }

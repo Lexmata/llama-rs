@@ -864,7 +864,7 @@ impl GpuOnlyInference {
             .map_err(|e| BackendError::InitializationFailed(format!("{}", e)))?;
         let stream = ctx.default_stream();
 
-        eprintln!("Initializing full GPU inference...");
+        tracing::info!("initializing full GPU inference");
 
         let kernels = CudaKernels::new(Arc::clone(&ctx))?;
 
@@ -1184,8 +1184,8 @@ impl GpuOnlyInference {
         let mamba2_count = is_mamba2.iter().filter(|&&x| x).count();
         let moe_count = layers.iter().filter(|l| l.moe().is_some()).count();
         let vram_mb = weights.vram_usage() as f64 / (1024.0 * 1024.0);
-        eprintln!(
-            "Full GPU inference ready: {:.1} MB VRAM, {} attn + {} DeltaNet + {} Mamba + {} Mamba2 + {} MoE layers",
+        tracing::info!(
+            "full GPU inference ready: {:.1} MB VRAM, {} attn + {} DeltaNet + {} Mamba + {} Mamba2 + {} MoE layers",
             vram_mb, attn_count, dn_count, mamba_count, mamba2_count, moe_count,
         );
 

@@ -164,8 +164,8 @@ fn published_integrity(
             .map(|f| (f.filename().to_string(), f.integrity()))
             .collect(),
         Err(e) => {
-            eprintln!(
-                "warning: cannot list {repo} ({e}); downloaded shards will be checked \
+            tracing::warn!(
+                "cannot list {repo} ({e}); downloaded shards will be checked \
                  for length only, not content"
             );
             std::collections::HashMap::new()
@@ -180,8 +180,8 @@ fn published_integrity(
 /// run would be the wrong trade. The user is told so they can clean up.
 pub(crate) fn release_shard(path: &Path) {
     if let Err(e) = std::fs::remove_file(path) {
-        eprintln!(
-            "warning: could not delete {} after converting it ({e}); the conversion \
+        tracing::warn!(
+            "could not delete {} after converting it ({e}); the conversion \
              is unaffected but disk will not be reclaimed until you remove it",
             path.display()
         );
@@ -209,7 +209,7 @@ pub fn convert_from_hub(
     let client = HfClient::with_cache_dir(scratch.to_path_buf());
     let shards = discover_shards(&client, repo)?;
     if show_progress {
-        eprintln!("{repo}: {} input shard(s)", shards.len());
+        tracing::info!("{repo}: {} input shard(s)", shards.len());
     }
 
     // config.json is required to name tensors; tokenizer.json is optional.
@@ -281,7 +281,7 @@ impl ShardSource for HubShards {
     }
     fn ensure_local(&self, shard: &str) -> Result<(), GgufError> {
         if self.progress {
-            eprintln!("fetching {shard}");
+            tracing::info!("fetching {shard}");
         }
         let expect = self.integrity.get(shard).cloned().unwrap_or_default();
         fetch_shard(&self.client, &self.repo, shard, &expect, self.progress)?;
@@ -405,8 +405,8 @@ fn restore_index(work_dir: &Path, original: Option<&str>) -> bool {
         None => std::fs::remove_file(&path).or(Ok(())),
     };
     if let Err(e) = result {
-        eprintln!(
-            "warning: could not restore {} ({e}); the CONVERSION is unaffected, but \
+        tracing::warn!(
+            "could not restore {} ({e}); the CONVERSION is unaffected, but \
              the source directory has been left with a narrowed index and needs \
              fixing before anything else reads it",
             path.display()
@@ -576,8 +576,9 @@ pub fn convert_streaming(
 /// Returns the mapped tensors and the names that have no mapping. The latter
 /// are reported rather than dropped silently -- a converter that quietly
 /// writes a smaller model than it was given is the failure this whole report
-/// exists to catch. `*_scale_inv` companions are excluded because the FP8
-/// dequantization consumes them by design.
+/// exists to catch. Scale companions (`*_scale_inv` for block-scaled FP8,
+/// `*.weight_scale` / `*.weight_scale_2` for NVFP4) are excluded because
+/// the dequantization consumes them by design.
 fn map_to_internal_names(
     work_dir: &Path,
     raw: Vec<SourceTensor>,
@@ -602,7 +603,7 @@ fn map_to_internal_names(
                 mapped.push(t);
             }
             None => {
-                if !t.name.ends_with("_scale_inv") {
+                if !crate::safetensors::is_quant_scale_companion(&t.name) {
                     unmapped.push(t.name);
                 }
             }

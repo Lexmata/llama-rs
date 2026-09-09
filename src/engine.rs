@@ -462,11 +462,11 @@ struct GgufTail {
 fn auto_pin_store(store: &Option<Arc<crate::model::streaming::ExpertStore>>) {
     if let Some(store) = store {
         let pinned = store.auto_pin().unwrap_or_else(|e| {
-            eprintln!("warning: streaming: auto_pin failed: {e}");
+            tracing::warn!("streaming: auto_pin failed: {e}");
             0
         });
         if pinned > 0 {
-            eprintln!("Streaming: auto-pinned {pinned} bytes from usage file");
+            tracing::info!("streaming: auto-pinned {pinned} bytes from usage file");
         }
     }
 }
@@ -659,8 +659,8 @@ impl Engine {
         if cluster.model_path.is_empty() {
             cluster.model_path = config.model_path.clone();
         } else if cluster.model_path != config.model_path {
-            eprintln!(
-                "note: shards will open {} while this node opens {}",
+            tracing::info!(
+                "shards will open {} while this node opens {}",
                 cluster.model_path, config.model_path
             );
         }
@@ -698,8 +698,8 @@ impl Engine {
             ));
         }
         if config.use_mtp {
-            eprintln!(
-                "note: --mtp is not available on the distributed path; decoding one token \
+            tracing::warn!(
+                "--mtp is not available on the distributed path; decoding one token \
                  at a time"
             );
         }
@@ -720,8 +720,8 @@ impl Engine {
         .map_err(|e| EngineError::Other(format!("cluster setup failed: {e}")))?;
 
         let model_config = model.config().clone();
-        eprintln!(
-            "Distributed model: {} layers across {} shards ({} load)",
+        tracing::info!(
+            "distributed model: {} layers across {} shards ({} load)",
             model_config.num_layers,
             cluster.shards.len(),
             if cluster.local_load {
@@ -762,13 +762,13 @@ impl Engine {
         {
             match crate::backend::cuda::CudaBackend::new() {
                 Ok(b) => return Arc::new(b),
-                Err(e) => eprintln!(
-                    "note: --gpu requested but CUDA unavailable on the coordinator ({e}); using CPU"
+                Err(e) => tracing::warn!(
+                    "--gpu requested but CUDA unavailable on the coordinator ({e}); using CPU"
                 ),
             }
         }
         #[cfg(not(feature = "cuda"))]
-        eprintln!("note: --gpu requested but this build has no GPU backend; coordinator uses CPU");
+        tracing::warn!("--gpu requested but this build has no GPU backend; coordinator uses CPU");
         Arc::new(crate::backend::cpu::CpuBackend::new())
     }
 
@@ -1285,9 +1285,9 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error: CUDA GPU inference init failed: {}", e);
-                        eprintln!(
-                            "The model was consumed during init. Please restart without --gpu."
+                        tracing::error!("CUDA GPU inference init failed: {}", e);
+                        tracing::error!(
+                            "the model was consumed during init; restart without --gpu"
                         );
                         std::process::exit(1);
                     }
@@ -1315,9 +1315,9 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error: Vulkan GPU inference init failed: {}", e);
-                        eprintln!(
-                            "The model was consumed during init. Please restart without --gpu."
+                        tracing::error!("Vulkan GPU inference init failed: {}", e);
+                        tracing::error!(
+                            "the model was consumed during init; restart without --gpu"
                         );
                         std::process::exit(1);
                     }
@@ -1345,9 +1345,9 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error: Metal GPU inference init failed: {}", e);
-                        eprintln!(
-                            "The model was consumed during init. Please restart without --gpu."
+                        tracing::error!("Metal GPU inference init failed: {}", e);
+                        tracing::error!(
+                            "the model was consumed during init; restart without --gpu"
                         );
                         std::process::exit(1);
                     }
@@ -1375,9 +1375,9 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error: DX12 GPU inference init failed: {}", e);
-                        eprintln!(
-                            "The model was consumed during init. Please restart without --gpu."
+                        tracing::error!("DX12 GPU inference init failed: {}", e);
+                        tracing::error!(
+                            "the model was consumed during init; restart without --gpu"
                         );
                         std::process::exit(1);
                     }
@@ -1410,9 +1410,9 @@ impl Engine {
                             );
                         }
                         Err(e) => {
-                            eprintln!("Error: Hailo inference init failed: {}", e);
-                            eprintln!(
-                                "The model was consumed during init. Please restart without --hailo."
+                            tracing::error!("Hailo inference init failed: {}", e);
+                            tracing::error!(
+                                "the model was consumed during init; restart without --hailo"
                             );
                             std::process::exit(1);
                         }
@@ -1607,8 +1607,9 @@ impl Engine {
         stats: crate::model::speculative::MtpStats,
         eos: u32,
     ) -> Result<String, EngineError> {
-        // eprintln (not tracing): the CLI installs no subscriber, and
-        // the acceptance rate is the user-facing point of --mtp.
+        // eprintln, not tracing: this is requested output, not a log
+        // record. The acceptance rate is the point of --mtp, so it must
+        // appear whatever RUST_LOG says.
         //
         // The timings ride on the same line because acceptance rate alone
         // cannot answer whether MTP was a net win: a run at 90% acceptance
@@ -1720,15 +1721,15 @@ impl Engine {
                     )
                 }
                 Err(e) => {
-                    eprintln!("Error: DeepSeek GPU inference init failed: {}", e);
-                    eprintln!("The model was consumed during init. Please restart without --gpu.");
+                    tracing::error!("DeepSeek GPU inference init failed: {}", e);
+                    tracing::error!("the model was consumed during init; restart without --gpu");
                     std::process::exit(1);
                 }
             }
         }
         #[cfg(not(feature = "cuda"))]
         {
-            eprintln!("GPU requested but the cuda feature is not enabled; using CPU");
+            tracing::warn!("GPU requested but the cuda feature is not enabled; using CPU");
             let _ = config;
             let _ = expert_store;
             (
@@ -1765,8 +1766,8 @@ impl Engine {
         // setting where the identity is literally checkable.
         if self.engine_config.use_mtp {
             if self.sampler_config.temperature != 0.0 {
-                eprintln!(
-                    "note: --mtp requires greedy decoding (temperature 0); \
+                tracing::warn!(
+                    "--mtp requires greedy decoding (temperature 0); \
                      running plain decode"
                 );
             } else {
@@ -1787,8 +1788,8 @@ impl Engine {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
                         return self.finish_mtp(&generated, stats, eos);
                     }
-                    None => eprintln!(
-                        "note: --mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
+                    None => tracing::warn!(
+                        "--mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
                          head (and, on the CPU path, an MLA cache); running plain decode"
                     ),
                 }
@@ -1903,22 +1904,22 @@ impl<'a> GenerationStream<'a> {
 
         let formatted = engine.chat_template.wrap_prompt(prompt);
         if std::env::var("LLAMA_DEBUG").is_ok() {
-            eprintln!("[DEBUG] formatted prompt: {:?}", formatted);
-            eprintln!("[DEBUG] add_bos: {}", engine.add_bos);
+            tracing::debug!("formatted prompt: {:?}", formatted);
+            tracing::debug!("add_bos: {}", engine.add_bos);
         }
         let tokens = engine
             .tokenizer
             .encode(&formatted, engine.add_bos)
             .unwrap_or_default();
         if std::env::var("LLAMA_DEBUG").is_ok() {
-            eprintln!(
-                "[DEBUG] encoded {} tokens: {:?}",
+            tracing::debug!(
+                "encoded {} tokens: {:?}",
                 tokens.len(),
                 &tokens[..tokens.len().min(50)]
             );
             for (i, &tid) in tokens.iter().enumerate() {
                 if let Some(s) = engine.tokenizer.get_token(tid) {
-                    eprintln!("[DEBUG]   token[{}] = {} -> {:?}", i, tid, s);
+                    tracing::debug!("  token[{}] = {} -> {:?}", i, tid, s);
                 }
             }
         }
@@ -1974,21 +1975,24 @@ impl<'a> Iterator for GenerationStream<'a> {
             let mut indexed: Vec<(usize, f32)> = logit_data.iter().copied().enumerate().collect();
             indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             let step = self.tokens.len();
-            eprint!("[LOGIT] step={} top5:", step);
+            let mut top5 = String::new();
+            use std::fmt::Write as _;
             for (id, score) in indexed.iter().take(5) {
                 let tok_str = self
                     .engine
                     .tokenizer
                     .get_token(*id as u32)
                     .unwrap_or_default();
-                eprint!(" {}({:.2})={:?}", id, score, tok_str);
+                let _ = write!(top5, " {}({:.2})={:?}", id, score, tok_str);
             }
             let chosen_str = self
                 .engine
                 .tokenizer
                 .get_token(next_token)
                 .unwrap_or_default();
-            eprintln!(" → chosen={}({:?})", next_token, chosen_str);
+            tracing::debug!(
+                "step={step} top5:{top5} -> chosen={next_token}({chosen_str:?})"
+            );
         }
 
         // Check EOS

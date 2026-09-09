@@ -102,6 +102,7 @@ enum Command {
 }
 
 fn main() {
+    llama_rs::logging::install_tracing();
     let cli = Cli::parse();
 
     let exit_code = match cli.command {

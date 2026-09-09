@@ -225,6 +225,29 @@ impl SafeTensorsFile {
                 SafeTensorsError::InvalidFormat(format!("Invalid data_end for tensor {}", name))
             })? as usize;
 
+            // Offsets are file-controlled, and this is the ONLY place that can
+            // make them trustworthy. `tensor_info` hands out `&SafeTensorInfo`
+            // to callers that do arithmetic on `data_end` -- the batched-expert
+            // path in `loader.rs` sizes a `Vec::with_capacity` from it, and
+            // `Vec::with_capacity` aborts the process rather than returning an
+            // error on an absurd request. Those callers cannot tell a checked
+            // offset from a forged one, so a tensor whose offsets are reversed
+            // or run past the payload is dropped here instead.
+            //
+            // Dropped, not fatal: a malformed entry has always presented to
+            // callers as an absent tensor (`tensor_data`/`tensor_spec` return
+            // `None`), and a checkpoint with one unreadable tensor must still
+            // open so the caller reports which tensor is missing.
+            let payload_len = mmap.len().saturating_sub(data_offset);
+            if data_start > data_end || data_end > payload_len {
+                tracing::warn!(
+                    "safetensors: tensor {name} declares data_offsets \
+                     [{data_start}, {data_end}] outside the file's \
+                     {payload_len}-byte payload; ignoring it"
+                );
+                continue;
+            }
+
             tensors.insert(
                 name.clone(),
                 SafeTensorInfo {
@@ -491,6 +514,7 @@ impl ShardedSafeTensors {
             dtype,
             shape,
             name: name.to_string(),
+            nvfp4: None,
         })
     }
 }
@@ -998,6 +1022,58 @@ mod tests {
 
         let st = ShardedSafeTensors::open(dir.path()).unwrap();
         assert!(st.tensor_spec("lying_tensor").is_none());
+    }
+
+    /// `tensor_info` is the accessor that sizes buffers: `loader.rs`'s
+    /// batched-expert path reads `data_end` from it and feeds the product
+    /// into `Vec::with_capacity`, which ABORTS rather than erroring on an
+    /// absurd request. So an out-of-bounds tensor must be gone from the map
+    /// entirely, not merely refused by the byte-slicing accessors.
+    #[test]
+    fn a_tensor_claiming_bytes_past_the_payload_is_dropped_at_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        use std::fs;
+        use std::io::Write;
+
+        fs::create_dir_all(dir.path()).unwrap();
+
+        let header_json = serde_json::json!({
+            "honest": {
+                "dtype": "F32",
+                "shape": [2],
+                "data_offsets": [0, 8]
+            },
+            // 200 bytes of payload follow, so this runs a long way past it.
+            "past_the_end": {
+                "dtype": "F32",
+                "shape": [1u64 << 40, 1u64 << 20],
+                "data_offsets": [0, usize::MAX / 2]
+            }
+        });
+
+        let header_str = serde_json::to_string(&header_json).unwrap();
+        let header_bytes = header_str.as_bytes();
+
+        let mut file = std::fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header_bytes).unwrap();
+        file.write_all(&[0u8; 200]).unwrap();
+        file.flush().unwrap();
+
+        let st = SafeTensorsFile::open(dir.path().join("model.safetensors")).unwrap();
+
+        // The honest tensor is unaffected -- this must not reject whole files.
+        assert!(st.tensor_info("honest").is_some());
+        assert_eq!(st.tensor_data("honest").map(|d| d.len()), Some(8));
+
+        // The forged one is absent from the map, so no caller can size a
+        // buffer from its `data_end`.
+        assert!(
+            st.tensor_info("past_the_end").is_none(),
+            "a tensor claiming bytes past the payload survived into tensor_info"
+        );
+        assert!(st.tensor_data("past_the_end").is_none());
     }
 
     #[test]

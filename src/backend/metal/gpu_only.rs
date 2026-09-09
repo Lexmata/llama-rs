@@ -213,14 +213,14 @@ impl MetalGpuInference {
             _n_epl,
         ) = model.into_parts();
 
-        eprintln!("Initializing Metal GPU-only inference...");
+        tracing::info!("initializing Metal GPU-only inference");
 
         let ctx = MetalContext::new(0)?;
         let mut weights = MetalWeightStore::new();
 
         for (i, layer) in layers.iter().enumerate() {
             if i % 4 == 0 {
-                eprintln!("  Uploading layer {}/{}", i + 1, layers.len());
+                tracing::debug!("uploading layer {}/{}", i + 1, layers.len());
             }
             upload_layer_weights(&ctx, &mut weights, i, layer)?;
         }
@@ -361,7 +361,7 @@ impl MetalGpuInference {
         let attn_count = has_attention.iter().filter(|&&x| x).count();
         let moe_count = layers.iter().filter(|l| l.moe().is_some()).count();
         let vram_mb = weights.total_bytes as f64 / (1024.0 * 1024.0);
-        eprintln!(
+        tracing::info!(
             "Metal GPU-only inference ready: {:.1} MB, {} attn + {} MoE layers, {:.1} MB dequant scratch",
             vram_mb,
             attn_count,
