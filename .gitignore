@@ -59,5 +59,12 @@ Thumbs.db
 deploy/*.tar.gz
 .claude/
 .worktrees/
+
+# Planning and design artifacts are local-only: they are working notes for a
+# specific task, they go stale the moment the code lands, and a committed plan
+# invites future readers to trust it over the source. Keep them on disk, out
+# of the history.
 docs/plans/
 docs/superpowers/
+.superpowers/
+.notes/
