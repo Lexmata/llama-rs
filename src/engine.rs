@@ -684,7 +684,8 @@ impl Engine {
         } else if cluster.model_path != config.model_path {
             tracing::info!(
                 "shards will open {} while this node opens {}",
-                cluster.model_path, config.model_path
+                cluster.model_path,
+                config.model_path
             );
         }
         // `use_gpu` in the TOML governs the SHARDS and is left alone: the
@@ -2028,9 +2029,7 @@ impl<'a> Iterator for GenerationStream<'a> {
                 .tokenizer
                 .get_token(next_token)
                 .unwrap_or_default();
-            tracing::debug!(
-                "step={step} top5:{top5} -> chosen={next_token}({chosen_str:?})"
-            );
+            tracing::debug!("step={step} top5:{top5} -> chosen={next_token}({chosen_str:?})");
         }
 
         // Check EOS

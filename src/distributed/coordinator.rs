@@ -192,7 +192,9 @@ impl Coordinator {
             let bytes: u64 = plan.layers[range.clone()].iter().map(|l| l.bytes).sum();
             tracing::info!(
                 "{} -> layers {}..{} ({bytes} bytes)",
-                self.config.shards[i].name, range.start, range.end
+                self.config.shards[i].name,
+                range.start,
+                range.end
             );
         }
 
@@ -214,7 +216,9 @@ impl Coordinator {
                             .await?;
                         tracing::info!(
                             "loading {}..{} on '{}'",
-                            range.start, range.end, shard_spec.name
+                            range.start,
+                            range.end,
+                            shard_spec.name
                         );
                         let mut req = tonic::Request::new(request);
                         if let Some(t) = self.config.load_timeout() {

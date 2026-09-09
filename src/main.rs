@@ -670,7 +670,6 @@ enum ModelAction {
     },
 }
 
-
 fn main() {
     llama_rs::logging::install_tracing();
     let cli = Cli::parse();

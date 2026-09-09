@@ -162,18 +162,11 @@ impl RemoteChatClient {
                     context_size: 0,
                 });
                 tracing::info!("connected to server: {}", base_url);
-                tracing::info!(
-                    "model: {} (context: {})",
-                    health.model,
-                    health.context_size
-                );
+                tracing::info!("model: {} (context: {})", health.model, health.context_size);
                 health.model
             }
             Ok(resp) => {
-                tracing::warn!(
-                    "server health check returned status {}",
-                    resp.status()
-                );
+                tracing::warn!("server health check returned status {}", resp.status());
                 "unknown".to_string()
             }
             Err(e) => {
