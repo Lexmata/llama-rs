@@ -522,6 +522,22 @@ pub struct GpuSequenceCache {
     /// that used this cache. Reported, not enforced: the shard's
     /// `SequenceTable` decides which sequence a position belongs to.
     seq_len: usize,
+    /// Set when a forward on this cache did not return `Ok` — an error, or a
+    /// panic caught by `process_hidden_in`'s restore guard.
+    ///
+    /// A forward is NOT atomic in the KV: `process_hidden_chunked` writes
+    /// chunk by chunk, and within one chunk `run_layer` writes layer by
+    /// layer, while `seq_len` only advances once the whole call succeeds.
+    /// A failure partway therefore leaves some layers (and some positions)
+    /// holding the aborted attempt's keys while the reported position still
+    /// points before them. Retrying at the reported position rewrites the
+    /// early ones and leaves the later ones stale: attention then mixes two
+    /// different forwards' keys and the answer is quietly degraded, with no
+    /// error anywhere. Refusing every later forward instead turns that into
+    /// one loud `aborted` the coordinator can act on; the sequence recovers
+    /// by restarting at position 0 (or after a `Reset`), which drops this
+    /// cache and builds a fresh one.
+    poisoned: bool,
 }
 
 impl GpuSequenceCache {
@@ -546,6 +562,37 @@ impl GpuSequenceCache {
     /// Positions this sequence has written.
     pub fn seq_len(&self) -> usize {
         self.seq_len
+    }
+
+    /// Whether a forward on this cache failed partway and left the KV
+    /// inconsistent with [`Self::seq_len`]. See the `poisoned` field: the
+    /// only recovery is to drop the cache and start the sequence again.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Refuse to run against a cache whose KV cannot be trusted.
+    fn ensure_usable(&self) -> BackendResult<()> {
+        if self.poisoned {
+            return Err(BackendError::OperationFailed(format!(
+                "this sequence's GPU KV cache is poisoned: a forward failed after writing \
+                 part of the KV past position {}, so any further forward would attend over \
+                 a mix of two attempts' keys. Restart the sequence at position 0.",
+                self.seq_len
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record that a forward wrote the KV consistently through `end_pos`.
+    fn commit(&mut self, end_pos: usize) {
+        self.seq_len = end_pos;
+        self.poisoned = false;
+    }
+
+    /// Record that a forward touched the KV and did not complete.
+    fn poison(&mut self) {
+        self.poisoned = true;
     }
 }
 
@@ -665,21 +712,6 @@ pub struct DeepSeekGpuInference {
     /// DSA sparse-attention state (GLM-5.2). `None` = dense attention.
     dsa: Option<DsaGpu>,
 
-    /// The model runs DSA, but THIS engine's layer range carries no
-    /// indexer, so `dsa` is `None` here while other shards select
-    /// sparsely.
-    ///
-    /// Only a pipeline shard can be in this state: a `Shared` layer has no
-    /// indexer at all, so a SafeTensors shard range landing entirely inside
-    /// a run of them sees no `l.dsa`. Without this flag `dsa_layer_role`
-    /// reads `dsa: None` as "nothing is ever carried" and clears the
-    /// upstream selection, making this stage attend densely — and every
-    /// downstream stage too, since it returns `None` for the carried
-    /// selection. The CPU twin leaves an unscheduled layer's carried
-    /// selection alone, so the two backends would disagree on the same
-    /// checkpoint with no error.
-    dsa_carried_only: bool,
-
     /// MTP draft-head weight names. `None` = this model cannot draft, and
     /// [`GpuInference::as_speculative`] answers `None` so `--mtp` falls back
     /// to plain decode rather than half-running a head that is not there.
@@ -719,6 +751,87 @@ enum DsaLayerRole {
     /// `Full` layer has run yet at this position, or the last one was below
     /// `top_k`).
     ReusesCarried,
+}
+
+/// Row count of a `[T, hidden_size]` hidden-state batch, with the two shape
+/// checks every hidden-state entry point shares.
+///
+/// `caller` names the entry point in the message. All of
+/// [`DeepSeekGpuInference::process_hidden`],
+/// [`DeepSeekGpuInference::process_hidden_rows`] and
+/// `process_hidden_chunked` reject exactly these shapes, and while the check
+/// was copied into each of them every message said `process_hidden:` — so a
+/// bug report could not say which entry point the bad shape came in through,
+/// which is the one thing the message exists to tell you.
+///
+/// `carried_in_len` is `None` for the single-selection entry point, whose
+/// carried argument is one optional selection rather than one per row and
+/// which therefore has its own arity rule.
+fn hidden_batch_rows(
+    caller: &str,
+    hidden: &[f32],
+    hidden_size: usize,
+    carried_in_len: Option<usize>,
+) -> BackendResult<usize> {
+    if hidden_size == 0 || !hidden.len().is_multiple_of(hidden_size) {
+        return Err(BackendError::OperationFailed(format!(
+            "{caller}: {} values is not a whole number of {hidden_size}-wide rows",
+            hidden.len()
+        )));
+    }
+    let t = hidden.len() / hidden_size;
+    if let Some(carried) = carried_in_len
+        && carried != t
+    {
+        return Err(BackendError::OperationFailed(format!(
+            "{caller}: {carried} carried DSA selections for {t} hidden rows"
+        )));
+    }
+    Ok(t)
+}
+
+/// What DSA state one engine's layer range needs. Decided once at
+/// construction by [`dsa_engine_mode`] and then expressed entirely by the
+/// shape of the `DsaGpu` that gets built, so no later code has to re-derive
+/// "does this range compute selections or only inherit them?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DsaMode {
+    /// No sparse attention anywhere on this engine: `--dsa off` / a zero
+    /// top-k, or a model that carries no indexer config at all. `dsa` stays
+    /// `None` and every layer is [`DsaLayerRole::ClearsCarried`].
+    Off,
+    /// This range carries at least one indexer, so it computes selections on
+    /// its `Full` layers and reuses them on its `Shared` ones. The single-node
+    /// case, and any shard whose slice contains a `Full` layer.
+    Computes(usize),
+    /// The model selects sparsely but NO layer in this range carries an
+    /// indexer: a pipeline shard whose slice fell entirely inside a run of
+    /// `Shared` layers. Every layer here attends over the selection the
+    /// upstream stage computed and passes it on untouched.
+    ///
+    /// Only a pipeline shard can be in this state — a single-node engine's
+    /// range is the whole stack, whose first layer is always `Full`.
+    CarriedOnly(usize),
+}
+
+/// [`DsaMode`] from the three facts that decide it, as plain values so the
+/// choice is exercisable without a CUDA device or a checkpoint.
+///
+/// `model_has_dsa` is `ModelConfig::dsa.is_some()` and is what keeps
+/// `--dsa-topk` pointed at a model with no indexers from being read as
+/// "somebody upstream is selecting": there is no upstream selection on such
+/// a model, and inventing `CarriedOnly` for it would allocate a `sel` buffer
+/// nothing ever writes.
+fn dsa_engine_mode(
+    dsa_top_k: Option<usize>,
+    model_has_dsa: bool,
+    range_has_indexer: bool,
+) -> DsaMode {
+    match dsa_top_k {
+        Some(top_k) if top_k > 0 && range_has_indexer => DsaMode::Computes(top_k),
+        Some(top_k) if top_k > 0 && model_has_dsa => DsaMode::CarriedOnly(top_k),
+        _ => DsaMode::Off,
+    }
 }
 
 /// One layer's DSA-relevant shape, reduced to plain integers and a bool so
@@ -1077,14 +1190,47 @@ impl DeepSeekGpuInference {
         // DSA (GLM-5.2): active only when the model carries indexers AND the
         // runtime top-k is set (`--dsa off` clears it).
         let local_indexer = blocks.main_layers().iter().find_map(|l| l.dsa.as_ref());
-        // DSA is on for the model, but no layer in THIS range carries an
-        // indexer — a pipeline shard whose slice fell entirely inside the
-        // Shared layers. It must forward the upstream selection, not clear
-        // it. On a single-node engine the range is the whole model, so this
-        // is false whenever the model has any indexer at all.
-        let dsa_carried_only = matches!(dsa_top_k, Some(k) if k > 0) && local_indexer.is_none();
-        let dsa = match (dsa_top_k, local_indexer) {
-            (Some(top_k), Some(first)) if top_k > 0 => {
+        let dsa = match (
+            dsa_engine_mode(dsa_top_k, cfg.dsa.is_some(), local_indexer.is_some()),
+            local_indexer,
+        ) {
+            // DSA is on for the model, but no layer in THIS range carries an
+            // indexer — a pipeline shard whose slice fell entirely inside a
+            // run of `Shared` layers. It still needs DSA state: its layers
+            // attend sparsely over the selection the upstream stage computed
+            // (arXiv 2603.12201 §3, and `forward_deepseek_layer_gated` on the
+            // CPU path), and that selection has to reach the next stage
+            // unchanged. All of that falls out of a `DsaGpu` whose
+            // `key_caches` are empty and whose `scheduled` flags are all
+            // false: `dsa_layer_role` then answers `ReusesCarried` for every
+            // layer, `process_hidden_rows` uploads `carried_in` into `sel`
+            // and reads `carried_out` back out of it, and the attention
+            // dispatch takes the sparse kernel. Only `sel` is sized for real
+            // work — the indexer scratch (`k`/`k_norm`/`q`/`w`/`scores` and
+            // their host mirrors) is never touched, because nothing here
+            // computes a selection, so it collapses to the `alloc` floor.
+            (DsaMode::CarriedOnly(top_k), _) => Some(DsaGpu {
+                h_i: 0,
+                d_i: 0,
+                rope_dims: 0,
+                top_k,
+                inv_freq: alloc(0)?,
+                key_caches: (0..block_refs.len()).map(|_| None).collect(),
+                scheduled: vec![false; block_refs.len()],
+                k: alloc(0)?,
+                k_norm: alloc(0)?,
+                q: alloc(0)?,
+                w: alloc(0)?,
+                scores: alloc(0)?,
+                sel: stream
+                    .alloc_zeros::<i32>(MAX_BATCH_ROWS * max_seq)
+                    .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
+                scores_host: Vec::new(),
+                sel_host: Vec::new(),
+                topk_scratch: Vec::new(),
+                topk_out: Vec::new(),
+            }),
+            (DsaMode::Computes(top_k), Some(first)) => {
                 let (h_i, d_i) = (first.index_n_heads, first.index_head_dim);
 
                 validate_dsa_supported(
@@ -1291,7 +1437,6 @@ impl DeepSeekGpuInference {
                 .alloc_zeros::<i32>(MAX_BATCH_ROWS)
                 .map_err(|e| BackendError::AllocationFailed(format!("{e}")))?,
             dsa,
-            dsa_carried_only,
             mtp,
             mtp_fused: alloc(mtp_fused_len)?,
             mtp_hidden_in: alloc(mtp_hidden_len)?,
@@ -1341,11 +1486,10 @@ impl DeepSeekGpuInference {
             // indexer weights (see the `key_caches` field).
             Some(dsa) if dsa.key_caches[li].is_some() => DsaLayerRole::Computes,
             Some(dsa) if dsa.scheduled[li] => DsaLayerRole::ClearsCarried,
+            // Either a `Shared` layer of a range that computes elsewhere, or
+            // every layer of a [`DsaMode::CarriedOnly`] range. Both inherit
+            // the selection in force and attend sparsely over it.
             Some(_) => DsaLayerRole::ReusesCarried,
-            // This shard holds no indexer but the model selects sparsely
-            // upstream: pass the carried selection through untouched, which
-            // is what the CPU path does for an unscheduled layer.
-            None if self.dsa_carried_only => DsaLayerRole::ReusesCarried,
             // No DSA state at all (`--dsa off`, or a model with no indexers):
             // nothing is ever carried, so every layer is dense either way.
             // `ClearsCarried` is the honest answer — it is what the CPU path
@@ -2605,22 +2749,15 @@ impl DeepSeekGpuInference {
         carried_in: &[Option<Vec<u32>>],
     ) -> BackendResult<HiddenRows> {
         let hidden_size = self.cfg.hidden_size;
-        if hidden_size == 0 || !hidden.len().is_multiple_of(hidden_size) {
-            return Err(BackendError::OperationFailed(format!(
-                "process_hidden: {} values is not a whole number of {hidden_size}-wide rows",
-                hidden.len()
-            )));
-        }
-        let t = hidden.len() / hidden_size;
+        let t = hidden_batch_rows(
+            "process_hidden_rows",
+            hidden,
+            hidden_size,
+            Some(carried_in.len()),
+        )?;
         if t == 0 || t > MAX_BATCH_ROWS {
             return Err(BackendError::OperationFailed(format!(
-                "process_hidden: {t} rows is outside 1..={MAX_BATCH_ROWS}"
-            )));
-        }
-        if carried_in.len() != t {
-            return Err(BackendError::OperationFailed(format!(
-                "process_hidden: {} carried DSA selections for {t} hidden rows",
-                carried_in.len()
+                "process_hidden_rows: {t} rows is outside 1..={MAX_BATCH_ROWS}"
             )));
         }
         if start_pos + t > self.max_seq {
@@ -2661,7 +2798,7 @@ impl DeepSeekGpuInference {
                 let Some(sel) = sel.as_deref() else { continue };
                 if sel.len() > max_seq {
                     return Err(BackendError::OperationFailed(format!(
-                        "process_hidden: row {row}'s carried selection of {} positions \
+                        "process_hidden_rows: row {row}'s carried selection of {} positions \
                          exceeds max_seq {max_seq}",
                         sel.len()
                     )));
@@ -2709,9 +2846,15 @@ impl DeepSeekGpuInference {
     /// Single-selection form of [`Self::process_hidden_rows`]: `carried_in`
     /// describes one token, so it is only meaningful for a one-row call, and
     /// the returned selection is row 0's — `None` for a multi-row batch,
-    /// where "the" selection does not exist. Kept because a decode step, the
-    /// case the DSA hand-off actually crosses a stage boundary in, is exactly
-    /// this shape.
+    /// where "the" selection does not exist.
+    ///
+    /// `pub` for the layer-range parity tests (`tests/glm_dsa_gpu.rs`,
+    /// `gpu_layer_range_*`), which are its only consumers: they chain ranges
+    /// a single token at a time and compare against a whole-stack run, and
+    /// the one-selection-in/one-selection-out shape is what makes that
+    /// chaining readable. The shard does NOT come through here — it holds
+    /// per-sequence caches and sends whole `[T, hidden]` blocks, so it enters
+    /// at [`Self::process_hidden_in`].
     pub fn process_hidden(
         &mut self,
         hidden: &[f32],
@@ -2719,13 +2862,7 @@ impl DeepSeekGpuInference {
         carried_in: Option<&[u32]>,
     ) -> BackendResult<(Vec<f32>, Option<Vec<u32>>)> {
         let hidden_size = self.cfg.hidden_size;
-        if hidden_size == 0 || !hidden.len().is_multiple_of(hidden_size) {
-            return Err(BackendError::OperationFailed(format!(
-                "process_hidden: {} values is not a whole number of {hidden_size}-wide rows",
-                hidden.len()
-            )));
-        }
-        let t = hidden.len() / hidden_size;
+        let t = hidden_batch_rows("process_hidden", hidden, hidden_size, None)?;
         if carried_in.is_some() && t != 1 {
             return Err(BackendError::OperationFailed(format!(
                 "process_hidden: a carried DSA selection describes one token, but {t} rows \
@@ -2762,6 +2899,13 @@ impl DeepSeekGpuInference {
     /// chunk `c` runs at `start_pos + c * MAX_BATCH_ROWS` against the KV every
     /// earlier chunk already wrote, which is the same causal order a single
     /// batch of `T` rows would have had.
+    ///
+    /// A forward that does not complete POISONS `cache` (see
+    /// [`GpuSequenceCache::is_poisoned`]): chunk `c` is already in the KV
+    /// when chunk `c + 1` fails, so the cache no longer matches the position
+    /// it reports and no later forward on it can be trusted. This call
+    /// refuses a poisoned cache outright; the shard turns that into an
+    /// `aborted` and the sequence must restart at position 0.
     pub fn process_hidden_in(
         &mut self,
         cache: &mut GpuSequenceCache,
@@ -2769,6 +2913,12 @@ impl DeepSeekGpuInference {
         start_pos: usize,
         carried_in: &[Option<Vec<u32>>],
     ) -> BackendResult<HiddenRows> {
+        cache.ensure_usable()?;
+        // Poisoned up front rather than on the error path, so a PANIC inside
+        // the forward — which unwinds straight through to the restore guard
+        // below without running any of the code after this call — leaves the
+        // cache refusing as well. Only a completed forward clears it.
+        cache.poison();
         self.swap_sequence_cache(cache);
         // The restoring swap MUST run even if the forward panics. Without a
         // guard, a slice index or a cudarc assert inside
@@ -2797,7 +2947,7 @@ impl DeepSeekGpuInference {
             .process_hidden_chunked(hidden, start_pos, carried_in);
         if result.is_ok() {
             let hidden_size = guard.engine.cfg.hidden_size.max(1);
-            guard.cache.seq_len = start_pos + hidden.len() / hidden_size;
+            guard.cache.commit(start_pos + hidden.len() / hidden_size);
         }
         result
     }
@@ -2812,19 +2962,12 @@ impl DeepSeekGpuInference {
         carried_in: &[Option<Vec<u32>>],
     ) -> BackendResult<HiddenRows> {
         let hidden_size = self.cfg.hidden_size;
-        if hidden_size == 0 || !hidden.len().is_multiple_of(hidden_size) {
-            return Err(BackendError::OperationFailed(format!(
-                "process_hidden: {} values is not a whole number of {hidden_size}-wide rows",
-                hidden.len()
-            )));
-        }
-        let t = hidden.len() / hidden_size;
-        if carried_in.len() != t {
-            return Err(BackendError::OperationFailed(format!(
-                "process_hidden: {} carried DSA selections for {t} hidden rows",
-                carried_in.len()
-            )));
-        }
+        let t = hidden_batch_rows(
+            "process_hidden_chunked",
+            hidden,
+            hidden_size,
+            Some(carried_in.len()),
+        )?;
         if t <= MAX_BATCH_ROWS {
             return self.process_hidden_rows(hidden, start_pos, carried_in);
         }
@@ -2875,6 +3018,7 @@ impl DeepSeekGpuInference {
                     .map(|d| std::mem::take(&mut d.key_caches))
                     .unwrap_or_default(),
                 seq_len: 0,
+                poisoned: false,
             });
         }
         let alloc = |n: usize| -> BackendResult<CudaSlice<f32>> {
@@ -2905,6 +3049,7 @@ impl DeepSeekGpuInference {
                 })
                 .collect::<BackendResult<Vec<_>>>()?,
             seq_len: 0,
+            poisoned: false,
         })
     }
 
@@ -3609,5 +3754,163 @@ mod tests {
         }];
         validate_dsa_supported(Some(512), &layers)
             .expect("full-width rope (offset 0) must be accepted");
+    }
+
+    /// A range holding an indexer computes; the single-node case and any
+    /// shard whose slice contains a `Full` layer.
+    #[test]
+    fn a_range_with_an_indexer_computes_selections() {
+        assert_eq!(
+            dsa_engine_mode(Some(2048), true, true),
+            DsaMode::Computes(2048)
+        );
+    }
+
+    /// The regression this pairing exists for. A shard whose slice fell
+    /// entirely inside a run of `Shared` layers must still hold DSA state:
+    /// with none, `dsa_layer_role` reads "no `dsa`" as "nothing is carried",
+    /// `process_hidden_rows` never uploads `carried_in` and never builds
+    /// `carried_out`, and the upstream selection is dropped — this stage AND
+    /// every stage after it silently attend densely on a model the CPU path
+    /// runs sparsely.
+    #[test]
+    fn a_range_without_an_indexer_inherits_the_upstream_selection() {
+        assert_eq!(
+            dsa_engine_mode(Some(2048), true, false),
+            DsaMode::CarriedOnly(2048),
+            "a Shared-only shard range must carry DSA state, not fall back to dense"
+        );
+    }
+
+    /// `--dsa off` (and a zero top-k) is dense everywhere, indexers or not:
+    /// there is no selection to inherit.
+    #[test]
+    fn dsa_off_is_off_on_every_range() {
+        for range_has_indexer in [true, false] {
+            assert_eq!(dsa_engine_mode(None, true, range_has_indexer), DsaMode::Off);
+            assert_eq!(
+                dsa_engine_mode(Some(0), true, range_has_indexer),
+                DsaMode::Off
+            );
+        }
+    }
+
+    /// `--dsa-topk` on a model that carries no indexer config at all must not
+    /// be read as "somebody upstream is selecting". Nothing selects on such a
+    /// model, so `CarriedOnly` would allocate a selection buffer nothing ever
+    /// writes and mark every layer as inheriting a selection that cannot
+    /// exist.
+    #[test]
+    fn a_top_k_on_a_model_without_dsa_is_still_off() {
+        assert_eq!(dsa_engine_mode(Some(2048), false, false), DsaMode::Off);
+    }
+
+    /// Every hidden-state entry point rejects the same two shapes, and the
+    /// message must name the one the bad shape came in through — all four
+    /// used to say `process_hidden:` regardless.
+    #[test]
+    fn a_shape_error_names_the_entry_point_it_came_in_through() {
+        let err = hidden_batch_rows("process_hidden_chunked", &[0.0; 7], 4, None)
+            .expect_err("7 values is not a whole number of 4-wide rows");
+        let msg = format!("{err}");
+        assert!(msg.contains("process_hidden_chunked"), "{msg}");
+        assert!(msg.contains('7') && msg.contains('4'), "{msg}");
+
+        let err = hidden_batch_rows("process_hidden_rows", &[0.0; 8], 4, Some(3))
+            .expect_err("3 carried selections for 2 rows");
+        let msg = format!("{err}");
+        assert!(msg.contains("process_hidden_rows"), "{msg}");
+        assert!(msg.contains('3') && msg.contains('2'), "{msg}");
+    }
+
+    /// `hidden_size == 0` divides by zero if it reaches the row arithmetic.
+    #[test]
+    fn a_zero_width_model_is_rejected_before_dividing_by_it() {
+        hidden_batch_rows("process_hidden", &[0.0; 8], 0, None)
+            .expect_err("a zero hidden_size must be rejected, not divided by");
+    }
+
+    #[test]
+    fn the_row_count_and_carried_arity_agree_on_the_happy_path() {
+        assert_eq!(
+            hidden_batch_rows("process_hidden_rows", &[0.0; 12], 4, Some(3)).unwrap(),
+            3
+        );
+        // The single-selection entry point skips the arity check: its
+        // carried argument is one optional selection, not one per row.
+        assert_eq!(
+            hidden_batch_rows("process_hidden", &[0.0; 12], 4, None).unwrap(),
+            3
+        );
+    }
+
+    /// A cache with no device buffers: the poison state machine is pure host
+    /// bookkeeping, so it is exercisable without a CUDA context.
+    fn empty_cache() -> GpuSequenceCache {
+        GpuSequenceCache {
+            k_caches: Vec::new(),
+            v_caches: Vec::new(),
+            dsa_key_caches: Vec::new(),
+            seq_len: 0,
+            poisoned: false,
+        }
+    }
+
+    /// A forward that did not complete leaves chunks `0..c` in the KV while
+    /// `seq_len` still points before them. Retrying at the reported position
+    /// would rewrite the early positions and leave the later ones holding
+    /// the aborted attempt's keys — degraded output with no error. Every
+    /// later forward must be refused instead.
+    #[test]
+    fn a_cache_refuses_every_forward_after_an_incomplete_one() {
+        let mut cache = empty_cache();
+        cache.commit(16);
+        cache.ensure_usable().expect("a committed cache is usable");
+
+        cache.poison();
+        assert!(cache.is_poisoned());
+        let err = cache
+            .ensure_usable()
+            .expect_err("a poisoned cache must refuse the next forward");
+        let msg = format!("{err}");
+        assert!(msg.contains("poisoned"), "{msg}");
+        assert!(
+            msg.contains("16"),
+            "the message must say how far the KV was trusted: {msg}"
+        );
+        assert_eq!(
+            cache.seq_len(),
+            16,
+            "poisoning must not move the reported position — the whole problem \
+             is that the KV ran past it"
+        );
+
+        // Refusal is sticky: a second look does not clear it.
+        cache
+            .ensure_usable()
+            .expect_err("poisoning is not consumed by being observed");
+    }
+
+    /// The recovery path: only a completed forward clears the poison, which
+    /// is what a restart at position 0 gets by building a fresh cache — and
+    /// what `process_hidden_in` does on the way out of a successful call.
+    #[test]
+    fn a_completed_forward_clears_the_poison() {
+        let mut cache = empty_cache();
+        cache.poison();
+        cache.commit(32);
+        assert!(!cache.is_poisoned());
+        assert_eq!(cache.seq_len(), 32);
+        cache.ensure_usable().expect("a committed cache is usable");
+    }
+
+    /// A fresh cache has written nothing and is trusted; `take_sequence_cache`
+    /// must not hand back one that refuses its own first forward.
+    #[test]
+    fn a_fresh_cache_is_not_poisoned() {
+        let cache = empty_cache();
+        assert!(!cache.is_poisoned());
+        assert_eq!(cache.seq_len(), 0);
+        cache.ensure_usable().expect("a fresh cache is usable");
     }
 }

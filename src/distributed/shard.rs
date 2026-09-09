@@ -102,10 +102,26 @@ impl<C> SequenceTable<C> {
     }
 
     /// The cache for `seq_id` at `position`. Position 0 starts the sequence:
-    /// whatever the id held is dropped and a fresh cache is built -- built
-    /// BEFORE anything is evicted, so a build failure costs no other
-    /// sequence its state. Any other position must find the sequence, or
-    /// the request fails rather than continuing on an empty cache.
+    /// whatever the id held is dropped, a slot is freed if the table is
+    /// already at `max_sequences`, and only THEN is the new cache built.
+    /// `build` is handed the number of sequences resident at the moment it
+    /// runs, which is the only way a caller (or a test) can observe that
+    /// ordering.
+    ///
+    /// Evicting first is what lets a shard sized so that exactly
+    /// `max_sequences` device cache sets fit rotate at all -- see the
+    /// comment in the body. The cost of the new order is real and is
+    /// accepted deliberately: the LRU victim is already dropped by the time
+    /// `build` returns `Err`, so an out-of-memory admission loses TWO
+    /// sequences, the victim and the arrival. The alternative (build first,
+    /// evict only on failure, retry) keeps the victim but needs
+    /// `max_sequences + 1` cache sets to exist simultaneously on the happy
+    /// path, which is the deadlock this ordering exists to remove; and the
+    /// slot the failed admission freed is exactly what makes the client's
+    /// retry succeed, rather than failing forever.
+    ///
+    /// Any other position must find the sequence, or the request fails
+    /// rather than continuing on an empty cache.
     fn admit(
         &mut self,
         seq_id: u64,
@@ -113,7 +129,7 @@ impl<C> SequenceTable<C> {
         tick: u64,
         max_sequences: usize,
         shard: &str,
-        build: impl FnOnce() -> Result<C, Status>,
+        build: impl FnOnce(usize) -> Result<C, Status>,
     ) -> Result<&mut C, Status> {
         if position == 0 {
             // Evict BEFORE building. `build` is cheap for a host-side
@@ -153,7 +169,7 @@ impl<C> SequenceTable<C> {
                     );
                 }
             }
-            let cache = build()?;
+            let cache = build(self.map.len())?;
             self.map.insert(
                 seq_id,
                 Sequence {
@@ -652,7 +668,7 @@ fn forward_on(
     let mut row_tensors = split_rows(&hidden, hidden_size)?;
     match layers {
         ShardLayers::Dense { layers, sequences } => {
-            let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, || {
+            let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
                 dense_cache(kv_geometry)
             })?;
             // Per row, layer-major. `TransformerLayer::forward` on a
@@ -688,7 +704,7 @@ fn forward_on(
             kv_cache.seq_len = end;
         }
         ShardLayers::Mla { layers, sequences } => {
-            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, || {
+            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
                 Ok(crate::model::deepseek::mla_cache_for_layers(
                     layers,
                     range.start,
@@ -757,7 +773,7 @@ fn forward_on(
         // from what comes back rather than mutated in place.
         #[cfg(feature = "cuda")]
         ShardLayers::MlaGpu { gpu, sequences } => {
-            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, || {
+            let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
                 gpu.take_sequence_cache().map_err(|e| {
                     Status::resource_exhausted(format!(
                         "no device KV state for sequence {seq_id} on layers {}..{}: {e}",
@@ -765,6 +781,19 @@ fn forward_on(
                     ))
                 })
             })?;
+            // A forward that died partway wrote some of this sequence's KV
+            // and left `seq_len` pointing before it, so continuing would
+            // attend over a mix of two attempts' keys and answer plausibly
+            // but wrongly. `aborted` is the honest code: the sequence's
+            // state is gone and the coordinator must restart it at position
+            // 0 (or `Reset` it), which drops this cache for a fresh one.
+            if cache.is_poisoned() {
+                return Err(Status::aborted(format!(
+                    "sequence {seq_id}'s GPU KV state on layers {}..{} is inconsistent after a \
+                     failed forward; restart the sequence at position 0",
+                    range.start, range.end
+                )));
+            }
             let flat = hidden
                 .as_f32()
                 .map_err(|e| Status::invalid_argument(format!("hidden must be f32: {e}")))?;
@@ -1469,6 +1498,21 @@ mod sequence_table_tests {
     use super::*;
     use std::cell::Cell;
 
+    /// `admit`'s `build` callback, recording the resident-sequence count it
+    /// was handed. `admit` reports that count itself rather than the test
+    /// reaching into `table.map` while `admit` holds `&mut self` -- which
+    /// would need a raw-pointer alias that is undefined behaviour under
+    /// Stacked Borrows, and which Miri rejects.
+    fn recording_build<'a, T: Copy + 'a>(
+        seen: &'a Cell<usize>,
+        value: T,
+    ) -> impl FnOnce(usize) -> Result<T, Status> + 'a {
+        move |resident| {
+            seen.set(resident);
+            Ok(value)
+        }
+    }
+
     /// Admission must free a slot BEFORE allocating the new sequence's
     /// state. On the CUDA path `build` allocates a whole per-block K/V and
     /// DSA-key set on the device, so building first meant a shard needed
@@ -1483,7 +1527,7 @@ mod sequence_table_tests {
         // Fill to capacity.
         for id in 1..=max as u64 {
             table
-                .admit(id, 0, id, max, "t", || Ok(id))
+                .admit(id, 0, id, max, "t", |_| Ok(id))
                 .expect("admit within capacity");
         }
         assert_eq!(table.map.len(), max);
@@ -1491,16 +1535,8 @@ mod sequence_table_tests {
         // The third sequence: `build` must observe a table already reduced
         // to `max - 1`, i.e. the slot was freed first.
         let seen = Cell::new(usize::MAX);
-        let len_at_build = &seen;
-        let table_ptr: *const std::collections::HashMap<u64, Sequence<u64>> = &table.map;
         table
-            .admit(99, 0, 99, max, "t", || {
-                // SAFETY: the closure runs inside `admit`, which holds
-                // `&mut self`; this only reads the length for the assertion
-                // and does not alias mutably.
-                len_at_build.set(unsafe { (*table_ptr).len() });
-                Ok(99)
-            })
+            .admit(99, 0, 99, max, "t", recording_build(&seen, 99))
             .expect("admit past capacity must evict, not fail");
         assert_eq!(
             seen.get(),
@@ -1513,19 +1549,48 @@ mod sequence_table_tests {
     }
 
     /// A failed build must not leave the evicted slot occupied by a
-    /// half-admitted sequence.
+    /// half-admitted sequence -- and the table must be left admitting again,
+    /// not wedged.
+    ///
+    /// Run at capacity so the eviction branch is actually reached, which is
+    /// where the ordering change bites: the LRU victim is already dropped
+    /// when `build` fails, so an out-of-memory admission costs two
+    /// sequences. That is documented on `admit` and asserted here rather
+    /// than left to be discovered in production -- and the freed slot is
+    /// what makes the retry below succeed.
     #[test]
     fn a_failed_build_admits_nothing() {
         let mut table: SequenceTable<u64> = SequenceTable::new();
-        table.admit(1, 0, 1, 2, "t", || Ok(1)).unwrap();
+        let max = 2;
+        for id in 1..=max as u64 {
+            table.admit(id, 0, id, max, "t", |_| Ok(id)).unwrap();
+        }
+        assert_eq!(table.map.len(), max);
+
         let err = table
-            .admit(2, 0, 2, 2, "t", || {
+            .admit(3, 0, 3, max, "t", |_| {
                 Err(Status::resource_exhausted("no device memory"))
             })
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
-        assert!(!table.map.contains_key(&2));
-        assert!(table.map.contains_key(&1), "the survivor must remain");
+        assert!(!table.map.contains_key(&3), "nothing may be half-admitted");
+        assert!(
+            !table.map.contains_key(&1),
+            "the LRU victim is dropped before the build runs; a failed build \
+             therefore costs it too"
+        );
+        assert!(table.map.contains_key(&2), "a newer sequence is untouched");
+        assert_eq!(table.evicted, 1);
+        assert_eq!(table.map.len(), max - 1, "the freed slot stays free");
+
+        // The point of freeing first: the retry fits without evicting again.
+        let seen = Cell::new(usize::MAX);
+        table
+            .admit(3, 0, 4, max, "t", recording_build(&seen, 3))
+            .expect("the slot the failed build freed must admit the retry");
+        assert_eq!(seen.get(), max - 1, "the retry evicts nobody");
+        assert_eq!(table.evicted, 1, "the retry is not a second eviction");
+        assert!(table.map.contains_key(&3));
     }
 
     /// Restarting a live sequence at position 0 must reuse its slot rather
@@ -1534,19 +1599,12 @@ mod sequence_table_tests {
     fn restarting_a_sequence_frees_its_old_state_first() {
         let mut table: SequenceTable<u64> = SequenceTable::new();
         let max = 2;
-        table.admit(7, 0, 1, max, "t", || Ok(7)).unwrap();
-        table.admit(8, 0, 2, max, "t", || Ok(8)).unwrap();
+        table.admit(7, 0, 1, max, "t", |_| Ok(7)).unwrap();
+        table.admit(8, 0, 2, max, "t", |_| Ok(8)).unwrap();
 
         let seen = Cell::new(usize::MAX);
-        let len_at_build = &seen;
-        let table_ptr: *const std::collections::HashMap<u64, Sequence<u64>> = &table.map;
         table
-            .admit(7, 0, 3, max, "t", || {
-                // SAFETY: as above — a read-only length probe from inside
-                // `admit`.
-                len_at_build.set(unsafe { (*table_ptr).len() });
-                Ok(70)
-            })
+            .admit(7, 0, 3, max, "t", recording_build(&seen, 70))
             .unwrap();
         assert_eq!(
             seen.get(),
