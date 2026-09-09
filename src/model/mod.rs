@@ -28,6 +28,7 @@ mod loader;
 pub mod lora;
 pub mod mamba;
 pub mod mamba2;
+pub(crate) mod mhc;
 pub mod mla;
 pub mod moe;
 pub mod paged;
@@ -43,8 +44,8 @@ pub use cache::{
 };
 pub use config::{
     ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, DsaConfig,
-    IndexerType, MlaConfig, ModelConfig, RopeConfig, RopeScalingType, RopeType, ScoringFunc,
-    TopkMethod,
+    IndexerType, KdaConfig, MhcConfig, MlaConfig, ModelConfig, RopeConfig, RopeScalingType,
+    RopeType, ScoringFunc, TokenMixer, TopkMethod,
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use deepseek::{DSA_SELECTION_REUSE_COUNT, MTP_INDEXER_INVOCATION_COUNT};

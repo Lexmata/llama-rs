@@ -523,6 +523,29 @@ fn validate_gpu_streaming(
     Ok(())
 }
 
+/// Refuse an architecture whose configuration llama-rs can read but whose
+/// forward path is not implemented yet.
+///
+/// `Architecture::uses_mla()` is true for GLM-5.3-Flash because its
+/// full-attention layers really are MLA — but only 11 of its 45 layers are
+/// full attention, and the other 34 carry KDA linear-attention tensors and
+/// nothing the DeepSeek builder knows how to load. Without this the
+/// `uses_mla()` arm below would hand the whole stack to
+/// `build_deepseek_model`, which would fail deep inside a tensor lookup
+/// with a missing-weight error naming a layer, rather than saying plainly
+/// that the architecture is not supported.
+///
+/// The reason text lives on [`Architecture`] because the shard server has
+/// to make the same refusal in its own process.
+fn reject_unimplemented_forward_path(arch: Architecture) -> Result<(), EngineError> {
+    if let Some(reason) = arch.unimplemented_forward_path_reason() {
+        return Err(EngineError::Model(
+            crate::model::ModelError::UnsupportedArchitecture(reason),
+        ));
+    }
+    Ok(())
+}
+
 /// Reject `--gpu --streaming` on a non-MLA architecture. GPU streaming's
 /// hybrid tier is only wired for the DeepSeek/MLA route
 /// (`DeepSeekGpuInference`). A non-MLA MoE model (Mixtral, Qwen2-MoE, generic
@@ -832,6 +855,17 @@ impl Engine {
         };
         tracing::info!("Vocabulary size: {}", tokenizer.vocab_size);
 
+        // Before the distributed fork, not after: `load_distributed` never
+        // reaches the `ModelLoader` guard below, and each shard would
+        // instead discover the unsupported architecture as a missing tensor
+        // deep inside its own process, reported back across gRPC as an
+        // internal error naming a layer. The shard checks again on its own
+        // (a shard can be driven by any coordinator), but the coordinator
+        // holds the file here and can say plainly what is wrong.
+        if let Some(arch_str) = gguf.data.get_string("general.architecture") {
+            reject_unimplemented_forward_path(Architecture::from_gguf_str(arch_str))?;
+        }
+
         if let Some(cluster_path) = config.distributed_cluster.clone() {
             return Self::load_distributed(config, gguf, tokenizer, &cluster_path);
         }
@@ -875,6 +909,9 @@ impl Engine {
         );
 
         let arch = loader.architecture();
+        // Before any dispatch: an architecture we can configure but cannot
+        // run must be refused here, not discovered as a missing tensor.
+        reject_unimplemented_forward_path(arch)?;
 
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if arch.is_encoder_only() {
             tracing::info!("Detected encoder-only architecture: {:?}", arch);
@@ -1062,6 +1099,7 @@ impl Engine {
         // wrapper), so the per-arm dispatch below does not duplicate that check.
         // GLM currently delegates to `build_deepseek_model`; its dedicated arm
         // is the seam where the DSA forward path diverges (milestone 6b).
+        reject_unimplemented_forward_path(architecture)?;
         let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) =
             if architecture == Architecture::GlmMoeDsa {
                 let ds_model = crate::model::glm::build_glm_model(&loader)?;
@@ -2920,5 +2958,47 @@ mod phase5_guard_tests {
         assert!(validate_dsa_top_k(true, Some(2048)).is_ok());
         // Unset: the model's own `index_topk` metadata wins.
         assert!(validate_dsa_top_k(true, None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod unimplemented_forward_path_tests {
+    use super::reject_unimplemented_forward_path;
+    use crate::model::Architecture;
+
+    /// `Architecture::uses_mla()` is true for Glm5Next because its
+    /// full-attention layers really are MLA. Without an explicit refusal
+    /// the `uses_mla()` arm in both model-build paths would hand the whole
+    /// 45-layer stack to `build_deepseek_model`, which would fail deep in a
+    /// tensor lookup for one of the 34 KDA layers that carry no MLA weights
+    /// at all — if it failed at all.
+    #[test]
+    fn a_hybrid_linear_attention_architecture_is_refused_by_name() {
+        let err = reject_unimplemented_forward_path(Architecture::Glm5Next)
+            .expect_err("Glm5Next has no forward path yet and must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("glm5_next"),
+            "the refusal must name the architecture: {msg}"
+        );
+        assert!(
+            msg.contains("linear-attention"),
+            "the refusal must say why: {msg}"
+        );
+    }
+
+    #[test]
+    fn architectures_with_a_forward_path_are_not_refused() {
+        for arch in [
+            Architecture::GlmMoeDsa,
+            Architecture::DeepSeekV3,
+            Architecture::KimiK2,
+            Architecture::Llama,
+        ] {
+            assert!(
+                reject_unimplemented_forward_path(arch).is_ok(),
+                "{arch:?} has a forward path and must load"
+            );
+        }
     }
 }

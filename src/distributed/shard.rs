@@ -31,6 +31,20 @@ use super::tensor_transfer::{
     selections_from_proto, selections_to_proto, tensor_from_proto, tensor_to_proto,
 };
 
+/// Refuse an architecture whose configuration the shard's loader can read
+/// but whose forward path is not implemented.
+///
+/// The coordinator makes the same refusal, but a shard is a separate
+/// process driven over gRPC by whatever connects to it, so it cannot
+/// assume the check already happened. `invalid_argument`, not `internal`:
+/// the fault is in what the caller asked for, not in this shard.
+fn reject_unimplemented_forward_path(arch: crate::model::Architecture) -> Result<(), Status> {
+    match arch.unimplemented_forward_path_reason() {
+        Some(reason) => Err(Status::invalid_argument(reason)),
+        None => Ok(()),
+    }
+}
+
 /// Split a `[hidden]` or `[T, hidden]` f32 tensor into T row tensors. The
 /// caller has already checked that `hidden_size` divides the data.
 fn split_rows(hidden: &Tensor, hidden_size: usize) -> Result<Vec<Tensor>, Status> {
@@ -1205,6 +1219,15 @@ impl ShardService for ShardServer {
             let mut full_config = loader.config().clone();
             full_config.max_seq_len = expected.max_seq_len;
 
+            // A shard is a separate process: the coordinator's refusal
+            // never ran here, and any coordinator (or a hand-driven gRPC
+            // client) can reach this call. Without this the `uses_mla()`
+            // arm below would hand a Glm5Next stack to the DeepSeek layer
+            // builder, which fails deep in a tensor lookup for one of the
+            // KDA layers and surfaces as an opaque internal error on the
+            // far side of the wire.
+            reject_unimplemented_forward_path(loader.architecture())?;
+
             if loader.architecture().uses_mla() {
                 let layers = crate::model::deepseek::load_deepseek_layers_in(
                     &loader,
@@ -1613,5 +1636,47 @@ mod sequence_table_tests {
         );
         assert_eq!(table.map.len(), 2);
         assert_eq!(table.evicted, 0, "reusing your own slot is not an eviction");
+    }
+}
+
+#[cfg(test)]
+mod unimplemented_forward_path_tests {
+    use super::reject_unimplemented_forward_path;
+    use crate::model::Architecture;
+
+    /// The coordinator refuses Glm5Next before it ever configures a shard,
+    /// but a shard is a separate process reached over gRPC: it must refuse
+    /// on its own account, or the `uses_mla()` dispatch in `load_local`
+    /// hands the stack to the DeepSeek layer builder and the failure comes
+    /// back as an opaque missing-tensor error from the far side of the wire.
+    #[test]
+    fn a_hybrid_linear_attention_architecture_is_refused_by_name() {
+        let status = reject_unimplemented_forward_path(Architecture::Glm5Next)
+            .expect_err("Glm5Next has no forward path yet and must be refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let msg = status.message();
+        assert!(
+            msg.contains("glm5_next"),
+            "the refusal must name the architecture: {msg}"
+        );
+        assert!(
+            msg.contains("linear-attention"),
+            "the refusal must say why: {msg}"
+        );
+    }
+
+    #[test]
+    fn architectures_with_a_forward_path_are_not_refused() {
+        for arch in [
+            Architecture::GlmMoeDsa,
+            Architecture::DeepSeekV3,
+            Architecture::KimiK2,
+            Architecture::Llama,
+        ] {
+            assert!(
+                reject_unimplemented_forward_path(arch).is_ok(),
+                "{arch:?} has a forward path and must load"
+            );
+        }
     }
 }
