@@ -180,23 +180,56 @@ impl PipelineExecutor {
     /// `sequence_id` is 0. A forward at position 0 does this implicitly for
     /// its own id; this frees a sequence that will not continue, so it does
     /// not occupy a `max_sequences` slot until it ages out.
+    /// Every shard is asked, even after one fails: a `?` on the first error
+    /// left the remaining shards holding a `max_sequences` slot they would
+    /// only reclaim by LRU eviction -- and since this now runs on every
+    /// served request (`SequenceGuard::drop`), one broken shard would leak a
+    /// slot per request on all the others. The failures are aggregated into
+    /// one error naming each shard instead.
+    ///
+    /// Each call is also bounded client-side, exactly as `forward` is. The
+    /// `grpc-timeout` header alone is the server's deadline; a shard that is
+    /// wedged before it reads the request never applies it, and the caller
+    /// would wait forever -- on a blocking thread, because the release
+    /// bridges in through `block_in_place`.
+    ///
+    /// The shards are asked CONCURRENTLY, and that is a correctness property
+    /// of the bound rather than a throughput nicety. Awaiting them in a loop
+    /// costs `shards * row_timeout` when the cluster is wedged -- minutes on
+    /// an eight-shard cluster -- and it is spent inside `SequenceGuard::drop`
+    /// on a blocking thread, so every served request would stall there while
+    /// holding its queue slot. Concurrently the whole release is bounded by
+    /// one `row_timeout` no matter how many shards are down. `join_all`
+    /// preserves order, so the aggregated message still names shards in
+    /// pipeline order.
     pub async fn release_sequence(&self, sequence_id: u64) -> DistributedResult<()> {
-        for shard in &self.shards {
+        let releases = self.shards.iter().map(|shard| {
             let mut request = tonic::Request::new(ResetRequest { sequence_id });
             request.set_timeout(self.row_timeout);
-            shard
-                .client
-                .clone()
-                .reset_kv_cache(request)
-                .await
-                .map_err(|e| {
-                    DistributedError::Shard(format!(
-                        "failed to release sequence {sequence_id} on shard '{}': {}",
-                        shard.name, e
-                    ))
-                })?;
+            let mut client = shard.client.clone();
+            let row_timeout = self.row_timeout;
+            async move {
+                match tokio::time::timeout(row_timeout, client.reset_kv_cache(request)).await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => Some(format!("'{}': {e}", shard.name)),
+                    Err(_) => Some(format!("'{}': timed out after {row_timeout:?}", shard.name)),
+                }
+            }
+        });
+        let failures: Vec<String> = futures::future::join_all(releases)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        if failures.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        Err(DistributedError::Shard(format!(
+            "failed to release sequence {sequence_id} on {} of {} shard(s): {}",
+            failures.len(),
+            self.shards.len(),
+            failures.join("; ")
+        )))
     }
 }
 

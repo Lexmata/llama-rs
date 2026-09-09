@@ -31,7 +31,12 @@ use super::types::*;
 // Application State
 // =============================================================================
 
-/// Shared application state
+/// Shared application state.
+///
+/// `#[non_exhaustive]`: only [`build_app_state`](super::api::build_app_state)
+/// constructs one, and it grows a field whenever the server grows a knob.
+/// Out-of-crate callers get it from there, never by struct literal.
+#[non_exhaustive]
 pub struct AppState {
     /// Model behind RwLock for hot-swapping
     pub model: RwLock<Arc<dyn Model>>,
@@ -41,6 +46,19 @@ pub struct AppState {
     pub model_path: RwLock<String>,
     pub chat_template: RwLock<ChatTemplate>,
     pub backend: RwLock<Arc<dyn Backend>>,
+    /// Whether this node's own tensor work runs on a GPU. Needed here (not
+    /// just at startup) because a hot-swap rebuilds the model and must make
+    /// the same choice the first load did.
+    pub use_gpu: bool,
+    /// The cluster TOML this server was started with, when its model runs
+    /// across gRPC shards. `None` for a locally loaded model.
+    ///
+    /// A distributed model is not something this process can rebuild on the
+    /// fly: the shards each hold a range of a checkpoint they loaded from
+    /// their own disk, and swapping it means re-running `LoadLocal`
+    /// everywhere with a new topology. So hot-reload is refused rather than
+    /// half-done -- see [`reload_model_from_path`].
+    pub distributed_cluster: Option<String>,
     /// Semaphore for concurrency control (replaces inference_lock)
     pub inference_semaphore: Arc<Semaphore>,
     /// Request queue
@@ -55,7 +73,85 @@ pub struct AppState {
     pub add_bos: RwLock<bool>,
 }
 
-/// FIFO request queue with configurable depth
+/// An [`InferenceContext`] that releases its sequence when it goes away.
+///
+/// A local model keeps a sequence's whole state inside the context, so
+/// dropping it frees everything. A distributed model does not: the shards
+/// hold one KV cache per `sequence_id`, capped at the cluster's
+/// `max_sequences`, and they only learn a sequence is over when the
+/// coordinator says so. Without this guard every served request would leak a
+/// slot until the shards' LRU evicted it -- and with `max_sequences` requests
+/// in flight, eviction lands on sequences that are still generating.
+///
+/// A guard rather than a call at the end of each handler because the paths
+/// that must release are exactly the ones that do not reach the end: a client
+/// that hangs up mid-stream drops the worker's channel and returns early, and
+/// a failed forward breaks out of the loop. `Drop` covers all of them,
+/// including a panic.
+struct SequenceGuard {
+    model: Arc<dyn Model>,
+    ctx: crate::model::InferenceContext,
+}
+
+impl SequenceGuard {
+    fn new(model: Arc<dyn Model>, backend: Arc<dyn Backend>) -> Self {
+        let ctx = model.create_context(backend);
+        Self { model, ctx }
+    }
+}
+
+impl std::ops::Deref for SequenceGuard {
+    type Target = crate::model::InferenceContext;
+    fn deref(&self) -> &Self::Target {
+        &self.ctx
+    }
+}
+
+impl std::ops::DerefMut for SequenceGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ctx
+    }
+}
+
+impl Drop for SequenceGuard {
+    fn drop(&mut self) {
+        // Advisory: the sequence is finished either way, and the shards'
+        // LRU reclaims a slot we failed to hand back. Never panic in drop.
+        //
+        // A distributed release asks every shard and aggregates, so `e`
+        // names each shard that refused or timed out -- which is the
+        // operational signal here, since a shard that keeps failing is
+        // leaking a `max_sequences` slot per request.
+        if let Err(e) = self.model.release_sequence(&self.ctx) {
+            tracing::warn!(
+                sequence_id = self.ctx.sequence_id,
+                "releasing the sequence failed: {e}"
+            );
+        }
+    }
+}
+
+/// Every queue slot is taken, so a new request cannot be admitted.
+///
+/// Carries the depth it was refused against, and the `Display` impl states
+/// it -- the 429 body is `e.to_string()`, so a client is told what the limit
+/// actually is rather than just "busy".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("request queue is full ({max_queue_depth} waiting)")]
+pub struct QueueFull {
+    /// The configured `max_queue_depth` this request was refused against.
+    pub max_queue_depth: usize,
+}
+
+/// FIFO request queue with configurable depth.
+///
+/// The two counters are `AtomicUsize`, not `Mutex<usize>`. `Drop` cannot
+/// await, so the guards used to decrement through `try_lock` and simply skip
+/// the decrement when another task held the lock -- a lost decrement that
+/// never came back, ratcheting `queue_depth` upward until every request got
+/// a 429 for the life of the process. Contention on these counters became
+/// reachable the moment `max_concurrent` stopped being hardcoded to 1.
+/// `fetch_sub` cannot fail and needs no lock.
 pub struct RequestQueue {
     pub max_queue_depth: usize,
     pub max_concurrent: usize,
@@ -77,14 +173,21 @@ impl RequestQueue {
         }
     }
 
-    /// Reserve a queue slot, or `Err` when the queue is already full.
-    /// Compare-and-swap rather than a lock: `Drop` releases the slot and
-    /// cannot await, so the two sides have to agree without one.
-    pub fn try_enqueue(&self) -> Result<(), ()> {
+    /// Reserve one queue slot, or report the queue full.
+    ///
+    /// A CAS loop rather than `fetch_add`-then-check: incrementing first and
+    /// backing out lets a burst of rejected requests push the observed depth
+    /// past `max_queue_depth`, which `/v1/queue/status` would then report.
+    /// Compare-and-swap rather than a lock for the same reason the counters
+    /// are atomics: `Drop` releases the slot and cannot await, so the two
+    /// sides have to agree without one.
+    fn reserve_slot(&self) -> Result<(), QueueFull> {
         let mut depth = self.queue_depth.load(Ordering::Acquire);
         loop {
             if depth >= self.max_queue_depth {
-                return Err(());
+                return Err(QueueFull {
+                    max_queue_depth: self.max_queue_depth,
+                });
             }
             match self.queue_depth.compare_exchange_weak(
                 depth,
@@ -98,7 +201,9 @@ impl RequestQueue {
         }
     }
 
-    fn release_queued(&self) {
+    /// Give back a queue slot. Saturating, so a double release can never
+    /// wrap the counter to `usize::MAX` and wedge the server.
+    fn release_slot(&self) {
         let _ = self
             .queue_depth
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
@@ -112,6 +217,24 @@ impl RequestQueue {
         let _ = self
             .active
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
+    }
+
+    /// Try to enqueue a request, returning the guard that owns the slot.
+    ///
+    /// The guard is returned rather than the reservation being tracked by
+    /// hand: the caller then cannot await anything without the slot already
+    /// having an owner, which is what stops a cancelled request leaking it.
+    ///
+    /// The error is a named type rather than `()` because `RequestQueue` is
+    /// re-exported from the crate root: a `Result<_, ()>` on a public API
+    /// tells a caller nothing about why it failed, and `clippy` refuses it
+    /// on externally reachable items.
+    pub fn try_enqueue(&self) -> Result<QueueGuard<'_>, QueueFull> {
+        self.reserve_slot()?;
+        Ok(QueueGuard {
+            queue: self,
+            promoted: false,
+        })
     }
 
     pub fn active_count(&self) -> usize {
@@ -137,7 +260,7 @@ impl QueueGuard<'_> {
 
 impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
-        self.queue.release_queued();
+        self.queue.release_slot();
         if self.promoted {
             self.queue.release_active();
         }
@@ -161,17 +284,10 @@ fn now_secs() -> u64 {
 async fn acquire_inference_slot(
     state: &AppState,
 ) -> Result<(tokio::sync::OwnedSemaphorePermit, QueueGuard<'_>), Response> {
-    state.request_queue.try_enqueue().map_err(|_| {
-        let error = ErrorResponse::new(
-            "Server overloaded: request queue is full",
-            "rate_limit_exceeded",
-        );
+    let mut guard = state.request_queue.try_enqueue().map_err(|e| {
+        let error = ErrorResponse::new(format!("Server overloaded: {e}"), "rate_limit_exceeded");
         (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
     })?;
-    let mut guard = QueueGuard {
-        queue: &state.request_queue,
-        promoted: false,
-    };
 
     // Wait for a semaphore permit (FIFO by tokio Semaphore fairness)
     let permit = state
@@ -195,12 +311,29 @@ async fn acquire_inference_slot(
 /// `QueueGuard`'s post-`promote` accounting.
 pub struct OwnedQueueGuard {
     state: Arc<AppState>,
+    /// Whether the request reached the active set. A guard that is dropped
+    /// while still parked on the semaphore -- an SSE client that disconnects
+    /// before its turn, which drops the whole handler future -- never
+    /// incremented `active`, so its `Drop` must not decrement it.
+    promoted: bool,
+}
+
+impl OwnedQueueGuard {
+    fn promote(&mut self) {
+        self.state
+            .request_queue
+            .active
+            .fetch_add(1, Ordering::AcqRel);
+        self.promoted = true;
+    }
 }
 
 impl Drop for OwnedQueueGuard {
     fn drop(&mut self) {
-        self.state.request_queue.release_queued();
-        self.state.request_queue.release_active();
+        self.state.request_queue.release_slot();
+        if self.promoted {
+            self.state.request_queue.release_active();
+        }
     }
 }
 
@@ -217,28 +350,37 @@ impl Drop for OwnedQueueGuard {
 pub(super) async fn acquire_inference_slot_owned(
     state: Arc<AppState>,
 ) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), Response> {
-    // Enqueue (bounded by max_queue_depth).
-    if state.request_queue.try_enqueue().is_err() {
-        let error = ErrorResponse::new(
-            "Server overloaded: request queue is full",
-            "rate_limit_exceeded",
-        );
+    // Enqueue (bounded by max_queue_depth). The guard is constructed from the
+    // reservation IMMEDIATELY, before the `.await` below: axum drops the
+    // handler future when a client disconnects, and a reservation that is not
+    // owned by a guard at that moment is leaked for the lifetime of the
+    // process. Enough of those and `max_queue_depth` is exhausted by clients
+    // that are no longer connected, so the server 429s everything until it is
+    // restarted. This is why the borrowed sibling returns its `QueueGuard`
+    // before awaiting, and the two paths must stay symmetric.
+    if let Err(e) = state.request_queue.reserve_slot() {
+        let error = ErrorResponse::new(format!("Server overloaded: {e}"), "rate_limit_exceeded");
         return Err((StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response());
     }
+    let mut guard = OwnedQueueGuard {
+        state: Arc::clone(&state),
+        promoted: false,
+    };
 
     // Wait for a semaphore permit (FIFO by tokio Semaphore fairness).
+    // Dropping `guard` on either exit gives the queue slot back; releasing it
+    // by hand here would double-release and steal another request's slot.
     let permit = match state.inference_semaphore.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
-            // Undo the queue-depth increment we just made.
-            state.request_queue.release_queued();
             let error = ErrorResponse::new("Server shutting down", "server_error");
             return Err((StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response());
         }
     };
 
-    state.request_queue.promote_to_active();
-    Ok((permit, OwnedQueueGuard { state }))
+    guard.promote();
+
+    Ok((permit, guard))
 }
 
 // =============================================================================
@@ -337,7 +479,8 @@ pub async fn embeddings(
         };
         total_prompt_tokens += tokens.len();
 
-        let mut ctx = model.create_context(backend.clone());
+        // One sequence per text, released as soon as its embedding is out.
+        let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
         match extractor.embed_text(model.as_ref(), &tokenizer, &mut ctx, text) {
             Ok(embedding) => {
                 results.push(EmbeddingData {
@@ -617,11 +760,39 @@ pub async fn completions(
 // Model Hot-Swap
 // =============================================================================
 
+/// The one wording for "this server serves a distributed model, so it cannot
+/// reload one".
+///
+/// Both the `/v1/models/load` 409 and `reload_model_from_path`'s `Err` say
+/// this, and two copies of a paragraph drift. It deliberately does NOT name
+/// the cluster TOML: `/v1/models/load` is unauthenticated, and a filesystem
+/// path discloses the deployment layout to anyone who can reach the port.
+/// The path is logged server-side at the two call sites instead.
+fn distributed_reload_refusal() -> &'static str {
+    "this server runs its model across a shard cluster; hot-reload is not supported for a \
+     distributed model. Restart llama-rs-server (and the shards) with the checkpoint and \
+     cluster TOML you want."
+}
+
 pub async fn load_model(
     State(state): State<Arc<AppState>>,
     Json(request): Json<LoadModelRequest>,
 ) -> Response {
     tracing::info!("Hot-swap: loading model from {}", request.model_path);
+
+    // A distributed server cannot swap its model (see
+    // `reload_model_from_path`). Answer 409 rather than 500: nothing failed,
+    // the request is impossible for this server's configuration.
+    if let Some(cluster) = &state.distributed_cluster {
+        // The cluster TOML's path is deployment layout and this endpoint is
+        // unauthenticated, so it goes in the log, not the response body.
+        tracing::warn!(
+            cluster = %cluster,
+            "hot-reload refused: this server serves a distributed model"
+        );
+        let error = ErrorResponse::new(distributed_reload_refusal(), "invalid_request_error");
+        return (StatusCode::CONFLICT, Json(error)).into_response();
+    }
 
     match reload_model_from_path(&state, &request.model_path).await {
         Ok((name, ctx_size)) => Json(LoadModelResponse {
@@ -638,6 +809,15 @@ pub async fn load_model(
 }
 
 /// Reload model, swapping all state atomically.
+///
+/// Refused outright on a distributed server. The model there is not this
+/// process's to rebuild: its layers live on shards that loaded them from
+/// their own copies of a checkpoint, sized by a cluster TOML read at
+/// startup, and every in-flight request holds a sequence on all of them.
+/// Swapping the local half while the shards keep serving the old weights
+/// would answer with silent garbage, so this says so instead -- an operator
+/// reconfigures a cluster by restarting the server (and the shards) against
+/// a new TOML.
 pub async fn reload_model_from_path(
     state: &AppState,
     model_path: &str,
@@ -645,6 +825,14 @@ pub async fn reload_model_from_path(
     use crate::engine::ChatTemplate;
     use crate::gguf::GgufFile;
     use crate::model::ModelLoader;
+
+    if let Some(cluster) = &state.distributed_cluster {
+        tracing::warn!(
+            cluster = %cluster,
+            "model reload refused: this server serves a distributed model"
+        );
+        return Err(distributed_reload_refusal().into());
+    }
 
     let gguf = GgufFile::open(model_path)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
@@ -654,7 +842,8 @@ pub async fn reload_model_from_path(
     let model_config = loader.config().clone();
     let model = loader.build_model()?;
 
-    let (gpu_model, backend) = super::api::select_model_and_backend(model, &model_config);
+    let (gpu_model, backend) =
+        super::api::select_model_and_backend(model, &model_config, state.use_gpu);
 
     let name = std::path::Path::new(model_path)
         .file_stem()
@@ -854,7 +1043,7 @@ async fn generate_response(
     let chat_template = state.chat_template.read().await;
     let eog_ids = state.eog_ids.read().await;
 
-    let mut ctx = model.create_context(backend.clone());
+    let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
     let mut sampler = Sampler::new(sampler_config, config.vocab_size);
 
     // Optional grammar sampler for structured JSON output
@@ -1159,7 +1348,11 @@ async fn stream_chat_completion(
     let (tx, rx) = mpsc::channel::<StreamMsg>(32);
 
     tokio::task::spawn_blocking(move || {
-        let mut ctx = model.create_context(backend);
+        // The guard releases the shards' sequence on EVERY exit from this
+        // worker: a finished answer, a stop sequence, a failed forward, or a
+        // client that hung up (which makes `emit` return false and the worker
+        // return early).
+        let mut ctx = SequenceGuard::new(model.clone(), backend);
         let mut sampler = Sampler::new(sampler_config, vocab_size);
 
         // Optional JSON grammar for tool calling (mirrors `generate_response`).
@@ -2009,6 +2202,285 @@ pub(in crate::server) mod tests {
     use tower::ServiceExt; // for `oneshot`
 
     // -------------------------------------------------------------------------
+    // Admission control
+    // -------------------------------------------------------------------------
+
+    /// `RequestQueue` is the server's only backpressure. Its counters are
+    /// plain atomics with no lock to serialize them, so the properties that
+    /// matter are arithmetic ones: the depth never exceeds the configured
+    /// bound, a rejected request leaves it untouched, and every path that
+    /// takes a slot gives it back. Nothing here needs a model or a socket.
+    mod request_queue {
+        use super::*;
+
+        #[tokio::test]
+        async fn a_full_queue_rejects_without_inflating_the_depth() {
+            let q = RequestQueue::new(2, 1);
+            let a = q.try_enqueue().expect("first slot");
+            let b = q.try_enqueue().expect("second slot");
+            assert_eq!(q.queued_count(), 2);
+
+            // The rejection must not increment. `reserve_slot` uses a CAS loop
+            // rather than fetch-add-then-back-out precisely so a burst of
+            // rejected requests cannot push the depth `/v1/queue/status`
+            // reports past the configured maximum.
+            for _ in 0..16 {
+                let Err(err) = q.try_enqueue() else {
+                    panic!("the queue is full; admission must refuse");
+                };
+                assert_eq!(err.max_queue_depth, 2);
+                assert_eq!(q.queued_count(), 2, "a rejection took a slot");
+            }
+
+            drop(a);
+            assert_eq!(q.queued_count(), 1);
+            drop(b);
+            assert_eq!(q.queued_count(), 0);
+        }
+
+        /// A guard dropped before `promote` never joined the active set, so it
+        /// must not decrement `active`. `release_active` saturates at zero, so
+        /// an unguarded decrement would not be visible here -- it would be
+        /// visible as another request's completion going missing.
+        #[tokio::test]
+        async fn an_unpromoted_guard_releases_the_slot_but_not_an_active_count() {
+            let q = RequestQueue::new(4, 4);
+            let mut promoted = q.try_enqueue().expect("slot");
+            promoted.promote();
+            let unpromoted = q.try_enqueue().expect("slot");
+            assert_eq!(q.active_count(), 1);
+            assert_eq!(q.queued_count(), 2);
+
+            drop(unpromoted);
+            assert_eq!(q.active_count(), 1, "an unpromoted drop hit active");
+            assert_eq!(q.queued_count(), 1);
+
+            drop(promoted);
+            assert_eq!(q.active_count(), 0);
+            assert_eq!(q.queued_count(), 0);
+        }
+
+        /// The counters are only correct if concurrent admission is. Without
+        /// the CAS loop the observed depth transiently exceeds the bound.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_admission_never_exceeds_the_bound() {
+            let q = Arc::new(RequestQueue::new(4, 4));
+            let mut tasks = Vec::new();
+            for _ in 0..64 {
+                let q = Arc::clone(&q);
+                tasks.push(tokio::spawn(async move {
+                    if let Ok(guard) = q.try_enqueue() {
+                        assert!(
+                            q.queued_count() <= 4,
+                            "admission let the depth past max_queue_depth"
+                        );
+                        drop(guard);
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.expect("no task panicked");
+            }
+            assert_eq!(q.queued_count(), 0);
+            assert_eq!(q.active_count(), 0);
+        }
+
+        /// The streaming path's owned guard must take ownership of the
+        /// reservation BEFORE it parks on the semaphore. Axum drops the
+        /// handler future when a client disconnects, so a reservation held by
+        /// nothing at that instant is leaked for the life of the process --
+        /// and `max_queue_depth` disconnects later the server 429s every
+        /// request until it is restarted.
+        ///
+        /// This drops the acquire future while it is parked, which is exactly
+        /// what that disconnect does.
+        #[tokio::test]
+        async fn a_cancelled_streaming_acquire_gives_its_queue_slot_back() {
+            // `build_state` gives a one-permit semaphore, which is what makes
+            // the acquire below park.
+            let (state, _dir) = super::build_state(2, None);
+
+            // Hold the only permit so the next acquire has to park.
+            let held = Arc::clone(&state.inference_semaphore)
+                .acquire_owned()
+                .await
+                .expect("the semaphore is open");
+
+            {
+                let mut parked = Box::pin(acquire_inference_slot_owned(Arc::clone(&state)));
+                // Poll once so it reserves the slot and parks on the semaphore.
+                let poll = futures::poll!(parked.as_mut());
+                assert!(poll.is_pending(), "the permit is held, so this must park");
+                assert_eq!(state.request_queue.queued_count(), 1);
+                // Dropping here is the client disconnect.
+            }
+
+            assert_eq!(
+                state.request_queue.queued_count(),
+                0,
+                "a cancelled acquire leaked its queue slot"
+            );
+            assert_eq!(state.request_queue.active_count(), 0);
+            drop(held);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Sequence lifecycle
+    // -------------------------------------------------------------------------
+
+    /// A distributed model's shards hold one KV cache per sequence id and only
+    /// free it when the coordinator releases it, so every path out of a
+    /// handler has to release -- including the ones that never reach the end.
+    /// These pin that `SequenceGuard` does it on drop, on early return and on
+    /// unwind, because those are the paths a served request actually takes
+    /// when a client hangs up or a forward fails.
+    mod sequence_guard {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::{Architecture, InferenceContext, Model, ModelConfig, ModelResult};
+        use crate::tensor::Tensor;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::SequenceGuard;
+
+        /// Counts `release_sequence` calls. Nothing else about the model
+        /// matters here.
+        struct CountingModel {
+            config: ModelConfig,
+            released: Arc<AtomicUsize>,
+        }
+
+        impl Model for CountingModel {
+            fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+                Ok(Tensor::from_f32(&[0.0f32; 4], vec![4]).unwrap())
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn architecture(&self) -> Architecture {
+                Architecture::Llama
+            }
+            fn release_sequence(&self, _ctx: &InferenceContext) -> ModelResult<()> {
+                self.released.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        /// Releasing is advisory -- the shards' LRU reclaims the slot anyway --
+        /// so a failure must not escape `Drop`.
+        struct FailingModel {
+            config: ModelConfig,
+            released: Arc<AtomicUsize>,
+        }
+
+        impl Model for FailingModel {
+            fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+                Ok(Tensor::from_f32(&[0.0f32; 4], vec![4]).unwrap())
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn architecture(&self) -> Architecture {
+                Architecture::Llama
+            }
+            fn release_sequence(&self, _ctx: &InferenceContext) -> ModelResult<()> {
+                self.released.fetch_add(1, Ordering::SeqCst);
+                Err(crate::model::ModelError::ConfigError(
+                    "shard is gone".into(),
+                ))
+            }
+        }
+
+        fn tiny_config() -> ModelConfig {
+            ModelConfig {
+                vocab_size: 4,
+                hidden_size: 4,
+                num_layers: 1,
+                num_heads: 1,
+                num_kv_heads: 1,
+                head_dim: 4,
+                max_seq_len: 16,
+                ..Default::default()
+            }
+        }
+
+        fn counting() -> (Arc<dyn Model>, Arc<AtomicUsize>) {
+            let released = Arc::new(AtomicUsize::new(0));
+            let model = Arc::new(CountingModel {
+                config: tiny_config(),
+                released: Arc::clone(&released),
+            });
+            (model as Arc<dyn Model>, released)
+        }
+
+        #[test]
+        fn releases_once_when_the_guard_goes_out_of_scope() {
+            let (model, released) = counting();
+            let backend = Arc::new(CpuBackend::new());
+            {
+                let guard = SequenceGuard::new(Arc::clone(&model), backend);
+                // Reachable through Deref, i.e. handlers use it as a context.
+                let _ = guard.sequence_id;
+                assert_eq!(released.load(Ordering::SeqCst), 0, "not until drop");
+            }
+            assert_eq!(released.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn releases_on_an_early_return() {
+            let (model, released) = counting();
+            let backend = Arc::new(CpuBackend::new());
+            fn hang_up(_guard: SequenceGuard) -> Option<()> {
+                // The shape of a client disconnect: return before the end.
+                None?;
+                unreachable!("the early return is the point of this test")
+            }
+            assert!(hang_up(SequenceGuard::new(model, backend)).is_none());
+            assert_eq!(released.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn releases_while_unwinding_from_a_panic() {
+            let (model, released) = counting();
+            let backend = Arc::new(CpuBackend::new());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = SequenceGuard::new(model, backend);
+                panic!("forward blew up");
+            }));
+            assert!(result.is_err());
+            assert_eq!(released.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_failing_release_does_not_panic_in_drop() {
+            let released = Arc::new(AtomicUsize::new(0));
+            let model: Arc<dyn Model> = Arc::new(FailingModel {
+                config: tiny_config(),
+                released: Arc::clone(&released),
+            });
+            let backend = Arc::new(CpuBackend::new());
+            drop(SequenceGuard::new(model, backend));
+            assert_eq!(released.load(Ordering::SeqCst), 1, "it did try");
+        }
+
+        #[test]
+        fn each_guard_gets_its_own_sequence() {
+            let (model, released) = counting();
+            let backend = Arc::new(CpuBackend::new());
+            let a = SequenceGuard::new(Arc::clone(&model), Arc::clone(&backend) as _);
+            let b = SequenceGuard::new(Arc::clone(&model), backend);
+            assert_ne!(
+                a.sequence_id, b.sequence_id,
+                "concurrent requests must not share a shard KV slot"
+            );
+            drop(a);
+            drop(b);
+            assert_eq!(released.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Pure helper tests (no model, no async runtime required)
     // -------------------------------------------------------------------------
 
@@ -2301,6 +2773,8 @@ pub(in crate::server) mod tests {
             model_path: RwLock::new(path.to_string_lossy().to_string()),
             chat_template: RwLock::new(chat_template),
             backend: RwLock::new(Arc::new(crate::backend::cpu::CpuBackend::new())),
+            use_gpu: false,
+            distributed_cluster: None,
             inference_semaphore: Arc::new(Semaphore::new(1)),
             request_queue: RequestQueue::new(8, 1),
             renderer: RwLock::new(chat_setup.renderer),
@@ -2503,5 +2977,176 @@ pub(in crate::server) mod tests {
             !body["choices"][0]["text"].as_str().unwrap().contains("b"),
             "generated text must be truncated before the stop sequence:\n{body}"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // The real router, assembled the way `run_server` assembles it
+    // -------------------------------------------------------------------------
+
+    /// `build_app_state` + `build_router` are `pub` so an embedder can serve
+    /// the same API without binding a port, and their docs say so. These
+    /// drive exactly that pair -- not a hand-rolled router over a hand-built
+    /// `AppState` like the tests above -- so the claim is checked rather
+    /// than asserted, and the assembly (clamps, semaphore sizing, route
+    /// table) is covered end to end against a real, tiny GGUF.
+    mod in_process_router {
+        use super::write_tiny_dense_gguf;
+        use crate::server::api::{ServerConfig, build_app_state, build_router};
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        /// A server config pointing at a freshly written tiny GGUF. The
+        /// `TempDir` comes back so the caller keeps the mmap's backing file
+        /// alive.
+        fn config_for_tiny_model(
+            eos_id: u32,
+            dominant: Option<(usize, f32)>,
+            max_concurrent: usize,
+        ) -> (ServerConfig, tempfile::TempDir) {
+            let (dir, path) = write_tiny_dense_gguf(eos_id, dominant);
+            // In-crate, so functional-update syntax past `#[non_exhaustive]`
+            // is available here; the binary has to assign field by field.
+            let config = ServerConfig {
+                model_path: path.to_string_lossy().to_string(),
+                max_concurrent,
+                max_queue_depth: 8,
+                ..Default::default()
+            };
+            (config, dir)
+        }
+
+        fn router_for(config: &ServerConfig) -> Router {
+            build_router(build_app_state(config).unwrap())
+        }
+
+        fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+
+        async fn body_string(resp: axum::response::Response) -> String {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&bytes).to_string()
+        }
+
+        /// A non-streaming chat completion through the real route table.
+        /// `eos_id = 999` is out of the 12-token vocab and token 3 is the
+        /// dominant argmax, so the budget is the only terminator and the
+        /// text is deterministic.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn serves_a_chat_completion_through_the_real_router() {
+            let (config, _dir) = config_for_tiny_model(999, Some((3, 4.0)), 1);
+            let app = router_for(&config);
+
+            let resp = app
+                .oneshot(post_json(
+                    "/v1/chat/completions",
+                    serde_json::json!({
+                        "messages": [{ "role": "user", "content": "A" }],
+                        "stream": false,
+                        "max_tokens": 3
+                    }),
+                ))
+                .await
+                .unwrap();
+
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body["object"], "chat.completion");
+            assert_eq!(body["choices"][0]["message"]["role"], "assistant");
+            assert_eq!(body["choices"][0]["message"]["content"], "bbb");
+            assert_eq!(body["choices"][0]["finish_reason"], "length");
+            // The model name is the GGUF's file stem, as `build_app_state`
+            // derives it.
+            assert_eq!(body["model"], "tiny_dense");
+        }
+
+        /// The streaming path, which is where a request's `SequenceGuard`
+        /// lives: the worker holds it for the whole generation and drops it
+        /// when the stream ends. A stream that terminates with `[DONE]`
+        /// proves the guard was released rather than deadlocking behind the
+        /// single-permit semaphore -- the next request in the same process
+        /// then goes through.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn streams_then_frees_the_slot_for_the_next_request() {
+            let (config, _dir) = config_for_tiny_model(999, Some((3, 4.0)), 1);
+            let state = build_app_state(&config).unwrap();
+            // One permit: a leaked slot would hang the second request.
+            assert_eq!(state.inference_semaphore.available_permits(), 1);
+
+            for attempt in 0..2 {
+                let app = build_router(Arc::clone(&state));
+                let resp = app
+                    .oneshot(post_json(
+                        "/v1/chat/completions",
+                        serde_json::json!({
+                            "messages": [{ "role": "user", "content": "A" }],
+                            "stream": true,
+                            "max_tokens": 2
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "attempt {attempt}");
+                let body = body_string(resp).await;
+                assert!(body.contains("[DONE]"), "attempt {attempt}:\n{body}");
+            }
+        }
+
+        /// A locally loaded model shares one KV cache, so `build_app_state`
+        /// clamps concurrency to 1 however much the caller asked for, and
+        /// the semaphore and the queue both have to agree with the clamp --
+        /// a semaphore of 4 over a one-cache model is the silent-garbage
+        /// case the clamp exists to prevent.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_local_model_is_clamped_to_one_concurrent_request() {
+            let (config, _dir) = config_for_tiny_model(2, None, 4);
+            let state = build_app_state(&config).unwrap();
+            assert_eq!(state.inference_semaphore.available_permits(), 1);
+            assert_eq!(state.request_queue.max_concurrent, 1);
+            assert_eq!(state.request_queue.max_queue_depth, 8);
+            assert!(state.distributed_cluster.is_none());
+        }
+
+        /// `/health` and `/v1/models` are part of the same table, and an
+        /// embedder that calls `build_router` gets them too.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_router_carries_health_and_model_listing() {
+            let (config, _dir) = config_for_tiny_model(2, None, 1);
+            let state = build_app_state(&config).unwrap();
+
+            let resp = build_router(Arc::clone(&state))
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            let resp = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/models")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body["data"][0]["id"], "tiny_dense");
+        }
     }
 }

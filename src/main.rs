@@ -1,23 +1,15 @@
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use llama_rs::Model;
+use llama_rs::cli_args::DistributedArgs;
 use llama_rs::config::{Config, resolve_model_path};
 use llama_rs::engine::{ChatEngine, Engine, EngineConfig};
 use llama_rs::gguf::{GgufFile, MetadataValue};
 #[cfg(feature = "huggingface")]
 use llama_rs::huggingface::{HfClient, RepoType, format_bytes};
 use llama_rs::model::ModelLoader;
-
-/// `--dsa on|off` toggle. A `ValueEnum` (rather than a free-form `String`)
-/// so the parser rejects unrecognized values — a mistyped `--dsa of` errors
-/// instead of silently enabling DSA.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, ValueEnum)]
-enum DsaToggle {
-    On,
-    Off,
-}
 
 #[derive(Parser)]
 #[command(name = "llama-rs")]
@@ -113,32 +105,10 @@ enum Commands {
         #[arg(long)]
         seed: Option<u64>,
 
-        /// Use GPU acceleration (CUDA)
-        #[arg(long)]
-        gpu: bool,
-
-        /// Max context length for KV cache (reduces VRAM usage)
-        #[arg(long)]
-        ctx_len: Option<usize>,
-
         /// MTP speculative decoding (DeepSeek V3 models with an MTP head;
         /// greedy sampling only)
         #[arg(long)]
         mtp: bool,
-
-        /// Enable/disable DSA (DeepSeek Sparse Attention) sparse selection
-        /// for GLM-5.2 models. Default: on. Has no effect on non-GLM models.
-        /// Unrecognized values are rejected by the parser (not silently
-        /// treated as "on").
-        #[arg(long, default_value_t = DsaToggle::On, value_enum)]
-        dsa: DsaToggle,
-
-        /// Override DSA's top-k selection size (default: from the model's
-        /// own metadata). Must be at least 1 — `0` is rejected, since it
-        /// would select no positions at all; use `--dsa off` to disable DSA.
-        /// Ignored when `--dsa off`.
-        #[arg(long, value_name = "N")]
-        dsa_topk: Option<usize>,
 
         /// Use Hailo AI accelerator for inference
         #[arg(long)]
@@ -152,70 +122,20 @@ enum Commands {
         #[arg(long)]
         tokenizer: Option<String>,
 
-        /// Run pipeline-parallel across the shards in this cluster TOML.
-        /// MODEL is the checkpoint on this node; with `local_load = true`
-        /// in the TOML, every shard reads its own copy at the same path.
-        #[arg(long, value_name = "CLUSTER_TOML")]
-        distributed: Option<String>,
-
         /// KV cache type: f32 (default), turboquant2 (2-bit MSE), turboquant3 (3-bit MSE),
         /// turboquant2-qjl (2-bit with QJL correction), turboquant3-qjl (3-bit with QJL)
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
 
-        /// Stream MoE expert weights from disk instead of loading them into RAM
-        /// (for models larger than RAM). Opt-in; see docs.
-        #[arg(long, default_value_t = false)]
-        streaming: bool,
-
-        /// RAM budget for the streaming expert cache: "50%", "24G", "512M", or bytes.
-        /// Default: 50% of available RAM.
-        #[arg(long, value_name = "SIZE")]
-        streaming_budget: Option<String>,
-
-        /// Loader threads for streaming fetches.
-        #[arg(long, default_value_t = 8)]
-        streaming_io_threads: usize,
-
-        /// Streaming cache mode: "lru" (default) or "off" (zero-copy debug mode).
-        #[arg(long, default_value = "lru")]
-        streaming_cache: String,
-
-        /// Requantize cached expert weights to shrink resident cache footprint.
-        /// Only "q8_0" is supported; requires --streaming-cache lru (default: off).
-        #[arg(long, value_name = "MODE")]
-        streaming_requant: Option<String>,
-
-        /// Path to the expert-usage learning cache, or "off" to disable
-        /// persistence. Default: `<model>.llrs-usage` next to the model.
-        #[arg(long, value_name = "PATH|off")]
-        streaming_usage_file: Option<String>,
-
-        /// RAM budget for pinning "hot" experts predicted from the usage
-        /// file: "50%", "24G", "512M", or bytes. Default: streaming budget
-        /// minus working-set headroom when a usage file exists.
-        #[arg(long, value_name = "SIZE")]
-        streaming_pin_budget: Option<String>,
-
-        /// Re-pin this many experts per generation step based on updated
-        /// usage stats (default: 0, off).
-        #[arg(long, default_value_t = 0)]
-        streaming_repin: usize,
-
-        /// Prefetch mode: off | deferred (background-fetch the routed union
-        /// during multi-token prefill; no effect on decode) | lookahead (also
-        /// speculatively fetch the next layer's predicted experts,
-        /// experimental).
-        #[arg(long, default_value = "off")]
-        streaming_prefetch: String,
-
-        /// VRAM budget for the CUDA hybrid expert cache: "18G", "512M", or
-        /// bytes. Only used with --gpu + --streaming on a DeepSeek model.
-        /// Default: a fixed 12 GiB cap (device-aware free-VRAM sizing is not
-        /// yet implemented). On GPUs with <24 GB VRAM the default can
-        /// over-commit — pass an explicit value on smaller cards.
-        #[arg(long, value_name = "SIZE")]
-        streaming_vram_budget: Option<String>,
+        /// `--distributed`, `--gpu`, `--ctx-len`, `--dsa[-topk]` and the
+        /// streaming knobs, declared once in the library so
+        /// `llama-rs-server` takes exactly the same flags.
+        #[command(flatten)]
+        // Boxed: this bundles ~450 bytes of streaming and cluster options,
+        // and every other `Commands` variant would otherwise carry that
+        // weight too (clippy::large_enum_variant). `clap` flattens through
+        // a `Box` and field access derefs, so nothing else changes.
+        dist: Box<DistributedArgs>,
     },
 
     /// Interactive chat mode (local model or remote server)
@@ -806,26 +726,12 @@ fn main() {
             top_p,
             repeat_penalty,
             seed,
-            gpu,
-            ctx_len,
             mtp,
-            dsa,
-            dsa_topk,
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
-            distributed,
             kv_cache_type,
-            streaming,
-            streaming_budget,
-            streaming_io_threads,
-            streaming_cache,
-            streaming_requant,
-            streaming_usage_file,
-            streaming_pin_budget,
-            streaming_repin,
-            streaming_prefetch,
-            streaming_vram_budget,
+            dist,
         } => {
             let mut config = cfg.to_engine_config(Some(&model));
             config.kv_cache_type = llama_rs::config::parse_kv_cache_type(&kv_cache_type);
@@ -835,69 +741,15 @@ fn main() {
             config.top_p = top_p.unwrap_or(config.top_p);
             config.repeat_penalty = repeat_penalty.unwrap_or(config.repeat_penalty);
             config.seed = seed.or(config.seed);
-            config.use_gpu = gpu || config.use_gpu;
             config.tokenizer_path = tokenizer;
-            // The default streaming budget is half of THIS node's RAM, which
-            // says nothing about the shards. With a cluster the operator must
-            // name the per-shard budget.
-            if distributed.is_some() && streaming && streaming_budget.is_none() {
-                eprintln!(
-                    "Error: --streaming with --distributed requires --streaming-budget; the \
-                     default is derived from this node's RAM, not the shards'"
-                );
-                std::process::exit(1);
-            }
-            config.distributed_cluster = distributed;
-            config.max_context_len = ctx_len.or(config.max_context_len);
             config.use_mtp = mtp || config.use_mtp;
-            config.dsa_enabled = matches!(dsa, DsaToggle::On);
-            config.dsa_top_k = dsa_topk.or(config.dsa_top_k);
             let model_path = resolve_model_path(&model, &cfg);
-            match llama_rs::model::streaming::streaming_config_from_flags(
-                streaming,
-                streaming_budget.as_deref(),
-                streaming_io_threads,
-                &streaming_cache,
-                streaming_requant.as_deref(),
-                streaming_usage_file.as_deref(),
-                streaming_pin_budget.as_deref(),
-                streaming_repin,
-                &streaming_prefetch,
-                streaming_vram_budget.as_deref(),
-                llama_rs::model::streaming::available_ram_bytes(),
-            ) {
-                Ok(mut streaming_cfg) => {
-                    // The config builder doesn't know the model path, so the
-                    // default usage-file location (derived from it) is
-                    // filled in here — but only when the flag wasn't
-                    // explicitly "off".
-                    if streaming_cfg.enabled
-                        && streaming_cfg.usage_file.is_none()
-                        && streaming_usage_file.as_deref() != Some("off")
-                    {
-                        let model_path_buf = std::path::Path::new(&model_path);
-                        streaming_cfg.usage_file = Some(if model_path_buf.is_dir() {
-                            model_path_buf.join("llrs-usage")
-                        } else {
-                            let stem = model_path_buf
-                                .file_stem()
-                                .map(std::ffi::OsStr::to_os_string)
-                                .unwrap_or_else(|| model_path_buf.as_os_str().to_os_string());
-                            let mut file_name = stem;
-                            file_name.push(".llrs-usage");
-                            model_path_buf
-                                .parent()
-                                .filter(|p| !p.as_os_str().is_empty())
-                                .map(|p| p.join(&file_name))
-                                .unwrap_or_else(|| std::path::PathBuf::from(&file_name))
-                        });
-                    }
-                    config.streaming = Some(streaming_cfg);
-                }
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
-                }
+            // `--distributed`, `--gpu`, `--ctx-len`, `--dsa[-topk]` and the
+            // streaming knobs are folded in by the shared group so this and
+            // `llama-rs-server` cannot disagree about what they mean.
+            if let Err(e) = dist.apply(&mut config, &model_path, dist.distributed.as_deref()) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
             }
             #[cfg(feature = "hailo")]
             {
