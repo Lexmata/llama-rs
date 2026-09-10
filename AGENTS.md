@@ -109,6 +109,7 @@ Models verified to work correctly:
 | Qwen3Moe | NeoX | MoE with top-k expert routing |
 | Qwen3Next | NeoX | Hybrid attention + DeltaNet recurrent layers, MoE |
 | Mixtral | Normal | MoE with top-2 expert routing |
+| DeepSeek-V4-Flash | Normal | Hyper-connections + hybrid compressed attention (dense/CSA/HCA), sqrtsoftplus + hash MoE, MXFP4 experts. GGUF, CPU |
 | TinyLlama | Normal | GQA with 4 KV heads |
 | Mistral | Normal | Requires instruction format `[INST]...[/INST]` |
 | DeepSeek-Coder | Normal | Uses `scale_linear=4.0` for RoPE |

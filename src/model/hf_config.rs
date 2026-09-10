@@ -795,9 +795,9 @@ impl HfConfig {
             Some("deepseek_v2") => Architecture::DeepSeekV2,
             // DeepSeek V3 / R1 (MLA + sigmoid noaux_tc MoE + shared-expert gate)
             Some("deepseek_v3") | Some("deepseekv3") => Architecture::DeepSeekV3,
-            // DeepSeek V4-Flash (hybrid compressed attention + indexer, mHC
-            // residuals, sqrtsoftplus MoE, MXFP4 experts). Config parses; the
-            // forward path is refused in `Architecture`.
+            // DeepSeek V4-Flash (hybrid compressed attention + indexer, HC
+            // residuals, sqrtsoftplus MoE, MXFP4 experts). GGUF path only;
+            // the SafeTensors side carries no V4 fields yet.
             Some("deepseek_v4") | Some("deepseekv4") => Architecture::DeepSeekV4,
             // Moonshot Kimi K2 family — text backbone is DeepSeekV3, but detect
             // separately so we can branch on tokenizer / EOS / vision wrapper.
@@ -3199,6 +3199,82 @@ mod tests {
             .unwrap();
         assert_eq!(quant.quant_method.as_deref(), Some("compressed-tensors"));
         assert_eq!(quant.fmt, None);
+    }
+
+    /// Minimal MLA-branch (DeepSeek V3) fixture exercising the
+    /// `scoring_func`/`topk_method` string parsing in `to_model_config`:
+    /// the MoE block only runs when `n_routed_experts > 0`.
+    fn deepseek_v3_moe_json(extra: &str) -> String {
+        format!(
+            r#"{{
+                "model_type": "deepseek_v3",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 2
+                {extra}
+            }}"#
+        )
+    }
+
+    /// `"sqrtsoftplus"` maps to `ScoringFunc::SqrtSoftplus` (DeepSeek V4
+    /// scorer), not a silent V2 fallback.
+    #[test]
+    fn hf_scoring_sqrtsoftplus_maps() {
+        let hf = HfConfig::from_json(&deepseek_v3_moe_json(
+            r#", "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc""#,
+        ))
+        .unwrap();
+        let c = hf.to_model_config().unwrap();
+        assert_eq!(c.deepseek_moe.scoring_func, ScoringFunc::SqrtSoftplus);
+        assert_eq!(c.deepseek_moe.topk_method, TopkMethod::NoauxTc);
+    }
+
+    /// Explicit `"softmax"`/`"greedy"` map to the same defaults the absent
+    /// keys produce.
+    #[test]
+    fn hf_explicit_softmax_greedy_map_to_defaults() {
+        let hf = HfConfig::from_json(&deepseek_v3_moe_json(
+            r#", "scoring_func": "softmax", "topk_method": "greedy""#,
+        ))
+        .unwrap();
+        let c = hf.to_model_config().unwrap();
+        assert_eq!(c.deepseek_moe.scoring_func, ScoringFunc::Softmax);
+        assert_eq!(c.deepseek_moe.topk_method, TopkMethod::Greedy);
+
+        let hf = HfConfig::from_json(&deepseek_v3_moe_json("")).unwrap();
+        let c = hf.to_model_config().unwrap();
+        assert_eq!(c.deepseek_moe.scoring_func, ScoringFunc::Softmax);
+        assert_eq!(c.deepseek_moe.topk_method, TopkMethod::Greedy);
+    }
+
+    /// A present-but-unknown `scoring_func` (e.g. the `"sqrt_softplus"`
+    /// typo) hard-errors rather than silently routing as V2 softmax.
+    #[test]
+    fn hf_unknown_scoring_func_errors() {
+        let hf = HfConfig::from_json(&deepseek_v3_moe_json(
+            r#", "scoring_func": "sqrt_softplus""#,
+        ))
+        .unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("unknown scoring_func"),
+            "error must name the offending key, got: {err}"
+        );
+    }
+
+    /// A present-but-unknown `topk_method` hard-errors rather than silently
+    /// selecting plain greedy top-k.
+    #[test]
+    fn hf_unknown_topk_method_errors() {
+        let hf = HfConfig::from_json(&deepseek_v3_moe_json(r#", "topk_method": "beam_search""#))
+            .unwrap();
+        let err = hf.to_model_config().unwrap_err();
+        assert!(
+            err.to_string().contains("unknown topk_method"),
+            "error must name the offending key, got: {err}"
+        );
     }
 }
 

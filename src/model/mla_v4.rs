@@ -100,19 +100,47 @@ pub struct MlaV4Config {
     pub compress_rope: MlaV4RopeParams,
 }
 
-/// Ring cache of full-resolution compressed-KV vectors, `[window, head_dim]`.
+/// Ring cache of full-resolution compressed-KV vectors, `[window, head_dim]`,
+/// plus the compressed region and compressor/indexer decode state for
+/// CSA/HCA layers (empty on dense layers).
+///
+/// `non_exhaustive`: construction goes through `new` (which validates the
+/// geometry); fields stay `pub` for cross-module reads.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct MlaV4Cache {
     /// Ring buffer, slot `position % window_size`.
     pub ring: Tensor,
     /// Number of tokens written so far (drives the valid window).
     pub len: usize,
+    /// Compressed region, `[comp_slots, head_dim]`: pooled vectors in slot
+    /// order (slot `g` holds tokens `[g * ratio, (g + 1) * ratio)`).
+    /// Zero-slot on dense layers.
+    pub comp: Tensor,
+    /// Pooled vectors written so far (`(position + 1) / ratio`).
+    pub comp_len: usize,
+    /// Main compressor decode state, created on first use.
+    pub comp_state: Option<Dsv4CompressorState>,
+    /// Indexer's own compressed region, `[comp_slots, index_head_dim]`
+    /// (the indexer's private compressor pools 128-dim vectors for
+    /// scoring; only the main region feeds attention).
+    pub idx_cache: Tensor,
+    /// Indexer compressor decode state, created on first use.
+    pub idx_state: Option<Dsv4CompressorState>,
 }
 
 impl MlaV4Cache {
     /// `window_size` and `head_dim` must be nonzero; a zero window would
-    /// divide by zero on every decode (`position % win`).
-    pub fn new(window_size: usize, head_dim: usize) -> ModelResult<Self> {
+    /// divide by zero on every decode (`position % win`). `comp_slots`
+    /// sizes the compressed region (`max_seq_len / ratio + 1` from the
+    /// builder; 0 on dense layers). `idx_head_dim` is the indexer head dim
+    /// (128) on CSA layers, 0 elsewhere.
+    pub fn new(
+        window_size: usize,
+        head_dim: usize,
+        comp_slots: usize,
+        idx_head_dim: usize,
+    ) -> ModelResult<Self> {
         if window_size == 0 || head_dim == 0 {
             return Err(ModelError::ConfigError(format!(
                 "MlaV4Cache needs nonzero window_size and head_dim, got {window_size} x {head_dim}"
@@ -121,16 +149,28 @@ impl MlaV4Cache {
         Ok(Self {
             ring: Tensor::zeros(vec![window_size, head_dim], DType::F32),
             len: 0,
+            comp: Tensor::zeros(vec![comp_slots, head_dim], DType::F32),
+            comp_len: 0,
+            comp_state: None,
+            idx_cache: Tensor::zeros(vec![comp_slots, idx_head_dim], DType::F32),
+            idx_state: None,
         })
     }
 
-    /// Forget all cached positions (start a new sequence).
+    /// Forget all cached positions (start a new sequence). Compressor
+    /// states are dropped (not just rewound): their `-inf` score seeding
+    /// is part of construction, and re-seeding is cheaper than trusting a
+    /// manual reset to reproduce it.
     pub fn reset(&mut self) {
         self.len = 0;
+        self.comp_len = 0;
+        self.comp_state = None;
+        self.idx_state = None;
     }
 }
 
-/// One V4 MLA attention layer (dense path).
+/// One V4 MLA attention layer (dense sliding-window path plus the
+/// CSA/HCA compressed path when the layer's schedule entry is nonzero).
 #[derive(Debug)]
 pub struct MlaV4Layer {
     /// Architecture configuration.
@@ -148,9 +188,18 @@ pub struct MlaV4Layer {
     pub output_b: Linear,
     /// Per-head attention sinks (`attn_sinks[64]`).
     pub sinks: Vec<f32>,
+    /// Gated-pooling compressor (`attn_compressor_*`). `Some` exactly on
+    /// CSA/HCA layers (`compress_ratio != 0`).
+    pub compressor: Option<Dsv4Compressor>,
+    /// Sparse indexer (`indexer.*`). `Some` exactly on CSA layers
+    /// (`compress_ratio == 4`).
+    pub indexer: Option<Dsv4Indexer>,
 
-    /// Plain-RoPE inverse frequencies for the rope dims (dense layers run
-    /// with YaRN disabled at `rope_theta`).
+    /// Inverse rope frequencies for the rope dims: the dense table
+    /// (`rope_theta`, YaRN disabled) on dense layers, the compress table
+    /// (`compress_rope_theta` + YaRN) on CSA/HCA layers. The reference
+    /// ropes window positions with the compress table whenever the layer
+    /// compresses, so the table follows the schedule, not the position.
     pub rope_inv_freq: Vec<f32>,
     /// Attention scale: `head_dim^-0.5` with NO YaRN mscale correction
     /// (the reference uses the bare `head_dim ** -0.5`).
@@ -158,8 +207,9 @@ pub struct MlaV4Layer {
 }
 
 impl MlaV4Layer {
-    /// Build from already-loaded weights. Rope tables derive from
-    /// `mla.dense_rope` (plain RoPE at the dense theta).
+    /// Build from already-loaded weights.
+    // Rationale for the allow: single call-site constructor bundle; cap:
+    // no 12th param without folding into a params struct.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         mla: MlaV4Config,
@@ -171,6 +221,8 @@ impl MlaV4Layer {
         output_a: Tensor,
         output_b: Linear,
         sinks: Vec<f32>,
+        compressor: Option<Dsv4Compressor>,
+        indexer: Option<Dsv4Indexer>,
     ) -> ModelResult<Self> {
         // Validate geometry BEFORE any division or modulo: every field
         // here ultimately derives from GGUF metadata, so a zero or
@@ -215,11 +267,21 @@ impl MlaV4Layer {
         }
         let heads_per_group = mla.num_heads / mla.o_groups;
         // output_a is [group_in, groups * o_lora_rank] with
-        // group_in = heads_per_group * head_dim.
-        let (group_in, group_out) = (
-            heads_per_group * mla.head_dim,
-            mla.o_groups * mla.o_lora_rank,
-        );
+        // group_in = heads_per_group * head_dim. Every alloc-size
+        // product here is checked: hostile geometry must fail loudly
+        // (ConfigError) BEFORE the shape compare or any per-decode
+        // `vec![0.0; n]` alloc, never wrap or panic mid-decode.
+        let group_in = heads_per_group.checked_mul(mla.head_dim).ok_or_else(|| {
+            ModelError::ConfigError("attn_output_a group width overflows usize".into())
+        })?;
+        let group_out = mla.o_groups.checked_mul(mla.o_lora_rank).ok_or_else(|| {
+            ModelError::ConfigError("attn_output_a group output overflows usize".into())
+        })?;
+        if mla.num_heads.checked_mul(mla.head_dim).is_none() {
+            return Err(ModelError::ConfigError(
+                "num_heads * head_dim overflows usize".into(),
+            ));
+        }
         if output_a.shape() != [group_in, group_out] {
             return Err(ModelError::ConfigError(format!(
                 "attn_output_a shape {:?} != [{group_in}, {group_out}]",
@@ -237,23 +299,49 @@ impl MlaV4Layer {
                 "indexer config must be present exactly on ratio-4 (CSA) layers".into(),
             ));
         }
-        // Dense positions run with YaRN disabled: factor 1 makes the ramp
-        // a no-op (inter == extra), reproducing plain RoPE at rope_theta.
+        // Weights must match the schedule: a compressor exactly on
+        // CSA/HCA layers, an indexer exactly on CSA layers. A present
+        // compressor on a dense layer (or vice versa) is a builder bug
+        // or a mis-sliced checkpoint, never something to run around.
+        if (mla.compress_ratio != 0) != compressor.is_some() {
+            return Err(ModelError::ConfigError(format!(
+                "compressor weights must be present exactly on compress layers, ratio {}",
+                mla.compress_ratio
+            )));
+        }
+        if (mla.compress_ratio == 4) != indexer.is_some() {
+            return Err(ModelError::ConfigError(format!(
+                "indexer weights must be present exactly on CSA layers, ratio {}",
+                mla.compress_ratio
+            )));
+        }
+        // Rope table follows the schedule: dense layers rope at
+        // `rope_theta` with YaRN disabled (factor 1 makes the ramp a
+        // no-op, inter == extra); CSA/HCA layers rope everything —
+        // window queries/keys AND pooled vectors — at
+        // `compress_rope_theta` with YaRN, exactly like the reference,
+        // which builds one freqs table per layer from its own
+        // compress-or-dense branch.
+        let rope_params = if mla.compress_ratio == 0 {
+            mla.dense_rope
+        } else {
+            mla.compress_rope
+        };
         let yarn = YarnParams {
-            freq_base: mla.dense_rope.freq_base,
-            factor: mla.dense_rope.factor,
-            original_max_position_embeddings: mla.dense_rope.orig_ctx,
-            beta_fast: mla.dense_rope.beta_fast,
-            beta_slow: mla.dense_rope.beta_slow,
+            freq_base: rope_params.freq_base,
+            factor: rope_params.factor,
+            original_max_position_embeddings: rope_params.orig_ctx,
+            beta_fast: rope_params.beta_fast,
+            beta_slow: rope_params.beta_slow,
             mscale: 1.0,
             mscale_all_dim: 1.0,
         };
-        // Reference V4 dense attention uses bare `head_dim ** -0.5` with
+        // Reference V4 attention uses bare `head_dim ** -0.5` with
         // unit-magnitude cos/sin (no mscale folding): assert the params
         // actually give that rather than assuming it.
         if yarn.cos_sin_mscale() != 1.0 {
             return Err(ModelError::ConfigError(format!(
-                "dense rope params must yield unit cos/sin magnitude, got {}",
+                "rope params must yield unit cos/sin magnitude, got {}",
                 yarn.cos_sin_mscale()
             )));
         }
@@ -269,6 +357,8 @@ impl MlaV4Layer {
             output_a,
             output_b,
             sinks,
+            compressor,
+            indexer,
             rope_inv_freq,
             softmax_scale,
         })
@@ -316,6 +406,17 @@ impl MlaV4Layer {
                 out.shape()
             )));
         }
+        // Strictly sequential driving: token `position` must follow
+        // `position - 1` (the model loop guarantees it). A repeated or
+        // skipped position would silently corrupt the window order — the
+        // compressor already enforces this for pooled slots; the dense
+        // path needs the same guard.
+        if position != cache.len {
+            return Err(ModelError::ConfigError(format!(
+                "non-sequential decode position {position} != cache len {}",
+                cache.len
+            )));
+        }
 
         // ---- Q path: q_a -> norm -> q_b -> per-head RMS norm ----
         let mut q_low = Tensor::zeros(vec![m.q_lora_rank], DType::F32);
@@ -326,7 +427,9 @@ impl MlaV4Layer {
         self.q_a_norm
             .forward(&q_low, &mut q_low_n, backend)
             .map_err(ModelError::Backend)?;
-        let q_flat_len = m.num_heads * m.head_dim;
+        let q_flat_len = m.num_heads.checked_mul(m.head_dim).ok_or_else(|| {
+            ModelError::ConfigError("num_heads * head_dim overflows usize".into())
+        })?;
         let mut q_flat = Tensor::zeros(vec![q_flat_len], DType::F32);
         self.q_b_proj
             .forward(&q_low_n, &mut q_flat, backend)
@@ -386,6 +489,14 @@ impl MlaV4Layer {
         }
         cache.len += 1;
 
+        // ---- Compressed path (CSA/HCA layers): step the pooling
+        // compressor, file newly pooled vectors, and select the
+        // compressed slots for this position (see `step_compressed`).
+        // Dense layers skip all of this (their cache carries no
+        // compressed region).
+        let comp_slots: Vec<usize> =
+            self.step_compressed(hidden_in, &q_low_n, cache, position, backend)?;
+
         // ---- Window positions, oldest -> newest (matches
         // `get_window_topk_idxs` for decode: ring order starting after the
         // just-written slot, wrapping around) ----
@@ -396,42 +507,31 @@ impl MlaV4Layer {
             slots.push((newest_slot + win - valid + 1 + i) % win);
         }
 
-        // ---- Sparse softmax with sink over the window ----
+        // ---- Sparse softmax with sink over window + compressed keys ----
+        // (see `attend`). The key set is the reference's concatenated
+        // `[window_topk, compress_topk]` index list; order is irrelevant
+        // (attention sums), only membership matters.
         let q_data = q_flat.as_f32()?;
         let ring = cache.ring.as_f32()?;
-        // o[h][d], heads-major.
-        let mut o = vec![0.0f32; m.num_heads * m.head_dim];
-        // Score each slot once (dot is deterministic, so reusing the value
-        // is bit-identical to recomputing it in the accumulation loop).
-        let mut slot_scores = vec![0.0f32; slots.len()];
-        for h in 0..m.num_heads {
-            let qh = &q_data[h * m.head_dim..(h + 1) * m.head_dim];
-            // Max over valid slots for stability.
-            let mut max = f32::NEG_INFINITY;
-            for (sc, &s) in slot_scores.iter_mut().zip(slots.iter()) {
-                let kv_s = &ring[s * m.head_dim..(s + 1) * m.head_dim];
-                let score = dot(qh, kv_s) * self.softmax_scale;
-                if score > max {
-                    max = score;
-                }
-                *sc = score;
-            }
-            let mut denom = (self.sinks[h] - max).exp();
-            let mut acc = vec![0.0f32; m.head_dim];
-            for (sc, &s) in slot_scores.iter().zip(slots.iter()) {
-                let kv_s = &ring[s * m.head_dim..(s + 1) * m.head_dim];
-                let w = (sc - max).exp();
-                denom += w;
-                for (a, &v) in acc.iter_mut().zip(kv_s.iter()) {
-                    *a += w * v;
-                }
-            }
-            let inv = denom.recip();
-            let oh = &mut o[h * m.head_dim..(h + 1) * m.head_dim];
-            for (d, &a) in oh.iter_mut().zip(acc.iter()) {
-                *d = a * inv;
+        // Never touch the compressed region on dense layers: it is a
+        // zero-slot tensor, and `as_f32` on an empty buffer aborts under
+        // the debug UB checks.
+        let comp_data_opt: Option<&[f32]> = if m.compress_ratio != 0 {
+            Some(cache.comp.as_f32()?)
+        } else {
+            None
+        };
+        let mut keys: Vec<&[f32]> = Vec::with_capacity(slots.len() + comp_slots.len());
+        for &s in slots.iter() {
+            keys.push(&ring[s * m.head_dim..(s + 1) * m.head_dim]);
+        }
+        if let Some(comp_data) = comp_data_opt {
+            for &s in comp_slots.iter() {
+                keys.push(&comp_data[s * m.head_dim..(s + 1) * m.head_dim]);
             }
         }
+        // o[h][d], heads-major (see `attend`).
+        let mut o = self.attend(q_data, &keys)?;
 
         // ---- Inverse RoPE on the output rope dims (reference applies
         // `apply_rotary_emb(o[..., -rd:], freqs, inverse=True)`) ----
@@ -466,7 +566,12 @@ impl MlaV4Layer {
         let col_bytes = (group_in / blk)
             .checked_mul(blkb)
             .ok_or_else(|| ModelError::ConfigError("attn_output_a column size overflow".into()))?;
-        let mut o_low = vec![0.0f32; m.o_groups * m.o_lora_rank];
+        let mut o_low = vec![
+            0.0f32;
+            m.o_groups.checked_mul(m.o_lora_rank).ok_or_else(|| {
+                ModelError::ConfigError("o_groups * o_lora_rank overflows usize".into())
+            })?
+        ];
         {
             let a_bytes = self.output_a.data();
             for g in 0..m.o_groups {
@@ -521,6 +626,144 @@ impl MlaV4Layer {
         Ok(())
     }
 
+    /// Compressed decode step for CSA/HCA layers; dense layers return an
+    /// empty selection immediately.
+    ///
+    /// Steps the pooling compressor, files newly pooled vectors into the
+    /// cache's compressed region in slot order, and selects the
+    /// compressed slots for this position (indexer top-k on CSA layers,
+    /// uniform over all pooled slots on HCA layers). Returns the selected
+    /// slot ids.
+    ///
+    /// Driving is strictly sequential: token `position` must follow
+    /// `position - 1` (the model loop guarantees it). A pooled slot
+    /// that does not extend `comp_len` is a caller bug, not a silent
+    /// hole in the attention set.
+    fn step_compressed(
+        &self,
+        hidden_in: &Tensor,
+        q_low_n: &Tensor,
+        cache: &mut MlaV4Cache,
+        position: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<usize>> {
+        let m = self.mla;
+        let mut comp_slots: Vec<usize> = Vec::new();
+        if m.compress_ratio != 0 {
+            let ratio = m.compress_ratio as usize;
+            let comp_ref = self.compressor.as_ref().ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "compress layer (ratio {ratio}) carries no compressor weights"
+                ))
+            })?;
+            let xs = hidden_in.as_f32()?;
+            if cache.comp_state.is_none() {
+                cache.comp_state = Some(Dsv4CompressorState::new(ratio, comp_ref.wide())?);
+            }
+            let st = cache.comp_state.as_mut().ok_or_else(|| {
+                ModelError::ConfigError("compressor state creation failed".into())
+            })?;
+            if let Some((slot, v)) = comp_ref.step(xs, position, st, backend)? {
+                if slot != cache.comp_len {
+                    return Err(ModelError::ConfigError(format!(
+                        "compressor pooled slot {slot} != comp_len {} (positions must be sequential)",
+                        cache.comp_len
+                    )));
+                }
+                let rows = cache.comp.shape()[0];
+                if slot >= rows {
+                    return Err(ModelError::ConfigError(format!(
+                        "compressor pooled slot {slot} exceeds comp rows {rows}"
+                    )));
+                }
+                let comp_data = cache.comp.as_f32_mut()?;
+                comp_data[slot * m.head_dim..(slot + 1) * m.head_dim].copy_from_slice(&v);
+                cache.comp_len += 1;
+            }
+            if ratio == 4 {
+                let idxr = self.indexer.as_ref().ok_or_else(|| {
+                    ModelError::ConfigError("CSA layer (ratio 4) carries no indexer weights".into())
+                })?;
+                // The indexer reuses `qr` — the post-norm Q-LoRA vector
+                // the attention path already computed above.
+                let qr = q_low_n.as_f32()?;
+                if cache.idx_state.is_none() {
+                    cache.idx_state =
+                        Some(Dsv4CompressorState::new(ratio, idxr.compressor.wide())?);
+                }
+                let idx_st = cache.idx_state.as_mut().ok_or_else(|| {
+                    ModelError::ConfigError("indexer state creation failed".into())
+                })?;
+                let sel = idxr.select(xs, qr, position, idx_st, &mut cache.idx_cache, backend)?;
+                for s in sel {
+                    let s = s as usize;
+                    if s >= cache.comp_len {
+                        return Err(ModelError::ConfigError(format!(
+                            "indexer selected slot {s} beyond pooled comp_len {}",
+                            cache.comp_len
+                        )));
+                    }
+                    comp_slots.push(s);
+                }
+            } else {
+                // HCA (ratio 128): uniform selection — every pooled slot
+                // precedes the current token, exactly like the reference's
+                // decode branch (`arange((pos + 1) // ratio) + win`).
+                comp_slots.extend(0..cache.comp_len);
+            }
+        }
+        Ok(comp_slots)
+    }
+
+    /// Sparse softmax with sink over `keys` (window + compressed).
+    ///
+    /// Score each key once (dot is deterministic, so reusing the value
+    /// is bit-identical to recomputing it in the accumulation loop).
+    /// Returns `o[h][d]`, heads-major.
+    fn attend(&self, q_data: &[f32], keys: &[&[f32]]) -> ModelResult<Vec<f32>> {
+        let m = self.mla;
+        let flat_len = m.num_heads.checked_mul(m.head_dim).ok_or_else(|| {
+            ModelError::ConfigError("num_heads * head_dim overflows usize".into())
+        })?;
+        let mut o = vec![0.0f32; flat_len];
+        let mut slot_scores = vec![0.0f32; keys.len()];
+        for h in 0..m.num_heads {
+            let qh = &q_data[h * m.head_dim..(h + 1) * m.head_dim];
+            // Max over valid keys for stability.
+            let mut max = f32::NEG_INFINITY;
+            for (sc, &kv_s) in slot_scores.iter_mut().zip(keys.iter()) {
+                let score = dot(qh, kv_s) * self.softmax_scale;
+                if score > max {
+                    max = score;
+                }
+                *sc = score;
+            }
+            let mut denom = (self.sinks[h] - max).exp();
+            let mut acc = vec![0.0f32; m.head_dim];
+            for (sc, &kv_s) in slot_scores.iter().zip(keys.iter()) {
+                let w = (sc - max).exp();
+                denom += w;
+                for (a, &v) in acc.iter_mut().zip(kv_s.iter()) {
+                    *a += w * v;
+                }
+            }
+            let inv = denom.recip();
+            let oh = &mut o[h * m.head_dim..(h + 1) * m.head_dim];
+            for (d, &a) in oh.iter_mut().zip(acc.iter()) {
+                *d = a * inv;
+            }
+        }
+        // A non-finite output (NaN from inf - inf weights, overflowed
+        // exp) must fail loudly, never flow into the O projection as
+        // silent garbage.
+        if o.iter().any(|v| !v.is_finite()) {
+            return Err(ModelError::ConfigError(
+                "MlaV4Layer attention output non-finite".into(),
+            ));
+        }
+        Ok(o)
+    }
+
     /// Rotate the trailing `rope_dim` of every `head_dim`-wide row in a
     /// flat F32 tensor holding `rows` rows. Interleaved pairing (adjacent
     /// dims); `inverse` conjugates (de-rotation).
@@ -549,19 +792,7 @@ impl MlaV4Layer {
         let pos = position as f32;
         for r in 0..rows {
             let base = r * head_dim + (head_dim - rope_dim);
-            for i in 0..half {
-                let theta = pos * inv_freq[i];
-                let (sin_t, cos_t) = theta.sin_cos();
-                let (sin_t, cos_t) = if inverse {
-                    (-sin_t, cos_t)
-                } else {
-                    (sin_t, cos_t)
-                };
-                let x0 = data[base + 2 * i];
-                let x1 = data[base + 2 * i + 1];
-                data[base + 2 * i] = x0 * cos_t - x1 * sin_t;
-                data[base + 2 * i + 1] = x0 * sin_t + x1 * cos_t;
-            }
+            rope_pair(data, base, half, pos, inv_freq, inverse);
         }
         Ok(())
     }
@@ -570,6 +801,26 @@ impl MlaV4Layer {
 /// Plain dot product over equal-length slices.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+/// Rotate `half` interleaved pairs at `dst[base..base + 2 * half]` by
+/// `pos * inv_freq` (`inverse` conjugates for de-rotation). Single
+/// rotation kernel shared by [`MlaV4Layer::rope_trailing`] (flat,
+/// multi-row) and [`Dsv4Compressor::rope_in_place_vec`] (one vector).
+fn rope_pair(dst: &mut [f32], base: usize, half: usize, pos: f32, inv_freq: &[f32], inverse: bool) {
+    for i in 0..half {
+        let theta = pos * inv_freq[i];
+        let (sin_t, cos_t) = theta.sin_cos();
+        let (sin_t, cos_t) = if inverse {
+            (-sin_t, cos_t)
+        } else {
+            (sin_t, cos_t)
+        };
+        let x0 = dst[base + 2 * i];
+        let x1 = dst[base + 2 * i + 1];
+        dst[base + 2 * i] = x0 * cos_t - x1 * sin_t;
+        dst[base + 2 * i + 1] = x0 * sin_t + x1 * cos_t;
+    }
 }
 
 // =============================================================================
@@ -613,11 +864,50 @@ pub struct Dsv4Compressor {
     pub rope_inv_freq: Vec<f32>,
     /// Overlapping windows (`ratio == 4`).
     pub overlap: bool,
-    /// Decode state: overlapping + current window rows
-    /// (`[coff * ratio, coff * head_dim]`, row-major).
+}
+
+/// Decode state for one [`Dsv4Compressor`]: overlapping + current window
+/// rows (`[coff * ratio, coff * head_dim]`, row-major).
+///
+/// Split out of the compressor itself so the weights can live on the
+/// (immutable) layer while the state lives on the (mutable) per-sequence
+/// cache — the same weights/state split `MlaLayer`/`MlaKvCache` uses, and
+/// required by the `Model::forward(&self, ..)` signature.
+#[derive(Debug, Clone)]
+pub struct Dsv4CompressorState {
+    /// Decode KV rows.
     pub kv_state: Vec<f32>,
-    /// Decode score state, same layout.
+    /// Decode score rows. Unwritten rows stay `-inf` (they must
+    /// contribute nothing), matching the reference init.
     pub score_state: Vec<f32>,
+}
+
+impl Dsv4CompressorState {
+    /// `ratio` is 4 (overlap, `coff` 2) or 128 (plain, `coff` 1);
+    /// `wide = coff * head_dim` is the projected width.
+    pub fn new(ratio: usize, wide: usize) -> ModelResult<Self> {
+        if ratio != 4 && ratio != 128 {
+            return Err(ModelError::ConfigError(format!(
+                "compressor state ratio {ratio} (expected 4 or 128)"
+            )));
+        }
+        if wide == 0 {
+            return Err(ModelError::ConfigError(
+                "compressor state needs a nonzero projected width".into(),
+            ));
+        }
+        let coff: usize = if ratio == 4 { 2 } else { 1 };
+        let state_len = coff
+            .checked_mul(ratio)
+            .and_then(|v| v.checked_mul(wide))
+            .ok_or_else(|| {
+                ModelError::ConfigError("compressor state length overflows usize".into())
+            })?;
+        Ok(Self {
+            kv_state: vec![0.0; state_len],
+            score_state: vec![f32::NEG_INFINITY; state_len],
+        })
+    }
 }
 
 impl Dsv4Compressor {
@@ -654,8 +944,10 @@ impl Dsv4Compressor {
             )));
         }
         let overlap = ratio == 4;
-        let coff = if overlap { 2 } else { 1 };
-        let wide = coff * head_dim;
+        let coff: usize = if overlap { 2 } else { 1 };
+        let wide = coff.checked_mul(head_dim).ok_or_else(|| {
+            ModelError::ConfigError("compressor projected width overflows usize".into())
+        })?;
         if wkv.weight.shape() != [dim, wide] {
             return Err(ModelError::ConfigError(format!(
                 "compressor wkv shape {:?} != [{dim}, {wide}]",
@@ -687,7 +979,6 @@ impl Dsv4Compressor {
                 rope_inv_freq.len()
             )));
         }
-        let state_len = coff * ratio * wide;
         Ok(Self {
             ratio,
             head_dim,
@@ -698,10 +989,6 @@ impl Dsv4Compressor {
             norm,
             rope_inv_freq,
             overlap,
-            kv_state: vec![0.0; state_len],
-            // Unwritten score rows must contribute nothing: -inf, matching
-            // the reference `score_state` init (full of -inf).
-            score_state: vec![f32::NEG_INFINITY; state_len],
         })
     }
 
@@ -775,6 +1062,9 @@ impl Dsv4Compressor {
     /// Overlap groups interleave halves: group `g` pools the previous
     /// group's first halves with its own second halves (zeros / -inf for
     /// `g == 0`, matching `overlap_transform(..., 0 / -inf)`).
+    ///
+    /// NOTE: test-only via `prefill` (same un-gating as above).
+    #[cfg(test)]
     fn pool_groups(
         &self,
         kvs: &[Vec<f32>],
@@ -844,26 +1134,25 @@ impl Dsv4Compressor {
         let half = rope_dim / 2;
         let pos = position as f32;
         let base = head_dim - rope_dim;
-        for i in 0..half {
-            let theta = pos * inv_freq[i];
-            let (sin_t, cos_t) = theta.sin_cos();
-            let x0 = v[base + 2 * i];
-            let x1 = v[base + 2 * i + 1];
-            v[base + 2 * i] = x0 * cos_t - x1 * sin_t;
-            v[base + 2 * i + 1] = x0 * sin_t + x1 * cos_t;
-        }
+        rope_pair(v, base, half, pos, inv_freq, false);
         Ok(())
     }
 
     /// Prefill `xs` (row-major `[dim]` tokens): pool every complete
-    /// window, seed the decode state from the remainder (and the overlap
+    /// window, seed the decode `state` from the remainder (and the overlap
     /// head when present), and return `(global_slot, vector)` pairs.
     ///
     /// Mirrors the reference `start_pos == 0` branch: complete windows
     /// pool straight from the prompt; only the tail lives in state.
+    ///
+    /// NOTE: test-only for now — no production caller exists (verified
+    /// by grep: only the unit tests below call it). The batch prefill
+    /// driver will un-gate this when it lands.
+    #[cfg(test)]
     pub fn prefill(
-        &mut self,
+        &self,
         xs: &[Vec<f32>],
+        state: &mut Dsv4CompressorState,
         backend: &dyn Backend,
     ) -> ModelResult<Vec<(usize, Vec<f32>)>> {
         let ratio = self.ratio;
@@ -882,8 +1171,8 @@ impl Dsv4Compressor {
         if self.overlap && cutoff >= ratio {
             for j in 0..ratio {
                 for i in 0..wide {
-                    self.kv_state[j * wide + i] = kvs[cutoff - ratio + j][i];
-                    self.score_state[j * wide + i] = scs[cutoff - ratio + j][i];
+                    state.kv_state[j * wide + i] = kvs[cutoff - ratio + j][i];
+                    state.score_state[j * wide + i] = scs[cutoff - ratio + j][i];
                 }
             }
         }
@@ -891,8 +1180,8 @@ impl Dsv4Compressor {
         let offset = if self.overlap { ratio } else { 0 };
         for j in 0..n - cutoff {
             for i in 0..wide {
-                self.kv_state[(offset + j) * wide + i] = kvs[cutoff + j][i];
-                self.score_state[(offset + j) * wide + i] = scs[cutoff + j][i];
+                state.kv_state[(offset + j) * wide + i] = kvs[cutoff + j][i];
+                state.score_state[(offset + j) * wide + i] = scs[cutoff + j][i];
             }
         }
         // Pool complete windows; slot g ropes at window-start g * ratio.
@@ -912,9 +1201,10 @@ impl Dsv4Compressor {
     /// `None`. Mirrors the reference `start_pos > 0` branch (steady
     /// state: the prefill seeded overlap/remainder).
     pub fn step(
-        &mut self,
+        &self,
         x: &[f32],
         start_pos: usize,
+        state: &mut Dsv4CompressorState,
         backend: &dyn Backend,
     ) -> ModelResult<Option<(usize, Vec<f32>)>> {
         let ratio = self.ratio;
@@ -923,8 +1213,8 @@ impl Dsv4Compressor {
         if self.overlap {
             let slot = ratio + start_pos % ratio;
             for i in 0..wide {
-                self.kv_state[slot * wide + i] = kv[i];
-                self.score_state[slot * wide + i] = sc[i];
+                state.kv_state[slot * wide + i] = kv[i];
+                state.score_state[slot * wide + i] = sc[i];
             }
             if !(start_pos + 1).is_multiple_of(ratio) {
                 return Ok(None);
@@ -936,32 +1226,32 @@ impl Dsv4Compressor {
             let mut rows_k = Vec::with_capacity(2 * ratio);
             let mut rows_s = Vec::with_capacity(2 * ratio);
             for j in 0..ratio {
-                rows_k.push(self.state_row(&self.kv_state, j, 0, d));
-                rows_s.push(self.state_row(&self.score_state, j, 0, d));
+                rows_k.push(self.state_row(&state.kv_state, j, 0, d));
+                rows_s.push(self.state_row(&state.score_state, j, 0, d));
             }
             for j in 0..ratio {
-                rows_k.push(self.state_row(&self.kv_state, ratio + j, d, d));
-                rows_s.push(self.state_row(&self.score_state, ratio + j, d, d));
+                rows_k.push(self.state_row(&state.kv_state, ratio + j, d, d));
+                rows_s.push(self.state_row(&state.score_state, ratio + j, d, d));
             }
             let mut v = self.pool_one(&rows_k, &rows_s, backend)?;
             self.rope_slot(&mut v, start_pos + 1 - ratio)?;
             for j in 0..ratio {
                 let (src, dst) = ((ratio + j) * wide, j * wide);
-                self.kv_state.copy_within(src..src + wide, dst);
-                self.score_state.copy_within(src..src + wide, dst);
+                state.kv_state.copy_within(src..src + wide, dst);
+                state.score_state.copy_within(src..src + wide, dst);
             }
             Ok(Some((start_pos / ratio, v)))
         } else {
             let slot = start_pos % ratio;
             for i in 0..wide {
-                self.kv_state[slot * wide + i] = kv[i];
-                self.score_state[slot * wide + i] = sc[i];
+                state.kv_state[slot * wide + i] = kv[i];
+                state.score_state[slot * wide + i] = sc[i];
             }
             if !(start_pos + 1).is_multiple_of(ratio) {
                 return Ok(None);
             }
-            let rows_k = self.state_rows(&self.kv_state, 0, ratio);
-            let rows_s = self.state_rows(&self.score_state, 0, ratio);
+            let rows_k = self.state_rows(&state.kv_state, 0, ratio);
+            let rows_s = self.state_rows(&state.score_state, 0, ratio);
             let mut v = self.pool_one(&rows_k, &rows_s, backend)?;
             self.rope_slot(&mut v, start_pos + 1 - ratio)?;
             Ok(Some((start_pos / ratio, v)))
@@ -982,6 +1272,222 @@ impl Dsv4Compressor {
         (0..count)
             .map(|j| self.state_row(state, first + j, 0, d))
             .collect()
+    }
+}
+
+/// Sparse indexer for CSA (ratio-4) layers: scores every pooled
+/// compressed position with a learned per-head query and returns the
+/// top-k slots for attention.
+///
+/// Reference: `Indexer` in `inference/model.py`. Two deliberate
+/// divergences (same rationale as the compressor header): the Hadamard
+/// `rotate_activation` and the FP4/FP8 activation simulations are
+/// omitted — with the simulations skipped the rotation is orthogonal
+/// noise, and upstream llama.cpp omits them too.
+#[derive(Debug)]
+pub struct Dsv4Indexer {
+    /// Indexer heads (64).
+    pub n_heads: usize,
+    /// Query LoRA rank the rope query projects from (1024, shared with
+    /// the attention Q path: the indexer reuses `qr`, the post-norm Q
+    /// LoRA vector).
+    pub q_lora_rank: usize,
+    /// Top-k compressed positions (512).
+    pub top_k: usize,
+    /// Query projection `[q_lora_rank, n_heads * head_dim]`
+    /// (`indexer.attn_q_b`).
+    pub wq_b: Linear,
+    /// Per-head score weights `[hidden, n_heads]` (`indexer.proj`).
+    pub weights_proj: Linear,
+    /// The indexer's own gated-pooling compressor
+    /// (`indexer_compressor_*`, 128-dim, ratio 4, rotated in the
+    /// reference — rotation skipped, see above).
+    pub compressor: Dsv4Compressor,
+    /// Compress-path rope table (same compress theta + YaRN the main
+    /// path uses on this layer).
+    pub rope_inv_freq: Vec<f32>,
+}
+
+impl Dsv4Indexer {
+    /// Attention scale for the indexer queries: `head_dim^-0.5`, exactly
+    /// like the reference (`self.softmax_scale = self.head_dim ** -0.5`).
+    pub fn softmax_scale(&self) -> f32 {
+        (self.compressor.head_dim as f32).powf(-0.5)
+    }
+
+    /// Build from loaded weights, validating geometry. `dim` is the model
+    /// hidden size (4096).
+    // Rationale for the allow: single call-site constructor bundle; cap:
+    // no 12th param without folding into a params struct.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        n_heads: usize,
+        q_lora_rank: usize,
+        top_k: usize,
+        dim: usize,
+        wq_b: Linear,
+        weights_proj: Linear,
+        compressor: Dsv4Compressor,
+        rope_inv_freq: Vec<f32>,
+    ) -> ModelResult<Self> {
+        if n_heads == 0 || top_k == 0 {
+            return Err(ModelError::ConfigError(format!(
+                "indexer needs nonzero n_heads and top_k, got {n_heads} and {top_k}"
+            )));
+        }
+        let head_dim = compressor.head_dim;
+        if head_dim == 0 || q_lora_rank == 0 {
+            return Err(ModelError::ConfigError(format!(
+                "indexer needs nonzero head_dim and q_lora_rank, got {head_dim} and {q_lora_rank}"
+            )));
+        }
+        if wq_b.weight.shape() != [q_lora_rank, n_heads * head_dim] {
+            return Err(ModelError::ConfigError(format!(
+                "indexer wq_b shape {:?} != [{q_lora_rank}, {}]",
+                wq_b.weight.shape(),
+                n_heads * head_dim
+            )));
+        }
+        if weights_proj.weight.shape() != [dim, n_heads] {
+            return Err(ModelError::ConfigError(format!(
+                "indexer proj shape {:?} != [{dim}, {n_heads}]",
+                weights_proj.weight.shape()
+            )));
+        }
+        if rope_inv_freq.len() * 2 != compressor.rope_dim {
+            return Err(ModelError::ConfigError(format!(
+                "indexer rope table {} entries != rope_dim {} / 2",
+                rope_inv_freq.len(),
+                compressor.rope_dim
+            )));
+        }
+        Ok(Self {
+            n_heads,
+            q_lora_rank,
+            top_k,
+            wq_b,
+            weights_proj,
+            compressor,
+            rope_inv_freq,
+        })
+    }
+
+    /// Score the pooled compressed positions for token `x` at absolute
+    /// `start_pos` and return the top-k compressed-slot ids (raw slots;
+    /// the caller maps them into the attention key space).
+    ///
+    /// `qr` is the post-norm Q-LoRA vector (`q_lora_rank` elements) the
+    /// attention path already computed for this token. `idx_cache` is the
+    /// indexer's `[slots, head_dim]` pooled region (written here on pool
+    /// boundaries); `idx_state` its compressor decode state.
+    ///
+    /// Mirrors the reference decode branch: the indexer compressor steps
+    /// the token, the query ropes at `start_pos`, scores are
+    /// `relu(q . kv) * weights` summed over heads, and the top
+    /// `min(top_k, pooled)` slots win. (`start_pos == 0` prefill masking
+    /// has no decode equivalent: every pooled slot precedes the current
+    /// token by construction.)
+    pub fn select(
+        &self,
+        x: &[f32],
+        qr: &[f32],
+        start_pos: usize,
+        idx_state: &mut Dsv4CompressorState,
+        idx_cache: &mut Tensor,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<u32>> {
+        let ratio = self.compressor.ratio;
+        let hd = self.compressor.head_dim;
+        let n_heads = self.n_heads;
+        if qr.len() != self.q_lora_rank {
+            return Err(ModelError::ConfigError(format!(
+                "indexer qr len {} != q_lora_rank {}",
+                qr.len(),
+                self.q_lora_rank
+            )));
+        }
+        // Query: wq_b(qr), roped per head at start_pos.
+        let qr_t = Tensor::from_f32(qr, vec![self.q_lora_rank])?;
+        let mut q_t = Tensor::zeros(vec![n_heads * hd], DType::F32);
+        self.wq_b
+            .forward(&qr_t, &mut q_t, backend)
+            .map_err(ModelError::Backend)?;
+        {
+            let q = q_t.as_f32_mut()?;
+            for h in 0..n_heads {
+                let base = h * hd;
+                Dsv4Compressor::rope_in_place_vec(
+                    &mut q[base..base + hd],
+                    hd,
+                    self.compressor.rope_dim,
+                    start_pos,
+                    &self.rope_inv_freq,
+                )?;
+            }
+        }
+        // Step the indexer's own compressor; file pooled vectors into
+        // the indexer cache in slot order.
+        if let Some((slot, v)) = self.compressor.step(x, start_pos, idx_state, backend)? {
+            let rows = idx_cache.shape()[0];
+            if slot >= rows {
+                return Err(ModelError::ConfigError(format!(
+                    "indexer pooled slot {slot} exceeds cache rows {rows}"
+                )));
+            }
+            let kv = idx_cache.as_f32_mut()?;
+            kv[slot * hd..(slot + 1) * hd].copy_from_slice(&v);
+        }
+        let pooled = (start_pos + 1) / ratio;
+        if pooled == 0 {
+            return Ok(Vec::new());
+        }
+        // Per-head weights from the token: proj(x) scaled by
+        // `head_dim^-0.5 * n_heads^-0.5`, exactly like the reference.
+        let x_t = Tensor::from_f32(x, vec![x.len()])?;
+        let mut w_t = Tensor::zeros(vec![n_heads], DType::F32);
+        self.weights_proj
+            .forward(&x_t, &mut w_t, backend)
+            .map_err(ModelError::Backend)?;
+        let w_scale = self.softmax_scale() * (n_heads as f32).powf(-0.5);
+        let w_data = w_t.as_f32()?;
+        let q_data = q_t.as_f32()?;
+        let kv_data = idx_cache.as_f32()?;
+        let mut scores = vec![0.0f32; pooled];
+        for h in 0..n_heads {
+            let qh = &q_data[h * hd..(h + 1) * hd];
+            let wh = w_data[h] * w_scale;
+            if wh == 0.0 {
+                continue;
+            }
+            for s in 0..pooled {
+                let kv_s = &kv_data[s * hd..(s + 1) * hd];
+                let d: f32 = qh.iter().zip(kv_s.iter()).map(|(&a, &b)| a * b).sum();
+                if d > 0.0 {
+                    scores[s] += d * wh;
+                }
+            }
+        }
+        // A non-finite score would silently corrupt the top-k order
+        // below (`partial_cmp` returns `None`, `unwrap_or(Equal)` keeps
+        // a wrong slot). Fail loudly instead; the `wh == 0` skip and
+        // the `d > 0` relu above are documented perf fast paths, not
+        // error paths, and stay as-is.
+        if scores.iter().any(|s| !s.is_finite()) {
+            return Err(ModelError::ConfigError(format!(
+                "indexer scores non-finite at position {start_pos} (pooled {pooled})"
+            )));
+        }
+        // Top min(top_k, pooled) slots, largest first (order among the
+        // selected slots is irrelevant downstream — attention sums).
+        let k = self.top_k.min(pooled);
+        let mut ids: Vec<u32> = (0..pooled as u32).collect();
+        ids.sort_by(|&a, &b| {
+            scores[b as usize]
+                .partial_cmp(&scores[a as usize])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ids.truncate(k);
+        Ok(ids)
     }
 }
 
@@ -1122,9 +1628,11 @@ mod tests {
             t(W_OA, vec![4, 4]),
             Linear::new(t(W_OB, vec![4, 8]), None).unwrap(),
             SINKS.to_vec(),
+            None,
+            None,
         )
         .unwrap();
-        (layer, MlaV4Cache::new(4, 4).unwrap())
+        (layer, MlaV4Cache::new(4, 4, 0, 0).unwrap())
     }
 
     /// Six decode steps against the pure-torch reference
@@ -1247,6 +1755,8 @@ mod tests {
                 output_a,
                 Linear::new(t(&[0.1; 4 * 8], vec![4, 8]), None).unwrap(),
                 vec![0.0, 0.0],
+                None,
+                None,
             )
             .unwrap()
         };
@@ -1274,8 +1784,8 @@ mod tests {
             ],
             vec![8],
         );
-        let mut ref_cache = MlaV4Cache::new(2, 32).unwrap();
-        let mut q_cache = MlaV4Cache::new(2, 32).unwrap();
+        let mut ref_cache = MlaV4Cache::new(2, 32, 0, 0).unwrap();
+        let mut q_cache = MlaV4Cache::new(2, 32, 0, 0).unwrap();
         for pos in 0..2 {
             let mut r_out = Tensor::zeros(vec![8], DType::F32);
             let mut q_out = Tensor::zeros(vec![8], DType::F32);
@@ -2315,7 +2825,7 @@ mod tests {
             Tensor::from_f32(&col_major, vec![r, c]).unwrap()
         };
         let t = |v: &[f32], shape: Vec<usize>| Tensor::from_f32(v, shape).unwrap();
-        let mut comp = Dsv4Compressor::new(
+        let comp = Dsv4Compressor::new(
             128,
             4,
             2,
@@ -2328,6 +2838,8 @@ mod tests {
             vec![0.5],
         )
         .unwrap();
+        // Plain ratio-128: projected width 1 * 4.
+        let mut st = Dsv4CompressorState::new(128, 4).unwrap();
         let backend = CpuBackend::new();
         let xs: Vec<Vec<f32>> = [
             P_IN_0, P_IN_1, P_IN_2, P_IN_3, P_IN_4, P_IN_5, P_IN_6, P_IN_7, P_IN_8, P_IN_9,
@@ -2349,20 +2861,20 @@ mod tests {
         .iter()
         .map(|v| v.to_vec())
         .collect();
-        let pooled = comp.prefill(&xs, &backend).unwrap();
+        let pooled = comp.prefill(&xs, &mut st, &backend).unwrap();
         assert_eq!(pooled.len(), 1);
         assert_eq!(pooled[0].0, 0);
         for (i, (g, w)) in pooled[0].1.iter().zip(P_POOL_0.iter()).enumerate() {
             assert!((g - w).abs() < 1e-3, "pool dim {i}: got {g}, want {w}");
         }
         // Remainder state rows 0..2 hold tokens 128..129.
-        for (i, (g, w)) in comp.kv_state[..8].iter().zip(P_STATE_KV.iter()).enumerate() {
+        for (i, (g, w)) in st.kv_state[..8].iter().zip(P_STATE_KV.iter()).enumerate() {
             assert!((g - w).abs() < 1e-3, "kv_state[{i}]: got {g}, want {w}");
         }
         // Score rows carry the ape bias from birth; unwritten rows stay
         // -inf, so compare with the same inf-tolerant check as the
         // overlap test.
-        for (i, (g, w)) in comp.score_state[..8]
+        for (i, (g, w)) in st.score_state[..8]
             .iter()
             .zip(P_STATE_SC.iter())
             .enumerate()
@@ -2396,7 +2908,7 @@ mod tests {
         .map(|v| v.to_vec())
         .collect();
         for (k, pos) in (130..256).enumerate() {
-            let r = comp.step(&dins[k], pos, &backend).unwrap();
+            let r = comp.step(&dins[k], pos, &mut st, &backend).unwrap();
             if pos == 255 {
                 let (slot, v) = r.expect("pos 255 must pool");
                 assert_eq!(slot, 1);
@@ -2431,7 +2943,7 @@ mod tests {
         // stream IS the GGUF [wide, ratio] column-major stream (torch
         // row j == GGUF column j), so it needs no transpose — unlike
         // the Linear weights, which pack() transposes.
-        let mut comp = Dsv4Compressor::new(
+        let comp = Dsv4Compressor::new(
             4,
             4,
             2,
@@ -2443,6 +2955,8 @@ mod tests {
             vec![0.5],
         )
         .unwrap();
+        // Overlap ratio-4: projected width 2 * 4.
+        let mut st = Dsv4CompressorState::new(4, 8).unwrap();
         let backend = CpuBackend::new();
         let xs: Vec<Vec<f32>> = [
             C_IN_0, C_IN_1, C_IN_2, C_IN_3, C_IN_4, C_IN_5, C_IN_6, C_IN_7, C_IN_8, C_IN_9,
@@ -2450,7 +2964,7 @@ mod tests {
         .iter()
         .map(|v| v.to_vec())
         .collect();
-        let pooled = comp.prefill(&xs, &backend).unwrap();
+        let pooled = comp.prefill(&xs, &mut st, &backend).unwrap();
         assert_eq!(pooled.len(), 2);
         for ((slot, v), want) in pooled.iter().zip([C_POOL_0, C_POOL_1]) {
             assert!(*slot < 2);
@@ -2462,7 +2976,7 @@ mod tests {
         // pools; the rest return None.
         let dins = [C_DIN_10, C_DIN_11, C_DIN_12, C_DIN_13];
         for (k, pos) in (10..14).enumerate() {
-            let r = comp.step(dins[k], pos, &backend).unwrap();
+            let r = comp.step(dins[k], pos, &mut st, &backend).unwrap();
             if pos == 11 {
                 let (slot, v) = r.expect("step 11 must pool");
                 assert_eq!(slot, 2);
@@ -2474,16 +2988,831 @@ mod tests {
             }
         }
         // Full final state (overlap head + current window, kv and scores).
-        for (i, (g, w)) in comp.kv_state.iter().zip(C_STATE_KV.iter()).enumerate() {
+        for (i, (g, w)) in st.kv_state.iter().zip(C_STATE_KV.iter()).enumerate() {
             assert!((g - w).abs() < 1e-3, "kv_state[{i}]: got {g}, want {w}");
         }
-        for (i, (g, w)) in comp.score_state.iter().zip(C_STATE_SC.iter()).enumerate() {
+        for (i, (g, w)) in st.score_state.iter().zip(C_STATE_SC.iter()).enumerate() {
             if g.is_infinite() && w.is_infinite() {
                 assert_eq!(g.signum(), w.signum());
             } else {
                 assert!((g - w).abs() < 1e-3, "score_state[{i}]: got {g}, want {w}");
             }
         }
+    }
+
+    /// Tiny CSA indexer: 1 head, 2-dim everything, identity projections,
+    /// zero gate + ape (uniform pooling), no-op rope.
+    ///
+    /// Stepping tokens 0, 1, 2, ... from a fresh state is exactly what
+    /// the reference prefill branch computes for the same prefix (same
+    /// per-position ape indices, same window pooling, same overlap-head
+    /// seeding from the last complete window) — see
+    /// `sequential_steps_match_prefill_then_steps`. There is no separate
+    /// "cold" regime: the first pool mixes the zero head in both paths,
+    /// just like prefill group 0 mixes zeros.
+    /// Sequential decode from position 0 computes exactly what the
+    /// reference prefill branch computes for the same prefix: same
+    /// per-position ape indices (`i % ratio` vs `start_pos % ratio`),
+    /// same window pooling at the same boundaries, same overlap-head
+    /// seeding from the last complete window's tail, same remainder
+    /// state. Ten tokens prefilled plus two stepped must equal twelve
+    /// stepped — pools (slot order and values) and full decode state.
+    /// This is why the model driver needs no separate prefill path:
+    /// token-major sequential driving IS prefill-equivalent, including
+    /// the zero-head first pool (prefill group 0 mixes zeros too).
+    #[test]
+    fn sequential_steps_match_prefill_then_steps() {
+        let lin = |w: &[f32], shape: Vec<usize>| {
+            Linear::new(Tensor::from_f32(w, shape).unwrap(), None).unwrap()
+        };
+        let mk = || {
+            Dsv4Compressor::new(
+                4,
+                2,
+                2,
+                2,
+                lin(&[1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0], vec![2, 4]),
+                lin(&[0.0; 8], vec![2, 4]),
+                Tensor::from_f32(&[0.0; 16], vec![4, 4]).unwrap(),
+                RMSNorm::new(Tensor::from_f32(&[1.0, 1.0], vec![2]).unwrap(), 1e-6).unwrap(),
+                vec![0.0],
+            )
+            .unwrap()
+        };
+        // Distinct per-token values so any index/offset slip changes pools.
+        let xs: Vec<Vec<f32>> = (0..12)
+            .map(|i| vec![i as f32 * 0.5 + 1.0, -(i as f32) * 0.25 - 0.5])
+            .collect();
+        let backend = CpuBackend::new();
+        // Path A: prefill 10, then step 10..12.
+        let a = mk();
+        let mut sa = Dsv4CompressorState::new(4, 4).unwrap();
+        let mut pools_a = a.prefill(&xs[..10], &mut sa, &backend).unwrap();
+        for (k, pos) in (10..12).enumerate() {
+            if let Some(p) = a.step(&xs[10 + k], pos, &mut sa, &backend).unwrap() {
+                pools_a.push(p);
+            }
+        }
+        // Path B: step 0..12 from fresh state.
+        let b = mk();
+        let mut sb = Dsv4CompressorState::new(4, 4).unwrap();
+        let mut pools_b = Vec::new();
+        for (pos, x) in xs.iter().enumerate() {
+            if let Some(p) = b.step(x, pos, &mut sb, &backend).unwrap() {
+                pools_b.push(p);
+            }
+        }
+        assert_eq!(pools_a.len(), pools_b.len(), "same pool count");
+        assert_eq!(pools_a.len(), 3, "windows [0..4), [4..8), [8..12)");
+        for ((sa_slot, sa_v), (sb_slot, sb_v)) in pools_a.iter().zip(pools_b.iter()) {
+            assert_eq!(sa_slot, sb_slot, "pool slot order");
+            for (i, (&g, &w)) in sa_v.iter().zip(sb_v.iter()).enumerate() {
+                assert!(
+                    (g - w).abs() < 1e-5,
+                    "pool {sa_slot} dim {i}: prefill {g} vs steps {w}"
+                );
+            }
+        }
+        for (i, (&g, &w)) in sa.kv_state.iter().zip(sb.kv_state.iter()).enumerate() {
+            assert!(
+                (g - w).abs() < 1e-5,
+                "kv_state[{i}]: prefill {g} vs steps {w}"
+            );
+        }
+        for (i, (&g, &w)) in sa.score_state.iter().zip(sb.score_state.iter()).enumerate() {
+            if g.is_infinite() && w.is_infinite() {
+                assert_eq!(g.signum(), w.signum());
+            } else {
+                assert!(
+                    (g - w).abs() < 1e-5,
+                    "score_state[{i}]: prefill {g} vs steps {w}"
+                );
+            }
+        }
+    }
+
+    fn tiny_indexer() -> Dsv4Indexer {
+        tiny_indexer_cfg(1, &[1.0, 1.0])
+    }
+
+    /// [`tiny_indexer`] with configurable top-k and `weights_proj`
+    /// values (lets the clamp/zero-weight tests vary them).
+    fn tiny_indexer_cfg(top_k: usize, proj: &[f32]) -> Dsv4Indexer {
+        // GGUF [in, out] column-major: identity maps.
+        let lin = |w: &[f32], shape: Vec<usize>| {
+            Linear::new(Tensor::from_f32(w, shape).unwrap(), None).unwrap()
+        };
+        // wkv duplicates [a, b] into both halves ([a, b, a, b]); wgate is
+        // zero so every score is its ape bias (zero) and pooling weights
+        // are exactly uniform.
+        let comp = Dsv4Compressor::new(
+            4,
+            2,
+            2,
+            2,
+            lin(&[1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0], vec![2, 4]),
+            lin(&[0.0; 8], vec![2, 4]),
+            Tensor::from_f32(&[0.0; 16], vec![4, 4]).unwrap(),
+            RMSNorm::new(Tensor::from_f32(&[1.0, 1.0], vec![2]).unwrap(), 1e-6).unwrap(),
+            vec![0.0],
+        )
+        .unwrap();
+        Dsv4Indexer::new(
+            1,
+            2,
+            top_k,
+            2,
+            lin(&[1.0, 0.0, 0.0, 1.0], vec![2, 2]),
+            lin(proj, vec![2, 1]),
+            comp,
+            vec![0.0],
+        )
+        .unwrap()
+    }
+
+    /// Indexer top-k discriminates between pooled slots. Phase 0 (`[3, 0]`
+    /// tokens) pools to `[0, 0]` — the first window pools against the
+    /// zero-initialized overlap head, exactly like the reference prefill
+    /// branch pools group 0 against zeros — while phase 1 (`[0, 2]`
+    /// tokens) pools to `[1, 1]` (uniform column means over a real head,
+    /// RMS-normalized). A query of `[0, 5]` scores 0 on slot 0 and
+    /// positive on slot 1, so the selection must be `[1]`.
+    /// Also pins the handoff (pooled vectors land in the indexer cache
+    /// in slot order) and the empty-prefix behavior (no pools yet -> no
+    /// selection).
+    #[test]
+    fn indexer_selects_the_matching_pooled_slot() {
+        let idxr = tiny_indexer();
+        let backend = CpuBackend::new();
+        let mut st = Dsv4CompressorState::new(4, 4).unwrap();
+        let mut cache = Tensor::zeros(vec![2, 2], DType::F32);
+        // Phase 0: constant [3, 0] pools at pos 3 to RMSNorm([3, 0]).
+        let x0 = vec![3.0, 0.0];
+        for pos in 0..3 {
+            let sel = idxr
+                .select(&x0, &[0.0, 5.0], pos, &mut st, &mut cache, &backend)
+                .unwrap();
+            assert!(sel.is_empty(), "pos {pos}: nothing pooled yet");
+        }
+        let sel = idxr
+            .select(&x0, &[0.0, 5.0], 3, &mut st, &mut cache, &backend)
+            .unwrap();
+        assert_eq!(sel, vec![0]);
+        // Phase 1: constant [0, 2] pools at pos 7.
+        let x1 = vec![0.0, 2.0];
+        for pos in 4..7 {
+            let sel = idxr
+                .select(&x1, &[0.0, 5.0], pos, &mut st, &mut cache, &backend)
+                .unwrap();
+            assert_eq!(sel, vec![0], "pos {pos}: only slot 0 pooled");
+        }
+        let sel = idxr
+            .select(&x1, &[0.0, 5.0], 7, &mut st, &mut cache, &backend)
+            .unwrap();
+        assert_eq!(sel, vec![1], "query [0, 5] must pick slot 1");
+        // Handoff: slot 0 is the cold-start pool (zero head + zero
+        // second halves); slot 1 is the uniform column means [2.5, 2.5]
+        // RMS-normalized to [1, 1].
+        let got = cache.as_f32().unwrap();
+        for (i, (&g, &w)) in got.iter().zip([0.0, 0.0, 1.0, 1.0].iter()).enumerate() {
+            assert!((g - w).abs() < 1e-4, "idx_cache[{i}]: got {g}, want {w}");
+        }
+    }
+
+    /// Tiny HCA layer (hidden 4, 2 heads, head_dim 4, window 4) with an
+    /// identity-ish Q/KV path and a uniform-pooling ratio-128
+    /// compressor. `dense == true` builds the ratio-0 twin sharing every
+    /// weight and rope table.
+    fn tiny_hca_layer(dense: bool) -> (MlaV4Layer, MlaV4Cache) {
+        tiny_hca_layer_with_ropes(dense, test_rope(10000.0), test_rope(10000.0))
+    }
+
+    /// [`tiny_hca_layer`] with explicit rope tables (lets the
+    /// compress-table test split dense/compress thetas).
+    fn tiny_hca_layer_with_ropes(
+        dense: bool,
+        dense_rope: MlaV4RopeParams,
+        compress_rope: MlaV4RopeParams,
+    ) -> (MlaV4Layer, MlaV4Cache) {
+        let t = |v: &[f32], shape: Vec<usize>| Tensor::from_f32(v, shape).unwrap();
+        // q_b duplicates x into both heads; kv is identity; O is identity.
+        let qb = vec![
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let eye4: Vec<f32> = (0..16)
+            .map(|i| if i % 5 == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let m = MlaV4Config {
+            num_heads: 2,
+            q_lora_rank: 4,
+            qk_nope_head_dim: 2,
+            qk_rope_head_dim: 2,
+            head_dim: 4,
+            o_groups: 2,
+            o_lora_rank: 2,
+            window_size: 4,
+            norm_eps: 1e-6,
+            compress_ratio: if dense { 0 } else { 128 },
+            indexer: None,
+            dense_rope,
+            compress_rope,
+        };
+        let comp = if dense {
+            None
+        } else {
+            Some(
+                Dsv4Compressor::new(
+                    128,
+                    4,
+                    2,
+                    4,
+                    Linear::new(t(&eye4, vec![4, 4]), None).unwrap(),
+                    Linear::new(t(&[0.0; 16], vec![4, 4]), None).unwrap(),
+                    t(&[0.0; 4 * 128], vec![4, 128]),
+                    RMSNorm::new(t(&[1.0; 4], vec![4]), 1e-6).unwrap(),
+                    vec![0.0],
+                )
+                .unwrap(),
+            )
+        };
+        let layer = MlaV4Layer::new(
+            m,
+            Linear::new(t(&eye4, vec![4, 4]), None).unwrap(),
+            RMSNorm::new(t(&[1.0; 4], vec![4]), 1e-6).unwrap(),
+            Linear::new(t(&qb, vec![4, 8]), None).unwrap(),
+            Linear::new(t(&eye4, vec![4, 4]), None).unwrap(),
+            RMSNorm::new(t(&[1.0; 4], vec![4]), 1e-6).unwrap(),
+            t(&eye4, vec![4, 4]),
+            Linear::new(t(&eye4, vec![4, 4]), None).unwrap(),
+            vec![0.0, 0.0],
+            comp,
+            None,
+        )
+        .unwrap();
+        let cache = MlaV4Cache::new(4, 4, if dense { 0 } else { 2 }, 0).unwrap();
+        (layer, cache)
+    }
+
+    /// HCA boundary behavior: a ratio-128 layer matches its dense twin
+    /// bit-for-bit while nothing has pooled, then diverges once the
+    /// first window pools (pos 127) and the compressed key joins
+    /// attention. Also pins the pool content (uniform mean of a constant
+    /// stream, RMS-normalized, roped at slot position 0 = identity).
+    #[test]
+    fn hca_layer_matches_dense_until_first_pool_then_diverges() {
+        let (layer, mut cache) = tiny_hca_layer(false);
+        let (twin, mut twin_cache) = tiny_hca_layer(true);
+        let backend = CpuBackend::new();
+        let x = Tensor::from_f32(&[1.0, 1.0, 1.0, 1.0], vec![4]).unwrap();
+        for pos in 0..130 {
+            let mut out = Tensor::zeros(vec![4], DType::F32);
+            layer
+                .forward_decode(&x, &mut out, &mut cache, pos, &backend)
+                .unwrap();
+            let mut want = Tensor::zeros(vec![4], DType::F32);
+            twin.forward_decode(&x, &mut want, &mut twin_cache, pos, &backend)
+                .unwrap();
+            let (g, w) = (out.as_f32().unwrap(), want.as_f32().unwrap());
+            assert!(g.iter().all(|v| v.is_finite()), "pos {pos}: non-finite");
+            let diff: f32 = g.iter().zip(w.iter()).map(|(&a, &b)| (a - b).abs()).sum();
+            if pos < 127 {
+                assert_eq!(cache.comp_len, 0, "pos {pos}: nothing pooled yet");
+                assert!(
+                    diff < 1e-7,
+                    "pos {pos}: compress path inactive, must match dense (diff {diff})"
+                );
+            } else {
+                assert_eq!(cache.comp_len, 1, "pos {pos}: first window pooled");
+            }
+        }
+        // Uniform pool of a constant stream, RMS-normalized (rms == 1),
+        // roped at window-start 0 (theta 0 = identity).
+        let comp = cache.comp.as_f32().unwrap();
+        for (i, &v) in comp[..4].iter().enumerate() {
+            assert!((v - 1.0).abs() < 1e-4, "comp[{i}]: got {v}, want 1.0");
+        }
+        // Post-pool the compressed key joins: outputs must differ.
+        // (Position 130 continues the sequence; 129 already decoded.)
+        let mut out = Tensor::zeros(vec![4], DType::F32);
+        layer
+            .forward_decode(&x, &mut out, &mut cache, 130, &backend)
+            .unwrap();
+        let mut want = Tensor::zeros(vec![4], DType::F32);
+        twin.forward_decode(&x, &mut want, &mut twin_cache, 130, &backend)
+            .unwrap();
+        let (g, w) = (out.as_f32().unwrap(), want.as_f32().unwrap());
+        let diff: f32 = g.iter().zip(w.iter()).map(|(&a, &b)| (a - b).abs()).sum();
+        assert!(
+            diff > 1e-6,
+            "pos 130: compressed key must move the output (diff {diff})"
+        );
+    }
+
+    /// Compress layers rope at the compress table, not the dense one: a
+    /// ratio-128 layer built with dense theta 10000 / compress theta
+    /// 160000 (+YaRN) must carry the compress table, which must differ
+    /// from the dense table — with the dense twin as control.
+    ///
+    /// Rope dim 4 (two table entries): at dim 2 every table is the
+    /// single entry `base^0 == 1.0`, so the tables could never differ.
+    #[test]
+    fn compress_uses_compress_table_not_dense() {
+        use crate::model::rope_yarn::{YarnParams, build_yarn_inv_freq};
+        let t = |v: &[f32], shape: Vec<usize>| Tensor::from_f32(v, shape).unwrap();
+        let eye4: Vec<f32> = (0..16)
+            .map(|i| if i % 5 == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let dense = test_rope(10000.0);
+        let compress = MlaV4RopeParams {
+            freq_base: 160000.0,
+            factor: 16.0,
+            orig_ctx: 65536.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+        };
+        let yarn_of = |p: MlaV4RopeParams| YarnParams {
+            freq_base: p.freq_base,
+            factor: p.factor,
+            original_max_position_embeddings: p.orig_ctx,
+            beta_fast: p.beta_fast,
+            beta_slow: p.beta_slow,
+            mscale: 1.0,
+            mscale_all_dim: 1.0,
+        };
+        let want_compress = build_yarn_inv_freq(4, &yarn_of(compress));
+        let want_dense = build_yarn_inv_freq(4, &yarn_of(dense));
+        // Sanity: the two tables really differ past entry 0
+        // (`base^0 == 1.0` coincides by construction).
+        assert!(
+            (want_compress[1] - want_dense[1]).abs() > 1e-6,
+            "test setup: tables must differ"
+        );
+        let mk = |ratio: u32| {
+            let m = MlaV4Config {
+                num_heads: 2,
+                q_lora_rank: 4,
+                qk_nope_head_dim: 4,
+                qk_rope_head_dim: 4,
+                head_dim: 8,
+                o_groups: 2,
+                o_lora_rank: 2,
+                window_size: 4,
+                norm_eps: 1e-6,
+                compress_ratio: ratio,
+                indexer: None,
+                dense_rope: dense,
+                compress_rope: compress,
+            };
+            let comp = if ratio == 0 {
+                None
+            } else {
+                Some(
+                    Dsv4Compressor::new(
+                        128,
+                        8,
+                        4,
+                        4,
+                        Linear::new(t(&[0.1; 32], vec![4, 8]), None).unwrap(),
+                        Linear::new(t(&[0.1; 32], vec![4, 8]), None).unwrap(),
+                        t(&vec![0.0; 8 * 128], vec![8, 128]),
+                        RMSNorm::new(t(&[1.0; 8], vec![8]), 1e-6).unwrap(),
+                        want_compress.clone(),
+                    )
+                    .unwrap(),
+                )
+            };
+            MlaV4Layer::new(
+                m,
+                Linear::new(t(&eye4, vec![4, 4]), None).unwrap(),
+                RMSNorm::new(t(&[1.0; 4], vec![4]), 1e-6).unwrap(),
+                Linear::new(t(&[0.1; 64], vec![4, 16]), None).unwrap(),
+                Linear::new(t(&[0.1; 32], vec![4, 8]), None).unwrap(),
+                RMSNorm::new(t(&[1.0; 8], vec![8]), 1e-6).unwrap(),
+                t(&[0.0; 32], vec![8, 4]),
+                Linear::new(t(&eye4, vec![4, 4]), None).unwrap(),
+                vec![0.0, 0.0],
+                comp,
+                None,
+            )
+            .unwrap()
+        };
+        // Compress layer carries the compress table, not the dense one.
+        let layer = mk(128);
+        assert_eq!(layer.rope_inv_freq, want_compress);
+        assert_ne!(layer.rope_inv_freq, want_dense);
+        // Dense-twin control: same weights, ratio 0, carries dense.
+        let twin = mk(0);
+        assert_eq!(twin.rope_inv_freq, want_dense);
+    }
+
+    /// Tiny CSA layer (hidden 2, 1 head, head_dim 2, window 4) with a
+    /// uniform-pooling ratio-4 compressor and a 1-head indexer.
+    /// `dense == true` builds the ratio-0 twin sharing every weight and
+    /// rope table.
+    fn tiny_csa_layer(dense: bool) -> (MlaV4Layer, MlaV4Cache) {
+        let t = |v: &[f32], shape: Vec<usize>| Tensor::from_f32(v, shape).unwrap();
+        let eye2 = vec![1.0, 0.0, 0.0, 1.0];
+        // wkv duplicates into both overlap halves; wgate/ape are zero.
+        let dup = vec![1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0];
+        let mk_comp = || {
+            Dsv4Compressor::new(
+                4,
+                2,
+                2,
+                2,
+                Linear::new(t(&dup, vec![2, 4]), None).unwrap(),
+                Linear::new(t(&[0.0; 8], vec![2, 4]), None).unwrap(),
+                t(&[0.0; 16], vec![4, 4]),
+                RMSNorm::new(t(&[1.0, 1.0], vec![2]), 1e-6).unwrap(),
+                vec![0.0],
+            )
+            .unwrap()
+        };
+        let m = MlaV4Config {
+            num_heads: 1,
+            q_lora_rank: 2,
+            qk_nope_head_dim: 0,
+            qk_rope_head_dim: 2,
+            head_dim: 2,
+            o_groups: 1,
+            o_lora_rank: 2,
+            window_size: 4,
+            norm_eps: 1e-6,
+            compress_ratio: if dense { 0 } else { 4 },
+            indexer: if dense {
+                None
+            } else {
+                Some(MlaV4IndexerConfig {
+                    n_heads: 1,
+                    head_dim: 2,
+                    top_k: 2,
+                })
+            },
+            dense_rope: test_rope(10000.0),
+            compress_rope: test_rope(10000.0),
+        };
+        let (comp, idxr) = if dense {
+            (None, None)
+        } else {
+            (
+                Some(mk_comp()),
+                Some(
+                    Dsv4Indexer::new(
+                        1,
+                        2,
+                        2,
+                        2,
+                        Linear::new(t(&eye2, vec![2, 2]), None).unwrap(),
+                        Linear::new(t(&[1.0, 1.0], vec![2, 1]), None).unwrap(),
+                        mk_comp(),
+                        vec![0.0],
+                    )
+                    .unwrap(),
+                ),
+            )
+        };
+        let layer = MlaV4Layer::new(
+            m,
+            Linear::new(t(&eye2, vec![2, 2]), None).unwrap(),
+            RMSNorm::new(t(&[1.0, 1.0], vec![2]), 1e-6).unwrap(),
+            Linear::new(t(&eye2, vec![2, 2]), None).unwrap(),
+            Linear::new(t(&eye2, vec![2, 2]), None).unwrap(),
+            RMSNorm::new(t(&[1.0, 1.0], vec![2]), 1e-6).unwrap(),
+            t(&eye2, vec![2, 2]),
+            Linear::new(t(&eye2, vec![2, 2]), None).unwrap(),
+            vec![0.0],
+            comp,
+            idxr,
+        )
+        .unwrap();
+        let cache =
+            MlaV4Cache::new(4, 2, if dense { 0 } else { 3 }, if dense { 0 } else { 2 }).unwrap();
+        (layer, cache)
+    }
+
+    /// CSA layer: matches its dense twin until the first pool (pos 3),
+    /// then pools on every 4th token and keeps selecting. The cold-start
+    /// slot 0 is `[0, 0]`; slot 1 is the uniform column means of phase 1
+    /// (`[0, 2]` tokens over a real head), RMS-normalized to `[1, 1]`
+    /// up to the head/tail mixing — asserted here through the layer
+    /// cache rather than re-derived.
+    #[test]
+    fn csa_layer_pools_and_selects_on_schedule() {
+        let (layer, mut cache) = tiny_csa_layer(false);
+        let (twin, mut twin_cache) = tiny_csa_layer(true);
+        let backend = CpuBackend::new();
+        let x0 = Tensor::from_f32(&[3.0, 0.0], vec![2]).unwrap();
+        let x1 = Tensor::from_f32(&[0.0, 2.0], vec![2]).unwrap();
+        for pos in 0..8 {
+            let x = if pos < 4 { &x0 } else { &x1 };
+            let mut out = Tensor::zeros(vec![2], DType::F32);
+            layer
+                .forward_decode(x, &mut out, &mut cache, pos, &backend)
+                .unwrap();
+            let mut want = Tensor::zeros(vec![2], DType::F32);
+            twin.forward_decode(x, &mut want, &mut twin_cache, pos, &backend)
+                .unwrap();
+            let (g, w) = (out.as_f32().unwrap(), want.as_f32().unwrap());
+            assert!(g.iter().all(|v| v.is_finite()), "pos {pos}: non-finite");
+            let want_len = if pos < 3 {
+                0
+            } else if pos < 7 {
+                1
+            } else {
+                2
+            };
+            assert_eq!(cache.comp_len, want_len, "pos {pos}: pool schedule");
+            if pos < 3 {
+                let diff: f32 = g.iter().zip(w.iter()).map(|(&a, &b)| (a - b).abs()).sum();
+                assert!(
+                    diff < 1e-7,
+                    "pos {pos}: pre-pool must match dense (diff {diff})"
+                );
+            }
+        }
+        // Slot 1 pooled over a real head: uniform column means [2.5, 2.5]
+        // RMS-normalized. (Slot 0 is the cold-start pool; covered pins
+        // its degenerate value in the indexer test.)
+        let comp = cache.comp.as_f32().unwrap();
+        for (i, &v) in comp[2..4].iter().enumerate() {
+            assert!((v - 1.0).abs() < 1e-4, "comp slot 1 dim {i}: got {v}");
+        }
+        // Post-pool the compressed keys join: the output must diverge
+        // from the dense twin (mirrors the HCA divergence check).
+        let mut out = Tensor::zeros(vec![2], DType::F32);
+        layer
+            .forward_decode(&x1, &mut out, &mut cache, 8, &backend)
+            .unwrap();
+        let mut want = Tensor::zeros(vec![2], DType::F32);
+        twin.forward_decode(&x1, &mut want, &mut twin_cache, 8, &backend)
+            .unwrap();
+        let (g, w) = (out.as_f32().unwrap(), want.as_f32().unwrap());
+        let diff: f32 = g.iter().zip(w.iter()).map(|(&a, &b)| (a - b).abs()).sum();
+        assert!(
+            diff > 1e-6,
+            "pos 8: compressed keys must move the output (diff {diff})"
+        );
+        // Selection membership on discriminating phases: a phase-1 query
+        // (`[0, 5]`, positive only on the phase-1 slot) must rank slot 1
+        // first — slot 0 is the cold-start pool and scores exactly 0.
+        let idxr = layer.indexer.as_ref().unwrap();
+        let sel = idxr
+            .select(
+                &[0.0, 2.0],
+                &[0.0, 5.0],
+                9,
+                cache.idx_state.as_mut().unwrap(),
+                &mut cache.idx_cache,
+                &backend,
+            )
+            .unwrap();
+        assert_eq!(sel, vec![1, 0], "phase-1 query must rank slot 1 first");
+    }
+
+    /// A pooled slot that does not extend `comp_len` is a caller bug:
+    /// pre-seeding `comp_len` ahead of the pool boundary errors loudly
+    /// instead of punching a hole in the attention set.
+    #[test]
+    fn compressed_slot_mismatch_is_an_error() {
+        let (layer, mut cache) = tiny_csa_layer(false);
+        let backend = CpuBackend::new();
+        let x0 = Tensor::from_f32(&[3.0, 0.0], vec![2]).unwrap();
+        for pos in 0..3 {
+            let mut out = Tensor::zeros(vec![2], DType::F32);
+            layer
+                .forward_decode(&x0, &mut out, &mut cache, pos, &backend)
+                .unwrap();
+        }
+        // Pos 3 pools slot 0; lie about the pooled prefix first.
+        cache.comp_len = 7;
+        let mut out = Tensor::zeros(vec![2], DType::F32);
+        let err = layer
+            .forward_decode(&x0, &mut out, &mut cache, 3, &backend)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pooled slot"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A ratio-128 layer whose compressed region is too small overflows
+    /// it at the second pool boundary instead of writing OOB. (A
+    /// zero-slot region would abort even earlier — `as_f32` on an empty
+    /// buffer trips the debug UB checks — so the smallest meaningful
+    /// overflow is one slot holding the first pool.)
+    #[test]
+    fn compressed_rows_overflow_is_an_error() {
+        let (layer, _) = tiny_hca_layer(false);
+        // One slot: the first pool (pos 127) fits, the second (pos 255)
+        // does not.
+        let mut cache = MlaV4Cache::new(4, 4, 1, 0).unwrap();
+        let backend = CpuBackend::new();
+        let x = Tensor::from_f32(&[1.0, 1.0, 1.0, 1.0], vec![4]).unwrap();
+        for pos in 0..255 {
+            let mut out = Tensor::zeros(vec![4], DType::F32);
+            layer
+                .forward_decode(&x, &mut out, &mut cache, pos, &backend)
+                .unwrap();
+        }
+        assert_eq!(cache.comp_len, 1);
+        // Pos 255 pools slot 1 into a one-row region.
+        let mut out = Tensor::zeros(vec![4], DType::F32);
+        let err = layer
+            .forward_decode(&x, &mut out, &mut cache, 255, &backend)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds comp rows"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// An indexer selection past the pooled prefix errors instead of
+    /// reading unpooled (zero) rows into attention.
+    #[test]
+    fn indexer_selection_beyond_pooled_is_an_error() {
+        let (layer, mut cache) = tiny_csa_layer(false);
+        let backend = CpuBackend::new();
+        let x0 = Tensor::from_f32(&[3.0, 0.0], vec![2]).unwrap();
+        let x1 = Tensor::from_f32(&[0.0, 2.0], vec![2]).unwrap();
+        for pos in 0..8 {
+            let x = if pos < 4 { &x0 } else { &x1 };
+            let mut out = Tensor::zeros(vec![2], DType::F32);
+            layer
+                .forward_decode(x, &mut out, &mut cache, pos, &backend)
+                .unwrap();
+        }
+        assert_eq!(cache.comp_len, 2);
+        // Rewind the pooled prefix: the indexer still sees 2 pooled
+        // slots at pos 8 and selects slot 1 past the prefix.
+        cache.comp_len = 1;
+        let mut out = Tensor::zeros(vec![2], DType::F32);
+        let err = layer
+            .forward_decode(&x1, &mut out, &mut cache, 8, &backend)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("beyond pooled"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// `top_k` clamps to the pooled prefix: top-4 over 1 pooled slot
+    /// selects exactly that slot.
+    #[test]
+    fn indexer_topk_clamps_to_pooled() {
+        let idxr = tiny_indexer_cfg(4, &[1.0, 1.0]);
+        let backend = CpuBackend::new();
+        let mut st = Dsv4CompressorState::new(4, 4).unwrap();
+        let mut cache = Tensor::zeros(vec![2, 2], DType::F32);
+        let x0 = vec![3.0, 0.0];
+        for pos in 0..3 {
+            let sel = idxr
+                .select(&x0, &[0.0, 5.0], pos, &mut st, &mut cache, &backend)
+                .unwrap();
+            assert!(sel.is_empty(), "pos {pos}: nothing pooled yet");
+        }
+        let sel = idxr
+            .select(&x0, &[0.0, 5.0], 3, &mut st, &mut cache, &backend)
+            .unwrap();
+        assert_eq!(sel, vec![0], "top_k=4 over 1 pooled slot clamps to [0]");
+    }
+
+    /// Zero head weights score every slot 0: selection is the stable
+    /// index order regardless of query direction (the `wh == 0` fast
+    /// path skips accumulation without changing the result).
+    #[test]
+    fn indexer_zero_weight_heads_select_in_index_order() {
+        let idxr = tiny_indexer_cfg(1, &[0.0, 0.0]);
+        let backend = CpuBackend::new();
+        let mut st = Dsv4CompressorState::new(4, 4).unwrap();
+        let mut cache = Tensor::zeros(vec![2, 2], DType::F32);
+        let x0 = vec![3.0, 0.0];
+        let x1 = vec![0.0, 2.0];
+        for pos in 0..4 {
+            idxr.select(&x0, &[0.0, 5.0], pos, &mut st, &mut cache, &backend)
+                .unwrap();
+        }
+        for pos in 4..7 {
+            idxr.select(&x1, &[0.0, 5.0], pos, &mut st, &mut cache, &backend)
+                .unwrap();
+        }
+        // Two slots pooled; every score is 0, so top-1 is slot 0 for
+        // either query direction.
+        let sel = idxr
+            .select(&x1, &[0.0, 5.0], 7, &mut st, &mut cache, &backend)
+            .unwrap();
+        assert_eq!(sel, vec![0], "zero weights must select slot 0");
+        let sel = idxr
+            .select(&x1, &[5.0, 0.0], 8, &mut st, &mut cache, &backend)
+            .unwrap();
+        assert_eq!(sel, vec![0], "zero weights must select slot 0");
+    }
+
+    /// A one-row indexer cache overflows at the second pool boundary
+    /// instead of writing OOB.
+    #[test]
+    fn indexer_cache_slot_overflow_is_an_error() {
+        let idxr = tiny_indexer();
+        let backend = CpuBackend::new();
+        let mut st = Dsv4CompressorState::new(4, 4).unwrap();
+        let mut cache = Tensor::zeros(vec![1, 2], DType::F32);
+        let x0 = vec![3.0, 0.0];
+        let x1 = vec![0.0, 2.0];
+        for pos in 0..7 {
+            let x = if pos < 4 { &x0 } else { &x1 };
+            idxr.select(x, &[0.0, 5.0], pos, &mut st, &mut cache, &backend)
+                .unwrap();
+        }
+        // Pos 7 pools slot 1 into a one-row cache.
+        let err = idxr
+            .select(&x1, &[0.0, 5.0], 7, &mut st, &mut cache, &backend)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds cache rows"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Compressed-region sizing: `max_seq_len / ratio + 1` slots on the
+    /// main region plus the indexer's private region; zero-slot on dense.
+    #[test]
+    fn v4_cache_sizes_compressed_region() {
+        // Ratio 4 over 512 tokens: 128 pooled + 1.
+        let csa = MlaV4Cache::new(128, 512, 129, 128).unwrap();
+        assert_eq!(csa.ring.shape(), &[128, 512]);
+        assert_eq!(csa.comp.shape(), &[129, 512]);
+        assert_eq!(csa.idx_cache.shape(), &[129, 128]);
+        assert_eq!(csa.len, 0);
+        assert_eq!(csa.comp_len, 0);
+        // Ratio 128 over 512 tokens: 4 pooled + 1; no indexer region.
+        let hca = MlaV4Cache::new(128, 512, 5, 0).unwrap();
+        assert_eq!(hca.comp.shape(), &[5, 512]);
+        assert_eq!(hca.idx_cache.shape(), &[5, 0]);
+        // Dense: zero-slot everywhere past the ring.
+        let dense = MlaV4Cache::new(128, 512, 0, 0).unwrap();
+        assert_eq!(dense.comp.shape(), &[0, 512]);
+        assert_eq!(dense.idx_cache.shape(), &[0, 0]);
+    }
+
+    /// `reset` drops both compressor states and rewinds the counters, so
+    /// a re-decoded prefix reproduces its outputs bit-for-bit.
+    #[test]
+    fn reset_drops_compressor_states() {
+        let (layer, mut cache) = tiny_hca_layer(false);
+        let backend = CpuBackend::new();
+        let x = Tensor::from_f32(&[1.0, 1.0, 1.0, 1.0], vec![4]).unwrap();
+        let mut first: Vec<Vec<f32>> = Vec::new();
+        for pos in 0..128 {
+            let mut out = Tensor::zeros(vec![4], DType::F32);
+            layer
+                .forward_decode(&x, &mut out, &mut cache, pos, &backend)
+                .unwrap();
+            if pos < 3 {
+                first.push(out.as_f32().unwrap().to_vec());
+            }
+        }
+        assert_eq!(cache.comp_len, 1);
+        assert!(cache.comp_state.is_some());
+        cache.reset();
+        assert_eq!(cache.len, 0);
+        assert_eq!(cache.comp_len, 0);
+        assert!(cache.comp_state.is_none());
+        assert!(cache.idx_state.is_none());
+        for (pos, want) in first.iter().enumerate() {
+            let mut out = Tensor::zeros(vec![4], DType::F32);
+            layer
+                .forward_decode(&x, &mut out, &mut cache, pos, &backend)
+                .unwrap();
+            assert_eq!(out.as_f32().unwrap(), want.as_slice());
+        }
+    }
+
+    /// Compressor state construction rejects bad ratios and a zero
+    /// projected width; happy paths size `coff * ratio * wide` with the
+    /// score rows seeded to `-inf` (unwritten rows contribute nothing).
+    #[test]
+    fn compressor_state_rejects_bad_geometry() {
+        for bad_ratio in [0, 1, 3, 5, 127, 129] {
+            assert!(
+                Dsv4CompressorState::new(bad_ratio, 8).is_err(),
+                "ratio {bad_ratio} must be rejected"
+            );
+        }
+        assert!(Dsv4CompressorState::new(4, 0).is_err());
+        assert!(Dsv4CompressorState::new(128, 0).is_err());
+        // Overlap ratio 4: coff 2.
+        let st = Dsv4CompressorState::new(4, 8).unwrap();
+        assert_eq!(st.kv_state.len(), 2 * 4 * 8);
+        assert_eq!(st.score_state.len(), 2 * 4 * 8);
+        assert!(st.kv_state.iter().all(|&v| v == 0.0));
+        assert!(st.score_state.iter().all(|&s| s == f32::NEG_INFINITY));
+        // Plain ratio 128: coff 1.
+        let st = Dsv4CompressorState::new(128, 4).unwrap();
+        assert_eq!(st.kv_state.len(), 128 * 4);
+        assert_eq!(st.score_state.len(), 128 * 4);
+        assert!(st.score_state.iter().all(|&s| s == f32::NEG_INFINITY));
     }
 
     /// Constructor rejects mismatched geometry loudly (never panics on
@@ -2508,7 +3837,9 @@ mod tests {
                 norm(4),
                 good_oa.clone(),
                 lin(4, 8),
-                vec![0.0]
+                vec![0.0],
+                None,
+                None
             )
             .unwrap_err()
             .to_string()
@@ -2527,7 +3858,9 @@ mod tests {
                 norm(4),
                 good_oa.clone(),
                 lin(4, 8),
-                vec![0.0; 3]
+                vec![0.0; 3],
+                None,
+                None
             )
             .unwrap_err()
             .to_string()
@@ -2545,7 +3878,9 @@ mod tests {
                 norm(4),
                 t(&[0.0; 8], vec![4, 2]),
                 lin(2, 8),
-                vec![0.0, 0.0]
+                vec![0.0, 0.0],
+                None,
+                None
             )
             .unwrap_err()
             .to_string()
@@ -2569,14 +3904,16 @@ mod tests {
                     norm(4),
                     good_oa.clone(),
                     lin(4, 8),
-                    vec![0.0, 0.0]
+                    vec![0.0, 0.0],
+                    None,
+                    None
                 )
                 .is_err()
             );
         }
         // Cache validates too.
-        assert!(MlaV4Cache::new(0, 4).is_err());
-        assert!(MlaV4Cache::new(4, 0).is_err());
+        assert!(MlaV4Cache::new(0, 4, 0, 0).is_err());
+        assert!(MlaV4Cache::new(4, 0, 0, 0).is_err());
     }
 
     /// Sinks only enter the denominator: with a huge sink the output
@@ -2594,7 +3931,7 @@ mod tests {
         let base = out.as_f32().unwrap().to_vec();
 
         layer.sinks = vec![50.0, 50.0];
-        let mut cache2 = MlaV4Cache::new(4, 4).unwrap();
+        let mut cache2 = MlaV4Cache::new(4, 4, 0, 0).unwrap();
         let mut out2 = Tensor::zeros(vec![8], DType::F32);
         layer
             .forward_decode(&x, &mut out2, &mut cache2, 0, &backend)
@@ -2612,7 +3949,7 @@ mod tests {
         // O projection by hand (plain loops over the W_OA/W_OB constants,
         // no backend calls) for an independent check of the whole tail.
         layer.sinks = vec![f32::NEG_INFINITY, f32::NEG_INFINITY];
-        let mut cache3 = MlaV4Cache::new(4, 4).unwrap();
+        let mut cache3 = MlaV4Cache::new(4, 4, 0, 0).unwrap();
         let mut out3 = Tensor::zeros(vec![8], DType::F32);
         layer
             .forward_decode(&x, &mut out3, &mut cache3, 0, &backend)

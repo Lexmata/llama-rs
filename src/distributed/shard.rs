@@ -45,6 +45,18 @@ fn reject_unimplemented_forward_path(arch: crate::model::Architecture) -> Result
     }
 }
 
+/// V4 has a local forward path but no sharded one: a shard holding V4
+/// layers would fail deep in the V2/V3 builder, so refuse by name.
+/// Pure (no loader needed) so the refusal itself is unit-testable.
+fn reject_v4_distributed(arch: crate::model::Architecture) -> Result<(), Status> {
+    if arch == crate::model::Architecture::DeepSeekV4 {
+        return Err(Status::invalid_argument(
+            crate::model::deepseek_v4::V4_DISTRIBUTED_UNSUPPORTED.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Split a `[hidden]` or `[T, hidden]` f32 tensor into T row tensors. The
 /// caller has already checked that `hidden_size` divides the data.
 fn split_rows(hidden: &Tensor, hidden_size: usize) -> Result<Vec<Tensor>, Status> {
@@ -1227,6 +1239,10 @@ impl ShardService for ShardServer {
             // KDA layers and surfaces as an opaque internal error on the
             // far side of the wire.
             reject_unimplemented_forward_path(loader.architecture())?;
+            // V4 runs locally but has no pipeline-parallel sharding yet:
+            // refuse here rather than falling into the V2/V3 layer
+            // builder below, which would fail deep in a tensor lookup.
+            reject_v4_distributed(loader.architecture())?;
 
             if loader.architecture().uses_mla() {
                 let layers = crate::model::deepseek::load_deepseek_layers_in(
@@ -1641,7 +1657,7 @@ mod sequence_table_tests {
 
 #[cfg(test)]
 mod unimplemented_forward_path_tests {
-    use super::reject_unimplemented_forward_path;
+    use super::{reject_unimplemented_forward_path, reject_v4_distributed};
     use crate::model::Architecture;
 
     /// The coordinator refuses Glm5Next before it ever configures a shard,
@@ -1670,6 +1686,7 @@ mod unimplemented_forward_path_tests {
         for arch in [
             Architecture::GlmMoeDsa,
             Architecture::DeepSeekV3,
+            Architecture::DeepSeekV4,
             Architecture::KimiK2,
             Architecture::Llama,
         ] {
@@ -1678,5 +1695,21 @@ mod unimplemented_forward_path_tests {
                 "{arch:?} has a forward path and must load"
             );
         }
+    }
+
+    /// V4 loads locally but must never reach the sharded V2/V3 builder:
+    /// the refusal names the model and the mode, and non-V4 passes through.
+    #[test]
+    fn v4_is_refused_distributed_by_name() {
+        let status = reject_v4_distributed(Architecture::DeepSeekV4)
+            .expect_err("V4 has no sharded path and must be refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let msg = status.message();
+        assert!(
+            msg.contains("DeepSeek-V4") && msg.contains("distributed"),
+            "the refusal must name the model and the mode: {msg}"
+        );
+        assert!(reject_v4_distributed(Architecture::DeepSeekV3).is_ok());
+        assert!(reject_v4_distributed(Architecture::Llama).is_ok());
     }
 }

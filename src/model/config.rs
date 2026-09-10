@@ -211,9 +211,11 @@ pub struct ModelConfig {
     /// Clamped-SwiGLU limits (DeepSeek V4). Both vectors empty (the default)
     /// means unclamped; a present per-layer entry clamps that layer's
     /// experts.
+    #[serde(default)]
     pub swiglu_clamp: SwigluClampConfig,
     /// Hybrid compressed-attention parameters (DeepSeek V4). `None` for
     /// every other family.
+    #[serde(default)]
     pub v4_attn: Option<V4AttnConfig>,
 }
 
@@ -272,6 +274,22 @@ pub struct V4AttnConfig {
     /// Compress-path rope base (`{arch}.attention.compress_rope_freq_base`,
     /// 160000.0). YaRN factor/origin/betas ride the shared rope keys.
     pub compress_rope_base: f32,
+    /// Grouped-O output groups (`{arch}.attention.output_group_count`, 8).
+    /// Needed by every layer (dense ones included), so it lives here
+    /// rather than behind the compress-gated indexer fields.
+    ///
+    /// `#[serde(default)]`: a missing key deserializes to `0`, which the
+    /// downstream builder rejects loudly — the same failure as a
+    /// zero-valued key today, never a silently valid config.
+    #[serde(default)]
+    pub o_groups: usize,
+    /// Per-group output LoRA rank (`{arch}.attention.output_lora_rank`,
+    /// 1024).
+    ///
+    /// `#[serde(default)]`: see `o_groups` — missing deserializes to `0`
+    /// and fails loudly downstream, same as today.
+    #[serde(default)]
+    pub o_lora_rank: usize,
 }
 
 impl Default for ModelConfig {

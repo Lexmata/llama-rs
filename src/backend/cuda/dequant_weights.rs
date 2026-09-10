@@ -189,8 +189,9 @@ impl GpuWeightStore {
 ///
 /// MXFP4 (and the IQ/TQ families) are intentionally absent: those tensors
 /// take the host-dequantize + F32 upload fallback in `upload_weight`.
-/// Correct but VRAM-hungry — a `vec_mat_qmxfp4` kernel is tracked for the
-/// V4 builder phase.
+/// Correct but VRAM-hungry. Tracked loan from the V4 work — missing: a
+/// `vec_mat_qmxfp4` kernel; acceptance: the kernel plus a VRAM-ceiling
+/// check showing a full V4 upload stays within budget.
 fn has_quantized_kernel(dtype: DType) -> bool {
     matches!(
         dtype,

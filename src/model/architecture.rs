@@ -3,7 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 /// Supported model architectures
+///
+/// `#[non_exhaustive]`: new architectures arrive with new model families,
+/// and each addition would otherwise break every downstream exhaustive
+/// match. Matches *inside* this crate stay exhaustive; external consumers
+/// need a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Architecture {
     // LLaMA family
     Llama,
@@ -64,10 +70,9 @@ pub enum Architecture {
     /// shared-expert gate, routed_scaling_factor.
     DeepSeekV3,
     /// DeepSeek-V4-Flash — hybrid compressed attention (CSA/HCA per-layer
-    /// compress schedule + indexer), mHC multi-stream residuals, sqrtsoftplus
-    /// MoE scoring, clamped SwiGLU, MXFP4 routed experts. Configuration
-    /// parses; the forward path is not implemented yet (see
-    /// [`Self::unimplemented_forward_path_reason`]).
+    /// compress schedule + indexer), hyper-connection multi-stream
+    /// residuals, sqrtsoftplus MoE scoring, clamped SwiGLU, MXFP4 routed
+    /// experts. Forward path: [`crate::model::deepseek_v4`] (CPU).
     DeepSeekV4,
     /// Moonshot Kimi K2 family (K2 / K2.5 / K2.6) — DeepSeek V3 backbone with
     /// a Kimi-specific tokenizer and (optional) MoonViT vision wrapper.
@@ -515,16 +520,6 @@ impl Architecture {
     /// having checked. Every one of them must refuse for the same reason
     /// and say so in the same words.
     pub fn unimplemented_forward_path_reason(&self) -> Option<String> {
-        if matches!(self, Self::DeepSeekV4) {
-            return Some(format!(
-                "{} carries hybrid compressed attention (CSA/HCA compress \
-                 schedule + indexer), mHC multi-stream residuals, sqrtsoftplus \
-                 MoE scoring and MXFP4 experts; llama-rs can read its \
-                 configuration but has no forward path for it yet, so it \
-                 cannot be loaded",
-                self.as_str()
-            ));
-        }
         if self.is_hybrid_linear_attention() {
             return Some(format!(
                 "{} interleaves linear-attention and full-attention layers; \
@@ -877,10 +872,12 @@ mod tests {
         assert!(Architecture::DeepSeekV4.is_llama_like());
         assert!(!Architecture::DeepSeekV4.has_combined_qkv());
         assert!(!Architecture::DeepSeekV4.uses_gelu());
+        // The V4 forward path (hyper-connections + hybrid compressed
+        // attention + hash/sqrtsoftplus MoE) is implemented: no refusal.
         assert!(
             Architecture::DeepSeekV4
                 .unimplemented_forward_path_reason()
-                .is_some()
+                .is_none()
         );
     }
 

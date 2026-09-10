@@ -288,7 +288,14 @@ impl MhcBlock {
     pub fn coefficients(&self, streams: &[f32]) -> ModelResult<MhcCoefficients> {
         self.check_streams(streams, "coefficients")?;
         let n = self.config.mult;
-        let flat_len = n * self.hidden_size;
+        // `n` and `hidden_size` are checkpoint-controlled; a wrapped
+        // `n * hidden` would slice the projection rows out of bounds below.
+        let flat_len = n.checked_mul(self.hidden_size).ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "mHC coefficients: {n} streams of {} (n * hidden) does not fit a usize",
+                self.hidden_size
+            ))
+        })?;
 
         // RMSNorm over the whole flattened residual, kept as a single
         // divide (the paper's Eq (15)-(16)) rather than a normalized copy:
@@ -353,7 +360,16 @@ impl MhcBlock {
     /// ignores its tail. `label` names the method for the message.
     fn check_streams(&self, streams: &[f32], label: &str) -> ModelResult<()> {
         let n = self.config.mult;
-        let flat_len = n * self.hidden_size;
+        // Checkpoint-controlled product: wrapping it would turn the length
+        // comparison below into a pass on a short buffer and slice OOB in
+        // the caller, so the overflow is refused by name instead.
+        let flat_len = n.checked_mul(self.hidden_size).ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "mHC {label}: {n} streams of {} (n * hidden) does not fit a usize, got {} elements",
+                self.hidden_size,
+                streams.len()
+            ))
+        })?;
         if streams.len() != flat_len {
             return Err(ModelError::ConfigError(format!(
                 "mHC {label} expected {flat_len} residual elements ({n} \
@@ -402,7 +418,12 @@ impl MhcBlock {
                 layer_out.len()
             )));
         }
-        let mut next = vec![0f32; n * c];
+        let flat_len = n.checked_mul(c).ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "mHC write: {n} streams of {c} (n * hidden) does not fit a usize"
+            ))
+        })?;
+        let mut next = vec![0f32; flat_len];
         for i in 0..n {
             let dst = &mut next[i * c..(i + 1) * c];
             for k in 0..n {
@@ -457,6 +478,145 @@ impl MhcBlock {
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// The final collapse from `[n * hidden]` streams to one `[hidden]` vector
+/// for the LM head (DeepSeek-V4 `Transformer.hc_head`, GLM's head twin).
+///
+/// Unlike [`MhcBlock::collapse`] (a plain mean), the head is a learned
+/// per-stream weighted sum: `w = sigmoid(scale * (proj @ x)/r + base) +
+/// eps`, `y = sum_i w_i * stream_i`, with the same flattened-RMS `r` the
+/// blocks fold into their projection. `eps` plays both epsilon roles the
+/// reference gives two names (`norm_eps` inside the rsqrt, `hc_eps` on the
+/// weight floor); the checkpoint carries 1e-6 for both, so one value
+/// serves.
+#[derive(Debug, Clone)]
+pub struct MhcHead {
+    /// Head projection, `[mult, mult * hidden]` (the checkpoint's
+    /// `hc_head_fn`, output features first).
+    proj: Tensor,
+    /// Static per-stream biases, `[mult]`.
+    base: Vec<f32>,
+    /// Learnable gate on the dynamic term (scalar).
+    scale: f32,
+    /// Floor added to every stream weight.
+    eps: f32,
+    mult: usize,
+    hidden_size: usize,
+}
+
+impl MhcHead {
+    /// Build from the checkpoint's three head tensors. Shapes are checked
+    /// rather than trusted, for the same reason as [`MhcBlock::new`]: a
+    /// transposed projection multiplies without erroring and yields
+    /// reasonable-looking garbage.
+    pub fn new(
+        proj: Tensor,
+        base: &Tensor,
+        scale: &Tensor,
+        mult: usize,
+        hidden_size: usize,
+        eps: f32,
+    ) -> ModelResult<Self> {
+        if mult == 0 || hidden_size == 0 {
+            return Err(ModelError::ConfigError(format!(
+                "mHC head needs nonzero mult and hidden size, got {mult} and {hidden_size}"
+            )));
+        }
+        let flat_len = mult.checked_mul(hidden_size).ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "mHC head mult {mult} times hidden size {hidden_size} does not fit a usize"
+            ))
+        })?;
+        if proj.shape() != [mult, flat_len] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "hc_head_fn".into(),
+                expected: vec![mult, flat_len],
+                got: proj.shape().to_vec(),
+            });
+        }
+        if base.numel() != mult {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "hc_head_base".into(),
+                expected: vec![mult],
+                got: base.shape().to_vec(),
+            });
+        }
+        if scale.numel() != 1 {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "hc_head_scale".into(),
+                expected: vec![1],
+                got: scale.shape().to_vec(),
+            });
+        }
+        let base_f32 = base
+            .as_f32()
+            .map_err(|e| ModelError::ConfigError(format!("hc_head_base must be f32: {e}")))?;
+        let scale_f32 = scale
+            .as_f32()
+            .map_err(|e| ModelError::ConfigError(format!("hc_head_scale must be f32: {e}")))?;
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(ModelError::ConfigError(format!(
+                "mHC head eps {eps} is not finite non-negative"
+            )));
+        }
+        Ok(Self {
+            proj,
+            base: base_f32.to_vec(),
+            scale: scale_f32[0],
+            eps,
+            mult,
+            hidden_size,
+        })
+    }
+
+    /// Collapse `[mult * hidden]` streams to one `[hidden]` vector.
+    pub fn forward(&self, streams: &[f32]) -> ModelResult<Vec<f32>> {
+        // Checkpoint-controlled product: a wrapped length would slice the
+        // projection rows and streams out of bounds below.
+        let flat_len = self.mult.checked_mul(self.hidden_size).ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "mHC head: {} streams of {} (n * hidden) does not fit a usize, got {} elements",
+                self.mult,
+                self.hidden_size,
+                streams.len()
+            ))
+        })?;
+        if streams.len() != flat_len {
+            return Err(ModelError::ConfigError(format!(
+                "mHC head expected {flat_len} residual elements ({} streams of {}), got {}",
+                self.mult,
+                self.hidden_size,
+                streams.len()
+            )));
+        }
+        let sum_sq: f32 = streams.iter().map(|v| v * v).sum();
+        let r = ((sum_sq / flat_len as f32) + self.eps).sqrt();
+        let inv_r = if r > 0.0 && r.is_finite() {
+            1.0 / r
+        } else {
+            1.0
+        };
+        let proj = self
+            .proj
+            .as_f32()
+            .map_err(|e| ModelError::ConfigError(format!("hc_head_fn must be f32: {e}")))?;
+        let c = self.hidden_size;
+        let mut out = vec![0f32; c];
+        for i in 0..self.mult {
+            let row = &proj[i * flat_len..(i + 1) * flat_len];
+            let dot: f32 = row.iter().zip(streams).map(|(w, x)| w * x).sum::<f32>();
+            let w = sigmoid(self.scale * dot * inv_r + self.base[i]) + self.eps;
+            if w == 0.0 {
+                continue;
+            }
+            let stream = &streams[i * c..(i + 1) * c];
+            for (dst, src) in out.iter_mut().zip(stream) {
+                *dst += w * src;
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Project a raw `[n, n]` score matrix onto the doubly stochastic
@@ -1605,5 +1765,80 @@ mod tests {
             "the leading n^2 rows must NOT look like an identity mixer, or \
              the measurement does not discriminate between the two layouts"
         );
+    }
+
+    /// The head is a sigmoid-weighted collapse, not a mean: with a
+    /// selecting projection the output is the per-stream sigmoid weights
+    /// times the streams, plus the eps floor. Hand-computed (r =
+    /// sqrt(7.5 + 1e-6), w0 = sigmoid(1/r) + eps, w1 = sigmoid(4/r) +
+    /// eps), so a plain-mean implementation fails far outside tolerance.
+    #[test]
+    fn head_collapses_with_sigmoid_weights_not_a_mean() {
+        let streams = vec![1.0f32, 2.0, 3.0, 4.0];
+        // Row 0 selects streams[0] (= 1), row 1 selects streams[3] (= 4).
+        let proj = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], vec![2, 4]).unwrap();
+        let base = Tensor::from_f32(&[0.0, 0.0], vec![2]).unwrap();
+        let scale = Tensor::from_f32(&[1.0], vec![1]).unwrap();
+        let head = MhcHead::new(proj, &base, &scale, 2, 2, 1e-6).unwrap();
+        let got = head.forward(&streams).unwrap();
+        let r = (7.5f32 + 1e-6).sqrt();
+        let w0 = 1.0 / (1.0 + (-1.0 / r).exp()) + 1e-6;
+        let w1 = 1.0 / (1.0 + (-4.0 / r).exp()) + 1e-6;
+        let want = [w0 * 1.0 + w1 * 3.0, w0 * 2.0 + w1 * 4.0];
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-5, "dim {i}: got {g}, want {w}");
+        }
+        // A mean would give [2.0, 3.0]; the weighted head must differ.
+        assert!((got[0] - 2.0).abs() > 0.5);
+    }
+
+    /// Head constructor rejects misshapen tensors loudly: a transposed
+    /// projection, a short base, a non-scalar scale, and a zero mult.
+    #[test]
+    fn head_rejects_bad_geometry() {
+        let proj = Tensor::from_f32(&[0.0; 8], vec![2, 4]).unwrap();
+        let base = Tensor::from_f32(&[0.0, 0.0], vec![2]).unwrap();
+        let scale = Tensor::from_f32(&[1.0], vec![1]).unwrap();
+        assert!(MhcHead::new(proj.clone(), &base, &scale, 2, 2, 1e-6).is_ok());
+        // Transposed projection [4, 2].
+        let t = Tensor::from_f32(&[0.0; 8], vec![4, 2]).unwrap();
+        assert!(MhcHead::new(t, &base, &scale, 2, 2, 1e-6).is_err());
+        // Short base.
+        let b1 = Tensor::from_f32(&[0.0], vec![1]).unwrap();
+        assert!(MhcHead::new(proj.clone(), &b1, &scale, 2, 2, 1e-6).is_err());
+        // Non-scalar scale.
+        let s3 = Tensor::from_f32(&[1.0, 1.0, 1.0], vec![3]).unwrap();
+        assert!(MhcHead::new(proj.clone(), &base, &s3, 2, 2, 1e-6).is_err());
+        // Zero mult / non-finite or negative eps.
+        assert!(MhcHead::new(proj.clone(), &base, &scale, 0, 2, 1e-6).is_err());
+        assert!(MhcHead::new(proj.clone(), &base, &scale, 2, 2, f32::NAN).is_err());
+        let err = MhcHead::new(proj.clone(), &base, &scale, 2, 2, -1.0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("eps"), "{err}");
+        // Non-F32 tensors are rejected by name, not by shape: every shape
+        // below is the correct geometry, so only the dtype check can fire.
+        // The projection dtype is read lazily in `forward`, so a Q8_0
+        // projection builds fine and fails on the collapse instead.
+        let proj_q8 = Tensor::zeros(vec![2, 4], crate::tensor::DType::Q8_0);
+        let head_q8 = MhcHead::new(proj_q8, &base, &scale, 2, 2, 1e-6).unwrap();
+        let err = head_q8
+            .forward(&[1.0, 2.0, 3.0, 4.0])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hc_head_fn must be f32"), "{err}");
+        let base_f16 = Tensor::zeros(vec![2], crate::tensor::DType::F16);
+        let err = MhcHead::new(proj.clone(), &base_f16, &scale, 2, 2, 1e-6)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hc_head_base must be f32"), "{err}");
+        let scale_f16 = Tensor::zeros(vec![1], crate::tensor::DType::F16);
+        let err = MhcHead::new(proj.clone(), &base, &scale_f16, 2, 2, 1e-6)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hc_head_scale must be f32"), "{err}");
+        // Wrong-width streams.
+        let head = MhcHead::new(proj.clone(), &base, &scale, 2, 2, 1e-6).unwrap();
+        assert!(head.forward(&[1.0, 2.0, 3.0]).is_err());
     }
 }

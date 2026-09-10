@@ -337,7 +337,12 @@ impl MoeRouter {
 }
 
 /// Single MoE expert (feed-forward network)
+///
+/// Non-exhaustive: construct via `MoeExpert::new(..)` (then set fields as
+/// needed) so future field additions do not break downstream code; struct
+/// literals from outside the crate are intentionally unsupported.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct MoeExpert {
     /// Gate projection [hidden_dim, intermediate_dim]
     pub gate_proj: Tensor,
@@ -354,24 +359,10 @@ pub struct MoeExpert {
     pub swiglu_limit: f32,
 }
 
-/// Clamp a gate projection from above only. The asymmetry with
-/// [`clamp_symmetric`] is intentional (reference `Expert.forward` clamps
-/// `gate` with `max=limit` but `up` with `min=-limit, max=limit`): a
-/// very negative gate already silences its unit through `silu`, so
-/// clamping it would change nothing but cost a branch — while an
-/// unbounded negative `up` flips the sign of the product.
-fn clamp_gate_above(values: &mut [f32], limit: f32) {
+/// Clamp values to `[lo, hi]`.
+fn clamp_range(values: &mut [f32], lo: f32, hi: f32) {
     for v in values {
-        if *v > limit {
-            *v = limit;
-        }
-    }
-}
-
-/// Clamp an up projection to `[-limit, +limit]`.
-fn clamp_symmetric(values: &mut [f32], limit: f32) {
-    for v in values {
-        *v = v.clamp(-limit, limit);
+        *v = v.clamp(lo, hi);
     }
 }
 
@@ -411,9 +402,14 @@ impl MoeExpert {
 
         // Clamped SwiGLU (DeepSeek V4, `Expert` in the reference
         // `inference/model.py`): the gate clamps BEFORE silu, and only
-        // from above — see `clamp_gate_above` for why it differs from `up`.
+        // from above. The asymmetry is intentional — reference
+        // `Expert.forward` clamps `gate` with `max=limit` only but `up`
+        // with `min=-limit, max=limit`: a very negative gate already
+        // silences its unit through `silu`, so clamping it would change
+        // nothing but cost a branch — while an unbounded negative `up`
+        // flips the sign of the product.
         if self.swiglu_limit > 0.0 {
-            clamp_gate_above(gate_out.as_f32_mut()?, self.swiglu_limit);
+            clamp_range(gate_out.as_f32_mut()?, f32::NEG_INFINITY, self.swiglu_limit);
         }
 
         // Apply activation to gate
@@ -437,7 +433,7 @@ impl MoeExpert {
             backend.vec_mat_q(x, &self.up_proj, &mut up_out)?;
         }
         if self.swiglu_limit > 0.0 {
-            clamp_symmetric(up_out.as_f32_mut()?, self.swiglu_limit);
+            clamp_range(up_out.as_f32_mut()?, -self.swiglu_limit, self.swiglu_limit);
         }
 
         // Element-wise multiply
@@ -1128,6 +1124,33 @@ mod tests {
         neg.swiglu_limit = -1.0;
         let n = neg.forward(&x, &backend).unwrap();
         assert_eq!(n.as_f32().unwrap(), u);
+        // Gate asymmetry: a very negative gate must pass through UNCLAMPED
+        // (max-only clamp). gate_proj maps x -> [-x[0], 0], so with
+        // x = [20, -20] the gate is [-20, 0]; up clamps [20,-20] -> [10,-10].
+        // A symmetric gate clamp would turn -20 into -10 and move o[0] from
+        // silu(-20)*10 to silu(-10)*10.
+        let neg_gate_w = [-1.0, 0.0, 0.0, 0.0];
+        let neg_gate_expert = MoeExpert {
+            gate_proj: Tensor::from_f32(&neg_gate_w, vec![hidden, inter]).unwrap(),
+            up_proj: Tensor::from_f32(&eye, vec![hidden, inter]).unwrap(),
+            down_proj: Tensor::from_f32(&eye, vec![inter, hidden]).unwrap(),
+            use_gelu: false,
+            swiglu_limit: 10.0,
+        };
+        let g = neg_gate_expert.forward(&x, &backend).unwrap();
+        let g = g.as_f32().unwrap();
+        assert!(
+            (g[0] - silu(-20.0) * 10.0).abs() < 1e-3,
+            "negative gate must pass unclamped: got {}, want {}",
+            g[0],
+            silu(-20.0) * 10.0
+        );
+        assert!(
+            (g[0] - silu(-10.0) * 10.0).abs() > 1e-3,
+            "symmetric gate clamp would give {}, got {}",
+            silu(-10.0) * 10.0,
+            g[0]
+        );
     }
 
     #[test]

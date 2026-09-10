@@ -868,6 +868,18 @@ impl Engine {
         }
 
         if let Some(cluster_path) = config.distributed_cluster.clone() {
+            // V4 runs locally but has no pipeline-parallel sharding yet;
+            // the shards refuse it too, but the coordinator holds the file
+            // here and can say plainly what is wrong.
+            if let Some(arch_str) = gguf.data.get_string("general.architecture")
+                && Architecture::from_gguf_str(arch_str) == Architecture::DeepSeekV4
+            {
+                return Err(EngineError::Model(
+                    crate::model::ModelError::UnsupportedArchitecture(
+                        crate::model::deepseek_v4::V4_DISTRIBUTED_UNSUPPORTED.to_string(),
+                    ),
+                ));
+            }
             return Self::load_distributed(config, gguf, tokenizer, &cluster_path);
         }
 
@@ -924,6 +936,21 @@ impl Engine {
         } else if arch == Architecture::GlmMoeDsa {
             let ds_model = crate::model::glm::build_glm_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+        } else if arch == Architecture::DeepSeekV4 {
+            // V4 has no fused GPU kernel yet: the Backend-trait path runs
+            // on any backend, but the engine pins CPU and says so rather
+            // than silently eating per-op transfer costs.
+            if config.use_gpu {
+                tracing::warn!(
+                    "DeepSeek-V4 has no fused GPU kernel yet; running on CPU \
+                     even though --gpu was passed"
+                );
+            }
+            let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
+            (
+                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                Box::new(v4_model),
+            )
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -1105,6 +1132,20 @@ impl Engine {
             if architecture == Architecture::GlmMoeDsa {
                 let ds_model = crate::model::glm::build_glm_model(&loader)?;
                 Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+            } else if architecture == Architecture::DeepSeekV4 {
+                // GGUF-only for now (the SafeTensors side carries no V4
+                // fields); the builder says exactly what is missing.
+                if config.use_gpu {
+                    tracing::warn!(
+                        "DeepSeek-V4 has no fused GPU kernel yet; running on CPU \
+                         even though --gpu was passed"
+                    );
+                }
+                let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
+                (
+                    Arc::new(crate::backend::cpu::CpuBackend::new()),
+                    Box::new(v4_model),
+                )
             } else if architecture.uses_mla() {
                 let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
                 Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -2814,6 +2855,217 @@ mod tests {
         let engine = Engine::load(config).expect("tiny MoE safetensors fixture must load");
         assert!(engine.expert_store().is_some());
     }
+
+    /// Minimal 2-layer dense-schedule V4 GGUF mirroring the loader-level
+    /// `tiny_v4_gguf` fixture in `model::deepseek_v4` (hidden 8, 2 heads,
+    /// q_lora 4, 1 group, 4 experts top-2, vocab 32, hc_mult 2, all F32),
+    /// plus the tokenizer tokens `Engine::load_gguf` requires. Proves the
+    /// V4 dispatch arm end to end rather than asserting on the wiring alone.
+    fn write_tiny_v4_gguf_for_engine_test() -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
+
+        fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+            vals.iter().flat_map(|f| f.to_le_bytes()).collect()
+        }
+        fn varied(n: usize, seed: u32) -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 2654435761 + seed as usize) % 2000) as f32) / 1000.0 - 1.0)
+                .collect()
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_v4.gguf");
+        let arch = "deepseek4";
+
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture(arch)
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(32))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(64))
+            .metadata(
+                "deepseek4.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-6),
+            )
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.attention.key_length", MetadataValue::Uint32(4))
+            .metadata("deepseek4.attention.value_length", MetadataValue::Uint32(4))
+            .metadata("deepseek4.attention.q_lora_rank", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.attention.sliding_window",
+                MetadataValue::Uint32(4),
+            )
+            .metadata("deepseek4.rope.dimension_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.expert_gating_func", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(8),
+            )
+            .metadata("deepseek4.expert_shared_count", MetadataValue::Uint32(1))
+            .metadata("deepseek4.expert_weights_norm", MetadataValue::Bool(true))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(MetadataArray {
+                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(0)],
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(1),
+            )
+            .metadata(
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(2),
+            )
+            .metadata("deepseek4.hyper_connection.count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.hyper_connection.sinkhorn_iterations",
+                MetadataValue::Uint32(20),
+            )
+            .metadata(
+                "deepseek4.hyper_connection.epsilon",
+                MetadataValue::Float32(1e-6),
+            )
+            .metadata(
+                "tokenizer.ggml.tokens",
+                MetadataValue::Array(MetadataArray {
+                    values: (0..32)
+                        .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                        .collect(),
+                }),
+            );
+
+        let mut b = b;
+        let put = |b: GgufBuilder, name: String, dims: Vec<u64>, vals: Vec<f32>| {
+            let bytes = f32_bytes(&vals);
+            b.tensor(TensorToWrite::new(&name, dims, GgmlType::F32, bytes))
+        };
+        b = put(
+            b,
+            "token_embd.weight".into(),
+            vec![8, 32],
+            varied(8 * 32, 1),
+        );
+        b = put(b, "output_norm.weight".into(), vec![8], varied(8, 2));
+        b = put(b, "output.weight".into(), vec![8, 32], varied(8 * 32, 3));
+        b = put(b, "output_hc_fn.weight".into(), vec![16, 2], varied(32, 4));
+        b = put(b, "output_hc_base.weight".into(), vec![2], varied(2, 5));
+        b = put(b, "output_hc_scale.weight".into(), vec![1], vec![1.0]);
+        for layer in 0..2 {
+            let p = format!("blk.{layer}");
+            let t = |n: &str| format!("{p}.{n}");
+            let s = 100 * (layer as u32 + 1);
+            b = put(b, t("attn_norm.weight"), vec![8], varied(8, s));
+            b = put(b, t("attn_q_a.weight"), vec![8, 4], varied(32, s + 1));
+            b = put(b, t("attn_q_a_norm.weight"), vec![4], varied(4, s + 2));
+            b = put(b, t("attn_q_b.weight"), vec![4, 8], varied(32, s + 3));
+            b = put(b, t("attn_kv.weight"), vec![8, 4], varied(32, s + 4));
+            b = put(b, t("attn_kv_a_norm.weight"), vec![4], varied(4, s + 5));
+            b = put(b, t("attn_sinks.weight"), vec![2], varied(2, s + 6));
+            b = put(b, t("attn_output_a.weight"), vec![8, 2], varied(16, s + 7));
+            b = put(b, t("attn_output_b.weight"), vec![2, 8], varied(16, s + 8));
+            b = put(b, t("ffn_norm.weight"), vec![8], varied(8, s + 9));
+            b = put(b, t("ffn_gate_inp.weight"), vec![8, 4], varied(32, s + 10));
+            b = put(b, t("exp_probs_b.bias"), vec![4], varied(4, s + 11));
+            b = put(
+                b,
+                t("ffn_gate_exps.weight"),
+                vec![8, 8, 4],
+                varied(256, s + 12),
+            );
+            b = put(
+                b,
+                t("ffn_up_exps.weight"),
+                vec![8, 8, 4],
+                varied(256, s + 13),
+            );
+            b = put(
+                b,
+                t("ffn_down_exps.weight"),
+                vec![8, 8, 4],
+                varied(256, s + 14),
+            );
+            b = put(
+                b,
+                t("ffn_gate_shexp.weight"),
+                vec![8, 8],
+                varied(64, s + 15),
+            );
+            b = put(b, t("ffn_up_shexp.weight"), vec![8, 8], varied(64, s + 16));
+            b = put(
+                b,
+                t("ffn_down_shexp.weight"),
+                vec![8, 8],
+                varied(64, s + 17),
+            );
+            b = put(b, t("hc_attn_fn.weight"), vec![16, 8], varied(128, s + 18));
+            b = put(b, t("hc_attn_base.weight"), vec![8], varied(8, s + 19));
+            b = put(b, t("hc_attn_scale.weight"), vec![3], varied(3, s + 20));
+            b = put(b, t("hc_ffn_fn.weight"), vec![16, 8], varied(128, s + 21));
+            b = put(b, t("hc_ffn_base.weight"), vec![8], varied(8, s + 22));
+            b = put(b, t("hc_ffn_scale.weight"), vec![3], varied(3, s + 23));
+        }
+
+        b.write_to_file(&path).expect("write tiny V4 gguf");
+        (dir, path)
+    }
+
+    /// The V4 dispatch arm pins CPU even with `--gpu` (warn-and-pin, kept a
+    /// warning for CLI compat) and produces a working model: finite vocab
+    /// logits out of a real `Engine::load`, with the V4 cache populated.
+    #[test]
+    fn v4_arm_loads_locally_on_cpu_backend() {
+        let (_dir, path) = write_tiny_v4_gguf_for_engine_test();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: true,
+            ..Default::default()
+        };
+        let engine = Engine::load(config).expect("tiny V4 fixture must load even with --gpu");
+        assert_eq!(
+            engine.backend().name(),
+            "cpu",
+            "--gpu on V4 must pin the CPU backend, got: {}",
+            engine.backend().name()
+        );
+        let mut ctx = engine.create_inference_context();
+        assert!(
+            ctx.mla_v4_cache.is_some(),
+            "a V4 engine must carry the V4 cache"
+        );
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut ctx)
+            .expect("V4 forward must run");
+        assert_eq!(logits.shape(), vec![32]);
+        let l = logits.as_f32().unwrap();
+        assert!(l.iter().all(|v| v.is_finite()), "logits must be finite");
+        assert!(l.iter().any(|v| *v != 0.0), "logits must not be all zero");
+    }
+
+    /// A V4 model with a cluster configured is refused by name before any
+    /// cluster setup runs (the refusal fires ahead of `load_distributed`,
+    /// so no cluster file, shards, or runtime are needed to observe it).
+    #[test]
+    fn v4_with_distributed_cluster_is_refused_before_setup() {
+        let (_dir, path) = write_tiny_v4_gguf_for_engine_test();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some("/nonexistent/cluster.toml".into()),
+            ..Default::default()
+        };
+        let err = Engine::load(config)
+            .err()
+            .expect("V4 + distributed must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DeepSeek-V4") && msg.contains("distributed"),
+            "the refusal must name the model and the mode, got: {msg}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2991,6 +3243,7 @@ mod unimplemented_forward_path_tests {
         for arch in [
             Architecture::GlmMoeDsa,
             Architecture::DeepSeekV3,
+            Architecture::DeepSeekV4,
             Architecture::KimiK2,
             Architecture::Llama,
         ] {

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- DeepSeek-V4-Flash (`deepseek4` GGUF) inference on CPU: hybrid compressed attention (dense sliding-window, CSA with learned indexer top-k, HCA uniform, per-layer schedule), hyper-connection multi-stream residuals (per-block mixers plus the final weighted head), sqrtsoftplus + hash-table MoE routing with clamped SwiGLU and MXFP4 routed experts (host-dequantized; no `vec_mat_qmxfp4` kernel yet). Tokenizer, metadata and tensor names pinned against the real `unsloth/DeepSeek-V4-Flash-0731-GGUF` inventory; `--gpu` warns and runs on CPU, distributed sharding is refused with an explanation, and the separate dspark draft GGUF is not loaded. Full-checkpoint numeric parity against the reference `inference/model.py` (`deepseek-ai/DeepSeek-V4-Flash-0731`) still to be measured (validation so far: torch-pinned compressor/indexer/attention unit tests — 6-step dense decode at 5e-4, 130-token compressor prefill plus decode to pos 255 at 1e-3 — plus an end-to-end synthetic-GGUF forward). A present-but-unknown `expert_gating_func` id is a load error naming the id (accepted: 1=softmax, 2=sigmoid, 4=sqrtsoftplus); the HF path accepts `scoring_func` softmax|sigmoid|sqrtsoftplus and `topk_method` greedy|noaux_tc|group_limited_greedy, refusing anything else by name. Hash-routed layers select experts through the new `DeepSeekMoeLayer::{forward, forward_speculative, select_experts}_with_token` entry points, which take the current token id instead of running top-k selection. MXFP4 experts are CPU-decode-only with no GPU kernel yet, so the CUDA path host-dequantizes and uploads F32 — correct but VRAM-hungry; on the distributed wire MXFP4 rides tag 33 and transfers between peers on the same protocol version (unlike FP8 tag 32, which is refused at decode).
+
+### Changed (Breaking)
+
+- DeepSeek-V4 support extends several public types (all new in this Unreleased cycle, none in a released version). Migration: `DeepSeekMoeLayer::new` takes a `hash_routing: Option<Tensor>` argument (pass `None` outside V4 hash layers); `MoeExpert` and `ExpertSpec` gain a `swiglu_limit: f32` field (`0.0` = unclamped); `ModelConfig` gains `swiglu_clamp: SwigluClampConfig` and `v4_attn: Option<V4AttnConfig>` fields (use `..Default::default()`); `ScoringFunc` gains `SqrtSoftplus` (already `#[non_exhaustive]`) and `Architecture` gains `DeepSeekV4` — exhaustive matches on either outside this crate need the new arm.
+- DeepSeekV4 loads locally on CPU now that the V4 builder phase has landed (the parse-phase load refusal is lifted); pipeline-parallel sharding stays refused, by the coordinator and by each shard alike.
+- `--gpu` on a V4 model warns and pins CPU (no fused V4 GPU kernel yet); kept a warning rather than an error for CLI compat.
+- `V4AttnConfig` gained `o_groups`/`o_lora_rank`, both `#[serde(default)]` (a missing key deserializes to `0` and fails loudly in the builder, never silently valid).
+- `MlaV4Cache::new` takes the compressor/indexer geometry and the compressor decode state moved into the per-sequence cache (none shared across sequences); `InferenceContext` gained `mla_v4_cache: Option<DeepSeekV4Cache>` and is now `#[non_exhaustive]` (construct via `InferenceContext::new`, then assign fields).
+- `MoeExpert` is now `#[non_exhaustive]` — construct via `MoeExpert::new(..)` (struct literals from outside the crate no longer work); `Architecture` was already `#[non_exhaustive]`.
+
 ## [0.21.0] - 2026-09-09
 
 ### Changed

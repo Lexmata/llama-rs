@@ -1999,13 +1999,15 @@ pub(crate) fn test_fixture_n(
     let up = f.tensor_spec("blk.0.ffn_up_exps.weight").unwrap();
     let down = f.tensor_spec("blk.0.ffn_down_exps.weight").unwrap();
     let specs = (0..n_exp)
-        .map(|e| super::spec::ExpertSpec::new(
-            gate.expert_slice(e).unwrap(),
-            up.expert_slice(e).unwrap(),
-            down.expert_slice(e).unwrap(),
-            false,
-            0.0,
-        ))
+        .map(|e| {
+            super::spec::ExpertSpec::new(
+                gate.expert_slice(e).unwrap(),
+                up.expert_slice(e).unwrap(),
+                down.expert_slice(e).unwrap(),
+                false,
+                0.0,
+            )
+        })
         .collect();
 
     (dir, f, specs)
@@ -2067,13 +2069,15 @@ pub(crate) fn safetensors_test_fixture() -> (
 
     let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
     let specs = (0..n_exp)
-        .map(|e| super::spec::ExpertSpec::new(
-            st.tensor_spec(&format!("e{e}.gate")).unwrap(),
-            st.tensor_spec(&format!("e{e}.up")).unwrap(),
-            st.tensor_spec(&format!("e{e}.down")).unwrap(),
-            false,
-            0.0,
-        ))
+        .map(|e| {
+            super::spec::ExpertSpec::new(
+                st.tensor_spec(&format!("e{e}.gate")).unwrap(),
+                st.tensor_spec(&format!("e{e}.up")).unwrap(),
+                st.tensor_spec(&format!("e{e}.down")).unwrap(),
+                false,
+                0.0,
+            )
+        })
         .collect();
 
     (dir, st, specs)
@@ -2150,13 +2154,15 @@ pub(crate) fn nvfp4_test_fixture(
             .expect("the fixture's weights are packed NVFP4")
     };
     let specs = (0..n_exp)
-        .map(|e| super::spec::ExpertSpec::new(
-            spec_for(&format!("e{e}.gate.weight")),
-            spec_for(&format!("e{e}.up.weight")),
-            spec_for(&format!("e{e}.down.weight")),
-            false,
-            0.0,
-        ))
+        .map(|e| {
+            super::spec::ExpertSpec::new(
+                spec_for(&format!("e{e}.gate.weight")),
+                spec_for(&format!("e{e}.up.weight")),
+                spec_for(&format!("e{e}.down.weight")),
+                false,
+                0.0,
+            )
+        })
         .collect();
 
     (dir, st, specs)
@@ -2639,13 +2645,7 @@ mod tests {
         };
         store.register_layer(
             0,
-            vec![ExpertSpec::new(
-                bad("g"),
-                bad("u"),
-                bad("d"),
-                false,
-                0.0,
-            )],
+            vec![ExpertSpec::new(bad("g"), bad("u"), bad("d"), false, 0.0)],
         );
 
         assert_eq!(store.stats().prefetch_failures, 0);

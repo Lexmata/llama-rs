@@ -124,7 +124,13 @@ impl DeepSeekMoeLayer {
                     table.shape()
                 )));
             }
-            if table.numel() != top_k * table.shape()[1] {
+            let vocab = table.shape()[1];
+            let expected = top_k.checked_mul(vocab).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "hash-routing table dims overflow: top_k {top_k} * vocab {vocab}"
+                ))
+            })?;
+            if table.numel() != expected {
                 return Err(ModelError::ConfigError(format!(
                     "hash-routing table numel {} != top_k {top_k} * vocab {}",
                     table.numel(),
@@ -177,6 +183,19 @@ impl DeepSeekMoeLayer {
     /// `x` is `[hidden_dim]`. Returns `[hidden_dim]`. Hash-routed layers
     /// (V4) reject this entry point: they need the token id, so callers
     /// must use [`Self::forward_with_token`].
+    ///
+    /// Entry-point matrix (deliberate, not duplication): three orthogonal
+    /// axes — token id (`_with_token`, V4 hash layers), speculative heat
+    /// exclusion (`_speculative`, MTP draft path), batching (`forward_batch*`) —
+    /// and every combination has a caller except the reserved corners:
+    /// `forward` (V2/V3 main + CUDA GPU + `select_experts` callers),
+    /// `forward_with_token` (V4 model), `forward_speculative` (MTP draft
+    /// via `forward_deepseek_layer`), `forward_batch` (`layers.rs` batch
+    /// path). `forward_speculative_with_token` and
+    /// `forward_batch_with_tokens` are test-only until a hash-routed
+    /// speculative/batch driver needs them; collapsing the matrix into
+    /// one options-struct call would churn all of those live callers for
+    /// no behavior gain.
     pub fn forward(&self, x: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
         self.forward_inner(x, None, backend, false)
     }
@@ -305,10 +324,12 @@ impl DeepSeekMoeLayer {
             let base = (id as usize).checked_mul(self.top_k).ok_or_else(|| {
                 ModelError::ConfigError("hash-routing table offset overflow".into())
             })?;
-            if base + self.top_k > raw.len() {
+            let end = base.checked_add(self.top_k).ok_or_else(|| {
+                ModelError::ConfigError("hash-routing table offset overflow".into())
+            })?;
+            if end > raw.len() {
                 return Err(ModelError::ConfigError(format!(
-                    "hash-routing table too short for token {id} (need {} entries, have {})",
-                    base + self.top_k,
+                    "hash-routing table too short for token {id} (need {end} entries, have {})",
                     raw.len()
                 )));
             }
@@ -502,10 +523,9 @@ impl DeepSeekMoeLayer {
     /// `token_ids` must be `Some` with one id per state when this layer
     /// carries a hash-routing table, `None` otherwise.
     ///
-    /// Only exercised by tests until the V4 model-level forward (which
-    /// owns the token ids) lands; the allow comes off with that change.
-    /// TODO(P1b-6): thread token ids from the model forward, make this
-    /// `pub`, and remove the allow.
+    /// Only exercised by tests: the V4 model drives tokens one at a time
+    /// through `forward_with_token`, so no batch driver needs this yet.
+    /// Make it `pub` and remove the allow when one does.
     #[allow(dead_code)]
     pub(crate) fn forward_batch_with_tokens(
         &self,
@@ -1077,6 +1097,133 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("top_k"));
+    }
+
+    /// Shared fixture for the hash forward-path tests below: 4 experts,
+    /// hidden=4, top-2, vocab=8, token 3 -> [1, 3], identity experts so
+    /// forward outputs are nonzero. Same table layout as
+    /// `hash_routing_selects_from_table_not_topk` /
+    /// `hash_routing_batch_matches_per_token_forward` (torch [vocab, top_k]
+    /// byte order: token t's row starts at `t * top_k`).
+    fn tiny_hash_layer_for_forward() -> DeepSeekMoeLayer {
+        use crate::tensor::Tensor;
+
+        let hidden = 4usize;
+        let n_exp = 4usize;
+        let top_k = 2usize;
+        let vocab = 8usize;
+        let mut router = vec![0.0f32; n_exp * hidden];
+        for e in 0..n_exp {
+            router[e * hidden] = 1.0 + e as f32;
+        }
+        let mut table = vec![0i32; top_k * vocab];
+        table[3 * top_k] = 1;
+        table[3 * top_k + 1] = 3;
+        let table_bytes: Vec<u8> = table.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let tid2eid = Tensor::new(table_bytes, vec![top_k, vocab], DType::I32).unwrap();
+
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.5,
+            scoring_func: ScoringFunc::SqrtSoftplus,
+            topk_method: TopkMethod::NoauxTc,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let identity = || {
+            let mut e = MoeExpert::new(hidden, hidden);
+            let eye: Vec<f32> = (0..hidden * hidden)
+                .map(|i| f32::from(i / hidden == i % hidden))
+                .collect();
+            e.gate_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e.up_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e.down_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e
+        };
+        DeepSeekMoeLayer::new(
+            cfg,
+            hidden,
+            n_exp,
+            top_k,
+            Tensor::from_f32(&router, vec![n_exp, hidden]).unwrap(),
+            None,
+            Some(tid2eid),
+            ExpertBank::Resident((0..n_exp).map(|_| identity()).collect()),
+            vec![],
+        )
+        .unwrap()
+    }
+
+    /// `forward()` (no token id) on a hash-routed layer must Err, not guess.
+    #[test]
+    fn hash_forward_without_token_errors() {
+        use crate::tensor::Tensor;
+
+        let layer = tiny_hash_layer_for_forward();
+        let backend = CpuBackend::default();
+        let x = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap();
+        assert!(layer.forward(&x, &backend).is_err());
+        assert!(layer.forward_speculative(&x, &backend).is_err());
+        assert!(layer.forward_with_token(&x, None, &backend).is_err());
+    }
+
+    /// `forward_with_token` on a hash layer equals manual
+    /// select-then-`forward_selected`.
+    #[test]
+    fn hash_forward_with_token_matches_select() {
+        use crate::tensor::Tensor;
+
+        let layer = tiny_hash_layer_for_forward();
+        let backend = CpuBackend::default();
+        let x = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap();
+        let h: Vec<f32> = x.as_f32().unwrap().to_vec();
+        let (idx, w) = layer.select_experts_with_token(&h, 3).unwrap();
+        assert_eq!(idx, vec![1, 3]);
+        let via_select = layer.forward_selected(&x, &idx, &w, &backend).unwrap();
+        let via_forward = layer.forward_with_token(&x, Some(3), &backend).unwrap();
+        assert_eq!(via_forward.as_f32().unwrap(), via_select.as_f32().unwrap());
+        assert!(
+            via_forward.as_f32().unwrap().iter().any(|v| *v != 0.0),
+            "identity experts must give a nonzero output so the comparison is not vacuous"
+        );
+    }
+
+    /// `Some(id)` on a non-hash layer behaves exactly like `forward` (the id
+    /// is ignored per the `select_experts_inner` token-id contract).
+    #[test]
+    fn nonhash_forward_with_token_ignores_id() {
+        use crate::tensor::Tensor;
+
+        let layer = tiny_moe_v2(2);
+        let backend = CpuBackend::default();
+        let x = Tensor::from_f32(&[1.0_f32, 1.0], vec![2]).unwrap();
+        let plain = layer.forward(&x, &backend).unwrap();
+        let with_id = layer.forward_with_token(&x, Some(42), &backend).unwrap();
+        assert_eq!(plain.as_f32().unwrap(), with_id.as_f32().unwrap());
+        let h: Vec<f32> = x.as_f32().unwrap().to_vec();
+        let (i1, w1) = layer.select_experts(&h).unwrap();
+        let (i2, w2) = layer.select_experts_with_token(&h, 999).unwrap();
+        assert_eq!(i1, i2);
+        assert_eq!(w1, w2);
+    }
+
+    /// On a hash layer with a resident bank, the speculative draft path
+    /// matches the committed path byte-for-byte.
+    #[test]
+    fn speculative_with_token_matches_non_speculative() {
+        use crate::tensor::Tensor;
+
+        let layer = tiny_hash_layer_for_forward();
+        let backend = CpuBackend::default();
+        let x = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap();
+        let committed = layer.forward_with_token(&x, Some(3), &backend).unwrap();
+        let speculative = layer
+            .forward_speculative_with_token(&x, Some(3), &backend)
+            .unwrap();
+        assert_eq!(committed.data(), speculative.data());
     }
 
     #[test]
