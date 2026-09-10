@@ -73,7 +73,12 @@ pub enum ExpertProj {
 }
 
 /// Lazy handles for one routed expert's three projections.
+///
+/// `#[non_exhaustive]`: per-expert knobs grow with new model families
+/// (clamp limits arrived with V4); external users construct via
+/// [`ExpertSpec::new`], in-crate literals keep working.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExpertSpec {
     pub gate: TensorSpec,
     pub up: TensorSpec,
@@ -82,6 +87,25 @@ pub struct ExpertSpec {
     /// Clamped-SwiGLU limit (DeepSeek V4); `<= 0.0` disables the clamp.
     /// Threaded into the materialized [`crate::model::moe::MoeExpert`].
     pub swiglu_limit: f32,
+}
+
+impl ExpertSpec {
+    /// Build a spec for one expert's three projection handles.
+    pub fn new(
+        gate: TensorSpec,
+        up: TensorSpec,
+        down: TensorSpec,
+        use_gelu: bool,
+        swiglu_limit: f32,
+    ) -> Self {
+        Self {
+            gate,
+            up,
+            down,
+            use_gelu,
+            swiglu_limit,
+        }
+    }
 }
 
 /// The single wording of the refusal both `expert_slice` and

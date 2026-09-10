@@ -2570,9 +2570,11 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
             layer_idx,
             &prefix,
             num_experts,
-            config.uses_gelu,
-            // Generic (non-DeepSeek-family) MoE path: no clamped SwiGLU.
-            0.0,
+            super::streaming::ExpertKnobs {
+                use_gelu: config.uses_gelu,
+                // Generic (non-DeepSeek-family) MoE path: no clamped SwiGLU.
+                swiglu_limit: 0.0,
+            },
             super::streaming::FusedLayoutConvention::NeOrderOnly,
             |s, e| s.expert_slice(e),
         )?

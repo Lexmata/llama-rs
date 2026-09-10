@@ -1881,8 +1881,10 @@ fn build_deepseek_layer(
                     layer_idx,
                     &p,
                     n_exp,
-                    false,
-                    swiglu_routed,
+                    crate::model::streaming::ExpertKnobs {
+                        use_gelu: false,
+                        swiglu_limit: swiglu_routed,
+                    },
                     crate::model::streaming::FusedLayoutConvention::EitherAxis,
                     |s, e| s.expert_slice_major(e, n_exp),
                 )?

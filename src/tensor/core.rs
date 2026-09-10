@@ -515,6 +515,21 @@ mod tests {
     }
 
     #[test]
+    fn as_i32_rejects_non_contiguous() {
+        // Transposed I32 view: same bytes, swapped strides, so the shared
+        // cast helper must refuse before reaching the unsafe reinterpret.
+        let bytes: Vec<u8> = [1i32, 2, 3, 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut t = Tensor::new(bytes, vec![2, 2], DType::I32).unwrap();
+        assert!(t.is_contiguous());
+        t.strides = vec![1, 2];
+        assert!(!t.is_contiguous());
+        assert!(matches!(t.as_i32(), Err(TensorError::NotContiguous)));
+    }
+
+    #[test]
     fn test_checked_numel_overflow_rejected() {
         // Two dimensions whose product wraps `usize` (on both 32- and
         // 64-bit targets `usize::MAX` itself is never divisible by 2, so

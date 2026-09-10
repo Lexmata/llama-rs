@@ -669,37 +669,7 @@ pub fn dequantize(src: &Tensor, out: &mut Tensor) -> BackendResult<()> {
     match src.dtype() {
         DType::Q4_0 => dequant_blocks_32::<BlockQ4_0>(src, out, dequantize_q4_0),
         DType::Q4_1 => dequant_blocks_32::<BlockQ4_1>(src, out, dequantize_q4_1),
-        DType::Q5_0 => {
-            // cast_slice drops trailing partial blocks silently; fail here.
-            if !src.data().len().is_multiple_of(BlockQ5_0::TYPE_SIZE) {
-                return Err(BackendError::InvalidArgument(format!(
-                    "quantized tensor byte length {} is not a multiple of {}-byte Q5_0 blocks",
-                    src.data().len(),
-                    BlockQ5_0::TYPE_SIZE
-                )));
-            }
-            let blocks: &[BlockQ5_0] = bytemuck::cast_slice(src.data());
-            let out_data = out.as_f32_mut()?;
-
-            if out_data.len() != blocks.len() * 32 {
-                return Err(BackendError::ShapeMismatch {
-                    expected: vec![blocks.len() * 32],
-                    got: vec![out_data.len()],
-                });
-            }
-
-            // Parallel dequantization
-            out_data
-                .par_chunks_mut(32)
-                .zip(blocks.par_iter())
-                .for_each(|(chunk, block)| {
-                    let mut tmp = [0.0f32; 32];
-                    dequantize_q5_0(block, &mut tmp);
-                    chunk.copy_from_slice(&tmp);
-                });
-
-            Ok(())
-        }
+        DType::Q5_0 => dequant_blocks_32::<BlockQ5_0>(src, out, dequantize_q5_0),
         DType::Q5_1 => dequant_blocks_32::<BlockQ5_1>(src, out, dequantize_q5_1),
         DType::Q8_0 => dequant_blocks_32::<BlockQ8_0>(src, out, dequantize_q8_0),
         DType::Q8_1 => dequant_blocks_32::<BlockQ8_1>(src, out, dequantize_q8_1),
@@ -1976,14 +1946,127 @@ mod tests {
     }
 
     /// A trailing partial MXFP4 block must fail, not dequantize short
-    /// (`cast_slice` would silently drop the orphan byte).
+    /// (`cast_slice` would silently drop the orphan byte). Enforcement is
+    /// pinned at both levels where it actually happens:
+    ///
+    /// 1. `Tensor::new` rejects the over-long buffer at construction
+    ///    (2 blocks = 34 bytes, so 35 bytes for 64 elements is an error).
+    /// 2. The `dequant_blocks_32` length guard rejects byte buffers that
+    ///    are not a whole number of blocks. This is exercised white-box:
+    ///    no public `Tensor` constructor can smuggle trailing bytes past
+    ///    it (`Tensor::data` exposes exactly `size_for_elements(numel)`
+    ///    bytes -- always a whole number of blocks -- and `from_storage`
+    ///    with over-long storage is trimmed the same way, so there is no
+    ///    working `unsafe` bypass to test through `dequantize()`), hence
+    ///    18 Q4_0 bytes against the 17-byte MXFP4 block type.
     #[test]
     fn test_dequantize_mxfp4_trailing_byte_errors() {
-        let src = Tensor::new(vec![0u8; 17 + 1], vec![32], DType::MXFP4);
-        // Tensor::new itself rejects the size mismatch...
-        if let Ok(src) = src {
+        // Level 1: construction rejects the trailing byte.
+        let mut oversized = vec![0u8; 2 * BlockMxfp4::TYPE_SIZE + 1];
+        oversized[0] = 127;
+        oversized[BlockMxfp4::TYPE_SIZE] = 127;
+        match Tensor::new(oversized, vec![64], DType::MXFP4) {
+            Err(crate::tensor::TensorError::SizeMismatch { expected, got }) => {
+                assert_eq!(expected, 2 * BlockMxfp4::TYPE_SIZE);
+                assert_eq!(got, 2 * BlockMxfp4::TYPE_SIZE + 1);
+            }
+            other => panic!("expected SizeMismatch, got {other:?}"),
+        }
+
+        // Level 2: the shared guard names the block size.
+        let src = Tensor::new(vec![0u8; BlockQ4_0::TYPE_SIZE], vec![32], DType::Q4_0).unwrap();
+        let mut out = Tensor::zeros(vec![32], DType::F32);
+        match dequant_blocks_32::<BlockMxfp4>(&src, &mut out, dequantize_mxfp4) {
+            Err(BackendError::InvalidArgument(msg)) => {
+                assert!(
+                    msg.contains(&format!("{}-byte", BlockMxfp4::TYPE_SIZE)),
+                    "error must name the MXFP4 block size, got: {msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    /// Dispatch-level spot checks: one block per 32-element dtype through
+    /// `dequantize()`, pinning the first output element, plus one
+    /// shape-mismatch error case. Expected values follow directly from the
+    /// scalar decoders in `tensor::quant::dequant`; the decoder-level
+    /// roundtrips there cover accuracy, this covers the dispatch wiring.
+    #[test]
+    fn dequantize_dispatch_spot_checks() {
+        use half::f16;
+
+        let mut q4_0 = vec![];
+        q4_0.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q4_0.extend_from_slice(&[0u8; 16]); // lo nibble 0 -> (0 - 8) * 1.0
+        let mut q4_1 = vec![];
+        q4_1.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q4_1.extend_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q4_1.extend_from_slice(&[0u8; 16]); // 0 * 1.0 + 0.5
+        let mut q5_0 = vec![];
+        q5_0.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q5_0.extend_from_slice(&[0u8; 4]); // qh: high bits clear
+        q5_0.extend_from_slice(&[0u8; 16]); // (0 | 0) - 16 = -16
+        let mut q5_1 = vec![];
+        q5_1.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q5_1.extend_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q5_1.extend_from_slice(&[0u8; 4]);
+        q5_1.extend_from_slice(&[0u8; 16]); // 0 * 1.0 + 0.5
+        let mut q8_0 = vec![];
+        q8_0.extend_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q8_0.push(4);
+        q8_0.extend_from_slice(&[0u8; 31]); // 4 * 0.5
+        let mut q8_1 = vec![];
+        q8_1.extend_from_slice(&0.5f32.to_le_bytes());
+        q8_1.push((-6i8) as u8);
+        q8_1.extend_from_slice(&[0u8; 31]); // -6 * 0.5
+        let mut mxfp4 = vec![127u8]; // e=127 -> unit scale
+        mxfp4.push(0xF7); // lo nibble 7 -> +6.0
+        mxfp4.extend_from_slice(&[0u8; 15]);
+
+        let cases: &[(DType, Vec<u8>, f32)] = &[
+            (DType::Q4_0, q4_0, -8.0),
+            (DType::Q4_1, q4_1, 0.5),
+            (DType::Q5_0, q5_0, -16.0),
+            (DType::Q5_1, q5_1, 0.5),
+            (DType::Q8_0, q8_0, 2.0),
+            (DType::Q8_1, q8_1, -3.0),
+            (DType::MXFP4, mxfp4, 6.0),
+        ];
+        for (dtype, bytes, expected_first) in cases {
+            assert_eq!(
+                bytes.len(),
+                dtype.block_bytes(),
+                "{dtype:?} fixture must be exactly one block"
+            );
+            let src = Tensor::new(bytes.clone(), vec![32], *dtype).unwrap();
             let mut out = Tensor::zeros(vec![32], DType::F32);
-            assert!(dequantize(&src, &mut out).is_err());
+            dequantize(&src, &mut out).unwrap();
+            let o = out.as_f32().unwrap();
+            assert_eq!(o.len(), 32);
+            assert_eq!(o[0], *expected_first, "{dtype:?} dispatch out[0]");
+            assert!(o.iter().all(|v| v.is_finite()), "{dtype:?} outputs finite");
+        }
+
+        // Shape mismatch: one Q4_0 block decoded into a 31-element output.
+        let src = Tensor::new(
+            {
+                let mut b = vec![];
+                b.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+                b.extend_from_slice(&[0u8; 16]);
+                b
+            },
+            vec![32],
+            DType::Q4_0,
+        )
+        .unwrap();
+        let mut bad_out = Tensor::zeros(vec![31], DType::F32);
+        match dequantize(&src, &mut bad_out) {
+            Err(BackendError::ShapeMismatch { expected, got }) => {
+                assert_eq!(expected, vec![32]);
+                assert_eq!(got, vec![31]);
+            }
+            other => panic!("expected ShapeMismatch, got {other:?}"),
         }
     }
 }
