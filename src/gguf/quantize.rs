@@ -399,6 +399,9 @@ pub(crate) fn quantize_from_f32(data: &[f32], target: GgmlType) -> Result<Vec<u8
         GgmlType::Q4K => quantize_blocks::<256, _, _>(data, BlockQ4K::TYPE_SIZE, quantize_q4_k),
         GgmlType::Q5K => quantize_blocks::<256, _, _>(data, BlockQ5K::TYPE_SIZE, quantize_q5_k),
         GgmlType::Q6K => quantize_blocks::<256, _, _>(data, BlockQ6K::TYPE_SIZE, quantize_q6_k),
+        // MXFP4 is decode-only: checkpoints ship it, but no encoder
+        // exists yet (`quantize`, `--streaming-requant` refuse it via the
+        // arm below). Tracked for the V4 builder phase.
         _ => {
             return Err(GgufError::InvalidData(format!(
                 "Unsupported target quantization type: {:?}",

@@ -79,6 +79,7 @@ pub(crate) fn register_streamed_layer(
     prefix: &str,
     num_experts: usize,
     use_gelu: bool,
+    swiglu_limit: f32,
     layout: FusedLayoutConvention,
     slice: impl Fn(&TensorSpec, usize) -> Result<TensorSpec, String>,
 ) -> crate::model::ModelResult<crate::model::moe::ExpertBank> {
@@ -122,6 +123,7 @@ pub(crate) fn register_streamed_layer(
                         up: slice(&u, e).map_err(ModelError::ConfigError)?,
                         down: slice(&d, e).map_err(ModelError::ConfigError)?,
                         use_gelu,
+                        swiglu_limit,
                     })
                 })
                 .collect::<crate::model::ModelResult<_>>()?
@@ -149,6 +151,7 @@ pub(crate) fn register_streamed_layer(
                         up: get(ExpertProj::Up, "up")?,
                         down: get(ExpertProj::Down, "down")?,
                         use_gelu,
+                        swiglu_limit,
                     })
                 })
                 .collect();
@@ -230,7 +233,8 @@ mod tests {
             0,
             "blk.0",
             2,
-            false,
+            false, // use_gelu
+            0.0,   // swiglu_limit (unclamped)
             FusedLayoutConvention::NeOrderOnly,
             |s, e| s.expert_slice(e),
         )
@@ -306,7 +310,8 @@ mod tests {
             0,
             "blk.0",
             2,
-            false,
+            false, // use_gelu
+            0.0,   // swiglu_limit (unclamped)
             FusedLayoutConvention::NeOrderOnly,
             |s, e| s.expert_slice(e),
         )

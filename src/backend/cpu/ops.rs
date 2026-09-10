@@ -5,10 +5,10 @@
 
 use crate::backend::{BackendError, BackendResult};
 use crate::tensor::quant::{
-    BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K,
-    BlockQ8_0, BlockQ8_1, BlockQ8K, dequantize_q2_k, dequantize_q3_k, dequantize_q4_0,
-    dequantize_q4_1, dequantize_q4_k, dequantize_q5_0, dequantize_q5_1, dequantize_q5_k,
-    dequantize_q6_k, dequantize_q8_0, dequantize_q8_1, dequantize_q8_k,
+    BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K,
+    BlockQ6K, BlockQ8_0, BlockQ8_1, BlockQ8K, dequantize_mxfp4, dequantize_q2_k, dequantize_q3_k,
+    dequantize_q4_0, dequantize_q4_1, dequantize_q4_k, dequantize_q5_0, dequantize_q5_1,
+    dequantize_q5_k, dequantize_q6_k, dequantize_q8_0, dequantize_q8_1, dequantize_q8_k,
 };
 use crate::tensor::{DType, Tensor};
 use rayon::prelude::*;
@@ -614,65 +614,70 @@ pub fn matvec(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
 // Quantization Operations
 // =============================================================================
 
+/// Dequantize one 32-element-block format (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/
+/// Q8_1/MXFP4): shared parallel skeleton; only the per-block decoder
+/// differs, so the length check, disjoint-write reasoning, and
+/// trailing-byte behavior live here exactly once.
+///
+/// `bytemuck::cast_slice` silently drops trailing partial blocks, so the
+/// byte length is checked for whole blocks up front — a truncated file
+/// must fail here, not dequantize short.
+fn dequant_blocks_32<B>(
+    src: &Tensor,
+    out: &mut Tensor,
+    f: impl Fn(&B, &mut [f32; 32]) + Sync,
+) -> BackendResult<()>
+where
+    B: bytemuck::Pod + Sync,
+{
+    let bytes = src.data();
+    let block_bytes = std::mem::size_of::<B>();
+    if !bytes.len().is_multiple_of(block_bytes) {
+        return Err(BackendError::InvalidArgument(format!(
+            "quantized tensor byte length {} is not a multiple of {block_bytes}-byte blocks",
+            bytes.len()
+        )));
+    }
+    let blocks: &[B] = bytemuck::cast_slice(bytes);
+    let out_data = out.as_f32_mut()?;
+    if out_data.len() != blocks.len() * 32 {
+        return Err(BackendError::ShapeMismatch {
+            expected: vec![blocks.len() * 32],
+            got: vec![out_data.len()],
+        });
+    }
+    blocks.par_iter().enumerate().for_each(|(i, block)| {
+        let mut tmp = [0.0f32; 32];
+        f(block, &mut tmp);
+        let start = i * 32;
+        // Safe because we're writing to non-overlapping regions
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                tmp.as_ptr(),
+                out_data.as_ptr().add(start) as *mut f32,
+                32,
+            );
+        }
+    });
+    Ok(())
+}
+
 /// Dequantize a quantized tensor to f32
 pub fn dequantize(src: &Tensor, out: &mut Tensor) -> BackendResult<()> {
     check_dtype(out, DType::F32)?;
 
     match src.dtype() {
-        DType::Q4_0 => {
-            let blocks: &[BlockQ4_0] = bytemuck::cast_slice(src.data());
-            let out_data = out.as_f32_mut()?;
-
-            if out_data.len() != blocks.len() * 32 {
-                return Err(BackendError::ShapeMismatch {
-                    expected: vec![blocks.len() * 32],
-                    got: vec![out_data.len()],
-                });
-            }
-
-            blocks.par_iter().enumerate().for_each(|(i, block)| {
-                let mut tmp = [0.0f32; 32];
-                dequantize_q4_0(block, &mut tmp);
-                let start = i * 32;
-                // Safe because we're writing to non-overlapping regions
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        tmp.as_ptr(),
-                        out_data.as_ptr().add(start) as *mut f32,
-                        32,
-                    );
-                }
-            });
-
-            Ok(())
-        }
-        DType::Q4_1 => {
-            let blocks: &[BlockQ4_1] = bytemuck::cast_slice(src.data());
-            let out_data = out.as_f32_mut()?;
-
-            if out_data.len() != blocks.len() * 32 {
-                return Err(BackendError::ShapeMismatch {
-                    expected: vec![blocks.len() * 32],
-                    got: vec![out_data.len()],
-                });
-            }
-
-            blocks.par_iter().enumerate().for_each(|(i, block)| {
-                let mut tmp = [0.0f32; 32];
-                dequantize_q4_1(block, &mut tmp);
-                let start = i * 32;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        tmp.as_ptr(),
-                        out_data.as_ptr().add(start) as *mut f32,
-                        32,
-                    );
-                }
-            });
-
-            Ok(())
-        }
+        DType::Q4_0 => dequant_blocks_32::<BlockQ4_0>(src, out, dequantize_q4_0),
+        DType::Q4_1 => dequant_blocks_32::<BlockQ4_1>(src, out, dequantize_q4_1),
         DType::Q5_0 => {
+            // cast_slice drops trailing partial blocks silently; fail here.
+            if !src.data().len().is_multiple_of(BlockQ5_0::TYPE_SIZE) {
+                return Err(BackendError::InvalidArgument(format!(
+                    "quantized tensor byte length {} is not a multiple of {}-byte Q5_0 blocks",
+                    src.data().len(),
+                    BlockQ5_0::TYPE_SIZE
+                )));
+            }
             let blocks: &[BlockQ5_0] = bytemuck::cast_slice(src.data());
             let out_data = out.as_f32_mut()?;
 
@@ -695,84 +700,10 @@ pub fn dequantize(src: &Tensor, out: &mut Tensor) -> BackendResult<()> {
 
             Ok(())
         }
-        DType::Q5_1 => {
-            let blocks: &[BlockQ5_1] = bytemuck::cast_slice(src.data());
-            let out_data = out.as_f32_mut()?;
-
-            if out_data.len() != blocks.len() * 32 {
-                return Err(BackendError::ShapeMismatch {
-                    expected: vec![blocks.len() * 32],
-                    got: vec![out_data.len()],
-                });
-            }
-
-            blocks.par_iter().enumerate().for_each(|(i, block)| {
-                let mut tmp = [0.0f32; 32];
-                dequantize_q5_1(block, &mut tmp);
-                let start = i * 32;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        tmp.as_ptr(),
-                        out_data.as_ptr().add(start) as *mut f32,
-                        32,
-                    );
-                }
-            });
-
-            Ok(())
-        }
-        DType::Q8_0 => {
-            let blocks: &[BlockQ8_0] = bytemuck::cast_slice(src.data());
-            let out_data = out.as_f32_mut()?;
-
-            if out_data.len() != blocks.len() * 32 {
-                return Err(BackendError::ShapeMismatch {
-                    expected: vec![blocks.len() * 32],
-                    got: vec![out_data.len()],
-                });
-            }
-
-            blocks.par_iter().enumerate().for_each(|(i, block)| {
-                let mut tmp = [0.0f32; 32];
-                dequantize_q8_0(block, &mut tmp);
-                let start = i * 32;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        tmp.as_ptr(),
-                        out_data.as_ptr().add(start) as *mut f32,
-                        32,
-                    );
-                }
-            });
-
-            Ok(())
-        }
-        DType::Q8_1 => {
-            let blocks: &[BlockQ8_1] = bytemuck::cast_slice(src.data());
-            let out_data = out.as_f32_mut()?;
-
-            if out_data.len() != blocks.len() * 32 {
-                return Err(BackendError::ShapeMismatch {
-                    expected: vec![blocks.len() * 32],
-                    got: vec![out_data.len()],
-                });
-            }
-
-            blocks.par_iter().enumerate().for_each(|(i, block)| {
-                let mut tmp = [0.0f32; 32];
-                dequantize_q8_1(block, &mut tmp);
-                let start = i * 32;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        tmp.as_ptr(),
-                        out_data.as_ptr().add(start) as *mut f32,
-                        32,
-                    );
-                }
-            });
-
-            Ok(())
-        }
+        DType::Q5_1 => dequant_blocks_32::<BlockQ5_1>(src, out, dequantize_q5_1),
+        DType::Q8_0 => dequant_blocks_32::<BlockQ8_0>(src, out, dequantize_q8_0),
+        DType::Q8_1 => dequant_blocks_32::<BlockQ8_1>(src, out, dequantize_q8_1),
+        DType::MXFP4 => dequant_blocks_32::<BlockMxfp4>(src, out, dequantize_mxfp4),
         DType::Q2K => {
             let blocks: &[BlockQ2K] = bytemuck::cast_slice(src.data());
             let out_data = out.as_f32_mut()?;
@@ -2022,5 +1953,37 @@ mod tests {
         let result = out.as_f32().unwrap();
         // Should select first two inputs: [7, 8]
         assert_eq!(result, &[7.0, 8.0]);
+    }
+
+    /// MXFP4 through the shared `dequantize()` dispatch (not just the
+    /// scalar decoder): block cast, output length, and values. Nibbles 7
+    /// and 15 at unit scale decode to +6.0/-6.0.
+    #[test]
+    fn test_dequantize_mxfp4_dispatch() {
+        // e=127 -> halved scale 2^-1; byte 0: lo=7, hi=15.
+        let mut bytes = vec![127u8];
+        bytes.push(0xF7);
+        bytes.extend_from_slice(&[0u8; 15]);
+        assert_eq!(bytes.len(), BlockMxfp4::TYPE_SIZE);
+        let src = Tensor::new(bytes, vec![32], DType::MXFP4).unwrap();
+        let mut out = Tensor::zeros(vec![32], DType::F32);
+        dequantize(&src, &mut out).unwrap();
+        let o = out.as_f32().unwrap();
+        assert_eq!(o[0], 6.0);
+        assert_eq!(o[16], -6.0);
+        assert!(o[1..16].iter().all(|&v| v == 0.0));
+        assert!(o[17..].iter().all(|&v| v == 0.0));
+    }
+
+    /// A trailing partial MXFP4 block must fail, not dequantize short
+    /// (`cast_slice` would silently drop the orphan byte).
+    #[test]
+    fn test_dequantize_mxfp4_trailing_byte_errors() {
+        let src = Tensor::new(vec![0u8; 17 + 1], vec![32], DType::MXFP4);
+        // Tensor::new itself rejects the size mismatch...
+        if let Ok(src) = src {
+            let mut out = Tensor::zeros(vec![32], DType::F32);
+            assert!(dequantize(&src, &mut out).is_err());
+        }
     }
 }

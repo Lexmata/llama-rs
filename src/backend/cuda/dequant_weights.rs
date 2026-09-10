@@ -185,7 +185,12 @@ impl GpuWeightStore {
     }
 }
 
-/// Supported quantized types that have GPU matmul kernels
+/// Supported quantized types that have GPU matmul kernels.
+///
+/// MXFP4 (and the IQ/TQ families) are intentionally absent: those tensors
+/// take the host-dequantize + F32 upload fallback in `upload_weight`.
+/// Correct but VRAM-hungry — a `vec_mat_qmxfp4` kernel is tracked for the
+/// V4 builder phase.
 fn has_quantized_kernel(dtype: DType) -> bool {
     matches!(
         dtype,

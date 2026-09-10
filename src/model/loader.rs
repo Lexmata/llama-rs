@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
-use crate::gguf::{GgufFile, MetadataValue};
+use crate::gguf::{GgufData, GgufFile, MetadataValue};
 use crate::tensor::{DType, Tensor};
 
 use super::Architecture;
@@ -236,6 +236,152 @@ impl ModelLoader {
     /// round-trip against the real reader rather than a reimplementation of
     /// it -- an emitter checked against a copy of the parser proves only
     /// that the copy agrees with itself.
+    /// Read and validate DeepSeek-V4 clamped-SwiGLU limits.
+    ///
+    /// Absent keys (every non-V4 family) yield an empty, inert config.
+    /// Present keys must be F32 scalars-or-arrays with exactly
+    /// `num_layers` finite, non-negative entries each; anything else is
+    /// `InvalidMetadata`. Rationale: a malformed clamp must fail load,
+    /// not silently unclamp (clamping changes outputs by orders of
+    /// magnitude, so "parse what you can" would corrupt inference
+    /// quietly).
+    fn parse_swiglu_clamp(
+        data: &GgufData,
+        arch: &str,
+        num_layers: usize,
+    ) -> ModelResult<crate::model::SwigluClampConfig> {
+        let read = |suffix: &str| -> ModelResult<Vec<f32>> {
+            let key = format!("{arch}.{suffix}");
+            if !data.metadata.contains_key(&key) {
+                return Ok(Vec::new());
+            }
+            let values = data
+                .get_f32_array(&key)
+                .ok_or_else(|| ModelError::InvalidMetadata {
+                    key: key.clone(),
+                    message: "expected an F32 scalar or array of per-layer clamp limits".into(),
+                })?;
+            if values.len() != num_layers {
+                return Err(ModelError::InvalidMetadata {
+                    key: key.clone(),
+                    message: format!(
+                        "clamp array len {} != num_layers {num_layers}",
+                        values.len()
+                    ),
+                });
+            }
+            if let Some((i, v)) = values
+                .iter()
+                .enumerate()
+                .find(|(_, v)| !v.is_finite() || **v < 0.0)
+            {
+                return Err(ModelError::InvalidMetadata {
+                    key,
+                    message: format!("clamp[{i}] = {v} is not a finite non-negative limit"),
+                });
+            }
+            Ok(values)
+        };
+        Ok(crate::model::SwigluClampConfig {
+            routed: read("swiglu_clamp_exp")?,
+            shared: read("swiglu_clamp_shexp")?,
+        })
+    }
+
+    /// Read and validate DeepSeek-V4 hybrid-attention parameters.
+    ///
+    /// Returns `None` for every other family (or when the checkpoint
+    /// carries no `compress_ratios` key). When present: the schedule must
+    /// cover every layer (`len >= num_layers`, mirroring upstream) with
+    /// entries in `{0, 4, 128}`; the indexer keys are required iff any
+    /// layer runs the indexer (ratio 4); the compress rope base is
+    /// required iff any layer compresses at all.
+    fn parse_v4_attn(
+        data: &GgufData,
+        arch: &str,
+        architecture: &Architecture,
+        num_layers: usize,
+    ) -> ModelResult<Option<crate::model::V4AttnConfig>> {
+        if !matches!(architecture, Architecture::DeepSeekV4) {
+            return Ok(None);
+        }
+        let ratios_key = format!("{arch}.attention.compress_ratios");
+        let Some(ratios) = data.get_u32_array(&ratios_key) else {
+            return Ok(None);
+        };
+        if ratios.len() < num_layers {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key,
+                message: format!(
+                    "compress_ratios len {} < num_layers {num_layers}",
+                    ratios.len()
+                ),
+            });
+        }
+        for (i, &r) in ratios.iter().enumerate().take(num_layers) {
+            if r != 0 && r != 4 && r != 128 {
+                return Err(ModelError::InvalidMetadata {
+                    key: ratios_key.clone(),
+                    message: format!("compress_ratios[{i}] = {r} (expected 0, 4, or 128)"),
+                });
+            }
+        }
+        let needs_indexer = ratios.iter().take(num_layers).any(|&r| r == 4);
+        let needs_compress = ratios.iter().take(num_layers).any(|&r| r != 0);
+        let req = |suffix: &str| -> ModelResult<u32> {
+            data.get_u32(&format!("{arch}.{suffix}"))
+                .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.{suffix}")))
+        };
+        let req_f32 = |suffix: &str| -> ModelResult<f32> {
+            data.get_f32(&format!("{arch}.{suffix}"))
+                .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.{suffix}")))
+        };
+        // Bound the indexer geometry the same way the DSA indexer is
+        // bounded: these size per-layer `[max_seq, dim]` selection buffers
+        // (see the GlmMoeDsa ceilings above).
+        const MAX_INDEX_HEAD_DIM: usize = 1024;
+        const MAX_INDEX_N_HEADS: usize = 4096;
+        const MAX_INDEX_TOP_K: usize = 65536;
+        let (index_n_heads, index_head_dim, index_top_k) = if needs_indexer {
+            let nh = req("attention.indexer.head_count")? as usize;
+            let hd = req("attention.indexer.key_length")? as usize;
+            let tk = req("attention.indexer.top_k")? as usize;
+            if hd > MAX_INDEX_HEAD_DIM || hd == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.attention.indexer.key_length"),
+                    message: format!("index_head_dim {hd} outside (0, {MAX_INDEX_HEAD_DIM}]"),
+                });
+            }
+            if nh > MAX_INDEX_N_HEADS || nh == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.attention.indexer.head_count"),
+                    message: format!("index_n_heads {nh} outside (0, {MAX_INDEX_N_HEADS}]"),
+                });
+            }
+            if tk > MAX_INDEX_TOP_K || tk == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.attention.indexer.top_k"),
+                    message: format!("index_top_k {tk} outside (0, {MAX_INDEX_TOP_K}]"),
+                });
+            }
+            (nh, hd, tk)
+        } else {
+            (0, 0, 0)
+        };
+        let compress_rope_base = if needs_compress {
+            req_f32("attention.compress_rope_freq_base")?
+        } else {
+            0.0
+        };
+        Ok(Some(crate::model::V4AttnConfig {
+            compress_ratios: ratios.into_iter().take(num_layers).collect(),
+            index_n_heads,
+            index_head_dim,
+            index_top_k,
+            compress_rope_base,
+        }))
+    }
+
     pub(crate) fn parse_config(
         gguf: &GgufFile,
         architecture: &Architecture,
@@ -520,20 +666,44 @@ impl ModelLoader {
             // — raw softmax weights, no renormalization).
             let norm_topk = expert_weights_norm_raw.unwrap_or(false);
             // expert_gating_func: 2 = sigmoid (V3 family, pinned from a real
-            // GigaChat3 V3 GGUF), absent/other = softmax (V2). V3's sigmoid
-            // always pairs with noaux_tc selection (the exp_probs_b bias).
-            let (scoring_func, topk_method) =
-                if get_u32(&format!("{}.expert_gating_func", arch)).unwrap_or(1) == 2 {
-                    (
+            // GigaChat3 V3 GGUF), 4 = sqrtsoftplus (V4 family, pinned from a
+            // real DeepSeek-V4-Flash-0731 UD-Q4_K_XL GGUF), absent = softmax
+            // (V2). A present-but-unknown id is a loud error: silently
+            // routing with the wrong scorer picks wrong experts with no
+            // signal. Sigmoid and sqrtsoftplus always pair with noaux_tc
+            // selection (the exp_probs_b bias).
+            let (scoring_func, topk_method) = match gguf
+                .data
+                .metadata
+                .get(&format!("{}.expert_gating_func", arch))
+            {
+                None => (
+                    crate::model::ScoringFunc::Softmax,
+                    crate::model::TopkMethod::Greedy,
+                ),
+                Some(_) => match get_u32(&format!("{}.expert_gating_func", arch))? {
+                    4 => (
+                        crate::model::ScoringFunc::SqrtSoftplus,
+                        crate::model::TopkMethod::NoauxTc,
+                    ),
+                    2 => (
                         crate::model::ScoringFunc::Sigmoid,
                         crate::model::TopkMethod::NoauxTc,
-                    )
-                } else {
-                    (
+                    ),
+                    1 => (
                         crate::model::ScoringFunc::Softmax,
                         crate::model::TopkMethod::Greedy,
-                    )
-                };
+                    ),
+                    other => {
+                        return Err(ModelError::InvalidMetadata {
+                            key: format!("{}.expert_gating_func", arch),
+                            message: format!(
+                                "unknown gating id {other} (expected 1=softmax, 2=sigmoid, 4=sqrtsoftplus)"
+                            ),
+                        });
+                    }
+                },
+            };
             let deepseek_moe = crate::model::DeepSeekMoeConfig {
                 n_shared_experts: get_u32(&format!("{}.expert_shared_count", arch)).unwrap_or(0)
                     as usize,
@@ -701,6 +871,15 @@ impl ModelLoader {
             dsa: None,
             kda: None,
             mhc: None,
+            v4_attn: Self::parse_v4_attn(&gguf.data, arch, architecture, num_layers)?,
+            // DeepSeek V4 clamped SwiGLU (`{arch}.swiglu_clamp_exp` for
+            // routed experts, `{arch}.swiglu_clamp_shexp` for the shared
+            // expert; pinned from the real V4-Flash-0731 GGUF, 43 entries
+            // each). Absent on every other family -> empty -> unclamped.
+            // A present-but-malformed key is a loud error, never a silent
+            // unclamp: clamping changes outputs ~300x in the extreme, so
+            // "parse what you can" would corrupt inference quietly.
+            swiglu_clamp: Self::parse_swiglu_clamp(&gguf.data, arch, num_layers)?,
             num_nextn_predict_layers: nextn_predict_layers,
         };
 
@@ -2392,6 +2571,8 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
             &prefix,
             num_experts,
             config.uses_gelu,
+            // Generic (non-DeepSeek-family) MoE path: no clamped SwiGLU.
+            0.0,
             super::streaming::FusedLayoutConvention::NeOrderOnly,
             |s, e| s.expert_slice(e),
         )?
@@ -2427,6 +2608,7 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
                 up_proj,
                 down_proj,
                 use_gelu: config.uses_gelu,
+                swiglu_limit: 0.0,
             });
         }
         ExpertBank::Resident(experts)
@@ -2459,6 +2641,7 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
             up_proj: up_shexp,
             down_proj: down_shexp,
             use_gelu: config.uses_gelu,
+            swiglu_limit: 0.0,
         });
     }
 
@@ -2567,6 +2750,7 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
             up_proj,
             down_proj,
             use_gelu: config.uses_gelu,
+            swiglu_limit: 0.0,
         });
     }
 
@@ -2584,6 +2768,7 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
             up_proj: up_shexp,
             down_proj: down_shexp,
             use_gelu: config.uses_gelu,
+            swiglu_limit: 0.0,
         });
     }
 
@@ -2593,6 +2778,10 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
     // check is needed here.
     let expert_routing_bias = source.try_load_tensor(&format!("{}.ffn_expert_bias", prefix))?;
 
+    // V4 hash-routing table: present only on hash layers; probed so all
+    // other families are unaffected.
+    let hash_routing = source.try_load_tensor(&format!("{prefix}.ffn_gate_tid2eid.weight"))?;
+
     let moe = DeepSeekMoeLayer::new(
         config.deepseek_moe.clone(),
         hidden_dim,
@@ -2600,6 +2789,7 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
         config.num_experts_per_token,
         router_weight,
         expert_routing_bias,
+        hash_routing,
         ExpertBank::Resident(routed_experts),
         shared_experts,
     )
@@ -2742,7 +2932,7 @@ pub fn load_llama_model<P: AsRef<Path>>(path: P) -> ModelResult<LlamaModel> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::config::{AttentionLayerConfig, AttentionLayerType};
+    use crate::model::config::{AttentionLayerConfig, AttentionLayerType, ExpertFamily};
     use std::collections::HashMap;
 
     /// Minimal in-memory ModelSource for exercising the assembly free functions
@@ -3840,6 +4030,251 @@ mod tests {
             "error must name index_n_heads and its ceiling, got: {msg}"
         );
     }
+
+    /// DeepSeek-V4 GGUF metadata parses: `expert_gating_func = 4` selects
+    /// sqrtsoftplus + noaux_tc, the MLA dims decompose into q_lora_rank /
+    /// nope / rope / v_head_dim, and the MoE counts land. Key names and
+    /// representative values pinned from the real
+    /// `unsloth/DeepSeek-V4-Flash-0731-GGUF` UD-Q4_K_XL checkpoint
+    /// (`general.architecture = "deepseek4"`); structural sizes are scaled
+    /// down because `parse_config` reads metadata, not tensors.
+    #[test]
+    fn test_gguf_deepseek_v4_metadata_parses() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata(
+                "deepseek4.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-6),
+            )
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.attention.head_count_kv",
+                MetadataValue::Uint32(1),
+            )
+            .metadata("deepseek4.attention.key_length", MetadataValue::Uint32(512))
+            .metadata(
+                "deepseek4.attention.value_length",
+                MetadataValue::Uint32(512),
+            )
+            .metadata(
+                "deepseek4.attention.q_lora_rank",
+                MetadataValue::Uint32(1024),
+            )
+            .metadata(
+                "deepseek4.attention.sliding_window",
+                MetadataValue::Uint32(128),
+            )
+            .metadata("deepseek4.rope.dimension_count", MetadataValue::Uint32(64))
+            .metadata(
+                "deepseek4.rope.scaling.type",
+                MetadataValue::String("yarn".to_string()),
+            )
+            .metadata(
+                "deepseek4.rope.scaling.factor",
+                MetadataValue::Float32(16.0),
+            )
+            .metadata(
+                "deepseek4.rope.scaling.original_context_length",
+                MetadataValue::Uint32(65536),
+            )
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(8))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.expert_gating_func", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(16),
+            )
+            .metadata("deepseek4.expert_shared_count", MetadataValue::Uint32(1))
+            .metadata(
+                "deepseek4.expert_weights_scale",
+                MetadataValue::Float32(1.5),
+            )
+            .metadata("deepseek4.expert_weights_norm", MetadataValue::Bool(true))
+            .metadata(
+                "deepseek4.swiglu_clamp_exp",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Float32(10.0), MetadataValue::Float32(10.0)],
+                }),
+            )
+            .metadata(
+                "deepseek4.swiglu_clamp_shexp",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Float32(10.0), MetadataValue::Float32(10.0)],
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(4)],
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.head_count",
+                MetadataValue::Uint32(64),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.top_k",
+                MetadataValue::Uint32(512),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek4.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![64, 64],
+            GgmlType::F32,
+            vec![0u8; 64 * 64 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        assert_eq!(
+            Architecture::from_gguf_str(gguf.data.get_string("general.architecture").unwrap()),
+            Architecture::DeepSeekV4
+        );
+        let config = ModelLoader::parse_config(&gguf, &Architecture::DeepSeekV4).unwrap();
+
+        assert_eq!(config.num_experts, 8);
+        assert_eq!(config.num_experts_per_token, 2);
+        assert_eq!(config.expert_intermediate_size, 16);
+        assert_eq!(config.deepseek_moe.scoring_func, ScoringFunc::SqrtSoftplus);
+        assert_eq!(config.deepseek_moe.topk_method, TopkMethod::NoauxTc);
+        assert!(config.deepseek_moe.norm_topk_prob);
+        assert_eq!(config.deepseek_moe.routed_scaling_factor, 1.5);
+        assert_eq!(config.deepseek_moe.n_shared_experts, 1);
+        assert_eq!(config.mla.q_lora_rank, Some(1024));
+        // qk_nope = key_length - rope dims.
+        assert_eq!(config.mla.qk_nope_head_dim, 512 - 64);
+        assert_eq!(config.mla.qk_rope_head_dim, 64);
+        assert_eq!(config.mla.v_head_dim, 512);
+        // Clamped SwiGLU limits ride per-layer; absent layers read 0.0.
+        assert_eq!(config.swiglu_clamp.limit_for(0, ExpertFamily::Routed), 10.0);
+        assert_eq!(config.swiglu_clamp.limit_for(1, ExpertFamily::Shared), 10.0);
+        assert_eq!(config.swiglu_clamp.limit_for(7, ExpertFamily::Routed), 0.0);
+        // Hybrid-attention schedule parses with the indexer geometry.
+        let v4 = config.v4_attn.expect("deepseek4 must parse v4_attn");
+        assert_eq!(v4.compress_ratios, vec![0, 4]);
+        assert_eq!(v4.index_n_heads, 64);
+        assert_eq!(v4.index_head_dim, 128);
+        assert_eq!(v4.index_top_k, 512);
+        assert_eq!(v4.compress_rope_base, 160000.0);
+    }
+
+    /// A compress schedule shorter than the layer count fails load.
+    #[test]
+    fn test_gguf_v4_short_compress_schedule_errors() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(8))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Uint32(0)],
+                }),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek4.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::DeepSeekV4).unwrap_err();
+        assert!(err.to_string().contains("compress_ratios"), "got: {err}");
+    }
+
+    /// A compress ratio outside {0, 4, 128} fails load.
+    #[test]
+    fn test_gguf_v4_bad_compress_ratio_errors() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(8))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(7)],
+                }),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek4.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::DeepSeekV4).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("compress_ratios[1]"), "got: {msg}");
+    }
+
+    /// A ratio-4 layer without indexer keys fails load (the indexer has
+    /// nothing to score with).
+    #[test]
+    fn test_gguf_v4_missing_indexer_keys_errors() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(8))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(1))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Uint32(4)],
+                }),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek4.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::DeepSeekV4).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("indexer"), "got: {msg}");
+    }
 }
 
 /// One layer's contribution to the partition.
@@ -4038,5 +4473,139 @@ mod plan_tests {
         assert_eq!(layer_index_of("output_norm.weight"), None);
         assert_eq!(layer_index_of("blk.notanumber.weight"), None);
         assert_eq!(layer_index_of("blk."), None);
+    }
+
+    /// A present-but-short clamp array must fail load, not silently
+    /// unclamp the tail layers.
+    #[test]
+    fn test_gguf_swiglu_clamp_short_array_errors() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(8))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.swiglu_clamp_exp",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Float32(10.0)],
+                }),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek4.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::DeepSeekV4).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("swiglu_clamp_exp") && msg.contains("num_layers"),
+            "got: {msg}"
+        );
+    }
+
+    /// A present-but-wrong-typed clamp key must fail load, not silently
+    /// unclamp (absent keys still yield the inert default).
+    #[test]
+    fn test_gguf_swiglu_clamp_wrong_type_errors() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(8))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.swiglu_clamp_exp", MetadataValue::Uint32(10));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek4.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::DeepSeekV4).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("swiglu_clamp_exp"), "got: {msg}");
+    }
+
+    /// A non-finite clamp entry must fail load.
+    #[test]
+    fn test_gguf_swiglu_clamp_nonfinite_errors() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(8))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.swiglu_clamp_exp",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![
+                        MetadataValue::Float32(10.0),
+                        MetadataValue::Float32(f32::NAN),
+                    ],
+                }),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek4.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::DeepSeekV4).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("swiglu_clamp_exp"), "got: {msg}");
+    }
+
+    /// An unknown-but-present gating id must fail load, not route V2.
+    #[test]
+    fn test_gguf_unknown_gating_id_errors() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(8))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.expert_gating_func", MetadataValue::Uint32(99));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("deepseek4.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let err = ModelLoader::parse_config(&gguf, &Architecture::DeepSeekV4).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("expert_gating_func"), "got: {msg}");
     }
 }

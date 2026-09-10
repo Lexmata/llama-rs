@@ -79,6 +79,9 @@ pub struct ExpertSpec {
     pub up: TensorSpec,
     pub down: TensorSpec,
     pub use_gelu: bool,
+    /// Clamped-SwiGLU limit (DeepSeek V4); `<= 0.0` disables the clamp.
+    /// Threaded into the materialized [`crate::model::moe::MoeExpert`].
+    pub swiglu_limit: f32,
 }
 
 /// The single wording of the refusal both `expert_slice` and

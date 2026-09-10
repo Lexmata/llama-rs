@@ -795,6 +795,10 @@ impl HfConfig {
             Some("deepseek_v2") => Architecture::DeepSeekV2,
             // DeepSeek V3 / R1 (MLA + sigmoid noaux_tc MoE + shared-expert gate)
             Some("deepseek_v3") | Some("deepseekv3") => Architecture::DeepSeekV3,
+            // DeepSeek V4-Flash (hybrid compressed attention + indexer, mHC
+            // residuals, sqrtsoftplus MoE, MXFP4 experts). Config parses; the
+            // forward path is refused in `Architecture`.
+            Some("deepseek_v4") | Some("deepseekv4") => Architecture::DeepSeekV4,
             // Moonshot Kimi K2 family — text backbone is DeepSeekV3, but detect
             // separately so we can branch on tokenizer / EOS / vision wrapper.
             // K2.5 / K2.6 use the outer wrapper "kimi_k25"; from_json descends
@@ -1040,6 +1044,8 @@ impl HfConfig {
             dsa: None,
             kda: None,
             mhc: None,
+            v4_attn: None,
+            swiglu_clamp: crate::model::SwigluClampConfig::default(),
             num_nextn_predict_layers: 0,
         };
 
@@ -1156,14 +1162,29 @@ impl HfConfig {
                     .num_experts_per_tok
                     .unwrap_or(config.num_experts_per_token);
 
+                // Absent keys keep the legacy V2 defaults; a present but
+                // unknown string is a loud error, not a silent V2 routing
+                // (a typo like "sqrt_softplus" would otherwise pick wrong
+                // experts with no signal).
                 let scoring_func = match self.scoring_func.as_deref() {
+                    None | Some("softmax") => ScoringFunc::Softmax,
                     Some("sigmoid") => ScoringFunc::Sigmoid,
-                    _ => ScoringFunc::Softmax,
+                    Some("sqrtsoftplus") => ScoringFunc::SqrtSoftplus,
+                    Some(other) => {
+                        return Err(ModelError::ConfigError(format!(
+                            "unknown scoring_func {other:?} (expected softmax|sigmoid|sqrtsoftplus)"
+                        )));
+                    }
                 };
                 let topk_method = match self.topk_method.as_deref() {
+                    None | Some("greedy") => TopkMethod::Greedy,
                     Some("noaux_tc") => TopkMethod::NoauxTc,
                     Some("group_limited_greedy") => TopkMethod::GroupLimitedGreedy,
-                    _ => TopkMethod::Greedy,
+                    Some(other) => {
+                        return Err(ModelError::ConfigError(format!(
+                            "unknown topk_method {other:?} (expected greedy|noaux_tc|group_limited_greedy)"
+                        )));
+                    }
                 };
 
                 config.num_nextn_predict_layers = self.num_nextn_predict_layers.unwrap_or(0);

@@ -141,6 +141,30 @@ impl GgufData {
             _ => None,
         }
     }
+
+    /// Read a metadata value as a list of `f32`.
+    ///
+    /// Handles both an F32 array (per-layer values such as DeepSeek V4's
+    /// `swiglu_clamp_exp`, one entry per layer) and a scalar F32
+    /// (returned as a single-element vector). Returns `None` if the key is
+    /// absent or holds a non-float value. No `with_capacity`: the array
+    /// length comes straight from the file, so reserve nothing up front.
+    pub fn get_f32_array(&self, key: &str) -> Option<Vec<f32>> {
+        match self.metadata.get(key)? {
+            MetadataValue::Float32(v) => Some(vec![*v]),
+            MetadataValue::Array(arr) => {
+                let mut out = Vec::new();
+                for v in &arr.values {
+                    match v {
+                        MetadataValue::Float32(x) => out.push(*x),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +213,43 @@ mod tests {
     fn test_get_u32_array_wraps_scalar() {
         let d = data_with("k", MetadataValue::Uint32(7));
         assert_eq!(d.get_u32_array("k"), Some(vec![7]));
+    }
+
+    #[test]
+    fn test_get_f32_array_reads_per_layer_array() {
+        // DeepSeek V4 stores `swiglu_clamp_exp` as a per-layer F32 array
+        // (one entry per layer). The scalar getter returns None for it, so
+        // a dedicated array getter is required.
+        let arr = MetadataValue::Array(MetadataArray {
+            values: vec![MetadataValue::Float32(10.0), MetadataValue::Float32(10.0)],
+        });
+        let d = data_with("deepseek4.swiglu_clamp_exp", arr);
+
+        assert_eq!(
+            d.get_f32_array("deepseek4.swiglu_clamp_exp"),
+            Some(vec![10.0, 10.0])
+        );
+        // A scalar F32 wraps to a single-element vector.
+        let s = data_with("k", MetadataValue::Float32(1.5));
+        assert_eq!(s.get_f32_array("k"), Some(vec![1.5]));
+        // Wrong-typed entries fail rather than coerce.
+        let bad = MetadataValue::Array(MetadataArray {
+            values: vec![MetadataValue::Uint32(10)],
+        });
+        let d2 = data_with("k", bad);
+        assert_eq!(d2.get_f32_array("k"), None);
+        assert_eq!(d.get_f32_array("missing"), None);
+        // Scalar wrong types fail; mixed arrays fail on the first
+        // non-float; empty arrays yield empty (callers decide whether
+        // empty is valid — the clamp parser rejects it).
+        let su = data_with("k", MetadataValue::Uint32(10));
+        assert_eq!(su.get_f32_array("k"), None);
+        let mixed = MetadataValue::Array(MetadataArray {
+            values: vec![MetadataValue::Float32(1.0), MetadataValue::Uint32(2)],
+        });
+        assert_eq!(data_with("k", mixed).get_f32_array("k"), None);
+        let empty = MetadataValue::Array(MetadataArray { values: vec![] });
+        assert_eq!(data_with("k", empty).get_f32_array("k"), Some(vec![]));
     }
 
     #[test]

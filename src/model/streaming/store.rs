@@ -1728,6 +1728,7 @@ impl ExpertStoreInner {
                 up_proj,
                 down_proj,
                 use_gelu: spec.use_gelu,
+                swiglu_limit: spec.swiglu_limit,
             },
             bytes,
             _source: Arc::clone(&self.source),
@@ -1831,6 +1832,7 @@ impl ExpertStoreInner {
                 up_proj,
                 down_proj,
                 use_gelu: spec.use_gelu,
+                swiglu_limit: spec.swiglu_limit,
             },
             bytes: 0,
             _source: Arc::clone(&self.source),
@@ -2002,6 +2004,7 @@ pub(crate) fn test_fixture_n(
             up: up.expert_slice(e).unwrap(),
             down: down.expert_slice(e).unwrap(),
             use_gelu: false,
+            swiglu_limit: 0.0,
         })
         .collect();
 
@@ -2069,6 +2072,7 @@ pub(crate) fn safetensors_test_fixture() -> (
             up: st.tensor_spec(&format!("e{e}.up")).unwrap(),
             down: st.tensor_spec(&format!("e{e}.down")).unwrap(),
             use_gelu: false,
+            swiglu_limit: 0.0,
         })
         .collect();
 
@@ -2151,6 +2155,7 @@ pub(crate) fn nvfp4_test_fixture(
             up: spec_for(&format!("e{e}.up.weight")),
             down: spec_for(&format!("e{e}.down.weight")),
             use_gelu: false,
+            swiglu_limit: 0.0,
         })
         .collect();
 
@@ -2585,6 +2590,7 @@ mod tests {
             up: mk_spec(0, 0, "up"),
             down: mk_spec(0, 4, "down"),
             use_gelu: false,
+            swiglu_limit: 0.0,
         };
 
         let visit_order = std::cell::RefCell::new(Vec::new());
@@ -2638,6 +2644,7 @@ mod tests {
                 up: bad("u"),
                 down: bad("d"),
                 use_gelu: false,
+                swiglu_limit: 0.0,
             }],
         );
 
@@ -2809,6 +2816,7 @@ mod tests {
             up: st.tensor_spec("e0.up").unwrap(),
             down: st.tensor_spec("e0.down").unwrap(),
             use_gelu: false,
+            swiglu_limit: 0.0,
         }];
 
         let store = ExpertStore::new(

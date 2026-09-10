@@ -1863,6 +1863,16 @@ fn build_deepseek_layer(
             let store = source.expert_store();
             let streaming = source.streaming_config().enabled && store.is_some();
 
+            // Clamped SwiGLU (DeepSeek V4): per-layer limits from
+            // `{arch}.swiglu_clamp_{exp,shexp}`; 0.0 (every other
+            // family) leaves the experts unclamped.
+            use crate::model::ExpertFamily;
+            let swiglu_routed = config
+                .swiglu_clamp
+                .limit_for(layer_idx, ExpertFamily::Routed);
+            let swiglu_shared = config
+                .swiglu_clamp
+                .limit_for(layer_idx, ExpertFamily::Shared);
             let routed: crate::model::moe::ExpertBank = if streaming {
                 let store = store.unwrap();
                 crate::model::streaming::register_streamed_layer(
@@ -1872,6 +1882,7 @@ fn build_deepseek_layer(
                     &p,
                     n_exp,
                     false,
+                    swiglu_routed,
                     crate::model::streaming::FusedLayoutConvention::EitherAxis,
                     |s, e| s.expert_slice_major(e, n_exp),
                 )?
@@ -1918,6 +1929,7 @@ fn build_deepseek_layer(
                         up_proj: u,
                         down_proj: d,
                         use_gelu: false,
+                        swiglu_limit: swiglu_routed,
                     })
                     .collect();
                 crate::model::moe::ExpertBank::Resident(routed)
@@ -1932,11 +1944,16 @@ fn build_deepseek_layer(
                     up_proj: source.load_tensor(&format!("{p}.ffn_up_shexp.weight"))?,
                     down_proj: source.load_tensor(&format!("{p}.ffn_down_shexp.weight"))?,
                     use_gelu: false,
+                    swiglu_limit: swiglu_shared,
                 }]
             } else {
                 Vec::new()
             };
 
+            // V4 hash-routing table (`ffn_gate_tid2eid`): present on the
+            // first `n_hash_layers` layers, absent everywhere else.
+            // Probed, not hard-loaded, so non-V4 layers are unaffected.
+            let hash_routing = source.try_load_tensor(&format!("{p}.ffn_gate_tid2eid.weight"))?;
             DeepSeekFfn::Moe(DeepSeekMoeLayer::new(
                 moe_cfg.clone(),
                 hidden,
@@ -1944,6 +1961,7 @@ fn build_deepseek_layer(
                 config.num_experts_per_token,
                 router,
                 routing_bias,
+                hash_routing,
                 routed,
                 shared,
             )?)
@@ -2196,6 +2214,7 @@ mod tests {
                     config.num_experts,
                     config.num_experts_per_token,
                     router_weight,
+                    None,
                     None,
                     crate::model::moe::ExpertBank::Resident(routed_experts),
                     vec![],
