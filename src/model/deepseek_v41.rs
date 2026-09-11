@@ -1356,7 +1356,13 @@ impl DeepSeekV41Model {
                     .map_err(|e| ModelError::ConfigError(format!("{p}.{name} linear: {e}")))
             };
             let norm = |t: &Tensor, name: &str| {
-                RMSNorm::new(t.clone(), eps)
+                // `tensor_to_f32` is a passthrough for F32 (what the
+                // builder stores) and converts a BF16/F16/quantized scale
+                // handed in through the `pub` layer fields instead.
+                let f32t = crate::model::deepseek::tensor_to_f32(t.clone()).map_err(|e| {
+                    ModelError::ConfigError(format!("{p}.{name} norm dequant: {e}"))
+                })?;
+                RMSNorm::new(f32t, eps)
                     .map_err(|e| ModelError::ConfigError(format!("{p}.{name} norm: {e}")))
             };
             let compressor = if layer.is_kv_source {
@@ -2087,6 +2093,21 @@ fn load_v41_weight(
     source.load_tensor(&format!("{prefix}.{name}"))
 }
 
+/// Load a norm scale as F32. Dense GGUF checkpoints store norm weights in
+/// BF16/F16 (the staged file's are BF16), but the F32-only `rms_norm`
+/// kernel rejects them with `DType mismatch: expected F32, got BF16` at
+/// the first forward. Matmul weights keep their native dtype (the
+/// `Linear`/`MoeExpert`/`vec_mat_q` path dequants on the fly); norm
+/// scales are converted once here so the hot path stays allocation-free.
+fn load_v41_norm(
+    source: &dyn crate::model::ModelSource,
+    prefix: &str,
+    name: &str,
+) -> ModelResult<Tensor> {
+    let t = load_v41_weight(source, prefix, name)?;
+    crate::model::deepseek::tensor_to_f32(t)
+}
+
 /// Solve the hyper-connection multiplier from an `hc_*_base` length:
 /// `base_len = mult * (mult + 2)`, i.e. `mult = -1 + sqrt(1 + base_len)`,
 /// requiring an exact integer solution. Derived from the checkpoint
@@ -2233,7 +2254,10 @@ pub fn build_deepseek_v41_model(
     let q_lora_rank = q_lora_rank
         .ok_or_else(|| ModelError::ConfigError("V41 derived an empty Q-LoRA rank".into()))?;
 
-    let output_norm = RMSNorm::new(source.load_tensor("output_norm")?, config.norm_eps)?;
+    let output_norm = RMSNorm::new(
+        crate::model::deepseek::tensor_to_f32(source.load_tensor("output_norm")?)?,
+        config.norm_eps,
+    )?;
     expect_shape(&output_norm.weight, "output_norm", &[config.hidden_size])?;
     let lm_weight = source.load_tensor("output")?;
     let output_weight = Linear::new(lm_weight, None)?;
@@ -2317,9 +2341,9 @@ fn build_v41_layer(
         )));
     }
 
-    let attn_norm = RMSNorm::new(load_v41_weight(source, &p, "attn_norm")?, config.norm_eps)?;
+    let attn_norm = RMSNorm::new(load_v41_norm(source, &p, "attn_norm")?, config.norm_eps)?;
     expect_shape(&attn_norm.weight, &format!("{p}.attn_norm"), &[hidden])?;
-    let ffn_norm = RMSNorm::new(load_v41_weight(source, &p, "ffn_norm")?, config.norm_eps)?;
+    let ffn_norm = RMSNorm::new(load_v41_norm(source, &p, "ffn_norm")?, config.norm_eps)?;
     expect_shape(&ffn_norm.weight, &format!("{p}.ffn_norm"), &[hidden])?;
 
     // Attention core (every layer): shapes from the reference `Attention`
@@ -2365,9 +2389,9 @@ fn build_v41_layer(
         &format!("{p}.attn_output_b"),
         &[groups_x_lora, hidden],
     )?;
-    let attn_q_a_norm = load_v41_weight(source, &p, "attn_q_a_norm")?;
+    let attn_q_a_norm = load_v41_norm(source, &p, "attn_q_a_norm")?;
     expect_shape(&attn_q_a_norm, &format!("{p}.attn_q_a_norm"), &[q_lora])?;
-    let attn_kv_a_norm = load_v41_weight(source, &p, "attn_kv_a_norm")?;
+    let attn_kv_a_norm = load_v41_norm(source, &p, "attn_kv_a_norm")?;
     expect_shape(&attn_kv_a_norm, &format!("{p}.attn_kv_a_norm"), &[head_dim])?;
 
     // Compressor (kv_source layers only; gate only on ratio-2
@@ -2387,7 +2411,7 @@ fn build_v41_layer(
         } else {
             None
         };
-        let norm = load_v41_weight(source, &p, "attn_compressor_norm")?;
+        let norm = load_v41_norm(source, &p, "attn_compressor_norm")?;
         expect_shape(&norm, &format!("{p}.attn_compressor_norm"), &[head_dim])?;
         (Some(kv), gate, Some(norm))
     } else {
@@ -2426,7 +2450,7 @@ fn build_v41_layer(
                 &format!("{p}.indexer.attn_k"),
                 &[head_dim, v41.index_head_dim],
             )?;
-            let kn = load_v41_weight(source, &p, "indexer.k_norm")?;
+            let kn = load_v41_norm(source, &p, "indexer.k_norm")?;
             expect_shape(&kn, &format!("{p}.indexer.k_norm"), &[v41.index_head_dim])?;
             (Some(qb), Some(proj), Some(k), Some(kn))
         } else {
@@ -2668,6 +2692,12 @@ mod tests {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
 
+    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| half::bf16::from_f32(*x).to_bits().to_le_bytes())
+            .collect()
+    }
+
     fn u32s(vals: &[u32]) -> MetadataValue {
         MetadataValue::Array(MetadataArray {
             values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
@@ -2680,6 +2710,20 @@ mod tests {
     /// index-source layer (`1`) so `uses_candidates` never reads an
     /// unpublished mask (layer 0 owns no indexer and can publish nothing).
     fn write_v41_fixture(path: &std::path::Path, with_mtp: bool, candidate: u32) {
+        write_v41_fixture_with_dtype(path, with_mtp, candidate, false);
+    }
+
+    /// Fixture variant with BF16-encoded weights, mirroring the staged
+    /// dense checkpoint (projections + norm scales in BF16). The HC
+    /// base/scale vectors stay F32: `prepare` reads them via raw
+    /// `.as_f32()`, and the real file carries them as F32 (its load
+    /// succeeds; only the forward failed).
+    fn write_v41_fixture_with_dtype(
+        path: &std::path::Path,
+        with_mtp: bool,
+        candidate: u32,
+        bf16: bool,
+    ) {
         let hc_rows = MULT * H;
         let hc_mix = (2 + MULT) * MULT;
         let mut b = GgufBuilder::new()
@@ -2875,8 +2919,16 @@ mod tests {
             owned.push(("mtp.0.attn_norm".to_string(), vec![H as u64], varied(H)));
         }
         for (name, dims, values) in &owned {
-            let bytes = f32_bytes(values);
-            b = b.tensor(TensorToWrite::new(name, dims.clone(), GgmlType::F32, bytes));
+            let stays_f32 = name.ends_with("hc_attn_base")
+                || name.ends_with("hc_attn_scale")
+                || name.ends_with("hc_ffn_base")
+                || name.ends_with("hc_ffn_scale");
+            let (bytes, dtype) = if bf16 && !stays_f32 {
+                (bf16_bytes(values), GgmlType::BF16)
+            } else {
+                (f32_bytes(values), GgmlType::F32)
+            };
+            b = b.tensor(TensorToWrite::new(name, dims.clone(), dtype, bytes));
         }
         b.write_to_file(path).unwrap();
     }
@@ -2892,6 +2944,15 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("v41tiny.gguf");
         write_v41_fixture(&path, with_mtp, candidate);
+        let loader = ModelLoader::load(&path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        (dir, loader)
+    }
+
+    fn load_bf16_fixture() -> (tempfile::TempDir, ModelLoader) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v41tiny_bf16.gguf");
+        write_v41_fixture_with_dtype(&path, false, 1, true);
         let loader = ModelLoader::load(&path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
         (dir, loader)
@@ -3261,6 +3322,56 @@ mod tests {
         assert!(
             logits.as_f32().unwrap().iter().any(|&v| v != 0.0),
             "logits must be non-zero"
+        );
+    }
+
+    // BF16 dense weights (the staged real-file failure: projections and
+    // norm scales load as BF16). The forward must run and match the
+    // all-F32 fixture within BF16 rounding. Pre-fix this errored at the
+    // first RMSNorm with `Backend error: DType mismatch: expected F32,
+    // got BF16`.
+    #[test]
+    fn bf16_weights_match_f32_forward() {
+        use std::sync::Arc;
+
+        use crate::backend::cpu::CpuBackend;
+
+        let (_dir_f32, loader_f32) = load_fixture_with_candidate(false, 1);
+        let model_f32 = build_deepseek_v41_model(&loader_f32).unwrap();
+        let (_dir_bf16, loader_bf16) = load_bf16_fixture();
+        let model_bf16 = build_deepseek_v41_model(&loader_bf16).unwrap();
+        // The fixture really exercises the half-weights path: matmul
+        // projections stay BF16 (norm scales are F32 post-load by design).
+        assert_eq!(model_bf16.layers[0].attn_q_a.dtype(), DType::BF16);
+        assert_eq!(model_bf16.layers[0].attn_norm.weight.dtype(), DType::F32);
+
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let mut cache_f32 = model_f32.create_cache().unwrap();
+        let logits_f32 = model_f32
+            .forward_with_cache(&[1, 2], &mut cache_f32, backend.as_ref())
+            .unwrap();
+        let mut cache_bf16 = model_bf16.create_cache().unwrap();
+        let logits_bf16 = model_bf16
+            .forward_with_cache(&[1, 2], &mut cache_bf16, backend.as_ref())
+            .unwrap();
+        let (f, b) = (logits_f32.as_f32().unwrap(), logits_bf16.as_f32().unwrap());
+        assert!(
+            b.iter().all(|v| v.is_finite()),
+            "bf16 logits must be finite"
+        );
+        assert!(b.iter().any(|&v| v != 0.0), "bf16 logits must be non-zero");
+        let max_diff = f
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        // Post-fix both models run the identical F32 op sequence and differ
+        // only in weight LSBs, so this is pure rounding propagation: BF16
+        // eps at |w| ~ 1 is 2^-7 ~= 7.8e-3 (measured 5.6e-3 on |logits| ~
+        // 2.6). An F16 fixture would shrink it ~8x with the mantissa.
+        assert!(
+            max_diff < 1e-2,
+            "bf16 forward differs from f32 by {max_diff}"
         );
     }
 
