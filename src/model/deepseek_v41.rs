@@ -17,8 +17,8 @@
 //! are both index- and kv-source), `ffn_norm`, `ffn_gate_inp`, `exp_probs_b`
 //! (+`exp_probs_b_vl`), fused `ffn_{gate,up,down}_exps`, shared
 //! `ffn_{gate,up,down}_shexp`, `hc_attn_{fn,base,scale}`,
-//! `hc_ffn_{fn,base,scale}`; globals `token_embd.weight`,
-//! `output_norm.weight`, `output.weight`. There are no `output_hc_*`
+//! `hc_ffn_{fn,base,scale}`; globals `token_embd`,
+//! `output_norm`, `output`. There are no `output_hc_*`
 //! tensors: the reference collapses the final streams with the last
 //! `hc_pre` mix, then norm + head (Task 5).
 //!
@@ -186,7 +186,7 @@ pub struct DeepSeekV41Model {
     pub token_embd: Tensor,
     /// Final norm over the head-collapsed single stream.
     pub output_norm: RMSNorm,
-    /// LM head (`output.weight`).
+    /// LM head (`output`).
     pub output_weight: Linear,
     /// Query LoRA rank, derived from `attn_q_a` (the generic loader leaves
     /// `config.mla` inactive on a V41 arch).
@@ -267,12 +267,7 @@ impl DeepSeekV41Model {
 /// hit refuses the load loudly. The exact per-tensor MTP inventory lands
 /// with the Plan 5 converter — extend this list then, never silently
 /// accept a draft-carrying file before that.
-const MTP_PROBE_TENSORS: &[&str] = &[
-    "mtp.embed.weight",
-    "mtp.head.weight",
-    "mtp.0.attn_norm.weight",
-    "mtp.0.ffn_norm.weight",
-];
+const MTP_PROBE_TENSORS: &[&str] = &["mtp.embed", "mtp.head", "mtp.0.attn_norm", "mtp.0.ffn_norm"];
 
 /// Refuse draft-carrying checkpoints: Plan 2 runs without DSpark, and a
 /// draft stage silently ignored would generate with the wrong acceptance
@@ -418,8 +413,8 @@ pub fn build_deepseek_v41_model(
 
     // Hyper-connection multiplier from layer 0's base length; every other
     // layer's hc shapes are checked against it below.
-    let hc_probe = source.load_tensor("blk.0.hc_attn_base.weight")?;
-    let hc_mult = solve_hc_mult(hc_probe.numel(), "blk.0.hc_attn_base.weight")?;
+    let hc_probe = source.load_tensor("blk.0.hc_attn_base")?;
+    let hc_mult = solve_hc_mult(hc_probe.numel(), "blk.0.hc_attn_base")?;
     if hc_mult > 64 {
         return Err(ModelError::InvalidMetadata {
             key: "deepseek4.hyper_connection.count".into(),
@@ -427,10 +422,10 @@ pub fn build_deepseek_v41_model(
         });
     }
 
-    let token_embd = source.load_tensor("token_embd.weight")?;
+    let token_embd = source.load_tensor("token_embd")?;
     expect_shape(
         &token_embd,
-        "token_embd.weight",
+        "token_embd",
         &[config.hidden_size, config.vocab_size],
     )?;
 
@@ -447,7 +442,7 @@ pub fn build_deepseek_v41_model(
             Some(first) if first == ql => {}
             Some(first) => {
                 return Err(ModelError::TensorShapeMismatch {
-                    name: format!("blk.{layer_idx}.attn_q_a.weight"),
+                    name: format!("blk.{layer_idx}.attn_q_a"),
                     expected: vec![config.hidden_size, first],
                     got: layer.attn_q_a.shape().to_vec(),
                 });
@@ -458,19 +453,15 @@ pub fn build_deepseek_v41_model(
     let q_lora_rank = q_lora_rank
         .ok_or_else(|| ModelError::ConfigError("V41 derived an empty Q-LoRA rank".into()))?;
 
-    let output_norm = RMSNorm::new(source.load_tensor("output_norm.weight")?, config.norm_eps)?;
-    expect_shape(
-        &output_norm.weight,
-        "output_norm.weight",
-        &[config.hidden_size],
-    )?;
-    let lm_weight = source.load_tensor("output.weight")?;
+    let output_norm = RMSNorm::new(source.load_tensor("output_norm")?, config.norm_eps)?;
+    expect_shape(&output_norm.weight, "output_norm", &[config.hidden_size])?;
+    let lm_weight = source.load_tensor("output")?;
     let output_weight = Linear::new(lm_weight, None)?;
     if output_weight.in_features != config.hidden_size
         || output_weight.out_features != config.vocab_size
     {
         return Err(ModelError::TensorShapeMismatch {
-            name: "output.weight".into(),
+            name: "output".into(),
             expected: vec![config.hidden_size, config.vocab_size],
             got: output_weight.weight.shape().to_vec(),
         });
@@ -532,51 +523,29 @@ fn build_v41_layer(
     let is_index_source = v41.index_source.contains(&(layer_idx as u32));
     let is_engram = v41.engram_layer_ids.contains(&(layer_idx as u32));
 
-    let attn_norm = RMSNorm::new(
-        load_v41_weight(source, &p, "attn_norm.weight")?,
-        config.norm_eps,
-    )?;
-    expect_shape(
-        &attn_norm.weight,
-        &format!("{p}.attn_norm.weight"),
-        &[hidden],
-    )?;
-    let ffn_norm = RMSNorm::new(
-        load_v41_weight(source, &p, "ffn_norm.weight")?,
-        config.norm_eps,
-    )?;
-    expect_shape(&ffn_norm.weight, &format!("{p}.ffn_norm.weight"), &[hidden])?;
+    let attn_norm = RMSNorm::new(load_v41_weight(source, &p, "attn_norm")?, config.norm_eps)?;
+    expect_shape(&attn_norm.weight, &format!("{p}.attn_norm"), &[hidden])?;
+    let ffn_norm = RMSNorm::new(load_v41_weight(source, &p, "ffn_norm")?, config.norm_eps)?;
+    expect_shape(&ffn_norm.weight, &format!("{p}.ffn_norm"), &[hidden])?;
 
     // Attention core (every layer): shapes from the reference `Attention`
     // constructor (`wq_a`: dim -> q_lora; `wq_b`: q_lora ->
     // heads*head_dim; `wkv`: dim -> head_dim; grouped `wo_a`/`wo_b`).
-    let attn_q_a = load_v41_weight(source, &p, "attn_q_a.weight")?;
+    let attn_q_a = load_v41_weight(source, &p, "attn_q_a")?;
     // GGUF `[hidden, q_lora]`: the rank is the SECOND axis (the Q-LoRA
     // rank rides no V41 metadata key, so the checkpoint shape is the
     // source of truth).
     let q_lora = attn_q_a.shape().get(1).copied().unwrap_or(0);
-    expect_shape(
-        &attn_q_a,
-        &format!("{p}.attn_q_a.weight"),
-        &[hidden, q_lora],
-    )?;
-    let attn_q_b = load_v41_weight(source, &p, "attn_q_b.weight")?;
+    expect_shape(&attn_q_a, &format!("{p}.attn_q_a"), &[hidden, q_lora])?;
+    let attn_q_b = load_v41_weight(source, &p, "attn_q_b")?;
     let heads_x_hd = heads
         .checked_mul(head_dim)
         .ok_or_else(|| ModelError::ConfigError("V41 heads*head_dim overflow".into()))?;
-    expect_shape(
-        &attn_q_b,
-        &format!("{p}.attn_q_b.weight"),
-        &[q_lora, heads_x_hd],
-    )?;
-    let attn_kv = load_v41_weight(source, &p, "attn_kv.weight")?;
-    expect_shape(
-        &attn_kv,
-        &format!("{p}.attn_kv.weight"),
-        &[hidden, head_dim],
-    )?;
-    let attn_sinks = load_v41_weight(source, &p, "attn_sinks.weight")?;
-    expect_shape(&attn_sinks, &format!("{p}.attn_sinks.weight"), &[heads])?;
+    expect_shape(&attn_q_b, &format!("{p}.attn_q_b"), &[q_lora, heads_x_hd])?;
+    let attn_kv = load_v41_weight(source, &p, "attn_kv")?;
+    expect_shape(&attn_kv, &format!("{p}.attn_kv"), &[hidden, head_dim])?;
+    let attn_sinks = load_v41_weight(source, &p, "attn_sinks")?;
+    expect_shape(&attn_sinks, &format!("{p}.attn_sinks"), &[heads])?;
     let groups_x_hd = heads_x_hd
         .checked_div(v41.o_groups)
         .ok_or_else(|| ModelError::ConfigError("V41 heads*head_dim/o_groups failed".into()))?;
@@ -590,58 +559,42 @@ fn build_v41_layer(
         .o_groups
         .checked_mul(v41.o_lora_rank)
         .ok_or_else(|| ModelError::ConfigError("V41 o_groups*o_lora_rank overflow".into()))?;
-    let attn_output_a = load_v41_weight(source, &p, "attn_output_a.weight")?;
+    let attn_output_a = load_v41_weight(source, &p, "attn_output_a")?;
     expect_shape(
         &attn_output_a,
-        &format!("{p}.attn_output_a.weight"),
+        &format!("{p}.attn_output_a"),
         &[groups_x_hd, groups_x_lora],
     )?;
-    let attn_output_b = load_v41_weight(source, &p, "attn_output_b.weight")?;
+    let attn_output_b = load_v41_weight(source, &p, "attn_output_b")?;
     expect_shape(
         &attn_output_b,
-        &format!("{p}.attn_output_b.weight"),
+        &format!("{p}.attn_output_b"),
         &[groups_x_lora, hidden],
     )?;
-    let attn_q_a_norm = load_v41_weight(source, &p, "attn_q_a_norm.weight")?;
-    expect_shape(
-        &attn_q_a_norm,
-        &format!("{p}.attn_q_a_norm.weight"),
-        &[q_lora],
-    )?;
-    let attn_kv_a_norm = load_v41_weight(source, &p, "attn_kv_a_norm.weight")?;
-    expect_shape(
-        &attn_kv_a_norm,
-        &format!("{p}.attn_kv_a_norm.weight"),
-        &[head_dim],
-    )?;
+    let attn_q_a_norm = load_v41_weight(source, &p, "attn_q_a_norm")?;
+    expect_shape(&attn_q_a_norm, &format!("{p}.attn_q_a_norm"), &[q_lora])?;
+    let attn_kv_a_norm = load_v41_weight(source, &p, "attn_kv_a_norm")?;
+    expect_shape(&attn_kv_a_norm, &format!("{p}.attn_kv_a_norm"), &[head_dim])?;
 
     // Compressor (kv_source layers only; gate only on ratio-2
     // compressing layers — ratio-1 Reuse sources pool gateless, matching
     // the reference `Compressor` which builds `wgate` iff ratio > 1).
     let (compressor_kv, compressor_gate, compressor_norm) = if is_kv_source {
-        let kv = load_v41_weight(source, &p, "attn_compressor_kv.weight")?;
-        expect_shape(
-            &kv,
-            &format!("{p}.attn_compressor_kv.weight"),
-            &[hidden, head_dim],
-        )?;
+        let kv = load_v41_weight(source, &p, "attn_compressor_kv")?;
+        expect_shape(&kv, &format!("{p}.attn_compressor_kv"), &[hidden, head_dim])?;
         let gate = if ratio == 2 {
-            let g = load_v41_weight(source, &p, "attn_compressor_gate.weight")?;
+            let g = load_v41_weight(source, &p, "attn_compressor_gate")?;
             expect_shape(
                 &g,
-                &format!("{p}.attn_compressor_gate.weight"),
+                &format!("{p}.attn_compressor_gate"),
                 &[hidden, head_dim],
             )?;
             Some(g)
         } else {
             None
         };
-        let norm = load_v41_weight(source, &p, "attn_compressor_norm.weight")?;
-        expect_shape(
-            &norm,
-            &format!("{p}.attn_compressor_norm.weight"),
-            &[head_dim],
-        )?;
+        let norm = load_v41_weight(source, &p, "attn_compressor_norm")?;
+        expect_shape(&norm, &format!("{p}.attn_compressor_norm"), &[head_dim])?;
         (Some(kv), gate, Some(norm))
     } else {
         (None, None, None)
@@ -655,10 +608,10 @@ fn build_v41_layer(
             .index_n_heads
             .checked_mul(v41.index_head_dim)
             .ok_or_else(|| ModelError::ConfigError("V41 index_heads*index_dim overflow".into()))?;
-        let qb = load_v41_weight(source, &p, "indexer.attn_q_b.weight")?;
+        let qb = load_v41_weight(source, &p, "indexer.attn_q_b")?;
         expect_shape(
             &qb,
-            &format!("{p}.indexer.attn_q_b.weight"),
+            &format!("{p}.indexer.attn_q_b"),
             &[q_lora, heads_x_idim],
         )?;
         // Cross-check the shared Q-LoRA rank derivation: the indexer's
@@ -666,25 +619,21 @@ fn build_v41_layer(
         // builds first, so by the time a later layer disagrees the
         // builder's cross-check below already pins the rank; this names
         // the offending tensor directly.)
-        let proj = load_v41_weight(source, &p, "indexer.proj.weight")?;
+        let proj = load_v41_weight(source, &p, "indexer.proj")?;
         expect_shape(
             &proj,
-            &format!("{p}.indexer.proj.weight"),
+            &format!("{p}.indexer.proj"),
             &[hidden, v41.index_n_heads],
         )?;
         if is_kv_source {
-            let k = load_v41_weight(source, &p, "indexer.attn_k.weight")?;
+            let k = load_v41_weight(source, &p, "indexer.attn_k")?;
             expect_shape(
                 &k,
-                &format!("{p}.indexer.attn_k.weight"),
+                &format!("{p}.indexer.attn_k"),
                 &[head_dim, v41.index_head_dim],
             )?;
-            let kn = load_v41_weight(source, &p, "indexer.k_norm.weight")?;
-            expect_shape(
-                &kn,
-                &format!("{p}.indexer.k_norm.weight"),
-                &[v41.index_head_dim],
-            )?;
+            let kn = load_v41_weight(source, &p, "indexer.k_norm")?;
+            expect_shape(&kn, &format!("{p}.indexer.k_norm"), &[v41.index_head_dim])?;
             (Some(qb), Some(proj), Some(k), Some(kn))
         } else {
             (Some(qb), Some(proj), None, None)
@@ -695,52 +644,52 @@ fn build_v41_layer(
 
     // MoE (every layer): router + bias (Task 4), fused experts
     // `[hidden, inter, n]` / `[inter, hidden, n]`, one shared expert.
-    let ffn_gate_inp = load_v41_weight(source, &p, "ffn_gate_inp.weight")?;
+    let ffn_gate_inp = load_v41_weight(source, &p, "ffn_gate_inp")?;
     expect_shape(
         &ffn_gate_inp,
-        &format!("{p}.ffn_gate_inp.weight"),
+        &format!("{p}.ffn_gate_inp"),
         &[hidden, n_exp],
     )?;
-    let exp_probs_b = source.load_tensor(&format!("{p}.exp_probs_b.bias"))?;
-    expect_shape(&exp_probs_b, &format!("{p}.exp_probs_b.bias"), &[n_exp])?;
-    let exp_probs_b_vl = source.try_load_tensor(&format!("{p}.exp_probs_b_vl.bias"))?;
+    let exp_probs_b = source.load_tensor(&format!("{p}.exp_probs_b"))?;
+    expect_shape(&exp_probs_b, &format!("{p}.exp_probs_b"), &[n_exp])?;
+    let exp_probs_b_vl = source.try_load_tensor(&format!("{p}.exp_probs_b_vl"))?;
     if let Some(ref vl) = exp_probs_b_vl {
-        expect_shape(vl, &format!("{p}.exp_probs_b_vl.bias"), &[n_exp])?;
+        expect_shape(vl, &format!("{p}.exp_probs_b_vl"), &[n_exp])?;
     }
-    let ffn_gate_exps = load_v41_weight(source, &p, "ffn_gate_exps.weight")?;
+    let ffn_gate_exps = load_v41_weight(source, &p, "ffn_gate_exps")?;
     expect_shape(
         &ffn_gate_exps,
-        &format!("{p}.ffn_gate_exps.weight"),
+        &format!("{p}.ffn_gate_exps"),
         &[hidden, inter, n_exp],
     )?;
-    let ffn_up_exps = load_v41_weight(source, &p, "ffn_up_exps.weight")?;
+    let ffn_up_exps = load_v41_weight(source, &p, "ffn_up_exps")?;
     expect_shape(
         &ffn_up_exps,
-        &format!("{p}.ffn_up_exps.weight"),
+        &format!("{p}.ffn_up_exps"),
         &[hidden, inter, n_exp],
     )?;
-    let ffn_down_exps = load_v41_weight(source, &p, "ffn_down_exps.weight")?;
+    let ffn_down_exps = load_v41_weight(source, &p, "ffn_down_exps")?;
     expect_shape(
         &ffn_down_exps,
-        &format!("{p}.ffn_down_exps.weight"),
+        &format!("{p}.ffn_down_exps"),
         &[inter, hidden, n_exp],
     )?;
-    let ffn_gate_shexp = load_v41_weight(source, &p, "ffn_gate_shexp.weight")?;
+    let ffn_gate_shexp = load_v41_weight(source, &p, "ffn_gate_shexp")?;
     expect_shape(
         &ffn_gate_shexp,
-        &format!("{p}.ffn_gate_shexp.weight"),
+        &format!("{p}.ffn_gate_shexp"),
         &[hidden, inter],
     )?;
-    let ffn_up_shexp = load_v41_weight(source, &p, "ffn_up_shexp.weight")?;
+    let ffn_up_shexp = load_v41_weight(source, &p, "ffn_up_shexp")?;
     expect_shape(
         &ffn_up_shexp,
-        &format!("{p}.ffn_up_shexp.weight"),
+        &format!("{p}.ffn_up_shexp"),
         &[hidden, inter],
     )?;
-    let ffn_down_shexp = load_v41_weight(source, &p, "ffn_down_shexp.weight")?;
+    let ffn_down_shexp = load_v41_weight(source, &p, "ffn_down_shexp")?;
     expect_shape(
         &ffn_down_shexp,
-        &format!("{p}.ffn_down_shexp.weight"),
+        &format!("{p}.ffn_down_shexp"),
         &[inter, hidden],
     )?;
 
@@ -755,16 +704,12 @@ fn build_v41_layer(
         .and_then(|m| m.checked_mul(hc_mult))
         .ok_or_else(|| ModelError::ConfigError("V41 hc total rows overflow".into()))?;
     let load_hc = |kind: &str| -> ModelResult<(Tensor, Tensor, Tensor)> {
-        let f = load_v41_weight(source, &p, &format!("hc_{kind}_fn.weight"))?;
-        expect_shape(
-            &f,
-            &format!("{p}.hc_{kind}_fn.weight"),
-            &[hc_flat, hc_total],
-        )?;
-        let b = load_v41_weight(source, &p, &format!("hc_{kind}_base.weight"))?;
-        expect_shape(&b, &format!("{p}.hc_{kind}_base.weight"), &[hc_total])?;
-        let s = load_v41_weight(source, &p, &format!("hc_{kind}_scale.weight"))?;
-        expect_shape(&s, &format!("{p}.hc_{kind}_scale.weight"), &[3])?;
+        let f = load_v41_weight(source, &p, &format!("hc_{kind}_fn"))?;
+        expect_shape(&f, &format!("{p}.hc_{kind}_fn"), &[hc_flat, hc_total])?;
+        let b = load_v41_weight(source, &p, &format!("hc_{kind}_base"))?;
+        expect_shape(&b, &format!("{p}.hc_{kind}_base"), &[hc_total])?;
+        let s = load_v41_weight(source, &p, &format!("hc_{kind}_scale"))?;
+        expect_shape(&s, &format!("{p}.hc_{kind}_scale"), &[3])?;
         Ok((f, b, s))
     };
     let (hc_attn_fn, hc_attn_base, hc_attn_scale) = load_hc("attn")?;
@@ -945,13 +890,13 @@ mod tests {
             .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[]));
         let mut owned: Vec<(String, Vec<u64>, Vec<f32>)> = vec![
             (
-                "token_embd.weight".to_string(),
+                "token_embd".to_string(),
                 vec![H as u64, V as u64],
                 varied(H * V),
             ),
-            ("output_norm.weight".to_string(), vec![H as u64], varied(H)),
+            ("output_norm".to_string(), vec![H as u64], varied(H)),
             (
-                "output.weight".to_string(),
+                "output".to_string(),
                 vec![H as u64, V as u64],
                 varied(H * V),
             ),
@@ -960,134 +905,94 @@ mod tests {
             let p = format!("blk.{layer}");
             let t = |n: &str| format!("{p}.{n}");
             owned.extend([
-                (t("attn_norm.weight"), vec![H as u64], varied(H)),
+                (t("attn_norm"), vec![H as u64], varied(H)),
+                (t("attn_q_a"), vec![H as u64, QL as u64], varied(H * QL)),
+                (t("attn_q_a_norm"), vec![QL as u64], varied(QL)),
                 (
-                    t("attn_q_a.weight"),
-                    vec![H as u64, QL as u64],
-                    varied(H * QL),
-                ),
-                (t("attn_q_a_norm.weight"), vec![QL as u64], varied(QL)),
-                (
-                    t("attn_q_b.weight"),
+                    t("attn_q_b"),
                     vec![QL as u64, (NH * HD) as u64],
                     varied(QL * NH * HD),
                 ),
+                (t("attn_kv"), vec![H as u64, HD as u64], varied(H * HD)),
+                (t("attn_kv_a_norm"), vec![HD as u64], varied(HD)),
+                (t("attn_sinks"), vec![NH as u64], varied(NH)),
                 (
-                    t("attn_kv.weight"),
-                    vec![H as u64, HD as u64],
-                    varied(H * HD),
-                ),
-                (t("attn_kv_a_norm.weight"), vec![HD as u64], varied(HD)),
-                (t("attn_sinks.weight"), vec![NH as u64], varied(NH)),
-                (
-                    t("attn_output_a.weight"),
+                    t("attn_output_a"),
                     vec![(NH * HD / GROUPS) as u64, (GROUPS * OLORA) as u64],
                     varied(NH * HD * OLORA),
                 ),
                 (
-                    t("attn_output_b.weight"),
+                    t("attn_output_b"),
                     vec![(GROUPS * OLORA) as u64, H as u64],
                     varied(GROUPS * OLORA * H),
                 ),
-                (t("ffn_norm.weight"), vec![H as u64], varied(H)),
+                (t("ffn_norm"), vec![H as u64], varied(H)),
+                (t("ffn_gate_inp"), vec![H as u64, NE as u64], varied(H * NE)),
+                (t("exp_probs_b"), vec![NE as u64], varied(NE)),
+                (t("exp_probs_b_vl"), vec![NE as u64], varied(NE)),
                 (
-                    t("ffn_gate_inp.weight"),
-                    vec![H as u64, NE as u64],
-                    varied(H * NE),
-                ),
-                (t("exp_probs_b.bias"), vec![NE as u64], varied(NE)),
-                (t("exp_probs_b_vl.bias"), vec![NE as u64], varied(NE)),
-                (
-                    t("ffn_gate_exps.weight"),
+                    t("ffn_gate_exps"),
                     vec![H as u64, E as u64, NE as u64],
                     varied(H * E * NE),
                 ),
                 (
-                    t("ffn_up_exps.weight"),
+                    t("ffn_up_exps"),
                     vec![H as u64, E as u64, NE as u64],
                     varied(H * E * NE),
                 ),
                 (
-                    t("ffn_down_exps.weight"),
+                    t("ffn_down_exps"),
                     vec![E as u64, H as u64, NE as u64],
                     varied(E * H * NE),
                 ),
+                (t("ffn_gate_shexp"), vec![H as u64, E as u64], varied(H * E)),
+                (t("ffn_up_shexp"), vec![H as u64, E as u64], varied(H * E)),
+                (t("ffn_down_shexp"), vec![E as u64, H as u64], varied(E * H)),
                 (
-                    t("ffn_gate_shexp.weight"),
-                    vec![H as u64, E as u64],
-                    varied(H * E),
-                ),
-                (
-                    t("ffn_up_shexp.weight"),
-                    vec![H as u64, E as u64],
-                    varied(H * E),
-                ),
-                (
-                    t("ffn_down_shexp.weight"),
-                    vec![E as u64, H as u64],
-                    varied(E * H),
-                ),
-                (
-                    t("hc_attn_fn.weight"),
+                    t("hc_attn_fn"),
                     vec![hc_rows as u64, hc_mix as u64],
                     varied(hc_rows * hc_mix),
                 ),
+                (t("hc_attn_base"), vec![hc_mix as u64], varied(hc_mix)),
+                (t("hc_attn_scale"), vec![3], varied(3)),
                 (
-                    t("hc_attn_base.weight"),
-                    vec![hc_mix as u64],
-                    varied(hc_mix),
-                ),
-                (t("hc_attn_scale.weight"), vec![3], varied(3)),
-                (
-                    t("hc_ffn_fn.weight"),
+                    t("hc_ffn_fn"),
                     vec![hc_rows as u64, hc_mix as u64],
                     varied(hc_rows * hc_mix),
                 ),
-                (t("hc_ffn_base.weight"), vec![hc_mix as u64], varied(hc_mix)),
-                (t("hc_ffn_scale.weight"), vec![3], varied(3)),
+                (t("hc_ffn_base"), vec![hc_mix as u64], varied(hc_mix)),
+                (t("hc_ffn_scale"), vec![3], varied(3)),
             ]);
             if layer == 1 {
                 owned.extend([
                     (
-                        t("attn_compressor_kv.weight"),
+                        t("attn_compressor_kv"),
                         vec![H as u64, HD as u64],
                         varied(H * HD),
                     ),
                     (
-                        t("attn_compressor_gate.weight"),
+                        t("attn_compressor_gate"),
                         vec![H as u64, HD as u64],
                         varied(H * HD),
                     ),
+                    (t("attn_compressor_norm"), vec![HD as u64], varied(HD)),
                     (
-                        t("attn_compressor_norm.weight"),
-                        vec![HD as u64],
-                        varied(HD),
-                    ),
-                    (
-                        t("indexer.attn_q_b.weight"),
+                        t("indexer.attn_q_b"),
                         vec![QL as u64, (IH * ID) as u64],
                         varied(QL * IH * ID),
                     ),
+                    (t("indexer.proj"), vec![H as u64, IH as u64], varied(H * IH)),
                     (
-                        t("indexer.proj.weight"),
-                        vec![H as u64, IH as u64],
-                        varied(H * IH),
-                    ),
-                    (
-                        t("indexer.attn_k.weight"),
+                        t("indexer.attn_k"),
                         vec![HD as u64, ID as u64],
                         varied(HD * ID),
                     ),
-                    (t("indexer.k_norm.weight"), vec![ID as u64], varied(ID)),
+                    (t("indexer.k_norm"), vec![ID as u64], varied(ID)),
                 ]);
             }
         }
         if with_mtp {
-            owned.push((
-                "mtp.0.attn_norm.weight".to_string(),
-                vec![H as u64],
-                varied(H),
-            ));
+            owned.push(("mtp.0.attn_norm".to_string(), vec![H as u64], varied(H)));
         }
         for (name, dims, values) in &owned {
             let bytes = f32_bytes(values);
