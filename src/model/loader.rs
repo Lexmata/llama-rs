@@ -236,7 +236,7 @@ pub(crate) struct V41Sidecar {
 /// `MissingMetadata` errors. A present-but-unparsable file warns loudly
 /// and is treated as absent (never a silent misload, never a hard load
 /// error for a file the GGUF alone might not need).
-fn load_v41_sidecar(gguf_path: &Path) -> Option<V41Sidecar> {
+pub(crate) fn load_v41_sidecar(gguf_path: &Path) -> Option<V41Sidecar> {
     let dir = if gguf_path.is_dir() {
         gguf_path.to_path_buf()
     } else {
@@ -341,7 +341,7 @@ fn sc_u32(arch: &str, suffix: &str, value: Option<usize>) -> ModelResult<Option<
 /// present-vs-absent rule as `req_u32`): falling back past corruption
 /// would mask a damaged file. Absent-everywhere is `MissingMetadata`
 /// naming all three keys.
-fn resolve_v41_expert_ffn(
+pub(crate) fn resolve_v41_expert_ffn(
     data: &GgufData,
     arch: &str,
     expert_ffn: usize,

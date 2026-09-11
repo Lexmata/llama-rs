@@ -171,7 +171,8 @@ pub fn parse_expert_range(s: &str) -> DistributedResult<(u32, u32)> {
 ///
 /// Opens with `GgufFile::open`, which resolves `-00001-of-` splits, reads
 /// the V41 expert geometry (`deepseek4.block_count/expert_count/
-/// embedding_length/expert_feed_forward_length`) plus the bare per-layer
+/// embedding_length` plus the shared `resolve_v41_expert_ffn` chain for
+/// the expert width) plus the bare per-layer
 /// fused names (`blk.{i}.ffn_{gate,up,down}_exps` — never a `.weight`
 /// suffix), and copies each owned expert's byte range (via
 /// `TensorSpec::expert_slice_major`, the same equal-chunk math as
@@ -220,7 +221,23 @@ pub fn load_expert_range(
     let num_layers = meta("deepseek4.block_count")? as usize;
     let n_experts = meta("deepseek4.expert_count")?;
     let hidden = meta("deepseek4.embedding_length")? as usize;
-    let inter = meta("deepseek4.expert_feed_forward_length")? as usize;
+    // V41 expert width via the shared controller-ruled resolver
+    // (`expert_feed_forward_length` → `feed_forward_length` → sidecar
+    // `moe_intermediate_size` → loud error), never a worker-local
+    // duplicate. The sidecar loads exactly like `ModelLoader::load`
+    // does: the sibling `config.json` next to the GGUF.
+    let sidecar = crate::model::load_v41_sidecar(model_path);
+    let expert_ffn = gguf
+        .data
+        .get_u32("deepseek4.expert_feed_forward_length")
+        .unwrap_or(0) as usize;
+    let inter =
+        crate::model::resolve_v41_expert_ffn(&gguf.data, "deepseek4", expert_ffn, sidecar.as_ref())
+            .map_err(|e| {
+                DistributedError::Config(format!(
+                    "expert worker: {e} (needed for the V41 expert geometry)"
+                ))
+            })?;
     if end > n_experts {
         return Err(DistributedError::Config(format!(
             "expert worker range {start}..{end} exceeds the checkpoint's {n_experts} experts"
@@ -520,7 +537,18 @@ mod tests {
     /// need them. V41 identity comes from the `v41.source_repo` packer key
     /// (no schedule key at all — the placeholder-schedule arm).
     fn write_expert_fixture(path: &std::path::Path) {
-        let b = GgufBuilder::new()
+        write_expert_fixture_with_keys(path, None, Some(E as u32));
+    }
+
+    /// Caller-chosen FFN keys over the same V41-shaped expert fixture (same
+    /// arch + `v41.source_repo` packer identity + fused tensors): `None`
+    /// omits the key, so the fallback arms resolve in isolation.
+    fn write_expert_fixture_with_keys(
+        path: &std::path::Path,
+        feed_forward_length: Option<u32>,
+        expert_feed_forward_length: Option<u32>,
+    ) {
+        let mut b = GgufBuilder::new()
             .version(3)
             .architecture("deepseek4")
             .metadata(
@@ -535,11 +563,16 @@ mod tests {
             .metadata(
                 "deepseek4.embedding_length",
                 MetadataValue::Uint32(H as u32),
-            )
-            .metadata(
-                "deepseek4.expert_feed_forward_length",
-                MetadataValue::Uint32(E as u32),
             );
+        if let Some(v) = feed_forward_length {
+            b = b.metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(v));
+        }
+        if let Some(v) = expert_feed_forward_length {
+            b = b.metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(v),
+            );
+        }
         add_fused_f32_tensors(b).write_to_file(path).unwrap();
     }
 
@@ -787,6 +820,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn worker_falls_back_to_feed_forward_length() {
+        // Staged-GGUF shape: ONLY `deepseek4.feed_forward_length` (= E),
+        // no `expert_*` variant. The shared resolver must supply the
+        // expert width; a wrong `inter` fails the stamped gate/up/down
+        // shape checks (or mis-slices), so a matching dispatch proves the
+        // 2304-equivalent fallback fired with fixture dims.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("experts.gguf");
+        write_expert_fixture_with_keys(&path, Some(E as u32), None);
+        let shard = load_expert_range(&path, 0, NE as u32).unwrap();
+        assert_eq!(shard.num_layers(), LAYERS);
+        let x = varied(H, 7);
+        for layer in 0..LAYERS {
+            for expert in 0..NE as u32 {
+                let got = shard.dispatch("test", layer as u32, &[expert], &x).unwrap();
+                let want = oracle_expert_output(&path, layer, expert as usize, &x);
+                assert_eq!(
+                    got[0], want,
+                    "layer {layer} expert {expert}: fallback width must match the stamped experts"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn worker_falls_back_to_sidecar_moe_intermediate_size() {
+        // Neither GGUF key + sibling `config.json` carrying
+        // `moe_intermediate_size` (= E): one temp JSON, no new harness.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("experts.gguf");
+        write_expert_fixture_with_keys(&path, None, None);
+        std::fs::write(
+            dir.path().join("config.json"),
+            format!(
+                r#"{{"model_type": "deepseek_v41", "text_config": {{"moe_intermediate_size": {E}}}}}"#
+            ),
+        )
+        .unwrap();
+        let shard = load_expert_range(&path, 0, NE as u32).unwrap();
+        assert_eq!(shard.num_layers(), LAYERS);
+        let x = varied(H, 7);
+        let got = shard.dispatch("test", 0, &[0], &x).unwrap();
+        let want = oracle_expert_output(&path, 0, 0, &x);
+        assert_eq!(got[0], want, "sidecar width must match the stamped experts");
     }
 
     #[test]

@@ -81,13 +81,13 @@ pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 pub use llama::LlamaModel;
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
-#[cfg(feature = "distributed")]
-pub(crate) use loader::detect_v41;
 pub(crate) use loader::resolve_deepseek4_arch;
 pub use loader::{
     HeadAndTail, LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model,
     load_head_and_tail, load_layers_in, load_llama_model,
 };
+#[cfg(feature = "distributed")]
+pub(crate) use loader::{detect_v41, load_v41_sidecar, resolve_v41_expert_ffn};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};
 pub use mamba2::{Mamba2Config, Mamba2Layer, Mamba2State};
