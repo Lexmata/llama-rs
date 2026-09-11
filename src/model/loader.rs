@@ -104,6 +104,17 @@ const MAX_INDEX_N_HEADS: usize = 4096;
 /// `top_k != 0`, so this stays out of the shared pair above).
 const MAX_INDEX_TOP_K: usize = 65536;
 
+/// V4.1 discriminator: V4.1 GGUFs reuse arch `deepseek4`, so the
+/// per-layer schedule decides. V4 uses only `{0,4,128}`; any `1` or `2`
+/// means V4.1 (ratios 1 = Reuse-group, 2 = compressing layer).
+pub(crate) fn detect_v41(data: &GgufData, arch: &str) -> bool {
+    let ratios_key = format!("{arch}.attention.compress_ratios");
+    let Some(ratios) = data.get_u32_array(&ratios_key) else {
+        return false;
+    };
+    ratios.iter().any(|&r| r == 1 || r == 2)
+}
+
 /// Model loader for GGUF files
 pub struct ModelLoader {
     /// Loaded GGUF file
@@ -130,6 +141,15 @@ impl ModelLoader {
             .ok_or_else(|| ModelError::MissingMetadata("general.architecture".into()))?;
 
         let architecture = Architecture::from_gguf_str(arch_str);
+
+        // V4.1 reuses the `deepseek4` GGUF arch string: promote to
+        // `DeepSeekV41` when the per-layer schedule carries 1/2 entries.
+        let architecture =
+            if architecture == Architecture::DeepSeekV4 && detect_v41(&gguf.data, arch_str) {
+                Architecture::DeepSeekV41
+            } else {
+                architecture
+            };
 
         if matches!(architecture, Architecture::Unknown) {
             return Err(ModelError::UnsupportedArchitecture(arch_str.to_string()));
@@ -4470,6 +4490,65 @@ mod tests {
         assert_eq!(mhc.mult, 4);
         assert_eq!(mhc.sinkhorn_iters, 20);
         assert!((mhc.eps - 1e-6).abs() < 1e-12);
+    }
+
+    /// Minimal `deepseek4` GGUF builder shared by the V4 / V4.1
+    /// discriminator fixtures: only the keys `detect_v41` (plus the
+    /// structural sizes a later `parse_config` needs) are present.
+    /// Returns the temp dir alongside the opened file because `GgufFile`
+    /// is mmap-backed — the dir must outlive the mapping.
+    fn write_tiny_deepseek4_gguf(
+        file_name: &str,
+        block_count: u32,
+        compress_ratios: Vec<u32>,
+    ) -> (tempfile::TempDir, GgufFile) {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+
+        let ratios = MetadataValue::Array(crate::gguf::MetadataArray {
+            values: compress_ratios
+                .iter()
+                .map(|&r| MetadataValue::Uint32(r))
+                .collect(),
+        });
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(block_count))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.compress_ratios", ratios)
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![64, 64],
+                GgmlType::F32,
+                vec![0u8; 64 * 64 * 4],
+            ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        (dir, gguf)
+    }
+
+    /// V4.1 schedule: any `1` (Reuse-group) or `2` (compressing layer)
+    /// promotes `deepseek4` to `DeepSeekV41`.
+    fn tiny_v41_gguf() -> (tempfile::TempDir, GgufFile) {
+        write_tiny_deepseek4_gguf("deepseek41.gguf", 6, vec![0, 0, 2, 2, 1, 1])
+    }
+
+    /// V4 schedule: ratios stay inside `{0,4,128}`, so no promotion.
+    fn tiny_v4_gguf() -> (tempfile::TempDir, GgufFile) {
+        write_tiny_deepseek4_gguf("deepseek4.gguf", 2, vec![0, 4])
+    }
+
+    #[test]
+    fn detect_v41_promotes_schedules_with_1_or_2() {
+        let (_v41_dir, v41) = tiny_v41_gguf(); // arch "deepseek4", ratios [0,0,2,2,1,1]
+        assert!(detect_v41(&v41.data, "deepseek4"));
+        let (_v4_dir, v4) = tiny_v4_gguf(); // ratios subset of {0,4,128}
+        assert!(!detect_v41(&v4.data, "deepseek4"));
+        assert!(!detect_v41(&v41.data, "llama"));
     }
 
     /// A compress schedule shorter than the layer count fails load.

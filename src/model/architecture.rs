@@ -74,6 +74,13 @@ pub enum Architecture {
     /// residuals, sqrtsoftplus MoE scoring, clamped SwiGLU, MXFP4 routed
     /// experts. Forward path: [`crate::model::deepseek_v4`] (CPU).
     DeepSeekV4,
+    /// DeepSeek-V4.1-Flash — causal encoder-decoder, CSA2 Full/Reindex/Reuse
+    /// per-layer schedule with cross-layer KV/index sharing, hierarchical
+    /// sparse indexer, single-pass mHC, engram conditional memory, DSpark
+    /// draft. GGUF arch string is `deepseek4` (shared with V4); promotion
+    /// from V4 happens in the loader via `detect_v41`. Forward path:
+    /// Plan 2 (CPU). Distributed: refused until Plan 3.
+    DeepSeekV41,
     /// Moonshot Kimi K2 family (K2 / K2.5 / K2.6) — DeepSeek V3 backbone with
     /// a Kimi-specific tokenizer and (optional) MoonViT vision wrapper.
     KimiK2,
@@ -385,6 +392,9 @@ impl Architecture {
             // metadata key under this string, and the checkpoint's keys are
             // `deepseek4.*`.
             Self::DeepSeekV4 => "deepseek4",
+            // Same namespace as V4: V4.1 GGUFs reuse arch `deepseek4`, and
+            // `loader::parse_config` namespaces keys under this string.
+            Self::DeepSeekV41 => "deepseek4",
             Self::KimiK2 => "kimi_k2",
             Self::CodeLlama => "codellama",
             Self::Orion => "orion",
