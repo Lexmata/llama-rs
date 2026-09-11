@@ -190,6 +190,13 @@ pub enum Architecture {
     Unknown,
 }
 
+/// Distributed-mode gate message for V4.1: the engine and the pipeline
+/// shards import this so every "not supported in distributed mode" path
+/// reports the identical string. Plan 1 canonical home (controller
+/// ruling); the Plan 2/3 forward/sharding work revisits it.
+pub(crate) const V41_DISTRIBUTED_UNSUPPORTED: &str =
+    "DeepSeek-V4.1 distributed lands in Plan 3 (ExpertService); use single-node";
+
 impl Architecture {
     /// Parse architecture from GGUF metadata string
     pub fn from_gguf_str(s: &str) -> Self {

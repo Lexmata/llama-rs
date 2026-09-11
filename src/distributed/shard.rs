@@ -59,6 +59,19 @@ fn reject_v4_distributed(arch: crate::model::Architecture) -> Result<(), Status>
     Ok(())
 }
 
+/// V4.1 has no forward path yet (Plan 2) and no sharded one (Plan 3): a
+/// shard holding V41 layers would fail deep in a layer builder, so refuse
+/// by name. Pure (no loader needed) so the refusal itself is unit-testable.
+/// Loan term: remove once a sharded V41 forward exists.
+fn reject_v41_distributed(arch: crate::model::Architecture) -> Result<(), Status> {
+    if arch == crate::model::Architecture::DeepSeekV41 {
+        return Err(Status::invalid_argument(
+            crate::model::V41_DISTRIBUTED_UNSUPPORTED.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Split a `[hidden]` or `[T, hidden]` f32 tensor into T row tensors. The
 /// caller has already checked that `hidden_size` divides the data.
 fn split_rows(hidden: &Tensor, hidden_size: usize) -> Result<Vec<Tensor>, Status> {
@@ -1245,6 +1258,10 @@ impl ShardService for ShardServer {
             // refuse here rather than falling into the V2/V3 layer
             // builder below, which would fail deep in a tensor lookup.
             reject_v4_distributed(loader.architecture())?;
+            // V4.1 has no forward path (Plan 2) and no sharded one
+            // (Plan 3): refuse here rather than falling into a layer
+            // builder below, which would fail deep in a tensor lookup.
+            reject_v41_distributed(loader.architecture())?;
 
             if loader.architecture().uses_mla() {
                 let layers = crate::model::deepseek::load_deepseek_layers_in(
@@ -1659,7 +1676,7 @@ mod sequence_table_tests {
 
 #[cfg(test)]
 mod unimplemented_forward_path_tests {
-    use super::{reject_unimplemented_forward_path, reject_v4_distributed};
+    use super::{reject_unimplemented_forward_path, reject_v4_distributed, reject_v41_distributed};
     use crate::model::Architecture;
 
     /// The coordinator refuses Glm5Next before it ever configures a shard,
@@ -1713,5 +1730,14 @@ mod unimplemented_forward_path_tests {
         );
         assert!(reject_v4_distributed(Architecture::DeepSeekV3).is_ok());
         assert!(reject_v4_distributed(Architecture::Llama).is_ok());
+    }
+
+    /// V41 has no forward path yet (Plan 2) and no sharded one (Plan 3):
+    /// the refusal names the model and the plan, and non-V41 passes through.
+    #[test]
+    fn v41_distributed_is_refused() {
+        let status = reject_v41_distributed(Architecture::DeepSeekV41).unwrap_err();
+        assert!(status.message().contains("Plan 3"));
+        assert!(reject_v41_distributed(Architecture::DeepSeekV4).is_ok());
     }
 }
