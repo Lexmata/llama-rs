@@ -226,9 +226,15 @@ impl Tensor {
             .map(|bytes| &mut bytes[offset..offset + size])
     }
 
-    /// Get the data as f32 slice (only valid for F32 dtype)
-    pub fn as_f32(&self) -> Result<&[f32], TensorError> {
-        if self.dtype != DType::F32 {
+    /// Reinterpret contiguous bytes as `T`, checking dtype and contiguity
+    /// first. One checked cast for every `as_*` accessor so the unsafe
+    /// surface does not triple with the third accessor.
+    ///
+    /// # Safety
+    /// `T` must match `want`'s element layout (`f32` for F32, `i32` for
+    /// I32); the caller guarantees this by construction below.
+    unsafe fn cast_contiguous<T>(&self, want: DType) -> Result<&[T], TensorError> {
+        if self.dtype != want {
             return Err(TensorError::InvalidDType);
         }
         if !self.is_contiguous() {
@@ -236,10 +242,26 @@ impl Tensor {
         }
 
         let data = self.data();
-        // SAFETY: We verified dtype is F32 and data is contiguous
-        let f32_slice =
-            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const f32, self.numel()) };
-        Ok(f32_slice)
+        // SAFETY: dtype checked above pins the element layout to `T`, and
+        // contiguity guarantees the byte span covers exactly `numel`
+        // elements.
+        let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const T, self.numel()) };
+        Ok(slice)
+    }
+
+    /// Get the data as i32 slice (only valid for I32 dtype).
+    ///
+    /// Read-only by design: the only I32 consumer (the hash-routing
+    /// table) never mutates its weights, so no `as_i32_mut` exists.
+    pub fn as_i32(&self) -> Result<&[i32], TensorError> {
+        // SAFETY: i32 matches I32's element layout.
+        unsafe { self.cast_contiguous(DType::I32) }
+    }
+
+    /// Get the data as f32 slice (only valid for F32 dtype)
+    pub fn as_f32(&self) -> Result<&[f32], TensorError> {
+        // SAFETY: f32 matches F32's element layout.
+        unsafe { self.cast_contiguous(DType::F32) }
     }
 
     /// Get mutable access to data as f32 slice (only valid for F32 dtype)
@@ -473,6 +495,38 @@ mod tests {
         let t = Tensor::zeros(vec![4], DType::F16);
         let result = t.as_f32();
         assert!(matches!(result, Err(TensorError::InvalidDType)));
+    }
+
+    #[test]
+    fn test_tensor_as_i32_roundtrip_and_rejections() {
+        // Happy path: I32 bytes come back as the stored values.
+        let bytes: Vec<u8> = [1i32, -2, 99]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let t = Tensor::new(bytes, vec![3], DType::I32).unwrap();
+        assert_eq!(t.as_i32().unwrap(), &[1, -2, 99]);
+        // Wrong dtype rejected.
+        let f = Tensor::zeros(vec![3], DType::F32);
+        assert!(matches!(f.as_i32(), Err(TensorError::InvalidDType)));
+        // F32 accessor still rejects I32 (the shared cast did not blur
+        // the dtype check).
+        assert!(matches!(t.as_f32(), Err(TensorError::InvalidDType)));
+    }
+
+    #[test]
+    fn as_i32_rejects_non_contiguous() {
+        // Transposed I32 view: same bytes, swapped strides, so the shared
+        // cast helper must refuse before reaching the unsafe reinterpret.
+        let bytes: Vec<u8> = [1i32, 2, 3, 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut t = Tensor::new(bytes, vec![2, 2], DType::I32).unwrap();
+        assert!(t.is_contiguous());
+        t.strides = vec![1, 2];
+        assert!(!t.is_contiguous());
+        assert!(matches!(t.as_i32(), Err(TensorError::NotContiguous)));
     }
 
     #[test]

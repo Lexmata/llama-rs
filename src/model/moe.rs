@@ -337,7 +337,12 @@ impl MoeRouter {
 }
 
 /// Single MoE expert (feed-forward network)
+///
+/// Non-exhaustive: construct via `MoeExpert::new(..)` (then set fields as
+/// needed) so future field additions do not break downstream code; struct
+/// literals from outside the crate are intentionally unsupported.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct MoeExpert {
     /// Gate projection [hidden_dim, intermediate_dim]
     pub gate_proj: Tensor,
@@ -347,6 +352,18 @@ pub struct MoeExpert {
     pub down_proj: Tensor,
     /// Use GELU-tanh activation instead of SiLU
     pub use_gelu: bool,
+    /// Clamped-SwiGLU limit (DeepSeek V4 `swiglu_limit`): `up` is clamped
+    /// to `[-limit, +limit]` and `gate` to `(-inf, +limit]` before
+    /// `silu(gate) * up`. `<= 0.0` disables the clamp (the reference
+    /// default), which is the state every non-V4 model leaves it in.
+    pub swiglu_limit: f32,
+}
+
+/// Clamp values to `[lo, hi]`.
+fn clamp_range(values: &mut [f32], lo: f32, hi: f32) {
+    for v in values {
+        *v = v.clamp(lo, hi);
+    }
 }
 
 impl MoeExpert {
@@ -357,6 +374,7 @@ impl MoeExpert {
             up_proj: Tensor::zeros(vec![hidden_dim, intermediate_dim], DType::F32),
             down_proj: Tensor::zeros(vec![intermediate_dim, hidden_dim], DType::F32),
             use_gelu: false,
+            swiglu_limit: 0.0,
         }
     }
 
@@ -382,6 +400,18 @@ impl MoeExpert {
             backend.vec_mat_q(x, &self.gate_proj, &mut gate_out)?;
         }
 
+        // Clamped SwiGLU (DeepSeek V4, `Expert` in the reference
+        // `inference/model.py`): the gate clamps BEFORE silu, and only
+        // from above. The asymmetry is intentional — reference
+        // `Expert.forward` clamps `gate` with `max=limit` only but `up`
+        // with `min=-limit, max=limit`: a very negative gate already
+        // silences its unit through `silu`, so clamping it would change
+        // nothing but cost a branch — while an unbounded negative `up`
+        // flips the sign of the product.
+        if self.swiglu_limit > 0.0 {
+            clamp_range(gate_out.as_f32_mut()?, f32::NEG_INFINITY, self.swiglu_limit);
+        }
+
         // Apply activation to gate
         let mut gate_act = Tensor::zeros(vec![intermediate_dim], DType::F32);
         if self.use_gelu {
@@ -401,6 +431,9 @@ impl MoeExpert {
             backend.vec_mat(x, &self.up_proj, &mut up_out)?;
         } else {
             backend.vec_mat_q(x, &self.up_proj, &mut up_out)?;
+        }
+        if self.swiglu_limit > 0.0 {
+            clamp_range(up_out.as_f32_mut()?, -self.swiglu_limit, self.swiglu_limit);
         }
 
         // Element-wise multiply
@@ -1023,6 +1056,7 @@ mod tests {
             up_proj: to_bf16(&[0.5, 0.0, 0.0, 0.5], vec![hidden, inter]),
             down_proj: to_bf16(&[1.0, 0.0, 0.0, 1.0], vec![inter, hidden]),
             use_gelu: false,
+            swiglu_limit: 0.0,
         };
         let x = Tensor::from_f32(&[2.0, 3.0], vec![hidden]).unwrap();
         let backend = CpuBackend::new();
@@ -1041,6 +1075,81 @@ mod tests {
             "got {}, want {}",
             o[1],
             expect(3.0)
+        );
+    }
+
+    /// Clamped SwiGLU (DeepSeek V4): `up` clamps to [-L, +L], `gate`
+    /// clamps to (-inf, +L], both before `silu(gate) * up`.
+    ///
+    /// The gate-zero column makes the LOWER clamp observable: with
+    /// gate[1] == 0, `silu(0) == 0.5`, so `o[1]` is exactly half the
+    /// (clamped) up value — deleting the lower clamp would move it from
+    /// -5 to -10, far outside tolerance.
+    #[test]
+    fn test_expert_forward_swiglu_clamp() {
+        let hidden = 2;
+        let inter = 2;
+        // gate_proj maps x -> [x[0], 0]; up/down are identity.
+        let gate_w = [1.0, 0.0, 0.0, 0.0];
+        let eye = [1.0, 0.0, 0.0, 1.0];
+        let expert = MoeExpert {
+            gate_proj: Tensor::from_f32(&gate_w, vec![hidden, inter]).unwrap(),
+            up_proj: Tensor::from_f32(&eye, vec![hidden, inter]).unwrap(),
+            down_proj: Tensor::from_f32(&eye, vec![inter, hidden]).unwrap(),
+            use_gelu: false,
+            swiglu_limit: 10.0,
+        };
+        let x = Tensor::from_f32(&[20.0, -20.0], vec![hidden]).unwrap();
+        let backend = CpuBackend::new();
+        let o = expert.forward(&x, &backend).unwrap();
+        let o = o.as_f32().unwrap();
+        // gate [20,0] -> [10,0]; up [20,-20] -> [10,-10].
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        assert!((o[0] - silu(10.0) * 10.0).abs() < 1e-3, "got {}", o[0]);
+        assert!((o[1] - silu(0.0) * -10.0).abs() < 1e-3, "got {}", o[1]);
+        // Unclamped control diverges on both dims.
+        let mut unclamped = MoeExpert::new(hidden, inter);
+        unclamped.gate_proj = Tensor::from_f32(&gate_w, vec![hidden, inter]).unwrap();
+        unclamped.up_proj = Tensor::from_f32(&eye, vec![hidden, inter]).unwrap();
+        unclamped.down_proj = Tensor::from_f32(&eye, vec![inter, hidden]).unwrap();
+        let u = unclamped.forward(&x, &backend).unwrap();
+        let u = u.as_f32().unwrap();
+        assert!((u[0] - silu(20.0) * 20.0).abs() < 1e-2, "got {}", u[0]);
+        assert!((u[1] - silu(0.0) * -20.0).abs() < 1e-2, "got {}", u[1]);
+        // Non-positive limits disable the clamp entirely.
+        let mut neg = MoeExpert::new(hidden, inter);
+        neg.gate_proj = Tensor::from_f32(&gate_w, vec![hidden, inter]).unwrap();
+        neg.up_proj = Tensor::from_f32(&eye, vec![hidden, inter]).unwrap();
+        neg.down_proj = Tensor::from_f32(&eye, vec![inter, hidden]).unwrap();
+        neg.swiglu_limit = -1.0;
+        let n = neg.forward(&x, &backend).unwrap();
+        assert_eq!(n.as_f32().unwrap(), u);
+        // Gate asymmetry: a very negative gate must pass through UNCLAMPED
+        // (max-only clamp). gate_proj maps x -> [-x[0], 0], so with
+        // x = [20, -20] the gate is [-20, 0]; up clamps [20,-20] -> [10,-10].
+        // A symmetric gate clamp would turn -20 into -10 and move o[0] from
+        // silu(-20)*10 to silu(-10)*10.
+        let neg_gate_w = [-1.0, 0.0, 0.0, 0.0];
+        let neg_gate_expert = MoeExpert {
+            gate_proj: Tensor::from_f32(&neg_gate_w, vec![hidden, inter]).unwrap(),
+            up_proj: Tensor::from_f32(&eye, vec![hidden, inter]).unwrap(),
+            down_proj: Tensor::from_f32(&eye, vec![inter, hidden]).unwrap(),
+            use_gelu: false,
+            swiglu_limit: 10.0,
+        };
+        let g = neg_gate_expert.forward(&x, &backend).unwrap();
+        let g = g.as_f32().unwrap();
+        assert!(
+            (g[0] - silu(-20.0) * 10.0).abs() < 1e-3,
+            "negative gate must pass unclamped: got {}, want {}",
+            g[0],
+            silu(-20.0) * 10.0
+        );
+        assert!(
+            (g[0] - silu(-10.0) * 10.0).abs() > 1e-3,
+            "symmetric gate clamp would give {}, got {}",
+            silu(-10.0) * 10.0,
+            g[0]
         );
     }
 
@@ -1202,6 +1311,7 @@ mod tests {
                     up_proj: Tensor::from_f32(&up, vec![HIDDEN, inter]).unwrap(),
                     down_proj: Tensor::from_f32(&down, vec![inter, HIDDEN]).unwrap(),
                     use_gelu: false,
+                    swiglu_limit: 0.0,
                 }
             })
             .collect();
@@ -1525,6 +1635,7 @@ mod tests {
                     Tensor::new(b.to_vec(), s.down.shape.clone(), s.down.dtype).unwrap()
                 },
                 use_gelu: false,
+                swiglu_limit: s.swiglu_limit,
             })
             .collect();
 

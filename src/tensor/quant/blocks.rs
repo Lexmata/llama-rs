@@ -289,6 +289,27 @@ impl BlockIQ4NL {
     pub const TYPE_SIZE: usize = 18; // 2 + 16 = 18
 }
 
+// Microscaling (MX) formats
+
+/// MXFP4: OCP microscaling FP4, 32 elements, 17 bytes.
+///
+/// One shared E8M0 scale byte (`e`, biased exponent, value 2^(e-127))
+/// followed by 16 bytes of packed E2M1 nibbles: byte `j` holds element
+/// `j` in its low nibble and element `j + 16` in its high nibble.
+/// Matches `block_mxfp4` in llama.cpp's ggml-common.h exactly (GGML type
+/// 39). Shipped by DeepSeek-V4 checkpoints for routed-expert weights
+/// (`expert_dtype: fp4`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct BlockMxfp4 {
+    pub e: u8,        // E8M0 shared scale
+    pub qs: [u8; 16], // 32 x E2M1 values packed (lo = first 16, hi = last 16)
+}
+impl BlockMxfp4 {
+    pub const BLOCK_SIZE: usize = 32;
+    pub const TYPE_SIZE: usize = 17; // 1 + 16 = 17
+}
+
 // Compile-time size assertions
 const _: () = {
     assert!(std::mem::size_of::<BlockQ4_0>() == BlockQ4_0::TYPE_SIZE);
@@ -312,4 +333,5 @@ const _: () = {
     assert!(std::mem::size_of::<BlockIQ3S>() == BlockIQ3S::TYPE_SIZE);
     assert!(std::mem::size_of::<BlockIQ4XS>() == BlockIQ4XS::TYPE_SIZE);
     assert!(std::mem::size_of::<BlockIQ4NL>() == BlockIQ4NL::TYPE_SIZE);
+    assert!(std::mem::size_of::<BlockMxfp4>() == BlockMxfp4::TYPE_SIZE);
 };

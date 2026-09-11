@@ -117,12 +117,36 @@ impl GgufData {
         self.tensors.iter().find(|t| t.name == name)
     }
 
+    /// Shared scalar-or-array skeleton for the `*_array` getters: a scalar
+    /// that `f` accepts wraps to a single-element vector, an array maps
+    /// element-wise (bailing to `None` on the first rejection), and
+    /// anything else yields `None`.
+    fn get_scalar_array<T>(
+        &self,
+        key: &str,
+        f: impl Fn(&MetadataValue) -> Option<T>,
+    ) -> Option<Vec<T>> {
+        match self.metadata.get(key)? {
+            MetadataValue::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.values.len());
+                for v in &arr.values {
+                    out.push(f(v)?);
+                }
+                Some(out)
+            }
+            v => Some(vec![f(v)?]),
+        }
+    }
+
     /// Read a metadata value as a list of `u32`.
     ///
     /// Handles both a UINT32 array (per-layer values such as Gemma 4's
     /// `head_count_kv`, which is `[8, 8, 8, 8, 8, 1, ...]`) and a scalar UINT32
     /// (returned as a single-element vector). Returns `None` if the key is
-    /// absent or holds a non-integer value.
+    /// absent or holds a non-integer value. Scalar position accepts
+    /// UINT32 only (no `as`-truncation of wider ints: a scalar Uint64 is
+    /// a wrong-typed key, not a value); array elements keep the historic
+    /// Uint64/Int32 coercions.
     pub fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
         match self.metadata.get(key)? {
             MetadataValue::Uint32(v) => Some(vec![*v]),
@@ -140,6 +164,36 @@ impl GgufData {
             }
             _ => None,
         }
+    }
+
+    /// Read a scalar float metadata value, tolerating the string form.
+    ///
+    /// Unsloth's DeepSeek-V4-Flash GGUF stores several float keys
+    /// (`rope.freq_base`, `expert_weights_scale`,
+    /// `attention.compress_rope_freq_base`, `hyper_connection.epsilon`,
+    /// `attention.layer_norm_rms_epsilon`) as strings ("160000.0") rather
+    /// than F32. Returns `None` when the key is absent, holds a
+    /// non-float/non-string value, or holds an unparseable string.
+    pub fn get_f32_lossy(&self, key: &str) -> Option<f32> {
+        match self.metadata.get(key)? {
+            MetadataValue::Float32(v) => Some(*v),
+            MetadataValue::String(s) => s.parse::<f32>().ok(),
+            _ => None,
+        }
+    }
+
+    /// Read a metadata value as a list of `f32`.
+    ///
+    /// Handles both an F32 array (per-layer values such as DeepSeek V4's
+    /// `swiglu_clamp_exp`, one entry per layer) and a scalar F32
+    /// (returned as a single-element vector). Returns `None` if the key is
+    /// absent or holds a non-float value. No `with_capacity`: the array
+    /// length comes straight from the file, so reserve nothing up front.
+    pub fn get_f32_array(&self, key: &str) -> Option<Vec<f32>> {
+        self.get_scalar_array(key, |v| match v {
+            MetadataValue::Float32(x) => Some(*x),
+            _ => None,
+        })
     }
 }
 
@@ -189,6 +243,47 @@ mod tests {
     fn test_get_u32_array_wraps_scalar() {
         let d = data_with("k", MetadataValue::Uint32(7));
         assert_eq!(d.get_u32_array("k"), Some(vec![7]));
+        // Scalar position is UINT32-only: wider ints do not coerce (a
+        // scalar Uint64 is a wrong-typed key, not a value).
+        let w = data_with("k", MetadataValue::Uint64(7));
+        assert_eq!(w.get_u32_array("k"), None);
+    }
+
+    #[test]
+    fn test_get_f32_array_reads_per_layer_array() {
+        // DeepSeek V4 stores `swiglu_clamp_exp` as a per-layer F32 array
+        // (one entry per layer). The scalar getter returns None for it, so
+        // a dedicated array getter is required.
+        let arr = MetadataValue::Array(MetadataArray {
+            values: vec![MetadataValue::Float32(10.0), MetadataValue::Float32(10.0)],
+        });
+        let d = data_with("deepseek4.swiglu_clamp_exp", arr);
+
+        assert_eq!(
+            d.get_f32_array("deepseek4.swiglu_clamp_exp"),
+            Some(vec![10.0, 10.0])
+        );
+        // A scalar F32 wraps to a single-element vector.
+        let s = data_with("k", MetadataValue::Float32(1.5));
+        assert_eq!(s.get_f32_array("k"), Some(vec![1.5]));
+        // Wrong-typed entries fail rather than coerce.
+        let bad = MetadataValue::Array(MetadataArray {
+            values: vec![MetadataValue::Uint32(10)],
+        });
+        let d2 = data_with("k", bad);
+        assert_eq!(d2.get_f32_array("k"), None);
+        assert_eq!(d.get_f32_array("missing"), None);
+        // Scalar wrong types fail; mixed arrays fail on the first
+        // non-float; empty arrays yield empty (callers decide whether
+        // empty is valid — the clamp parser rejects it).
+        let su = data_with("k", MetadataValue::Uint32(10));
+        assert_eq!(su.get_f32_array("k"), None);
+        let mixed = MetadataValue::Array(MetadataArray {
+            values: vec![MetadataValue::Float32(1.0), MetadataValue::Uint32(2)],
+        });
+        assert_eq!(data_with("k", mixed).get_f32_array("k"), None);
+        let empty = MetadataValue::Array(MetadataArray { values: vec![] });
+        assert_eq!(data_with("k", empty).get_f32_array("k"), Some(vec![]));
     }
 
     #[test]
@@ -199,5 +294,27 @@ mod tests {
         // Wrong variant must not be silently coerced.
         let d2 = data_with("split.count", MetadataValue::Uint32(5));
         assert_eq!(d2.get_u16("split.count"), None);
+    }
+
+    #[test]
+    fn test_get_f32_lossy_reads_float_and_string() {
+        // Native F32 passes through.
+        let d = data_with("k", MetadataValue::Float32(1.5));
+        assert_eq!(d.get_f32_lossy("k"), Some(1.5));
+        // Unsloth string form ("160000.0") parses.
+        let s = data_with(
+            "deepseek4.attention.compress_rope_freq_base",
+            MetadataValue::String("160000.0".to_string()),
+        );
+        assert_eq!(
+            s.get_f32_lossy("deepseek4.attention.compress_rope_freq_base"),
+            Some(160000.0)
+        );
+        // Unparseable strings and wrong types yield None, never a default.
+        let bad = data_with("k", MetadataValue::String("abc".to_string()));
+        assert_eq!(bad.get_f32_lossy("k"), None);
+        let u = data_with("k", MetadataValue::Uint32(3));
+        assert_eq!(u.get_f32_lossy("k"), None);
+        assert_eq!(d.get_f32_lossy("missing"), None);
     }
 }

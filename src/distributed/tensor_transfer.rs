@@ -65,6 +65,7 @@ pub fn dtype_to_u32(dtype: DType) -> u32 {
         // renumbering an existing one would silently misread every tensor
         // sent by a peer on the old numbering.
         DType::FP8E4M3 => 32,
+        DType::MXFP4 => 33,
     }
 }
 
@@ -115,6 +116,9 @@ pub fn u32_to_dtype(val: u32) -> Result<DType, DistributedError> {
              with it"
                 .to_string(),
         )),
+        // Unlike FP8, MXFP4 is self-contained (the E8M0 scale rides inline
+        // in every 17-byte block), so it transfers like any other quant.
+        33 => Ok(DType::MXFP4),
         other => Err(DistributedError::TensorTransfer(format!(
             "unknown dtype discriminant: {}",
             other
@@ -188,6 +192,7 @@ mod tests {
             DType::IQ1M,
             DType::TQ1_0,
             DType::TQ2_0,
+            DType::MXFP4,
             // FP8 is not round-trippable by design; see
             // `every_wire_tag_decodes_to_itself`.
         ];

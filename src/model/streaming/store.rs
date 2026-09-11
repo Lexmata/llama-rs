@@ -1728,6 +1728,7 @@ impl ExpertStoreInner {
                 up_proj,
                 down_proj,
                 use_gelu: spec.use_gelu,
+                swiglu_limit: spec.swiglu_limit,
             },
             bytes,
             _source: Arc::clone(&self.source),
@@ -1831,6 +1832,7 @@ impl ExpertStoreInner {
                 up_proj,
                 down_proj,
                 use_gelu: spec.use_gelu,
+                swiglu_limit: spec.swiglu_limit,
             },
             bytes: 0,
             _source: Arc::clone(&self.source),
@@ -1997,11 +1999,14 @@ pub(crate) fn test_fixture_n(
     let up = f.tensor_spec("blk.0.ffn_up_exps.weight").unwrap();
     let down = f.tensor_spec("blk.0.ffn_down_exps.weight").unwrap();
     let specs = (0..n_exp)
-        .map(|e| super::spec::ExpertSpec {
-            gate: gate.expert_slice(e).unwrap(),
-            up: up.expert_slice(e).unwrap(),
-            down: down.expert_slice(e).unwrap(),
-            use_gelu: false,
+        .map(|e| {
+            super::spec::ExpertSpec::new(
+                gate.expert_slice(e).unwrap(),
+                up.expert_slice(e).unwrap(),
+                down.expert_slice(e).unwrap(),
+                false,
+                0.0,
+            )
         })
         .collect();
 
@@ -2064,11 +2069,14 @@ pub(crate) fn safetensors_test_fixture() -> (
 
     let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
     let specs = (0..n_exp)
-        .map(|e| super::spec::ExpertSpec {
-            gate: st.tensor_spec(&format!("e{e}.gate")).unwrap(),
-            up: st.tensor_spec(&format!("e{e}.up")).unwrap(),
-            down: st.tensor_spec(&format!("e{e}.down")).unwrap(),
-            use_gelu: false,
+        .map(|e| {
+            super::spec::ExpertSpec::new(
+                st.tensor_spec(&format!("e{e}.gate")).unwrap(),
+                st.tensor_spec(&format!("e{e}.up")).unwrap(),
+                st.tensor_spec(&format!("e{e}.down")).unwrap(),
+                false,
+                0.0,
+            )
         })
         .collect();
 
@@ -2146,11 +2154,14 @@ pub(crate) fn nvfp4_test_fixture(
             .expect("the fixture's weights are packed NVFP4")
     };
     let specs = (0..n_exp)
-        .map(|e| super::spec::ExpertSpec {
-            gate: spec_for(&format!("e{e}.gate.weight")),
-            up: spec_for(&format!("e{e}.up.weight")),
-            down: spec_for(&format!("e{e}.down.weight")),
-            use_gelu: false,
+        .map(|e| {
+            super::spec::ExpertSpec::new(
+                spec_for(&format!("e{e}.gate.weight")),
+                spec_for(&format!("e{e}.up.weight")),
+                spec_for(&format!("e{e}.down.weight")),
+                false,
+                0.0,
+            )
         })
         .collect();
 
@@ -2580,12 +2591,13 @@ mod tests {
         // Deliberately out of (shard, offset) order relative to gate/up/down:
         // up is shard 0 offset 0 (first on disk), down is shard 0 offset 4
         // (second), gate is shard 1 offset 0 (last).
-        let spec = ExpertSpec {
-            gate: mk_spec(1, 0, "gate"),
-            up: mk_spec(0, 0, "up"),
-            down: mk_spec(0, 4, "down"),
-            use_gelu: false,
-        };
+        let spec = ExpertSpec::new(
+            mk_spec(1, 0, "gate"),
+            mk_spec(0, 0, "up"),
+            mk_spec(0, 4, "down"),
+            false,
+            0.0,
+        );
 
         let visit_order = std::cell::RefCell::new(Vec::new());
         let (gate, up, down) = fetch_ordered(&spec, |ts: &TensorSpec| {
@@ -2633,12 +2645,7 @@ mod tests {
         };
         store.register_layer(
             0,
-            vec![ExpertSpec {
-                gate: bad("g"),
-                up: bad("u"),
-                down: bad("d"),
-                use_gelu: false,
-            }],
+            vec![ExpertSpec::new(bad("g"), bad("u"), bad("d"), false, 0.0)],
         );
 
         assert_eq!(store.stats().prefetch_failures, 0);
@@ -2804,12 +2811,13 @@ mod tests {
             ],
         );
         let st = Arc::new(crate::safetensors::ShardedSafeTensors::open(dir.path()).unwrap());
-        let specs = vec![ExpertSpec {
-            gate: st.tensor_spec("e0.gate").unwrap(),
-            up: st.tensor_spec("e0.up").unwrap(),
-            down: st.tensor_spec("e0.down").unwrap(),
-            use_gelu: false,
-        }];
+        let specs = vec![ExpertSpec::new(
+            st.tensor_spec("e0.gate").unwrap(),
+            st.tensor_spec("e0.up").unwrap(),
+            st.tensor_spec("e0.down").unwrap(),
+            false,
+            0.0,
+        )];
 
         let store = ExpertStore::new(
             Arc::new(WeightSource::SafeTensors(st)),

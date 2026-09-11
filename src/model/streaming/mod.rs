@@ -67,6 +67,14 @@ pub(crate) enum FusedLayoutConvention {
     EitherAxis,
 }
 
+/// Per-expert activation knobs threaded into every registered [`ExpertSpec`].
+/// One struct (not two positional params) so future per-expert knobs extend
+/// this instead of growing `register_streamed_layer` arity again.
+pub(crate) struct ExpertKnobs {
+    pub use_gelu: bool,
+    pub swiglu_limit: f32,
+}
+
 // ponytail: one parameter per piece of per-layer/per-tensor context the
 // loader already has in hand; a wrapper struct would just move these fields
 // one level out for its call sites. Revisit if the call sites converge on a
@@ -78,7 +86,7 @@ pub(crate) fn register_streamed_layer(
     layer_idx: usize,
     prefix: &str,
     num_experts: usize,
-    use_gelu: bool,
+    knobs: ExpertKnobs,
     layout: FusedLayoutConvention,
     slice: impl Fn(&TensorSpec, usize) -> Result<TensorSpec, String>,
 ) -> crate::model::ModelResult<crate::model::moe::ExpertBank> {
@@ -117,12 +125,13 @@ pub(crate) fn register_streamed_layer(
 
             (0..num_experts)
                 .map(|e| -> crate::model::ModelResult<ExpertSpec> {
-                    Ok(ExpertSpec {
-                        gate: slice(&g, e).map_err(ModelError::ConfigError)?,
-                        up: slice(&u, e).map_err(ModelError::ConfigError)?,
-                        down: slice(&d, e).map_err(ModelError::ConfigError)?,
-                        use_gelu,
-                    })
+                    Ok(ExpertSpec::new(
+                        slice(&g, e).map_err(ModelError::ConfigError)?,
+                        slice(&u, e).map_err(ModelError::ConfigError)?,
+                        slice(&d, e).map_err(ModelError::ConfigError)?,
+                        knobs.use_gelu,
+                        knobs.swiglu_limit,
+                    ))
                 })
                 .collect::<crate::model::ModelResult<_>>()?
         }
@@ -144,12 +153,13 @@ pub(crate) fn register_streamed_layer(
                                 )
                             })
                     };
-                    Ok(ExpertSpec {
-                        gate: get(ExpertProj::Gate, "gate")?,
-                        up: get(ExpertProj::Up, "up")?,
-                        down: get(ExpertProj::Down, "down")?,
-                        use_gelu,
-                    })
+                    Ok(ExpertSpec::new(
+                        get(ExpertProj::Gate, "gate")?,
+                        get(ExpertProj::Up, "up")?,
+                        get(ExpertProj::Down, "down")?,
+                        knobs.use_gelu,
+                        knobs.swiglu_limit,
+                    ))
                 })
                 .collect();
             per_expert.map_err(ModelError::ConfigError)?
@@ -230,7 +240,10 @@ mod tests {
             0,
             "blk.0",
             2,
-            false,
+            ExpertKnobs {
+                use_gelu: false,
+                swiglu_limit: 0.0, // unclamped
+            },
             FusedLayoutConvention::NeOrderOnly,
             |s, e| s.expert_slice(e),
         )
@@ -306,7 +319,10 @@ mod tests {
             0,
             "blk.0",
             2,
-            false,
+            ExpertKnobs {
+                use_gelu: false,
+                swiglu_limit: 0.0, // unclamped
+            },
             FusedLayoutConvention::NeOrderOnly,
             |s, e| s.expert_slice(e),
         )
@@ -314,5 +330,156 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains('4'), "expected fused count in message: {msg}");
         assert!(msg.contains('2'), "expected config count in message: {msg}");
+    }
+
+    /// The `swiglu_limit` argument must reach every registered expert on
+    /// BOTH resolution paths (fused and per-expert fallback), and `0.0`
+    /// must round-trip as "unclamped" rather than being replaced by a
+    /// default. Reads the limit back off the materialized experts: both
+    /// `materialize_owned` and `materialize_view` thread
+    /// `spec.swiglu_limit` into `MoeExpert`, so `get_many` observes exactly
+    /// what `register_layer` retained.
+    #[test]
+    fn register_streamed_layer_propagates_swiglu_limit() {
+        struct FusedSource {
+            cfg: crate::model::ModelConfig,
+            gguf: Arc<crate::gguf::GgufFile>,
+        }
+        impl crate::model::loader::ModelSource for FusedSource {
+            fn config(&self) -> &crate::model::ModelConfig {
+                &self.cfg
+            }
+            fn config_mut(&mut self) -> &mut crate::model::ModelConfig {
+                &mut self.cfg
+            }
+            fn architecture(&self) -> crate::model::Architecture {
+                crate::model::Architecture::Llama
+            }
+            fn load_tensor(&self, name: &str) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                Err(crate::model::ModelError::MissingTensor(name.into()))
+            }
+            fn try_load_tensor(
+                &self,
+                _name: &str,
+            ) -> crate::model::ModelResult<Option<crate::tensor::Tensor>> {
+                Ok(None)
+            }
+            fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
+                self.gguf.tensor_spec(name)
+            }
+        }
+
+        // Fused (GGUF-style) path: the fixture carries blk.0 fused triples.
+        let (_dir, gguf, _specs) = crate::model::streaming::store::test_fixture_n(2);
+        for limit in [10.0f32, 0.0] {
+            let store = Arc::new(ExpertStore::new(
+                Arc::new(WeightSource::Gguf(Arc::clone(&gguf))),
+                StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::ViewOnly,
+                    ..Default::default()
+                },
+            ));
+            let src = FusedSource {
+                cfg: Default::default(),
+                gguf: Arc::clone(&gguf),
+            };
+            register_streamed_layer(
+                &src,
+                Arc::clone(&store),
+                0,
+                "blk.0",
+                2,
+                ExpertKnobs {
+                    use_gelu: false,
+                    swiglu_limit: limit,
+                },
+                FusedLayoutConvention::NeOrderOnly,
+                |s, e| s.expert_slice(e),
+            )
+            .unwrap();
+            let got = store.get_many(0, &[0, 1]).unwrap();
+            assert_eq!(got.len(), 2);
+            for (i, expert) in got.iter().enumerate() {
+                assert_eq!(
+                    expert.expert.swiglu_limit, limit,
+                    "fused-path expert {i} must carry swiglu_limit={limit}"
+                );
+            }
+        }
+
+        // Per-expert fallback path: fused names miss, per-expert specs hit.
+        let (_dir, gguf, specs) = crate::model::streaming::store::test_fixture_n(2);
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(gguf)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::ViewOnly,
+                ..Default::default()
+            },
+        ));
+        struct PerExpertLimitSource {
+            cfg: crate::model::ModelConfig,
+            specs: Vec<ExpertSpec>,
+        }
+        impl crate::model::loader::ModelSource for PerExpertLimitSource {
+            fn config(&self) -> &crate::model::ModelConfig {
+                &self.cfg
+            }
+            fn config_mut(&mut self) -> &mut crate::model::ModelConfig {
+                &mut self.cfg
+            }
+            fn architecture(&self) -> crate::model::Architecture {
+                crate::model::Architecture::Llama
+            }
+            fn load_tensor(&self, name: &str) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                Err(crate::model::ModelError::MissingTensor(name.into()))
+            }
+            fn try_load_tensor(
+                &self,
+                _name: &str,
+            ) -> crate::model::ModelResult<Option<crate::tensor::Tensor>> {
+                Ok(None)
+            }
+            fn try_per_expert_spec(
+                &self,
+                _layer: usize,
+                e: usize,
+                proj: ExpertProj,
+            ) -> Option<TensorSpec> {
+                let s = self.specs.get(e)?;
+                Some(match proj {
+                    ExpertProj::Gate => s.gate.clone(),
+                    ExpertProj::Up => s.up.clone(),
+                    ExpertProj::Down => s.down.clone(),
+                })
+            }
+        }
+        let src = PerExpertLimitSource {
+            cfg: Default::default(),
+            specs,
+        };
+        register_streamed_layer(
+            &src,
+            Arc::clone(&store),
+            0,
+            "blk.0",
+            2,
+            ExpertKnobs {
+                use_gelu: false,
+                swiglu_limit: 10.0,
+            },
+            FusedLayoutConvention::NeOrderOnly,
+            |s, e| s.expert_slice(e),
+        )
+        .unwrap();
+        let got = store.get_many(0, &[0, 1]).unwrap();
+        assert_eq!(got.len(), 2);
+        for (i, expert) in got.iter().enumerate() {
+            assert_eq!(
+                expert.expert.swiglu_limit, 10.0,
+                "per-expert-path expert {i} must carry swiglu_limit=10.0"
+            );
+        }
     }
 }

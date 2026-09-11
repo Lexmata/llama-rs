@@ -29,7 +29,7 @@ use crate::backend::cpu::simd;
 use crate::model::config::{DeepSeekMoeConfig, ScoringFunc, TopkMethod};
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::moe::{ExpertBank, MoeExpert, fill_union_expert_slots};
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 
 /// One DeepSeek-style MoE FFN layer.
 ///
@@ -49,6 +49,12 @@ pub struct DeepSeekMoeLayer {
     pub router_weight: Tensor,
     /// V3 noaux_tc routing bias `[num_routed_experts]`. None for V2.
     pub expert_routing_bias: Option<Tensor>,
+    /// V4 hash-routing table `[top_k, vocab]` I32 (`ffn_gate_tid2eid`).
+    /// `Some` on the first `n_hash_layers` layers: expert indices come
+    /// straight from the current token id instead of top-k selection, and
+    /// no routing bias is used. `None` everywhere else (including every
+    /// non-V4 model).
+    pub tid2eid: Option<Tensor>,
 
     /// Routed experts: resident (default) or streamed from disk on demand
     /// through an `ExpertStore` (spec Task 9). Shared experts always stay
@@ -72,6 +78,7 @@ impl DeepSeekMoeLayer {
         top_k: usize,
         router_weight: Tensor,
         expert_routing_bias: Option<Tensor>,
+        hash_routing: Option<Tensor>,
         routed_experts: ExpertBank,
         shared_experts: Vec<MoeExpert>,
     ) -> ModelResult<Self> {
@@ -100,9 +107,43 @@ impl DeepSeekMoeLayer {
                 bias.shape()
             )));
         }
-        if config.topk_method == TopkMethod::NoauxTc && expert_routing_bias.is_none() {
+        // Hash-routed (V4) layers carry no routing bias by design: the
+        // reference `Gate` sets `bias = None` when `hash` and selects via
+        // the tid2eid table instead.
+        if let Some(ref table) = hash_routing {
+            if table.dtype() != DType::I32 {
+                return Err(ModelError::TensorDTypeMismatch {
+                    name: "ffn_gate_tid2eid.weight".into(),
+                    expected: DType::I32,
+                    got: table.dtype(),
+                });
+            }
+            if table.shape().len() != 2 || table.shape()[0] != top_k || table.shape()[1] == 0 {
+                return Err(ModelError::ConfigError(format!(
+                    "hash-routing table shape {:?} != [top_k={top_k}, vocab > 0]",
+                    table.shape()
+                )));
+            }
+            let vocab = table.shape()[1];
+            let expected = top_k.checked_mul(vocab).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "hash-routing table dims overflow: top_k {top_k} * vocab {vocab}"
+                ))
+            })?;
+            if table.numel() != expected {
+                return Err(ModelError::ConfigError(format!(
+                    "hash-routing table numel {} != top_k {top_k} * vocab {}",
+                    table.numel(),
+                    table.shape()[1]
+                )));
+            }
+        }
+        if config.topk_method == TopkMethod::NoauxTc
+            && expert_routing_bias.is_none()
+            && hash_routing.is_none()
+        {
             return Err(ModelError::ConfigError(
-                "noaux_tc routing requires expert_routing_bias".into(),
+                "noaux_tc routing requires expert_routing_bias (or hash-routing table)".into(),
             ));
         }
         if config.n_group == 0 {
@@ -131,6 +172,7 @@ impl DeepSeekMoeLayer {
             hidden_dim,
             router_weight,
             expert_routing_bias,
+            tid2eid: hash_routing,
             routed_experts,
             shared_experts,
         })
@@ -138,21 +180,59 @@ impl DeepSeekMoeLayer {
 
     /// Forward over a single token.
     ///
-    /// `x` is `[hidden_dim]`. Returns `[hidden_dim]`.
+    /// `x` is `[hidden_dim]`. Returns `[hidden_dim]`. Hash-routed layers
+    /// (V4) reject this entry point: they need the token id, so callers
+    /// must use [`Self::forward_with_token`].
+    ///
+    /// Entry-point matrix (deliberate, not duplication): three orthogonal
+    /// axes — token id (`_with_token`, V4 hash layers), speculative heat
+    /// exclusion (`_speculative`, MTP draft path), batching (`forward_batch*`) —
+    /// and every combination has a caller except the reserved corners:
+    /// `forward` (V2/V3 main + CUDA GPU + `select_experts` callers),
+    /// `forward_with_token` (V4 model), `forward_speculative` (MTP draft
+    /// via `forward_deepseek_layer`), `forward_batch` (`layers.rs` batch
+    /// path). `forward_speculative_with_token` and
+    /// `forward_batch_with_tokens` are test-only until a hash-routed
+    /// speculative/batch driver needs them; collapsing the matrix into
+    /// one options-struct call would churn all of those live callers for
+    /// no behavior gain.
     pub fn forward(&self, x: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
-        self.forward_inner(x, backend, false)
+        self.forward_inner(x, None, backend, false)
+    }
+
+    /// Forward over a single token with an explicit token id, for
+    /// hash-routed layers. `None` behaves exactly like [`Self::forward`].
+    pub fn forward_with_token(
+        &self,
+        x: &Tensor,
+        token_id: Option<u32>,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        self.forward_inner(x, token_id, backend, false)
     }
 
     /// Like [`Self::forward`], but a streamed expert fetch does NOT accumulate
     /// routing heat (phase 7: MTP-aware heat exclusion). Used by the MTP draft
     /// block via `forward_deepseek_layer`.
     pub fn forward_speculative(&self, x: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
-        self.forward_inner(x, backend, true)
+        self.forward_inner(x, None, backend, true)
+    }
+
+    /// Token-aware [`Self::forward_speculative`], for hash-routed layers in
+    /// the draft path. `None` behaves exactly like [`Self::forward_speculative`].
+    pub fn forward_speculative_with_token(
+        &self,
+        x: &Tensor,
+        token_id: Option<u32>,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        self.forward_inner(x, token_id, backend, true)
     }
 
     fn forward_inner(
         &self,
         x: &Tensor,
+        token_id: Option<u32>,
         backend: &dyn Backend,
         speculative: bool,
     ) -> ModelResult<Tensor> {
@@ -163,7 +243,7 @@ impl DeepSeekMoeLayer {
                 x.shape()
             )));
         }
-        let (topk_idx, topk_weight) = self.select_experts(x.as_f32()?)?;
+        let (topk_idx, topk_weight) = self.select_experts_inner(x.as_f32()?, token_id)?;
         self.forward_selected_inner(x, &topk_idx, &topk_weight, backend, speculative)
     }
 
@@ -171,7 +251,31 @@ impl DeepSeekMoeLayer {
     /// selected expert indices and their final weights. Split out so the GPU
     /// path can make the (tiny) routing decision on CPU while running the
     /// expert matmuls on device.
+    ///
+    /// Token-id contract (mirrors the reference `Gate`, which always
+    /// receives `input_ids`): a `Some` id on a non-hash layer is ignored;
+    /// a `None` id on a hash layer errors. Callers may therefore thread ids
+    /// uniformly without branching per layer.
     pub fn select_experts(&self, h: &[f32]) -> ModelResult<(Vec<usize>, Vec<f32>)> {
+        self.select_experts_inner(h, None)
+    }
+
+    /// Routing decision with an explicit token id. Required when this layer
+    /// carries a hash-routing table; otherwise identical to
+    /// [`Self::select_experts`] (the id is ignored).
+    pub fn select_experts_with_token(
+        &self,
+        h: &[f32],
+        token_id: u32,
+    ) -> ModelResult<(Vec<usize>, Vec<f32>)> {
+        self.select_experts_inner(h, Some(token_id))
+    }
+
+    fn select_experts_inner(
+        &self,
+        h: &[f32],
+        token_id: Option<u32>,
+    ) -> ModelResult<(Vec<usize>, Vec<f32>)> {
         // -----------------------------------------------------------------
         // 1. Router logits: r[e] = sum_d router_weight[e, d] * x[d].
         // -----------------------------------------------------------------
@@ -183,14 +287,68 @@ impl DeepSeekMoeLayer {
         }
 
         // -----------------------------------------------------------------
-        // 2. Scores = scoring_func(logits) — softmax for V2, sigmoid for V3/K2.
-        // For sigmoid, scores are independent per expert (not a probability
-        // distribution); selection is still by score magnitude.
+        // 2. Scores = scoring_func(logits) — softmax for V2, sigmoid for V3/K2,
+        // sqrtsoftplus for V4. For non-softmax scorers, scores are
+        // independent per expert (not a probability distribution);
+        // selection is still by score magnitude.
         // -----------------------------------------------------------------
         let scores = score_logits(&logits, self.config.scoring_func);
 
         // -----------------------------------------------------------------
-        // 3. Apply V3 noaux_tc routing bias to selection scores (NOT to
+        // 3. Hash routing (V4 first layers): indices come from the tid2eid
+        // table, no bias, no top-k. Reference: `indices =
+        // self.tid2eid[input_ids]`.
+        // -----------------------------------------------------------------
+        if let Some(ref table) = self.tid2eid {
+            let id = token_id.ok_or_else(|| {
+                ModelError::ConfigError(
+                    "hash-routed MoE layer requires a token id; \
+                     use select_experts_with_token"
+                        .into(),
+                )
+            })?;
+            // GGUF stores the torch [vocab, top_k] table with dims reversed
+            // ([top_k, vocab]) but bytes preserved, so token t's row is the
+            // contiguous run data[t * top_k .. (t+1) * top_k] — the same
+            // layout `ggml_get_rows(tid2eid, tokens)` reads upstream
+            // (llama.cpp `src/models/deepseek4.cpp`). NOT `k * vocab + t`.
+            let vocab = table.shape()[1];
+            if (id as usize) >= vocab {
+                return Err(ModelError::ConfigError(format!(
+                    "token id {id} out of bounds for hash-routing table (vocab {vocab})"
+                )));
+            }
+            let raw = table
+                .as_i32()
+                .map_err(|_| ModelError::ConfigError("hash-routing table must be I32".into()))?;
+            let base = (id as usize).checked_mul(self.top_k).ok_or_else(|| {
+                ModelError::ConfigError("hash-routing table offset overflow".into())
+            })?;
+            let end = base.checked_add(self.top_k).ok_or_else(|| {
+                ModelError::ConfigError("hash-routing table offset overflow".into())
+            })?;
+            if end > raw.len() {
+                return Err(ModelError::ConfigError(format!(
+                    "hash-routing table too short for token {id} (need {end} entries, have {})",
+                    raw.len()
+                )));
+            }
+            let mut topk_idx = Vec::with_capacity(self.top_k);
+            for k in 0..self.top_k {
+                let e = raw[base + k];
+                if e < 0 || (e as usize) >= self.num_routed_experts {
+                    return Err(ModelError::ConfigError(format!(
+                        "hash-routing table maps token {id} to invalid expert {e}"
+                    )));
+                }
+                topk_idx.push(e as usize);
+            }
+            let weights = self.gather_weights(&scores, &topk_idx)?;
+            return Ok((topk_idx, weights));
+        }
+
+        // -----------------------------------------------------------------
+        // 3b. Apply V3 noaux_tc routing bias to selection scores (NOT to
         // weights). The bias is only used to *pick* experts; the returned
         // weight is the original score.
         // -----------------------------------------------------------------
@@ -233,27 +391,29 @@ impl DeepSeekMoeLayer {
             }
         };
 
-        // -----------------------------------------------------------------
-        // 5. Look up the *original* (un-biased) score at each chosen index;
-        // those become the routing weights. Reference: `topk_weight = scores[
-        // gather(topk_idx)]` semantics — V3 doesn't use the biased score as
-        // the weight, only to pick.
-        // -----------------------------------------------------------------
-        let mut topk_weight: Vec<f32> = topk_idx.iter().map(|&i| scores[i]).collect();
+        Ok((topk_idx.clone(), self.gather_weights(&scores, &topk_idx)?))
+    }
 
-        // -----------------------------------------------------------------
-        // 6. norm_topk_prob (V3) OR routed_scaling_factor (V2): exactly one.
-        // Reference logic: `if top_k > 1 and norm_topk_prob: normalize ;
-        // else: multiply by routed_scaling_factor`. V3 normalises and then
-        // also multiplies by routed_scaling_factor (this is the post-V2
-        // behaviour). Match that exactly:
-        // -----------------------------------------------------------------
+    // -----------------------------------------------------------------
+    // 5+6. Look up the *original* (un-biased, or hash-table-selected)
+    // score at each chosen index; those become the routing weights.
+    // Reference: `topk_weight = scores[gather(topk_idx)]` semantics — the
+    // bias / table only picks, never weights.
+    //
+    // norm_topk_prob (V3/V4) OR routed_scaling_factor (V2): exactly one.
+    // Reference logic: `if top_k > 1 and norm_topk_prob: normalize ;
+    // else: multiply by routed_scaling_factor`. V3/V4 normalise and then
+    // also multiply by routed_scaling_factor (this is the post-V2
+    // behaviour). Match that exactly:
+    // -----------------------------------------------------------------
+    fn gather_weights(&self, scores: &[f32], topk_idx: &[usize]) -> ModelResult<Vec<f32>> {
+        let mut topk_weight: Vec<f32> = topk_idx.iter().map(|&i| scores[i]).collect();
         if self.top_k > 1 && self.config.norm_topk_prob {
             let denom: f32 = topk_weight.iter().sum::<f32>() + 1e-20;
             for w in &mut topk_weight {
                 *w /= denom;
             }
-            // V3 also scales after normalising. V2 falls into the `else`
+            // V3/V4 also scale after normalising. V2 falls into the `else`
             // below where the same multiply happens with factor=1.0.
             if self.config.routed_scaling_factor != 1.0 {
                 for w in &mut topk_weight {
@@ -265,8 +425,7 @@ impl DeepSeekMoeLayer {
                 *w *= self.config.routed_scaling_factor;
             }
         }
-
-        Ok((topk_idx, topk_weight))
+        Ok(topk_weight)
     }
 
     /// Run the already-selected experts (plus shared experts) and weighted-sum.
@@ -357,15 +516,49 @@ impl DeepSeekMoeLayer {
         hidden_states: &[&Tensor],
         backend: &dyn Backend,
     ) -> ModelResult<Vec<Tensor>> {
+        self.forward_batch_inner(hidden_states, None, backend)
+    }
+
+    /// Batched forward with explicit token ids, for hash-routed layers.
+    /// `token_ids` must be `Some` with one id per state when this layer
+    /// carries a hash-routing table, `None` otherwise.
+    ///
+    /// Only exercised by tests: the V4 model drives tokens one at a time
+    /// through `forward_with_token`, so no batch driver needs this yet.
+    /// Make it `pub` and remove the allow when one does.
+    #[allow(dead_code)]
+    pub(crate) fn forward_batch_with_tokens(
+        &self,
+        hidden_states: &[&Tensor],
+        token_ids: Option<&[u32]>,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<Tensor>> {
+        self.forward_batch_inner(hidden_states, token_ids, backend)
+    }
+
+    fn forward_batch_inner(
+        &self,
+        hidden_states: &[&Tensor],
+        token_ids: Option<&[u32]>,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<Tensor>> {
         let n = hidden_states.len();
         if n == 0 {
             return Ok(Vec::new());
+        }
+        if let Some(ids) = token_ids
+            && ids.len() != n
+        {
+            return Err(ModelError::ConfigError(format!(
+                "token id count {} != hidden state count {n}",
+                ids.len()
+            )));
         }
 
         // Route every token via the identical per-token routing decision.
         let mut topk_idx: Vec<Vec<usize>> = Vec::with_capacity(n);
         let mut topk_weight: Vec<Vec<f32>> = Vec::with_capacity(n);
-        for &x in hidden_states {
+        for (i, &x) in hidden_states.iter().enumerate() {
             if x.shape() != [self.hidden_dim] {
                 return Err(ModelError::ConfigError(format!(
                     "DeepSeekMoeLayer expects [hidden_dim={}] input, got shape {:?}",
@@ -373,7 +566,8 @@ impl DeepSeekMoeLayer {
                     x.shape()
                 )));
             }
-            let (idx, weight) = self.select_experts(x.as_f32()?)?;
+            let token = token_ids.map(|ids| ids[i]);
+            let (idx, weight) = self.select_experts_inner(x.as_f32()?, token)?;
             topk_idx.push(idx);
             topk_weight.push(weight);
         }
@@ -427,6 +621,10 @@ impl DeepSeekMoeLayer {
 // Internal helpers — kept private so the routing rules live in one place.
 // ---------------------------------------------------------------------------
 
+/// PyTorch switches `softplus` to its linear tail at `beta*x > 20`;
+/// mirror that cutoff so large logits cannot overflow `exp`.
+const SOFTPLUS_LINEAR_THRESHOLD: f32 = 20.0;
+
 fn score_logits(logits: &[f32], func: ScoringFunc) -> Vec<f32> {
     match func {
         ScoringFunc::Softmax => {
@@ -441,6 +639,20 @@ fn score_logits(logits: &[f32], func: ScoringFunc) -> Vec<f32> {
             exps
         }
         ScoringFunc::Sigmoid => logits.iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect(),
+        // DeepSeek V4 (`F.softplus(scores).sqrt()` in the reference
+        // `inference/model.py`). Stable form: softplus(x) == x for large x
+        // (PyTorch switches at beta*x > 20), avoiding `exp` overflow.
+        ScoringFunc::SqrtSoftplus => logits
+            .iter()
+            .map(|&l| {
+                let softplus = if l > SOFTPLUS_LINEAR_THRESHOLD {
+                    l
+                } else {
+                    (1.0 + l.exp()).ln()
+                };
+                softplus.sqrt()
+            })
+            .collect(),
     }
 }
 
@@ -567,6 +779,7 @@ mod tests {
             2,
             router_weight,
             None,
+            None,
             ExpertBank::Resident(experts),
             vec![],
         )
@@ -588,6 +801,429 @@ mod tests {
         assert!((s[2] - 0.268_941_4).abs() < 1e-5);
         let total: f32 = s.iter().sum();
         assert!(total > 1.0, "sigmoid scores need not sum to 1, got {total}");
+    }
+
+    /// DeepSeek V4 routing (`F.softplus(scores).sqrt()` in the reference
+    /// `inference/model.py`): sqrt(ln2) at zero, asymptotically sqrt(x) for
+    /// large x, and no overflow for very large logits.
+    #[test]
+    fn score_logits_sqrtsoftplus_matches_reference() {
+        let s = score_logits(&[0.0, 1.0, -1.0], ScoringFunc::SqrtSoftplus);
+        assert!((s[0] - 2f32.ln().sqrt()).abs() < 1e-6, "got {}", s[0]);
+        assert!((s[1] - (1.0f32.exp() + 1.0).ln().sqrt()).abs() < 1e-6);
+        assert!((s[2] - (1.0f32.exp().recip() + 1.0).ln().sqrt()).abs() < 1e-6);
+        // Large-logit stability: naive exp would overflow to inf.
+        let big = score_logits(&[100.0], ScoringFunc::SqrtSoftplus);
+        assert!((big[0] - 10.0).abs() < 1e-4, "got {}", big[0]);
+        // The linear-tail cutoff is exactly PyTorch's `beta*x > 20`: both
+        // sides agree at the boundary, and large negatives stay tiny but
+        // finite (exp underflows to 0, ln(1) = 0, never NaN).
+        for l in [19.9f32, 20.0, 20.1] {
+            let got = score_logits(&[l], ScoringFunc::SqrtSoftplus)[0];
+            let want = ((1.0 + l.exp()).ln().sqrt()).min(l.sqrt());
+            assert!((got - want).abs() < 1e-5, "l={l}: got {got}, want {want}");
+        }
+        let neg = score_logits(&[-100.0], ScoringFunc::SqrtSoftplus)[0];
+        assert!(neg.is_finite() && neg >= 0.0, "got {neg}");
+    }
+
+    /// V4 hash routing: indices come from the tid2eid table (not top-k),
+    /// weights are renormalized sqrtsoftplus scores at those indices times
+    /// the route scale. The table here maps token 3 -> experts [1, 3].
+    #[test]
+    fn hash_routing_selects_from_table_not_topk() {
+        use crate::tensor::DType;
+        use crate::tensor::Tensor;
+
+        let hidden = 4usize;
+        let n_exp = 4usize;
+        let top_k = 2usize;
+        let vocab = 8usize;
+        // Router: expert e scores 1+e on x = [1,0,0,0], so plain top-2
+        // would pick [3, 2] — the table ([1, 3]) must override that.
+        let mut router = vec![0.0f32; n_exp * hidden];
+        for e in 0..n_exp {
+            router[e * hidden] = 1.0 + e as f32;
+        }
+        // tid2eid [top_k, vocab] in GGUF dim order but torch [vocab,
+        // top_k] byte order: token t's row is data[t * top_k ..]. Token 3
+        // -> [1, 3]. (A row-major [top_k, vocab] reading would be the
+        // transpose — verified against upstream `ggml_get_rows`.)
+        let mut table = vec![0i32; top_k * vocab];
+        table[3 * top_k] = 1;
+        table[3 * top_k + 1] = 3;
+        let table_bytes: Vec<u8> = table.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let tid2eid = Tensor::new(table_bytes, vec![top_k, vocab], DType::I32).unwrap();
+
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.5,
+            scoring_func: ScoringFunc::SqrtSoftplus,
+            topk_method: TopkMethod::NoauxTc,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let experts = (0..n_exp).map(|_| MoeExpert::new(hidden, hidden)).collect();
+        // NoauxTc without a bias is legal exactly when hash-routed.
+        let layer = DeepSeekMoeLayer::new(
+            cfg,
+            hidden,
+            n_exp,
+            top_k,
+            Tensor::from_f32(&router, vec![n_exp, hidden]).unwrap(),
+            None,
+            Some(tid2eid),
+            ExpertBank::Resident(experts),
+            vec![],
+        )
+        .unwrap();
+
+        let x = [1.0f32, 0.0, 0.0, 0.0];
+        let (idx, w) = layer.select_experts_with_token(&x, 3).unwrap();
+        assert_eq!(idx, vec![1, 3]);
+        // Hand-computed: logits = router rows . x = [1,2,3,4].
+        let logits = [1.0f32, 2.0, 3.0, 4.0];
+        let sp = |l: f32| if l > 20.0 { l } else { (1.0 + l.exp()).ln() };
+        let s: Vec<f32> = logits.iter().map(|&l| sp(l).sqrt()).collect();
+        let denom = s[1] + s[3];
+        assert!((w[0] - s[1] / denom * 1.5).abs() < 1e-5, "got {}", w[0]);
+        assert!((w[1] - s[3] / denom * 1.5).abs() < 1e-5, "got {}", w[1]);
+
+        // Without a token id the hash layer must refuse, not guess.
+        assert!(layer.select_experts(&x).is_err());
+        // Out-of-vocab token ids are rejected, not wrapped.
+        assert!(layer.select_experts_with_token(&x, 8).is_err());
+        assert!(layer.select_experts_with_token(&x, 999).is_err());
+    }
+
+    /// NoauxTc without bias AND without a hash table is still rejected.
+    #[test]
+    fn noaux_tc_without_bias_or_table_still_rejected() {
+        use crate::tensor::Tensor;
+
+        let cfg = DeepSeekMoeConfig {
+            topk_method: TopkMethod::NoauxTc,
+            ..DeepSeekMoeConfig::default()
+        };
+        let experts = (0..4).map(|_| MoeExpert::new(4, 4)).collect();
+        let err = DeepSeekMoeLayer::new(
+            cfg,
+            4,
+            4,
+            2,
+            Tensor::from_f32(&[0.0; 16], vec![4, 4]).unwrap(),
+            None,
+            None,
+            ExpertBank::Resident(experts),
+            vec![],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expert_routing_bias"));
+    }
+
+    /// The batched hash-routed path is bit-identical to per-token forward,
+    /// and a token-count/row-count mismatch is rejected.
+    #[test]
+    fn hash_routing_batch_matches_per_token_forward() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::tensor::DType;
+        use crate::tensor::Tensor;
+
+        let hidden = 4usize;
+        let n_exp = 4usize;
+        let top_k = 2usize;
+        let vocab = 8usize;
+        let mut router = vec![0.0f32; n_exp * hidden];
+        for e in 0..n_exp {
+            router[e * hidden] = 1.0 + e as f32;
+        }
+        // Token 3 -> [1, 3]; token 5 -> [2, 0]. Torch [vocab, top_k]
+        // byte order: token t's row starts at t * top_k.
+        let mut table = vec![0i32; top_k * vocab];
+        table[3 * top_k] = 1;
+        table[3 * top_k + 1] = 3;
+        table[5 * top_k] = 2;
+        table[5 * top_k + 1] = 0;
+        let table_bytes: Vec<u8> = table.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let tid2eid = Tensor::new(table_bytes, vec![top_k, vocab], DType::I32).unwrap();
+
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 1,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.5,
+            scoring_func: ScoringFunc::SqrtSoftplus,
+            topk_method: TopkMethod::NoauxTc,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+        // Identity experts so outputs are nonzero (a zero-expert layer
+        // would make the batch-vs-solo comparison vacuous).
+        let identity = || {
+            let mut e = MoeExpert::new(hidden, hidden);
+            let eye: Vec<f32> = (0..hidden * hidden)
+                .map(|i| f32::from(i / hidden == i % hidden))
+                .collect();
+            e.gate_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e.up_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e.down_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e
+        };
+        let experts = (0..n_exp).map(|_| identity()).collect();
+        let shared = vec![identity()];
+        let layer = DeepSeekMoeLayer::new(
+            cfg,
+            hidden,
+            n_exp,
+            top_k,
+            Tensor::from_f32(&router, vec![n_exp, hidden]).unwrap(),
+            None,
+            Some(tid2eid),
+            ExpertBank::Resident(experts),
+            shared,
+        )
+        .unwrap();
+
+        let backend = CpuBackend::default();
+        let x1 = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![hidden]).unwrap();
+        let x2 = Tensor::from_f32(&[0.0, 1.0, 0.0, 0.0], vec![hidden]).unwrap();
+        let solo1 = layer.forward_with_token(&x1, Some(3), &backend).unwrap();
+        let solo2 = layer.forward_with_token(&x2, Some(5), &backend).unwrap();
+        let batched = layer
+            .forward_batch_with_tokens(&[&x1, &x2], Some(&[3, 5]), &backend)
+            .unwrap();
+        assert_eq!(batched.len(), 2);
+        for (b, s) in batched
+            .iter()
+            .zip([solo1.as_f32().unwrap(), solo2.as_f32().unwrap()])
+        {
+            assert_eq!(b.as_f32().unwrap(), s);
+        }
+        // Mismatched id count is rejected, not truncated.
+        assert!(
+            layer
+                .forward_batch_with_tokens(&[&x1, &x2], Some(&[3]), &backend)
+                .is_err()
+        );
+    }
+
+    /// Forward-time hash failures are loud: wrong-dtype table, negative
+    /// expert id, and out-of-range expert id all error (never route).
+    #[test]
+    fn hash_routing_forward_failures_are_loud() {
+        use crate::tensor::DType;
+        use crate::tensor::Tensor;
+
+        let hidden = 4usize;
+        let n_exp = 4usize;
+        let top_k = 2usize;
+        let vocab = 8usize;
+        let router = Tensor::from_f32(&[1.0; 16], vec![n_exp, hidden]).unwrap();
+        let make_cfg = || DeepSeekMoeConfig {
+            scoring_func: ScoringFunc::SqrtSoftplus,
+            topk_method: TopkMethod::NoauxTc,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+            ..DeepSeekMoeConfig::default()
+        };
+        let build = |table: Tensor| {
+            DeepSeekMoeLayer::new(
+                make_cfg(),
+                hidden,
+                n_exp,
+                top_k,
+                router.clone(),
+                None,
+                Some(table),
+                ExpertBank::Resident((0..n_exp).map(|_| MoeExpert::new(hidden, hidden)).collect()),
+                vec![],
+            )
+            .unwrap()
+        };
+        let x = [1.0f32, 0.0, 0.0, 0.0];
+
+        // F32-typed table passes build shape checks but must fail at
+        // routing time with the dtype named.
+        let f32_table = Tensor::from_f32(&[0.0; 16], vec![top_k, vocab]).unwrap();
+        // (Bypasses the new() dtype gate on purpose: F32 [2,8] must still
+        // fail loudly if it ever reaches routing, e.g. via a mutated layer.)
+        let mut sneaky = build(
+            Tensor::new(vec![0u8; top_k * vocab * 4], vec![top_k, vocab], DType::I32).unwrap(),
+        );
+        sneaky.tid2eid = Some(f32_table);
+        let err = sneaky.select_experts_with_token(&x, 3).unwrap_err();
+        assert!(err.to_string().contains("I32"), "got: {err}");
+
+        // Negative expert id.
+        let mut neg = vec![0i32; top_k * vocab];
+        neg[3 * top_k] = -1;
+        let neg_bytes: Vec<u8> = neg.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let neg_layer = build(Tensor::new(neg_bytes, vec![top_k, vocab], DType::I32).unwrap());
+        let err = neg_layer.select_experts_with_token(&x, 3).unwrap_err();
+        assert!(err.to_string().contains("invalid expert"), "got: {err}");
+
+        // Expert id past the end.
+        let mut big = vec![0i32; top_k * vocab];
+        big[3 * top_k] = 99;
+        let big_bytes: Vec<u8> = big.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let big_layer = build(Tensor::new(big_bytes, vec![top_k, vocab], DType::I32).unwrap());
+        let err = big_layer.select_experts_with_token(&x, 3).unwrap_err();
+        assert!(err.to_string().contains("invalid expert"), "got: {err}");
+    }
+
+    /// A hash table whose leading dim is not top_k is rejected at build.
+    #[test]
+    fn hash_table_with_wrong_topk_dim_rejected() {
+        use crate::tensor::DType;
+        use crate::tensor::Tensor;
+
+        let bad = Tensor::new(vec![0u8; 3 * 8 * 4], vec![3, 8], DType::I32).unwrap();
+        let experts = (0..4).map(|_| MoeExpert::new(4, 4)).collect();
+        let err = DeepSeekMoeLayer::new(
+            DeepSeekMoeConfig::default(),
+            4,
+            4,
+            2,
+            Tensor::from_f32(&[0.0; 16], vec![4, 4]).unwrap(),
+            None,
+            Some(bad),
+            ExpertBank::Resident(experts),
+            vec![],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("top_k"));
+    }
+
+    /// Shared fixture for the hash forward-path tests below: 4 experts,
+    /// hidden=4, top-2, vocab=8, token 3 -> [1, 3], identity experts so
+    /// forward outputs are nonzero. Same table layout as
+    /// `hash_routing_selects_from_table_not_topk` /
+    /// `hash_routing_batch_matches_per_token_forward` (torch [vocab, top_k]
+    /// byte order: token t's row starts at `t * top_k`).
+    fn tiny_hash_layer_for_forward() -> DeepSeekMoeLayer {
+        use crate::tensor::Tensor;
+
+        let hidden = 4usize;
+        let n_exp = 4usize;
+        let top_k = 2usize;
+        let vocab = 8usize;
+        let mut router = vec![0.0f32; n_exp * hidden];
+        for e in 0..n_exp {
+            router[e * hidden] = 1.0 + e as f32;
+        }
+        let mut table = vec![0i32; top_k * vocab];
+        table[3 * top_k] = 1;
+        table[3 * top_k + 1] = 3;
+        let table_bytes: Vec<u8> = table.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let tid2eid = Tensor::new(table_bytes, vec![top_k, vocab], DType::I32).unwrap();
+
+        let cfg = DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.5,
+            scoring_func: ScoringFunc::SqrtSoftplus,
+            topk_method: TopkMethod::NoauxTc,
+            norm_topk_prob: true,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let identity = || {
+            let mut e = MoeExpert::new(hidden, hidden);
+            let eye: Vec<f32> = (0..hidden * hidden)
+                .map(|i| f32::from(i / hidden == i % hidden))
+                .collect();
+            e.gate_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e.up_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e.down_proj = Tensor::from_f32(&eye, vec![hidden, hidden]).unwrap();
+            e
+        };
+        DeepSeekMoeLayer::new(
+            cfg,
+            hidden,
+            n_exp,
+            top_k,
+            Tensor::from_f32(&router, vec![n_exp, hidden]).unwrap(),
+            None,
+            Some(tid2eid),
+            ExpertBank::Resident((0..n_exp).map(|_| identity()).collect()),
+            vec![],
+        )
+        .unwrap()
+    }
+
+    /// `forward()` (no token id) on a hash-routed layer must Err, not guess.
+    #[test]
+    fn hash_forward_without_token_errors() {
+        use crate::tensor::Tensor;
+
+        let layer = tiny_hash_layer_for_forward();
+        let backend = CpuBackend::default();
+        let x = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap();
+        assert!(layer.forward(&x, &backend).is_err());
+        assert!(layer.forward_speculative(&x, &backend).is_err());
+        assert!(layer.forward_with_token(&x, None, &backend).is_err());
+    }
+
+    /// `forward_with_token` on a hash layer equals manual
+    /// select-then-`forward_selected`.
+    #[test]
+    fn hash_forward_with_token_matches_select() {
+        use crate::tensor::Tensor;
+
+        let layer = tiny_hash_layer_for_forward();
+        let backend = CpuBackend::default();
+        let x = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap();
+        let h: Vec<f32> = x.as_f32().unwrap().to_vec();
+        let (idx, w) = layer.select_experts_with_token(&h, 3).unwrap();
+        assert_eq!(idx, vec![1, 3]);
+        let via_select = layer.forward_selected(&x, &idx, &w, &backend).unwrap();
+        let via_forward = layer.forward_with_token(&x, Some(3), &backend).unwrap();
+        assert_eq!(via_forward.as_f32().unwrap(), via_select.as_f32().unwrap());
+        assert!(
+            via_forward.as_f32().unwrap().iter().any(|v| *v != 0.0),
+            "identity experts must give a nonzero output so the comparison is not vacuous"
+        );
+    }
+
+    /// `Some(id)` on a non-hash layer behaves exactly like `forward` (the id
+    /// is ignored per the `select_experts_inner` token-id contract).
+    #[test]
+    fn nonhash_forward_with_token_ignores_id() {
+        use crate::tensor::Tensor;
+
+        let layer = tiny_moe_v2(2);
+        let backend = CpuBackend::default();
+        let x = Tensor::from_f32(&[1.0_f32, 1.0], vec![2]).unwrap();
+        let plain = layer.forward(&x, &backend).unwrap();
+        let with_id = layer.forward_with_token(&x, Some(42), &backend).unwrap();
+        assert_eq!(plain.as_f32().unwrap(), with_id.as_f32().unwrap());
+        let h: Vec<f32> = x.as_f32().unwrap().to_vec();
+        let (i1, w1) = layer.select_experts(&h).unwrap();
+        let (i2, w2) = layer.select_experts_with_token(&h, 999).unwrap();
+        assert_eq!(i1, i2);
+        assert_eq!(w1, w2);
+    }
+
+    /// On a hash layer with a resident bank, the speculative draft path
+    /// matches the committed path byte-for-byte.
+    #[test]
+    fn speculative_with_token_matches_non_speculative() {
+        use crate::tensor::Tensor;
+
+        let layer = tiny_hash_layer_for_forward();
+        let backend = CpuBackend::default();
+        let x = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![4]).unwrap();
+        let committed = layer.forward_with_token(&x, Some(3), &backend).unwrap();
+        let speculative = layer
+            .forward_speculative_with_token(&x, Some(3), &backend)
+            .unwrap();
+        assert_eq!(committed.data(), speculative.data());
     }
 
     #[test]
@@ -630,6 +1266,7 @@ mod tests {
             4,
             2,
             bad_router,
+            None,
             None,
             ExpertBank::Resident(experts),
             vec![],
@@ -692,6 +1329,7 @@ mod tests {
                     up_proj: Tensor::from_f32(&up, vec![BHIDDEN, inter]).unwrap(),
                     down_proj: Tensor::from_f32(&down, vec![inter, BHIDDEN]).unwrap(),
                     use_gelu: false,
+                    swiglu_limit: 0.0,
                 }
             })
             .collect();
@@ -712,6 +1350,7 @@ mod tests {
                     up_proj: Tensor::from_f32(&up, vec![BHIDDEN, inter]).unwrap(),
                     down_proj: Tensor::from_f32(&down, vec![inter, BHIDDEN]).unwrap(),
                     use_gelu: false,
+                    swiglu_limit: 0.0,
                 }
             })
             .collect();
@@ -734,6 +1373,7 @@ mod tests {
             num_experts,
             2,
             router_weight,
+            None,
             None,
             ExpertBank::Resident(experts),
             shared,
@@ -824,6 +1464,7 @@ mod tests {
             2,
             2,
             router_weight,
+            None,
             None,
             ExpertBank::Streamed {
                 store,
@@ -937,6 +1578,7 @@ mod tests {
             3,
             Tensor::from_f32(&router_w, vec![N_EXPERTS, hidden]).unwrap(),
             None,
+            None,
             ExpertBank::Resident((0..N_EXPERTS).map(|_| MoeExpert::new(hidden, 8)).collect()),
             vec![],
         )
@@ -980,6 +1622,7 @@ mod tests {
             N_EXPERTS,
             3,
             Tensor::from_f32(&router_w, vec![N_EXPERTS, hidden]).unwrap(),
+            None,
             None,
             ExpertBank::Streamed {
                 store,
@@ -1098,6 +1741,7 @@ mod tests {
                     Tensor::new(b.to_vec(), s.down.shape.clone(), s.down.dtype).unwrap()
                 },
                 use_gelu: false,
+                swiglu_limit: s.swiglu_limit,
             })
             .collect();
 
@@ -1131,6 +1775,7 @@ mod tests {
                 2,
                 2,
                 Tensor::from_f32(&router_w, vec![2, hidden]).unwrap(),
+                None,
                 None,
                 bank,
                 vec![],
@@ -1169,5 +1814,133 @@ mod tests {
                 "token {t}: streamed forward_batch must equal resident ground truth exactly"
             );
         }
+    }
+
+    /// The `swiglu_limit` threaded through `register_streamed_layer` →
+    /// `ExpertSpec` → materialization must reach the fetched expert: a
+    /// streamed clamped expert behaves exactly like its resident twin,
+    /// and differently from an unclamped one. (The fixture's expert
+    /// values are in the thousands, so limit 10.0 always binds.)
+    #[test]
+    fn streamed_experts_carry_swiglu_limit() {
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, mut specs) = test_fixture();
+        for s in specs.iter_mut() {
+            s.swiglu_limit = 10.0;
+        }
+        let backend = CpuBackend::default();
+        let hidden = 4usize;
+
+        let resident: Vec<MoeExpert> = specs
+            .iter()
+            .map(|s| {
+                let bytes = |ts: &crate::model::streaming::TensorSpec| {
+                    f.tensor_slice(ts.shard, ts.offset, ts.len)
+                        .unwrap()
+                        .to_vec()
+                };
+                MoeExpert {
+                    gate_proj: Tensor::new(bytes(&s.gate), s.gate.shape.clone(), s.gate.dtype)
+                        .unwrap(),
+                    up_proj: Tensor::new(bytes(&s.up), s.up.shape.clone(), s.up.dtype).unwrap(),
+                    down_proj: Tensor::new(bytes(&s.down), s.down.shape.clone(), s.down.dtype)
+                        .unwrap(),
+                    use_gelu: false,
+                    swiglu_limit: s.swiglu_limit,
+                }
+            })
+            .collect();
+
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: None,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+
+        let router_w: Vec<f32> = (0..2 * hidden).map(|i| (i as f32) * 0.1).collect();
+        let make_cfg = || DeepSeekMoeConfig {
+            n_shared_experts: 0,
+            first_k_dense_replace: 0,
+            moe_layer_freq: 1,
+            routed_scaling_factor: 1.0,
+            scoring_func: ScoringFunc::Softmax,
+            topk_method: TopkMethod::Greedy,
+            norm_topk_prob: false,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let make_layer = |bank: ExpertBank| {
+            DeepSeekMoeLayer::new(
+                make_cfg(),
+                hidden,
+                2,
+                2,
+                Tensor::from_f32(&router_w, vec![2, hidden]).unwrap(),
+                None,
+                None,
+                bank,
+                vec![],
+            )
+            .unwrap()
+        };
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![4]).unwrap();
+        let clamped_resident = make_layer(ExpertBank::Resident(resident))
+            .forward(&x, &backend)
+            .unwrap();
+        let clamped_streamed = make_layer(ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: specs.len(),
+        })
+        .forward(&x, &backend)
+        .unwrap();
+        assert_eq!(
+            clamped_resident.data(),
+            clamped_streamed.data(),
+            "streamed clamped expert must equal resident clamped expert exactly"
+        );
+
+        // Same weights, no limit: must differ (proves the limit was
+        // active, not merely plumbed).
+        let mut plain_specs = specs.clone();
+        for s in plain_specs.iter_mut() {
+            s.swiglu_limit = 0.0;
+        }
+        let plain: Vec<MoeExpert> = plain_specs
+            .iter()
+            .map(|s| {
+                let bytes = |ts: &crate::model::streaming::TensorSpec| {
+                    f.tensor_slice(ts.shard, ts.offset, ts.len)
+                        .unwrap()
+                        .to_vec()
+                };
+                MoeExpert {
+                    gate_proj: Tensor::new(bytes(&s.gate), s.gate.shape.clone(), s.gate.dtype)
+                        .unwrap(),
+                    up_proj: Tensor::new(bytes(&s.up), s.up.shape.clone(), s.up.dtype).unwrap(),
+                    down_proj: Tensor::new(bytes(&s.down), s.down.shape.clone(), s.down.dtype)
+                        .unwrap(),
+                    use_gelu: false,
+                    swiglu_limit: 0.0,
+                }
+            })
+            .collect();
+        let unclamped = make_layer(ExpertBank::Resident(plain))
+            .forward(&x, &backend)
+            .unwrap();
+        assert_ne!(
+            clamped_resident.data(),
+            unclamped.data(),
+            "limit 10.0 must change the output vs unclamped"
+        );
     }
 }

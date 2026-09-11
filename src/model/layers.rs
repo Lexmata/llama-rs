@@ -2449,6 +2449,7 @@ mod tests {
             1,
             router_weight,
             None,
+            None,
             ExpertBank::Resident(experts),
             vec![],
         )
@@ -2547,6 +2548,7 @@ mod tests {
                     up_proj: Tensor::from_f32(&up, vec![HIDDEN, inter]).unwrap(),
                     down_proj: Tensor::from_f32(&down, vec![inter, HIDDEN]).unwrap(),
                     use_gelu: false,
+                    swiglu_limit: 0.0,
                 }
             })
             .collect();
@@ -3234,6 +3236,7 @@ mod tests {
             n,
             1,
             router_weight,
+            None,
             None,
             ExpertBank::Streamed {
                 store,

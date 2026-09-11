@@ -571,6 +571,10 @@ impl DeepSeekModel {
 
     /// Look up token embedding. token_embd is stored as
     /// `[vocab_size, hidden_size]` in PyTorch convention.
+    ///
+    /// Twin: `DeepSeekV4Model::embed_token` (deepseek_v4.rs) performs the
+    /// same row slice with a different error variant — kept as separate
+    /// copies deliberately, do not merge; keep the slicing in sync.
     fn embed_token(&self, token: u32) -> ModelResult<Tensor> {
         let token_idx = token as usize;
         if token_idx >= self.config.vocab_size {
@@ -588,12 +592,11 @@ impl DeepSeekModel {
     }
 
     /// Compute logits from a final hidden state of shape `[hidden_size]`.
+    /// Thin delegate over [`logits_from_hidden`], shared with
+    /// `DeepSeekV4Model::compute_logits` (deepseek_v4.rs) so the
+    /// normed-hidden → lm_head projection exists exactly once.
     fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
-        let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
-        self.lm_head
-            .forward(hidden, &mut logits, backend)
-            .map_err(ModelError::Backend)?;
-        Ok(logits)
+        logits_from_hidden(&self.lm_head, self.config.vocab_size, hidden, backend)
     }
 
     /// Embed one token and run every layer at `position`: the per-token body
@@ -675,6 +678,25 @@ impl DeepSeekModel {
             carried_selection,
         )
     }
+}
+
+/// Project a final hidden state through an LM head into vocab logits.
+///
+/// Shared driver for `DeepSeekModel::compute_logits` and
+/// `DeepSeekV4Model::compute_logits` (deepseek_v4.rs): both were the same
+/// zeros + `lm_head.forward` + map-err sequence, kept here once so the two
+/// models cannot drift. Zero behavior change — identical ops.
+pub(crate) fn logits_from_hidden(
+    lm_head: &Linear,
+    vocab_size: usize,
+    hidden: &Tensor,
+    backend: &dyn Backend,
+) -> ModelResult<Tensor> {
+    let mut logits = Tensor::zeros(vec![vocab_size], DType::F32);
+    lm_head
+        .forward(hidden, &mut logits, backend)
+        .map_err(ModelError::Backend)?;
+    Ok(logits)
 }
 
 /// One transformer block forward with residuals, against explicit K/V cache
@@ -1200,6 +1222,11 @@ impl DeepSeekModel {
     /// length `hidden_size`). Extends `cache.seq_len` as a side effect, exactly
     /// like [`Self::forward_with_mla_cache`], which layers `compute_logits` on
     /// top of this.
+    ///
+    /// Twin: `DeepSeekV4Model::final_hidden_with_cache` (deepseek_v4.rs)
+    /// runs the same per-token-advance shape with HC-stream plumbing instead
+    /// of MLA-cache plumbing — kept as separate copies deliberately, do not
+    /// merge; keep the seq_len-advance discipline in sync.
     fn final_hidden_with_mla_cache(
         &self,
         tokens: &[u32],
@@ -1237,7 +1264,7 @@ impl DeepSeekModel {
 /// (F32 / BF16 / F16). The bytes of each PyTorch row-major `[out, in]`
 /// block are identical to GGML column-major `[in, out]`, so this is a
 /// chunked byte copy with a shape stamp.
-fn split_experts(
+pub(crate) fn split_experts(
     batched: &Tensor,
     n_experts: usize,
     in_dim: usize,
@@ -1318,7 +1345,7 @@ fn fuse_kv_b(
 /// Convert a tensor consumed as raw f32 (embedding table, router) to F32.
 /// Handles half precision directly and quantized dtypes (GGUF embeddings are
 /// typically K-quants) via the CPU dequantizer.
-fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
+pub(crate) fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
     let shape = t.shape().to_vec();
     let f32_data: Vec<f32> = match t.dtype() {
         DType::F32 => return Ok(t),
@@ -1863,6 +1890,16 @@ fn build_deepseek_layer(
             let store = source.expert_store();
             let streaming = source.streaming_config().enabled && store.is_some();
 
+            // Clamped SwiGLU (DeepSeek V4): per-layer limits from
+            // `{arch}.swiglu_clamp_{exp,shexp}`; 0.0 (every other
+            // family) leaves the experts unclamped.
+            use crate::model::ExpertFamily;
+            let swiglu_routed = config
+                .swiglu_clamp
+                .limit_for(layer_idx, ExpertFamily::Routed);
+            let swiglu_shared = config
+                .swiglu_clamp
+                .limit_for(layer_idx, ExpertFamily::Shared);
             let routed: crate::model::moe::ExpertBank = if streaming {
                 let store = store.unwrap();
                 crate::model::streaming::register_streamed_layer(
@@ -1871,7 +1908,10 @@ fn build_deepseek_layer(
                     layer_idx,
                     &p,
                     n_exp,
-                    false,
+                    crate::model::streaming::ExpertKnobs {
+                        use_gelu: false,
+                        swiglu_limit: swiglu_routed,
+                    },
                     crate::model::streaming::FusedLayoutConvention::EitherAxis,
                     |s, e| s.expert_slice_major(e, n_exp),
                 )?
@@ -1918,6 +1958,7 @@ fn build_deepseek_layer(
                         up_proj: u,
                         down_proj: d,
                         use_gelu: false,
+                        swiglu_limit: swiglu_routed,
                     })
                     .collect();
                 crate::model::moe::ExpertBank::Resident(routed)
@@ -1932,11 +1973,16 @@ fn build_deepseek_layer(
                     up_proj: source.load_tensor(&format!("{p}.ffn_up_shexp.weight"))?,
                     down_proj: source.load_tensor(&format!("{p}.ffn_down_shexp.weight"))?,
                     use_gelu: false,
+                    swiglu_limit: swiglu_shared,
                 }]
             } else {
                 Vec::new()
             };
 
+            // V4 hash-routing table (`ffn_gate_tid2eid`): present on the
+            // first `n_hash_layers` layers, absent everywhere else.
+            // Probed, not hard-loaded, so non-V4 layers are unaffected.
+            let hash_routing = source.try_load_tensor(&format!("{p}.ffn_gate_tid2eid.weight"))?;
             DeepSeekFfn::Moe(DeepSeekMoeLayer::new(
                 moe_cfg.clone(),
                 hidden,
@@ -1944,6 +1990,7 @@ fn build_deepseek_layer(
                 config.num_experts_per_token,
                 router,
                 routing_bias,
+                hash_routing,
                 routed,
                 shared,
             )?)
@@ -2196,6 +2243,7 @@ mod tests {
                     config.num_experts,
                     config.num_experts_per_token,
                     router_weight,
+                    None,
                     None,
                     crate::model::moe::ExpertBank::Resident(routed_experts),
                     vec![],
@@ -2628,6 +2676,77 @@ mod tests {
         assert!(
             msg.contains("neither axis"),
             "expected the A3 fused-count diagnostic: {msg}"
+        );
+    }
+
+    /// Clamp + hash plumbing through `build_deepseek_layer` (resident
+    /// path): per-family `swiglu_clamp` limits land on the resident experts
+    /// and a `ffn_gate_tid2eid.weight` tensor surfaces as `tid2eid`, while
+    /// a V2-style source without the table still builds unclamped with no
+    /// table. Needs no streaming store: the resident path is what carries
+    /// the per-family limits here, and `MockSource` already carries
+    /// arbitrary extra tensors in its map.
+    #[test]
+    fn test_build_deepseek_layer_clamp_and_hash_plumbing() {
+        // V2-style baseline: no clamp keys, no tid2eid table.
+        let plain = mock_source();
+        let model = build_deepseek_model(&plain).unwrap();
+        let moe = match &model.layers()[1].ffn {
+            DeepSeekFfn::Moe(m) => m,
+            DeepSeekFfn::Dense(_) => panic!("layer 1 must be MoE"),
+        };
+        assert!(moe.tid2eid.is_none());
+        let routed = moe.routed_experts.as_resident().expect("resident experts");
+        assert_eq!(routed.len(), plain.config.num_experts);
+        assert!(routed.iter().all(|e| e.swiglu_limit == 0.0));
+        assert!(moe.shared_experts.is_empty());
+
+        // Clamp + hash source: per-family limits plus the hash table on the
+        // MoE layer (layer 1; layer 0 is dense).
+        let mut source = mock_source();
+        let hidden = source.config.hidden_size;
+        let e_inter = source.config.expert_intermediate_size;
+        let vocab = source.config.vocab_size;
+        let top_k = source.config.num_experts_per_token;
+        source.config.swiglu_clamp = crate::model::SwigluClampConfig {
+            routed: vec![0.0, 10.0],
+            shared: vec![0.0, 7.0],
+        };
+        source.config.deepseek_moe.n_shared_experts = 1;
+        source.tensors.insert(
+            "blk.1.ffn_gate_shexp.weight".into(),
+            const_tensor(vec![hidden, e_inter], 0.02),
+        );
+        source.tensors.insert(
+            "blk.1.ffn_up_shexp.weight".into(),
+            const_tensor(vec![hidden, e_inter], 0.03),
+        );
+        source.tensors.insert(
+            "blk.1.ffn_down_shexp.weight".into(),
+            const_tensor(vec![e_inter, hidden], 0.04),
+        );
+        let table_bytes: Vec<u8> = (0..vocab as i32)
+            .flat_map(|v| (v % source.config.num_experts as i32).to_le_bytes())
+            .collect();
+        source.tensors.insert(
+            "blk.1.ffn_gate_tid2eid.weight".into(),
+            Tensor::new(table_bytes, vec![top_k, vocab], DType::I32).unwrap(),
+        );
+        let model = build_deepseek_model(&source).unwrap();
+        let moe = match &model.layers()[1].ffn {
+            DeepSeekFfn::Moe(m) => m,
+            DeepSeekFfn::Dense(_) => panic!("layer 1 must be MoE"),
+        };
+        assert!(moe.tid2eid.is_some(), "tid2eid table must flow through");
+        let routed = moe.routed_experts.as_resident().expect("resident experts");
+        assert!(
+            routed.iter().all(|e| e.swiglu_limit == 10.0),
+            "resident routed experts must carry the routed per-layer limit"
+        );
+        assert_eq!(moe.shared_experts.len(), 1);
+        assert_eq!(
+            moe.shared_experts[0].swiglu_limit, 7.0,
+            "shared expert must carry the shared per-layer limit"
         );
     }
 

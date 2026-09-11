@@ -208,6 +208,88 @@ pub struct ModelConfig {
     /// mHC multi-stream residual parameters (GLM-5.3-Flash). `None` means
     /// the ordinary single-stream residual sum.
     pub mhc: Option<MhcConfig>,
+    /// Clamped-SwiGLU limits (DeepSeek V4). Both vectors empty (the default)
+    /// means unclamped; a present per-layer entry clamps that layer's
+    /// experts.
+    #[serde(default)]
+    pub swiglu_clamp: SwigluClampConfig,
+    /// Hybrid compressed-attention parameters (DeepSeek V4). `None` for
+    /// every other family.
+    #[serde(default)]
+    pub v4_attn: Option<V4AttnConfig>,
+}
+
+/// Per-layer clamped-SwiGLU limits, DeepSeek V4 (`Expert` in the
+/// reference `inference/model.py`):
+///
+/// ```text
+/// up   = clamp(up,   min=-limit, max=+limit)
+/// gate = clamp(gate, max=+limit)   // lower side unclamped
+/// x    = silu(gate) * up
+/// ```
+///
+/// `limit <= 0` disables the clamp (the reference default
+/// `swiglu_limit=0`); empty vectors (checkpoints without the metadata
+/// keys) behave the same as all-zero.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SwigluClampConfig {
+    /// Per-layer limit for routed experts (`{arch}.swiglu_clamp_exp`).
+    pub routed: Vec<f32>,
+    /// Per-layer limit for shared experts (`{arch}.swiglu_clamp_shexp`).
+    pub shared: Vec<f32>,
+}
+
+impl SwigluClampConfig {
+    /// Limit for `layer_idx`. Missing entries (short/absent arrays) mean
+    /// unclamped — but only because `parse_config` has already rejected
+    /// present-but-malformed arrays; this fallback exists for checkpoints
+    /// that carry no clamp keys at all, never to paper over a misshapen
+    /// one. See the length/finiteness validation at the parse site.
+    pub fn limit_for(&self, layer_idx: usize, family: ExpertFamily) -> f32 {
+        let vec = match family {
+            ExpertFamily::Routed => &self.routed,
+            ExpertFamily::Shared => &self.shared,
+        };
+        vec.get(layer_idx).copied().unwrap_or(0.0)
+    }
+}
+
+/// Hybrid compressed-attention parameters (DeepSeek V4): the per-layer
+/// compress schedule plus the indexer geometry shared by all ratio-4
+/// (CSA) layers. Mirrors the loader's strictness: ratios validated to
+/// `{0, 4, 128}` at parse (upstream `deepseek4.cpp` accepts nothing
+/// else), indexer keys required iff any layer needs one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V4AttnConfig {
+    /// Per-layer compression ratio (`{arch}.attention.compress_ratios`),
+    /// length `== num_layers`. `0` = dense sliding-window, `4` = CSA
+    /// (indexer), `128` = HCA (uniform).
+    pub compress_ratios: Vec<u32>,
+    /// Indexer heads (`{arch}.attention.indexer.head_count`, 64).
+    pub index_n_heads: usize,
+    /// Indexer head dim (`{arch}.attention.indexer.key_length`, 128).
+    pub index_head_dim: usize,
+    /// Indexer top-k (`{arch}.attention.indexer.top_k`, 512).
+    pub index_top_k: usize,
+    /// Compress-path rope base (`{arch}.attention.compress_rope_freq_base`,
+    /// 160000.0). YaRN factor/origin/betas ride the shared rope keys.
+    pub compress_rope_base: f32,
+    /// Grouped-O output groups (`{arch}.attention.output_group_count`, 8).
+    /// Needed by every layer (dense ones included), so it lives here
+    /// rather than behind the compress-gated indexer fields.
+    ///
+    /// `#[serde(default)]`: a missing key deserializes to `0`, which the
+    /// downstream builder rejects loudly — the same failure as a
+    /// zero-valued key today, never a silently valid config.
+    #[serde(default)]
+    pub o_groups: usize,
+    /// Per-group output LoRA rank (`{arch}.attention.output_lora_rank`,
+    /// 1024).
+    ///
+    /// `#[serde(default)]`: see `o_groups` — missing deserializes to `0`
+    /// and fails loudly downstream, same as today.
+    #[serde(default)]
+    pub o_lora_rank: usize,
 }
 
 impl Default for ModelConfig {
@@ -256,6 +338,8 @@ impl Default for ModelConfig {
             dsa: None,
             kda: None,
             mhc: None,
+            v4_attn: None,
+            swiglu_clamp: SwigluClampConfig::default(),
         }
     }
 }
@@ -353,6 +437,8 @@ impl ModelConfig {
             dsa: None,
             kda: None,
             mhc: None,
+            v4_attn: None,
+            swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
 
@@ -429,6 +515,8 @@ impl ModelConfig {
             dsa: None,
             kda: None,
             mhc: None,
+            v4_attn: None,
+            swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
 
@@ -596,12 +684,29 @@ pub(crate) fn hunyuan_ntk_alpha_freq_base(base: f32, alpha: f32, head_dim: usize
 }
 
 /// MoE expert-scoring function. Softmax = DeepSeek V2 / standard MoE,
-/// Sigmoid = DeepSeek V3 / Kimi K2.
+/// Sigmoid = DeepSeek V3 / Kimi K2, SqrtSoftplus = DeepSeek V4
+/// (`sqrt(softplus(x))`, i.e. `sqrt(ln(1 + e^x))`).
+///
+/// `#[non_exhaustive]`: new scorers arrive with new model families
+/// (sigmoid, then sqrtsoftplus), and each addition would otherwise break
+/// every downstream exhaustive match. Matches *inside* this crate stay
+/// exhaustive; external consumers need a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 pub enum ScoringFunc {
     #[default]
     Softmax,
     Sigmoid,
+    SqrtSoftplus,
+}
+
+/// Which expert family a per-layer MoE knob applies to. A bare `bool`
+/// (`limit_for(layer, true)`) is trivially flippable and greps poorly;
+/// every other MoE knob in this file is already an enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertFamily {
+    Routed,
+    Shared,
 }
 
 /// MoE top-k selection method.
