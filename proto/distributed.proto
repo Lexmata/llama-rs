@@ -103,6 +103,14 @@ message LoadLocalRequest {
     // Configure names and still be different models.
     string expected_architecture = 13;
     uint32 expected_vocab_size = 14;
+    // V41 discriminator bit: `expected_architecture` is the GGUF key
+    // namespace, and V4.1 shares V4's (`"deepseek4"`), so the string alone
+    // cannot tell a V4 plan from a V4.1 plan. The coordinator sets this
+    // from the planned `Architecture` VALUE (`== DeepSeekV41`); the shard
+    // reconstructs the expected value the same way and compares values.
+    // proto3 default (false) means "V4 or any non-V41 architecture", which
+    // is exactly what an older coordinator meant by `"deepseek4"`.
+    bool expected_is_v41 = 15;
 }
 
 message LoadResponse {
