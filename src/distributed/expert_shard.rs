@@ -231,6 +231,20 @@ pub fn load_expert_range(
             "expert worker: GGUF metadata 'deepseek4.block_count' is 0".to_string(),
         ));
     }
+    // Full V41 schedule discriminator, not just arch+geometry: a non-V41
+    // `deepseek4` file (V4 schedule `{0,4,128}`, no `v41.*` packer keys)
+    // with coincidentally-shaped fused tensors must not serve over the
+    // V41 expert protocol. Canonical check in `crate::model::loader`,
+    // re-exported through `crate::model` (the `loader` module is private).
+    if !crate::model::detect_v41(&gguf.data, "deepseek4") {
+        return Err(DistributedError::Config(format!(
+            "expert worker: GGUF '{}' is not a V41 checkpoint (arch 'deepseek4' but the \
+             'deepseek4.attention.compress_ratios' schedule has no 1/2 entries and no \
+             'v41.*' packer keys; V4 schedules stay in {{0,4,128}}): refusing to serve \
+             its experts over the V41 expert protocol",
+            model_path.display()
+        )));
+    }
 
     let mut experts = Vec::with_capacity(num_layers);
     for layer_idx in 0..num_layers {
@@ -478,8 +492,11 @@ mod tests {
     use super::super::tensor_transfer::tensor_to_proto;
     use super::{ExpertShardServer, load_expert_range, parse_expert_range};
     use crate::backend::cpu::CpuBackend;
-    use crate::gguf::{GgmlType, GgufBuilder, MetadataValue, TensorToWrite};
+    use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
     use crate::model::moe::MoeExpert;
+    use crate::tensor::quant::{
+        BlockIQ2XXS, BlockQ2K, dequantize_iq2_xxs, dequantize_q2_k, quantize_q2_k,
+    };
     use crate::tensor::{DType, Tensor};
 
     const H: usize = 8;
@@ -500,9 +517,10 @@ mod tests {
     /// Minimal expert-only V41-shaped GGUF: arch + expert geometry keys +
     /// per-layer fused `blk.{i}.ffn_{gate,up,down}_exps` (bare names, no
     /// `.weight`). No attention/norms/embeddings — the worker must not
-    /// need them.
+    /// need them. V41 identity comes from the `v41.source_repo` packer key
+    /// (no schedule key at all — the placeholder-schedule arm).
     fn write_expert_fixture(path: &std::path::Path) {
-        let mut b = GgufBuilder::new()
+        let b = GgufBuilder::new()
             .version(3)
             .architecture("deepseek4")
             .metadata(
@@ -522,6 +540,15 @@ mod tests {
                 "deepseek4.expert_feed_forward_length",
                 MetadataValue::Uint32(E as u32),
             );
+        add_fused_f32_tensors(b).write_to_file(path).unwrap();
+    }
+
+    /// Shared F32 fused-tensor writer: per-layer `blk.{i}.ffn_{gate,up,down}_exps`
+    /// with distinct salts, so the V41 and V4-decoy fixtures differ ONLY in
+    /// identity metadata — a refusal then proves the discriminator fired,
+    /// not a missing tensor.
+    fn add_fused_f32_tensors(b: GgufBuilder) -> GgufBuilder {
+        let mut b = b;
         for layer in 0..LAYERS {
             let p = format!("blk.{layer}");
             for (proj, salt) in [
@@ -542,7 +569,37 @@ mod tests {
                 ));
             }
         }
-        b.write_to_file(path).unwrap();
+        b
+    }
+
+    /// V4-shaped decoy: same arch + expert geometry + fused tensors as the
+    /// V41 fixture, but a V4 schedule (all entries in `{0,4,128}`, no `1`/`2`)
+    /// and NO `v41.*` packer keys — so the full `detect_v41` discriminator
+    /// says V4 and the worker must refuse to load it.
+    fn write_v4_shaped_fixture(path: &std::path::Path) {
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata(
+                "deepseek4.block_count",
+                MetadataValue::Uint32(LAYERS as u32),
+            )
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(NE as u32))
+            .metadata(
+                "deepseek4.embedding_length",
+                MetadataValue::Uint32(H as u32),
+            )
+            .metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(E as u32),
+            )
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(MetadataArray {
+                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(4)],
+                }),
+            );
+        add_fused_f32_tensors(b).write_to_file(path).unwrap();
     }
 
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -550,6 +607,110 @@ mod tests {
         let path = dir.path().join("experts.gguf");
         write_expert_fixture(&path);
         (dir, path)
+    }
+
+    /// Mixed-quant geometry: 16x16 per expert = 256 elements = exactly one
+    /// quant block per expert per projection, so the fused tensors hold one
+    /// real block per expert with no padding ambiguity.
+    const HQ: usize = 16;
+    const EQ: usize = 16;
+    const NEQ: usize = 2;
+
+    /// Real mixed-quant expert weights in the production V41 layout: gate/up
+    /// as IQ2_XXS blocks (hand-built varying `qs`, the same construction as
+    /// the `test_iq2_xxs_dequantize` fixture), down as Q2_K blocks via the
+    /// production `quantize_q2_k` encoder over a varied ramp (same
+    /// construction as the `test_q2_k_roundtrip` fixture). Distinct
+    /// scales/contents per expert so the test can tell experts apart.
+    fn mixed_quant_expert_blocks() -> (Vec<BlockIQ2XXS>, Vec<BlockIQ2XXS>, Vec<BlockQ2K>) {
+        let mut gates = Vec::new();
+        let mut ups = Vec::new();
+        let mut downs = Vec::new();
+        for expert in 0..NEQ {
+            let salt = (expert * 977 + 13) as u16;
+            gates.push(BlockIQ2XXS {
+                d: half::f16::from_f32(0.5 + 0.25 * expert as f32),
+                qs: std::array::from_fn(|i| {
+                    (i as u16)
+                        .wrapping_mul(7919)
+                        .wrapping_add(salt)
+                        .wrapping_add(7)
+                }),
+            });
+            ups.push(BlockIQ2XXS {
+                d: half::f16::from_f32(0.4 + 0.2 * expert as f32),
+                qs: std::array::from_fn(|i| {
+                    (i as u16)
+                        .wrapping_mul(479)
+                        .wrapping_add(salt)
+                        .wrapping_add(131)
+                }),
+            });
+            let ramp: [f32; 256] = std::array::from_fn(|i| {
+                (i as f32 - 128.0) * 0.02 * (1.0 + expert as f32) + 0.05 * (i % 7) as f32
+            });
+            downs.push(quantize_q2_k(&ramp));
+        }
+        (gates, ups, downs)
+    }
+
+    /// Single-layer mixed-quant V41 GGUF: IQ2_XXS gate/up + Q2_K down fused
+    /// tensors, bare per-layer names. V41 identity comes from the schedule
+    /// arm here (single compressing layer `2`, no `v41.*` keys) — the
+    /// complement of the F32 fixture's pack-key arm.
+    fn write_mixed_quant_fixture(path: &std::path::Path) {
+        let (gates, ups, downs) = mixed_quant_expert_blocks();
+        let mut gate_bytes = Vec::new();
+        let mut up_bytes = Vec::new();
+        let mut down_bytes = Vec::new();
+        for b in &gates {
+            gate_bytes.extend_from_slice(bytemuck::bytes_of(b));
+        }
+        for b in &ups {
+            up_bytes.extend_from_slice(bytemuck::bytes_of(b));
+        }
+        for b in &downs {
+            down_bytes.extend_from_slice(bytemuck::bytes_of(b));
+        }
+        GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(1))
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(NEQ as u32))
+            .metadata(
+                "deepseek4.embedding_length",
+                MetadataValue::Uint32(HQ as u32),
+            )
+            .metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(EQ as u32),
+            )
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(MetadataArray {
+                    values: vec![MetadataValue::Uint32(2)],
+                }),
+            )
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_gate_exps",
+                vec![HQ as u64, EQ as u64, NEQ as u64],
+                GgmlType::IQ2XXS,
+                gate_bytes,
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_up_exps",
+                vec![HQ as u64, EQ as u64, NEQ as u64],
+                GgmlType::IQ2XXS,
+                up_bytes,
+            ))
+            .tensor(TensorToWrite::new(
+                "blk.0.ffn_down_exps",
+                vec![EQ as u64, HQ as u64, NEQ as u64],
+                GgmlType::Q2K,
+                down_bytes,
+            ))
+            .write_to_file(path)
+            .unwrap();
     }
 
     /// Independent oracle: split the fused tensors straight from the file
@@ -626,6 +787,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn worker_refuses_v4_shaped_checkpoint() {
+        // Same fused tensors as the V41 fixture — only the identity
+        // metadata differs — so a refusal proves the full `detect_v41`
+        // schedule discriminator fired, not a missing/misshapen tensor.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v4decoy.gguf");
+        write_v4_shaped_fixture(&path);
+        let err = load_expert_range(&path, 0, NE as u32)
+            .expect_err("V4-shaped deepseek4 file must be refused by the V41 worker");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("V41"),
+            "refusal must name the V41 protocol, got: {msg}"
+        );
+        assert!(
+            msg.contains("refusing"),
+            "refusal must say it refuses loudly, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn worker_dispatch_matches_cpu_dequantized_reference_on_mixed_quant() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("mixedquant.gguf");
+        write_mixed_quant_fixture(&path);
+        // Schedule-identified V41 (no v41.* keys) must load.
+        let shard = load_expert_range(&path, 0, NEQ as u32).unwrap();
+        assert_eq!(shard.num_layers(), 1);
+        let x = varied(HQ, 7);
+        let backend = CpuBackend::new();
+        let (gates, ups, downs) = mixed_quant_expert_blocks();
+        for expert in 0..NEQ {
+            // CPU-dequantized reference: decode each real quant block to
+            // F32 and run a plain F32 expert. TOLERANCE (1e-4), not exact:
+            // the worker's `vec_mat_q` dequantizes on the fly while the
+            // reference runs pure-F32 matmuls, so rounding/accumulation may
+            // differ by ulps; 1e-4 still catches any byte-slice or layout
+            // bug, which shows up as O(1) deviations.
+            let mut g = [0.0f32; 256];
+            dequantize_iq2_xxs(&gates[expert], &mut g);
+            let mut u = [0.0f32; 256];
+            dequantize_iq2_xxs(&ups[expert], &mut u);
+            let mut d = [0.0f32; 256];
+            dequantize_q2_k(&downs[expert], &mut d);
+            let reference = MoeExpert {
+                gate_proj: Tensor::from_f32(&g, vec![HQ, EQ]).unwrap(),
+                up_proj: Tensor::from_f32(&u, vec![HQ, EQ]).unwrap(),
+                down_proj: Tensor::from_f32(&d, vec![EQ, HQ]).unwrap(),
+                use_gelu: false,
+                swiglu_limit: crate::model::deepseek_v41::V41_SWIGLU_LIMIT,
+            };
+            let x_t = Tensor::from_f32(&x, vec![x.len()]).unwrap();
+            let want = reference
+                .forward(&x_t, &backend)
+                .unwrap()
+                .as_f32()
+                .unwrap()
+                .to_vec();
+            assert!(
+                want.iter().any(|v| v.abs() > 1e-6),
+                "expert {expert}: reference must be nonzero (real blocks, not a zero decode)"
+            );
+            let got = shard.dispatch("test", 0, &[expert as u32], &x).unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].len(), HQ);
+            for (i, (a, b)) in got[0].iter().zip(want.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-4,
+                    "expert {expert} output[{i}]: worker {a} vs CPU-dequantized reference {b}"
+                );
+            }
+        }
+        // Per-expert slicing is real: distinct blocks must give distinct outputs.
+        let o0 = shard.dispatch("test", 0, &[0], &x).unwrap().pop().unwrap();
+        let o1 = shard.dispatch("test", 0, &[1], &x).unwrap().pop().unwrap();
+        assert!(
+            o0.iter().zip(o1.iter()).any(|(a, b)| (a - b).abs() > 1e-3),
+            "experts 0 and 1 must produce distinct outputs (else slicing is vacuous)"
+        );
     }
 
     #[test]
