@@ -146,12 +146,12 @@ impl MhcRows {
 
     /// Row range of the output mapping `Hpost`.
     pub const fn post(&self) -> std::ops::Range<usize> {
-        self.mult..(2 * self.mult)
+        self.mult..self.mult.saturating_mul(2)
     }
 
     /// Row range of the residual mixer `Hres`, row-major `[n, n]`.
     pub const fn res(&self) -> std::ops::Range<usize> {
-        (2 * self.mult)..self.total()
+        self.mult.saturating_mul(2)..self.total()
     }
 }
 

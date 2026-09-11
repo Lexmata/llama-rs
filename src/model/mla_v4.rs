@@ -376,6 +376,8 @@ impl MlaV4Layer {
     /// TODO(P1b-6): thread a reusable scratch workspace through this path
     /// (per-token `zeros`/`to_vec`/view rebuilds) and precompute the
     /// grouped-O column views once at build instead of per decode.
+    /// Acceptance: per-token allocation benchmark before/after; expires
+    /// before the V4 perf pass (revisit or remove then).
     pub fn forward_decode(
         &self,
         hidden_in: &Tensor,
@@ -623,6 +625,14 @@ impl MlaV4Layer {
         self.output_b
             .forward(&o_low_t, out, backend)
             .map_err(ModelError::Backend)?;
+        // The grouped-O output is final: a non-finite here (overflowed
+        // projection, NaN weights) must fail loudly, never return silent
+        // garbage as logits input.
+        if out.as_f32()?.iter().any(|v| !v.is_finite()) {
+            return Err(ModelError::ConfigError(
+                "MlaV4Layer grouped-O output non-finite".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1318,7 +1328,7 @@ impl Dsv4Indexer {
     /// Build from loaded weights, validating geometry. `dim` is the model
     /// hidden size (4096).
     // Rationale for the allow: single call-site constructor bundle; cap:
-    // no 12th param without folding into a params struct.
+    // no 9th param without folding into a params struct.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         n_heads: usize,

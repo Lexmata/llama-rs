@@ -25,9 +25,9 @@
 //! same prefix (same ape indices, same window pooling, same overlap-head
 //! seeding; proven by `sequential_steps_match_prefill_then_steps` in
 //! `mla_v4.rs`, including the zero-head first pool that prefill group 0
-//! shares). Acceptance for closing:
-//! max early-token diff vs a prefill-seeded reference over the first two
-//! windows stays within tolerance.
+//! shares). Acceptance met: `sequential_steps_match_prefill_then_steps`
+//! passes — max early-token diff vs a prefill-seeded reference over the
+//! first two windows stays within tolerance.
 //!
 //! CPU and per-op CUDA: the layer math runs through the `Backend` trait
 //! (quantized linears included — Q8 via `vec_mat_q8_0`, MXFP4 experts via
@@ -604,6 +604,25 @@ pub fn build_deepseek_v4_model(
     })
 }
 
+/// Load a per-layer RMSNorm (`blk.{i}.{name}`).
+fn load_v4_norm(
+    source: &dyn crate::model::ModelSource,
+    p: &str,
+    eps: f32,
+    name: &str,
+) -> ModelResult<RMSNorm> {
+    RMSNorm::new(source.load_tensor(&format!("{p}.{name}"))?, eps)
+}
+
+/// Load a per-layer bias-free Linear (`blk.{i}.{name}`).
+fn load_v4_linear(
+    source: &dyn crate::model::ModelSource,
+    p: &str,
+    name: &str,
+) -> ModelResult<Linear> {
+    Linear::new(source.load_tensor(&format!("{p}.{name}"))?, None)
+}
+
 /// Build one V4 layer: norms, MLA (+ compressor/indexer per schedule),
 /// MoE (hash- or score-routed per tensor presence), HC mixers.
 // `too_many_arguments` allowed: single call site taking one loaded-weight
@@ -623,17 +642,54 @@ fn build_v4_layer(
 ) -> ModelResult<DeepSeekV4Layer> {
     let eps = config.norm_eps;
     let hidden = config.hidden_size;
-    let num_heads = config.num_heads;
     let p = format!("blk.{layer_idx}");
-    let norm = |name: &str| -> ModelResult<RMSNorm> {
-        RMSNorm::new(source.load_tensor(&format!("{p}.{name}"))?, eps)
-    };
-    let linear = |name: &str| -> ModelResult<Linear> {
-        Linear::new(source.load_tensor(&format!("{p}.{name}"))?, None)
-    };
 
-    let attn_norm = norm("attn_norm.weight")?;
-    let ffn_norm = norm("ffn_norm.weight")?;
+    let attn_norm = load_v4_norm(source, &p, eps, "attn_norm.weight")?;
+    let ffn_norm = load_v4_norm(source, &p, eps, "ffn_norm.weight")?;
+    let mla = build_v4_mla(
+        source,
+        &p,
+        config,
+        v4,
+        head_dim,
+        dense_rope,
+        compress_rope,
+        compress_table,
+        layer_idx,
+    )?;
+    let ffn = build_v4_moe(source, &p, config, layer_idx)?;
+    let (hc_attn, hc_ffn) = build_v4_hc(source, &p, mhc_cfg, hidden)?;
+
+    Ok(DeepSeekV4Layer {
+        attn_norm,
+        mla,
+        ffn_norm,
+        ffn,
+        hc_attn,
+        hc_ffn,
+    })
+}
+
+/// Build one V4 MLA block: Q/KV/O projections plus the compressor and
+/// indexer the layer's schedule entry requires (dense layers get
+/// neither).
+// `too_many_arguments` allowed: single call site, one loaded-weight
+// bundle; no 10th param without a struct fold.
+#[allow(clippy::too_many_arguments)]
+fn build_v4_mla(
+    source: &dyn crate::model::ModelSource,
+    p: &str,
+    config: &ModelConfig,
+    v4: &crate::model::V4AttnConfig,
+    head_dim: usize,
+    dense_rope: MlaV4RopeParams,
+    compress_rope: MlaV4RopeParams,
+    compress_table: &dyn Fn(usize) -> ModelResult<Vec<f32>>,
+    layer_idx: usize,
+) -> ModelResult<MlaV4Layer> {
+    let eps = config.norm_eps;
+    let hidden = config.hidden_size;
+    let num_heads = config.num_heads;
 
     let ratio = v4.compress_ratios[layer_idx] as usize;
     let q_lora_rank = config.mla.q_lora_rank.ok_or_else(|| {
@@ -675,10 +731,10 @@ fn build_v4_layer(
             head_dim,
             config.mla.qk_rope_head_dim,
             hidden,
-            linear("attn_compressor_kv.weight")?,
-            linear("attn_compressor_gate.weight")?,
+            load_v4_linear(source, p, "attn_compressor_kv.weight")?,
+            load_v4_linear(source, p, "attn_compressor_gate.weight")?,
             source.load_tensor(&format!("{p}.attn_compressor_ape.weight"))?,
-            norm("attn_compressor_norm.weight")?,
+            load_v4_norm(source, p, eps, "attn_compressor_norm.weight")?,
             table,
         )?)
     } else {
@@ -691,10 +747,10 @@ fn build_v4_layer(
             v4.index_head_dim,
             config.mla.qk_rope_head_dim,
             hidden,
-            linear("indexer_compressor_kv.weight")?,
-            linear("indexer_compressor_gate.weight")?,
+            load_v4_linear(source, p, "indexer_compressor_kv.weight")?,
+            load_v4_linear(source, p, "indexer_compressor_gate.weight")?,
             source.load_tensor(&format!("{p}.indexer_compressor_ape.weight"))?,
-            norm("indexer_compressor_norm.weight")?,
+            load_v4_norm(source, p, eps, "indexer_compressor_norm.weight")?,
             table.clone(),
         )?;
         Some(Dsv4Indexer::new(
@@ -702,8 +758,8 @@ fn build_v4_layer(
             q_lora_rank,
             v4.index_top_k,
             hidden,
-            linear("indexer.attn_q_b.weight")?,
-            linear("indexer.proj.weight")?,
+            load_v4_linear(source, p, "indexer.attn_q_b.weight")?,
+            load_v4_linear(source, p, "indexer.proj.weight")?,
             icomp,
             table,
         )?)
@@ -712,20 +768,30 @@ fn build_v4_layer(
     };
     let mla = MlaV4Layer::new(
         mla_cfg,
-        linear("attn_q_a.weight")?,
-        norm("attn_q_a_norm.weight")?,
-        linear("attn_q_b.weight")?,
-        linear("attn_kv.weight")?,
-        norm("attn_kv_a_norm.weight")?,
+        load_v4_linear(source, p, "attn_q_a.weight")?,
+        load_v4_norm(source, p, eps, "attn_q_a_norm.weight")?,
+        load_v4_linear(source, p, "attn_q_b.weight")?,
+        load_v4_linear(source, p, "attn_kv.weight")?,
+        load_v4_norm(source, p, eps, "attn_kv_a_norm.weight")?,
         source.load_tensor(&format!("{p}.attn_output_a.weight"))?,
-        linear("attn_output_b.weight")?,
+        load_v4_linear(source, p, "attn_output_b.weight")?,
         sinks,
         compressor,
         indexer,
     )?;
+    Ok(mla)
+}
 
-    // MoE: every V4 layer routes (hash table on the first layers, bias
-    // elsewhere). `DeepSeekMoeLayer::new` refuses a layer with neither.
+/// Build one V4 MoE block: router plus routed experts (hash table on the
+/// first layers, bias elsewhere — `DeepSeekMoeLayer::new` refuses a layer
+/// with neither) and the always-on shared expert.
+fn build_v4_moe(
+    source: &dyn crate::model::ModelSource,
+    p: &str,
+    config: &ModelConfig,
+    layer_idx: usize,
+) -> ModelResult<DeepSeekMoeLayer> {
+    let hidden = config.hidden_size;
     let n_exp = config.num_experts;
     let router = tensor_to_f32(source.load_tensor(&format!("{p}.ffn_gate_inp.weight"))?)?
         .reshape(vec![n_exp, hidden])?;
@@ -745,7 +811,7 @@ fn build_v4_layer(
             source,
             store,
             layer_idx,
-            &p,
+            p,
             n_exp,
             crate::model::streaming::ExpertKnobs {
                 use_gelu: false,
@@ -810,9 +876,17 @@ fn build_v4_layer(
         routed,
         shared,
     )?;
+    Ok(ffn)
+}
 
-    // Hyper-connection mixers ride GGUF `[in, out]`; the block takes
-    // PyTorch rows over the same bytes.
+/// Build one V4 layer's hyper-connection mixer pair. Both blocks ride
+/// GGUF `[in, out]`; the block takes PyTorch rows over the same bytes.
+fn build_v4_hc(
+    source: &dyn crate::model::ModelSource,
+    p: &str,
+    mhc_cfg: crate::model::MhcConfig,
+    hidden: usize,
+) -> ModelResult<(MhcBlock, MhcBlock)> {
     let hc_total = mhc_cfg
         .mult
         .checked_mul(mhc_cfg.mult)
@@ -846,15 +920,7 @@ fn build_v4_layer(
         mhc_cfg,
         hidden,
     )?;
-
-    Ok(DeepSeekV4Layer {
-        attn_norm,
-        mla,
-        ffn_norm,
-        ffn,
-        hc_attn,
-        hc_ffn,
-    })
+    Ok((hc_attn, hc_ffn))
 }
 
 #[cfg(test)]
@@ -879,13 +945,20 @@ mod tests {
     /// q_lora 4, head_dim 4, 1 group, 4 experts top-2, vocab 32, hc_mult 2.
     /// All F32; every tensor the builder loads is present.
     fn tiny_v4_gguf(path: &std::path::Path) {
-        tiny_v4_gguf_inner(path, false);
+        tiny_v4_gguf_inner(path, false, false);
+    }
+
+    /// `bad_moe`: write `blk.0.ffn_gate_exps` encoding 5 experts against a
+    /// config claiming 4, so the fused-count check rejects the file naming
+    /// the expert count mismatch (the router reshape still passes).
+    fn tiny_v4_gguf_bad_moe(path: &std::path::Path) {
+        tiny_v4_gguf_inner(path, false, true);
     }
 
     /// `swap_hc_attn`: write `blk.0.hc_attn_fn` in already-torch-order dims
     /// (`[rows, cols]` instead of GGUF `[cols, rows]`) so `restamp_f32`
     /// rejects the file naming that tensor.
-    fn tiny_v4_gguf_inner(path: &std::path::Path, swap_hc_attn: bool) {
+    fn tiny_v4_gguf_inner(path: &std::path::Path, swap_hc_attn: bool, bad_moe: bool) {
         let mut b = GgufBuilder::new()
             .version(3)
             .architecture("deepseek4")
@@ -985,6 +1058,17 @@ mod tests {
                 if name == "blk.0.hc_attn_fn.weight" {
                     assert_eq!(*dims, vec![16, 8]);
                     *dims = vec![8, 16];
+                }
+            }
+        }
+        if bad_moe {
+            // 5 encoded experts vs 4 configured: the fused-count check
+            // fires (element count changes, so values are regenerated).
+            for (name, dims, values) in owned.iter_mut() {
+                if name == "blk.0.ffn_gate_exps.weight" {
+                    assert_eq!(*dims, vec![8, 8, 4]);
+                    *dims = vec![8, 8, 5];
+                    *values = varied(8 * 8 * 5);
                 }
             }
         }
@@ -1200,13 +1284,29 @@ mod tests {
         }
     }
 
+    /// Fused expert tensors encoding 5 experts against a config claiming
+    /// 4 is rejected naming the expert count mismatch.
+    #[test]
+    fn builder_rejects_moe_count_mismatch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v4badmoe.gguf");
+        tiny_v4_gguf_bad_moe(&path);
+        let loader = ModelLoader::load(&path).unwrap();
+        let err = build_deepseek_v4_model(&loader).unwrap_err();
+        assert!(matches!(err, ModelError::ConfigError(_)), "got: {err}");
+        assert!(
+            err.to_string().contains("expert count mismatch"),
+            "got: {err}"
+        );
+    }
+
     /// `blk.0.hc_attn_fn` written in already-torch-order dims is rejected
     /// naming that tensor (not silently restamped).
     #[test]
     fn builder_rejects_torch_order_hc_tensor() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("v4badhc.gguf");
-        tiny_v4_gguf_inner(&path, true);
+        tiny_v4_gguf_inner(&path, true, false);
         let loader = ModelLoader::load(&path).unwrap();
         let err = build_deepseek_v4_model(&loader).unwrap_err();
         let msg = err.to_string();

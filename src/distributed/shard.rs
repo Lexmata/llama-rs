@@ -48,6 +48,8 @@ fn reject_unimplemented_forward_path(arch: crate::model::Architecture) -> Result
 /// V4 has a local forward path but no sharded one: a shard holding V4
 /// layers would fail deep in the V2/V3 builder, so refuse by name.
 /// Pure (no loader needed) so the refusal itself is unit-testable.
+/// Loan term: remove once a sharded V4 forward exists that partitions
+/// the hybrid attention and hash-MoE state across stages.
 fn reject_v4_distributed(arch: crate::model::Architecture) -> Result<(), Status> {
     if arch == crate::model::Architecture::DeepSeekV4 {
         return Err(Status::invalid_argument(

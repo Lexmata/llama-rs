@@ -871,6 +871,8 @@ impl Engine {
             // V4 runs locally but has no pipeline-parallel sharding yet;
             // the shards refuse it too, but the coordinator holds the file
             // here and can say plainly what is wrong.
+            // Loan term: lift (here and in the shard's own refusal) once
+            // a sharded V4 forward exists; until then both refusals stay.
             if let Some(arch_str) = gguf.data.get_string("general.architecture")
                 && Architecture::from_gguf_str(arch_str) == Architecture::DeepSeekV4
             {
@@ -942,6 +944,8 @@ impl Engine {
             // (uploaded Q8/MXFP4 matmuls on GPU, everything else host-side)
             // with a CPU fallback that never fails the load. Anything
             // else runs the plain CPU backend.
+            // Loan term: this warn-and-pin stays until a fused V4 GPU
+            // engine lands, at which point --gpu selects it instead.
             if config.use_gpu {
                 match Self::select_v4_cuda_backend(&v4_model) {
                     Some(cuda) => {
@@ -1150,6 +1154,8 @@ impl Engine {
                 // GGUF-only for now (the SafeTensors side carries no V4
                 // fields); the builder says exactly what is missing.
                 // Same per-op CUDA selection as the GGUF path below.
+                // Loan term: lift once the SafeTensors loader carries the
+                // V4 fields; until then the builder error is the contract.
                 let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
                 if config.use_gpu {
                     match Self::select_v4_cuda_backend(&v4_model) {
