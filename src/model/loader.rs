@@ -115,6 +115,209 @@ pub(crate) fn detect_v41(data: &GgufData, arch: &str) -> bool {
     ratios.iter().any(|&r| r == 1 || r == 2)
 }
 
+/// Read DeepSeek-V4.1 CSA2 attention parameters.
+///
+/// Returns `None` for every other family (or, more precisely, for every
+/// architecture that is not `DeepSeekV41`). When present: the schedule
+/// must cover every layer (`len >= num_layers`, mirroring upstream) with
+/// entries in `{0, 1, 2}` (`0` = dense, `1` = Reuse-group, `2` =
+/// compressing layer). A missing schedule on a V41 arch is
+/// `MissingMetadata` — the per-layer mode is unknowable without it, the
+/// same rationale as V4; a present-but-wrong-typed value is
+/// `InvalidMetadata`.
+pub(crate) fn parse_v41_attn(
+    data: &GgufData,
+    arch: &str,
+    architecture: &Architecture,
+    num_layers: usize,
+) -> ModelResult<Option<crate::model::V41AttnConfig>> {
+    if !matches!(architecture, Architecture::DeepSeekV41) {
+        return Ok(None);
+    }
+    let ratios_key = format!("{arch}.attention.compress_ratios");
+    let Some(ratios) = data.get_u32_array(&ratios_key) else {
+        // Same present-vs-absent split as `parse_v4_attn`: a missing
+        // schedule cannot be run, a corrupt one must not be defaulted.
+        return if data.metadata.contains_key(&ratios_key) {
+            Err(ModelError::InvalidMetadata {
+                key: ratios_key,
+                message: "compress_ratios must be a Uint32 scalar or array of per-layer \
+                          schedule entries"
+                    .into(),
+            })
+        } else {
+            Err(ModelError::MissingMetadata(ratios_key))
+        };
+    };
+    // Strict element check, local to this parser: the shared
+    // `get_u32_array` coerces Uint64/Int32 entries via `as u32`
+    // (wrapping on overflow), which would silently corrupt the
+    // schedule. Re-read the raw array and reject out-of-range
+    // entries. Int32 is accepted iff non-negative and Uint64 iff it
+    // fits: the real checkpoint stores this array as Int32.
+    if let Some(MetadataValue::Array(arr)) = data.metadata.get(&ratios_key)
+        && let Some((i, v)) = arr.values.iter().enumerate().find(|(_, v)| match v {
+            MetadataValue::Uint32(_) => false,
+            MetadataValue::Int32(x) => *x < 0,
+            MetadataValue::Uint64(x) => *x > u32::MAX as u64,
+            _ => true,
+        })
+    {
+        return Err(ModelError::InvalidMetadata {
+            key: ratios_key.clone(),
+            message: format!("compress_ratios[{i}] = {v:?} is not a Uint32 entry"),
+        });
+    }
+    if ratios.len() < num_layers {
+        return Err(ModelError::InvalidMetadata {
+            key: ratios_key,
+            message: format!(
+                "compress_ratios len {} < num_layers {num_layers}",
+                ratios.len()
+            ),
+        });
+    }
+    for (i, &r) in ratios.iter().enumerate().take(num_layers) {
+        if r != 0 && r != 1 && r != 2 {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key.clone(),
+                message: format!("compress_ratios[{i}] = {r} (expected 0, 1, or 2)"),
+            });
+        }
+    }
+    // Cross-layer sharing / engram / DSpark id lists: scalar-or-array via
+    // the loader's existing u32-array getter; absent is Missing, present-
+    // but-wrong-typed is Invalid.
+    let req_arr = |suffix: &str| -> ModelResult<Vec<u32>> {
+        let key = format!("{arch}.{suffix}");
+        match data.get_u32_array(&key) {
+            Some(v) => Ok(v),
+            None if data.metadata.contains_key(&key) => Err(ModelError::InvalidMetadata {
+                key,
+                message: "expected a Uint32 scalar or array of layer ids".into(),
+            }),
+            None => Err(ModelError::MissingMetadata(key)),
+        }
+    };
+    let req = |suffix: &str| -> ModelResult<u32> {
+        let key = format!("{arch}.{suffix}");
+        match data.get_u32(&key) {
+            Some(v) => Ok(v),
+            None if data.metadata.contains_key(&key) => Err(ModelError::InvalidMetadata {
+                key,
+                message: "expected a Uint32 value".into(),
+            }),
+            None => Err(ModelError::MissingMetadata(key)),
+        }
+    };
+    let req_f32 = |suffix: &str| -> ModelResult<f32> {
+        let key = format!("{arch}.{suffix}");
+        match data.get_f32_lossy(&key) {
+            Some(v) => Ok(v),
+            None if data.metadata.contains_key(&key) => Err(ModelError::InvalidMetadata {
+                key,
+                message: "expected a Float32 (or numeric string) value".into(),
+            }),
+            None => Err(ModelError::MissingMetadata(key)),
+        }
+    };
+    let kv_source = req_arr("attention.kv_source_layer_ids")?;
+    let index_source = req_arr("attention.index_source_layer_ids")?;
+    let candidate_source = req("attention.candidate_source_layer_id")?;
+    let candidate_topk_blocks = req("attention.candidate_topk_blocks")? as usize;
+    let candidate_block_size = req("attention.candidate_block_size")? as usize;
+    let engram_layer_ids = req_arr("attention.engram_layer_ids")?;
+    let dspark_target_layers = req_arr("attention.dspark_target_layer_ids")?;
+    // Bound the indexer geometry the same way the V4/DSA indexer is
+    // bounded: these size per-layer `[max_seq, dim]` selection buffers
+    // (see the module-level MAX_INDEX_* ceilings shared with GlmMoeDsa).
+    let index_n_heads = req("attention.indexer.head_count")? as usize;
+    let index_head_dim = req("attention.indexer.key_length")? as usize;
+    let index_top_k = req("attention.indexer.top_k")? as usize;
+    if index_head_dim > MAX_INDEX_HEAD_DIM || index_head_dim == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.indexer.key_length"),
+            message: format!("index_head_dim {index_head_dim} outside (0, {MAX_INDEX_HEAD_DIM}]"),
+        });
+    }
+    if index_n_heads > MAX_INDEX_N_HEADS || index_n_heads == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.indexer.head_count"),
+            message: format!("index_n_heads {index_n_heads} outside (0, {MAX_INDEX_N_HEADS}]"),
+        });
+    }
+    if index_top_k > MAX_INDEX_TOP_K || index_top_k == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.indexer.top_k"),
+            message: format!("index_top_k {index_top_k} outside (0, {MAX_INDEX_TOP_K}]"),
+        });
+    }
+    let compress_rope_base = req_f32("attention.compress_rope_freq_base")?;
+    if !compress_rope_base.is_finite() || compress_rope_base <= 0.0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.compress_rope_freq_base"),
+            message: format!("compress_rope_freq_base {compress_rope_base} must be finite and > 0"),
+        });
+    }
+    // Grouped-O geometry: required on every V41 checkpoint (dense layers
+    // need it too), parsed last so schedule/indexer errors — which the
+    // existing tests pin — keep firing first.
+    let o_groups = req("attention.output_group_count")? as usize;
+    let o_lora_rank = req("attention.output_lora_rank")? as usize;
+    if o_groups == 0 || o_lora_rank == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.output_group_count"),
+            message: format!(
+                "o_groups {o_groups} and o_lora_rank {o_lora_rank} must both be nonzero"
+            ),
+        });
+    }
+    // Anti-absurdity ceilings (real checkpoint: 8 / 1024): these size
+    // the per-layer grouped-O projections, so unbounded metadata would
+    // let a crafted file request an arbitrarily large allocation.
+    const MAX_O_GROUPS: usize = 128;
+    const MAX_O_LORA_RANK: usize = 8192;
+    if o_groups > MAX_O_GROUPS {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.output_group_count"),
+            message: format!("o_groups {o_groups} exceeds supported maximum {MAX_O_GROUPS}"),
+        });
+    }
+    if o_lora_rank > MAX_O_LORA_RANK {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.output_lora_rank"),
+            message: format!(
+                "o_lora_rank {o_lora_rank} exceeds supported maximum {MAX_O_LORA_RANK}"
+            ),
+        });
+    }
+    if ratios.len() > num_layers {
+        // Overlong schedules are accepted with a warning, mirroring V4:
+        // the real checkpoint may carry spare trailing entries past its
+        // layer count.
+        tracing::warn!(
+            "compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored",
+            ratios.len()
+        );
+    }
+    Ok(Some(crate::model::V41AttnConfig {
+        compress_ratios: ratios.into_iter().take(num_layers).collect(),
+        kv_source,
+        index_source,
+        candidate_source,
+        candidate_topk_blocks,
+        candidate_block_size,
+        index_n_heads,
+        index_head_dim,
+        index_top_k,
+        compress_rope_base,
+        o_groups,
+        o_lora_rank,
+        engram_layer_ids,
+        dspark_target_layers,
+    }))
+}
+
 /// Model loader for GGUF files
 pub struct ModelLoader {
     /// Loaded GGUF file
@@ -1151,6 +1354,7 @@ impl ModelLoader {
             dsa: None,
             kda: None,
             v4_attn: Self::parse_v4_attn(&gguf.data, arch, architecture, num_layers)?,
+            v41_attn: parse_v41_attn(&gguf.data, arch, architecture, num_layers)?,
             // DeepSeek V4 clamped SwiGLU (`{arch}.swiglu_clamp_exp` for
             // routed experts, `{arch}.swiglu_clamp_shexp` for the shared
             // expert; pinned from the real V4-Flash-0731 GGUF, 43 entries
@@ -4510,6 +4714,15 @@ mod tests {
                 .map(|&r| MetadataValue::Uint32(r))
                 .collect(),
         });
+        // V4.1 sharing/candidate/indexer/rope/grouped-O/engram/dspark keys.
+        // Present on both fixtures (the V4 schedule never reads them, and
+        // `detect_v41` only looks at the ratios), so the truncation helper
+        // below rebuilds "same builder, same keys otherwise" for free.
+        let u32s = |vals: &[u32]| {
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+            })
+        };
         let b = GgufBuilder::new()
             .version(3)
             .architecture("deepseek4")
@@ -4518,6 +4731,46 @@ mod tests {
             .metadata("deepseek4.block_count", MetadataValue::Uint32(block_count))
             .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
             .metadata("deepseek4.attention.compress_ratios", ratios)
+            .metadata("deepseek4.attention.kv_source_layer_ids", u32s(&[2]))
+            .metadata("deepseek4.attention.index_source_layer_ids", u32s(&[4]))
+            .metadata(
+                "deepseek4.attention.candidate_source_layer_id",
+                MetadataValue::Uint32(3),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_topk_blocks",
+                MetadataValue::Uint32(2048),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_block_size",
+                MetadataValue::Uint32(64),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.head_count",
+                MetadataValue::Uint32(32),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.top_k",
+                MetadataValue::Uint32(512),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata(
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(8),
+            )
+            .metadata(
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(1024),
+            )
+            .metadata("deepseek4.attention.engram_layer_ids", u32s(&[1]))
+            .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[4, 5]))
             .tensor(TensorToWrite::new(
                 "token_embd.weight",
                 vec![64, 64],
@@ -4549,6 +4802,35 @@ mod tests {
         let (_v4_dir, v4) = tiny_v4_gguf(); // ratios subset of {0,4,128}
         assert!(!detect_v41(&v4.data, "deepseek4"));
         assert!(!detect_v41(&v41.data, "llama"));
+    }
+
+    /// Test-only helper: rebuilds the V41 fixture with `compress_ratios`
+    /// cut to `n` entries (same builder, same keys otherwise).
+    fn tiny_v41_gguf_truncated(n: usize) -> (tempfile::TempDir, GgufFile) {
+        let full = [0, 0, 2, 2, 1, 1];
+        write_tiny_deepseek4_gguf("deepseek41-short.gguf", 6, full[..n].to_vec())
+    }
+
+    #[test]
+    fn parse_v41_attn_accepts_012_schedule_and_sharing_ids() {
+        let (_dir, g) = tiny_v41_gguf(); // extended fixture carries kv_source/index_source/candidate/engram/dspark keys
+        let cfg = parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+        assert_eq!(cfg.kv_source, vec![2]);
+        assert_eq!(cfg.candidate_topk_blocks, 2048);
+    }
+
+    #[test]
+    fn parse_v41_attn_rejects_v4_ratios_and_short_schedules() {
+        let (_dir, g) = tiny_v4_gguf();
+        assert!(parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 2).is_err());
+        let (_sdir, short) = tiny_v41_gguf_truncated(3); // schedule shorter than num_layers
+        assert!(matches!(
+            parse_v41_attn(&short.data, "deepseek4", &Architecture::DeepSeekV41, 6),
+            Err(ModelError::MissingMetadata(_)) | Err(ModelError::InvalidMetadata { .. })
+        ));
     }
 
     /// A compress schedule shorter than the layer count fails load.

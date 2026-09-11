@@ -1045,6 +1045,7 @@ impl HfConfig {
             kda: None,
             mhc: None,
             v4_attn: None,
+            v41_attn: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
             num_nextn_predict_layers: 0,
         };
