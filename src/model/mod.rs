@@ -12,6 +12,7 @@ mod architecture;
 pub mod bert;
 pub mod cache;
 mod config;
+pub mod csa2;
 pub mod deepseek;
 pub mod deepseek_moe;
 pub mod deepseek_v4;
@@ -51,6 +52,11 @@ pub use config::{
     ExpertFamily, IndexerType, KdaConfig, MhcConfig, MlaConfig, ModelConfig, RopeConfig,
     RopeScalingType, RopeType, ScoringFunc, SwigluClampConfig, TokenMixer, TopkMethod,
     V4AttnConfig, V41AttnConfig,
+};
+pub use csa2::{
+    Csa2Compressor, Csa2CompressorState, Csa2Indexer, Csa2IndexerConfig, Csa2WindowCache,
+    SharedAttentionRuntime, csa2_attend, csa2_grouped_o, csa2_rope_in_place,
+    select_candidate_blocks,
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use deepseek::{DSA_SELECTION_REUSE_COUNT, MTP_INDEXER_INVOCATION_COUNT};
