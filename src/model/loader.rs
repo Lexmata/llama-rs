@@ -109,8 +109,40 @@ const MAX_INDEX_TOP_K: usize = 65536;
 /// means V4.1 (ratios 1 = Reuse-group, 2 = compressing layer).
 pub(crate) fn detect_v41(data: &GgufData, arch: &str) -> bool {
     let ratios_key = format!("{arch}.attention.compress_ratios");
-    let Some(ratios) = data.get_u32_array(&ratios_key) else {
-        return false;
+    let raw = match data.metadata.get(&ratios_key) {
+        Some(v) => v,
+        None => return false,
+    };
+    // Strict element check mirroring `parse_v41_attn` (the shared
+    // `get_u32_array` coerces Uint64/Int32 via `as u32`, so a crafted
+    // wrapping value could promote-then-reject): accept only Uint32 /
+    // non-negative Int32 / fitting Uint64, return false on any malformed
+    // element (the parser rejects loudly later).
+    let ratios: Vec<u32> = match raw {
+        MetadataValue::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.values.len());
+            for v in &arr.values {
+                match v {
+                    MetadataValue::Uint32(x) => out.push(*x),
+                    MetadataValue::Int32(x) => {
+                        if *x < 0 {
+                            return false;
+                        }
+                        out.push(*x as u32);
+                    }
+                    MetadataValue::Uint64(x) => {
+                        if *x > u32::MAX as u64 {
+                            return false;
+                        }
+                        out.push(*x as u32);
+                    }
+                    _ => return false,
+                }
+            }
+            out
+        }
+        MetadataValue::Uint32(x) => vec![*x],
+        _ => return false,
     };
     ratios.iter().any(|&r| r == 1 || r == 2)
 }

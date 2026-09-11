@@ -1737,6 +1737,7 @@ mod unimplemented_forward_path_tests {
     #[test]
     fn v41_distributed_is_refused() {
         let status = reject_v41_distributed(Architecture::DeepSeekV41).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("Plan 3"));
         assert!(reject_v41_distributed(Architecture::DeepSeekV4).is_ok());
     }

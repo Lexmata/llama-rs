@@ -906,6 +906,7 @@ impl Engine {
                 // V4.1 reuses the `deepseek4` arch string: promote via the
                 // same schedule discriminator the loader uses, so the
                 // refusal names the right model.
+                // NB: both this site and the loader pass raw `arch_str` — `general.architecture` is lowercase by convention.
                 if crate::model::detect_v41(&gguf.data, arch_str) {
                     return Err(EngineError::Model(
                         crate::model::ModelError::UnsupportedArchitecture(
