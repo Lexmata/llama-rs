@@ -322,6 +322,66 @@ fn sc_u32(arch: &str, suffix: &str, value: Option<usize>) -> ModelResult<Option<
         .transpose()
 }
 
+/// V41 expert-FFN length fallback.
+///
+/// The staged V41 GGUF carries `{arch}.feed_forward_length` (= 2304,
+/// SHA-verified in shard-1 metadata) and no
+/// `{arch}.expert_feed_forward_length`, so the shared MoE read below yields
+/// 0 and `build_deepseek_v41_model` refuses the load before any token.
+/// Controller ruling (binding): V41 is always MoE with no dense FFN, so
+/// resolve `expert_intermediate_size` as GGUF `feed_forward_length` →
+/// GGUF `expert_feed_forward_length` → sidecar `moe_intermediate_size` →
+/// loud error, never a silent 0.
+///
+/// The GGUF `expert_feed_forward_length` value wins when nonzero (it was
+/// already read by the shared line); this fallback only fires on 0, so
+/// files that load today resolve byte-identically.
+///
+/// Present-but-unparseable GGUF keys are `InvalidMetadata` (the same
+/// present-vs-absent rule as `req_u32`): falling back past corruption
+/// would mask a damaged file. Absent-everywhere is `MissingMetadata`
+/// naming all three keys.
+fn resolve_v41_expert_ffn(
+    data: &GgufData,
+    arch: &str,
+    expert_ffn: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<usize> {
+    if expert_ffn != 0 {
+        return Ok(expert_ffn);
+    }
+    let ffn_key = format!("{arch}.feed_forward_length");
+    if let Some(v) = data.get_u32(&ffn_key) {
+        if v != 0 {
+            tracing::warn!(
+                "{arch}.expert_feed_forward_length absent; using {ffn_key} ({v}) as the V41 expert FFN length"
+            );
+            return Ok(v as usize);
+        }
+        // Present-but-zero: not a usable width; fall through to the
+        // sidecar (absent-everywhere still errors loudly below).
+    } else if data.metadata.contains_key(&ffn_key) {
+        return Err(ModelError::InvalidMetadata {
+            key: ffn_key,
+            message: "expected a Uint32 value".into(),
+        });
+    }
+    if let Some(m) = sidecar.and_then(|s| s.hf.moe_intermediate_size)
+        && m != 0
+    {
+        tracing::warn!(
+            "{arch}.expert_feed_forward_length and {ffn_key} absent; using sidecar {} moe_intermediate_size ({m}) as the V41 expert FFN length",
+            sidecar
+                .map(|s| s.path.display().to_string())
+                .unwrap_or_default(),
+        );
+        return Ok(m);
+    }
+    Err(ModelError::MissingMetadata(format!(
+        "{arch}.expert_feed_forward_length (V41 expert FFN length: {ffn_key} absent and sidecar moe_intermediate_size absent)"
+    )))
+}
+
 /// Required layer-id-list reader for V41 metadata (H2b): strict element
 /// re-check (no wrapping coercions), plus a length bound (`len <=
 /// num_layers` — a 100M-entry array must not be materialized) and a
@@ -1620,6 +1680,18 @@ impl ModelLoader {
             get_u32(&format!("{}.expert_used_count", arch)).unwrap_or(0) as usize;
         let expert_intermediate_size =
             get_u32(&format!("{}.expert_feed_forward_length", arch)).unwrap_or(0) as usize;
+        // V41 only: the staged GGUFs carry the expert width under the
+        // dense `{arch}.feed_forward_length` key (no `expert_*` variant),
+        // so the shared read above yields 0 and the builder would refuse
+        // the load. Resolve the controller-ruled chain here — this is the
+        // only V41 load path with both the raw GGUF keys and the sidecar
+        // in scope (`build_deepseek_v41_model` sees only the parsed
+        // config). Every other architecture keeps the shared value.
+        let expert_intermediate_size = if matches!(architecture, Architecture::DeepSeekV41) {
+            resolve_v41_expert_ffn(&gguf.data, arch, expert_intermediate_size, sidecar)?
+        } else {
+            expert_intermediate_size
+        };
 
         // Attention head dimensions (may differ from hidden_size / num_heads)
         let key_length =
@@ -5524,6 +5596,11 @@ mod tests {
             .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
             .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
             .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            // The staged V41 file carries the expert width here (no
+            // `expert_*` variant); the bare fixture mirrors it so these
+            // tests exercise their attn-fallback paths instead of the
+            // expert-FFN fallback (pinned separately below).
+            .metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(2304))
             .metadata(
                 "deepseek4.attention.compress_ratios",
                 MetadataValue::Array(crate::gguf::MetadataArray {
@@ -5658,6 +5735,163 @@ mod tests {
             .expect("V41 config must parse");
         assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
         assert_eq!(attn.kv_source, vec![2]);
+    }
+
+    /// V41 expert-FFN fallback fixtures: minimal `deepseek4` GGUF (the
+    /// schedule promotes to V41; attn geometry comes from the sidecar)
+    /// with caller-chosen FFN keys, so each arm of the controller-ruled
+    /// chain (`feed_forward_length` → `expert_feed_forward_length` →
+    /// sidecar `moe_intermediate_size` → loud error) is pinned in
+    /// isolation. `expert_count`/`expert_used_count` ride along so the
+    /// resulting config is builder-plausible.
+    fn write_v41_ffn_gguf(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        feed_forward_length: Option<u32>,
+        expert_feed_forward_length: Option<u32>,
+    ) -> std::path::PathBuf {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: [0, 0, 2, 2, 1, 1]
+                        .iter()
+                        .map(|&r| MetadataValue::Uint32(r))
+                        .collect(),
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2));
+        if let Some(v) = feed_forward_length {
+            b = b.metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(v));
+        }
+        if let Some(v) = expert_feed_forward_length {
+            b = b.metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(v),
+            );
+        }
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![64, 64],
+            GgmlType::F32,
+            vec![0u8; 64 * 64 * 4],
+        ));
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        path
+    }
+
+    /// Sibling `config.json` mirroring [`write_v41_sidecar`] (same
+    /// `text_config` flattening exercise) plus a caller-chosen
+    /// `moe_intermediate_size` (`None` omits the key).
+    fn write_v41_ffn_sidecar(
+        dir: &tempfile::TempDir,
+        moe_intermediate_size: Option<u32>,
+    ) -> std::path::PathBuf {
+        let moe_line = moe_intermediate_size
+            .map(|v| format!("\"moe_intermediate_size\": {v},"))
+            .unwrap_or_default();
+        let json = format!(
+            r#"{{
+            "model_type": "deepseek_v41",
+            "text_config": {{
+                {moe_line}
+                "compress_ratios": [0, 0, 2, 2, 1, 1],
+                "kv_source_layer_ids": [2],
+                "index_source_layer_ids": [4],
+                "candidate_source_layer_id": 3,
+                "candidate_topk_blocks": 2048,
+                "candidate_block_size": 64,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 512,
+                "compress_rope_theta": 160000.0,
+                "o_groups": 8,
+                "o_lora_rank": 1024,
+                "engram_layer_ids": [1],
+                "dspark_target_layer_ids": [4, 5]
+            }}
+        }}"#
+        );
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// (a) GGUF carries ONLY `feed_forward_length` (= 2304, the staged
+    /// file's SHA-verified value) while the sidecar carries a decoy
+    /// `moe_intermediate_size` → GGUF wins (chain arm 1 pinned).
+    #[test]
+    fn v41_expert_ffn_falls_back_to_feed_forward_length() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_ffn_gguf(&dir, "model.gguf", Some(2304), None);
+        write_v41_ffn_sidecar(&dir, Some(9999));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().expert_intermediate_size, 2304);
+    }
+
+    /// (b) GGUF carries ONLY `expert_feed_forward_length` → resolves via
+    /// the shared read (chain arm 2 pinned; the fallback must not fire).
+    #[test]
+    fn v41_expert_ffn_prefers_expert_key_when_present() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_ffn_gguf(&dir, "model.gguf", None, Some(16));
+        write_v41_ffn_sidecar(&dir, None);
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().expert_intermediate_size, 16);
+    }
+
+    /// (c) Neither GGUF key + sidecar `moe_intermediate_size` → resolves
+    /// via the sidecar (chain arm 3 pinned).
+    #[test]
+    fn v41_expert_ffn_falls_back_to_sidecar_moe_intermediate_size() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_ffn_gguf(&dir, "model.gguf", None, None);
+        write_v41_ffn_sidecar(&dir, Some(48));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().expert_intermediate_size, 48);
+    }
+
+    /// (d) Neither GGUF key nor sidecar value → loud `MissingMetadata`
+    /// naming every missing key (never a silent 0).
+    #[test]
+    fn v41_expert_ffn_absent_everywhere_is_loud() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_ffn_gguf(&dir, "model.gguf", None, None);
+        write_v41_ffn_sidecar(&dir, None);
+        match ModelLoader::load(&gguf_path).err() {
+            Some(ModelError::MissingMetadata(msg)) => {
+                assert!(
+                    msg.contains("expert_feed_forward_length"),
+                    "missing expert key name, got: {msg}"
+                );
+                assert!(
+                    msg.contains("feed_forward_length"),
+                    "missing fallback key name, got: {msg}"
+                );
+                assert!(
+                    msg.contains("moe_intermediate_size"),
+                    "missing sidecar key name, got: {msg}"
+                );
+            }
+            other => panic!("expected MissingMetadata, got: {other:?}"),
+        }
     }
 
     #[test]
