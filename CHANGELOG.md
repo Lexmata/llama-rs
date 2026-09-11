@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - DeepSeek-V4.1 promotion rule: any `deepseek4` file whose schedule contains 1/2 now loads as V4.1 and its forward errors until Plan 2.
 - DeepSeek-V4.1 is GGUF-only in Plan 1; the SafeTensors/`config.json` mapping lands with Plan 2+.
 - Plan 2 (forward) / Plan 3 (sharding) loan terms: the V41 distributed-refusal message and the `detect_v41` promotion shim stay until Plan 2 lands the forward path (refusal message removed then) and Plan 3 lands `ExpertService` sharding (promotion/shard gating revisited then).
+- DeepSeek-V4.1-Flash (`deepseek4.1` GGUF) CPU forward (Plan 2): `Block` + forward wired into engine dispatch, CSA2 attention (sliding-window dense, compressor/indexer top-k, grouped-O), bias-scored MoE routing with clamped SwiGLU through a local `ExpertExecutor`, sidecar `config.json` fallback for absent GGUF keys (vocab size, expert FFN length, RoPE dims), UINT32 `split.count`/`split.no` acceptance, BF16 weights routed through `vec_mat_q`, and streaming routed experts via the expert store. Validated against real V4.1 weights on spark1: tokens flow end-to-end (exit 0, 20 tokens, streaming) but output is degraded word salad — engram layers are stubbed (identity until Plan 4), experts are 2-bit, DSpark is off, and fidelity is TBD (Plans 4–5); distributed sharding stays refused until Plan 3.
 
 ### Changed
 
