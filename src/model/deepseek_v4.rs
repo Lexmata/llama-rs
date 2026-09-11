@@ -187,6 +187,20 @@ impl DeepSeekV4Model {
         &self.output_norm
     }
 
+    /// Token embedding table `[vocab, hidden]` F32 (for host lookup —
+    /// one row per token, no reason to burn 2GB of VRAM on it).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn token_embd_table(&self) -> ModelResult<&[f32]> {
+        self.token_embd.as_f32().map_err(ModelError::Tensor)
+    }
+
+    /// Final stream collapse (runs on the host via the tested
+    /// `MhcHead::forward`; 64KB per token is not worth a kernel).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn hc_head(&self) -> &MhcHead {
+        &self.hc_head
+    }
+
     /// Per-layer caches sized from the (possibly capped) context length:
     /// `max_seq_len / ratio + 1` compressed slots (dense layers: none).
     ///

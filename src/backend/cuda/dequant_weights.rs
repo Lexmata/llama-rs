@@ -217,7 +217,7 @@ fn is_quantized_kernel_eligible(tensor: &Tensor) -> bool {
 /// copied to the device via a different stream.
 ///
 /// Returns `(transposed_bytes, shape, dtype, numel)`.
-fn transpose_quantized_bytes(
+pub(crate) fn transpose_quantized_bytes(
     name: &str,
     tensor: &Tensor,
 ) -> BackendResult<(Vec<u8>, Vec<usize>, DType, usize)> {
@@ -448,14 +448,14 @@ pub fn upload_deepseek_layer_weights(
 /// (a `Streamed` bank returns `None`); resident MXFP4 experts upload
 /// quantized through the `vec_mat_qmxfp4` kernel.
 fn upload_deepseek_v4_block(
-    mut store: &mut GpuWeightStore,
+    store: &mut GpuWeightStore,
     layer: &crate::model::deepseek_v4::DeepSeekV4Layer,
 ) -> BackendResult<()> {
     let mut up = |t: &Tensor| -> BackendResult<()> {
         match t.name() {
             Some(name) => {
                 let name = name.to_string();
-                upload_weight(&mut store, &name, t)
+                upload_weight(store, &name, t)
             }
             None => Ok(()), // unnamed tensors stay CPU-side
         }

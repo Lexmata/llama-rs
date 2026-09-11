@@ -531,11 +531,13 @@ __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 
     int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= n) return;
 
-    // OCP E2M1 codebook in nibble order (matches KVALUES_FP4_DOUBLED,
-    // halved: the halved scale below un-doubles it).
+    // Doubled E2M1 codebook in nibble order, matching the host
+    // `KVALUES_FP4_DOUBLED` and ggml's `kvalues_fp4`: the halved scale
+    // below cancels the doubling, yielding the OCP value
+    // `E2M1(nibble) * 2^(e-127)` (same convention as `dequantize_mxfp4`).
     static const float E2M1[16] = {
-        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-        0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+        0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
     };
 
     int num_blocks = k / 32;
@@ -566,6 +568,188 @@ __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 
     }
 
     out[col] = sum;
+}
+
+// ============================================================================
+// DeepSeek-V4 fused decode kernels
+// ============================================================================
+//
+// The V4 attention core differs from absorbed MLA (no kv_b expansion:
+// values ARE the shared keys) and from DSA (no per-layer index reuse
+// across the stack here — the selection is computed fresh per layer),
+// so it gets its own small kernels. All of them mirror a CPU function
+// in `model/mla_v4.rs` exactly (named in each doc comment); the residue
+// the reference keeps on the host (top-k picks, Sinkhorn, hash lookups)
+// stays on the host in the engine too.
+
+// Trailing-dim interleaved RoPE with a precomputed inverse-frequency
+// table and an inverse (de-rotation) flag. Mirrors
+// `MlaV4Layer::rope_trailing`: pairs (2i, 2i+1) of the trailing
+// `rope_dim` of every `head_dim`-wide row; inverse conjugates sin.
+__global__ void v4_rope(float* data,           // [rows, head_dim] in-place
+                        const float* inv_freq, // [rope_dim / 2]
+                        int rows, int head_dim, int rope_dim,
+                        int pos, int inverse) {
+    int half = rope_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * half) return;
+    int row = idx / half;
+    int i = idx % half;
+    float theta = (float)pos * inv_freq[i];
+    float s = sinf(theta);
+    float c = cosf(theta);
+    if (inverse) s = -s;
+    float* base = data + (size_t)row * head_dim + (head_dim - rope_dim);
+    float x0 = base[2 * i];
+    float x1 = base[2 * i + 1];
+    base[2 * i] = x0 * c - x1 * s;
+    base[2 * i + 1] = x0 * s + x1 * c;
+}
+
+// Raw attention dots (no softmax): scores[h, s] = scale * (q[h] . keys[s]).
+// Mirrors the scoring half of the `MlaV4Layer::forward_decode` softmax
+// loop; the softmax itself (with the per-head sink term) runs in
+// `v4_attn_weighted` so dense, CSA and HCA selections share one
+// weighting path.
+__global__ void v4_scores(const float* q,     // [heads, head_dim]
+                          const float* keys,  // [n_keys, head_dim]
+                          float* scores,      // [heads, n_keys] out
+                          float scale,
+                          int heads, int head_dim, int n_keys) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = heads * n_keys;
+    if (idx >= total) return;
+    int h = idx / n_keys;
+    int s = idx % n_keys;
+    const float* qh = q + (size_t)h * head_dim;
+    const float* ks = keys + (size_t)s * head_dim;
+    float dot = 0.0f;
+    for (int d = 0; d < head_dim; d++) {
+        dot += qh[d] * ks[d];
+    }
+    scores[(size_t)h * n_keys + s] = dot * scale;
+}
+
+// Softmax (with sink mass in the denominator only) + weighted sum over
+// keys, where values ARE keys (V4 shared compressed KV). Mirrors the
+// accumulation half of the `forward_decode` loop, including the
+// max-shift: denom = exp(sink - max) + sum(exp(score - max)).
+__global__ void v4_attn_weighted(const float* scores, // [heads, n_keys]
+                                 const float* keys,   // [n_keys, head_dim]
+                                 const float* sinks,  // [heads]
+                                 float* out,          // [heads, head_dim]
+                                 int heads, int head_dim, int n_keys) {
+    int h = blockIdx.x;
+    if (h >= heads) return;
+    int tid = threadIdx.x;
+    int nt = blockDim.x;
+    const float* sc = scores + (size_t)h * n_keys;
+    // Max over keys (grid-stride; every thread sees every key).
+    float mx = -3.402823466e+38F;
+    for (int s = tid; s < n_keys; s += nt) {
+        mx = fmaxf(mx, sc[s]);
+    }
+    // Block reduce to the max (shared, nt <= 1024).
+    extern __shared__ float sh[];
+    sh[tid] = mx;
+    __syncthreads();
+    for (int stride = nt / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) sh[tid] = fmaxf(sh[tid], sh[tid + stride]);
+        __syncthreads();
+    }
+    float mx_all = sh[0];
+    // Pass 2: denominator (sink term + key weights). The sink mass is a
+    // single term — adding it on every thread would count it once per
+    // thread (256x). Only thread 0 seeds it; every thread adds its
+    // strided key subset.
+    float ds = 0.0f;
+    if (tid == 0) ds = expf(sinks[h] - mx_all);
+    for (int s = tid; s < n_keys; s += nt) {
+        ds += expf(sc[s] - mx_all);
+    }
+    sh[tid] = ds;
+    __syncthreads();
+    for (int stride = nt / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) sh[tid] += sh[tid + stride];
+        __syncthreads();
+    }
+    float inv = 1.0f / sh[0];
+    // Pass 3: normalized weighted sum, one strided dim-band per thread.
+    // exp() is recomputed per key (no score-temp buffer); result matches
+    // the CPU loop up to float association (parity-tested, not bit-exact).
+    float* oh = out + (size_t)h * head_dim;
+    for (int d = tid; d < head_dim; d += nt) {
+        float acc = 0.0f;
+        for (int s = 0; s < n_keys; s++) {
+            acc += expf(sc[s] - mx_all) * keys[(size_t)s * head_dim + d];
+        }
+        oh[d] = acc * inv;
+    }
+}
+
+// Gated pooling: per-column softmax over state rows, weighted sum into
+// one compressed vector. Mirrors `Dsv4Compressor::pool_one`: column `c`
+// pools rows with weights softmax(score_col); the caller passes rows
+// already resolved (overlap head first-halves + current second-halves,
+// or plain rows) so no layout logic lives here. Output is UNNORMED and
+// UNROPED — norm + rope run through their own kernels after.
+__global__ void v4_pool(const float* k_rows, // [n_rows, d]
+                        const float* s_rows, // [n_rows, d]
+                        float* out,          // [d]
+                        int n_rows, int d) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d) return;
+    float mx = -3.402823466e+38F;
+    for (int r = 0; r < n_rows; r++) {
+        mx = fmaxf(mx, s_rows[(size_t)r * d + c]);
+    }
+    float denom = 0.0f;
+    for (int r = 0; r < n_rows; r++) {
+        denom += expf(s_rows[(size_t)r * d + c] - mx);
+    }
+    float acc = 0.0f;
+    for (int r = 0; r < n_rows; r++) {
+        acc += expf(s_rows[(size_t)r * d + c] - mx) / denom
+             * k_rows[(size_t)r * d + c];
+    }
+    out[c] = acc;
+}
+
+// Flat row copy on device (ring slots, comp slots, state rows, carry
+// blocks): one thread per element, no reason to round-trip through the
+// host for a memcpy.
+__global__ void v4_write_row(float* dst, const float* src, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
+// Strided row-slice gather: dst[row*len + c] = src[idx[row]*stride + off
+// + c]. Covers key gathering (full rows), overlap halves (off 0/d,
+// len head_dim, stride wide), and any future strided pick — one thread
+// per output element, index list uploaded per use (tiny).
+__global__ void v4_gather_rows(const float* src, const int* idx,
+                               float* dst, int off, int len, int stride,
+                               int n_idx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_idx * len) return;
+    int row = i / len;
+    int c = i % len;
+    dst[(size_t)row * len + c] = src[(size_t)idx[row] * stride + off + c];
+}
+
+// Clamped SwiGLU elementwise: up = clamp(up, -L, +L) asymmetrically,
+// gate = clamp(gate, -inf, +L] (upper only), out = silu(gate) * up.
+// Mirrors `clamp_range` + activation in `MoeExpert::forward` for
+// `swiglu_limit > 0`. The unclamped path composes silu_f32 + mul_f32.
+__global__ void v4_swiglu_clamp_mul(const float* up, const float* gate,
+                                    float* out, float limit, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float u = fminf(fmaxf(up[i], -limit), limit);
+    float g = fminf(gate[i], limit);
+    // SiLU(g) * u, matching the CPU `backend.silu` = g / (1 + exp(-g)).
+    float s = g / (1.0f + expf(-g));
+    out[i] = s * u;
 }
 
 // ============================================================================
@@ -2942,6 +3126,13 @@ pub struct CudaKernels {
     pub vec_mat_q6k: CudaFunction,
     pub vec_mat_q5k: CudaFunction,
     pub vec_mat_qmxfp4: CudaFunction,
+    pub v4_rope: CudaFunction,
+    pub v4_scores: CudaFunction,
+    pub v4_attn_weighted: CudaFunction,
+    pub v4_pool: CudaFunction,
+    pub v4_write_row: CudaFunction,
+    pub v4_gather_rows: CudaFunction,
+    pub v4_swiglu_clamp_mul: CudaFunction,
 
     // KV cache
     pub update_kv_cache: CudaFunction,
@@ -3075,6 +3266,13 @@ impl CudaKernels {
             vec_mat_q6k: load("vec_mat_q6k")?,
             vec_mat_q5k: load("vec_mat_q5k")?,
             vec_mat_qmxfp4: load("vec_mat_qmxfp4")?,
+            v4_rope: load("v4_rope")?,
+            v4_scores: load("v4_scores")?,
+            v4_attn_weighted: load("v4_attn_weighted")?,
+            v4_pool: load("v4_pool")?,
+            v4_write_row: load("v4_write_row")?,
+            v4_gather_rows: load("v4_gather_rows")?,
+            v4_swiglu_clamp_mul: load("v4_swiglu_clamp_mul")?,
             attention_single_head: load("attention_single_head")?,
             attention_full: load("attention_full")?,
             qk_norm_per_head: load("qk_norm_per_head")?,
