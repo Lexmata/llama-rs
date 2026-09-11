@@ -59,6 +59,55 @@ fn reject_v4_distributed(arch: crate::model::Architecture) -> Result<(), Status>
     Ok(())
 }
 
+/// Compare the checkpoint on this node against the coordinator's plan by
+/// `Architecture` VALUE, not by `as_str()` string (R1/H4b).
+///
+/// `as_str()` is the GGUF key namespace, not an identity: V4.1 shares
+/// V4's `"deepseek4"`, so a string gate waves a V4 plan through on a V41
+/// shard and vice versa — two models with different attention schedules
+/// spliced silently into one pipeline. The coordinator ships the planned
+/// value's V41 bit alongside (`expected_is_v41`); reconstruct the expected
+/// value the same way here and compare values.
+///
+/// An empty `expected_arch` skips the check (a coordinator older than the
+/// identity fields sends nothing); the bit is only meaningful inside the
+/// `deepseek4` namespace and ignored elsewhere. Pure (no loader needed)
+/// so the mismatch itself is unit-testable.
+fn check_expected_architecture(
+    actual: crate::model::Architecture,
+    expected_arch: &str,
+    expected_is_v41: bool,
+) -> Result<(), Status> {
+    if expected_arch.is_empty() {
+        return Ok(());
+    }
+    let base = crate::model::Architecture::from_gguf_str(expected_arch);
+    let expected = if base == crate::model::Architecture::DeepSeekV4 && expected_is_v41 {
+        crate::model::Architecture::DeepSeekV41
+    } else {
+        base
+    };
+    if actual != expected {
+        return Err(Status::invalid_argument(format!(
+            "this shard holds a {actual:?} model but the coordinator planned a {expected:?} model"
+        )));
+    }
+    Ok(())
+}
+
+/// V4.1 has no forward path yet (Plan 2) and no sharded one (Plan 3): a
+/// shard holding V41 layers would fail deep in a layer builder, so refuse
+/// by name. Pure (no loader needed) so the refusal itself is unit-testable.
+/// Loan term: remove once a sharded V41 forward exists.
+fn reject_v41_distributed(arch: crate::model::Architecture) -> Result<(), Status> {
+    if arch == crate::model::Architecture::DeepSeekV41 {
+        return Err(Status::invalid_argument(
+            crate::model::V41_DISTRIBUTED_UNSUPPORTED.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Split a `[hidden]` or `[T, hidden]` f32 tensor into T row tensors. The
 /// caller has already checked that `hidden_size` divides the data.
 fn split_rows(hidden: &Tensor, hidden_size: usize) -> Result<Vec<Tensor>, Status> {
@@ -1162,8 +1211,9 @@ impl ShardService for ShardServer {
         } else {
             None
         };
-        let (expected_arch, expected_vocab) = (
+        let (expected_arch, expected_is_v41, expected_vocab) = (
             req.expected_architecture.clone(),
+            req.expected_is_v41,
             req.expected_vocab_size as usize,
         );
         let range_for_task = range.clone();
@@ -1180,13 +1230,14 @@ impl ShardService for ShardServer {
             // spliced together. Check the dimensions that would make that
             // splice silent rather than a shape error.
             let actual = loader.config();
-            if !expected_arch.is_empty() && loader.architecture().as_str() != expected_arch {
-                return Err(Status::invalid_argument(format!(
-                    "{} is a {} model but the coordinator planned a {expected_arch} model",
-                    path.display(),
-                    loader.architecture().as_str()
-                )));
-            }
+            // By VALUE, not by string: V4 and V41 share the `"deepseek4"`
+            // namespace, so `as_str()` cannot tell a V4 plan from a V41
+            // plan (H4b). The coordinator ships the planned value's V41
+            // bit; compare values or refuse the splice.
+            check_expected_architecture(loader.architecture(), &expected_arch, expected_is_v41)
+                .map_err(|e| {
+                    Status::invalid_argument(format!("{}: {}", path.display(), e.message()))
+                })?;
             if expected_vocab > 0 && actual.vocab_size != expected_vocab {
                 return Err(Status::invalid_argument(format!(
                     "{}: vocab_size {} differs from the coordinator's {expected_vocab}",
@@ -1245,6 +1296,10 @@ impl ShardService for ShardServer {
             // refuse here rather than falling into the V2/V3 layer
             // builder below, which would fail deep in a tensor lookup.
             reject_v4_distributed(loader.architecture())?;
+            // V4.1 has no forward path (Plan 2) and no sharded one
+            // (Plan 3): refuse here rather than falling into a layer
+            // builder below, which would fail deep in a tensor lookup.
+            reject_v41_distributed(loader.architecture())?;
 
             if loader.architecture().uses_mla() {
                 let layers = crate::model::deepseek::load_deepseek_layers_in(
@@ -1659,7 +1714,10 @@ mod sequence_table_tests {
 
 #[cfg(test)]
 mod unimplemented_forward_path_tests {
-    use super::{reject_unimplemented_forward_path, reject_v4_distributed};
+    use super::{
+        check_expected_architecture, reject_unimplemented_forward_path, reject_v4_distributed,
+        reject_v41_distributed,
+    };
     use crate::model::Architecture;
 
     /// The coordinator refuses Glm5Next before it ever configures a shard,
@@ -1713,5 +1771,61 @@ mod unimplemented_forward_path_tests {
         );
         assert!(reject_v4_distributed(Architecture::DeepSeekV3).is_ok());
         assert!(reject_v4_distributed(Architecture::Llama).is_ok());
+    }
+
+    /// V41 has no forward path yet (Plan 2) and no sharded one (Plan 3):
+    /// the refusal names the model and the plan, and non-V41 passes through.
+    #[test]
+    fn v41_distributed_is_refused() {
+        let status = reject_v41_distributed(Architecture::DeepSeekV41).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let msg = status.message();
+        assert!(
+            msg.contains("DeepSeek-V4.1"),
+            "the refusal must name the model: {msg}"
+        );
+        assert!(
+            msg.contains("Plan 3"),
+            "the refusal must name the plan: {msg}"
+        );
+        assert!(reject_v41_distributed(Architecture::DeepSeekV4).is_ok());
+        assert!(reject_v41_distributed(Architecture::Llama).is_ok());
+    }
+
+    /// The coordinator→shard arch gate compares `Architecture` VALUES, not
+    /// `as_str()` strings: V4 and V41 share the `"deepseek4"` namespace, so
+    /// a string gate waves a V4 plan through on a V41 shard and vice versa.
+    /// Both mismatch directions refuse; exact matches (either family) and
+    /// an empty plan string (an older coordinator sends no identity) pass.
+    #[test]
+    fn expected_architecture_compares_values_not_strings() {
+        // Both mismatch directions: the H4b splice, each way round.
+        let err = check_expected_architecture(Architecture::DeepSeekV41, "deepseek4", false)
+            .expect_err("a V4 plan must not match a V41 shard");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().contains("DeepSeekV41"),
+            "the refusal must name the shard's value: {}",
+            err.message()
+        );
+        let err = check_expected_architecture(Architecture::DeepSeekV4, "deepseek4", true)
+            .expect_err("a V41 plan must not match a V4 shard");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().contains("DeepSeekV41"),
+            "the refusal must name the planned value: {}",
+            err.message()
+        );
+        // Exact matches pass, in both families and outside them.
+        assert!(check_expected_architecture(Architecture::DeepSeekV4, "deepseek4", false).is_ok());
+        assert!(check_expected_architecture(Architecture::DeepSeekV41, "deepseek4", true).is_ok());
+        assert!(check_expected_architecture(Architecture::Llama, "llama", false).is_ok());
+        // The bit is meaningless outside the `deepseek4` namespace.
+        assert!(check_expected_architecture(Architecture::Llama, "llama", true).is_ok());
+        // Cross-family string mismatches still refuse.
+        assert!(check_expected_architecture(Architecture::Llama, "deepseek4", false).is_err());
+        // Empty plan string: back-compat with coordinators older than the
+        // identity fields.
+        assert!(check_expected_architecture(Architecture::DeepSeekV41, "", false).is_ok());
     }
 }

@@ -8,7 +8,8 @@ use std::ops::Range;
 
 use crate::model::layers::{Attention, Linear, NormLayer};
 use crate::model::{
-    LlamaModel, Model, ModelError, ModelLoader, ModelPlan, RopeType, build_llama_model,
+    Architecture, LlamaModel, Model, ModelError, ModelLoader, ModelPlan, RopeType,
+    build_llama_model,
 };
 
 use super::config::ClusterConfig;
@@ -310,6 +311,11 @@ impl Coordinator {
             streaming_repin: st.as_ref().map(|c| c.repin as u32).unwrap_or(0),
             streaming_vram_budget: st.as_ref().and_then(|c| c.vram_budget).unwrap_or(0),
             expected_architecture: plan.architecture.as_str().to_string(),
+            // `as_str()` is the GGUF key namespace, not an identity: V4.1
+            // shares V4's `"deepseek4"`. The discriminator bit carries the
+            // `Architecture` VALUE across so the shard can tell a V4 plan
+            // from a V4.1 plan (R1).
+            expected_is_v41: plan.architecture == Architecture::DeepSeekV41,
             expected_vocab_size: plan.config.vocab_size as u32,
         }
     }
@@ -919,6 +925,51 @@ mod sendable_tests {
             refuse_unsupported_for_local_load(&plan(&|c| c.kv_source_layer = Some(vec![0, 0])))
                 .expect_err("shared KV must be refused");
         assert!(err.to_string().contains("share"), "{err}");
+    }
+
+    /// `load_request` ships the planned `Architecture` VALUE's V41 bit, not
+    /// just the shared `"deepseek4"` namespace string, so the shard's value
+    /// comparison can tell a V4 plan from a V41 plan (H4b/R1). The string
+    /// itself is untouched: both families still send `"deepseek4"`.
+    #[test]
+    fn load_request_carries_the_v41_discriminator_bit() {
+        use crate::model::{Architecture, ModelConfig, ModelPlan};
+
+        let request_for = |arch: Architecture| {
+            let coord = Coordinator::new(crate::distributed::config::ClusterConfig {
+                model_path: "x.gguf".into(),
+                ..Default::default()
+            });
+            coord.load_request(&ModelPlan {
+                architecture: arch,
+                config: ModelConfig {
+                    num_layers: 2,
+                    ..Default::default()
+                },
+                layers: Vec::new(),
+                shared_bytes: 0,
+                shared_tensors: 0,
+            })
+        };
+
+        let v4 = request_for(Architecture::DeepSeekV4);
+        assert_eq!(v4.expected_architecture, "deepseek4");
+        assert!(
+            !v4.expected_is_v41,
+            "a V4 plan must clear the discriminator bit"
+        );
+        let v41 = request_for(Architecture::DeepSeekV41);
+        assert_eq!(
+            v41.expected_architecture, "deepseek4",
+            "the namespace string is shared by design; the bit disambiguates"
+        );
+        assert!(
+            v41.expected_is_v41,
+            "a V41 plan must set the discriminator bit"
+        );
+        let llama = request_for(Architecture::Llama);
+        assert_eq!(llama.expected_architecture, "llama");
+        assert!(!llama.expected_is_v41);
     }
 
     /// The baseline must pass, or every refusal below proves nothing.

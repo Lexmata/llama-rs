@@ -74,6 +74,22 @@ pub enum Architecture {
     /// residuals, sqrtsoftplus MoE scoring, clamped SwiGLU, MXFP4 routed
     /// experts. Forward path: [`crate::model::deepseek_v4`] (CPU).
     DeepSeekV4,
+    /// DeepSeek-V4.1-Flash — causal encoder-decoder, CSA2 Full/Reindex/Reuse
+    /// per-layer schedule with cross-layer KV/index sharing, hierarchical
+    /// sparse indexer, single-pass mHC, engram conditional memory, DSpark
+    /// draft. GGUF arch string is `deepseek4` (shared with V4); promotion
+    /// from V4 happens in the loader via `detect_v41`. Forward path:
+    /// Plan 2 (CPU). Distributed: refused until Plan 3.
+    ///
+    /// Identity is this enum value (or the loader's `detect_v41`
+    /// promotion), never the [`Architecture::as_str`] string: `as_str()`
+    /// deliberately returns `"deepseek4"` for both V4 and V4.1 because the
+    /// loader namespaces every metadata key under it. `uses_mla()` is
+    /// deliberately false for V41 even though it is MoE (`is_moe()` is
+    /// true): CSA2 is not MLA, and returning true would route V41 into the
+    /// MLA config builders. Plan 2 flips `uses_mla()` deliberately if the
+    /// forward path needs it.
+    DeepSeekV41,
     /// Moonshot Kimi K2 family (K2 / K2.5 / K2.6) — DeepSeek V3 backbone with
     /// a Kimi-specific tokenizer and (optional) MoonViT vision wrapper.
     KimiK2,
@@ -182,6 +198,21 @@ pub enum Architecture {
     /// Unknown architecture
     Unknown,
 }
+
+/// Distributed-mode gate message for V4.1: the engine and the pipeline
+/// shards import this so every "not supported in distributed mode" path
+/// reports the identical string. Plan 1 canonical home (controller
+/// ruling); the Plan 2/3 forward/sharding work revisits it.
+///
+/// Internal discriminator copy, not public API: the wording is load-bearing
+/// only inside this crate (the engine and shard refusal sites must match)
+/// and may change without notice. Sibling gate:
+/// [`crate::model::deepseek_v4::V4_DISTRIBUTED_UNSUPPORTED`] (V4's message
+/// lives next to its forward path; V41's lives here because V41 has no
+/// forward module yet — Plan 2 removes this const when the forward path
+/// lands, Plan 3 replaces the refusal with real sharding).
+pub(crate) const V41_DISTRIBUTED_UNSUPPORTED: &str =
+    "DeepSeek-V4.1 distributed lands in Plan 3 (ExpertService); use single-node";
 
 impl Architecture {
     /// Parse architecture from GGUF metadata string
@@ -333,7 +364,12 @@ impl Architecture {
         }
     }
 
-    /// Get the architecture name as a string
+    /// Get the architecture name as a string.
+    ///
+    /// The returned string namespaces GGUF metadata keys, it is not an
+    /// identity: [`Self::DeepSeekV41`] deliberately shares `"deepseek4"`
+    /// with [`Self::DeepSeekV4`]. Compare `Architecture` values (or the
+    /// loader's `detect_v41` promotion) to tell them apart.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Llama => "llama",
@@ -385,6 +421,9 @@ impl Architecture {
             // metadata key under this string, and the checkpoint's keys are
             // `deepseek4.*`.
             Self::DeepSeekV4 => "deepseek4",
+            // Same namespace as V4: V4.1 GGUFs reuse arch `deepseek4`, and
+            // `loader::parse_config` namespaces keys under this string.
+            Self::DeepSeekV41 => "deepseek4",
             Self::KimiK2 => "kimi_k2",
             Self::CodeLlama => "codellama",
             Self::Orion => "orion",
@@ -489,6 +528,12 @@ impl Architecture {
 
     /// Whether this architecture uses Multi-head Latent Attention (MLA) —
     /// Q/KV LoRA decomposition with split nope/rope head dims.
+    ///
+    /// [`Self::DeepSeekV41`] is deliberately excluded: CSA2 compressed
+    /// attention is not MLA, and returning true here would route V41 into
+    /// the MLA config builders (and the MLA forward path in Plan 2).
+    /// Pinned by `deepseek_v41_is_moe_but_not_mla`; flip deliberately if
+    /// the Plan 2 forward path needs it.
     pub fn uses_mla(&self) -> bool {
         matches!(
             self,
@@ -542,6 +587,7 @@ impl Architecture {
                 | Self::DeepSeekV2
                 | Self::DeepSeekV3
                 | Self::DeepSeekV4
+                | Self::DeepSeekV41
                 | Self::KimiK2
                 | Self::Dbrx
                 | Self::PhiMoe
@@ -785,6 +831,8 @@ impl Architecture {
     }
 }
 
+/// `Display` renders [`Architecture::as_str`]: the GGUF key-namespace
+/// string, not an identity — V41 displays as `"deepseek4"`.
 impl std::fmt::Display for Architecture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
@@ -879,6 +927,29 @@ mod tests {
                 .unimplemented_forward_path_reason()
                 .is_none()
         );
+    }
+
+    /// V41 shares V4's `"deepseek4"` key namespace but is its own
+    /// architecture: MoE like V4, yet excluded from `uses_mla()` because
+    /// CSA2 is not MLA (controller ruling R2 — Plan 2 flips deliberately).
+    #[test]
+    fn deepseek_v41_is_moe_but_not_mla() {
+        // `as_str()` is the shared GGUF key namespace, not an identity.
+        assert_eq!(Architecture::DeepSeekV41.as_str(), "deepseek4");
+        assert_eq!(
+            Architecture::DeepSeekV41.to_string(),
+            "deepseek4",
+            "Display renders the namespace string, not an identity"
+        );
+        assert!(
+            Architecture::DeepSeekV41.is_moe(),
+            "V41 routes MoE experts, so it joins the MoE family"
+        );
+        assert!(
+            !Architecture::DeepSeekV41.uses_mla(),
+            "CSA2 is not MLA; true would route V41 into the MLA builders"
+        );
+        assert!(Architecture::DeepSeekV41.is_llama_like());
     }
 
     #[test]

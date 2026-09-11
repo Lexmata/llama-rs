@@ -3,7 +3,7 @@
 //! This module provides functionality to load model weights from GGUF files
 //! and construct model instances.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use crate::gguf::{GgufData, GgufFile, MetadataValue};
@@ -18,6 +18,7 @@ use super::config::{
 use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
 use super::error::{ModelError, ModelResult};
+use super::hf_config::HfConfig;
 use super::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, LayerNorm, Linear, NoGateFeedForward,
     NormLayer, RMSNorm, TransformerLayer,
@@ -103,6 +104,806 @@ const MAX_INDEX_N_HEADS: usize = 4096;
 /// V4-only ceiling for `attention.indexer.top_k` (the GLM path checks only
 /// `top_k != 0`, so this stays out of the shared pair above).
 const MAX_INDEX_TOP_K: usize = 65536;
+/// Generous slack for spare trailing schedule entries past the layer
+/// count: schedules longer than `num_layers + slack` are rejected before
+/// copying (M2), instead of being materialized twice and warned about.
+const MAX_SCHEDULE_SLACK: usize = 1024;
+
+/// Resolve the `deepseek4` GGUF arch string to its runtime architecture.
+///
+/// V4.1 reuses the `deepseek4` arch string, so the base mapping alone
+/// cannot tell them apart: promote to `DeepSeekV41` iff the base maps to
+/// `DeepSeekV4` AND the schedule discriminator fires. This is the single
+/// promotion point shared by the loader and the engine's refusal site —
+/// both must call this rather than re-implementing the two-step check,
+/// or the two sites drift again (R5).
+pub(crate) fn resolve_deepseek4_arch(data: &GgufData, arch_str: &str) -> Architecture {
+    let base = Architecture::from_gguf_str(arch_str);
+    if base == Architecture::DeepSeekV4 && detect_v41(data, arch_str) {
+        Architecture::DeepSeekV41
+    } else {
+        base
+    }
+}
+
+/// V4.1 discriminator: V4.1 GGUFs reuse arch `deepseek4`, so the
+/// per-layer schedule decides. V4 uses only `{0,4,128}`; any `1` or `2`
+/// means V4.1 (ratios 1 = Reuse-group, 2 = compressing layer).
+///
+/// Only the first `block_count` entries participate: the parser
+/// validates and keeps exactly those, so a trailing spare `1`/`2` past
+/// the layer count must not promote an otherwise-V4 file (H1). Absurdly
+/// overlong schedules (`len > num_layers + slack`) return false here;
+/// the parser rejects them loudly later (M2).
+///
+/// Some V4.1 packers (verified: apetersson MixedQ2, SHA256-clean) write a
+/// single-element `[0]` placeholder schedule, so the schedule alone
+/// cannot promote their files. Their files instead carry packer `v41.*`
+/// informational keys (`v41.source_repo`, `v41.engram`, …) that no V4
+/// file has — presence of any `v41.*` key also promotes. A V4 file has
+/// neither signal and keeps loading as V4.
+pub(crate) fn detect_v41(data: &GgufData, arch: &str) -> bool {
+    let ratios_key = format!("{arch}.attention.compress_ratios");
+    let raw = match data.metadata.get(&ratios_key) {
+        Some(v) => v,
+        None => return has_v41_pack_keys(data),
+    };
+    let num_layers = data
+        .get_u32(&format!("{arch}.block_count"))
+        .map(|v| v as usize)
+        .unwrap_or(usize::MAX);
+    let raw_len = match raw {
+        MetadataValue::Array(arr) => arr.values.len(),
+        _ => 1,
+    };
+    if raw_len > num_layers.saturating_add(MAX_SCHEDULE_SLACK) {
+        return false;
+    }
+    // Strict element check mirroring `parse_v41_attn` (the shared
+    // `get_u32_array` coerces Uint64/Int32 via `as u32`, so a crafted
+    // wrapping value could promote-then-reject): accept only Uint32 /
+    // non-negative Int32 / fitting Uint64, return false on any malformed
+    // element (the parser rejects loudly later).
+    let ratios = match validate_u32_entries(&ratios_key, raw) {
+        Ok(v) => v,
+        // Malformed schedule: the parser rejects loudly later, but pack
+        // keys still identify the family so the error names V4.1, not V4.
+        Err(_) => return has_v41_pack_keys(data),
+    };
+    ratios
+        .into_iter()
+        .take(num_layers)
+        .any(|r| r == 1 || r == 2)
+        || has_v41_pack_keys(data)
+}
+
+/// Packer `v41.*` informational keys (`v41.source_repo`, `v41.engram`,
+/// …): no V4 file carries them. Verified present on the apetersson
+/// MixedQ2 artifact whose schedule is a single-element `[0]`
+/// placeholder, so the schedule alone cannot promote it.
+fn has_v41_pack_keys(data: &GgufData) -> bool {
+    data.metadata.keys().any(|k| k.starts_with("v41."))
+}
+
+/// Strict per-element u32 check shared by the V41 schedule and id-list
+/// readers (H2a): the shared `get_u32_array` coerces Uint64/Int32 entries
+/// via `as u32` (wrapping on overflow — `Int32(-1)` becomes `u32::MAX`),
+/// which would silently corrupt a schedule or accept a bogus layer id.
+/// Accept only Uint32 / non-negative Int32 / fitting Uint64; anything
+/// else (including scalar mistypes) is `InvalidMetadata` naming `key`
+/// and the element index.
+fn validate_u32_entries(key: &str, raw: &MetadataValue) -> ModelResult<Vec<u32>> {
+    match raw {
+        MetadataValue::Array(arr) => arr
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                MetadataValue::Uint32(x) => Ok(*x),
+                MetadataValue::Int32(x) if *x >= 0 => Ok(*x as u32),
+                MetadataValue::Uint64(x) if *x <= u32::MAX as u64 => Ok(*x as u32),
+                _ => Err(ModelError::InvalidMetadata {
+                    key: key.to_owned(),
+                    message: format!("{key}[{i}] = {v:?} is not a Uint32 entry"),
+                }),
+            })
+            .collect(),
+        MetadataValue::Uint32(x) => Ok(vec![*x]),
+        _ => Err(ModelError::InvalidMetadata {
+            key: key.to_owned(),
+            message: "expected a Uint32 scalar or array of Uint32 entries".into(),
+        }),
+    }
+}
+
+/// V41 sidecar: the sibling `config.json` parsed via the shared
+/// [`HfConfig::from_json`] (so `text_config` flattening is reused, not
+/// reimplemented), plus the path it was read from for loud warnings.
+///
+/// Fallback-only: GGUF-present-and-valid keys always win (see the
+/// `req_*` readers below); the sidecar only fills keys the GGUF lacks,
+/// except the short-schedule placeholder rule in `parse_v41_schedule`.
+pub(crate) struct V41Sidecar {
+    /// Where the sidecar was found, named in every fallback warning.
+    pub(crate) path: PathBuf,
+    /// Parsed sidecar (V41 fields only; the rest is ignored here).
+    pub(crate) hf: HfConfig,
+}
+
+/// Locate the V41 sidecar: `config.json` next to the loaded GGUF shard
+/// file (or inside the directory, when a directory was opened).
+/// `None` when absent — the V41 path then keeps its existing
+/// `MissingMetadata` errors. A present-but-unparsable file warns loudly
+/// and is treated as absent (never a silent misload, never a hard load
+/// error for a file the GGUF alone might not need).
+fn load_v41_sidecar(gguf_path: &Path) -> Option<V41Sidecar> {
+    let dir = if gguf_path.is_dir() {
+        gguf_path.to_path_buf()
+    } else {
+        gguf_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let path = dir.join("config.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(
+                "V41 sidecar {} unreadable ({e}); ignoring — absent GGUF keys stay MissingMetadata",
+                path.display()
+            );
+            return None;
+        }
+    };
+    match HfConfig::from_json(&raw) {
+        Ok(hf) => Some(V41Sidecar { path, hf }),
+        Err(e) => {
+            tracing::warn!(
+                "V41 sidecar {} unparsable ({e}); ignoring — absent GGUF keys stay MissingMetadata",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Required-u32 reader for V41 metadata: absent is `MissingMetadata`,
+/// present-but-wrong-typed is `InvalidMetadata`. `fallback` (a sidecar
+/// value) is used iff the GGUF key is absent — never an override, and
+/// never consulted for a present-but-corrupt key.
+fn req_u32(data: &GgufData, arch: &str, suffix: &str, fallback: Option<u32>) -> ModelResult<u32> {
+    let key = format!("{arch}.{suffix}");
+    match data.get_u32(&key) {
+        Some(v) => Ok(v),
+        None if data.metadata.contains_key(&key) => Err(ModelError::InvalidMetadata {
+            key,
+            message: "expected a Uint32 value".into(),
+        }),
+        None => match fallback {
+            Some(v) => Ok(v),
+            None => Err(ModelError::MissingMetadata(key)),
+        },
+    }
+}
+
+/// Required-f32 reader for V41 metadata (tolerates numeric strings, like
+/// the rest of the loader): absent is `MissingMetadata`,
+/// present-but-unparseable is `InvalidMetadata`. `fallback` (a sidecar
+/// value) is used iff the GGUF key is absent.
+fn req_f32(data: &GgufData, arch: &str, suffix: &str, fallback: Option<f32>) -> ModelResult<f32> {
+    let key = format!("{arch}.{suffix}");
+    match data.get_f32_lossy(&key) {
+        Some(v) => Ok(v),
+        None if data.metadata.contains_key(&key) => Err(ModelError::InvalidMetadata {
+            key,
+            message: "expected a Float32 (or numeric string) value".into(),
+        }),
+        None => match fallback {
+            Some(v) => Ok(v),
+            None => Err(ModelError::MissingMetadata(key)),
+        },
+    }
+}
+
+/// Checked `usize` (sidecar JSON) → `u32` (GGUF-shaped reader)
+/// conversion: an overflowing sidecar value is `InvalidMetadata` naming
+/// the GGUF key it backs, never a silent `as`-truncation (a hostile
+/// `index_n_heads: 2^32 + 32` must not become a valid-looking 32).
+fn sc_u32(arch: &str, suffix: &str, value: Option<usize>) -> ModelResult<Option<u32>> {
+    value
+        .map(|v| {
+            u32::try_from(v).map_err(|_| ModelError::InvalidMetadata {
+                key: format!("{arch}.{suffix}"),
+                message: format!("sidecar value {v} does not fit in a Uint32"),
+            })
+        })
+        .transpose()
+}
+
+/// Required layer-id-list reader for V41 metadata (H2b): strict element
+/// re-check (no wrapping coercions), plus a length bound (`len <=
+/// num_layers` — a 100M-entry array must not be materialized) and a
+/// range check (every id `< num_layers` — `Int32(-1)` must not become
+/// `u32::MAX`). Absent is `MissingMetadata`, anything malformed is
+/// `InvalidMetadata`. `fallback` (a sidecar list) is used iff the GGUF
+/// key is absent, and runs the same length/range checks.
+fn req_arr(
+    data: &GgufData,
+    arch: &str,
+    suffix: &str,
+    num_layers: usize,
+    fallback: Option<Vec<u32>>,
+) -> ModelResult<Vec<u32>> {
+    let key = format!("{arch}.{suffix}");
+    let vals = match data.metadata.get(&key) {
+        Some(raw) => validate_u32_entries(&key, raw)?,
+        None => match fallback {
+            Some(v) => v,
+            None => return Err(ModelError::MissingMetadata(key)),
+        },
+    };
+    if vals.len() > num_layers {
+        return Err(ModelError::InvalidMetadata {
+            key: key.clone(),
+            message: format!("{key} len {} > num_layers {num_layers}", vals.len()),
+        });
+    }
+    if let Some((i, v)) = vals
+        .iter()
+        .enumerate()
+        .find(|(_, v)| (**v as usize) >= num_layers)
+    {
+        return Err(ModelError::InvalidMetadata {
+            key: key.clone(),
+            message: format!("{key}[{i}] = {v} is not a layer id below num_layers {num_layers}"),
+        });
+    }
+    Ok(vals)
+}
+
+/// Ceilings for the V41 candidate-pool geometry (M1): these size
+/// per-layer selection buffers, so unbounded metadata would let a
+/// crafted file request an arbitrarily large allocation.
+const MAX_CANDIDATE_TOPK_BLOCKS: usize = 65536;
+const MAX_CANDIDATE_BLOCK_SIZE: usize = 1024;
+
+/// V41 per-layer schedule: `compress_ratios` must cover every layer
+/// (`len >= num_layers`, mirroring upstream) with entries in `{0, 1, 2}`.
+/// A missing schedule is `MissingMetadata` — the per-layer mode is
+/// unknowable without it, the same rationale as V4; a present-but-
+/// wrong-typed value is `InvalidMetadata`. Absurdly overlong schedules
+/// (`len > num_layers + slack`) are rejected before copying (M2).
+///
+/// Sidecar: an absent GGUF schedule falls back to the sidecar schedule
+/// (absent there too keeps `MissingMetadata`); a present-but-short GGUF
+/// schedule (the `[0]` placeholder the published GGUFs carry instead of
+/// the real schedule) prefers a full sidecar schedule with a loud warn
+/// naming the file. A present-but-corrupt GGUF schedule never falls
+/// back — that would mask file corruption.
+fn parse_v41_schedule(
+    data: &GgufData,
+    arch: &str,
+    num_layers: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<Vec<u32>> {
+    let ratios_key = format!("{arch}.attention.compress_ratios");
+    let Some(raw) = data.metadata.get(&ratios_key) else {
+        if let Some(sched) = sidecar.and_then(|s| s.hf.compress_ratios.clone()) {
+            let sched = check_v41_sidecar_schedule(&ratios_key, sched, num_layers, sidecar)?;
+            tracing::warn!(
+                "{ratios_key} absent from GGUF metadata; using sidecar {} schedule (len {})",
+                sidecar
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default(),
+                sched.len(),
+            );
+            return Ok(sched);
+        }
+        return Err(ModelError::MissingMetadata(ratios_key));
+    };
+    if let MetadataValue::Array(arr) = raw
+        && arr.values.len() > num_layers.saturating_add(MAX_SCHEDULE_SLACK)
+    {
+        return Err(ModelError::InvalidMetadata {
+            key: ratios_key.clone(),
+            message: format!(
+                "compress_ratios len {} exceeds num_layers {num_layers} + {MAX_SCHEDULE_SLACK} slack",
+                arr.values.len()
+            ),
+        });
+    }
+    let ratios = validate_u32_entries(&ratios_key, raw)?;
+    if ratios.len() < num_layers {
+        if let Some(sched) = sidecar.and_then(|s| s.hf.compress_ratios.clone())
+            && sched.len() >= num_layers
+        {
+            let sched = check_v41_sidecar_schedule(&ratios_key, sched, num_layers, sidecar)?;
+            tracing::warn!(
+                "{ratios_key} len {} < num_layers {num_layers} (placeholder); using sidecar {} schedule instead",
+                ratios.len(),
+                sidecar
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default(),
+            );
+            return Ok(sched);
+        }
+        return Err(ModelError::InvalidMetadata {
+            key: ratios_key,
+            message: format!(
+                "compress_ratios len {} < num_layers {num_layers}",
+                ratios.len()
+            ),
+        });
+    }
+    for (i, &r) in ratios.iter().enumerate().take(num_layers) {
+        if r != 0 && r != 1 && r != 2 {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key.clone(),
+                message: format!("compress_ratios[{i}] = {r} (expected 0, 1, or 2)"),
+            });
+        }
+    }
+    Ok(ratios)
+}
+
+/// Validate a sidecar-sourced V41 schedule with the same strictness as
+/// the GGUF path: absurdly overlong is rejected before use (M2), the
+/// first `num_layers` entries must be in `{0, 1, 2}`, mildly overlong
+/// warns (naming the sidecar file) and truncates.
+fn check_v41_sidecar_schedule(
+    ratios_key: &str,
+    sched: Vec<u32>,
+    num_layers: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<Vec<u32>> {
+    if sched.len() > num_layers.saturating_add(MAX_SCHEDULE_SLACK) {
+        return Err(ModelError::InvalidMetadata {
+            key: ratios_key.to_owned(),
+            message: format!(
+                "compress_ratios len {} exceeds num_layers {num_layers} + {MAX_SCHEDULE_SLACK} slack",
+                sched.len()
+            ),
+        });
+    }
+    if sched.len() < num_layers {
+        return Err(ModelError::InvalidMetadata {
+            key: ratios_key.to_owned(),
+            message: format!(
+                "compress_ratios len {} < num_layers {num_layers}",
+                sched.len()
+            ),
+        });
+    }
+    for (i, &r) in sched.iter().enumerate().take(num_layers) {
+        if r != 0 && r != 1 && r != 2 {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key.to_owned(),
+                message: format!("compress_ratios[{i}] = {r} (expected 0, 1, or 2)"),
+            });
+        }
+    }
+    if sched.len() > num_layers {
+        tracing::warn!(
+            "sidecar {} compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored",
+            sidecar
+                .map(|s| s.path.display().to_string())
+                .unwrap_or_default(),
+            sched.len()
+        );
+    }
+    Ok(sched.into_iter().take(num_layers).collect())
+}
+
+/// Validated V41 indexer + sharing geometry: everything between the
+/// schedule and the grouped-O tail of `parse_v41_attn`.
+struct V41IndexerParams {
+    kv_source: Vec<u32>,
+    index_source: Vec<u32>,
+    candidate_source: u32,
+    candidate_topk_blocks: usize,
+    candidate_block_size: usize,
+    index_n_heads: usize,
+    index_head_dim: usize,
+    index_top_k: usize,
+    compress_rope_base: f32,
+    engram_layer_ids: Vec<u32>,
+    dspark_target_layers: Vec<u32>,
+}
+
+/// V41 sharing ids, candidate-pool geometry, indexer geometry, and the
+/// compress-path rope base. Keeps the original field order so error
+/// precedence is unchanged: sharing ids, candidate scalars, indexer,
+/// rope base.
+fn parse_v41_indexer(
+    data: &GgufData,
+    arch: &str,
+    num_layers: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<V41IndexerParams> {
+    // Sidecar fallbacks, one per required key: used iff the GGUF key is
+    // absent (see `req_*`). Names pinned by the real sidecar's
+    // `text_config` — notably `index_n_heads`/`index_head_dim`/`index_topk`
+    // and `compress_rope_theta`, which do not match the GGUF suffixes.
+    let sc: Option<&HfConfig> = sidecar.map(|s| &s.hf);
+    let kv_source = req_arr(
+        data,
+        arch,
+        "attention.kv_source_layer_ids",
+        num_layers,
+        sc.and_then(|h| h.kv_source_layer_ids.clone()),
+    )?;
+    let index_source = req_arr(
+        data,
+        arch,
+        "attention.index_source_layer_ids",
+        num_layers,
+        sc.and_then(|h| h.index_source_layer_ids.clone()),
+    )?;
+    let candidate_source = req_u32(
+        data,
+        arch,
+        "attention.candidate_source_layer_id",
+        sc.and_then(|h| h.candidate_source_layer_id),
+    )?;
+    let candidate_topk_blocks = req_u32(
+        data,
+        arch,
+        "attention.candidate_topk_blocks",
+        sc.and_then(|h| h.candidate_topk_blocks),
+    )? as usize;
+    let candidate_block_size = req_u32(
+        data,
+        arch,
+        "attention.candidate_block_size",
+        sc.and_then(|h| h.candidate_block_size),
+    )? as usize;
+    // Candidate-pool geometry must be nonzero and bounded (M1): it sizes
+    // per-layer selection buffers.
+    if candidate_topk_blocks == 0 || candidate_block_size == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.candidate_topk_blocks"),
+            message: format!(
+                "candidate_topk_blocks {candidate_topk_blocks} and candidate_block_size \
+                 {candidate_block_size} must both be nonzero"
+            ),
+        });
+    }
+    if candidate_topk_blocks > MAX_CANDIDATE_TOPK_BLOCKS {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.candidate_topk_blocks"),
+            message: format!(
+                "candidate_topk_blocks {candidate_topk_blocks} exceeds supported maximum \
+                 {MAX_CANDIDATE_TOPK_BLOCKS}"
+            ),
+        });
+    }
+    if candidate_block_size > MAX_CANDIDATE_BLOCK_SIZE {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.candidate_block_size"),
+            message: format!(
+                "candidate_block_size {candidate_block_size} exceeds supported maximum \
+                 {MAX_CANDIDATE_BLOCK_SIZE}"
+            ),
+        });
+    }
+    if candidate_topk_blocks
+        .checked_mul(candidate_block_size)
+        .is_none()
+    {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.candidate_topk_blocks"),
+            message: format!(
+                "candidate_topk_blocks {candidate_topk_blocks} * candidate_block_size \
+                 {candidate_block_size} overflows"
+            ),
+        });
+    }
+    let engram_layer_ids = req_arr(
+        data,
+        arch,
+        "attention.engram_layer_ids",
+        num_layers,
+        sc.and_then(|h| h.engram_layer_ids.clone()),
+    )?;
+    let dspark_target_layers = req_arr(
+        data,
+        arch,
+        "attention.dspark_target_layer_ids",
+        num_layers,
+        sc.and_then(|h| h.dspark_target_layer_ids.clone()),
+    )?;
+    // Bound the indexer geometry the same way the V4/DSA indexer is
+    // bounded: these size per-layer `[max_seq, dim]` selection buffers
+    // (see the module-level MAX_INDEX_* ceilings shared with GlmMoeDsa).
+    let index_n_heads = req_u32(
+        data,
+        arch,
+        "attention.indexer.head_count",
+        sc_u32(
+            arch,
+            "attention.indexer.head_count",
+            sc.and_then(|h| h.index_n_heads),
+        )?,
+    )? as usize;
+    let index_head_dim = req_u32(
+        data,
+        arch,
+        "attention.indexer.key_length",
+        sc_u32(
+            arch,
+            "attention.indexer.key_length",
+            sc.and_then(|h| h.index_head_dim),
+        )?,
+    )? as usize;
+    let index_top_k = req_u32(
+        data,
+        arch,
+        "attention.indexer.top_k",
+        sc_u32(
+            arch,
+            "attention.indexer.top_k",
+            sc.and_then(|h| h.index_topk),
+        )?,
+    )? as usize;
+    if index_head_dim > MAX_INDEX_HEAD_DIM || index_head_dim == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.indexer.key_length"),
+            message: format!("index_head_dim {index_head_dim} outside (0, {MAX_INDEX_HEAD_DIM}]"),
+        });
+    }
+    if index_n_heads > MAX_INDEX_N_HEADS || index_n_heads == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.indexer.head_count"),
+            message: format!("index_n_heads {index_n_heads} outside (0, {MAX_INDEX_N_HEADS}]"),
+        });
+    }
+    if index_top_k > MAX_INDEX_TOP_K || index_top_k == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.indexer.top_k"),
+            message: format!("index_top_k {index_top_k} outside (0, {MAX_INDEX_TOP_K}]"),
+        });
+    }
+    let compress_rope_base = req_f32(
+        data,
+        arch,
+        "attention.compress_rope_freq_base",
+        sc.and_then(|h| h.compress_rope_theta),
+    )?;
+    if !compress_rope_base.is_finite() || compress_rope_base <= 0.0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.compress_rope_freq_base"),
+            message: format!("compress_rope_freq_base {compress_rope_base} must be finite and > 0"),
+        });
+    }
+    Ok(V41IndexerParams {
+        kv_source,
+        index_source,
+        candidate_source,
+        candidate_topk_blocks,
+        candidate_block_size,
+        index_n_heads,
+        index_head_dim,
+        index_top_k,
+        compress_rope_base,
+        engram_layer_ids,
+        dspark_target_layers,
+    })
+}
+
+/// V41 grouped-O geometry: required on every V41 checkpoint (dense layers
+/// need it too). Parsed last so schedule/indexer errors — which the
+/// existing tests pin — keep firing first.
+fn parse_v41_grouped_o(
+    data: &GgufData,
+    arch: &str,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<(usize, usize)> {
+    let sc: Option<&HfConfig> = sidecar.map(|s| &s.hf);
+    let o_groups = req_u32(
+        data,
+        arch,
+        "attention.output_group_count",
+        sc_u32(
+            arch,
+            "attention.output_group_count",
+            sc.and_then(|h| h.o_groups),
+        )?,
+    )? as usize;
+    let o_lora_rank = req_u32(
+        data,
+        arch,
+        "attention.output_lora_rank",
+        sc_u32(
+            arch,
+            "attention.output_lora_rank",
+            sc.and_then(|h| h.o_lora_rank),
+        )?,
+    )? as usize;
+    if o_groups == 0 || o_lora_rank == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.output_group_count"),
+            message: format!(
+                "o_groups {o_groups} and o_lora_rank {o_lora_rank} must both be nonzero"
+            ),
+        });
+    }
+    // Anti-absurdity ceilings (real checkpoint: 8 / 1024): these size
+    // the per-layer grouped-O projections, so unbounded metadata would
+    // let a crafted file request an arbitrarily large allocation.
+    const MAX_O_GROUPS: usize = 128;
+    const MAX_O_LORA_RANK: usize = 8192;
+    if o_groups > MAX_O_GROUPS {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.output_group_count"),
+            message: format!("o_groups {o_groups} exceeds supported maximum {MAX_O_GROUPS}"),
+        });
+    }
+    if o_lora_rank > MAX_O_LORA_RANK {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{arch}.attention.output_lora_rank"),
+            message: format!(
+                "o_lora_rank {o_lora_rank} exceeds supported maximum {MAX_O_LORA_RANK}"
+            ),
+        });
+    }
+    Ok((o_groups, o_lora_rank))
+}
+
+/// Read DeepSeek-V4.1 CSA2 attention parameters.
+///
+/// Returns `None` for every other family (or, more precisely, for every
+/// architecture that is not `DeepSeekV41`). When present: the schedule
+/// must cover every layer (`len >= num_layers`, mirroring upstream) with
+/// entries in `{0, 1, 2}` (`0` = dense, `1` = Reuse-group, `2` =
+/// compressing layer). A missing schedule on a V41 arch is
+/// `MissingMetadata` — the per-layer mode is unknowable without it, the
+/// same rationale as V4; a present-but-wrong-typed value is
+/// `InvalidMetadata`.
+///
+/// Sidecar (`parse_v41_attn_with_sidecar`): required keys absent from
+/// GGUF metadata fall back to the sibling `config.json`; a successful
+/// parse that used the sidecar warns once, naming the file and the keys.
+///
+/// Test-only shim: every non-test caller reaches the `with_sidecar`
+/// variant through `parse_config_with_sidecar`, so this `None` wrapper
+/// exists to keep the GGUF-only unit tests — which pin the no-sidecar
+/// errors — calling the same shape they always have.
+#[cfg(test)]
+pub(crate) fn parse_v41_attn(
+    data: &GgufData,
+    arch: &str,
+    architecture: &Architecture,
+    num_layers: usize,
+) -> ModelResult<Option<crate::model::V41AttnConfig>> {
+    parse_v41_attn_with_sidecar(data, arch, architecture, num_layers, None)
+}
+
+/// `parse_v41_attn` with an optional V41 sidecar (see [`V41Sidecar`]).
+/// `ModelLoader::load` supplies the sibling `config.json` when one sits
+/// next to the GGUF; pass `None` to keep strict GGUF-only semantics.
+pub(crate) fn parse_v41_attn_with_sidecar(
+    data: &GgufData,
+    arch: &str,
+    architecture: &Architecture,
+    num_layers: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<Option<crate::model::V41AttnConfig>> {
+    if !matches!(architecture, Architecture::DeepSeekV41) {
+        return Ok(None);
+    }
+    let ratios = parse_v41_schedule(data, arch, num_layers, sidecar)?;
+    let indexer = parse_v41_indexer(data, arch, num_layers, sidecar)?;
+    let (o_groups, o_lora_rank) = parse_v41_grouped_o(data, arch, sidecar)?;
+    let V41IndexerParams {
+        kv_source,
+        index_source,
+        candidate_source,
+        candidate_topk_blocks,
+        candidate_block_size,
+        index_n_heads,
+        index_head_dim,
+        index_top_k,
+        compress_rope_base,
+        engram_layer_ids,
+        dspark_target_layers,
+    } = indexer;
+    if ratios.len() > num_layers {
+        // Overlong schedules are accepted with a warning, mirroring V4:
+        // the real checkpoint may carry spare trailing entries past its
+        // layer count.
+        tracing::warn!(
+            "compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored",
+            ratios.len()
+        );
+    }
+    if let Some(sc) = sidecar {
+        // One summary line for every non-schedule key filled from the
+        // sidecar (the schedule warns at its own site, naming the file).
+        // On a successful parse, GGUF-absent + sidecar-present ⟺ used:
+        // GGUF-present keys always won, and absent-everywhere keys
+        // already errored above.
+        let used = v41_sidecar_used_suffixes(data, arch, &sc.hf);
+        if !used.is_empty() {
+            tracing::warn!(
+                "{arch} GGUF metadata lacks {} V41 key(s) ({}); values filled from sidecar {}",
+                used.len(),
+                used.join(", "),
+                sc.path.display()
+            );
+        }
+    }
+    Ok(Some(crate::model::V41AttnConfig {
+        compress_ratios: ratios.into_iter().take(num_layers).collect(),
+        kv_source,
+        index_source,
+        candidate_source,
+        candidate_topk_blocks,
+        candidate_block_size,
+        index_n_heads,
+        index_head_dim,
+        index_top_k,
+        compress_rope_base,
+        o_groups,
+        o_lora_rank,
+        engram_layer_ids,
+        dspark_target_layers,
+    }))
+}
+
+/// GGUF suffixes filled from the sidecar on a successful V41 parse:
+/// every required non-schedule key whose GGUF metadata entry is absent
+/// while the sidecar carries a value. (The schedule is excluded — its
+/// absent/placeholder cases warn at their own site, naming the file.)
+fn v41_sidecar_used_suffixes(data: &GgufData, arch: &str, hf: &HfConfig) -> Vec<&'static str> {
+    let absent = |suffix: &str| !data.metadata.contains_key(&format!("{arch}.{suffix}"));
+    let mut used = Vec::new();
+    // (GGUF suffix, sidecar-present) pairs, in `parse_v41_indexer` /
+    // `parse_v41_grouped_o` read order so the warning reads stable.
+    let checks: &[(&str, bool)] = &[
+        (
+            "attention.kv_source_layer_ids",
+            hf.kv_source_layer_ids.is_some(),
+        ),
+        (
+            "attention.index_source_layer_ids",
+            hf.index_source_layer_ids.is_some(),
+        ),
+        (
+            "attention.candidate_source_layer_id",
+            hf.candidate_source_layer_id.is_some(),
+        ),
+        (
+            "attention.candidate_topk_blocks",
+            hf.candidate_topk_blocks.is_some(),
+        ),
+        (
+            "attention.candidate_block_size",
+            hf.candidate_block_size.is_some(),
+        ),
+        ("attention.engram_layer_ids", hf.engram_layer_ids.is_some()),
+        (
+            "attention.dspark_target_layer_ids",
+            hf.dspark_target_layer_ids.is_some(),
+        ),
+        ("attention.indexer.head_count", hf.index_n_heads.is_some()),
+        ("attention.indexer.key_length", hf.index_head_dim.is_some()),
+        ("attention.indexer.top_k", hf.index_topk.is_some()),
+        (
+            "attention.compress_rope_freq_base",
+            hf.compress_rope_theta.is_some(),
+        ),
+        ("attention.output_group_count", hf.o_groups.is_some()),
+        ("attention.output_lora_rank", hf.o_lora_rank.is_some()),
+    ];
+    for (suffix, present) in checks {
+        if *present && absent(suffix) {
+            used.push(*suffix);
+        }
+    }
+    used
+}
 
 /// Model loader for GGUF files
 pub struct ModelLoader {
@@ -121,6 +922,7 @@ pub struct ModelLoader {
 impl ModelLoader {
     /// Load a model from a GGUF file path
     pub fn load<P: AsRef<Path>>(path: P) -> ModelResult<Self> {
+        let path = path.as_ref();
         let gguf = GgufFile::open(path)?;
 
         // Detect architecture
@@ -129,14 +931,27 @@ impl ModelLoader {
             .get_string("general.architecture")
             .ok_or_else(|| ModelError::MissingMetadata("general.architecture".into()))?;
 
-        let architecture = Architecture::from_gguf_str(arch_str);
+        // V4.1 reuses the `deepseek4` GGUF arch string: promotion goes
+        // through `resolve_deepseek4_arch`, the same discriminator the
+        // engine's refusal site uses, so the two cannot drift (R5).
+        let architecture = resolve_deepseek4_arch(&gguf.data, arch_str);
 
         if matches!(architecture, Architecture::Unknown) {
             return Err(ModelError::UnsupportedArchitecture(arch_str.to_string()));
         }
 
+        // V41 only: the published GGUFs omit most CSA2 keys, which the
+        // sibling `config.json` next to the GGUF carries instead. Loaded
+        // here (never for other families) and threaded into config
+        // parsing as fallback-only values.
+        let sidecar = if matches!(architecture, Architecture::DeepSeekV41) {
+            load_v41_sidecar(path)
+        } else {
+            None
+        };
+
         // Parse configuration from metadata
-        let config = Self::parse_config(&gguf, &architecture)?;
+        let config = Self::parse_config_with_sidecar(&gguf, &architecture, sidecar.as_ref())?;
 
         Ok(Self {
             gguf: Arc::new(gguf),
@@ -567,9 +1382,26 @@ impl ModelLoader {
         }))
     }
 
+    /// Strict GGUF-only entry point for the unit tests (including the GGUF
+    /// emitter round-trip in `crate::convert`): `ModelLoader::load` goes
+    /// through `parse_config_with_sidecar`, so this `None` wrapper is
+    /// test-only.
+    #[cfg(test)]
     pub(crate) fn parse_config(
         gguf: &GgufFile,
         architecture: &Architecture,
+    ) -> ModelResult<ModelConfig> {
+        Self::parse_config_with_sidecar(gguf, architecture, None)
+    }
+
+    /// [`parse_config`] with an optional V41 sidecar (see [`V41Sidecar`]).
+    /// `ModelLoader::load` supplies the sibling `config.json` when one
+    /// sits next to the GGUF; pass `None` to keep strict GGUF-only
+    /// semantics.
+    pub(crate) fn parse_config_with_sidecar(
+        gguf: &GgufFile,
+        architecture: &Architecture,
+        sidecar: Option<&V41Sidecar>,
     ) -> ModelResult<ModelConfig> {
         // GLM-5.2's real GGUF (unsloth/GLM-5.2-GGUF) declares
         // `general.architecture = "glm-dsa"` and namespaces every key under
@@ -1131,6 +1963,13 @@ impl ModelLoader {
             dsa: None,
             kda: None,
             v4_attn: Self::parse_v4_attn(&gguf.data, arch, architecture, num_layers)?,
+            v41_attn: parse_v41_attn_with_sidecar(
+                &gguf.data,
+                arch,
+                architecture,
+                num_layers,
+                sidecar,
+            )?,
             // DeepSeek V4 clamped SwiGLU (`{arch}.swiglu_clamp_exp` for
             // routed experts, `{arch}.swiglu_clamp_shexp` for the shared
             // expert; pinned from the real V4-Flash-0731 GGUF, 43 entries
@@ -4470,6 +5309,896 @@ mod tests {
         assert_eq!(mhc.mult, 4);
         assert_eq!(mhc.sinkhorn_iters, 20);
         assert!((mhc.eps - 1e-6).abs() < 1e-12);
+    }
+
+    /// Minimal `deepseek4` GGUF builder shared by the V4 / V4.1
+    /// discriminator fixtures: only the keys `detect_v41` (plus the
+    /// structural sizes a later `parse_config` needs) are present.
+    /// Returns the temp dir alongside the opened file because `GgufFile`
+    /// is mmap-backed — the dir must outlive the mapping.
+    fn write_tiny_deepseek4_gguf(
+        file_name: &str,
+        block_count: u32,
+        compress_ratios: Vec<u32>,
+    ) -> (tempfile::TempDir, GgufFile) {
+        write_tiny_deepseek4_gguf_raw(
+            file_name,
+            block_count,
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: compress_ratios
+                    .iter()
+                    .map(|&r| MetadataValue::Uint32(r))
+                    .collect(),
+            }),
+        )
+    }
+
+    /// Same builder but with a caller-supplied `compress_ratios` value, so
+    /// hostile-typed schedules (negative Int32, overflowing Uint64,
+    /// Float32/String elements, scalars) can be pinned without
+    /// duplicating every other key.
+    fn write_tiny_deepseek4_gguf_raw(
+        file_name: &str,
+        block_count: u32,
+        ratios: MetadataValue,
+    ) -> (tempfile::TempDir, GgufFile) {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        // V4.1 sharing/candidate/indexer/rope/grouped-O/engram/dspark keys.
+        // Present on both fixtures (the V4 schedule never reads them, and
+        // `detect_v41` only looks at the ratios), so the truncation helper
+        // below rebuilds "same builder, same keys otherwise" for free.
+        let u32s = |vals: &[u32]| {
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+            })
+        };
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(block_count))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.compress_ratios", ratios)
+            .metadata("deepseek4.attention.kv_source_layer_ids", u32s(&[2]))
+            .metadata("deepseek4.attention.index_source_layer_ids", u32s(&[4]))
+            .metadata(
+                "deepseek4.attention.candidate_source_layer_id",
+                MetadataValue::Uint32(3),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_topk_blocks",
+                MetadataValue::Uint32(2048),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_block_size",
+                MetadataValue::Uint32(64),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.head_count",
+                MetadataValue::Uint32(32),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.top_k",
+                MetadataValue::Uint32(512),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata(
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(8),
+            )
+            .metadata(
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(1024),
+            )
+            .metadata("deepseek4.attention.engram_layer_ids", u32s(&[1]))
+            .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[4, 5]))
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![64, 64],
+                GgmlType::F32,
+                vec![0u8; 64 * 64 * 4],
+            ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        (dir, gguf)
+    }
+
+    /// V4.1 schedule: any `1` (Reuse-group) or `2` (compressing layer)
+    /// promotes `deepseek4` to `DeepSeekV41`.
+    fn tiny_v41_gguf() -> (tempfile::TempDir, GgufFile) {
+        write_tiny_deepseek4_gguf("deepseek41.gguf", 6, vec![0, 0, 2, 2, 1, 1])
+    }
+
+    /// V4 schedule: ratios stay inside `{0,4,128}`, so no promotion.
+    fn tiny_v4_gguf() -> (tempfile::TempDir, GgufFile) {
+        write_tiny_deepseek4_gguf("deepseek4.gguf", 2, vec![0, 4])
+    }
+
+    #[test]
+    fn detect_v41_promotes_schedules_with_1_or_2() {
+        let (_v41_dir, v41) = tiny_v41_gguf(); // arch "deepseek4", ratios [0,0,2,2,1,1]
+        assert!(detect_v41(&v41.data, "deepseek4"));
+        let (_v4_dir, v4) = tiny_v4_gguf(); // ratios subset of {0,4,128}
+        assert!(!detect_v41(&v4.data, "deepseek4"));
+        assert!(!detect_v41(&v41.data, "llama"));
+    }
+
+    /// Packer reality (verified on the SHA256-clean apetersson MixedQ2):
+    /// a single-element `[0]` placeholder schedule plus `v41.*`
+    /// informational keys must still promote — the schedule alone
+    /// cannot identify these files.
+    #[test]
+    fn detect_v41_promotes_on_pack_keys_despite_placeholder_schedule() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let ratios = MetadataValue::Array(crate::gguf::MetadataArray {
+            values: vec![MetadataValue::Uint32(0)],
+        });
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(40))
+            .metadata("deepseek4.attention.compress_ratios", ratios)
+            .metadata(
+                "v41.source_repo",
+                MetadataValue::String("deepseek-ai/DeepSeek-V4.1-Flash".into()),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v41pack.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        assert!(detect_v41(&gguf.data, "deepseek4"));
+        // Same file without the pack keys stays V4.
+        let mut b2 = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(40))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Uint32(0)],
+                }),
+            );
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let path2 = dir2.path().join("v4dense.gguf");
+        b2 = b2.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b2.write_to_file(&path2).unwrap();
+        let gguf2 = GgufFile::open(&path2).unwrap();
+        assert!(!detect_v41(&gguf2.data, "deepseek4"));
+    }
+
+    /// Test-only helper: rebuilds the V41 fixture with `compress_ratios`
+    /// cut to `n` entries (same builder, same keys otherwise).
+    fn tiny_v41_gguf_truncated(n: usize) -> (tempfile::TempDir, GgufFile) {
+        let full = [0, 0, 2, 2, 1, 1];
+        write_tiny_deepseek4_gguf("deepseek41-short.gguf", 6, full[..n].to_vec())
+    }
+
+    #[test]
+    fn parse_v41_attn_accepts_012_schedule_and_sharing_ids() {
+        let (_dir, g) = tiny_v41_gguf(); // extended fixture carries kv_source/index_source/candidate/engram/dspark keys
+        let cfg = parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+        assert_eq!(cfg.kv_source, vec![2]);
+        assert_eq!(cfg.candidate_topk_blocks, 2048);
+    }
+
+    /// Bare V41 GGUF: core keys plus a schedule and the compress rope
+    /// base, but NONE of the sidecar-covered aux keys
+    /// (kv/index/candidate/engram/dspark/indexer-dims/grouped-O). Returns
+    /// the file path; the caller keeps `dir` alive (mmap-backed) and
+    /// drops a synthetic `config.json` next to it.
+    fn write_v41_bare_gguf(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        ratios: Vec<u32>,
+    ) -> std::path::PathBuf {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: ratios.iter().map(|&r| MetadataValue::Uint32(r)).collect(),
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![64, 64],
+                GgmlType::F32,
+                vec![0u8; 64 * 64 * 4],
+            ));
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        path
+    }
+
+    /// Synthetic sibling `config.json`, nested under `text_config` like
+    /// the real sidecar, so the test exercises the shared `text_config`
+    /// flattening. `schedule` is interpolated verbatim (a JSON array).
+    fn write_v41_sidecar(dir: &tempfile::TempDir, schedule: &str) -> std::path::PathBuf {
+        let json = format!(
+            r#"{{
+            "model_type": "deepseek_v41",
+            "text_config": {{
+                "compress_ratios": {schedule},
+                "kv_source_layer_ids": [2],
+                "index_source_layer_ids": [4],
+                "candidate_source_layer_id": 3,
+                "candidate_topk_blocks": 2048,
+                "candidate_block_size": 64,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 512,
+                "compress_rope_theta": 160000.0,
+                "o_groups": 8,
+                "o_lora_rank": 1024,
+                "engram_layer_ids": [1],
+                "dspark_target_layer_ids": [4, 5]
+            }}
+        }}"#
+        );
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// (a) V41 aux keys absent from the GGUF + synthetic sidecar on disk
+    /// → `ModelLoader::load` succeeds with sidecar values, while
+    /// GGUF-present keys (schedule, compress rope base) win.
+    #[test]
+    fn v41_sidecar_fallback_fills_absent_gguf_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_bare_gguf(&dir, "model.gguf", vec![0, 0, 2, 2, 1, 1]);
+        write_v41_sidecar(&dir, "[0, 0, 2, 2, 1, 1]");
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        let attn = loader
+            .config()
+            .v41_attn
+            .clone()
+            .expect("V41 config must parse");
+        // GGUF-present keys win over the sidecar.
+        assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+        assert_eq!(attn.compress_rope_base, 160000.0);
+        // Absent keys come from the sidecar.
+        assert_eq!(attn.kv_source, vec![2]);
+        assert_eq!(attn.index_source, vec![4]);
+        assert_eq!(attn.candidate_source, 3);
+        assert_eq!(attn.candidate_topk_blocks, 2048);
+        assert_eq!(attn.candidate_block_size, 64);
+        assert_eq!(attn.index_n_heads, 32);
+        assert_eq!(attn.index_head_dim, 128);
+        assert_eq!(attn.index_top_k, 512);
+        assert_eq!(attn.o_groups, 8);
+        assert_eq!(attn.o_lora_rank, 1024);
+        assert_eq!(attn.engram_layer_ids, vec![1]);
+        assert_eq!(attn.dspark_target_layers, vec![4, 5]);
+    }
+
+    /// (b) Sidecar absent too → the existing `MissingMetadata` error
+    /// (first missing key in read order: `kv_source_layer_ids`).
+    #[test]
+    fn v41_sidecar_absent_keeps_missing_metadata() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_bare_gguf(&dir, "model.gguf", vec![0, 0, 2, 2, 1, 1]);
+        match ModelLoader::load(&gguf_path).err() {
+            Some(ModelError::MissingMetadata(key)) => {
+                assert!(key.ends_with("kv_source_layer_ids"), "got key: {key}");
+            }
+            other => panic!("expected MissingMetadata, got: {other:?}"),
+        }
+    }
+
+    /// (c) GGUF schedule present but shorter than `num_layers` (the
+    /// placeholder case) + sidecar full schedule → sidecar wins. The
+    /// single-`[2]` GGUF schedule still promotes to V41 (it contains a
+    /// compressing layer), so this runs end-to-end through `load`.
+    #[test]
+    fn v41_short_gguf_schedule_prefers_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_bare_gguf(&dir, "model.gguf", vec![2]);
+        write_v41_sidecar(&dir, "[0, 0, 2, 2, 1, 1]");
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        let attn = loader
+            .config()
+            .v41_attn
+            .clone()
+            .expect("V41 config must parse");
+        assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+        assert_eq!(attn.kv_source, vec![2]);
+    }
+
+    /// (d) GGUF valid full schedule + sidecar present with a different
+    /// full schedule → GGUF wins, while still-absent keys come from the
+    /// sidecar (mixed precedence in one load).
+    #[test]
+    fn v41_full_gguf_schedule_beats_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_bare_gguf(&dir, "model.gguf", vec![0, 0, 2, 2, 1, 1]);
+        write_v41_sidecar(&dir, "[1, 1, 1, 1, 1, 1]");
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        let attn = loader
+            .config()
+            .v41_attn
+            .clone()
+            .expect("V41 config must parse");
+        assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+        assert_eq!(attn.kv_source, vec![2]);
+    }
+
+    #[test]
+    fn parse_v41_attn_rejects_v4_ratios_and_short_schedules() {
+        let (_dir, g) = tiny_v4_gguf();
+        assert!(parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 2).is_err());
+        // A truncated schedule is InvalidMetadata (not Missing): the key
+        // is present, it just covers fewer layers than `num_layers`.
+        let (_sdir, short) = tiny_v41_gguf_truncated(3); // schedule shorter than num_layers
+        match parse_v41_attn(&short.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}")
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Non-V41 architectures short-circuit to `Ok(None)` without touching
+    /// the schedule.
+    #[test]
+    fn parse_v41_attn_returns_none_for_non_v41_arch() {
+        let (_dir, g) = tiny_v41_gguf();
+        let out = parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV4, 6).unwrap();
+        assert!(out.is_none());
+    }
+
+    /// A missing schedule on a V41 arch is `MissingMetadata` — the
+    /// per-layer mode is unknowable without it.
+    #[test]
+    fn parse_v41_attn_missing_schedule_is_missing_metadata() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data
+            .metadata
+            .remove("deepseek4.attention.compress_ratios");
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::MissingMetadata(key)) => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}")
+            }
+            other => panic!("expected MissingMetadata, got: {other:?}"),
+        }
+    }
+
+    /// A present-but-wrong-typed schedule is `InvalidMetadata`, not
+    /// `MissingMetadata`.
+    #[test]
+    fn parse_v41_attn_wrong_typed_schedule_is_invalid_metadata() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.compress_ratios".to_string(),
+            MetadataValue::String("dense".to_string()),
+        );
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}")
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// The discriminator only reads the first `block_count` entries —
+    /// the parser validates and keeps exactly those — so a spare
+    /// trailing `1`/`2` past the layer count must not promote a V4 file
+    /// (H1).
+    #[test]
+    fn detect_v41_ignores_trailing_entries_past_block_count() {
+        // Valid V4 prefix [0,4] plus a spare trailing 1: stays V4.
+        let (_dir, g) = write_tiny_deepseek4_gguf("deepseek4-trail1.gguf", 2, vec![0, 4, 1]);
+        assert!(!detect_v41(&g.data, "deepseek4"));
+        // Mirror image: [0,2] in-count promotes even with a trailing 4.
+        let (_dir2, g2) = write_tiny_deepseek4_gguf("deepseek41-trail4.gguf", 2, vec![0, 2, 4]);
+        assert!(detect_v41(&g2.data, "deepseek4"));
+    }
+
+    /// Malformed discriminator inputs never promote: missing key, empty
+    /// or all-dense/V4 schedules, and hostile element types all read
+    /// false, while a scalar `Uint32(2)` still promotes.
+    #[test]
+    fn detect_v41_returns_false_on_malformed_input() {
+        let arr = |vals: Vec<MetadataValue>| {
+            MetadataValue::Array(crate::gguf::MetadataArray { values: vals })
+        };
+        let u32s = |vals: &[u32]| arr(vals.iter().map(|&v| MetadataValue::Uint32(v)).collect());
+        let overflowing = u64::from(u32::MAX) + 1;
+        // Homogeneous schedules round-trip through a file; mixed-type
+        // hostile arrays cannot (GGUF arrays are homogeneous on disk),
+        // so those patch the loaded fixture's metadata in place.
+        let cases: Vec<(&str, MetadataValue, bool)> = vec![
+            ("empty", u32s(&[]), false),
+            ("dense", u32s(&[0, 0]), false),
+            ("v4-schedule", u32s(&[0, 4, 128]), false),
+            ("scalar-zero", MetadataValue::Uint32(0), false),
+            ("scalar-two", MetadataValue::Uint32(2), true),
+            (
+                "all-negative-int32",
+                arr(vec![MetadataValue::Int32(-1), MetadataValue::Int32(-1)]),
+                false,
+            ),
+            (
+                "all-overflowing-uint64",
+                arr(vec![
+                    MetadataValue::Uint64(overflowing),
+                    MetadataValue::Uint64(overflowing),
+                ]),
+                false,
+            ),
+            (
+                "all-float",
+                arr(vec![
+                    MetadataValue::Float32(2.0),
+                    MetadataValue::Float32(2.0),
+                ]),
+                false,
+            ),
+        ];
+        for (name, ratios, expected) in cases {
+            let (_dir, g) = write_tiny_deepseek4_gguf_raw("deepseek4-case.gguf", 6, ratios);
+            assert_eq!(detect_v41(&g.data, "deepseek4"), expected, "case {name}");
+        }
+        // Mixed-type hostile elements, patched in place.
+        for (name, values) in [
+            (
+                "negative-int32",
+                vec![MetadataValue::Uint32(0), MetadataValue::Int32(-1)],
+            ),
+            (
+                "overflowing-uint64",
+                vec![MetadataValue::Uint32(0), MetadataValue::Uint64(overflowing)],
+            ),
+            (
+                "float-element",
+                vec![MetadataValue::Uint32(0), MetadataValue::Float32(2.0)],
+            ),
+            (
+                "string-element",
+                vec![
+                    MetadataValue::Uint32(0),
+                    MetadataValue::String("2".to_string()),
+                ],
+            ),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data.metadata.insert(
+                "deepseek4.attention.compress_ratios".to_string(),
+                MetadataValue::Array(crate::gguf::MetadataArray { values }),
+            );
+            assert!(!detect_v41(&g.data, "deepseek4"), "case {name}");
+        }
+        // Missing key reads false.
+        let (_mdir, mut g) = tiny_v41_gguf();
+        g.data
+            .metadata
+            .remove("deepseek4.attention.compress_ratios");
+        assert!(!detect_v41(&g.data, "deepseek4"));
+    }
+
+    /// Hostile schedule elements fail with `InvalidMetadata` naming the
+    /// element index (L6). Mixed-type arrays cannot round-trip through a
+    /// GGUF file (arrays are homogeneous on disk), so each patches the
+    /// fixture's `compress_ratios` in place with the hostile variant.
+    fn v41_base_ratios() -> Vec<MetadataValue> {
+        [0, 0, 2, 2, 1, 1]
+            .iter()
+            .map(|&r| MetadataValue::Uint32(r))
+            .collect()
+    }
+
+    fn patch_v41_ratios_with(values: Vec<MetadataValue>) -> (tempfile::TempDir, GgufFile) {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.compress_ratios".to_string(),
+            MetadataValue::Array(crate::gguf::MetadataArray { values }),
+        );
+        (_dir, g)
+    }
+
+    fn assert_v41_ratio_rejected(name: &str, index: usize, g: &GgufFile) {
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, message }) => {
+                assert!(
+                    key.ends_with("compress_ratios"),
+                    "case {name}, got key: {key}"
+                );
+                assert!(
+                    message.contains(&format!("[{index}]")),
+                    "case {name}, index [{index}] missing from: {message}"
+                );
+            }
+            other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_v41_attn_rejects_negative_int32_ratio() {
+        let mut values = v41_base_ratios();
+        values[1] = MetadataValue::Int32(-1);
+        let (_dir, g) = patch_v41_ratios_with(values);
+        assert_v41_ratio_rejected("negative-int32", 1, &g);
+    }
+
+    #[test]
+    fn parse_v41_attn_rejects_overflowing_uint64_ratio() {
+        let mut values = v41_base_ratios();
+        values[3] = MetadataValue::Uint64(u64::from(u32::MAX) + 1);
+        let (_dir, g) = patch_v41_ratios_with(values);
+        assert_v41_ratio_rejected("overflowing-uint64", 3, &g);
+    }
+
+    #[test]
+    fn parse_v41_attn_rejects_float_ratio() {
+        let mut values = v41_base_ratios();
+        values[4] = MetadataValue::Float32(1.0);
+        let (_dir, g) = patch_v41_ratios_with(values);
+        assert_v41_ratio_rejected("float-element", 4, &g);
+    }
+
+    /// Id lists use strict element checks plus length and range bounds
+    /// (H2): negative Int32 and overflowing Uint64 entries are rejected
+    /// rather than wrapped, out-of-range ids are rejected, and absurdly
+    /// long lists are rejected without being trusted.
+    #[test]
+    fn req_arr_rejects_negative_int32() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.kv_source_layer_ids".to_string(),
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vec![MetadataValue::Uint32(1), MetadataValue::Int32(-1)],
+            }),
+        );
+        assert!(matches!(
+            parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6),
+            Err(ModelError::InvalidMetadata { .. })
+        ));
+    }
+
+    #[test]
+    fn req_arr_rejects_overflowing_uint64() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.kv_source_layer_ids".to_string(),
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vec![
+                    MetadataValue::Uint32(1),
+                    MetadataValue::Uint64(u64::from(u32::MAX) + 1),
+                ],
+            }),
+        );
+        assert!(matches!(
+            parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6),
+            Err(ModelError::InvalidMetadata { .. })
+        ));
+    }
+
+    #[test]
+    fn id_lists_reject_out_of_range() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.engram_layer_ids".to_string(),
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vec![MetadataValue::Uint32(999999)],
+            }),
+        );
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, message }) => {
+                assert!(key.contains("engram_layer_ids"), "got key: {key}");
+                assert!(message.contains("num_layers"), "got: {message}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn id_lists_reject_absurd_length() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.dspark_target_layer_ids".to_string(),
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vec![MetadataValue::Uint32(1); 10_000],
+            }),
+        );
+        assert!(matches!(
+            parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6),
+            Err(ModelError::InvalidMetadata { .. })
+        ));
+    }
+
+    /// A 200_000-entry valid schedule is rejected before copying (M2) —
+    /// not materialized twice and warned about.
+    #[test]
+    fn parse_v41_attn_rejects_absurdly_overlong_schedule() {
+        let (_dir, g) = write_tiny_deepseek4_gguf("deepseek41-huge.gguf", 6, vec![0u32; 200_000]);
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}")
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// A mildly overlong schedule (spare trailing entries within slack)
+    /// still parses and truncates to `num_layers` (M2).
+    #[test]
+    fn parse_v41_attn_truncates_mildly_overlong_schedule() {
+        let (_dir, g) =
+            write_tiny_deepseek4_gguf("deepseek41-spare.gguf", 6, vec![0, 0, 2, 2, 1, 1, 0, 0]);
+        let cfg = parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+    }
+
+    /// Candidate-pool geometry must be nonzero and bounded (M1): zero,
+    /// `u32::MAX`, and ceiling-busting values all fail load.
+    #[test]
+    fn parse_v41_attn_rejects_bad_candidate_geometry() {
+        for (name, topk, block) in [
+            ("zero-topk", 0u32, 64u32),
+            ("zero-block", 2048u32, 0u32),
+            ("max-topk", u32::MAX, 64u32),
+            ("max-block", 2048u32, u32::MAX),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data.metadata.insert(
+                "deepseek4.attention.candidate_topk_blocks".to_string(),
+                MetadataValue::Uint32(topk),
+            );
+            g.data.metadata.insert(
+                "deepseek4.attention.candidate_block_size".to_string(),
+                MetadataValue::Uint32(block),
+            );
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key, .. }) => {
+                    assert!(key.contains("candidate_"), "case {name}, got key: {key}");
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// Required V41 keys absent from the fixture are `MissingMetadata`
+    /// naming the key (H6): each case rebuilds the tiny V41 fixture minus
+    /// one key.
+    #[test]
+    fn parse_v41_attn_missing_required_keys_is_missing_metadata() {
+        for (name, key, suffix) in [
+            (
+                "kv_source",
+                "deepseek4.attention.kv_source_layer_ids",
+                "kv_source_layer_ids",
+            ),
+            (
+                "engram",
+                "deepseek4.attention.engram_layer_ids",
+                "engram_layer_ids",
+            ),
+            (
+                "output_group_count",
+                "deepseek4.attention.output_group_count",
+                "output_group_count",
+            ),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data.metadata.remove(key);
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::MissingMetadata(got)) => {
+                    assert!(got.ends_with(suffix), "case {name}, got key: {got}");
+                }
+                other => panic!("case {name}: expected MissingMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// Present-but-wrong-typed required V41 keys are `InvalidMetadata`
+    /// (H6): `candidate_source_layer_id` as a `String`, and
+    /// `kv_source_layer_ids` as a `Float32` array.
+    #[test]
+    fn parse_v41_attn_wrong_typed_required_keys_is_invalid_metadata() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.candidate_source_layer_id".to_string(),
+            MetadataValue::String("not-a-layer".to_string()),
+        );
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("candidate_source_layer_id"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+        let (_dir2, mut g2) = tiny_v41_gguf();
+        g2.data.metadata.insert(
+            "deepseek4.attention.kv_source_layer_ids".to_string(),
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vec![MetadataValue::Float32(2.0)],
+            }),
+        );
+        match parse_v41_attn(&g2.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("kv_source_layer_ids"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Zero indexer dims are rejected (H7): a zero `head_count`,
+    /// `key_length`, or `top_k` sizes an empty selection buffer.
+    #[test]
+    fn parse_v41_attn_rejects_zero_indexer_dims() {
+        for (name, key, suffix) in [
+            (
+                "zero-head-count",
+                "deepseek4.attention.indexer.head_count",
+                "head_count",
+            ),
+            (
+                "zero-key-length",
+                "deepseek4.attention.indexer.key_length",
+                "key_length",
+            ),
+            ("zero-top-k", "deepseek4.attention.indexer.top_k", "top_k"),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data
+                .metadata
+                .insert(key.to_string(), MetadataValue::Uint32(0));
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key: got, .. }) => {
+                    assert!(got.ends_with(suffix), "case {name}, got key: {got}");
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// Absurd indexer dims are rejected (H7): they size per-layer
+    /// `[max_seq_len, index_head_dim]` selection buffers.
+    #[test]
+    fn parse_v41_attn_rejects_oversize_indexer() {
+        for (name, key, suffix, value) in [
+            (
+                "oversize-head-count",
+                "deepseek4.attention.indexer.head_count",
+                "head_count",
+                5000u32,
+            ),
+            (
+                "oversize-key-length",
+                "deepseek4.attention.indexer.key_length",
+                "key_length",
+                5000u32,
+            ),
+            (
+                "oversize-top-k",
+                "deepseek4.attention.indexer.top_k",
+                "top_k",
+                70000u32,
+            ),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data
+                .metadata
+                .insert(key.to_string(), MetadataValue::Uint32(value));
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key: got, .. }) => {
+                    assert!(got.ends_with(suffix), "case {name}, got key: {got}");
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// A non-finite or non-positive compress rope base NaNs every RoPE
+    /// table (H7).
+    #[test]
+    fn parse_v41_attn_rejects_nonpositive_rope_base() {
+        for (name, value) in [
+            ("zero", 0.0f32),
+            ("negative", -1.0f32),
+            ("nan", f32::NAN),
+            ("inf", f32::INFINITY),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data.metadata.insert(
+                "deepseek4.attention.compress_rope_freq_base".to_string(),
+                MetadataValue::Float32(value),
+            );
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key, .. }) => {
+                    assert!(
+                        key.ends_with("compress_rope_freq_base"),
+                        "case {name}, got key: {key}"
+                    );
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// Grouped-O geometry must be nonzero (H7): dense layers need it too.
+    #[test]
+    fn parse_v41_attn_rejects_zero_o_geometry() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.output_group_count".to_string(),
+            MetadataValue::Uint32(0),
+        );
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("output_group_count"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Grouped-O geometry is ceiling-bounded (H7): it sizes the per-layer
+    /// grouped-O projections (real checkpoint: 8 / 1024).
+    #[test]
+    fn parse_v41_attn_rejects_oversize_o_geometry() {
+        for (name, key, suffix, value) in [
+            (
+                "oversize-groups",
+                "deepseek4.attention.output_group_count",
+                "output_group_count",
+                129u32,
+            ),
+            (
+                "oversize-rank",
+                "deepseek4.attention.output_lora_rank",
+                "output_lora_rank",
+                8193u32,
+            ),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data
+                .metadata
+                .insert(key.to_string(), MetadataValue::Uint32(value));
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key: got, .. }) => {
+                    assert!(got.ends_with(suffix), "case {name}, got key: {got}");
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
     }
 
     /// A compress schedule shorter than the layer count fails load.

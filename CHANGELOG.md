@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- DeepSeek-V4.1-Flash (`deepseek4.1` GGUF) arch + config only: `Architecture::DeepSeekV41` detection (V4 schedule discriminator), `V41AttnConfig` with strict `parse_v41_attn` (CSA2 full/reindex/reuse, `k_c`, indexer), engine dispatch stub plus a loud distributed refusal. Forward pass lands in Plan 2.
+- DeepSeek-V4.1 promotion rule: any `deepseek4` file whose schedule contains 1/2 now loads as V4.1 and its forward errors until Plan 2.
+- DeepSeek-V4.1 is GGUF-only in Plan 1; the SafeTensors/`config.json` mapping lands with Plan 2+.
+- Plan 2 (forward) / Plan 3 (sharding) loan terms: the V41 distributed-refusal message and the `detect_v41` promotion shim stay until Plan 2 lands the forward path (refusal message removed then) and Plan 3 lands `ExpertService` sharding (promotion/shard gating revisited then).
+
+### Changed
+
+- `ModelConfig` is now `#[non_exhaustive]` (it grows a field per model family, most recently `v41_attn`): external exhaustive `ModelConfig` literals must add `..Default::default()`.
+
 ## [0.22.0] - 2026-09-11
 
 ### Added

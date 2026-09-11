@@ -103,8 +103,13 @@ pub struct AttentionLayerConfig {
     pub sliding_window: usize,
 }
 
-/// Full model configuration
+/// Full model configuration.
+///
+/// `#[non_exhaustive]`: new model families add fields (e.g. `v41_attn`),
+/// and each addition would otherwise break every downstream exhaustive
+/// literal. Construct with `..Default::default()` for the remaining fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelConfig {
     /// Vocabulary size
     pub vocab_size: usize,
@@ -217,6 +222,10 @@ pub struct ModelConfig {
     /// every other family.
     #[serde(default)]
     pub v4_attn: Option<V4AttnConfig>,
+    /// CSA2 compressed-attention parameters (DeepSeek V4.1). `None` for
+    /// every other family.
+    #[serde(default)]
+    pub v41_attn: Option<V41AttnConfig>,
 }
 
 /// Per-layer clamped-SwiGLU limits, DeepSeek V4 (`Expert` in the
@@ -292,6 +301,72 @@ pub struct V4AttnConfig {
     pub o_lora_rank: usize,
 }
 
+/// CSA2 compressed-attention parameters (DeepSeek V4.1): the per-layer
+/// compress schedule (`0` = dense, `1` = Reuse-group, `2` = compressing
+/// layer) plus the cross-layer KV/index sharing ids, the candidate-pool
+/// geometry, the indexer geometry, the compress-path rope base, the
+/// grouped-O geometry, and the engram/DSpark layer lists. Mirrors the
+/// loader's strictness: ratios validated to `{0, 1, 2}` at parse, every
+/// other key required on a V41 arch (a missing schedule is
+/// `MissingMetadata` — the per-layer mode is unknowable without it; a
+/// present-but-wrong-typed value is `InvalidMetadata`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V41AttnConfig {
+    /// Per-layer compression ratio (`{arch}.attention.compress_ratios`),
+    /// length `== num_layers`.
+    pub compress_ratios: Vec<u32>,
+    /// KV-sharing source layers (`{arch}.attention.kv_source_layer_ids`).
+    pub kv_source: Vec<u32>,
+    /// Index-sharing source layers
+    /// (`{arch}.attention.index_source_layer_ids`).
+    pub index_source: Vec<u32>,
+    /// Candidate-pool source layer
+    /// (`{arch}.attention.candidate_source_layer_id`).
+    pub candidate_source: u32,
+    /// Candidate-pool top-k blocks
+    /// (`{arch}.attention.candidate_topk_blocks`).
+    pub candidate_topk_blocks: usize,
+    /// Candidate-pool block size
+    /// (`{arch}.attention.candidate_block_size`).
+    pub candidate_block_size: usize,
+    /// Indexer heads (`{arch}.attention.indexer.head_count`, 32).
+    pub index_n_heads: usize,
+    /// Indexer head dim (`{arch}.attention.indexer.key_length`, 128).
+    pub index_head_dim: usize,
+    /// Indexer top-k (`{arch}.attention.indexer.top_k`, 512).
+    pub index_top_k: usize,
+    /// Compress-path rope base
+    /// (`{arch}.attention.compress_rope_freq_base`, 160000.0).
+    pub compress_rope_base: f32,
+    /// Grouped-O output groups (`{arch}.attention.output_group_count`, 8).
+    ///
+    /// `#[serde(default)]`: a missing key deserializes to `0`, which the
+    /// downstream builder rejects loudly — the same failure as a
+    /// zero-valued key today, never a silently valid config. Contrast the
+    /// other V41 keys (schedule, sharing ids, candidate geometry, rope
+    /// base): those have no serde default and fail at parse time as
+    /// `MissingMetadata`/`InvalidMetadata` instead.
+    #[serde(default)]
+    pub o_groups: usize,
+    /// Per-group output LoRA rank (`{arch}.attention.output_lora_rank`,
+    /// 1024).
+    ///
+    /// `#[serde(default)]`: see `o_groups` — missing deserializes to `0`
+    /// and fails loudly downstream, same as today.
+    #[serde(default)]
+    pub o_lora_rank: usize,
+    /// Engram conditional-memory layers
+    /// (`{arch}.attention.engram_layer_ids`).
+    pub engram_layer_ids: Vec<u32>,
+    /// DSpark draft-target layers
+    /// (`{arch}.attention.dspark_target_layer_ids`).
+    ///
+    /// The field name drops the key's `_ids` suffix to match the
+    /// loader-local `V41IndexerParams` member it is copied from verbatim;
+    /// the GGUF metadata key keeps the suffix.
+    pub dspark_target_layers: Vec<u32>,
+}
+
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
@@ -339,6 +414,7 @@ impl Default for ModelConfig {
             kda: None,
             mhc: None,
             v4_attn: None,
+            v41_attn: None,
             swiglu_clamp: SwigluClampConfig::default(),
         }
     }
@@ -438,6 +514,7 @@ impl ModelConfig {
             kda: None,
             mhc: None,
             v4_attn: None,
+            v41_attn: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
@@ -516,6 +593,7 @@ impl ModelConfig {
             kda: None,
             mhc: None,
             v4_attn: None,
+            v41_attn: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
@@ -1172,6 +1250,30 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Absent `o_groups`/`o_lora_rank` keys deserialize to `0` (never a
+    /// silently valid config — the downstream builder rejects them); every
+    /// other V41 key stays required at parse.
+    #[test]
+    fn v41_attn_missing_grouped_o_keys_deserialize_to_zero() {
+        let cfg: V41AttnConfig = serde_json::from_value(serde_json::json!({
+            "compress_ratios": [0],
+            "kv_source": [0],
+            "index_source": [0],
+            "candidate_source": 0,
+            "candidate_topk_blocks": 1,
+            "candidate_block_size": 1,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_top_k": 512,
+            "compress_rope_base": 160000.0,
+            "engram_layer_ids": [],
+            "dspark_target_layers": []
+        }))
+        .expect("V41AttnConfig without grouped-O keys must parse");
+        assert_eq!(cfg.o_groups, 0);
+        assert_eq!(cfg.o_lora_rank, 0);
     }
 
     #[test]

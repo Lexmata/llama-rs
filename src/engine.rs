@@ -598,6 +598,84 @@ fn validate_dsa_top_k(dsa_enabled: bool, dsa_top_k: Option<usize>) -> Result<(),
     Ok(())
 }
 
+/// Whether the `deepseek4` compress schedule reads as a well-formed V4
+/// schedule: every entry a Uint32-style value in `{0, 4, 128}` (V4's only
+/// ratios — dense, CSA, HCA) and at least `block_count` entries long.
+///
+/// Used only to name the `--distributed` refusal correctly. A resolved-V4
+/// file whose schedule is absent is a V4 file; one whose schedule is
+/// present but fails this check is not a V4 file — `detect_v41` already
+/// ruled out a well-formed V41 schedule, so what remains is a `deepseek4`
+/// file with a corrupt schedule, and the refusal says so (naming V4.1 and
+/// Plan 3) rather than mislabeling it V4. Element strictness mirrors the
+/// loader's `validate_u32_entries` (Uint32 / non-negative Int32 / fitting
+/// Uint64; anything else is malformed, never coerced).
+fn deepseek4_schedule_reads_as_v4(data: &crate::gguf::GgufData, arch_str: &str) -> bool {
+    use crate::gguf::MetadataValue;
+
+    let ratios_key = format!("{arch_str}.attention.compress_ratios");
+    let num_layers = match data.get_u32(&format!("{arch_str}.block_count")) {
+        Some(n) => n as usize,
+        None => return false,
+    };
+    let Some(raw) = data.metadata.get(&ratios_key) else {
+        return false;
+    };
+    let entries: Vec<u32> = match raw {
+        MetadataValue::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.values.len());
+            for v in &arr.values {
+                match v {
+                    MetadataValue::Uint32(x) => out.push(*x),
+                    MetadataValue::Int32(x) if *x >= 0 => out.push(*x as u32),
+                    MetadataValue::Uint64(x) if *x <= u32::MAX as u64 => out.push(*x as u32),
+                    _ => return false,
+                }
+            }
+            out
+        }
+        MetadataValue::Uint32(x) => vec![*x],
+        _ => return false,
+    };
+    entries.len() >= num_layers
+        && entries
+            .into_iter()
+            .take(num_layers)
+            .all(|r| r == 0 || r == 4 || r == 128)
+}
+
+/// A selected compute backend plus the model that runs on it: the return
+/// shape of the `select_*_model` dispatch arms (named so the fallible arms
+/// stay under clippy's `type_complexity` threshold).
+type SelectedModel = (Arc<dyn Backend>, Box<dyn Model>);
+
+/// DeepSeek-V4.1 placeholder: Plan 1 wires config + dispatch; the forward
+/// path lands in Plan 2. Any forward attempt fails loudly rather than
+/// running another architecture's math.
+struct DeepSeekV41Stub {
+    config: ModelConfig,
+}
+
+impl Model for DeepSeekV41Stub {
+    fn forward(
+        &self,
+        _tokens: &[u32],
+        _ctx: &mut InferenceContext,
+    ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+        Err(crate::model::ModelError::UnsupportedArchitecture(
+            "DeepSeek-V4.1 forward lands in Plan 2".into(),
+        ))
+    }
+
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn architecture(&self) -> Architecture {
+        Architecture::DeepSeekV41
+    }
+}
+
 impl Engine {
     /// Load a model and create an inference engine.
     ///
@@ -873,14 +951,46 @@ impl Engine {
             // here and can say plainly what is wrong.
             // Loan term: lift (here and in the shard's own refusal) once
             // a sharded V4 forward exists; until then both refusals stay.
-            if let Some(arch_str) = gguf.data.get_string("general.architecture")
-                && Architecture::from_gguf_str(arch_str) == Architecture::DeepSeekV4
-            {
-                return Err(EngineError::Model(
-                    crate::model::ModelError::UnsupportedArchitecture(
-                        crate::model::deepseek_v4::V4_DISTRIBUTED_UNSUPPORTED.to_string(),
-                    ),
-                ));
+            if let Some(arch_str) = gguf.data.get_string("general.architecture") {
+                // V4.1 reuses the `deepseek4` arch string: resolve via the
+                // same promotion helper the loader uses (R5), so the
+                // refusal names the right model and the two sites cannot
+                // drift. NB: the raw `arch_str` is passed —
+                // `general.architecture` is lowercase by convention.
+                match crate::model::resolve_deepseek4_arch(&gguf.data, arch_str) {
+                    Architecture::DeepSeekV41 => {
+                        return Err(EngineError::Model(
+                            crate::model::ModelError::UnsupportedArchitecture(
+                                crate::model::V41_DISTRIBUTED_UNSUPPORTED.to_string(),
+                            ),
+                        ));
+                    }
+                    Architecture::DeepSeekV4 => {
+                        // Three states: no schedule key at all, or a
+                        // well-formed V4 schedule, is a V4 file; a present
+                        // but unreadable schedule is a `deepseek4`-family
+                        // file whose V4.1 schedule is corrupt — name that
+                        // (V4.1, Plan 3), not V4.
+                        let ratios_key = format!("{arch_str}.attention.compress_ratios");
+                        if gguf.data.metadata.contains_key(&ratios_key)
+                            && !deepseek4_schedule_reads_as_v4(&gguf.data, arch_str)
+                        {
+                            return Err(EngineError::Model(
+                                crate::model::ModelError::UnsupportedArchitecture(
+                                    "DeepSeek-V4.1 schedule present but unreadable \
+                                     (deepseek4 family, V4.1 schedule corrupt — see Plan 3)"
+                                        .to_string(),
+                                ),
+                            ));
+                        }
+                        return Err(EngineError::Model(
+                            crate::model::ModelError::UnsupportedArchitecture(
+                                crate::model::deepseek_v4::V4_DISTRIBUTED_UNSUPPORTED.to_string(),
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
             }
             return Self::load_distributed(config, gguf, tokenizer, &cluster_path);
         }
@@ -924,6 +1034,16 @@ impl Engine {
         );
 
         let arch = loader.architecture();
+        // M5: a `deepseek4` file promotes to V4.1 in the loader when its
+        // schedule contains 1/2 — an existing `deepseek4` checkpoint that
+        // used to load as V4 now loads as V4.1 (stub forward until Plan
+        // 2). Say so at promotion time, naming the file and the rule.
+        if arch == Architecture::DeepSeekV41 {
+            tracing::warn!(
+                "{}: schedule contains 1/2 → loading as DeepSeek-V4.1; forward errors until Plan 2",
+                config.model_path
+            );
+        }
         // Before any dispatch: an architecture we can configure but cannot
         // run must be refused here, not discovered as a missing tensor.
         reject_unimplemented_forward_path(arch)?;
@@ -938,6 +1058,8 @@ impl Engine {
         } else if arch == Architecture::GlmMoeDsa {
             let ds_model = crate::model::glm::build_glm_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+        } else if arch == Architecture::DeepSeekV41 {
+            Self::select_v41_model(&model_config, &config)?
         } else if arch == Architecture::DeepSeekV4 {
             let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
             Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
@@ -1122,6 +1244,8 @@ impl Engine {
             if architecture == Architecture::GlmMoeDsa {
                 let ds_model = crate::model::glm::build_glm_model(&loader)?;
                 Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+            } else if architecture == Architecture::DeepSeekV41 {
+                Self::select_v41_model(&model_config, &config)?
             } else if architecture == Architecture::DeepSeekV4 {
                 // GGUF-only for now (the SafeTensors side carries no V4
                 // fields); the builder says exactly what is missing.
@@ -1900,6 +2024,61 @@ impl Engine {
             Arc::new(crate::backend::cpu::CpuBackend::new()),
             Box::new(v4_model),
         )
+    }
+
+    /// V41 model selection (Plan 1): the config parses, but there is no
+    /// forward path yet, so every load yields a CPU-backed stub whose
+    /// forward names Plan 2. `--gpu` degrades to CPU with a warning —
+    /// the same posture as the V4 non-CUDA fallback.
+    ///
+    /// Fallible: the loader validates `v41_attn` before dispatch, but the
+    /// stub is the last gate before a load succeeds, and a config reaching
+    /// here without a parsed schedule (or with degenerate grouped-O
+    /// geometry, or a short schedule) must fail `Engine::load` rather than
+    /// serve a stub for a model whose geometry was never validated.
+    fn select_v41_model(
+        model_config: &ModelConfig,
+        engine_config: &EngineConfig,
+    ) -> Result<SelectedModel, EngineError> {
+        let attn = model_config.v41_attn.as_ref().ok_or_else(|| {
+            EngineError::Model(crate::model::ModelError::MissingMetadata(
+                "deepseek4.attention.compress_ratios".to_string(),
+            ))
+        })?;
+        if attn.o_groups == 0 || attn.o_lora_rank == 0 {
+            return Err(EngineError::Model(
+                crate::model::ModelError::InvalidMetadata {
+                    key: "deepseek4.attention.output_group_count".to_string(),
+                    message: format!(
+                        "o_groups {} and o_lora_rank {} must both be nonzero",
+                        attn.o_groups, attn.o_lora_rank
+                    ),
+                },
+            ));
+        }
+        if attn.compress_ratios.len() < model_config.num_layers {
+            return Err(EngineError::Model(
+                crate::model::ModelError::InvalidMetadata {
+                    key: "deepseek4.attention.compress_ratios".to_string(),
+                    message: format!(
+                        "compress_ratios len {} < num_layers {}",
+                        attn.compress_ratios.len(),
+                        model_config.num_layers
+                    ),
+                },
+            ));
+        }
+        if engine_config.use_gpu {
+            tracing::warn!(
+                "GPU requested but DeepSeek-V4.1 has no GPU forward yet (Plan 2); using CPU stub"
+            );
+        }
+        Ok((
+            Arc::new(crate::backend::cpu::CpuBackend::new()),
+            Box::new(DeepSeekV41Stub {
+                config: model_config.clone(),
+            }),
+        ))
     }
 
     /// Returns the generated text (not including the prompt).
@@ -3151,6 +3330,450 @@ mod tests {
         assert!(
             msg.contains("DeepSeek-V4") && msg.contains("distributed"),
             "the refusal must name the model and the mode, got: {msg}"
+        );
+    }
+
+    /// Minimal 2-layer V41 GGUF: the V4 engine fixture above with a
+    /// `[0, 2]` schedule (so `detect_v41` promotes it to `DeepSeekV41`)
+    /// plus every `parse_v41_attn`-required key. Weights mirror the V4
+    /// fixture but are never read — Plan 1 dispatches to a stub before
+    /// any tensor is materialized.
+    fn write_tiny_v41_gguf_for_engine_test() -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
+
+        fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+            vals.iter().flat_map(|f| f.to_le_bytes()).collect()
+        }
+        fn varied(n: usize, seed: u32) -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 2654435761 + seed as usize) % 2000) as f32) / 1000.0 - 1.0)
+                .collect()
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_v41.gguf");
+        let arch = "deepseek4";
+
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture(arch)
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(32))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(64))
+            .metadata(
+                "deepseek4.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-6),
+            )
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.attention.key_length", MetadataValue::Uint32(4))
+            .metadata("deepseek4.attention.value_length", MetadataValue::Uint32(4))
+            .metadata("deepseek4.attention.q_lora_rank", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.attention.sliding_window",
+                MetadataValue::Uint32(4),
+            )
+            .metadata("deepseek4.rope.dimension_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.expert_gating_func", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(8),
+            )
+            .metadata("deepseek4.expert_shared_count", MetadataValue::Uint32(1))
+            .metadata("deepseek4.expert_weights_norm", MetadataValue::Bool(true))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(MetadataArray {
+                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(2)],
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.kv_source_layer_ids",
+                MetadataValue::Array(MetadataArray {
+                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(0)],
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.index_source_layer_ids",
+                MetadataValue::Array(MetadataArray {
+                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(0)],
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_source_layer_id",
+                MetadataValue::Uint32(0),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_topk_blocks",
+                MetadataValue::Uint32(4),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_block_size",
+                MetadataValue::Uint32(16),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.head_count",
+                MetadataValue::Uint32(2),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.key_length",
+                MetadataValue::Uint32(4),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.top_k",
+                MetadataValue::Uint32(8),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata(
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(1),
+            )
+            .metadata(
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(2),
+            )
+            .metadata(
+                "deepseek4.attention.engram_layer_ids",
+                MetadataValue::Array(MetadataArray {
+                    values: vec![MetadataValue::Uint32(1)],
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.dspark_target_layer_ids",
+                MetadataValue::Array(MetadataArray {
+                    values: vec![MetadataValue::Uint32(1)],
+                }),
+            )
+            .metadata("deepseek4.hyper_connection.count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.hyper_connection.sinkhorn_iterations",
+                MetadataValue::Uint32(20),
+            )
+            .metadata(
+                "deepseek4.hyper_connection.epsilon",
+                MetadataValue::Float32(1e-6),
+            )
+            .metadata(
+                "tokenizer.ggml.tokens",
+                MetadataValue::Array(MetadataArray {
+                    values: (0..32)
+                        .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                        .collect(),
+                }),
+            );
+
+        let mut b = b;
+        let put = |b: GgufBuilder, name: String, dims: Vec<u64>, vals: Vec<f32>| {
+            let bytes = f32_bytes(&vals);
+            b.tensor(TensorToWrite::new(&name, dims, GgmlType::F32, bytes))
+        };
+        b = put(
+            b,
+            "token_embd.weight".into(),
+            vec![8, 32],
+            varied(8 * 32, 1),
+        );
+        b = put(b, "output_norm.weight".into(), vec![8], varied(8, 2));
+        b = put(b, "output.weight".into(), vec![8, 32], varied(8 * 32, 3));
+        b = put(b, "output_hc_fn.weight".into(), vec![16, 2], varied(32, 4));
+        b = put(b, "output_hc_base.weight".into(), vec![2], varied(2, 5));
+        b = put(b, "output_hc_scale.weight".into(), vec![1], vec![1.0]);
+        for layer in 0..2 {
+            let p = format!("blk.{layer}");
+            let t = |n: &str| format!("{p}.{n}");
+            let s = 100 * (layer as u32 + 1);
+            b = put(b, t("attn_norm.weight"), vec![8], varied(8, s));
+            b = put(b, t("attn_q_a.weight"), vec![8, 4], varied(32, s + 1));
+            b = put(b, t("attn_q_a_norm.weight"), vec![4], varied(4, s + 2));
+            b = put(b, t("attn_q_b.weight"), vec![4, 8], varied(32, s + 3));
+            b = put(b, t("attn_kv.weight"), vec![8, 4], varied(32, s + 4));
+            b = put(b, t("attn_kv_a_norm.weight"), vec![4], varied(4, s + 5));
+            b = put(b, t("attn_sinks.weight"), vec![2], varied(2, s + 6));
+            b = put(b, t("attn_output_a.weight"), vec![8, 2], varied(16, s + 7));
+            b = put(b, t("attn_output_b.weight"), vec![2, 8], varied(16, s + 8));
+            b = put(b, t("ffn_norm.weight"), vec![8], varied(8, s + 9));
+            b = put(b, t("ffn_gate_inp.weight"), vec![8, 4], varied(32, s + 10));
+            b = put(b, t("exp_probs_b.bias"), vec![4], varied(4, s + 11));
+            b = put(
+                b,
+                t("ffn_gate_exps.weight"),
+                vec![8, 8, 4],
+                varied(256, s + 12),
+            );
+            b = put(
+                b,
+                t("ffn_up_exps.weight"),
+                vec![8, 8, 4],
+                varied(256, s + 13),
+            );
+            b = put(
+                b,
+                t("ffn_down_exps.weight"),
+                vec![8, 8, 4],
+                varied(256, s + 14),
+            );
+            b = put(
+                b,
+                t("ffn_gate_shexp.weight"),
+                vec![8, 8],
+                varied(64, s + 15),
+            );
+            b = put(b, t("ffn_up_shexp.weight"), vec![8, 8], varied(64, s + 16));
+            b = put(
+                b,
+                t("ffn_down_shexp.weight"),
+                vec![8, 8],
+                varied(64, s + 17),
+            );
+            b = put(b, t("hc_attn_fn.weight"), vec![16, 8], varied(128, s + 18));
+            b = put(b, t("hc_attn_base.weight"), vec![8], varied(8, s + 19));
+            b = put(b, t("hc_attn_scale.weight"), vec![3], varied(3, s + 20));
+            b = put(b, t("hc_ffn_fn.weight"), vec![16, 8], varied(128, s + 21));
+            b = put(b, t("hc_ffn_base.weight"), vec![8], varied(8, s + 22));
+            b = put(b, t("hc_ffn_scale.weight"), vec![3], varied(3, s + 23));
+        }
+
+        b.write_to_file(&path).expect("write tiny V41 gguf");
+        (dir, path)
+    }
+
+    /// The V41 dispatch arm loads a real fixture through `Engine::load` on
+    /// the CPU backend; forward must fail loudly naming Plan 2 rather than
+    /// running another architecture's math.
+    #[test]
+    fn v41_dispatch_selects_cpu_stub_and_refuses_distributed() {
+        let (_dir, path) = write_tiny_v41_gguf_for_engine_test();
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(engine.backend().name(), "cpu");
+        assert_eq!(
+            engine.model().architecture(),
+            Architecture::DeepSeekV41,
+            "the dispatch arm must serve the V41 identity, not V4"
+        );
+        assert!(
+            engine.model_config().v41_attn.is_some(),
+            "a dispatched V41 engine must carry the parsed CSA2 config"
+        );
+        let err = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .unwrap_err();
+        match err {
+            crate::model::ModelError::UnsupportedArchitecture(msg) => {
+                assert!(msg.contains("Plan 2"), "got: {msg}");
+            }
+            other => panic!("expected UnsupportedArchitecture, got: {other:?}"),
+        }
+    }
+
+    /// `--gpu` on a V41 model degrades to the CPU stub — the same posture
+    /// as the V4 non-CUDA fallback: load succeeds, the backend is CPU, the
+    /// architecture is V41, and forward still names Plan 2.
+    #[test]
+    fn v41_with_gpu_requested_degrades_to_cpu_stub() {
+        let (_dir, path) = write_tiny_v41_gguf_for_engine_test();
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: true,
+            ..Default::default()
+        })
+        .expect("V41 + --gpu must degrade to CPU, not fail load");
+        assert_eq!(engine.backend().name(), "cpu");
+        assert_eq!(
+            engine.model().architecture(),
+            Architecture::DeepSeekV41,
+            "a degraded V41 engine must still report the V41 identity"
+        );
+        let err = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .unwrap_err();
+        assert!(err.to_string().contains("Plan 2"), "got: {err}");
+    }
+
+    /// `select_v41_model` validates the parsed CSA2 config at both dispatch
+    /// sites: a missing schedule, zeroed grouped-O geometry, or a schedule
+    /// shorter than the layer count fails `Engine::load` instead of serving
+    /// a stub for a model whose geometry was never validated.
+    #[test]
+    fn select_v41_model_rejects_unvalidated_configs() {
+        use crate::model::{ModelError, V41AttnConfig};
+
+        fn config_with(attn: Option<V41AttnConfig>) -> ModelConfig {
+            ModelConfig {
+                num_layers: 2,
+                v41_attn: attn,
+                ..Default::default()
+            }
+        }
+        fn valid_attn() -> V41AttnConfig {
+            V41AttnConfig {
+                compress_ratios: vec![0, 2],
+                o_groups: 1,
+                o_lora_rank: 2,
+                ..Default::default()
+            }
+        }
+        let engine_config = EngineConfig::default();
+
+        // Ok-path unchanged: a validated config selects the CPU stub.
+        let (backend, model) =
+            Engine::select_v41_model(&config_with(Some(valid_attn())), &engine_config)
+                .expect("a validated V41 config must select the CPU stub");
+        assert_eq!(backend.name(), "cpu");
+        assert_eq!(model.architecture(), Architecture::DeepSeekV41);
+
+        // Missing schedule.
+        let err = Engine::select_v41_model(&config_with(None), &engine_config)
+            .err()
+            .expect("a V41 config without v41_attn must fail");
+        match err {
+            EngineError::Model(ModelError::MissingMetadata(key)) => {
+                assert!(key.contains("compress_ratios"), "got: {key}");
+            }
+            other => panic!("expected MissingMetadata, got: {other:?}"),
+        }
+
+        // Zeroed grouped-O geometry.
+        let mut zeroed = valid_attn();
+        zeroed.o_groups = 0;
+        let err = Engine::select_v41_model(&config_with(Some(zeroed)), &engine_config)
+            .err()
+            .expect("zeroed grouped-O geometry must fail");
+        match err {
+            EngineError::Model(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.contains("output_group_count"), "got: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+
+        // Schedule shorter than the layer count.
+        let mut short = valid_attn();
+        short.compress_ratios = vec![2];
+        let err = Engine::select_v41_model(&config_with(Some(short)), &engine_config)
+            .err()
+            .expect("a short schedule must fail");
+        match err {
+            EngineError::Model(ModelError::InvalidMetadata { key, message }) => {
+                assert!(key.contains("compress_ratios"), "got: {key}");
+                assert!(message.contains("num_layers"), "got: {message}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Minimal `deepseek4` GGUF that reaches the `--distributed` refusal:
+    /// arch + layer count + tokenizer tokens only. `schedule` controls the
+    /// `compress_ratios` key: `None` omits it (schedule absent), `Some`
+    /// writes the given entries (well-formed or corrupt). No tensors: the
+    /// refusal fires before the loader ever reads one.
+    fn write_minimal_deepseek4_gguf_for_refusal_test(
+        schedule: Option<Vec<crate::gguf::MetadataValue>>,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::gguf::{GgufBuilder, MetadataArray, MetadataValue};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_deepseek4_refusal.gguf");
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
+            .metadata(
+                "tokenizer.ggml.tokens",
+                MetadataValue::Array(MetadataArray {
+                    values: (0..32)
+                        .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                        .collect(),
+                }),
+            );
+        let b = if let Some(entries) = schedule {
+            b.metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(MetadataArray { values: entries }),
+            )
+        } else {
+            b
+        };
+        b.write_to_file(&path)
+            .expect("write minimal deepseek4 gguf");
+        (dir, path)
+    }
+
+    /// A `deepseek4` file whose schedule is present but unreadable as V4
+    /// (entry `7` is no family's ratio, so `detect_v41` stays false) is a
+    /// corrupt V4.1 file, not a V4 file: the refusal must name V4.1 and its
+    /// corrupt schedule, not V4.
+    #[test]
+    fn deepseek4_with_corrupt_schedule_is_refused_as_v41_before_setup() {
+        use crate::gguf::MetadataValue;
+        let (_dir, path) = write_minimal_deepseek4_gguf_for_refusal_test(Some(vec![
+            MetadataValue::Uint32(0),
+            MetadataValue::Uint32(7),
+        ]));
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some("/nonexistent/cluster.toml".into()),
+            ..Default::default()
+        };
+        let err = Engine::load(config)
+            .err()
+            .expect("corrupt schedule + distributed must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DeepSeek-V4.1") && msg.contains("unreadable"),
+            "the refusal must name the corrupt V4.1 schedule, got: {msg}"
+        );
+    }
+
+    /// A `deepseek4` file with no schedule key at all is a V4 file (the
+    /// schedule-absent state): the refusal names V4, never V4.1.
+    #[test]
+    fn deepseek4_without_schedule_is_refused_as_v4_before_setup() {
+        let (_dir, path) = write_minimal_deepseek4_gguf_for_refusal_test(None);
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some("/nonexistent/cluster.toml".into()),
+            ..Default::default()
+        };
+        let err = Engine::load(config)
+            .err()
+            .expect("schedule-absent V4 + distributed must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DeepSeek-V4") && !msg.contains("V4.1") && msg.contains("distributed"),
+            "the refusal must name V4 (not V4.1) and the mode, got: {msg}"
+        );
+    }
+
+    /// A V41 model with a cluster configured is refused by name before any
+    /// cluster setup runs (mirrors the V4 refusal; the `deepseek4` arch
+    /// string promotes to V41 via the schedule discriminator, so the
+    /// refusal must name V4.1/Plan 3, not V4).
+    #[test]
+    fn v41_with_distributed_cluster_is_refused_before_setup() {
+        let (_dir, path) = write_tiny_v41_gguf_for_engine_test();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some("/nonexistent/cluster.toml".into()),
+            ..Default::default()
+        };
+        let err = Engine::load(config)
+            .err()
+            .expect("V41 + distributed must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DeepSeek-V4.1") && msg.contains("Plan 3"),
+            "the refusal must name the model and the plan, got: {msg}"
         );
     }
 }
