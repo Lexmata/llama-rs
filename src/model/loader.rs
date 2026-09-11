@@ -3,7 +3,7 @@
 //! This module provides functionality to load model weights from GGUF files
 //! and construct model instances.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use crate::gguf::{GgufData, GgufFile, MetadataValue};
@@ -18,6 +18,7 @@ use super::config::{
 use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
 use super::error::{ModelError, ModelResult};
+use super::hf_config::HfConfig;
 use super::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, LayerNorm, Linear, NoGateFeedForward,
     NormLayer, RMSNorm, TransformerLayer,
@@ -197,9 +198,64 @@ fn validate_u32_entries(key: &str, raw: &MetadataValue) -> ModelResult<Vec<u32>>
     }
 }
 
+/// V41 sidecar: the sibling `config.json` parsed via the shared
+/// [`HfConfig::from_json`] (so `text_config` flattening is reused, not
+/// reimplemented), plus the path it was read from for loud warnings.
+///
+/// Fallback-only: GGUF-present-and-valid keys always win (see the
+/// `req_*` readers below); the sidecar only fills keys the GGUF lacks,
+/// except the short-schedule placeholder rule in `parse_v41_schedule`.
+pub(crate) struct V41Sidecar {
+    /// Where the sidecar was found, named in every fallback warning.
+    pub(crate) path: PathBuf,
+    /// Parsed sidecar (V41 fields only; the rest is ignored here).
+    pub(crate) hf: HfConfig,
+}
+
+/// Locate the V41 sidecar: `config.json` next to the loaded GGUF shard
+/// file (or inside the directory, when a directory was opened).
+/// `None` when absent — the V41 path then keeps its existing
+/// `MissingMetadata` errors. A present-but-unparsable file warns loudly
+/// and is treated as absent (never a silent misload, never a hard load
+/// error for a file the GGUF alone might not need).
+fn load_v41_sidecar(gguf_path: &Path) -> Option<V41Sidecar> {
+    let dir = if gguf_path.is_dir() {
+        gguf_path.to_path_buf()
+    } else {
+        gguf_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let path = dir.join("config.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(
+                "V41 sidecar {} unreadable ({e}); ignoring — absent GGUF keys stay MissingMetadata",
+                path.display()
+            );
+            return None;
+        }
+    };
+    match HfConfig::from_json(&raw) {
+        Ok(hf) => Some(V41Sidecar { path, hf }),
+        Err(e) => {
+            tracing::warn!(
+                "V41 sidecar {} unparsable ({e}); ignoring — absent GGUF keys stay MissingMetadata",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 /// Required-u32 reader for V41 metadata: absent is `MissingMetadata`,
-/// present-but-wrong-typed is `InvalidMetadata`.
-fn req_u32(data: &GgufData, arch: &str, suffix: &str) -> ModelResult<u32> {
+/// present-but-wrong-typed is `InvalidMetadata`. `fallback` (a sidecar
+/// value) is used iff the GGUF key is absent — never an override, and
+/// never consulted for a present-but-corrupt key.
+fn req_u32(data: &GgufData, arch: &str, suffix: &str, fallback: Option<u32>) -> ModelResult<u32> {
     let key = format!("{arch}.{suffix}");
     match data.get_u32(&key) {
         Some(v) => Ok(v),
@@ -207,14 +263,18 @@ fn req_u32(data: &GgufData, arch: &str, suffix: &str) -> ModelResult<u32> {
             key,
             message: "expected a Uint32 value".into(),
         }),
-        None => Err(ModelError::MissingMetadata(key)),
+        None => match fallback {
+            Some(v) => Ok(v),
+            None => Err(ModelError::MissingMetadata(key)),
+        },
     }
 }
 
 /// Required-f32 reader for V41 metadata (tolerates numeric strings, like
 /// the rest of the loader): absent is `MissingMetadata`,
-/// present-but-unparseable is `InvalidMetadata`.
-fn req_f32(data: &GgufData, arch: &str, suffix: &str) -> ModelResult<f32> {
+/// present-but-unparseable is `InvalidMetadata`. `fallback` (a sidecar
+/// value) is used iff the GGUF key is absent.
+fn req_f32(data: &GgufData, arch: &str, suffix: &str, fallback: Option<f32>) -> ModelResult<f32> {
     let key = format!("{arch}.{suffix}");
     match data.get_f32_lossy(&key) {
         Some(v) => Ok(v),
@@ -222,8 +282,26 @@ fn req_f32(data: &GgufData, arch: &str, suffix: &str) -> ModelResult<f32> {
             key,
             message: "expected a Float32 (or numeric string) value".into(),
         }),
-        None => Err(ModelError::MissingMetadata(key)),
+        None => match fallback {
+            Some(v) => Ok(v),
+            None => Err(ModelError::MissingMetadata(key)),
+        },
     }
+}
+
+/// Checked `usize` (sidecar JSON) → `u32` (GGUF-shaped reader)
+/// conversion: an overflowing sidecar value is `InvalidMetadata` naming
+/// the GGUF key it backs, never a silent `as`-truncation (a hostile
+/// `index_n_heads: 2^32 + 32` must not become a valid-looking 32).
+fn sc_u32(arch: &str, suffix: &str, value: Option<usize>) -> ModelResult<Option<u32>> {
+    value
+        .map(|v| {
+            u32::try_from(v).map_err(|_| ModelError::InvalidMetadata {
+                key: format!("{arch}.{suffix}"),
+                message: format!("sidecar value {v} does not fit in a Uint32"),
+            })
+        })
+        .transpose()
 }
 
 /// Required layer-id-list reader for V41 metadata (H2b): strict element
@@ -231,13 +309,23 @@ fn req_f32(data: &GgufData, arch: &str, suffix: &str) -> ModelResult<f32> {
 /// num_layers` — a 100M-entry array must not be materialized) and a
 /// range check (every id `< num_layers` — `Int32(-1)` must not become
 /// `u32::MAX`). Absent is `MissingMetadata`, anything malformed is
-/// `InvalidMetadata`.
-fn req_arr(data: &GgufData, arch: &str, suffix: &str, num_layers: usize) -> ModelResult<Vec<u32>> {
+/// `InvalidMetadata`. `fallback` (a sidecar list) is used iff the GGUF
+/// key is absent, and runs the same length/range checks.
+fn req_arr(
+    data: &GgufData,
+    arch: &str,
+    suffix: &str,
+    num_layers: usize,
+    fallback: Option<Vec<u32>>,
+) -> ModelResult<Vec<u32>> {
     let key = format!("{arch}.{suffix}");
-    let Some(raw) = data.metadata.get(&key) else {
-        return Err(ModelError::MissingMetadata(key));
+    let vals = match data.metadata.get(&key) {
+        Some(raw) => validate_u32_entries(&key, raw)?,
+        None => match fallback {
+            Some(v) => v,
+            None => return Err(ModelError::MissingMetadata(key)),
+        },
     };
-    let vals = validate_u32_entries(&key, raw)?;
     if vals.len() > num_layers {
         return Err(ModelError::InvalidMetadata {
             key: key.clone(),
@@ -269,9 +357,32 @@ const MAX_CANDIDATE_BLOCK_SIZE: usize = 1024;
 /// unknowable without it, the same rationale as V4; a present-but-
 /// wrong-typed value is `InvalidMetadata`. Absurdly overlong schedules
 /// (`len > num_layers + slack`) are rejected before copying (M2).
-fn parse_v41_schedule(data: &GgufData, arch: &str, num_layers: usize) -> ModelResult<Vec<u32>> {
+///
+/// Sidecar: an absent GGUF schedule falls back to the sidecar schedule
+/// (absent there too keeps `MissingMetadata`); a present-but-short GGUF
+/// schedule (the `[0]` placeholder the published GGUFs carry instead of
+/// the real schedule) prefers a full sidecar schedule with a loud warn
+/// naming the file. A present-but-corrupt GGUF schedule never falls
+/// back — that would mask file corruption.
+fn parse_v41_schedule(
+    data: &GgufData,
+    arch: &str,
+    num_layers: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<Vec<u32>> {
     let ratios_key = format!("{arch}.attention.compress_ratios");
     let Some(raw) = data.metadata.get(&ratios_key) else {
+        if let Some(sched) = sidecar.and_then(|s| s.hf.compress_ratios.clone()) {
+            let sched = check_v41_sidecar_schedule(&ratios_key, sched, num_layers, sidecar)?;
+            tracing::warn!(
+                "{ratios_key} absent from GGUF metadata; using sidecar {} schedule (len {})",
+                sidecar
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default(),
+                sched.len(),
+            );
+            return Ok(sched);
+        }
         return Err(ModelError::MissingMetadata(ratios_key));
     };
     if let MetadataValue::Array(arr) = raw
@@ -287,6 +398,19 @@ fn parse_v41_schedule(data: &GgufData, arch: &str, num_layers: usize) -> ModelRe
     }
     let ratios = validate_u32_entries(&ratios_key, raw)?;
     if ratios.len() < num_layers {
+        if let Some(sched) = sidecar.and_then(|s| s.hf.compress_ratios.clone())
+            && sched.len() >= num_layers
+        {
+            let sched = check_v41_sidecar_schedule(&ratios_key, sched, num_layers, sidecar)?;
+            tracing::warn!(
+                "{ratios_key} len {} < num_layers {num_layers} (placeholder); using sidecar {} schedule instead",
+                ratios.len(),
+                sidecar
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default(),
+            );
+            return Ok(sched);
+        }
         return Err(ModelError::InvalidMetadata {
             key: ratios_key,
             message: format!(
@@ -304,6 +428,54 @@ fn parse_v41_schedule(data: &GgufData, arch: &str, num_layers: usize) -> ModelRe
         }
     }
     Ok(ratios)
+}
+
+/// Validate a sidecar-sourced V41 schedule with the same strictness as
+/// the GGUF path: absurdly overlong is rejected before use (M2), the
+/// first `num_layers` entries must be in `{0, 1, 2}`, mildly overlong
+/// warns (naming the sidecar file) and truncates.
+fn check_v41_sidecar_schedule(
+    ratios_key: &str,
+    sched: Vec<u32>,
+    num_layers: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<Vec<u32>> {
+    if sched.len() > num_layers.saturating_add(MAX_SCHEDULE_SLACK) {
+        return Err(ModelError::InvalidMetadata {
+            key: ratios_key.to_owned(),
+            message: format!(
+                "compress_ratios len {} exceeds num_layers {num_layers} + {MAX_SCHEDULE_SLACK} slack",
+                sched.len()
+            ),
+        });
+    }
+    if sched.len() < num_layers {
+        return Err(ModelError::InvalidMetadata {
+            key: ratios_key.to_owned(),
+            message: format!(
+                "compress_ratios len {} < num_layers {num_layers}",
+                sched.len()
+            ),
+        });
+    }
+    for (i, &r) in sched.iter().enumerate().take(num_layers) {
+        if r != 0 && r != 1 && r != 2 {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key.to_owned(),
+                message: format!("compress_ratios[{i}] = {r} (expected 0, 1, or 2)"),
+            });
+        }
+    }
+    if sched.len() > num_layers {
+        tracing::warn!(
+            "sidecar {} compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored",
+            sidecar
+                .map(|s| s.path.display().to_string())
+                .unwrap_or_default(),
+            sched.len()
+        );
+    }
+    Ok(sched.into_iter().take(num_layers).collect())
 }
 
 /// Validated V41 indexer + sharing geometry: everything between the
@@ -330,12 +502,45 @@ fn parse_v41_indexer(
     data: &GgufData,
     arch: &str,
     num_layers: usize,
+    sidecar: Option<&V41Sidecar>,
 ) -> ModelResult<V41IndexerParams> {
-    let kv_source = req_arr(data, arch, "attention.kv_source_layer_ids", num_layers)?;
-    let index_source = req_arr(data, arch, "attention.index_source_layer_ids", num_layers)?;
-    let candidate_source = req_u32(data, arch, "attention.candidate_source_layer_id")?;
-    let candidate_topk_blocks = req_u32(data, arch, "attention.candidate_topk_blocks")? as usize;
-    let candidate_block_size = req_u32(data, arch, "attention.candidate_block_size")? as usize;
+    // Sidecar fallbacks, one per required key: used iff the GGUF key is
+    // absent (see `req_*`). Names pinned by the real sidecar's
+    // `text_config` — notably `index_n_heads`/`index_head_dim`/`index_topk`
+    // and `compress_rope_theta`, which do not match the GGUF suffixes.
+    let sc: Option<&HfConfig> = sidecar.map(|s| &s.hf);
+    let kv_source = req_arr(
+        data,
+        arch,
+        "attention.kv_source_layer_ids",
+        num_layers,
+        sc.and_then(|h| h.kv_source_layer_ids.clone()),
+    )?;
+    let index_source = req_arr(
+        data,
+        arch,
+        "attention.index_source_layer_ids",
+        num_layers,
+        sc.and_then(|h| h.index_source_layer_ids.clone()),
+    )?;
+    let candidate_source = req_u32(
+        data,
+        arch,
+        "attention.candidate_source_layer_id",
+        sc.and_then(|h| h.candidate_source_layer_id),
+    )?;
+    let candidate_topk_blocks = req_u32(
+        data,
+        arch,
+        "attention.candidate_topk_blocks",
+        sc.and_then(|h| h.candidate_topk_blocks),
+    )? as usize;
+    let candidate_block_size = req_u32(
+        data,
+        arch,
+        "attention.candidate_block_size",
+        sc.and_then(|h| h.candidate_block_size),
+    )? as usize;
     // Candidate-pool geometry must be nonzero and bounded (M1): it sizes
     // per-layer selection buffers.
     if candidate_topk_blocks == 0 || candidate_block_size == 0 {
@@ -377,15 +582,53 @@ fn parse_v41_indexer(
             ),
         });
     }
-    let engram_layer_ids = req_arr(data, arch, "attention.engram_layer_ids", num_layers)?;
-    let dspark_target_layers =
-        req_arr(data, arch, "attention.dspark_target_layer_ids", num_layers)?;
+    let engram_layer_ids = req_arr(
+        data,
+        arch,
+        "attention.engram_layer_ids",
+        num_layers,
+        sc.and_then(|h| h.engram_layer_ids.clone()),
+    )?;
+    let dspark_target_layers = req_arr(
+        data,
+        arch,
+        "attention.dspark_target_layer_ids",
+        num_layers,
+        sc.and_then(|h| h.dspark_target_layer_ids.clone()),
+    )?;
     // Bound the indexer geometry the same way the V4/DSA indexer is
     // bounded: these size per-layer `[max_seq, dim]` selection buffers
     // (see the module-level MAX_INDEX_* ceilings shared with GlmMoeDsa).
-    let index_n_heads = req_u32(data, arch, "attention.indexer.head_count")? as usize;
-    let index_head_dim = req_u32(data, arch, "attention.indexer.key_length")? as usize;
-    let index_top_k = req_u32(data, arch, "attention.indexer.top_k")? as usize;
+    let index_n_heads = req_u32(
+        data,
+        arch,
+        "attention.indexer.head_count",
+        sc_u32(
+            arch,
+            "attention.indexer.head_count",
+            sc.and_then(|h| h.index_n_heads),
+        )?,
+    )? as usize;
+    let index_head_dim = req_u32(
+        data,
+        arch,
+        "attention.indexer.key_length",
+        sc_u32(
+            arch,
+            "attention.indexer.key_length",
+            sc.and_then(|h| h.index_head_dim),
+        )?,
+    )? as usize;
+    let index_top_k = req_u32(
+        data,
+        arch,
+        "attention.indexer.top_k",
+        sc_u32(
+            arch,
+            "attention.indexer.top_k",
+            sc.and_then(|h| h.index_topk),
+        )?,
+    )? as usize;
     if index_head_dim > MAX_INDEX_HEAD_DIM || index_head_dim == 0 {
         return Err(ModelError::InvalidMetadata {
             key: format!("{arch}.attention.indexer.key_length"),
@@ -404,7 +647,12 @@ fn parse_v41_indexer(
             message: format!("index_top_k {index_top_k} outside (0, {MAX_INDEX_TOP_K}]"),
         });
     }
-    let compress_rope_base = req_f32(data, arch, "attention.compress_rope_freq_base")?;
+    let compress_rope_base = req_f32(
+        data,
+        arch,
+        "attention.compress_rope_freq_base",
+        sc.and_then(|h| h.compress_rope_theta),
+    )?;
     if !compress_rope_base.is_finite() || compress_rope_base <= 0.0 {
         return Err(ModelError::InvalidMetadata {
             key: format!("{arch}.attention.compress_rope_freq_base"),
@@ -429,9 +677,32 @@ fn parse_v41_indexer(
 /// V41 grouped-O geometry: required on every V41 checkpoint (dense layers
 /// need it too). Parsed last so schedule/indexer errors — which the
 /// existing tests pin — keep firing first.
-fn parse_v41_grouped_o(data: &GgufData, arch: &str) -> ModelResult<(usize, usize)> {
-    let o_groups = req_u32(data, arch, "attention.output_group_count")? as usize;
-    let o_lora_rank = req_u32(data, arch, "attention.output_lora_rank")? as usize;
+fn parse_v41_grouped_o(
+    data: &GgufData,
+    arch: &str,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<(usize, usize)> {
+    let sc: Option<&HfConfig> = sidecar.map(|s| &s.hf);
+    let o_groups = req_u32(
+        data,
+        arch,
+        "attention.output_group_count",
+        sc_u32(
+            arch,
+            "attention.output_group_count",
+            sc.and_then(|h| h.o_groups),
+        )?,
+    )? as usize;
+    let o_lora_rank = req_u32(
+        data,
+        arch,
+        "attention.output_lora_rank",
+        sc_u32(
+            arch,
+            "attention.output_lora_rank",
+            sc.and_then(|h| h.o_lora_rank),
+        )?,
+    )? as usize;
     if o_groups == 0 || o_lora_rank == 0 {
         return Err(ModelError::InvalidMetadata {
             key: format!("{arch}.attention.output_group_count"),
@@ -472,18 +743,41 @@ fn parse_v41_grouped_o(data: &GgufData, arch: &str) -> ModelResult<(usize, usize
 /// `MissingMetadata` — the per-layer mode is unknowable without it, the
 /// same rationale as V4; a present-but-wrong-typed value is
 /// `InvalidMetadata`.
+///
+/// Sidecar (`parse_v41_attn_with_sidecar`): required keys absent from
+/// GGUF metadata fall back to the sibling `config.json`; a successful
+/// parse that used the sidecar warns once, naming the file and the keys.
+///
+/// Test-only shim: every non-test caller reaches the `with_sidecar`
+/// variant through `parse_config_with_sidecar`, so this `None` wrapper
+/// exists to keep the GGUF-only unit tests — which pin the no-sidecar
+/// errors — calling the same shape they always have.
+#[cfg(test)]
 pub(crate) fn parse_v41_attn(
     data: &GgufData,
     arch: &str,
     architecture: &Architecture,
     num_layers: usize,
 ) -> ModelResult<Option<crate::model::V41AttnConfig>> {
+    parse_v41_attn_with_sidecar(data, arch, architecture, num_layers, None)
+}
+
+/// `parse_v41_attn` with an optional V41 sidecar (see [`V41Sidecar`]).
+/// `ModelLoader::load` supplies the sibling `config.json` when one sits
+/// next to the GGUF; pass `None` to keep strict GGUF-only semantics.
+pub(crate) fn parse_v41_attn_with_sidecar(
+    data: &GgufData,
+    arch: &str,
+    architecture: &Architecture,
+    num_layers: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<Option<crate::model::V41AttnConfig>> {
     if !matches!(architecture, Architecture::DeepSeekV41) {
         return Ok(None);
     }
-    let ratios = parse_v41_schedule(data, arch, num_layers)?;
-    let indexer = parse_v41_indexer(data, arch, num_layers)?;
-    let (o_groups, o_lora_rank) = parse_v41_grouped_o(data, arch)?;
+    let ratios = parse_v41_schedule(data, arch, num_layers, sidecar)?;
+    let indexer = parse_v41_indexer(data, arch, num_layers, sidecar)?;
+    let (o_groups, o_lora_rank) = parse_v41_grouped_o(data, arch, sidecar)?;
     let V41IndexerParams {
         kv_source,
         index_source,
@@ -506,6 +800,22 @@ pub(crate) fn parse_v41_attn(
             ratios.len()
         );
     }
+    if let Some(sc) = sidecar {
+        // One summary line for every non-schedule key filled from the
+        // sidecar (the schedule warns at its own site, naming the file).
+        // On a successful parse, GGUF-absent + sidecar-present ⟺ used:
+        // GGUF-present keys always won, and absent-everywhere keys
+        // already errored above.
+        let used = v41_sidecar_used_suffixes(data, arch, &sc.hf);
+        if !used.is_empty() {
+            tracing::warn!(
+                "{arch} GGUF metadata lacks {} V41 key(s) ({}); values filled from sidecar {}",
+                used.len(),
+                used.join(", "),
+                sc.path.display()
+            );
+        }
+    }
     Ok(Some(crate::model::V41AttnConfig {
         compress_ratios: ratios.into_iter().take(num_layers).collect(),
         kv_source,
@@ -522,6 +832,59 @@ pub(crate) fn parse_v41_attn(
         engram_layer_ids,
         dspark_target_layers,
     }))
+}
+
+/// GGUF suffixes filled from the sidecar on a successful V41 parse:
+/// every required non-schedule key whose GGUF metadata entry is absent
+/// while the sidecar carries a value. (The schedule is excluded — its
+/// absent/placeholder cases warn at their own site, naming the file.)
+fn v41_sidecar_used_suffixes(data: &GgufData, arch: &str, hf: &HfConfig) -> Vec<&'static str> {
+    let absent = |suffix: &str| !data.metadata.contains_key(&format!("{arch}.{suffix}"));
+    let mut used = Vec::new();
+    // (GGUF suffix, sidecar-present) pairs, in `parse_v41_indexer` /
+    // `parse_v41_grouped_o` read order so the warning reads stable.
+    let checks: &[(&str, bool)] = &[
+        (
+            "attention.kv_source_layer_ids",
+            hf.kv_source_layer_ids.is_some(),
+        ),
+        (
+            "attention.index_source_layer_ids",
+            hf.index_source_layer_ids.is_some(),
+        ),
+        (
+            "attention.candidate_source_layer_id",
+            hf.candidate_source_layer_id.is_some(),
+        ),
+        (
+            "attention.candidate_topk_blocks",
+            hf.candidate_topk_blocks.is_some(),
+        ),
+        (
+            "attention.candidate_block_size",
+            hf.candidate_block_size.is_some(),
+        ),
+        ("attention.engram_layer_ids", hf.engram_layer_ids.is_some()),
+        (
+            "attention.dspark_target_layer_ids",
+            hf.dspark_target_layer_ids.is_some(),
+        ),
+        ("attention.indexer.head_count", hf.index_n_heads.is_some()),
+        ("attention.indexer.key_length", hf.index_head_dim.is_some()),
+        ("attention.indexer.top_k", hf.index_topk.is_some()),
+        (
+            "attention.compress_rope_freq_base",
+            hf.compress_rope_theta.is_some(),
+        ),
+        ("attention.output_group_count", hf.o_groups.is_some()),
+        ("attention.output_lora_rank", hf.o_lora_rank.is_some()),
+    ];
+    for (suffix, present) in checks {
+        if *present && absent(suffix) {
+            used.push(*suffix);
+        }
+    }
+    used
 }
 
 /// Model loader for GGUF files
@@ -541,6 +904,7 @@ pub struct ModelLoader {
 impl ModelLoader {
     /// Load a model from a GGUF file path
     pub fn load<P: AsRef<Path>>(path: P) -> ModelResult<Self> {
+        let path = path.as_ref();
         let gguf = GgufFile::open(path)?;
 
         // Detect architecture
@@ -558,8 +922,18 @@ impl ModelLoader {
             return Err(ModelError::UnsupportedArchitecture(arch_str.to_string()));
         }
 
+        // V41 only: the published GGUFs omit most CSA2 keys, which the
+        // sibling `config.json` next to the GGUF carries instead. Loaded
+        // here (never for other families) and threaded into config
+        // parsing as fallback-only values.
+        let sidecar = if matches!(architecture, Architecture::DeepSeekV41) {
+            load_v41_sidecar(path)
+        } else {
+            None
+        };
+
         // Parse configuration from metadata
-        let config = Self::parse_config(&gguf, &architecture)?;
+        let config = Self::parse_config_with_sidecar(&gguf, &architecture, sidecar.as_ref())?;
 
         Ok(Self {
             gguf: Arc::new(gguf),
@@ -990,9 +1364,26 @@ impl ModelLoader {
         }))
     }
 
+    /// Strict GGUF-only entry point for the unit tests (including the GGUF
+    /// emitter round-trip in `crate::convert`): `ModelLoader::load` goes
+    /// through `parse_config_with_sidecar`, so this `None` wrapper is
+    /// test-only.
+    #[cfg(test)]
     pub(crate) fn parse_config(
         gguf: &GgufFile,
         architecture: &Architecture,
+    ) -> ModelResult<ModelConfig> {
+        Self::parse_config_with_sidecar(gguf, architecture, None)
+    }
+
+    /// [`parse_config`] with an optional V41 sidecar (see [`V41Sidecar`]).
+    /// `ModelLoader::load` supplies the sibling `config.json` when one
+    /// sits next to the GGUF; pass `None` to keep strict GGUF-only
+    /// semantics.
+    pub(crate) fn parse_config_with_sidecar(
+        gguf: &GgufFile,
+        architecture: &Architecture,
+        sidecar: Option<&V41Sidecar>,
     ) -> ModelResult<ModelConfig> {
         // GLM-5.2's real GGUF (unsloth/GLM-5.2-GGUF) declares
         // `general.architecture = "glm-dsa"` and namespaces every key under
@@ -1554,7 +1945,13 @@ impl ModelLoader {
             dsa: None,
             kda: None,
             v4_attn: Self::parse_v4_attn(&gguf.data, arch, architecture, num_layers)?,
-            v41_attn: parse_v41_attn(&gguf.data, arch, architecture, num_layers)?,
+            v41_attn: parse_v41_attn_with_sidecar(
+                &gguf.data,
+                arch,
+                architecture,
+                num_layers,
+                sidecar,
+            )?,
             // DeepSeek V4 clamped SwiGLU (`{arch}.swiglu_clamp_exp` for
             // routed experts, `{arch}.swiglu_clamp_shexp` for the shared
             // expert; pinned from the real V4-Flash-0731 GGUF, 43 entries
@@ -5034,6 +5431,161 @@ mod tests {
         assert_eq!(cfg.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
         assert_eq!(cfg.kv_source, vec![2]);
         assert_eq!(cfg.candidate_topk_blocks, 2048);
+    }
+
+    /// Bare V41 GGUF: core keys plus a schedule and the compress rope
+    /// base, but NONE of the sidecar-covered aux keys
+    /// (kv/index/candidate/engram/dspark/indexer-dims/grouped-O). Returns
+    /// the file path; the caller keeps `dir` alive (mmap-backed) and
+    /// drops a synthetic `config.json` next to it.
+    fn write_v41_bare_gguf(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        ratios: Vec<u32>,
+    ) -> std::path::PathBuf {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: ratios.iter().map(|&r| MetadataValue::Uint32(r)).collect(),
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![64, 64],
+                GgmlType::F32,
+                vec![0u8; 64 * 64 * 4],
+            ));
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        path
+    }
+
+    /// Synthetic sibling `config.json`, nested under `text_config` like
+    /// the real sidecar, so the test exercises the shared `text_config`
+    /// flattening. `schedule` is interpolated verbatim (a JSON array).
+    fn write_v41_sidecar(dir: &tempfile::TempDir, schedule: &str) -> std::path::PathBuf {
+        let json = format!(
+            r#"{{
+            "model_type": "deepseek_v41",
+            "text_config": {{
+                "compress_ratios": {schedule},
+                "kv_source_layer_ids": [2],
+                "index_source_layer_ids": [4],
+                "candidate_source_layer_id": 3,
+                "candidate_topk_blocks": 2048,
+                "candidate_block_size": 64,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 512,
+                "compress_rope_theta": 160000.0,
+                "o_groups": 8,
+                "o_lora_rank": 1024,
+                "engram_layer_ids": [1],
+                "dspark_target_layer_ids": [4, 5]
+            }}
+        }}"#
+        );
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// (a) V41 aux keys absent from the GGUF + synthetic sidecar on disk
+    /// → `ModelLoader::load` succeeds with sidecar values, while
+    /// GGUF-present keys (schedule, compress rope base) win.
+    #[test]
+    fn v41_sidecar_fallback_fills_absent_gguf_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_bare_gguf(&dir, "model.gguf", vec![0, 0, 2, 2, 1, 1]);
+        write_v41_sidecar(&dir, "[0, 0, 2, 2, 1, 1]");
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        let attn = loader
+            .config()
+            .v41_attn
+            .clone()
+            .expect("V41 config must parse");
+        // GGUF-present keys win over the sidecar.
+        assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+        assert_eq!(attn.compress_rope_base, 160000.0);
+        // Absent keys come from the sidecar.
+        assert_eq!(attn.kv_source, vec![2]);
+        assert_eq!(attn.index_source, vec![4]);
+        assert_eq!(attn.candidate_source, 3);
+        assert_eq!(attn.candidate_topk_blocks, 2048);
+        assert_eq!(attn.candidate_block_size, 64);
+        assert_eq!(attn.index_n_heads, 32);
+        assert_eq!(attn.index_head_dim, 128);
+        assert_eq!(attn.index_top_k, 512);
+        assert_eq!(attn.o_groups, 8);
+        assert_eq!(attn.o_lora_rank, 1024);
+        assert_eq!(attn.engram_layer_ids, vec![1]);
+        assert_eq!(attn.dspark_target_layers, vec![4, 5]);
+    }
+
+    /// (b) Sidecar absent too → the existing `MissingMetadata` error
+    /// (first missing key in read order: `kv_source_layer_ids`).
+    #[test]
+    fn v41_sidecar_absent_keeps_missing_metadata() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_bare_gguf(&dir, "model.gguf", vec![0, 0, 2, 2, 1, 1]);
+        match ModelLoader::load(&gguf_path).err() {
+            Some(ModelError::MissingMetadata(key)) => {
+                assert!(key.ends_with("kv_source_layer_ids"), "got key: {key}");
+            }
+            other => panic!("expected MissingMetadata, got: {other:?}"),
+        }
+    }
+
+    /// (c) GGUF schedule present but shorter than `num_layers` (the
+    /// placeholder case) + sidecar full schedule → sidecar wins. The
+    /// single-`[2]` GGUF schedule still promotes to V41 (it contains a
+    /// compressing layer), so this runs end-to-end through `load`.
+    #[test]
+    fn v41_short_gguf_schedule_prefers_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_bare_gguf(&dir, "model.gguf", vec![2]);
+        write_v41_sidecar(&dir, "[0, 0, 2, 2, 1, 1]");
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        let attn = loader
+            .config()
+            .v41_attn
+            .clone()
+            .expect("V41 config must parse");
+        assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+        assert_eq!(attn.kv_source, vec![2]);
+    }
+
+    /// (d) GGUF valid full schedule + sidecar present with a different
+    /// full schedule → GGUF wins, while still-absent keys come from the
+    /// sidecar (mixed precedence in one load).
+    #[test]
+    fn v41_full_gguf_schedule_beats_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_bare_gguf(&dir, "model.gguf", vec![0, 0, 2, 2, 1, 1]);
+        write_v41_sidecar(&dir, "[1, 1, 1, 1, 1, 1]");
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        let attn = loader
+            .config()
+            .v41_attn
+            .clone()
+            .expect("V41 config must parse");
+        assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+        assert_eq!(attn.kv_source, vec![2]);
     }
 
     #[test]

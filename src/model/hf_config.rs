@@ -332,6 +332,61 @@ pub struct HfConfig {
     /// KDA linear-attention block.
     #[serde(default)]
     pub linear_attn_config: Option<LinearAttnConfig>,
+
+    // ---------------------------------------------------------------------
+    // DeepSeek-V4.1 GGUF sidecar fallback (Plan 1).
+    //
+    // The published V4.1 GGUFs (e.g. apetersson/DeepSeek-V4.1-Flash-GGUF)
+    // omit most CSA2 keys from GGUF metadata; the sibling `config.json`
+    // `text_config` sitting next to the GGUF carries them instead. These
+    // fields are fallback-only: the GGUF loader (`model/loader.rs`) reads
+    // them iff the corresponding GGUF key is absent (or the schedule is
+    // a short placeholder). Field names are pinned by inspecting the
+    // real sidecar's `text_config` — note they do NOT all match the GGUF
+    // suffixes (`index_n_heads`/`index_head_dim`/`index_topk` already
+    // exist above; the compress-path rope base is `compress_rope_theta`,
+    // not `compress_rope_freq_base`).
+    //
+    // `q_lora_rank`, `qk_rope_head_dim` and the MoE scoring keys already
+    // exist above but are deliberately NOT consumed by the V41 GGUF path:
+    // V41 is excluded from `uses_mla()` by design (CSA2 is not MLA), and
+    // its forward stubs until Plan 2.
+    // ---------------------------------------------------------------------
+    /// Per-layer compress schedule (`0` = dense, `1` = Reuse-group, `2` =
+    /// compressing layer); backs `attention.compress_ratios`.
+    #[serde(default)]
+    pub compress_ratios: Option<Vec<u32>>,
+    /// KV-sharing source layers; backs `attention.kv_source_layer_ids`.
+    #[serde(default)]
+    pub kv_source_layer_ids: Option<Vec<u32>>,
+    /// Index-sharing source layers; backs `attention.index_source_layer_ids`.
+    #[serde(default)]
+    pub index_source_layer_ids: Option<Vec<u32>>,
+    /// Candidate-pool source layer; backs `attention.candidate_source_layer_id`.
+    #[serde(default)]
+    pub candidate_source_layer_id: Option<u32>,
+    /// Candidate-pool top-k blocks; backs `attention.candidate_topk_blocks`.
+    #[serde(default)]
+    pub candidate_topk_blocks: Option<u32>,
+    /// Candidate-pool block size; backs `attention.candidate_block_size`.
+    #[serde(default)]
+    pub candidate_block_size: Option<u32>,
+    /// Engram conditional-memory layers; backs `attention.engram_layer_ids`.
+    #[serde(default)]
+    pub engram_layer_ids: Option<Vec<u32>>,
+    /// DSpark draft-target layers; backs `attention.dspark_target_layer_ids`.
+    #[serde(default)]
+    pub dspark_target_layer_ids: Option<Vec<u32>>,
+    /// Compress-path rope base (160000.0 on the real checkpoint); backs
+    /// `attention.compress_rope_freq_base`.
+    #[serde(default)]
+    pub compress_rope_theta: Option<f32>,
+    /// Grouped-O output groups (8); backs `attention.output_group_count`.
+    #[serde(default)]
+    pub o_groups: Option<usize>,
+    /// Per-group output LoRA rank (1024); backs `attention.output_lora_rank`.
+    #[serde(default)]
+    pub o_lora_rank: Option<usize>,
     // NOTE: GLM-5.3-Flash also declares `mla_use_nope`, `index_kpool`,
     // `index_kpool_compress`, `index_kpool_always_select_tail` and
     // `swiglu_limit`. They are deliberately NOT parsed yet: nothing reads
@@ -3278,6 +3333,60 @@ mod tests {
             err.to_string().contains("unknown topk_method"),
             "error must name the offending key, got: {err}"
         );
+    }
+
+    /// V41 GGUF-sidecar fields parse out of a `text_config`-nested
+    /// sidecar shaped like the real DeepSeek-V4.1-Flash `config.json`
+    /// (trimmed). The loader maps these onto the V41 GGUF keys the
+    /// published GGUFs omit.
+    #[test]
+    fn v41_sidecar_fields_parse_from_text_config() {
+        let json = r#"{
+            "model_type": "deepseek_v41",
+            "text_config": {
+                "compress_ratios": [0, 2, 1],
+                "kv_source_layer_ids": [2],
+                "index_source_layer_ids": [4],
+                "candidate_source_layer_id": 3,
+                "candidate_topk_blocks": 2048,
+                "candidate_block_size": 8,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 512,
+                "compress_rope_theta": 160000,
+                "o_groups": 8,
+                "o_lora_rank": 1024,
+                "engram_layer_ids": [1, 14],
+                "dspark_target_layer_ids": [37, 38, 39]
+            }
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(hf.compress_ratios, Some(vec![0, 2, 1]));
+        assert_eq!(hf.kv_source_layer_ids, Some(vec![2]));
+        assert_eq!(hf.index_source_layer_ids, Some(vec![4]));
+        assert_eq!(hf.candidate_source_layer_id, Some(3));
+        assert_eq!(hf.candidate_topk_blocks, Some(2048));
+        assert_eq!(hf.candidate_block_size, Some(8));
+        assert_eq!(hf.index_n_heads, Some(32));
+        assert_eq!(hf.index_head_dim, Some(128));
+        assert_eq!(hf.index_topk, Some(512));
+        assert_eq!(hf.compress_rope_theta, Some(160000.0));
+        assert_eq!(hf.o_groups, Some(8));
+        assert_eq!(hf.o_lora_rank, Some(1024));
+        assert_eq!(hf.engram_layer_ids, Some(vec![1, 14]));
+        assert_eq!(hf.dspark_target_layer_ids, Some(vec![37, 38, 39]));
+    }
+
+    /// Absent V41 sidecar fields stay `None` (a non-V41 `config.json`
+    /// must not sprout V41 values).
+    #[test]
+    fn v41_sidecar_fields_absent_by_default() {
+        let json = r#"{"model_type": "qwen3_moe", "hidden_size": 128}"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(hf.compress_ratios, None);
+        assert_eq!(hf.kv_source_layer_ids, None);
+        assert_eq!(hf.o_groups, None);
+        assert_eq!(hf.o_lora_rank, None);
     }
 }
 
