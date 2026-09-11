@@ -39,7 +39,7 @@ use crate::model::csa2::{
 };
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{Linear, RMSNorm};
-use crate::model::moe::{ExpertExecutor, MoeExpert};
+use crate::model::moe::{ExpertBank, ExpertExecutor, MoeExpert};
 use crate::model::rope_yarn::{YarnParams, build_yarn_inv_freq};
 use crate::model::{Architecture, InferenceContext, Model, ModelConfig};
 use crate::tensor::{DType, Tensor};
@@ -115,12 +115,22 @@ pub struct DeepSeekV41Layer {
     /// Image-span routing bias, `[n_experts]`; text-only inference ignores
     /// it (Task 4 wires the text bias; the VL bias stays stored).
     pub exp_probs_b_vl: Option<Tensor>,
-    /// Fused routed gate projections, `[hidden, inter, n_experts]`.
-    pub ffn_gate_exps: Tensor,
-    /// Fused routed up projections, `[hidden, inter, n_experts]`.
-    pub ffn_up_exps: Tensor,
-    /// Fused routed down projections, `[inter, hidden, n_experts]`.
-    pub ffn_down_exps: Tensor,
+    /// Fused routed gate projections, `[hidden, inter, n_experts]`
+    /// (`None` when streaming: the bytes stay on disk and experts resolve
+    /// through [`Self::expert_bank`]).
+    pub ffn_gate_exps: Option<Tensor>,
+    /// Fused routed up projections, `[hidden, inter, n_experts]` (`None`
+    /// when streaming).
+    pub ffn_up_exps: Option<Tensor>,
+    /// Fused routed down projections, `[inter, hidden, n_experts]` (`None`
+    /// when streaming).
+    pub ffn_down_exps: Option<Tensor>,
+    /// Routed-expert routing handle. `None` on the resident path (experts
+    /// split on demand from the fused tensors above); `Some(Streamed)` when
+    /// the builder registered per-expert specs with the source's
+    /// `ExpertStore` instead of materializing the fused tensors. Shared
+    /// expert + dense weights stay resident either way.
+    pub expert_bank: Option<ExpertBank>,
     /// Shared-expert gate projection, GGUF `[hidden, inter]`.
     pub ffn_gate_shexp: Tensor,
     /// Shared-expert up projection, GGUF `[hidden, inter]`.
@@ -482,8 +492,10 @@ pub(crate) fn v41_route(
 /// uses); every fused tensor's trailing axis must equal `n_exp` or the
 /// split refuses loudly instead of mis-slicing.
 ///
-/// On-demand by design: the layer keeps the fused tensors resident (GGUF
-/// flat bytes are never reordered) and Task 5 decides what to cache.
+/// On-demand by design (resident path): the layer keeps the fused tensors
+/// resident (GGUF flat bytes are never reordered) and the forward
+/// union-splits only the selected experts. Streamed layers never call this
+/// — they resolve through the [`ExpertBank`] instead.
 #[allow(dead_code)]
 pub(crate) fn v41_split_experts(
     gate: &Tensor,
@@ -605,10 +617,12 @@ impl DeepSeekV41Layer {
     /// `top_k` rides the caller (Task 5 passes
     /// `config.num_experts_per_token` from the `expert_used_count`
     /// metadata — never a hardcoded 6). The router and bias are
-    /// dequantized per call and the experts split per call (cloned
-    /// tensors); Task 5 hoists both out of the hot loop. `layer_idx`
-    /// names the split experts (`blk.{i}.ffn_*_exps.{e}.weight`) so a
-    /// future GPU weight store can dispatch them per layer.
+    /// dequantized per call; resident experts split per call (cloned
+    /// tensors) while streamed experts resolve through the layer's
+    /// [`ExpertBank`] via `get_many` — both accumulate identically.
+    /// `layer_idx` names the split experts
+    /// (`blk.{i}.ffn_*_exps.{e}.weight`) so a future GPU weight store can
+    /// dispatch them per layer.
     #[allow(dead_code)]
     pub(crate) fn moe_forward(
         &self,
@@ -630,13 +644,6 @@ impl DeepSeekV41Layer {
         let bias = crate::model::deepseek::tensor_to_f32(self.exp_probs_b.clone())?;
         let (idx, weights) = v41_route(x, gate.as_f32()?, bias.as_f32()?, top_k)?;
         let prefix = format!("blk.{layer_idx}");
-        let experts = v41_split_experts(
-            &self.ffn_gate_exps,
-            &self.ffn_up_exps,
-            &self.ffn_down_exps,
-            n_exp,
-            &prefix,
-        )?;
         let shared = MoeExpert {
             gate_proj: self.ffn_gate_shexp.clone(),
             up_proj: self.ffn_up_shexp.clone(),
@@ -644,6 +651,41 @@ impl DeepSeekV41Layer {
             use_gelu: false,
             swiglu_limit: V41_SWIGLU_LIMIT,
         };
+        if let Some(bank) = self.expert_bank.as_ref() {
+            let resolved = bank.resolve(&idx).map_err(ModelError::Backend)?;
+            let x_t = Tensor::from_f32(x, vec![hidden])?;
+            let mut out = vec![0.0f32; hidden];
+            for (position, (&id, &w)) in idx.iter().zip(weights.iter()).enumerate() {
+                let y = resolved
+                    .expert(position, id)
+                    .forward(&x_t, backend)
+                    .map_err(ModelError::Backend)?;
+                let y = y.as_f32()?;
+                for (o, &e) in out.iter_mut().zip(y.iter()) {
+                    *o += w * e;
+                }
+            }
+            let s = shared.forward(&x_t, backend).map_err(ModelError::Backend)?;
+            let s = s.as_f32()?;
+            for (o, &e) in out.iter_mut().zip(s.iter()) {
+                *o += e;
+            }
+            return Ok(out);
+        }
+        let (gate_t, up_t, down_t) = match (
+            self.ffn_gate_exps.as_ref(),
+            self.ffn_up_exps.as_ref(),
+            self.ffn_down_exps.as_ref(),
+        ) {
+            (Some(g), Some(u), Some(d)) => (g, u, d),
+            _ => {
+                return Err(ModelError::ConfigError(format!(
+                    "blk.{layer_idx}: resident MoE without fused expert tensors \
+                     and without a streamed expert bank"
+                )));
+            }
+        };
+        let experts = v41_split_experts(gate_t, up_t, down_t, n_exp, &prefix)?;
         LocalExpertExecutor {
             experts: &experts,
             shared: &shared,
@@ -1912,9 +1954,12 @@ impl DeepSeekV41Model {
     }
 
     /// One layer's MoE over the post-norm vector `f`: route with the
-    /// hoisted router/bias, union-split the newly selected experts, run
-    /// through the stock [`LocalExpertExecutor`]. `top_k` rides the
-    /// config (`expert_used_count`), never a constant.
+    /// hoisted router/bias, run the selected experts plus the shared
+    /// expert through the stock [`LocalExpertExecutor`]. Resident layers
+    /// union-split the newly selected experts from the fused tensors;
+    /// streamed layers resolve them through the [`ExpertBank`] (`get_many`
+    /// fetch) — both accumulate in selection order, identically.
+    /// `top_k` rides the config (`expert_used_count`), never a constant.
     //
     // `too_many_arguments` allowed: single call-site layer step threading
     // the model's layer, its prepared weights, and its per-forward work
@@ -1933,20 +1978,49 @@ impl DeepSeekV41Model {
         let p = format!("blk.{li}");
         let (idx, weights) = v41_route(f, &lp.router, &lp.bias, top_k)?;
         let hidden = self.config.hidden_size;
+        if let Some(bank) = layer.expert_bank.as_ref() {
+            let resolved = bank.resolve(&idx).map_err(ModelError::Backend)?;
+            let f_t = Tensor::from_f32(f, vec![hidden])?;
+            let mut out = vec![0.0f32; hidden];
+            for (position, (&id, &w)) in idx.iter().zip(weights.iter()).enumerate() {
+                let y = resolved
+                    .expert(position, id)
+                    .forward(&f_t, backend)
+                    .map_err(ModelError::Backend)?;
+                let y = y.as_f32()?;
+                for (o, &e) in out.iter_mut().zip(y.iter()) {
+                    *o += w * e;
+                }
+            }
+            let s = work
+                .shared_exp
+                .forward(&f_t, backend)
+                .map_err(ModelError::Backend)?;
+            let s = s.as_f32()?;
+            for (o, &e) in out.iter_mut().zip(s.iter()) {
+                *o += e;
+            }
+            return Ok(out);
+        }
+        let (gate_t, up_t, down_t) = match (
+            layer.ffn_gate_exps.as_ref(),
+            layer.ffn_up_exps.as_ref(),
+            layer.ffn_down_exps.as_ref(),
+        ) {
+            (Some(g), Some(u), Some(d)) => (g, u, d),
+            _ => {
+                return Err(ModelError::ConfigError(format!(
+                    "{p}: resident MoE without fused expert tensors \
+                     and without a streamed expert bank"
+                )));
+            }
+        };
         let inter = self.config.expert_intermediate_size;
         let n_exp = self.config.num_experts;
         for &id in &idx {
             if !work.union_ids.contains(&id) {
-                let expert = v41_split_one_expert(
-                    &layer.ffn_gate_exps,
-                    &layer.ffn_up_exps,
-                    &layer.ffn_down_exps,
-                    id,
-                    n_exp,
-                    hidden,
-                    inter,
-                    &p,
-                )?;
+                let expert =
+                    v41_split_one_expert(gate_t, up_t, down_t, id, n_exp, hidden, inter, &p)?;
                 work.union_ids.push(id);
                 work.union_experts.push(expert);
             }
@@ -2376,24 +2450,108 @@ fn build_v41_layer(
     if let Some(ref vl) = exp_probs_b_vl {
         expect_shape(vl, &format!("{p}.exp_probs_b_vl"), &[n_exp])?;
     }
-    let ffn_gate_exps = load_v41_weight(source, &p, "ffn_gate_exps")?;
-    expect_shape(
-        &ffn_gate_exps,
-        &format!("{p}.ffn_gate_exps"),
-        &[hidden, inter, n_exp],
-    )?;
-    let ffn_up_exps = load_v41_weight(source, &p, "ffn_up_exps")?;
-    expect_shape(
-        &ffn_up_exps,
-        &format!("{p}.ffn_up_exps"),
-        &[hidden, inter, n_exp],
-    )?;
-    let ffn_down_exps = load_v41_weight(source, &p, "ffn_down_exps")?;
-    expect_shape(
-        &ffn_down_exps,
-        &format!("{p}.ffn_down_exps"),
-        &[inter, hidden, n_exp],
-    )?;
+    // Routed experts: stream per-expert specs through the source's
+    // `ExpertStore` when streaming is enabled (the fused ~150 GB never
+    // materialize — the OOM killer fires otherwise), else load the fused
+    // tensors resident exactly as before. V41 tensor names carry no
+    // `.weight` suffix, so the shared `register_streamed_layer` helper
+    // (which appends it) does not apply; the spec resolution below is the
+    // same fetch-slice-register-wrap sequence with V41 names.
+    let store_opt = source.expert_store();
+    let streaming = source.streaming_config().enabled && store_opt.is_some();
+    let (ffn_gate_exps, ffn_up_exps, ffn_down_exps, expert_bank): (
+        Option<Tensor>,
+        Option<Tensor>,
+        Option<Tensor>,
+        Option<ExpertBank>,
+    ) = if streaming {
+        let store = store_opt.unwrap();
+        let spec = |name: &str| {
+            source
+                .try_tensor_spec(&format!("{p}.{name}"))
+                .ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "streaming enabled but no lazy spec for {p}.{name} \
+                     (layer {layer_idx} expert {name})"
+                    ))
+                })
+        };
+        let (g, u, d) = (
+            spec("ffn_gate_exps")?,
+            spec("ffn_up_exps")?,
+            spec("ffn_down_exps")?,
+        );
+        // Same fused-count validation as the resident path's `expect_shape`
+        // below, on the lazy shapes: a cracked file must fail here, not
+        // mis-slice thousands of tokens later.
+        for (s, want) in [
+            (&g, vec![hidden, inter, n_exp]),
+            (&u, vec![hidden, inter, n_exp]),
+            (&d, vec![inter, hidden, n_exp]),
+        ] {
+            if s.shape != want {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: s.name.clone(),
+                    expected: want,
+                    got: s.shape.clone(),
+                });
+            }
+        }
+        if let Some(mismatch) =
+            crate::model::moe::check_fused_expert_count_either_axis(&g.shape, n_exp)
+        {
+            return Err(ModelError::ConfigError(format!(
+                "V41 MoE layer {layer_idx}: expert count mismatch — fused tensor shape {:?} agrees with neither axis for {n_exp} experts (encoded count {})",
+                g.shape, mismatch.encoded
+            )));
+        }
+        // Per-expert byte math is `TensorSpec::expert_slice_major`, whose
+        // equal-chunk division mirrors `deepseek::split_experts` exactly
+        // (same fused layout, mixed IQ2_XXS/Q2_K block sizes included) —
+        // only the stamped per-expert `[in, out]` shape differs, and the
+        // slice cross-checks it against the byte length.
+        let specs = (0..n_exp)
+            .map(|e| -> ModelResult<crate::model::streaming::ExpertSpec> {
+                Ok(crate::model::streaming::ExpertSpec::new(
+                    g.expert_slice_major(e, n_exp)
+                        .map_err(ModelError::ConfigError)?,
+                    u.expert_slice_major(e, n_exp)
+                        .map_err(ModelError::ConfigError)?,
+                    d.expert_slice_major(e, n_exp)
+                        .map_err(ModelError::ConfigError)?,
+                    false,
+                    V41_SWIGLU_LIMIT,
+                ))
+            })
+            .collect::<ModelResult<Vec<_>>>()?;
+        store.register_layer(layer_idx, specs);
+        (
+            None,
+            None,
+            None,
+            Some(ExpertBank::Streamed {
+                store,
+                layer_idx,
+                num_experts: n_exp,
+            }),
+        )
+    } else {
+        let gate_b = load_v41_weight(source, &p, "ffn_gate_exps")?;
+        expect_shape(
+            &gate_b,
+            &format!("{p}.ffn_gate_exps"),
+            &[hidden, inter, n_exp],
+        )?;
+        let up_b = load_v41_weight(source, &p, "ffn_up_exps")?;
+        expect_shape(&up_b, &format!("{p}.ffn_up_exps"), &[hidden, inter, n_exp])?;
+        let down_b = load_v41_weight(source, &p, "ffn_down_exps")?;
+        expect_shape(
+            &down_b,
+            &format!("{p}.ffn_down_exps"),
+            &[inter, hidden, n_exp],
+        )?;
+        (Some(gate_b), Some(up_b), Some(down_b), None)
+    };
     let ffn_gate_shexp = load_v41_weight(source, &p, "ffn_gate_shexp")?;
     expect_shape(
         &ffn_gate_shexp,
@@ -2463,6 +2621,7 @@ fn build_v41_layer(
         ffn_gate_exps,
         ffn_up_exps,
         ffn_down_exps,
+        expert_bank,
         ffn_gate_shexp,
         ffn_up_shexp,
         ffn_down_shexp,
@@ -2944,25 +3103,12 @@ mod tests {
         let hidden = H;
         let inter = E;
         for e in 0..n_exp {
-            let one = v41_split_one_expert(
-                &layer.ffn_gate_exps,
-                &layer.ffn_up_exps,
-                &layer.ffn_down_exps,
-                e,
-                n_exp,
-                hidden,
-                inter,
-                "blk.0",
-            )
-            .unwrap();
-            let batch = v41_split_experts(
-                &layer.ffn_gate_exps,
-                &layer.ffn_up_exps,
-                &layer.ffn_down_exps,
-                n_exp,
-                "blk.0",
-            )
-            .unwrap();
+            let gate_t = layer.ffn_gate_exps.as_ref().unwrap();
+            let up_t = layer.ffn_up_exps.as_ref().unwrap();
+            let down_t = layer.ffn_down_exps.as_ref().unwrap();
+            let one = v41_split_one_expert(gate_t, up_t, down_t, e, n_exp, hidden, inter, "blk.0")
+                .unwrap();
+            let batch = v41_split_experts(gate_t, up_t, down_t, n_exp, "blk.0").unwrap();
             for (name, a, b) in [
                 ("gate", &one.gate_proj, &batch[e].gate_proj),
                 ("up", &one.up_proj, &batch[e].up_proj),
@@ -2981,9 +3127,9 @@ mod tests {
         // Out-of-range expert ids refuse loudly, never wrap into a sibling.
         assert!(
             v41_split_one_expert(
-                &layer.ffn_gate_exps,
-                &layer.ffn_up_exps,
-                &layer.ffn_down_exps,
+                layer.ffn_gate_exps.as_ref().unwrap(),
+                layer.ffn_up_exps.as_ref().unwrap(),
+                layer.ffn_down_exps.as_ref().unwrap(),
                 n_exp,
                 n_exp,
                 hidden,
@@ -3024,9 +3170,9 @@ mod tests {
             if !union_ids.contains(&id) {
                 union_experts.push(
                     v41_split_one_expert(
-                        &layer.ffn_gate_exps,
-                        &layer.ffn_up_exps,
-                        &layer.ffn_down_exps,
+                        layer.ffn_gate_exps.as_ref().unwrap(),
+                        layer.ffn_up_exps.as_ref().unwrap(),
+                        layer.ffn_down_exps.as_ref().unwrap(),
                         id,
                         layer.exp_probs_b.numel(),
                         H,
@@ -3386,5 +3532,120 @@ mod tests {
         // top_k = 0 is refused loudly, never a silent empty sum.
         let err = model.layers[0].moe_forward(0, &x, 0, &backend).unwrap_err();
         assert!(err.to_string().contains("top_k"), "got: {err}");
+    }
+
+    /// Load the same fixture file twice: once resident, once with an
+    /// `ExpertStore`. The streamed build must NOT materialize the fused
+    /// routed tensors (the ~150 GB OOM on the real checkpoint) while
+    /// registering per-expert specs; the resident build keeps the current
+    /// behavior byte-identical (fused `Some`, no bank).
+    #[test]
+    fn streamed_builder_does_not_materialize_fused() {
+        use crate::model::streaming::{CacheMode, StreamingConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v41tiny.gguf");
+        write_v41_fixture(&path, false, 1);
+
+        let resident_loader = ModelLoader::load(&path).unwrap();
+        let resident = build_deepseek_v41_model(&resident_loader).unwrap();
+        for (i, layer) in resident.layers.iter().enumerate() {
+            assert!(
+                layer.ffn_gate_exps.is_some()
+                    && layer.ffn_up_exps.is_some()
+                    && layer.ffn_down_exps.is_some(),
+                "resident layer {i} must keep the fused tensors"
+            );
+            assert!(
+                layer.expert_bank.is_none(),
+                "resident layer {i} must not carry a streamed bank"
+            );
+        }
+
+        let mut streamed_loader = ModelLoader::load(&path).unwrap();
+        streamed_loader.set_streaming(StreamingConfig {
+            enabled: true,
+            cache: CacheMode::ViewOnly,
+            ..Default::default()
+        });
+        let streamed = build_deepseek_v41_model(&streamed_loader).unwrap();
+        for (i, layer) in streamed.layers.iter().enumerate() {
+            assert!(
+                layer.ffn_gate_exps.is_none()
+                    && layer.ffn_up_exps.is_none()
+                    && layer.ffn_down_exps.is_none(),
+                "streamed layer {i} must NOT materialize the fused tensors"
+            );
+            match layer.expert_bank.as_ref() {
+                Some(ExpertBank::Streamed {
+                    layer_idx,
+                    num_experts,
+                    ..
+                }) => {
+                    assert_eq!(*layer_idx, i);
+                    assert_eq!(*num_experts, NE);
+                }
+                other => panic!("streamed layer {i} must hold a Streamed bank, got {other:?}"),
+            }
+        }
+    }
+
+    /// Store-backed vs resident V41 inference on the same synthetic model:
+    /// fixed tokens through the full stack must be byte-identical (the
+    /// streamed `get_many` materialization copies the same F32 bytes the
+    /// resident split reads, and both arms accumulate in selection order),
+    /// plus the layer-level `moe_forward` for a fixed input/routing.
+    #[test]
+    fn streamed_v41_matches_resident() {
+        use std::sync::Arc;
+
+        use crate::model::streaming::{CacheMode, StreamingConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v41tiny.gguf");
+        write_v41_fixture(&path, false, 1);
+
+        let resident_loader = ModelLoader::load(&path).unwrap();
+        let resident = build_deepseek_v41_model(&resident_loader).unwrap();
+        let mut streamed_loader = ModelLoader::load(&path).unwrap();
+        streamed_loader.set_streaming(StreamingConfig {
+            enabled: true,
+            cache: CacheMode::ViewOnly,
+            ..Default::default()
+        });
+        let streamed = build_deepseek_v41_model(&streamed_loader).unwrap();
+
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let mut ctx_r = resident.create_context(Arc::clone(&backend));
+        let mut ctx_s = streamed.create_context(Arc::clone(&backend));
+        let tokens = [1u32, 2, 3];
+        let logits_r = resident.forward(&tokens, &mut ctx_r).unwrap();
+        let logits_s = streamed.forward(&tokens, &mut ctx_s).unwrap();
+        assert_eq!(logits_r.shape(), logits_s.shape());
+        assert_eq!(
+            logits_r.data(),
+            logits_s.data(),
+            "streamed V41 forward must be byte-identical to resident"
+        );
+
+        // Layer-level pin: same fixed input, same top-k as the fixture.
+        let cpu = CpuBackend::new();
+        let x = vec![0.1f32; H];
+        for (i, (rl, sl)) in resident
+            .layers
+            .iter()
+            .zip(streamed.layers.iter())
+            .enumerate()
+        {
+            let a = rl.moe_forward(i, &x, 2, &cpu).unwrap();
+            let b = sl.moe_forward(i, &x, 2, &cpu).unwrap();
+            assert_eq!(a.len(), b.len());
+            assert!(
+                a.iter()
+                    .zip(b.iter())
+                    .all(|(p, q)| p.to_bits() == q.to_bits()),
+                "layer {i}: streamed moe_forward must be bit-identical to resident"
+            );
+        }
     }
 }
