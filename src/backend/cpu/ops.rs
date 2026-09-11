@@ -2102,8 +2102,6 @@ mod tests {
     /// zeroed block decodes to 256 elements.
     #[test]
     fn dequantize_iq2xxs_dispatch_roundtrip() {
-        use crate::tensor::quant::BlockIQ2XXS;
-
         // One BlockIQ2XXS = 256 elements; byte count from BlockIQ2XXS::TYPE_SIZE.
         let nbytes = std::mem::size_of::<BlockIQ2XXS>();
         assert_eq!(nbytes, BlockIQ2XXS::TYPE_SIZE);
@@ -2121,8 +2119,6 @@ mod tests {
     /// dequantize short.
     #[test]
     fn dequantize_iq2xxs_shape_and_trailing_byte_errors() {
-        use crate::tensor::quant::BlockIQ2XXS;
-
         let src = Tensor::new(vec![0u8; BlockIQ2XXS::TYPE_SIZE], vec![256], DType::IQ2XXS).unwrap();
         let mut bad_out = Tensor::zeros(vec![255], DType::F32);
         match dequantize(&src, &mut bad_out) {
