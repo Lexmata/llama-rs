@@ -135,11 +135,18 @@ pub(crate) fn resolve_deepseek4_arch(data: &GgufData, arch_str: &str) -> Archite
 /// the layer count must not promote an otherwise-V4 file (H1). Absurdly
 /// overlong schedules (`len > num_layers + slack`) return false here;
 /// the parser rejects them loudly later (M2).
+///
+/// Some V4.1 packers (verified: apetersson MixedQ2, SHA256-clean) write a
+/// single-element `[0]` placeholder schedule, so the schedule alone
+/// cannot promote their files. Their files instead carry packer `v41.*`
+/// informational keys (`v41.source_repo`, `v41.engram`, …) that no V4
+/// file has — presence of any `v41.*` key also promotes. A V4 file has
+/// neither signal and keeps loading as V4.
 pub(crate) fn detect_v41(data: &GgufData, arch: &str) -> bool {
     let ratios_key = format!("{arch}.attention.compress_ratios");
     let raw = match data.metadata.get(&ratios_key) {
         Some(v) => v,
-        None => return false,
+        None => return has_v41_pack_keys(data),
     };
     let num_layers = data
         .get_u32(&format!("{arch}.block_count"))
@@ -159,12 +166,23 @@ pub(crate) fn detect_v41(data: &GgufData, arch: &str) -> bool {
     // element (the parser rejects loudly later).
     let ratios = match validate_u32_entries(&ratios_key, raw) {
         Ok(v) => v,
-        Err(_) => return false,
+        // Malformed schedule: the parser rejects loudly later, but pack
+        // keys still identify the family so the error names V4.1, not V4.
+        Err(_) => return has_v41_pack_keys(data),
     };
     ratios
         .into_iter()
         .take(num_layers)
         .any(|r| r == 1 || r == 2)
+        || has_v41_pack_keys(data)
+}
+
+/// Packer `v41.*` informational keys (`v41.source_repo`, `v41.engram`,
+/// …): no V4 file carries them. Verified present on the apetersson
+/// MixedQ2 artifact whose schedule is a single-element `[0]`
+/// placeholder, so the schedule alone cannot promote it.
+fn has_v41_pack_keys(data: &GgufData) -> bool {
+    data.metadata.keys().any(|k| k.starts_with("v41."))
 }
 
 /// Strict per-element u32 check shared by the V41 schedule and id-list
@@ -5413,6 +5431,60 @@ mod tests {
         let (_v4_dir, v4) = tiny_v4_gguf(); // ratios subset of {0,4,128}
         assert!(!detect_v41(&v4.data, "deepseek4"));
         assert!(!detect_v41(&v41.data, "llama"));
+    }
+
+    /// Packer reality (verified on the SHA256-clean apetersson MixedQ2):
+    /// a single-element `[0]` placeholder schedule plus `v41.*`
+    /// informational keys must still promote — the schedule alone
+    /// cannot identify these files.
+    #[test]
+    fn detect_v41_promotes_on_pack_keys_despite_placeholder_schedule() {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let ratios = MetadataValue::Array(crate::gguf::MetadataArray {
+            values: vec![MetadataValue::Uint32(0)],
+        });
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(40))
+            .metadata("deepseek4.attention.compress_ratios", ratios)
+            .metadata(
+                "v41.source_repo",
+                MetadataValue::String("deepseek-ai/DeepSeek-V4.1-Flash".into()),
+            );
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v41pack.gguf");
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b.write_to_file(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        assert!(detect_v41(&gguf.data, "deepseek4"));
+        // Same file without the pack keys stays V4.
+        let mut b2 = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(40))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![MetadataValue::Uint32(0)],
+                }),
+            );
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let path2 = dir2.path().join("v4dense.gguf");
+        b2 = b2.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![8, 8],
+            GgmlType::F32,
+            vec![0u8; 8 * 8 * 4],
+        ));
+        b2.write_to_file(&path2).unwrap();
+        let gguf2 = GgufFile::open(&path2).unwrap();
+        assert!(!detect_v41(&gguf2.data, "deepseek4"));
     }
 
     /// Test-only helper: rebuilds the V41 fixture with `compress_ratios`
