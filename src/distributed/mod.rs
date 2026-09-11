@@ -31,6 +31,8 @@
 pub mod auto_shard;
 pub mod config;
 pub mod coordinator;
+pub mod expert;
+pub mod expert_shard;
 pub mod fault;
 pub mod load_balancer;
 pub mod model;
@@ -67,6 +69,13 @@ pub use tensor_parallel_distributed::{
 /// 2: per-sequence KV caches (`sequence_id`), per-row `row_selections`
 ///    only, the shard resets a sequence itself at position 0.
 pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Wire protocol version for `ExpertService` (V41 expert-parallel, Plan 3).
+///
+/// The coordinator checks this in the `GetCapabilities` handshake before any
+/// `DispatchExperts` call and refuses on mismatch. Bumped only with a
+/// wire-incompatible change to the expert contract.
+pub const EXPERT_PROTOCOL_VERSION: u32 = 1;
 
 /// gRPC message cap for every channel in the cluster. A prefill carries
 /// `[T, hidden]` f32 -- tens of MB for a long prompt on a 6144-wide model --
@@ -145,3 +154,42 @@ pub enum DistributedError {
 }
 
 pub type DistributedResult<T> = std::result::Result<T, DistributedError>;
+
+#[cfg(test)]
+mod tests {
+    use super::EXPERT_PROTOCOL_VERSION;
+    use super::proto::{
+        DispatchExpertsRequest, DispatchExpertsResponse, ExpertCapabilitiesRequest,
+        ExpertCapabilitiesResponse,
+    };
+
+    /// Handshake shape: the version const and the generated `ExpertService`
+    /// message types exist with the frozen field layout. The live
+    /// client/server loopback test lands in Task 2.
+    #[test]
+    fn expert_contract_shape() {
+        assert_eq!(EXPERT_PROTOCOL_VERSION, 1);
+
+        let caps = ExpertCapabilitiesResponse {
+            expert_protocol_version: EXPERT_PROTOCOL_VERSION,
+            expert_start: 128,
+            expert_end: 256,
+            num_layers: 61,
+        };
+        assert_eq!(caps.expert_protocol_version, 1);
+        assert_eq!(caps.expert_start, 128);
+        assert_eq!(caps.expert_end, 256);
+
+        let req = DispatchExpertsRequest {
+            layer_idx: 0,
+            expert_ids: vec![128, 129],
+            hidden: None,
+        };
+        assert_eq!(req.expert_ids, vec![128, 129]);
+
+        let resp = DispatchExpertsResponse { outputs: vec![] };
+        assert!(resp.outputs.is_empty());
+
+        let _ping = ExpertCapabilitiesRequest {};
+    }
+}
