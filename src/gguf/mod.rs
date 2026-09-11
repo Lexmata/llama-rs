@@ -17,6 +17,25 @@ pub use writer::{GgufBuilder, GgufWriter, TensorToWrite};
 
 use std::path::{Path, PathBuf};
 
+/// Read a GGUF split-shard index field (`split.count` / `split.no`).
+///
+/// Accepts `Uint16` (llama.cpp/Unsloth convention) or `Uint32` (V41 packer
+/// writes U32) iff it fits in `u16`. Returns `Ok(None)` when the key is
+/// absent or of any other type so non-split files still take the
+/// single-shard path; an out-of-range `Uint32` errors loudly instead of
+/// silently degrading to single-shard.
+fn get_split_field(data: &GgufData, key: &str) -> Result<Option<u16>, GgufError> {
+    match data.metadata.get(key) {
+        None => Ok(None),
+        Some(MetadataValue::Uint16(v)) => Ok(Some(*v)),
+        Some(MetadataValue::Uint32(v)) if *v <= u16::MAX as u32 => Ok(Some(*v as u16)),
+        Some(MetadataValue::Uint32(v)) => Err(GgufError::InvalidData(format!(
+            "{key} value {v} exceeds u16 range"
+        ))),
+        _ => Ok(None),
+    }
+}
+
 /// High-level GGUF file handle with memory-mapped tensor data. Transparently
 /// merges split shards (`{stem}-{NNNNN}-of-{MMMMM}.gguf`) when present.
 #[derive(Debug)]
@@ -36,7 +55,7 @@ impl GgufFile {
         let resolved = Self::resolve_entry_path(path.as_ref())?;
         let (opened_data, opened_mmap, opened_file) = Self::open_shard(&resolved)?;
 
-        let split_count = opened_data.get_u16("split.count").unwrap_or(0);
+        let split_count = get_split_field(&opened_data, "split.count")?.unwrap_or(0);
         if split_count <= 1 {
             let data_offset = opened_data.data_offset;
             let mut data = opened_data;
@@ -51,8 +70,7 @@ impl GgufFile {
             });
         }
 
-        let split_no = opened_data
-            .get_u16("split.no")
+        let split_no = get_split_field(&opened_data, "split.no")?
             .ok_or_else(|| GgufError::InvalidData("split.count present without split.no".into()))?;
         let split_name = split::parse_split_name(&resolved).ok_or_else(|| {
             GgufError::InvalidData(format!(
@@ -112,8 +130,8 @@ impl GgufFile {
             // the set. This catches a stray/corrupted file that happens to
             // match the naming convention but isn't actually part of this
             // split set from silently being merged in.
-            let self_no = shard_data.get_u16("split.no");
-            let self_count = shard_data.get_u16("split.count");
+            let self_no = get_split_field(&shard_data, "split.no")?;
+            let self_count = get_split_field(&shard_data, "split.count")?;
             if self_no != Some(split_idx) || self_count != Some(split_count) {
                 return Err(GgufError::InvalidData(format!(
                     "{} is expected to be split shard {file_no} of {split_count} \
@@ -597,6 +615,77 @@ mod tests {
 
         let err_dir = GgufFile::open(dir.path()).unwrap_err();
         assert!(matches!(err_dir, GgufError::InvalidData(_)));
+    }
+
+    #[test]
+    fn test_open_split_uint32_count_no_merges() {
+        let dir = TempDir::new().unwrap();
+        let a = vec![1.0f32, 2.0, 3.0, 4.0];
+        let b = vec![5.0f32, 6.0, 7.0, 8.0];
+
+        // V41 packer writes split.count/split.no as UINT32 instead of UINT16.
+        let mut b1 = GgufBuilder::new().version(3).architecture("llama");
+        b1 = b1
+            .metadata("split.tensors.count", MetadataValue::Int32(2))
+            .metadata("split.no", MetadataValue::Uint32(0))
+            .metadata("split.count", MetadataValue::Uint32(2))
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&a).to_vec(),
+            ));
+        b1.write_to_file(dir.path().join("model-00001-of-00002.gguf"))
+            .unwrap();
+
+        let mut b2 = GgufBuilder::new().version(3).architecture("llama");
+        b2 = b2
+            .metadata("split.no", MetadataValue::Uint32(1))
+            .metadata("split.count", MetadataValue::Uint32(2))
+            .tensor(TensorToWrite::new(
+                "b.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&b).to_vec(),
+            ));
+        b2.write_to_file(dir.path().join("model-00002-of-00002.gguf"))
+            .unwrap();
+
+        let gguf = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap();
+        assert_eq!(gguf.data.tensors.len(), 2);
+
+        let a_bytes = gguf.tensor_data("a.weight").unwrap();
+        assert_eq!(bytemuck::cast_slice::<u8, f32>(a_bytes), &a[..]);
+        let b_bytes = gguf.tensor_data("b.weight").unwrap();
+        assert_eq!(bytemuck::cast_slice::<u8, f32>(b_bytes), &b[..]);
+    }
+
+    #[test]
+    fn test_open_split_uint32_out_of_range_errors() {
+        let dir = TempDir::new().unwrap();
+        let data = vec![1.0f32, 2.0, 3.0, 4.0];
+
+        let mut b = GgufBuilder::new().version(3).architecture("llama");
+        b = b
+            .metadata("split.no", MetadataValue::Uint32(0))
+            .metadata("split.count", MetadataValue::Uint32(u16::MAX as u32 + 1))
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&data).to_vec(),
+            ));
+        b.write_to_file(dir.path().join("model-00001-of-00002.gguf"))
+            .unwrap();
+
+        let err = GgufFile::open(dir.path().join("model-00001-of-00002.gguf")).unwrap_err();
+        let GgufError::InvalidData(msg) = &err else {
+            panic!("expected InvalidData, got {err:?}");
+        };
+        assert!(
+            msg.contains("split.count"),
+            "message should name split.count: {msg}"
+        );
     }
 
     #[test]
