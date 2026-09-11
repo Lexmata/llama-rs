@@ -52,6 +52,7 @@ pub use auto_shard::{
 };
 pub use config::{ClusterConfig, ShardSpec};
 pub use coordinator::Coordinator;
+pub use expert_shard::{ExpertShardData, ExpertShardServer, load_expert_range, parse_expert_range};
 pub use fault::{
     ClusterHealth, FaultConfig, HealthMonitor, RecoveryManager, ShardHealthState, ShardStatus,
 };

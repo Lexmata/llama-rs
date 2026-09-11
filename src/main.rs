@@ -327,6 +327,34 @@ enum Commands {
         gpu: bool,
     },
 
+    /// Start a V41 expert-parallel worker serving one expert range
+    /// (e.g. `--experts 128-255` on `:50052`). The worker holds ONLY its
+    /// range resident and serves `DispatchExperts`/`GetCapabilities`; the
+    /// spark1 coordinator runs the rest.
+    #[cfg(feature = "distributed")]
+    #[command(name = "expert-shard")]
+    ExpertShard {
+        /// Path to the GGUF checkpoint on THIS worker's disk
+        #[arg(long)]
+        model: String,
+
+        /// Owned expert range, INCLUSIVE on both ends (e.g. `128-255`)
+        #[arg(long)]
+        experts: String,
+
+        /// Port to listen on
+        #[arg(short, long, default_value = "50052")]
+        port: u16,
+
+        /// Host address to bind to
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+
+        /// Worker name (for identification in logs and errors)
+        #[arg(long, default_value = "expert-shard")]
+        name: String,
+    },
+
     /// Show status of a distributed inference cluster
     #[cfg(feature = "distributed")]
     #[command(name = "cluster")]
@@ -966,6 +994,16 @@ fn main() {
             gpu,
         } => {
             run_shard_server(&host, port, &name, gpu);
+        }
+        #[cfg(feature = "distributed")]
+        Commands::ExpertShard {
+            model,
+            experts,
+            port,
+            host,
+            name,
+        } => {
+            run_expert_shard_server(&host, port, &name, &model, &experts);
         }
         #[cfg(feature = "distributed")]
         Commands::Cluster { config } => {
@@ -2762,6 +2800,43 @@ fn run_shard_server(host: &str, port: u16, name: &str, gpu: bool) {
 
         if let Err(e) = server.serve(addr).await {
             eprintln!("Shard server error: {}", e);
+            std::process::exit(1);
+        }
+    });
+}
+
+#[cfg(feature = "distributed")]
+fn run_expert_shard_server(host: &str, port: u16, name: &str, model: &str, experts: &str) {
+    use llama_rs::distributed::{ExpertShardServer, parse_expert_range};
+
+    let (start, end) = match parse_expert_range(experts) {
+        Ok(range) => range,
+        Err(e) => {
+            eprintln!("Invalid --experts range: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    rt.block_on(async {
+        let addr: std::net::SocketAddr = format!("{}:{}", host, port)
+            .parse()
+            .expect("Invalid host:port");
+
+        let server = match ExpertShardServer::load(name, std::path::Path::new(model), start, end) {
+            Ok(server) => server,
+            Err(e) => {
+                eprintln!("Expert shard server error: {}", e);
+                std::process::exit(1);
+            }
+        };
+        eprintln!(
+            "Starting expert shard server '{}' (experts {}..{}) on {}",
+            name, start, end, addr
+        );
+
+        if let Err(e) = server.serve(addr).await {
+            eprintln!("Expert shard server error: {}", e);
             std::process::exit(1);
         }
     });
