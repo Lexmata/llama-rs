@@ -1487,6 +1487,12 @@ impl DeepSeekV41Model {
         pre_mix[0] = 1.0;
         let mut last_streams = vec![0.0f32; mult * hidden];
         for &token in tokens.iter() {
+            // Every position restarts from identity (reference
+            // `Transformer.forward` calls `make_identity_pre_mix` per
+            // position): without this, tokens 2..n would feed layer-0
+            // attention the previous token's final-layer FFN mix.
+            pre_mix.fill(0.0);
+            pre_mix[0] = 1.0;
             let position = cache.seq_len;
             last_streams = self.run_token(
                 token,
@@ -1788,6 +1794,10 @@ impl DeepSeekV41Model {
                         ModelError::ConfigError(format!("{p} indexer at pos {position}: {e}"))
                     })?
                 }
+                // No index-key owner below this layer: still runs `select`
+                // against the held `shared.index_k` (not window-only).
+                // Unreachable on the real schedule, where every compressed
+                // layer has an index source below it.
                 None => idxr
                     .select(a, &qr, latent.as_deref(), position, offset, shared, backend)
                     .map_err(|e| {
@@ -3106,6 +3116,65 @@ mod tests {
             logits.as_f32().unwrap().iter().any(|&v| v != 0.0),
             "logits must be non-zero"
         );
+    }
+
+    // Review fix (Important): every prefill position must start from the
+    // identity pre-mix (reference `Transformer.forward` +
+    // `make_identity_pre_mix`). A 2-token prefill must therefore yield the
+    // same per-token hidden states as two sequential single-token forwards
+    // (each starting from identity).
+    #[test]
+    fn prefill_matches_sequential_single_token_forwards() {
+        use std::sync::Arc;
+
+        use crate::backend::cpu::CpuBackend;
+
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+
+        // 2-token prefill in one call (returns the last token's hidden).
+        let mut prefill_cache = model.create_cache().unwrap();
+        let prefill_t2 = model
+            .final_hidden_with_cache(&[1, 2], &mut prefill_cache, backend.as_ref())
+            .unwrap();
+        let prefill_t2 = prefill_t2.as_f32().unwrap().to_vec();
+
+        // Same tokens, one at a time, each starting from the identity mix.
+        let mut seq_cache = model.create_cache().unwrap();
+        let seq_t1 = model
+            .final_hidden_with_cache(&[1], &mut seq_cache, backend.as_ref())
+            .unwrap();
+        let seq_t1 = seq_t1.as_f32().unwrap().to_vec();
+        let seq_t2 = model
+            .final_hidden_with_cache(&[2], &mut seq_cache, backend.as_ref())
+            .unwrap();
+        let seq_t2 = seq_t2.as_f32().unwrap().to_vec();
+
+        assert_eq!(prefill_cache.seq_len, seq_cache.seq_len);
+        assert_eq!(prefill_t2.len(), seq_t2.len());
+        // Exact equality: post-fix both paths run identical op sequences
+        // (the expert executor reduces in routed order, so the prefill's
+        // wider expert union cannot perturb token 2's sums). A stale
+        // pre-mix rescales layer-0's attention input, which RMSNorm's
+        // epsilon turns into a real (if small) numeric difference, so this
+        // fails pre-fix and passes post-fix.
+        let max_diff = prefill_t2
+            .iter()
+            .zip(seq_t2.iter())
+            .map(|(p, s)| (p - s).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff == 0.0,
+            "prefill token-2 hidden != sequential single-token hidden \
+             (max abs diff {max_diff})"
+        );
+        // First-token sanity: identical single-token paths agree exactly.
+        let mut lone_cache = model.create_cache().unwrap();
+        let lone_t1 = model
+            .final_hidden_with_cache(&[1], &mut lone_cache, backend.as_ref())
+            .unwrap();
+        assert_eq!(seq_t1, lone_t1.as_f32().unwrap().to_vec());
     }
 
     // Task 5 (TDD RED): `Model::forward` threads the cache through
