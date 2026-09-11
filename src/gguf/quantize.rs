@@ -399,6 +399,10 @@ pub(crate) fn quantize_from_f32(data: &[f32], target: GgmlType) -> Result<Vec<u8
         GgmlType::Q4K => quantize_blocks::<256, _, _>(data, BlockQ4K::TYPE_SIZE, quantize_q4_k),
         GgmlType::Q5K => quantize_blocks::<256, _, _>(data, BlockQ5K::TYPE_SIZE, quantize_q5_k),
         GgmlType::Q6K => quantize_blocks::<256, _, _>(data, BlockQ6K::TYPE_SIZE, quantize_q6_k),
+        // MXFP4 is decode-only (missing: quantize_mxfp4 +
+        // quantize_blocks wiring + streaming-requant support; done when a
+        // roundtrip test passes). GGUF rewrite/requant of V4 routed
+        // experts fails loudly here today.
         _ => {
             return Err(GgufError::InvalidData(format!(
                 "Unsupported target quantization type: {:?}",

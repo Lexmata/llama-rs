@@ -14,6 +14,7 @@ pub mod cache;
 mod config;
 pub mod deepseek;
 pub mod deepseek_moe;
+pub mod deepseek_v4;
 pub mod deltanet;
 pub mod dsa;
 pub mod embeddings;
@@ -30,6 +31,7 @@ pub mod mamba;
 pub mod mamba2;
 pub(crate) mod mhc;
 pub mod mla;
+pub mod mla_v4;
 pub mod moe;
 pub mod paged;
 pub mod rope_yarn;
@@ -44,8 +46,9 @@ pub use cache::{
 };
 pub use config::{
     ActivationType, AttentionLayerConfig, AttentionLayerType, DeepSeekMoeConfig, DsaConfig,
-    IndexerType, KdaConfig, MhcConfig, MlaConfig, ModelConfig, RopeConfig, RopeScalingType,
-    RopeType, ScoringFunc, TokenMixer, TopkMethod,
+    ExpertFamily, IndexerType, KdaConfig, MhcConfig, MlaConfig, ModelConfig, RopeConfig,
+    RopeScalingType, RopeType, ScoringFunc, SwigluClampConfig, TokenMixer, TopkMethod,
+    V4AttnConfig,
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use deepseek::{DSA_SELECTION_REUSE_COUNT, MTP_INDEXER_INVOCATION_COUNT};
@@ -319,6 +322,13 @@ impl KVCacheType {
 }
 
 /// Context for model inference
+///
+/// `#[non_exhaustive]`: new per-model caches arrive with new families
+/// (MLA, then V4), and each addition would otherwise break every
+/// downstream struct literal. Construct via `InferenceContext::new` (or
+/// the `new_with_*` variants) and mutate the `pub` fields; matches and
+/// field assignment inside this crate are unaffected.
+#[non_exhaustive]
 pub struct InferenceContext {
     /// KV cache for attention
     pub kv_cache: KVCache,
@@ -333,6 +343,9 @@ pub struct InferenceContext {
     /// MLA KV cache for DeepSeek-family models (K/V head dims differ, so the
     /// standard `KVCache` cannot hold them). `None` for non-MLA models.
     pub mla_cache: Option<deepseek::MlaKvCache>,
+    /// V4 attention state (window rings + compressed regions + compressor
+    /// states, one per layer). `None` for non-V4 models.
+    pub mla_v4_cache: Option<deepseek_v4::DeepSeekV4Cache>,
     /// Identity of this sequence for state held elsewhere: distributed
     /// shards keep one KV cache per id. Random and never 0, so two
     /// coordinator processes reaching one shard do not collide, and the id
@@ -377,6 +390,7 @@ impl InferenceContext {
             recurrent_state: None,
             tq_cache: None,
             mla_cache: None,
+            mla_v4_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -404,6 +418,7 @@ impl InferenceContext {
             recurrent_state: None,
             tq_cache,
             mla_cache: None,
+            mla_v4_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -423,6 +438,7 @@ impl InferenceContext {
             recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),
             tq_cache: None,
             mla_cache: None,
+            mla_v4_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -439,6 +455,9 @@ impl InferenceContext {
         }
         if let Some(ref mut mla) = self.mla_cache {
             mla.reset();
+        }
+        if let Some(ref mut v4) = self.mla_v4_cache {
+            v4.reset();
         }
     }
 

@@ -3,7 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 /// Supported model architectures
+///
+/// `#[non_exhaustive]`: new architectures arrive with new model families,
+/// and each addition would otherwise break every downstream exhaustive
+/// match. Matches *inside* this crate stay exhaustive; external consumers
+/// need a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Architecture {
     // LLaMA family
     Llama,
@@ -63,6 +69,11 @@ pub enum Architecture {
     /// DeepSeek-V3 / DeepSeek-R1 — adds Q-LoRA, sigmoid scoring + noaux_tc routing,
     /// shared-expert gate, routed_scaling_factor.
     DeepSeekV3,
+    /// DeepSeek-V4-Flash — hybrid compressed attention (CSA/HCA per-layer
+    /// compress schedule + indexer), hyper-connection multi-stream
+    /// residuals, sqrtsoftplus MoE scoring, clamped SwiGLU, MXFP4 routed
+    /// experts. Forward path: [`crate::model::deepseek_v4`] (CPU).
+    DeepSeekV4,
     /// Moonshot Kimi K2 family (K2 / K2.5 / K2.6) — DeepSeek V3 backbone with
     /// a Kimi-specific tokenizer and (optional) MoonViT vision wrapper.
     KimiK2,
@@ -221,6 +232,9 @@ impl Architecture {
             "deepseek" => Self::DeepSeek,
             "deepseek2" | "deepseekv2" | "deepseek_v2" => Self::DeepSeekV2,
             "deepseek3" | "deepseekv3" | "deepseek_v3" => Self::DeepSeekV3,
+            "deepseek4" | "deepseekv4" | "deepseek_v4" | "deepseekv4forcausallm" => {
+                Self::DeepSeekV4
+            }
             "kimi_k2" | "kimi-k2" | "kimi_k25" | "kimi-k25" | "kimi_k26" | "kimi-k26"
             | "kimi_vl" => Self::KimiK2,
             "codellama" | "code-llama" => Self::CodeLlama,
@@ -367,6 +381,10 @@ impl Architecture {
             Self::DeepSeek => "deepseek",
             Self::DeepSeekV2 => "deepseek2",
             Self::DeepSeekV3 => "deepseek_v3",
+            // Must stay "deepseek4": `loader::parse_config` namespaces every
+            // metadata key under this string, and the checkpoint's keys are
+            // `deepseek4.*`.
+            Self::DeepSeekV4 => "deepseek4",
             Self::KimiK2 => "kimi_k2",
             Self::CodeLlama => "codellama",
             Self::Orion => "orion",
@@ -477,6 +495,7 @@ impl Architecture {
             Self::DeepSeek
                 | Self::DeepSeekV2
                 | Self::DeepSeekV3
+                | Self::DeepSeekV4
                 | Self::KimiK2
                 | Self::GlmMoeDsa
                 | Self::Glm5Next
@@ -522,6 +541,7 @@ impl Architecture {
                 | Self::Qwen3Next
                 | Self::DeepSeekV2
                 | Self::DeepSeekV3
+                | Self::DeepSeekV4
                 | Self::KimiK2
                 | Self::Dbrx
                 | Self::PhiMoe
@@ -834,6 +854,31 @@ mod tests {
         assert!(Architecture::Hy3.uses_qk_norm());
         assert_eq!(Architecture::from_gguf_str("hy3"), Architecture::Hy3);
         assert_eq!(Architecture::Hy3.as_str(), "hy3");
+    }
+
+    #[test]
+    fn deepseek_v4_detected_and_joins_mla_moe_family() {
+        assert_eq!(
+            Architecture::from_gguf_str("deepseek4"),
+            Architecture::DeepSeekV4
+        );
+        assert_eq!(
+            Architecture::from_gguf_str("DeepseekV4ForCausalLM"),
+            Architecture::DeepSeekV4
+        );
+        assert_eq!(Architecture::DeepSeekV4.as_str(), "deepseek4");
+        assert!(Architecture::DeepSeekV4.uses_mla());
+        assert!(Architecture::DeepSeekV4.is_moe());
+        assert!(Architecture::DeepSeekV4.is_llama_like());
+        assert!(!Architecture::DeepSeekV4.has_combined_qkv());
+        assert!(!Architecture::DeepSeekV4.uses_gelu());
+        // The V4 forward path (hyper-connections + hybrid compressed
+        // attention + hash/sqrtsoftplus MoE) is implemented: no refusal.
+        assert!(
+            Architecture::DeepSeekV4
+                .unimplemented_forward_path_reason()
+                .is_none()
+        );
     }
 
     #[test]

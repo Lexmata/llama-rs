@@ -230,6 +230,10 @@ pub fn apply_yarn_rope(
 
 #[cfg(test)]
 mod tests {
+    // Machine-generated torch reference vectors (`%.7e`): the trailing
+    // digits trip `excessive_precision`, which is noise here — the values
+    // are compared with tolerance, never for exact decimal identity.
+    #![allow(clippy::excessive_precision)]
     use super::*;
 
     /// V2-Lite YaRN parameters, ground-truth values from the model card.
@@ -442,5 +446,117 @@ mod tests {
                 approx(n_before, n_after, 1e-5);
             }
         }
+    }
+
+    /// DeepSeek-V4 rope tables, ground truth from torch
+    /// `precompute_freqs_cis` in `inference/model.py`
+    /// (`deepseek-ai/DeepSeek-V4-Flash-0731`): dense disables YaRN
+    /// (`original_seq_len = 0`), compress runs YaRN at theta 160000,
+    /// factor 16, original length 65536. A swapped factor/origin would
+    /// shift every rotated position with no other test noticing (the
+    /// layer fixtures use factor-1 tables on both paths).
+    #[test]
+    fn yarn_inv_freq_matches_torch_reference_v4() {
+        let dense_params = YarnParams {
+            freq_base: 10_000.0,
+            factor: 1.0,
+            original_max_position_embeddings: 0.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            mscale: 1.0,
+            mscale_all_dim: 1.0,
+        };
+        let compress_params = YarnParams {
+            freq_base: 160_000.0,
+            factor: 16.0,
+            original_max_position_embeddings: 65536.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            mscale: 1.0,
+            mscale_all_dim: 1.0,
+        };
+        let want_dense: [f32; 32] = [
+            1.0000000e+00f32,
+            7.4989420e-01f32,
+            5.6234133e-01f32,
+            4.2169651e-01f32,
+            3.1622776e-01f32,
+            2.3713736e-01f32,
+            1.7782794e-01f32,
+            1.3335215e-01f32,
+            1.0000000e-01f32,
+            7.4989416e-02f32,
+            5.6234129e-02f32,
+            4.2169649e-02f32,
+            3.1622779e-02f32,
+            2.3713736e-02f32,
+            1.7782794e-02f32,
+            1.3335215e-02f32,
+            9.9999998e-03f32,
+            7.4989423e-03f32,
+            5.6234132e-03f32,
+            4.2169648e-03f32,
+            3.1622779e-03f32,
+            2.3713738e-03f32,
+            1.7782794e-03f32,
+            1.3335214e-03f32,
+            1.0000000e-03f32,
+            7.4989418e-04f32,
+            5.6234130e-04f32,
+            4.2169649e-04f32,
+            3.1622779e-04f32,
+            2.3713738e-04f32,
+            1.7782794e-04f32,
+            1.3335215e-04f32,
+        ];
+        let want_compress: [f32; 32] = [
+            1.0000000e+00f32,
+            6.8765604e-01f32,
+            4.7287080e-01f32,
+            3.2517245e-01f32,
+            2.2360680e-01f32,
+            1.5376456e-01f32,
+            1.0573712e-01f32,
+            7.2710775e-02f32,
+            5.0000001e-02f32,
+            3.4382802e-02f32,
+            2.3643540e-02f32,
+            1.6258623e-02f32,
+            1.1180340e-02f32,
+            7.6882280e-03f32,
+            5.2868566e-03f32,
+            3.6355385e-03f32,
+            2.2656249e-03f32,
+            1.3968013e-03f32,
+            8.4968971e-04f32,
+            5.0808198e-04f32,
+            2.9697779e-04f32,
+            1.6817998e-04f32,
+            9.0867841e-05f32,
+            4.5444231e-05f32,
+            1.9531253e-05f32,
+            5.3723124e-06f32,
+            3.6943034e-06f32,
+            2.5404097e-06f32,
+            1.7469282e-06f32,
+            1.2012856e-06f32,
+            8.2607130e-07f32,
+            5.6805294e-07f32,
+        ];
+        let got_dense = build_yarn_inv_freq(64, &dense_params);
+        let got_compress = build_yarn_inv_freq(64, &compress_params);
+        assert_eq!(got_dense.len(), 32);
+        assert_eq!(got_compress.len(), 32);
+        for (i, (g, w)) in got_dense.iter().zip(want_dense.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-6, "dense[{i}]: got {g}, want {w}");
+        }
+        for (i, (g, w)) in got_compress.iter().zip(want_compress.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-6, "compress[{i}]: got {g}, want {w}");
+        }
+        // The paths genuinely differ (a shared table would pass only one).
+        assert!(
+            (got_dense[4] - got_compress[4]).abs() > 1e-3,
+            "dense/compress tables must differ"
+        );
     }
 }

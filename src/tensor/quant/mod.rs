@@ -6,8 +6,10 @@ pub(crate) mod fp8;
 mod gpu_quantize;
 mod iq_grids;
 mod iq_quants;
+mod mxfp4;
 
 pub use blocks::*;
 pub use dequant::*;
 pub use gpu_quantize::*;
 pub use iq_quants::*;
+pub use mxfp4::*;

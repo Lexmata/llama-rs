@@ -51,6 +51,10 @@ pub enum DType {
     // Ternary quant types
     TQ1_0,
     TQ2_0,
+    /// OCP microscaling MXFP4 (GGML type 39): 32 E2M1 values sharing one
+    /// E8M0 scale byte, 17 bytes per block. Shipped by DeepSeek-V4
+    /// checkpoints for routed-expert weights (`expert_dtype: fp4`).
+    MXFP4,
     /// 8-bit float, OCP E4M3FN (1 sign / 4 exponent / 3 mantissa, no
     /// infinities, `0x7F` = NaN).
     ///
@@ -108,6 +112,7 @@ impl DType {
         Self::TQ1_0,
         Self::TQ2_0,
         Self::FP8E4M3,
+        Self::MXFP4,
     ];
 
     /// Block size for this type (number of elements per block)
@@ -135,6 +140,8 @@ impl DType {
             Self::IQ4NL => 32,
             // Ternary quants: 256 elements per block
             Self::TQ1_0 | Self::TQ2_0 => 256,
+            // MXFP4 microscaling: 32 elements per block
+            Self::MXFP4 => 32,
         }
     }
 
@@ -171,6 +178,7 @@ impl DType {
             Self::IQ1M => 56,
             Self::TQ1_0 => 54,
             Self::TQ2_0 => 66,
+            Self::MXFP4 => 17,
         }
     }
 
@@ -238,6 +246,7 @@ impl DType {
             Self::IQ1M => "IQ1_M",
             Self::TQ1_0 => "TQ1_0",
             Self::TQ2_0 => "TQ2_0",
+            Self::MXFP4 => "MXFP4",
             // Matches the SafeTensors header spelling so a dtype in a log
             // line can be grepped straight back to the checkpoint.
             Self::FP8E4M3 => "F8_E4M3",
@@ -315,6 +324,7 @@ impl From<GgmlType> for DType {
             GgmlType::IQ1M => DType::IQ1M,
             GgmlType::TQ1_0 => DType::TQ1_0,
             GgmlType::TQ2_0 => DType::TQ2_0,
+            GgmlType::MXFP4 => DType::MXFP4,
         }
     }
 }
@@ -484,7 +494,8 @@ mod tests {
                 | DType::IQ1M
                 | DType::TQ1_0
                 | DType::TQ2_0
-                | DType::FP8E4M3 => {}
+                | DType::FP8E4M3
+                | DType::MXFP4 => {}
             }
         }
         // No duplicates: a copy-paste slip in ALL would otherwise hide a

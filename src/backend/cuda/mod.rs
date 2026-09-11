@@ -64,6 +64,8 @@ pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
 #[cfg(feature = "cuda")]
+pub mod v4_gpu;
+#[cfg(feature = "cuda")]
 pub(crate) mod vram_uploader;
 
 use crate::backend::{Backend, BackendError, BackendResult};
@@ -209,6 +211,21 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Upload a DeepSeek-V4 model's matmul weights: Q8 dense projections
+    /// and (resident) MXFP4 experts through their kernels, everything else
+    /// host-side. The model stays CPU-orchestrated; there is no fused V4
+    /// engine yet, so this is the per-op CUDA path (activation-sized
+    /// transfers, GPU matmuls).
+    #[cfg(feature = "cuda")]
+    pub fn load_v4_weights(
+        &mut self,
+        model: &crate::model::deepseek_v4::DeepSeekV4Model,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_deepseek_v4_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
     /// Check if GPU weights are loaded
     #[cfg(feature = "cuda")]
     pub fn has_gpu_weights(&self) -> bool {
@@ -274,7 +291,7 @@ impl Default for CudaBackend {
 
 /// Helper function to create a 1D launch configuration
 #[cfg(feature = "cuda")]
-fn launch_config_1d(n: usize, block_size: usize) -> LaunchConfig {
+pub(crate) fn launch_config_1d(n: usize, block_size: usize) -> LaunchConfig {
     let grid_size = n.div_ceil(block_size);
     LaunchConfig {
         grid_dim: (grid_size as u32, 1, 1),
@@ -676,6 +693,16 @@ impl Backend for CudaBackend {
                     DType::Q8_0 => crate::launch_kernel!(
                         self.stream,
                         self.kernels.vec_mat_q8_0,
+                        config,
+                        &qw.data,
+                        &a_gpu,
+                        &mut out_gpu,
+                        &(k as i32),
+                        &(n_out as i32)
+                    ),
+                    DType::MXFP4 => crate::launch_kernel!(
+                        self.stream,
+                        self.kernels.vec_mat_qmxfp4,
                         config,
                         &qw.data,
                         &a_gpu,
@@ -1090,6 +1117,480 @@ mod tests {
         assert!((result[1] - 2.5).abs() < 1e-5);
         assert!((result[2] - 3.5).abs() < 1e-5);
         assert!((result[3] - 4.5).abs() < 1e-5);
+    }
+
+    /// MXFP4 GPU matmul matches the CPU dequantize+dot path: exercises
+    /// NVRTC compilation of `vec_mat_qmxfp4`, the upload byte transpose
+    /// for 17-byte blocks, the E2M1 codebook, and the E8M0 scale quirk.
+    /// No GPU here → returns early like the other CUDA tests.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_vec_mat_qmxfp4_matches_cpu() {
+        use crate::backend::Backend;
+        use crate::tensor::DType;
+
+        let mut backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+
+        // Weight [k=256, n=128] (8 blocks/col): GGUF column-major blocks —
+        // all 8 blocks of col 0, then col 1, etc. Even blocks run at unit
+        // scale (e=127), odd blocks at 4x (e=129); block 7 of every 4th
+        // column exercises the subnormal scale (e=0).
+        let (k, n) = (256usize, 128usize);
+        let mut bytes = Vec::with_capacity(k / 32 * n * 17);
+        for col in 0..n {
+            for blk in 0..k / 32 {
+                let e = if blk == 7 && col % 4 == 0 {
+                    0u8
+                } else if blk % 2 == 1 {
+                    129u8
+                } else {
+                    127u8
+                };
+                bytes.push(e);
+                for j in 0..16 {
+                    let lo = ((blk * 16 + j + col) % 16) as u8;
+                    let hi = ((blk * 16 + j + col + 8) % 16) as u8;
+                    bytes.push(lo | (hi << 4));
+                }
+            }
+        }
+        let mut w =
+            Tensor::new(bytes, vec![k, n], DType::MXFP4).expect("fixture dims match MXFP4 blocks");
+        w.set_name("probe_mxfp4.w");
+        let mut store =
+            dequant_weights::GpuWeightStore::new(std::sync::Arc::clone(&backend.stream));
+        store
+            .upload_quantized("probe_mxfp4.w", &w)
+            .expect("MXFP4 upload transposes 17-byte blocks");
+        backend.gpu_weights = Some(store);
+
+        let x: Vec<f32> = (0..k).map(|i| 1.0 + ((i % 7) as f32) * 0.25).collect();
+        let x_t = Tensor::from_f32(&x, vec![k]).unwrap();
+        let mut out = Tensor::zeros(vec![n], DType::F32);
+        backend
+            .vec_mat_q(&x_t, &w, &mut out)
+            .expect("quantized GPU dispatch must take the MXFP4 kernel");
+        let got = out.as_f32().unwrap().to_vec();
+
+        let cpu = crate::backend::cpu::CpuBackend::new();
+        let mut want = Tensor::zeros(vec![n], DType::F32);
+        cpu.vec_mat_q(&x_t, &w, &mut want).unwrap();
+        let want = want.as_f32().unwrap();
+
+        assert_eq!(got.len(), want.len());
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            scale > 1.0,
+            "fixture must produce non-cancelling outputs, max |want| = {scale}"
+        );
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            let tol = 1e-3 * w.abs().max(1.0);
+            assert!(
+                (g - w).abs() <= tol,
+                "col {i}: gpu {g} vs cpu {w} (tol {tol})"
+            );
+        }
+    }
+
+    /// `v4_rope` matches interleaved-pair rotation with an inv_freq table,
+    /// and inverse rotation restores the input. Hand-computed pair 0 plus
+    /// a roundtrip for the rest.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_v4_rope_matches_interleaved_pairs() {
+        let backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        // 2 rows x head_dim 8, rope_dim 4 (last 4 dims rotate).
+        let data: Vec<f32> = vec![
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0,
+        ];
+        let inv_freq = vec![0.5f32, 0.25f32];
+        let mut d = backend.to_device(&data).unwrap();
+        let d_freq = backend.to_device(&inv_freq).unwrap();
+        let cfg = launch_config_1d(2 * 2, 256);
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_rope,
+            cfg,
+            &mut d,
+            &d_freq,
+            &(2i32),
+            &(8i32),
+            &(4i32),
+            &(3i32),
+            &0i32
+        )
+        .unwrap();
+        let got = backend.device_to_host(&d).unwrap();
+        // Pair 0 of row 0: theta = 3*0.5 = 1.5; (1,0) -> (cos1.5, sin1.5).
+        let (s, c) = 1.5f32.sin_cos();
+        assert!((got[4] - c).abs() < 1e-5, "got {} want {c}", got[4]);
+        assert!((got[5] - s).abs() < 1e-5, "got {} want {s}", got[5]);
+        // First 4 dims untouched (non-rope).
+        assert_eq!(&got[..4], &[1.0, 0.0, 0.0, 0.0]);
+        // Inverse restores the input.
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_rope,
+            cfg,
+            &mut d,
+            &d_freq,
+            &(2i32),
+            &(8i32),
+            &(4i32),
+            &(3i32),
+            &1i32
+        )
+        .unwrap();
+        let back = backend.device_to_host(&d).unwrap();
+        for (i, (&g, &w)) in back.iter().zip(data.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-5, "dim {i}: got {g}, want {w}");
+        }
+    }
+
+    /// `v4_scores` computes scaled dots, one thread per (head, key).
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_v4_scores_matches_dots() {
+        let backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        // 2 heads x dim 4; 3 keys.
+        let q = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0];
+        let keys = vec![
+            1.0f32, 2.0, 3.0, 4.0, //
+            0.0, 1.0, 0.0, 1.0, //
+            1.0, 1.0, 1.0, 1.0,
+        ];
+        let d_q = backend.to_device(&q).unwrap();
+        let d_k = backend.to_device(&keys).unwrap();
+        let mut d_s = backend.alloc_gpu(2 * 3).unwrap();
+        let cfg = launch_config_1d(2 * 3, 256);
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_scores,
+            cfg,
+            &d_q,
+            &d_k,
+            &mut d_s,
+            &0.5f32,
+            &(2i32),
+            &(4i32),
+            &(3i32)
+        )
+        .unwrap();
+        let got = backend.device_to_host(&d_s).unwrap();
+        // head0: dots 1, 0, 1 -> x0.5. head1: dots 5, 1, 2 -> x0.5.
+        let want = [0.5f32, 0.0, 0.5, 2.5, 0.5, 1.0];
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-5, "score {i}: got {g}, want {w}");
+        }
+    }
+
+    /// `v4_attn_weighted` matches host softmax-with-sink + weighted sum.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_v4_attn_weighted_matches_host() {
+        let backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let scores = vec![1.0f32, 0.0, -1.0, 0.5, 0.5, 0.5];
+        let keys = vec![
+            1.0f32, 0.0, 0.0, 1.0, //
+            0.0, 1.0, 1.0, 0.0, //
+            2.0, 2.0, 0.0, 0.0,
+        ];
+        let sinks = vec![0.0f32, -10.0f32];
+        let d_sc = backend.to_device(&scores).unwrap();
+        let d_k = backend.to_device(&keys).unwrap();
+        let d_sink = backend.to_device(&sinks).unwrap();
+        let mut d_o = backend.alloc_gpu(2 * 4).unwrap();
+        let cfg = LaunchConfig {
+            grid_dim: (2, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 256 * 4,
+        };
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_attn_weighted,
+            cfg,
+            &d_sc,
+            &d_k,
+            &d_sink,
+            &mut d_o,
+            &(2i32),
+            &(4i32),
+            &(3i32)
+        )
+        .unwrap();
+        let got = backend.device_to_host(&d_o).unwrap();
+        // Host reference in f64.
+        let mut want = [0.0f64; 8];
+        for h in 0..2 {
+            let sc = &scores[h * 3..h * 3 + 3];
+            let m = sc
+                .iter()
+                .fold(f64::NEG_INFINITY, |a, &b| f64::max(a, b as f64));
+            let mut denom = ((sinks[h] as f64) - m).exp();
+            for s in sc {
+                denom += ((*s as f64) - m).exp();
+            }
+            for d in 0..4 {
+                let mut acc = 0.0f64;
+                for (s, w) in sc.iter().enumerate() {
+                    acc += ((*w as f64) - m).exp() * keys[s * 4 + d] as f64;
+                }
+                want[h * 4 + d] = acc / denom;
+            }
+        }
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w as f32).abs() < 1e-4, "dim {i}: got {g}, want {w}");
+        }
+    }
+
+    /// `v4_pool` matches host per-column gated softmax pooling.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_v4_pool_matches_host() {
+        let backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        // 4 rows x dim 3.
+        let k = vec![
+            1.0f32, 0.0, 2.0, //
+            0.0, 1.0, 0.0, //
+            1.0, 1.0, 1.0, //
+            2.0, 0.0, 1.0,
+        ];
+        let s = vec![
+            0.0f32, 1.0, 0.0, //
+            1.0, 0.0, 1.0, //
+            0.0, 0.0, 2.0, //
+            1.0, 1.0, 1.0,
+        ];
+        let d_k = backend.to_device(&k).unwrap();
+        let d_s = backend.to_device(&s).unwrap();
+        let mut d_o = backend.alloc_gpu(3).unwrap();
+        let cfg = launch_config_1d(3, 256);
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_pool,
+            cfg,
+            &d_k,
+            &d_s,
+            &mut d_o,
+            &(4i32),
+            &(3i32)
+        )
+        .unwrap();
+        let got = backend.device_to_host(&d_o).unwrap();
+        let mut want = [0.0f64; 3];
+        for c in 0..3 {
+            let col: Vec<f64> = (0..4).map(|r| s[r * 3 + c] as f64).collect();
+            let m = col.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let denom: f64 = col.iter().map(|v| (v - m).exp()).sum();
+            want[c] = (0..4)
+                .map(|r| ((s[r * 3 + c] as f64) - m).exp() / denom * k[r * 3 + c] as f64)
+                .sum();
+        }
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w as f32).abs() < 1e-5, "dim {i}: got {g}, want {w}");
+        }
+    }
+
+    /// `v4_write_row` is a memcpy.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_v4_write_row_copies() {
+        let backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let src = vec![1.0f32, 2.0, 3.0, 4.0, 5.0];
+        let d_s = backend.to_device(&src).unwrap();
+        let mut d_d = backend.alloc_gpu(5).unwrap();
+        let cfg = launch_config_1d(5, 256);
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_write_row,
+            cfg,
+            &mut d_d,
+            &d_s,
+            &(5i32)
+        )
+        .unwrap();
+        assert_eq!(backend.device_to_host(&d_d).unwrap(), src);
+    }
+
+    /// `v4_gather_rows` copies strided slices (used for the compressor
+    /// overlap head halves and the window/comp key gather).
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_v4_gather_rows_strided_slice() {
+        let backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        // src: 3 rows x stride 8, values 0..24.
+        let mut src = vec![0.0f32; 3 * 8];
+        for r in 0..3 {
+            for c in 0..8 {
+                src[r * 8 + c] = (r * 8 + c) as f32;
+            }
+        }
+        let d_src = backend.to_device(&src).unwrap();
+        let idx = vec![2i32, 0];
+        let d_idx = backend.stream.clone_htod(&idx).unwrap();
+        let mut d_dst = backend.alloc_gpu(2 * 8).unwrap();
+        let cfg = crate::backend::cuda::launch_config_1d(2 * 8, 256);
+        // Full row (off=0,len=8,stride=8) -> rows 2,0.
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_gather_rows,
+            cfg,
+            &d_src,
+            &d_idx,
+            &mut d_dst,
+            &0i32,
+            &8i32,
+            &8i32,
+            &2i32
+        )
+        .unwrap();
+        assert_eq!(
+            backend.device_to_host(&d_dst).unwrap(),
+            vec![
+                16., 17., 18., 19., 20., 21., 22., 23., 0., 1., 2., 3., 4., 5., 6., 7.
+            ]
+        );
+        // Second half (off=4,len=4,stride=8) -> [20..23, 4..7].
+        let mut d_dst2 = backend.alloc_gpu(2 * 4).unwrap();
+        let cfg2 = crate::backend::cuda::launch_config_1d(2 * 4, 256);
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_gather_rows,
+            cfg2,
+            &d_src,
+            &d_idx,
+            &mut d_dst2,
+            &4i32,
+            &4i32,
+            &8i32,
+            &2i32
+        )
+        .unwrap();
+        assert_eq!(
+            backend.device_to_host(&d_dst2).unwrap(),
+            vec![20., 21., 22., 23., 4., 5., 6., 7.]
+        );
+        // n_idx=0 must not crash.
+        let mut d_dst3 = backend.alloc_gpu(1).unwrap();
+        let empty: Vec<i32> = vec![];
+        let empty_idx = backend.stream.clone_htod(&empty).unwrap();
+        let cfg3 = crate::backend::cuda::launch_config_1d(1, 256);
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_gather_rows,
+            cfg3,
+            &d_src,
+            &empty_idx,
+            &mut d_dst3,
+            &0i32,
+            &8i32,
+            &8i32,
+            &0i32
+        )
+        .unwrap();
+    }
+
+    /// `v4_pool` with a `-inf` head row (the overlap init) yields the single
+    /// finite row.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_v4_pool_ignores_neg_inf_rows() {
+        let backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        // Two rows x dim 3: row 0 NEG_INFINITY, row 1 [10,20,30] at score 0.
+        let k2 = vec![0.0f32, 0.0, 0.0, 10.0, 20.0, 30.0];
+        let s2 = vec![
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let d_k = backend.to_device(&k2).unwrap();
+        let d_s = backend.to_device(&s2).unwrap();
+        let mut d_o = backend.alloc_gpu(3).unwrap();
+        let cfg = crate::backend::cuda::launch_config_1d(3, 256);
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_pool,
+            cfg,
+            &d_k,
+            &d_s,
+            &mut d_o,
+            &2i32,
+            &3i32
+        )
+        .unwrap();
+        let got = backend.device_to_host(&d_o).unwrap();
+        for (i, &v) in got.iter().enumerate() {
+            assert!(
+                v.is_finite() && (v - [10.0, 20.0, 30.0][i]).abs() < 1e-5,
+                "dim {i}: got {v}"
+            );
+        }
+    }
+
+    /// `v4_swiglu_clamp_mul` matches clamp(up, ±L), clamp(gate, +L),
+    /// silu(gate)*up — including a negative gate passing through.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_v4_swiglu_clamp_mul_matches_host() {
+        let backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let up = vec![100.0f32, -100.0, 1.0, -1.0];
+        let gate = vec![100.0f32, -100.0, 0.0, 2.0];
+        let d_u = backend.to_device(&up).unwrap();
+        let d_g = backend.to_device(&gate).unwrap();
+        let mut d_o = backend.alloc_gpu(4).unwrap();
+        let cfg = launch_config_1d(4, 256);
+        crate::launch_kernel!(
+            backend.stream,
+            backend.kernels.v4_swiglu_clamp_mul,
+            cfg,
+            &d_u,
+            &d_g,
+            &mut d_o,
+            &10.0f32,
+            &(4i32)
+        )
+        .unwrap();
+        let got = backend.device_to_host(&d_o).unwrap();
+        let silu = |g: f32| g / (1.0 + (-g).exp());
+        let want = [
+            silu(10.0) * 10.0,
+            silu(-100.0) * -10.0,
+            silu(0.0) * 1.0,
+            -silu(2.0),
+        ];
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-4, "dim {i}: got {g}, want {w}");
+        }
     }
 
     #[test]

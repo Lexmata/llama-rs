@@ -185,11 +185,16 @@ impl GpuWeightStore {
     }
 }
 
-/// Supported quantized types that have GPU matmul kernels
+/// Supported quantized types that have GPU matmul kernels.
+///
+/// MXFP4 rides the quantized path via `vec_mat_qmxfp4` (E2M1 decode +
+/// dot in one kernel, matching the CPU `dequantize_mxfp4` codebook
+/// bit-for-bit); the IQ/TQ families still take the host-dequantize +
+/// F32 upload fallback in `upload_weight`.
 fn has_quantized_kernel(dtype: DType) -> bool {
     matches!(
         dtype,
-        DType::Q4K | DType::Q6K | DType::Q5K | DType::Q4_0 | DType::Q8_0
+        DType::Q4K | DType::Q6K | DType::Q5K | DType::Q4_0 | DType::Q8_0 | DType::MXFP4
     )
 }
 
@@ -212,7 +217,7 @@ fn is_quantized_kernel_eligible(tensor: &Tensor) -> bool {
 /// copied to the device via a different stream.
 ///
 /// Returns `(transposed_bytes, shape, dtype, numel)`.
-fn transpose_quantized_bytes(
+pub(crate) fn transpose_quantized_bytes(
     name: &str,
     tensor: &Tensor,
 ) -> BackendResult<(Vec<u8>, Vec<usize>, DType, usize)> {
@@ -429,6 +434,102 @@ pub fn upload_deepseek_layer_weights(
     for layer in layers {
         upload_deepseek_block(&mut store, layer)?;
     }
+    Ok(store)
+}
+
+/// Upload one V4 transformer block's matmul weights: norms, MLA Q/KV/O
+/// projections, compressor + indexer projections, and the MoE experts.
+///
+/// Only `Linear` weights upload: the grouped-`output_a` tensor, `ape`
+/// biases, sinks, rope tables, hash-routing table, router (host
+/// `as_f32` matmul), and every hyper-connection projection run on the
+/// host through plain F32 slices, so uploading them would be pure wasted
+/// VRAM. Streamed routed experts stay host-side like the V2/V3 path
+/// (a `Streamed` bank returns `None`); resident MXFP4 experts upload
+/// quantized through the `vec_mat_qmxfp4` kernel.
+fn upload_deepseek_v4_block(
+    store: &mut GpuWeightStore,
+    layer: &crate::model::deepseek_v4::DeepSeekV4Layer,
+) -> BackendResult<()> {
+    let mut up = |t: &Tensor| -> BackendResult<()> {
+        match t.name() {
+            Some(name) => {
+                let name = name.to_string();
+                upload_weight(store, &name, t)
+            }
+            None => Ok(()), // unnamed tensors stay CPU-side
+        }
+    };
+    let up_linear = |store_up: &mut dyn FnMut(&Tensor) -> BackendResult<()>,
+                     l: &crate::model::layers::Linear|
+     -> BackendResult<()> { store_up(&l.weight) };
+
+    up(&layer.attn_norm.weight)?;
+    up(&layer.ffn_norm.weight)?;
+    let mla = &layer.mla;
+    up(&mla.q_a_norm.weight)?;
+    up_linear(&mut up, &mla.q_a_proj)?;
+    up_linear(&mut up, &mla.q_b_proj)?;
+    up(&mla.kv_norm.weight)?;
+    up_linear(&mut up, &mla.kv_proj)?;
+    up_linear(&mut up, &mla.output_b)?;
+    if let Some(ref comp) = mla.compressor {
+        up_linear(&mut up, &comp.wkv)?;
+        up_linear(&mut up, &comp.wgate)?;
+        up(&comp.norm.weight)?;
+    }
+    if let Some(ref idxr) = mla.indexer {
+        up_linear(&mut up, &idxr.wq_b)?;
+        up_linear(&mut up, &idxr.weights_proj)?;
+        up_linear(&mut up, &idxr.compressor.wkv)?;
+        up_linear(&mut up, &idxr.compressor.wgate)?;
+        up(&idxr.compressor.norm.weight)?;
+    }
+    let moe = &layer.ffn;
+    if let Some(routed) = moe.routed_experts.as_resident() {
+        for e in routed {
+            up(&e.gate_proj)?;
+            up(&e.up_proj)?;
+            up(&e.down_proj)?;
+        }
+    }
+    for e in &moe.shared_experts {
+        up(&e.gate_proj)?;
+        up(&e.up_proj)?;
+        up(&e.down_proj)?;
+    }
+    Ok(())
+}
+
+/// Upload every matmul weight of a DeepSeek-V4 model to the GPU store.
+/// Same contract as [`upload_deepseek_weights`]: the model stays
+/// CPU-orchestrated; named-dispatch `vec_mat`/`vec_mat_q` find these by
+/// tensor name, so matmul FLOPs run on GPU with activation-sized
+/// transfers. No MTP block exists on V4 (the draft model ships
+/// separately); embedding and HC weights stay host-side (nothing on the
+/// device consumes them).
+pub fn upload_deepseek_v4_weights(
+    stream: Arc<CudaStream>,
+    model: &crate::model::deepseek_v4::DeepSeekV4Model,
+) -> BackendResult<GpuWeightStore> {
+    let mut store = GpuWeightStore::new(stream);
+    for layer in model.layers() {
+        upload_deepseek_v4_block(&mut store, layer)?;
+    }
+    let mut up = |t: &Tensor| -> BackendResult<()> {
+        match t.name() {
+            Some(name) => {
+                let name = name.to_string();
+                upload_weight(&mut store, &name, t)
+            }
+            None => Ok(()), // unnamed tensors stay CPU-side
+        }
+    };
+    let up_linear = |store_up: &mut dyn FnMut(&Tensor) -> BackendResult<()>,
+                     l: &crate::model::layers::Linear|
+     -> BackendResult<()> { store_up(&l.weight) };
+    up_linear(&mut up, model.lm_head())?;
+    up(&model.output_norm().weight)?;
     Ok(store)
 }
 

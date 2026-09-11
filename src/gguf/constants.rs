@@ -87,6 +87,9 @@ pub enum GgmlType {
     BF16 = 30,
     TQ1_0 = 34,
     TQ2_0 = 35,
+    /// OCP microscaling MXFP4: 32 E2M1 values + one E8M0 scale, 17 bytes.
+    /// Shipped by DeepSeek-V4 checkpoints for routed-expert weights.
+    MXFP4 = 39,
 }
 
 impl TryFrom<u32> for GgmlType {
@@ -124,6 +127,7 @@ impl TryFrom<u32> for GgmlType {
             30 => Ok(Self::BF16),
             34 => Ok(Self::TQ1_0),
             35 => Ok(Self::TQ2_0),
+            39 => Ok(Self::MXFP4),
             _ => Err(value),
         }
     }
@@ -148,6 +152,7 @@ impl GgmlType {
             | Self::IQ1M => 256,
             Self::TQ1_0 => 256,
             Self::TQ2_0 => 256,
+            Self::MXFP4 => 32,
         }
     }
 
@@ -184,6 +189,7 @@ impl GgmlType {
             Self::IQ1M => 56,
             Self::TQ1_0 => 54,
             Self::TQ2_0 => 66,
+            Self::MXFP4 => 17,
         }
     }
 }
