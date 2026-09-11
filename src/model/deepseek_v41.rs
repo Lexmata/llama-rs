@@ -32,8 +32,10 @@
 
 use std::sync::Once;
 
+use crate::backend::Backend;
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{Linear, RMSNorm};
+use crate::model::moe::{ExpertExecutor, MoeExpert};
 use crate::model::{Architecture, InferenceContext, Model, ModelConfig};
 use crate::tensor::Tensor;
 
@@ -259,6 +261,308 @@ impl DeepSeekV41Model {
             seq_len: 0,
             max_seq_len: max_seq,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 4: V41 MoE routing + local expert execution.
+// ---------------------------------------------------------------------------
+
+/// V41 MoE knobs, pinned from the released checkpoint config
+/// (`inference_config.json`: `score_func: sqrtsoftplus`,
+/// `route_scale: 1.5`, `swiglu_limit: 10.0`, 384 routed / 6 activated / 1
+/// shared) and the reference `Gate` / `Expert` / `MoE` (`Gate.forward` /
+/// `Expert.forward` in `inference_model.py`).
+///
+/// The SHAPES (expert count, top-k, inter dim) are deliberately NOT pinned
+/// here: they ride the loaded tensors/metadata path (`config.num_experts`
+/// from `expert_count`, `config.num_experts_per_token` from
+/// `expert_used_count`, fused shapes validated at build).
+/// `config.deepseek_moe` stays at its default on a V41 arch (the loader's
+/// non-MLA branch) and must not drive V41 routing.
+//
+// Task 5 wires every item in this section into the live forward path; until
+// then they are test-only, hence the per-item `dead_code` allows below
+// (one line each, so the Task 5 diff that deletes them stays trivial).
+#[allow(dead_code)]
+pub(crate) const V41_ROUTE_SCALE: f32 = 1.5;
+#[allow(dead_code)]
+pub(crate) const V41_SWIGLU_LIMIT: f32 = 10.0;
+/// Training-time normalizer epsilon from the reference `Gate`
+/// (`weights.sum(dim=-1) + 1e-20`) — deliberately NOT the model `norm_eps`.
+#[allow(dead_code)]
+const V41_ROUTE_NORM_EPS: f32 = 1e-20;
+/// PyTorch switches `softplus` to its linear tail at `beta*x > 20`; mirror
+/// that cutoff so large logits cannot overflow `exp` (same rule as
+/// `deepseek_moe`'s private `score_logits`).
+#[allow(dead_code)]
+const V41_SOFTPLUS_LINEAR_THRESHOLD: f32 = 20.0;
+
+/// Reference `Gate` scoring with the released `gate_temp = 1.0` (no
+/// temperature division): `sqrt(softplus(logit))`.
+#[allow(dead_code)]
+pub(crate) fn v41_sqrtsoftplus(logit: f32) -> f32 {
+    let softplus = if logit > V41_SOFTPLUS_LINEAR_THRESHOLD {
+        logit
+    } else {
+        (1.0 + logit.exp()).ln()
+    };
+    softplus.sqrt()
+}
+
+/// V41 bias routing for one token: sqrtsoftplus scores → `+bias` pick →
+/// gather raw scores → norm (`sum + 1e-20`, only when `top_k > 1`) →
+/// `×1.5`. Reimplemented from `DeepSeekMoeLayer::select_experts_inner`
+/// semantics but WITHOUT hash (the V41 GGUF carries no `tid2eid` table —
+/// do NOT call the cuda-gated `route_host` in `v4_gpu.rs`) and with the
+/// reference `Gate`'s plain top-k (no V3 group logic: the V41 reference
+/// calls `(scores + bias).topk` directly over all experts).
+///
+/// `router` is the dequantized `ffn_gate_inp` in expert-major order
+/// (expert `e`'s row is `router[e*hidden..(e+1)*hidden]`, matching the
+/// GGUF `[hidden, n_experts]` flat layout); `bias` is `exp_probs_b`.
+/// `exp_probs_b_vl` is deliberately NOT consulted: text-only inference
+/// always routes with the text bias (the reference swaps in `bias_vl`
+/// only under an image-span mask, which never fires here).
+#[allow(dead_code)]
+pub(crate) fn v41_route(
+    x: &[f32],
+    router: &[f32],
+    bias: &[f32],
+    top_k: usize,
+) -> ModelResult<(Vec<usize>, Vec<f32>)> {
+    let hidden = x.len();
+    if hidden == 0 {
+        return Err(ModelError::ConfigError(
+            "v41_route: empty hidden state".into(),
+        ));
+    }
+    if !router.len().is_multiple_of(hidden) {
+        return Err(ModelError::ConfigError(format!(
+            "v41_route: router len {} is not a multiple of hidden {hidden}",
+            router.len()
+        )));
+    }
+    let n_exp = router.len() / hidden;
+    if bias.len() != n_exp {
+        return Err(ModelError::ConfigError(format!(
+            "v41_route: bias len {} != n_experts {n_exp}",
+            bias.len()
+        )));
+    }
+    if top_k == 0 || top_k > n_exp {
+        return Err(ModelError::ConfigError(format!(
+            "v41_route: top_k must be in [1, {n_exp}], got {top_k}"
+        )));
+    }
+    // 1+2. Router logits r[e] = router[e] . x, then sqrtsoftplus scores
+    // (independent per expert, not a distribution).
+    let mut scores = Vec::with_capacity(n_exp);
+    for e in 0..n_exp {
+        let row = &router[e * hidden..(e + 1) * hidden];
+        let logit: f32 = row.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
+        scores.push(v41_sqrtsoftplus(logit));
+    }
+    // 3b+4. The bias steers SELECTION only; plain top-k over scores+bias.
+    let mut order: Vec<usize> = (0..n_exp).collect();
+    order.sort_by(|&a, &b| {
+        (scores[b] + bias[b])
+            .partial_cmp(&(scores[a] + bias[a]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    order.truncate(top_k);
+    // 5+6. Gather the RAW scores at the picked indices; normalize (top_k >
+    // 1 only, exactly like the reference `if norm_topk_prob and topk > 1`),
+    // then always scale by the route scale.
+    let mut weights: Vec<f32> = order.iter().map(|&i| scores[i]).collect();
+    if top_k > 1 {
+        let denom: f32 = weights.iter().sum::<f32>() + V41_ROUTE_NORM_EPS;
+        for w in &mut weights {
+            *w /= denom;
+        }
+    }
+    for w in &mut weights {
+        *w *= V41_ROUTE_SCALE;
+    }
+    Ok((order, weights))
+}
+
+/// Split one layer's fused routed experts (`ffn_gate_exps` /
+/// `ffn_up_exps` `[hidden, inter, n]`, `ffn_down_exps`
+/// `[inter, hidden, n]`) into per-expert [`MoeExpert`]s carrying the
+/// pinned [`V41_SWIGLU_LIMIT`]. Thin wrapper over
+/// `deepseek::split_experts` (the same byte-exact chunking the V4 path
+/// uses); every fused tensor's trailing axis must equal `n_exp` or the
+/// split refuses loudly instead of mis-slicing.
+///
+/// On-demand by design: the layer keeps the fused tensors resident (GGUF
+/// flat bytes are never reordered) and Task 5 decides what to cache.
+#[allow(dead_code)]
+pub(crate) fn v41_split_experts(
+    gate: &Tensor,
+    up: &Tensor,
+    down: &Tensor,
+    n_exp: usize,
+    name_prefix: &str,
+) -> ModelResult<Vec<MoeExpert>> {
+    for (t, name) in [(gate, "gate"), (up, "up"), (down, "down")] {
+        if t.shape().last().copied() != Some(n_exp) {
+            return Err(ModelError::ConfigError(format!(
+                "v41 fused {name} tensor shape {:?} encodes a different expert count than {n_exp}",
+                t.shape()
+            )));
+        }
+    }
+    let hidden = gate.shape().first().copied().unwrap_or(0);
+    let gates = crate::model::deepseek::split_experts(
+        gate,
+        n_exp,
+        hidden,
+        &format!("{name_prefix}.ffn_gate_exps"),
+    )?;
+    let ups = crate::model::deepseek::split_experts(
+        up,
+        n_exp,
+        hidden,
+        &format!("{name_prefix}.ffn_up_exps"),
+    )?;
+    let inter = gates
+        .first()
+        .map(|t| t.shape()[1])
+        .ok_or_else(|| ModelError::ConfigError("v41 MoE layer with 0 experts".into()))?;
+    let downs = crate::model::deepseek::split_experts(
+        down,
+        n_exp,
+        inter,
+        &format!("{name_prefix}.ffn_down_exps"),
+    )?;
+    Ok(gates
+        .into_iter()
+        .zip(ups)
+        .zip(downs)
+        .map(|((g, u), d)| MoeExpert {
+            gate_proj: g,
+            up_proj: u,
+            down_proj: d,
+            use_gelu: false,
+            swiglu_limit: V41_SWIGLU_LIMIT,
+        })
+        .collect())
+}
+
+/// Local [`ExpertExecutor`]: runs the selected routed experts plus the
+/// always-on shared expert on the CPU backend (quantized weights go
+/// through `Backend::vec_mat_q`, which covers IQ2_XXS/Q2_K/F32 via the
+/// Task 1 dequant arm).
+///
+/// Holds borrows only — the layer owns the tensors. The extra `backend`
+/// field (beyond the brief's two-field sketch) is load-bearing: the frozen
+/// trait signature carries no backend, so the impl must bring its own to
+/// run `MoeExpert::forward`. All experts stay local (the reference splits
+/// them across ranks; `world_size == 1` here) — Plan 3's
+/// `RemoteExpertExecutor` implements the same trait without touching
+/// callers.
+pub struct LocalExpertExecutor<'a> {
+    pub experts: &'a [MoeExpert],
+    pub shared: &'a MoeExpert,
+    pub backend: &'a dyn Backend,
+}
+
+impl ExpertExecutor for LocalExpertExecutor<'_> {
+    /// Routed weighted sum in selection order, then the shared add —
+    /// mirroring the reference `MoE.forward` (`y[idx] += expert(...)`
+    /// over the owned experts; `y += shared(x)` unconditionally).
+    fn run_experts(&self, x: &[f32], idx: &[usize], weights: &[f32]) -> ModelResult<Vec<f32>> {
+        if idx.len() != weights.len() {
+            return Err(ModelError::ConfigError(format!(
+                "run_experts: {} indices but {} weights",
+                idx.len(),
+                weights.len()
+            )));
+        }
+        let hidden = x.len();
+        let x_t = Tensor::from_f32(x, vec![hidden])?;
+        let mut out = vec![0.0f32; hidden];
+        for (&id, &w) in idx.iter().zip(weights.iter()) {
+            let expert = self.experts.get(id).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "run_experts: expert index {id} out of bounds ({} experts)",
+                    self.experts.len()
+                ))
+            })?;
+            let y = expert
+                .forward(&x_t, self.backend)
+                .map_err(ModelError::Backend)?;
+            let y = y.as_f32()?;
+            for (o, &e) in out.iter_mut().zip(y.iter()) {
+                *o += w * e;
+            }
+        }
+        let s = self
+            .shared
+            .forward(&x_t, self.backend)
+            .map_err(ModelError::Backend)?;
+        let s = s.as_f32()?;
+        for (o, &e) in out.iter_mut().zip(s.iter()) {
+            *o += e;
+        }
+        Ok(out)
+    }
+}
+
+impl DeepSeekV41Layer {
+    /// Task 4 layer MoE wiring: route `x` through `ffn_gate_inp` +
+    /// `exp_probs_b`, run the selected experts plus the shared expert,
+    /// return the combined hidden vector.
+    ///
+    /// `top_k` rides the caller (Task 5 passes
+    /// `config.num_experts_per_token` from the `expert_used_count`
+    /// metadata — never a hardcoded 6). The router and bias are
+    /// dequantized per call and the experts split per call (cloned
+    /// tensors); Task 5 hoists both out of the hot loop. `layer_idx`
+    /// names the split experts (`blk.{i}.ffn_*_exps.{e}.weight`) so a
+    /// future GPU weight store can dispatch them per layer.
+    #[allow(dead_code)]
+    pub(crate) fn moe_forward(
+        &self,
+        layer_idx: usize,
+        x: &[f32],
+        top_k: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<f32>> {
+        let n_exp = self.exp_probs_b.numel();
+        let hidden = x.len();
+        let gate = crate::model::deepseek::tensor_to_f32(self.ffn_gate_inp.clone())?;
+        if gate.shape() != [hidden, n_exp] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("blk.{layer_idx}.ffn_gate_inp"),
+                expected: vec![hidden, n_exp],
+                got: gate.shape().to_vec(),
+            });
+        }
+        let bias = crate::model::deepseek::tensor_to_f32(self.exp_probs_b.clone())?;
+        let (idx, weights) = v41_route(x, gate.as_f32()?, bias.as_f32()?, top_k)?;
+        let prefix = format!("blk.{layer_idx}");
+        let experts = v41_split_experts(
+            &self.ffn_gate_exps,
+            &self.ffn_up_exps,
+            &self.ffn_down_exps,
+            n_exp,
+            &prefix,
+        )?;
+        let shared = MoeExpert {
+            gate_proj: self.ffn_gate_shexp.clone(),
+            up_proj: self.ffn_up_shexp.clone(),
+            down_proj: self.ffn_down_shexp.clone(),
+            use_gelu: false,
+            swiglu_limit: V41_SWIGLU_LIMIT,
+        };
+        LocalExpertExecutor {
+            experts: &experts,
+            shared: &shared,
+            backend,
+        }
+        .run_experts(x, &idx, &weights)
     }
 }
 
@@ -1093,5 +1397,155 @@ mod tests {
         let err = build_deepseek_v41_model(&src).unwrap_err();
         assert!(matches!(err, ModelError::ConfigError(_)), "got: {err}");
         assert!(err.to_string().contains("DeepSeekV41"), "got: {err}");
+    }
+
+    // Task 4 (TDD RED): routed weighted sum + shared add through the
+    // `ExpertExecutor` trait, checked against hand-computed SwiGLU values
+    // AND against sequential per-expert forwards + a manual reduce.
+    #[test]
+    fn local_executor_matches_sequential_experts() {
+        use crate::model::moe::{ExpertExecutor, MoeExpert};
+        let backend = CpuBackend::new();
+        // GGUF [in, out] column-contiguous: W[i,j] = data[i + j*in].
+        let ident = [1.0f32, 0.0, 0.0, 1.0];
+        let twice = [2.0f32, 0.0, 0.0, 2.0];
+        let mk = |g: &[f32], u: &[f32], d: &[f32]| MoeExpert {
+            gate_proj: Tensor::from_f32(g, vec![2, 2]).unwrap(),
+            up_proj: Tensor::from_f32(u, vec![2, 2]).unwrap(),
+            down_proj: Tensor::from_f32(d, vec![2, 2]).unwrap(),
+            use_gelu: false,
+            swiglu_limit: 0.0,
+        };
+        let experts = vec![mk(&ident, &ident, &ident), mk(&ident, &twice, &ident)];
+        let shared = mk(&ident, &ident, &twice);
+        let exec = LocalExpertExecutor {
+            experts: &experts,
+            shared: &shared,
+            backend: &backend,
+        };
+        let x = [1.0f32, 2.0];
+        let got = exec.run_experts(&x, &[0, 1], &[0.25, 0.75]).unwrap();
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        // Expert 0: silu(x)*x; expert 1: silu(x)*2x; shared: 2*silu(x)*x.
+        let expect = [
+            0.25 * silu(1.0) + 0.75 * silu(1.0) * 2.0 + 2.0 * silu(1.0),
+            0.25 * silu(2.0) * 2.0 + 0.75 * silu(2.0) * 4.0 + 2.0 * silu(2.0) * 2.0,
+        ];
+        assert!(
+            (got[0] - expect[0]).abs() < 1e-5,
+            "got {got:?}, want {expect:?}"
+        );
+        assert!(
+            (got[1] - expect[1]).abs() < 1e-5,
+            "got {got:?}, want {expect:?}"
+        );
+        // Cross-check: sequential per-expert forwards + manual reduce.
+        let x_t = Tensor::from_f32(&x, vec![2]).unwrap();
+        let a = experts[0].forward(&x_t, &backend).unwrap();
+        let b = experts[1].forward(&x_t, &backend).unwrap();
+        let s = shared.forward(&x_t, &backend).unwrap();
+        let (a, b, s) = (
+            a.as_f32().unwrap(),
+            b.as_f32().unwrap(),
+            s.as_f32().unwrap(),
+        );
+        for i in 0..2 {
+            let seq = 0.25 * a[i] + 0.75 * b[i] + s[i];
+            assert!(
+                (got[i] - seq).abs() < 1e-6,
+                "position {i}: got {}, sequential {seq}",
+                got[i]
+            );
+        }
+    }
+
+    // Task 4 (TDD RED): the routing bias steers SELECTION only — the
+    // returned weights are the unbiased raw scores (then norm + scale).
+    #[test]
+    fn router_bias_picks_not_weights() {
+        // Zero router: every logit is 0, every raw score is sqrt(ln 2).
+        let router = vec![0.0f32; 2 * 4]; // hidden=2, n_exp=4, expert-major
+        let bias = vec![0.0, 0.0, 10.0, 0.0];
+        let (idx, weights) = v41_route(&[1.0, -1.0], &router, &bias, 2).unwrap();
+        assert!(
+            idx.contains(&2),
+            "bias must steer selection to expert 2, got {idx:?}"
+        );
+        // Equal raw scores s: norm over top-2 then x1.5 -> 0.75 each.
+        let s = (2.0f32).ln().sqrt();
+        let expect = s / (2.0 * s + 1e-20) * 1.5;
+        assert_eq!(weights.len(), 2);
+        for &w in &weights {
+            assert!(
+                (w - expect).abs() < 1e-5,
+                "weight {w} must equal the unbiased score {expect}"
+            );
+        }
+        // A bias-folded weight would carry the +10; unbiased weights stay < 1.
+        assert!(weights.iter().all(|&w| w < 1.0), "got {weights:?}");
+    }
+
+    // Task 4 (TDD RED): V41 experts carry the pinned clamp (limit 10) —
+    // `up` clamps both sides, `gate` above only — verified through the
+    // fused-split path that attaches the limit.
+    #[test]
+    fn swiglu_limit_clamps_up_both_sides_gate_above_only() {
+        let backend = CpuBackend::new();
+        assert_eq!(V41_SWIGLU_LIMIT, 10.0);
+        // One expert, hidden=2, inter=2: gate maps x -> [x0, 0], up/down
+        // identity. GGUF [in, out] column-contiguous.
+        let gate_fused = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0], vec![2, 2, 1]).unwrap();
+        let up_fused = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], vec![2, 2, 1]).unwrap();
+        let down_fused = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], vec![2, 2, 1]).unwrap();
+        let experts = v41_split_experts(&gate_fused, &up_fused, &down_fused, 1, "test").unwrap();
+        assert_eq!(experts.len(), 1);
+        assert_eq!(experts[0].swiglu_limit, 10.0);
+        let o = experts[0]
+            .forward(
+                &Tensor::from_f32(&[20.0, -20.0], vec![2]).unwrap(),
+                &backend,
+            )
+            .unwrap();
+        let o = o.as_f32().unwrap();
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        // gate [20,0] -> [10,0]; up [20,-20] -> [10,-10].
+        assert!((o[0] - silu(10.0) * 10.0).abs() < 1e-3, "got {}", o[0]);
+        assert!((o[1] - silu(0.0) * -10.0).abs() < 1e-3, "got {}", o[1]);
+        // Gate asymmetry: gate maps x -> [-x0, 0], so -20 must pass
+        // through UNCLAMPED (max-only clamp).
+        let neg_gate = Tensor::from_f32(&[-1.0, 0.0, 0.0, 0.0], vec![2, 2, 1]).unwrap();
+        let neg = v41_split_experts(&neg_gate, &up_fused, &down_fused, 1, "test").unwrap();
+        let g = neg[0]
+            .forward(
+                &Tensor::from_f32(&[20.0, -20.0], vec![2]).unwrap(),
+                &backend,
+            )
+            .unwrap();
+        let g = g.as_f32().unwrap();
+        assert!(
+            (g[0] - silu(-20.0) * 10.0).abs() < 1e-3,
+            "negative gate must pass unclamped: got {}",
+            g[0]
+        );
+    }
+
+    // Task 4 layer wiring: `moe_forward` routes through the built layer's
+    // own `ffn_gate_inp`/`exp_probs_b` and returns a finite hidden vector.
+    // Top-k rides the caller (the fixture's `expert_used_count` = 2).
+    #[test]
+    fn moe_forward_smoke_on_fixture_layer() {
+        let (_dir, loader) = load_fixture(false);
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        let backend = CpuBackend::new();
+        let x = vec![0.1f32; H];
+        let out = model.layers[0].moe_forward(0, &x, 2, &backend).unwrap();
+        assert_eq!(out.len(), H);
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "moe_forward must return finite values, got {out:?}"
+        );
+        // top_k = 0 is refused loudly, never a silent empty sum.
+        let err = model.layers[0].moe_forward(0, &x, 0, &backend).unwrap_err();
+        assert!(err.to_string().contains("top_k"), "got: {err}");
     }
 }

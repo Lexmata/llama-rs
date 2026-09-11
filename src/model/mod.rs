@@ -89,7 +89,7 @@ pub use loader::{
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};
 pub use mamba2::{Mamba2Config, Mamba2Layer, Mamba2State};
-pub use moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
+pub use moe::{ExpertExecutor, MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
 pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
 };

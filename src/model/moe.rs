@@ -452,6 +452,25 @@ impl MoeExpert {
     }
 }
 
+/// Object-safe expert-execution boundary (DeepSeek V4.1 Task 4).
+///
+/// The layer wiring routes tokens first and then calls `run_experts` with
+/// the already-selected indices + weights; HOW the experts run (local and
+/// resident in Plan 2, remote in Plan 3) stays behind this trait so the
+/// callers never change. `x` is one token's hidden state; the returned
+/// vector is the routed weighted sum PLUS the shared-expert contribution.
+///
+/// The signature is frozen for Plan 3's `RemoteExpertExecutor`: do not add
+/// parameters (not even a backend — each impl carries its own).
+pub trait ExpertExecutor {
+    fn run_experts(
+        &self,
+        x: &[f32],
+        idx: &[usize],
+        weights: &[f32],
+    ) -> crate::model::error::ModelResult<Vec<f32>>;
+}
+
 /// Routed experts: fully resident (default) or streamed from disk on
 /// demand through an ExpertStore (spec §1). Dense/shared experts are
 /// always resident.
@@ -2052,6 +2071,29 @@ mod tests {
             heats.get(&(0, 1)).copied(),
             None,
             "an expert touched only by resolve_speculative() must record no heat"
+        );
+    }
+
+    /// Task 4 (V41 MoE): `ExpertExecutor` is object-safe — Plan 3's remote
+    /// impl slots behind `&dyn ExpertExecutor` without touching callers.
+    #[test]
+    fn test_expert_executor_dyn_dispatch() {
+        struct ScaleByTwo;
+        impl ExpertExecutor for ScaleByTwo {
+            fn run_experts(
+                &self,
+                x: &[f32],
+                idx: &[usize],
+                weights: &[f32],
+            ) -> crate::model::error::ModelResult<Vec<f32>> {
+                assert_eq!(idx.len(), weights.len());
+                Ok(x.iter().map(|v| 2.0 * v).collect())
+            }
+        }
+        let exec: &dyn ExpertExecutor = &ScaleByTwo;
+        assert_eq!(
+            exec.run_experts(&[1.0, 2.0], &[0], &[1.0]).unwrap(),
+            vec![2.0, 4.0]
         );
     }
 }
