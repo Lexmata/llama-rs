@@ -1722,8 +1722,26 @@ impl ModelLoader {
         let value_length = get_u32(&format!("{}.attention.value_length", arch))
             .unwrap_or(head_dim as u32) as usize;
 
-        let rope_n_dims =
-            get_u32(&format!("{}.rope.dimension_count", arch)).unwrap_or(head_dim as u32) as usize;
+        let rope_key = format!("{}.rope.dimension_count", arch);
+        let mut rope_n_dims = get_u32(&rope_key).unwrap_or(head_dim as u32) as usize;
+        // V41 only: the staged file carries no `rope.dimension_count` key,
+        // so the shared read above bottoms out at `head_dim` (512) while
+        // the sibling `config.json` carries the real rotated width
+        // (`qk_rope_head_dim = 64`). When the GGUF key is absent, prefer
+        // the sidecar value. GGUF-present keys always win; other families
+        // keep the shared fallback untouched.
+        if matches!(architecture, Architecture::DeepSeekV41)
+            && !gguf.data.metadata.contains_key(&rope_key)
+            && let Some(v) = sidecar.and_then(|s| s.hf.qk_rope_head_dim)
+        {
+            tracing::warn!(
+                "{rope_key} absent; using sidecar {} qk_rope_head_dim ({v})",
+                sidecar
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default(),
+            );
+            rope_n_dims = v;
+        }
 
         // MRoPE dimension sections (Qwen 3.6: [11, 11, 10, 0])
         let mrope_sections = if let Some(MetadataValue::Array(arr)) = gguf
@@ -5898,6 +5916,148 @@ mod tests {
         let loader = ModelLoader::load(&gguf_path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
         assert_eq!(loader.config().vocab_size, 64);
+    }
+
+    /// V41 rope fallback fixture: same full-geometry `deepseek4` GGUF as
+    /// [`write_v41_vocab_gguf`] (so no sidecar is needed for the CSA2
+    /// keys) with a caller-chosen `rope.dimension_count` (`None` omits
+    /// the key, reproducing the staged file). The fixture's head_dim is
+    /// 16 (`embedding_length` 64 / `head_count` 4), so the shared
+    /// fallback is distinguishable from the sidecar (64) and GGUF (32)
+    /// values below.
+    fn write_v41_rope_gguf(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        rope_dims: Option<u32>,
+    ) -> std::path::PathBuf {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let u32s = |vals: &[u32]| {
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+            })
+        };
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(2304))
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                u32s(&[0, 0, 2, 2, 1, 1]),
+            )
+            .metadata("deepseek4.attention.kv_source_layer_ids", u32s(&[2]))
+            .metadata("deepseek4.attention.index_source_layer_ids", u32s(&[4]))
+            .metadata(
+                "deepseek4.attention.candidate_source_layer_id",
+                MetadataValue::Uint32(3),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_topk_blocks",
+                MetadataValue::Uint32(2048),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_block_size",
+                MetadataValue::Uint32(64),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.head_count",
+                MetadataValue::Uint32(32),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.top_k",
+                MetadataValue::Uint32(512),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata(
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(8),
+            )
+            .metadata(
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(1024),
+            )
+            .metadata("deepseek4.attention.engram_layer_ids", u32s(&[1]))
+            .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[4, 5]))
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![64, 64],
+                GgmlType::F32,
+                vec![0u8; 64 * 64 * 4],
+            ));
+        if let Some(v) = rope_dims {
+            b = b.metadata("deepseek4.rope.dimension_count", MetadataValue::Uint32(v));
+        }
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        path
+    }
+
+    /// Minimal sibling `config.json` carrying only a caller-chosen
+    /// `qk_rope_head_dim` (`None` omits the key). Top-level, like the
+    /// real sidecar's placement of this key.
+    fn write_v41_rope_sidecar(dir: &tempfile::TempDir, qk_rope: Option<u32>) -> std::path::PathBuf {
+        let rope_line = qk_rope
+            .map(|v| format!("\"qk_rope_head_dim\": {v},"))
+            .unwrap_or_default();
+        let json = format!(
+            r#"{{
+            "model_type": "deepseek_v41",
+            {rope_line}
+            "hidden_size": 5120
+        }}"#
+        );
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// (a) GGUF `rope.dimension_count` absent + sidecar
+    /// `qk_rope_head_dim: 64` → the sidecar value wins over the
+    /// `head_dim` (16) fallback.
+    #[test]
+    fn v41_rope_n_dims_falls_back_to_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_rope_gguf(&dir, "model.gguf", None);
+        write_v41_rope_sidecar(&dir, Some(64));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().rope_config.n_dims, 64);
+    }
+
+    /// (b) Same fixture minus the sidecar → the existing `head_dim`
+    /// fallback (16) is preserved.
+    #[test]
+    fn v41_rope_n_dims_defaults_without_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_rope_gguf(&dir, "model.gguf", None);
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().rope_config.n_dims, 16);
+    }
+
+    /// (c) GGUF `rope.dimension_count` (= 32) present + sidecar present
+    /// → the GGUF value wins (sidecar ignored).
+    #[test]
+    fn v41_rope_n_dims_gguf_beats_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_rope_gguf(&dir, "model.gguf", Some(32));
+        write_v41_rope_sidecar(&dir, Some(64));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().rope_config.n_dims, 32);
     }
 
     /// V41 expert-FFN fallback fixtures: minimal `deepseek4` GGUF (the
