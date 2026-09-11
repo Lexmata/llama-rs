@@ -1506,7 +1506,7 @@ impl ModelLoader {
 
         // Get core configuration
         // Try multiple methods to determine vocab size
-        let vocab_size = get_u32(&format!("{}.vocab_size", arch))
+        let mut vocab_size = get_u32(&format!("{}.vocab_size", arch))
             .or_else(|_| get_u32("tokenizer.ggml.vocab_size"))
             .map(|v| v as usize)
             .unwrap_or_else(|_| {
@@ -1526,6 +1526,29 @@ impl ModelLoader {
                 // Default
                 32000
             });
+        // V41 only: the staged file carries no tokenizer block at all, so
+        // the shared chain above bottoms out at the 32000 default while the
+        // sibling `config.json` carries the real vocab (129280). When none
+        // of the three GGUF vocab sources exist, prefer the sidecar value.
+        // GGUF-present keys always win; other families keep the shared
+        // chain untouched.
+        if matches!(architecture, Architecture::DeepSeekV41)
+            && !gguf
+                .data
+                .metadata
+                .contains_key(&format!("{arch}.vocab_size"))
+            && !gguf.data.metadata.contains_key("tokenizer.ggml.vocab_size")
+            && !gguf.data.metadata.contains_key("tokenizer.ggml.tokens")
+            && let Some(v) = sidecar.and_then(|s| s.hf.vocab_size)
+        {
+            tracing::warn!(
+                "{arch}.vocab_size, tokenizer.ggml.vocab_size and tokenizer.ggml.tokens all absent; using sidecar {} vocab_size ({v})",
+                sidecar
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default(),
+            );
+            vocab_size = v;
+        }
 
         let hidden_size = get_u32(&format!("{}.embedding_length", arch))? as usize;
 
@@ -5735,6 +5758,146 @@ mod tests {
             .expect("V41 config must parse");
         assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
         assert_eq!(attn.kv_source, vec![2]);
+    }
+
+    /// V41 vocab fallback fixture: full attn geometry lives in the GGUF
+    /// (so no sidecar is needed for the CSA2 keys), while the three GGUF
+    /// vocab sources are all absent — no `{arch}.vocab_size`, no
+    /// `tokenizer.ggml.*` keys — and the embedding tensor uses the bare
+    /// `token_embd` name the staged file carries, so the shared
+    /// `token_embd.weight` shape probe misses too. Caller-chosen GGUF
+    /// vocab (`None` omits the key).
+    fn write_v41_vocab_gguf(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        vocab: Option<u32>,
+    ) -> std::path::PathBuf {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let u32s = |vals: &[u32]| {
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+            })
+        };
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(2304))
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                u32s(&[0, 0, 2, 2, 1, 1]),
+            )
+            .metadata("deepseek4.attention.kv_source_layer_ids", u32s(&[2]))
+            .metadata("deepseek4.attention.index_source_layer_ids", u32s(&[4]))
+            .metadata(
+                "deepseek4.attention.candidate_source_layer_id",
+                MetadataValue::Uint32(3),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_topk_blocks",
+                MetadataValue::Uint32(2048),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_block_size",
+                MetadataValue::Uint32(64),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.head_count",
+                MetadataValue::Uint32(32),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.top_k",
+                MetadataValue::Uint32(512),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata(
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(8),
+            )
+            .metadata(
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(1024),
+            )
+            .metadata("deepseek4.attention.engram_layer_ids", u32s(&[1]))
+            .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[4, 5]))
+            .tensor(TensorToWrite::new(
+                "token_embd",
+                vec![64, 64],
+                GgmlType::F32,
+                vec![0u8; 64 * 64 * 4],
+            ));
+        if let Some(v) = vocab {
+            b = b.metadata("deepseek4.vocab_size", MetadataValue::Uint32(v));
+        }
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        path
+    }
+
+    /// Minimal sibling `config.json` carrying only a caller-chosen
+    /// `vocab_size` (`None` omits the key). No `text_config` wrapper, so
+    /// the value parses at the top level like the real sidecar's.
+    fn write_v41_vocab_sidecar(dir: &tempfile::TempDir, vocab: Option<u32>) -> std::path::PathBuf {
+        let vocab_line = vocab
+            .map(|v| format!("\"vocab_size\": {v},"))
+            .unwrap_or_default();
+        let json = format!(
+            r#"{{
+            "model_type": "deepseek_v41",
+            {vocab_line}
+            "hidden_size": 5120
+        }}"#
+        );
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// (a) All GGUF vocab sources absent + sidecar `vocab_size: 129280`
+    /// → the sidecar value wins over the 32000 default.
+    #[test]
+    fn v41_vocab_size_falls_back_to_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None);
+        write_v41_vocab_sidecar(&dir, Some(129280));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().vocab_size, 129280);
+    }
+
+    /// (b) Same fixture minus the sidecar → the shared 32000 default is
+    /// preserved (never a silent 0 or an error).
+    #[test]
+    fn v41_vocab_size_defaults_without_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None);
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().vocab_size, 32000);
+    }
+
+    /// (c) GGUF `{arch}.vocab_size` present + sidecar present → the GGUF
+    /// value wins (sidecar ignored).
+    #[test]
+    fn v41_vocab_size_gguf_beats_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", Some(64));
+        write_v41_vocab_sidecar(&dir, Some(129280));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().vocab_size, 64);
     }
 
     /// V41 expert-FFN fallback fixtures: minimal `deepseek4` GGUF (the
