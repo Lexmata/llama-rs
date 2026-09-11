@@ -5372,6 +5372,211 @@ mod tests {
         }
     }
 
+    /// Required V41 keys absent from the fixture are `MissingMetadata`
+    /// naming the key (H6): each case rebuilds the tiny V41 fixture minus
+    /// one key.
+    #[test]
+    fn parse_v41_attn_missing_required_keys_is_missing_metadata() {
+        for (name, key, suffix) in [
+            (
+                "kv_source",
+                "deepseek4.attention.kv_source_layer_ids",
+                "kv_source_layer_ids",
+            ),
+            (
+                "engram",
+                "deepseek4.attention.engram_layer_ids",
+                "engram_layer_ids",
+            ),
+            (
+                "output_group_count",
+                "deepseek4.attention.output_group_count",
+                "output_group_count",
+            ),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data.metadata.remove(key);
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::MissingMetadata(got)) => {
+                    assert!(got.ends_with(suffix), "case {name}, got key: {got}");
+                }
+                other => panic!("case {name}: expected MissingMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// Present-but-wrong-typed required V41 keys are `InvalidMetadata`
+    /// (H6): `candidate_source_layer_id` as a `String`, and
+    /// `kv_source_layer_ids` as a `Float32` array.
+    #[test]
+    fn parse_v41_attn_wrong_typed_required_keys_is_invalid_metadata() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.candidate_source_layer_id".to_string(),
+            MetadataValue::String("not-a-layer".to_string()),
+        );
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("candidate_source_layer_id"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+        let (_dir2, mut g2) = tiny_v41_gguf();
+        g2.data.metadata.insert(
+            "deepseek4.attention.kv_source_layer_ids".to_string(),
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vec![MetadataValue::Float32(2.0)],
+            }),
+        );
+        match parse_v41_attn(&g2.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("kv_source_layer_ids"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Zero indexer dims are rejected (H7): a zero `head_count`,
+    /// `key_length`, or `top_k` sizes an empty selection buffer.
+    #[test]
+    fn parse_v41_attn_rejects_zero_indexer_dims() {
+        for (name, key, suffix) in [
+            (
+                "zero-head-count",
+                "deepseek4.attention.indexer.head_count",
+                "head_count",
+            ),
+            (
+                "zero-key-length",
+                "deepseek4.attention.indexer.key_length",
+                "key_length",
+            ),
+            ("zero-top-k", "deepseek4.attention.indexer.top_k", "top_k"),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data
+                .metadata
+                .insert(key.to_string(), MetadataValue::Uint32(0));
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key: got, .. }) => {
+                    assert!(got.ends_with(suffix), "case {name}, got key: {got}");
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// Absurd indexer dims are rejected (H7): they size per-layer
+    /// `[max_seq_len, index_head_dim]` selection buffers.
+    #[test]
+    fn parse_v41_attn_rejects_oversize_indexer() {
+        for (name, key, suffix, value) in [
+            (
+                "oversize-head-count",
+                "deepseek4.attention.indexer.head_count",
+                "head_count",
+                5000u32,
+            ),
+            (
+                "oversize-key-length",
+                "deepseek4.attention.indexer.key_length",
+                "key_length",
+                5000u32,
+            ),
+            (
+                "oversize-top-k",
+                "deepseek4.attention.indexer.top_k",
+                "top_k",
+                70000u32,
+            ),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data
+                .metadata
+                .insert(key.to_string(), MetadataValue::Uint32(value));
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key: got, .. }) => {
+                    assert!(got.ends_with(suffix), "case {name}, got key: {got}");
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// A non-finite or non-positive compress rope base NaNs every RoPE
+    /// table (H7).
+    #[test]
+    fn parse_v41_attn_rejects_nonpositive_rope_base() {
+        for (name, value) in [
+            ("zero", 0.0f32),
+            ("negative", -1.0f32),
+            ("nan", f32::NAN),
+            ("inf", f32::INFINITY),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data.metadata.insert(
+                "deepseek4.attention.compress_rope_freq_base".to_string(),
+                MetadataValue::Float32(value),
+            );
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key, .. }) => {
+                    assert!(
+                        key.ends_with("compress_rope_freq_base"),
+                        "case {name}, got key: {key}"
+                    );
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// Grouped-O geometry must be nonzero (H7): dense layers need it too.
+    #[test]
+    fn parse_v41_attn_rejects_zero_o_geometry() {
+        let (_dir, mut g) = tiny_v41_gguf();
+        g.data.metadata.insert(
+            "deepseek4.attention.output_group_count".to_string(),
+            MetadataValue::Uint32(0),
+        );
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, .. }) => {
+                assert!(key.ends_with("output_group_count"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Grouped-O geometry is ceiling-bounded (H7): it sizes the per-layer
+    /// grouped-O projections (real checkpoint: 8 / 1024).
+    #[test]
+    fn parse_v41_attn_rejects_oversize_o_geometry() {
+        for (name, key, suffix, value) in [
+            (
+                "oversize-groups",
+                "deepseek4.attention.output_group_count",
+                "output_group_count",
+                129u32,
+            ),
+            (
+                "oversize-rank",
+                "deepseek4.attention.output_lora_rank",
+                "output_lora_rank",
+                8193u32,
+            ),
+        ] {
+            let (_dir, mut g) = tiny_v41_gguf();
+            g.data
+                .metadata
+                .insert(key.to_string(), MetadataValue::Uint32(value));
+            match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+                Err(ModelError::InvalidMetadata { key: got, .. }) => {
+                    assert!(got.ends_with(suffix), "case {name}, got key: {got}");
+                }
+                other => panic!("case {name}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
     /// A compress schedule shorter than the layer count fails load.
     #[test]
     fn test_gguf_v4_short_compress_schedule_errors() {
