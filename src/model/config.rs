@@ -103,8 +103,13 @@ pub struct AttentionLayerConfig {
     pub sliding_window: usize,
 }
 
-/// Full model configuration
+/// Full model configuration.
+///
+/// `#[non_exhaustive]`: new model families add fields (e.g. `v41_attn`),
+/// and each addition would otherwise break every downstream exhaustive
+/// literal. Construct with `..Default::default()` for the remaining fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelConfig {
     /// Vocabulary size
     pub vocab_size: usize,
@@ -337,7 +342,10 @@ pub struct V41AttnConfig {
     ///
     /// `#[serde(default)]`: a missing key deserializes to `0`, which the
     /// downstream builder rejects loudly — the same failure as a
-    /// zero-valued key today, never a silently valid config.
+    /// zero-valued key today, never a silently valid config. Contrast the
+    /// other V41 keys (schedule, sharing ids, candidate geometry, rope
+    /// base): those have no serde default and fail at parse time as
+    /// `MissingMetadata`/`InvalidMetadata` instead.
     #[serde(default)]
     pub o_groups: usize,
     /// Per-group output LoRA rank (`{arch}.attention.output_lora_rank`,
@@ -352,6 +360,10 @@ pub struct V41AttnConfig {
     pub engram_layer_ids: Vec<u32>,
     /// DSpark draft-target layers
     /// (`{arch}.attention.dspark_target_layer_ids`).
+    ///
+    /// The field name drops the key's `_ids` suffix to match the
+    /// loader-local `V41IndexerParams` member it is copied from verbatim;
+    /// the GGUF metadata key keeps the suffix.
     pub dspark_target_layers: Vec<u32>,
 }
 
@@ -1238,6 +1250,30 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Absent `o_groups`/`o_lora_rank` keys deserialize to `0` (never a
+    /// silently valid config — the downstream builder rejects them); every
+    /// other V41 key stays required at parse.
+    #[test]
+    fn v41_attn_missing_grouped_o_keys_deserialize_to_zero() {
+        let cfg: V41AttnConfig = serde_json::from_value(serde_json::json!({
+            "compress_ratios": [0],
+            "kv_source": [0],
+            "index_source": [0],
+            "candidate_source": 0,
+            "candidate_topk_blocks": 1,
+            "candidate_block_size": 1,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_top_k": 512,
+            "compress_rope_base": 160000.0,
+            "engram_layer_ids": [],
+            "dspark_target_layers": []
+        }))
+        .expect("V41AttnConfig without grouped-O keys must parse");
+        assert_eq!(cfg.o_groups, 0);
+        assert_eq!(cfg.o_lora_rank, 0);
     }
 
     #[test]

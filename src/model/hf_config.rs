@@ -797,7 +797,9 @@ impl HfConfig {
             Some("deepseek_v3") | Some("deepseekv3") => Architecture::DeepSeekV3,
             // DeepSeek V4-Flash (hybrid compressed attention + indexer, HC
             // residuals, sqrtsoftplus MoE, MXFP4 experts). GGUF path only;
-            // the SafeTensors side carries no V4 fields yet.
+            // the SafeTensors side carries no V4 fields yet. V41 is
+            // deliberately unmapped here too (GGUF-only in Plan 1; the
+            // config.json mapping lands with Plan 2+).
             Some("deepseek_v4") | Some("deepseekv4") => Architecture::DeepSeekV4,
             // Moonshot Kimi K2 family — text backbone is DeepSeekV3, but detect
             // separately so we can branch on tokenizer / EOS / vision wrapper.
