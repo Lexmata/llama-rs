@@ -15,6 +15,7 @@ mod config;
 pub mod deepseek;
 pub mod deepseek_moe;
 pub mod deepseek_v4;
+pub mod deepseek_v41;
 pub mod deltanet;
 pub mod dsa;
 pub mod embeddings;
@@ -53,6 +54,10 @@ pub use config::{
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use deepseek::{DSA_SELECTION_REUSE_COUNT, MTP_INDEXER_INVOCATION_COUNT};
+pub use deepseek_v41::{
+    DeepSeekV41Cache, DeepSeekV41Layer, DeepSeekV41LayerCache, DeepSeekV41Model,
+    build_deepseek_v41_model,
+};
 pub use deltanet::{
     DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
     RecurrentState,
