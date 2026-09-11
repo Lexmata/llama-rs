@@ -50,8 +50,11 @@ pub use auto_shard::{
     ModelMemoryEstimate, ShardCapabilities, auto_shard, compute_vram_assignments,
     estimate_model_memory, probe_all_shards,
 };
-pub use config::{ClusterConfig, ShardSpec};
+pub use config::{ClusterConfig, ExpertWorkerSpec, ShardSpec};
 pub use coordinator::Coordinator;
+pub use expert::{
+    RemoteExpert, ShardedExpertExecutor, connect_expert_workers, expert_dispatch_timeout,
+};
 pub use expert_shard::{ExpertShardData, ExpertShardServer, load_expert_range, parse_expert_range};
 pub use fault::{
     ClusterHealth, FaultConfig, HealthMonitor, RecoveryManager, ShardHealthState, ShardStatus,

@@ -33,10 +33,19 @@ use crate::tensor::Tensor;
 /// Built with [`RemoteExpert::connect`], which runs the `GetCapabilities`
 /// handshake and refuses version or range mismatches BEFORE any dispatch,
 /// so a stale worker can never serve silently wrong experts.
+///
+/// `Clone` is load-bearing, not convenience: the coordinator builds one
+/// [`ShardedExpertExecutor`] per layer per forward (the executor owns its
+/// remotes while borrowing the model's local experts), so the model's
+/// stored remotes are cloned into each executor — a tonic client clone is
+/// a cheap handle bump, and the per-call cost vanishes next to expert
+/// matmuls.
+#[derive(Clone)]
 pub struct RemoteExpert {
     name: String,
     start: u32,
     end: u32,
+    num_layers: u32,
     client: ExpertServiceClient<Channel>,
     timeout: Duration,
 }
@@ -109,6 +118,7 @@ impl RemoteExpert {
             name,
             start: caps.expert_start,
             end: caps.expert_end,
+            num_layers: caps.num_layers,
             client,
             timeout: request_timeout,
         })
@@ -135,6 +145,14 @@ impl RemoteExpert {
     /// Owned expert range, half-open, as reported by the handshake.
     pub fn range(&self) -> Range<u32> {
         self.start..self.end
+    }
+
+    /// Layer count the worker reported at handshake. The engine checks it
+    /// against the coordinator's model at load: a worker holding a
+    /// different checkpoint with a coincidentally matching expert range
+    /// would otherwise serve silently wrong experts.
+    pub fn num_layers(&self) -> u32 {
+        self.num_layers
     }
 
     /// Whether `expert_id` falls in this worker's owned range.
@@ -424,6 +442,48 @@ impl ExpertExecutor for ShardedExpertExecutor<'_> {
 /// cannot hide a wedged worker for 9 hours.
 pub fn expert_dispatch_timeout(config: &ClusterConfig) -> Duration {
     config.request_timeout().min(config.max_forward_timeout())
+}
+
+/// Connect every `[[expert_workers]]` range in cluster order, verifying
+/// each handshake report against its spec.
+///
+/// The spec range is intent, the handshake report is ground truth: a worker
+/// started with the wrong `--experts` (swapped spark2/spark3 processes, a
+/// stale restart) reports a different range than the partition the
+/// coordinator validated, and is refused here — before any dispatch —
+/// naming the worker and both ranges. `start..end` mismatches fail even
+/// when the partition would still route, because the validated coverage no
+/// longer describes the cluster.
+pub async fn connect_expert_workers(
+    config: &ClusterConfig,
+) -> DistributedResult<Vec<RemoteExpert>> {
+    if config.expert_workers.is_empty() {
+        return Err(DistributedError::Config(
+            "no expert workers configured; expert-parallel dispatch needs \
+             at least one [[expert_workers]]"
+                .into(),
+        ));
+    }
+    // The capped dispatch bound doubles as the handshake bound: a worker
+    // that cannot answer `GetCapabilities` inside it will not answer
+    // dispatches inside it either.
+    let timeout = expert_dispatch_timeout(config);
+    let mut remotes = Vec::with_capacity(config.expert_workers.len());
+    for spec in &config.expert_workers {
+        let remote =
+            RemoteExpert::connect(&spec.name, &spec.address, config.connect_timeout(), timeout)
+                .await?;
+        if remote.range() != spec.expert_range() {
+            return Err(DistributedError::Shard(format!(
+                "expert worker '{}': cluster config promises range {}..{} but \
+                 the worker reports {}..{}; refusing before any dispatch \
+                 (check --experts on the worker)",
+                spec.name, spec.expert_start, spec.expert_end, remote.start, remote.end
+            )));
+        }
+        remotes.push(remote);
+    }
+    Ok(remotes)
 }
 
 #[cfg(test)]
@@ -1043,5 +1103,98 @@ mod tests {
             *o += e;
         }
         assert_eq!(recombined, a);
+    }
+
+    /// Task 4 wiring: a `ClusterConfig` with two expert workers builds the
+    /// sharded executor the engine way (`validate_expert_partition` +
+    /// `connect_expert_workers` + `ShardedExpertExecutor::new`) and the
+    /// result routes per range, bit-identical to the all-local run. Small
+    /// geometry (0..2 local, 2..4/4..6 remote) exercises the same code the
+    /// 384-expert star runs; the partition math itself is covered in
+    /// `config.rs` at full scale.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expert_workers_config_builds_sharded_executor() {
+        let worker_a = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, 50132, Duration::ZERO, None).await;
+        let worker_b = spawn_fake(EXPERT_PROTOCOL_VERSION, 4, 6, 50133, Duration::ZERO, None).await;
+        let toml_str = format!(
+            r#"
+model_path = "model.gguf"
+local_experts = [0, 2]
+
+[[expert_workers]]
+name = "worker-a"
+address = "{}"
+expert_start = 2
+expert_end = 4
+
+[[expert_workers]]
+name = "worker-b"
+address = "{}"
+expert_start = 4
+expert_end = 6
+"#,
+            worker_a.addr, worker_b.addr
+        );
+        let cluster: ClusterConfig = toml::from_str(&toml_str).unwrap();
+        cluster.validate().unwrap();
+        cluster.validate_expert_partition(TEST_N_EXPERTS).unwrap();
+
+        let remotes = super::connect_expert_workers(&cluster)
+            .await
+            .expect("loopback workers must connect");
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[0].range(), 2..4);
+        assert_eq!(remotes[1].range(), 4..6);
+
+        let world = TestWorld::build();
+        let timeout = super::expert_dispatch_timeout(&cluster);
+        let exec = ShardedExpertExecutor::new(world.local(), local_range(), remotes, 7, timeout)
+            .expect("config-built ranges must construct");
+        // Interleaved owners: local, remote-A, remote-B out of order.
+        let x = vec![0.1f32, 0.3, 1e-3, 3.7];
+        let idx = vec![5usize, 0, 3, 1, 4, 2];
+        let weights = vec![0.3f32, 0.1, 1e-3, 0.2, 0.3, 0.1];
+        let got = exec.run_experts(&x, &idx, &weights).unwrap();
+        let want = oracle(&world).run_experts(&x, &idx, &weights).unwrap();
+        assert_eq!(
+            got, want,
+            "config-built executor must equal the all-local run exactly"
+        );
+        assert_eq!(*worker_a.seen_ids.lock().unwrap(), vec![3u32, 2]);
+        assert_eq!(*worker_b.seen_ids.lock().unwrap(), vec![5u32, 4]);
+    }
+
+    /// A worker reporting a different range than the cluster TOML promised
+    /// is refused at connect: serving silently-shifted experts would break
+    /// the partition the coordinator validated.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expert_worker_range_mismatch_refused_at_connect() {
+        let worker = spawn_fake(EXPERT_PROTOCOL_VERSION, 9, 11, 50134, Duration::ZERO, None).await;
+        let toml_str = format!(
+            r#"
+model_path = "model.gguf"
+local_experts = [0, 2]
+
+[[expert_workers]]
+name = "worker-liar"
+address = "{}"
+expert_start = 2
+expert_end = 4
+"#,
+            worker.addr
+        );
+        let cluster: ClusterConfig = toml::from_str(&toml_str).unwrap();
+        let err = super::connect_expert_workers(&cluster)
+            .await
+            .expect_err("a worker misreporting its range must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("worker-liar"),
+            "refusal must name the worker, got: {msg}"
+        );
+        assert!(
+            msg.contains("2..4"),
+            "refusal must name the configured range, got: {msg}"
+        );
     }
 }

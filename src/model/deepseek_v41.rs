@@ -256,6 +256,10 @@ pub struct DeepSeekV41Model {
     /// True while any layer takes engram memory: the tables are absent
     /// from the GGUF, so those layers run as identity until Plan 4.
     pub engram_stubbed: bool,
+    /// Plan-3 expert-parallel state (`None` on the stock single-node
+    /// path). Set once at load by [`Self::enable_expert_parallel`].
+    #[cfg(feature = "distributed")]
+    expert_parallel: Option<V41ExpertParallel>,
 }
 
 impl Model for DeepSeekV41Model {
@@ -627,6 +631,135 @@ impl ExpertExecutor for LocalExpertExecutor<'_> {
             *o += e;
         }
         Ok(out)
+    }
+}
+
+/// Coordinator-side expert-parallel state (Plan 3 star).
+///
+/// The coordinator runs the full non-expert path plus its own expert range
+/// locally; the remaining ranges live on expert workers (see
+/// [`crate::distributed::expert`]). Set once at load via
+/// [`DeepSeekV41Model::enable_expert_parallel`]; `moe_step` routes through
+/// it whenever present, otherwise the stock local path runs unchanged.
+///
+/// The local experts are dense per layer (`local_experts[li][i]` serves
+/// global id `local_range.start + i`) because
+/// [`LocalExpertExecutor`] indexes by global id — which is why the local
+/// range must start at 0 (enforced at enable time): with nonzero start the
+/// dense vec could not serve the ids the sharded executor hands it.
+#[cfg(feature = "distributed")]
+#[derive(Debug)]
+pub struct V41ExpertParallel {
+    local_range: std::ops::Range<u32>,
+    local_experts: Vec<Vec<MoeExpert>>,
+    remotes: Vec<crate::distributed::expert::RemoteExpert>,
+    timeout: std::time::Duration,
+}
+
+#[cfg(feature = "distributed")]
+impl DeepSeekV41Model {
+    /// Enable Plan-3 expert-parallel dispatch: split the coordinator's
+    /// `local_range` dense per layer and route every MoE through the
+    /// sharded executor from here on.
+    ///
+    /// Splits each owned expert once (per-expert byte copies, the same
+    /// chunking the forward union path uses) and drops the fused expert
+    /// tensors afterwards: they carried every expert including the remote
+    /// ones, and keeping them would hold the whole MoE resident twice.
+    /// Load-time only — the forward path never mutates this state.
+    pub fn enable_expert_parallel(
+        &mut self,
+        local_range: std::ops::Range<u32>,
+        remotes: Vec<crate::distributed::expert::RemoteExpert>,
+        timeout: std::time::Duration,
+    ) -> ModelResult<()> {
+        if self.expert_parallel.is_some() {
+            return Err(ModelError::ConfigError(
+                "expert-parallel already enabled on this model".into(),
+            ));
+        }
+        if local_range.is_empty() {
+            return Err(ModelError::ConfigError(format!(
+                "local expert range {}..{} is empty; the coordinator must own \
+                 at least one expert",
+                local_range.start, local_range.end
+            )));
+        }
+        if local_range.start != 0 {
+            return Err(ModelError::ConfigError(format!(
+                "local expert range {}..{} must start at 0 in Plan 3: the \
+                 sharded executor indexes local experts by global id",
+                local_range.start, local_range.end
+            )));
+        }
+        let n_exp = self.config.num_experts;
+        if local_range.end as usize > n_exp {
+            return Err(ModelError::ConfigError(format!(
+                "local expert range {}..{} runs past the model's {n_exp} experts",
+                local_range.start, local_range.end
+            )));
+        }
+        let hidden = self.config.hidden_size;
+        let inter = self.config.expert_intermediate_size;
+        let mut local_experts = Vec::with_capacity(self.layers.len());
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            if layer.expert_bank.is_some() {
+                return Err(ModelError::ConfigError(format!(
+                    "blk.{li}: streaming expert bank + expert-parallel: Plan 3 \
+                     needs resident local experts; drop --streaming"
+                )));
+            }
+            let (gate_t, up_t, down_t) = match (
+                layer.ffn_gate_exps.as_ref(),
+                layer.ffn_up_exps.as_ref(),
+                layer.ffn_down_exps.as_ref(),
+            ) {
+                (Some(g), Some(u), Some(d)) => (g, u, d),
+                _ => {
+                    return Err(ModelError::ConfigError(format!(
+                        "blk.{li}: expert-parallel needs resident fused expert \
+                         tensors to split the local range from (no fused \
+                         tensors and no streamed bank)"
+                    )));
+                }
+            };
+            let p = format!("blk.{li}");
+            let mut owned = Vec::with_capacity(local_range.len());
+            for id in local_range.clone() {
+                owned.push(v41_split_one_expert(
+                    gate_t,
+                    up_t,
+                    down_t,
+                    id as usize,
+                    n_exp,
+                    hidden,
+                    inter,
+                    &p,
+                )?);
+            }
+            local_experts.push(owned);
+            // The fused tensors carried all experts including the remote
+            // ones: with the local range split out, drop them rather than
+            // holding the whole MoE resident alongside the dense local
+            // copy and the workers' ranges.
+            layer.ffn_gate_exps = None;
+            layer.ffn_up_exps = None;
+            layer.ffn_down_exps = None;
+        }
+        tracing::info!(
+            "V41 expert-parallel on: local experts {}..{} dense across {} layers, {} remote worker(s)",
+            local_range.start,
+            local_range.end,
+            local_experts.len(),
+            remotes.len()
+        );
+        self.expert_parallel = Some(V41ExpertParallel {
+            local_range,
+            local_experts,
+            remotes,
+            timeout,
+        });
+        Ok(())
     }
 }
 
@@ -2021,6 +2154,32 @@ impl DeepSeekV41Model {
     ) -> ModelResult<Vec<f32>> {
         let p = format!("blk.{li}");
         let (idx, weights) = v41_route(f, &lp.router, &lp.bias, top_k)?;
+        // Plan-3 expert-parallel: the local range is dense per layer
+        // (split once at enable time) and the remotes are connected
+        // workers; the sharded executor groups this selection by owner and
+        // combines in selection order — bit-identical to the local path
+        // below. The sync→async bridge needs the multi-thread runtime the
+        // engine checked at load.
+        #[cfg(feature = "distributed")]
+        if let Some(xp) = self.expert_parallel.as_ref() {
+            let local = xp.local_experts.get(li).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "{p}: expert-parallel holds no local experts for this layer"
+                ))
+            })?;
+            let exec = crate::distributed::expert::ShardedExpertExecutor::new(
+                LocalExpertExecutor {
+                    experts: local,
+                    shared: &work.shared_exp,
+                    backend,
+                },
+                (xp.local_range.start as usize)..(xp.local_range.end as usize),
+                xp.remotes.clone(),
+                li as u32,
+                xp.timeout,
+            )?;
+            return exec.run_experts(f, &idx, &weights);
+        }
         let hidden = self.config.hidden_size;
         if let Some(bank) = layer.expert_bank.as_ref() {
             let resolved = bank.resolve(&idx).map_err(ModelError::Backend)?;
@@ -2338,6 +2497,8 @@ pub fn build_deepseek_v41_model(
         head_dim,
         hc_mult,
         engram_stubbed,
+        #[cfg(feature = "distributed")]
+        expert_parallel: None,
     })
 }
 

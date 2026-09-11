@@ -739,6 +739,27 @@ impl Engine {
                 config.model_path
             );
         }
+        if cluster.shards.is_empty() {
+            // Only an expert-parallel cluster validates without pipeline
+            // stages, and those are V41-only (V41 never reaches this
+            // pipeline entry). Anything else arriving here named expert
+            // workers for a model that has no expert-parallel path.
+            debug_assert!(
+                !cluster.expert_workers.is_empty(),
+                "validate() guarantees a shard-less cluster is an expert-mode one"
+            );
+            let arch_note = gguf
+                .data
+                .get_string("general.architecture")
+                .map_or("this checkpoint".to_string(), |a| {
+                    format!("architecture '{a}'")
+                });
+            return Err(EngineError::Other(format!(
+                "cluster config {cluster_path}: no [[shards]] pipeline stages, but \
+                 {arch_note} has no expert-parallel path (expert_workers are \
+                 DeepSeek-V4.1 only); add pipeline stages or drop the expert workers"
+            )));
+        }
         // `use_gpu` in the TOML governs the SHARDS and is left alone: the
         // coordinator's --gpu says nothing about what the worker nodes have.
         if let Some(n) = config.max_context_len {
@@ -885,6 +906,165 @@ impl Engine {
         )))
     }
 
+    /// The Plan-1 V41 distributed refusal, worded once so the pipeline arm
+    /// and the expert-parallel fallback cannot drift apart.
+    fn v41_distributed_refusal() -> EngineError {
+        EngineError::Model(crate::model::ModelError::UnsupportedArchitecture(
+            crate::model::V41_DISTRIBUTED_UNSUPPORTED.to_string(),
+        ))
+    }
+
+    /// V41 + `--distributed`: expert-parallel iff the cluster names expert
+    /// workers, otherwise the Plan-1 refusal (pipeline layer sharding stays
+    /// refused; a cluster with neither mode has no V41 path either).
+    #[cfg(feature = "distributed")]
+    fn load_v41_distributed_or_refuse(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::ClusterConfig;
+
+        let cluster = ClusterConfig::from_file(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        if cluster.expert_workers.is_empty() {
+            return Err(Self::v41_distributed_refusal());
+        }
+        Self::load_v41_expert_parallel(config, gguf, tokenizer, cluster, cluster_path)
+    }
+
+    /// V41 + `--distributed` without the feature: the refusal stands —
+    /// there is no expert-parallel branch to take.
+    #[cfg(not(feature = "distributed"))]
+    fn load_v41_distributed_or_refuse(
+        _config: EngineConfig,
+        _gguf: GgufFile,
+        _tokenizer: Tokenizer,
+        _cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        Err(Self::v41_distributed_refusal())
+    }
+
+    /// Load a V41 model with Plan-3 expert-parallel MoE: the coordinator
+    /// runs the full non-expert path plus its own expert range locally and
+    /// fans the remaining ranges out to the cluster's expert workers.
+    ///
+    /// Fail-fast order (all loud at load, before any forward): partition
+    /// math against the checkpoint's expert count, wiring constraints
+    /// (`--gpu`, streaming, nonzero local start), worker handshake, then
+    /// the local model build. A worker that never answers, reports the
+    /// wrong range/version, or holds a different checkpoint aborts the
+    /// load — never a partial cluster.
+    ///
+    /// Requires a multi-thread tokio runtime on the calling thread: worker
+    /// connects and every sharded forward bridge into async with
+    /// `block_in_place`, exactly like the pipeline path.
+    #[cfg(feature = "distributed")]
+    fn load_v41_expert_parallel(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster: crate::distributed::ClusterConfig,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::expert::{connect_expert_workers, expert_dispatch_timeout};
+
+        // Expert count from the loaded checkpoint, not a constant: the
+        // partition must tile THIS file's experts (384 on the released
+        // V41). Read before the (expensive) weight load so a mis-tiled
+        // cluster fails without opening the weights.
+        let arch_key = gguf
+            .data
+            .get_string("general.architecture")
+            .unwrap_or("deepseek4");
+        let expert_count_key = format!("{arch_key}.expert_count");
+        let n_experts = gguf.data.get_u32(&expert_count_key).unwrap_or(0) as usize;
+        if n_experts == 0 {
+            return Err(EngineError::Other(format!(
+                "cluster config {cluster_path}: V41 expert-parallel needs a nonzero \
+                 {expert_count_key} in {}; the coordinator cannot validate the \
+                 expert partition without it",
+                config.model_path
+            )));
+        }
+        cluster
+            .validate_expert_partition(n_experts)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+
+        let (local_start, local_end) = cluster.local_experts;
+        if local_start != 0 {
+            return Err(EngineError::Other(format!(
+                "cluster config {cluster_path}: local_experts {local_start}..{local_end} \
+                 must start at 0 in Plan 3 (the sharded executor indexes local \
+                 experts by global id); tile the workers above the low range"
+            )));
+        }
+        if config.use_gpu {
+            return Err(EngineError::Other(
+                "--gpu has no expert-parallel path in Plan 3: V41 distributed \
+                 inference is CPU-only (attention, router and both expert legs \
+                 run on CPU); drop --gpu for this run"
+                    .into(),
+            ));
+        }
+        if config.streaming.as_ref().is_some_and(|s| s.enabled) {
+            return Err(EngineError::Other(format!(
+                "cluster config {cluster_path}: --streaming and expert-parallel both \
+                 own the coordinator's expert weights; Plan 3 needs the local \
+                 range resident, so drop --streaming for this run"
+            )));
+        }
+
+        let handle = crate::distributed::multi_thread_runtime().ok_or_else(|| {
+            EngineError::Other("distributed inference requires a multi-thread tokio runtime".into())
+        })?;
+        let remotes =
+            tokio::task::block_in_place(|| handle.block_on(connect_expert_workers(&cluster)))
+                .map_err(|e| EngineError::Other(format!("expert worker connect failed: {e}")))?;
+
+        tracing::info!(
+            "Loading V41 model weights (coordinator holds all non-expert weights + local experts {local_start}..{local_end})..."
+        );
+        let loader = ModelLoader::load(&config.model_path)?;
+        let model_config = loader.config().clone();
+        for remote in &remotes {
+            if remote.num_layers() as usize != model_config.num_layers {
+                return Err(EngineError::Other(format!(
+                    "expert worker '{}' serves {} layers but the coordinator's model \
+                     has {}; the worker loaded a different checkpoint",
+                    remote.name(),
+                    remote.num_layers(),
+                    model_config.num_layers
+                )));
+            }
+        }
+        let (backend, mut model) = Self::build_v41_cpu_model(&loader, &model_config, &config)?;
+        model
+            .enable_expert_parallel(
+                local_start..local_end,
+                remotes,
+                expert_dispatch_timeout(&cluster),
+            )
+            .map_err(EngineError::Model)?;
+
+        let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
+        tracing::info!("Engine ready (V41 expert-parallel)");
+        Ok(Self {
+            gguf: Some(gguf),
+            model: Box::new(model),
+            tokenizer,
+            config: model_config,
+            backend,
+            sampler_config: tail.sampler_config,
+            chat_template: tail.chat_template,
+            add_bos: tail.add_bos,
+            engine_config: config,
+            expert_store: None,
+            cluster_max_sequences: None,
+        })
+    }
+
     /// Load from a GGUF model file (existing path).
     fn load_gguf(mut config: EngineConfig) -> Result<Self, EngineError> {
         tracing::info!("Loading GGUF model from: {}", config.model_path);
@@ -932,11 +1112,15 @@ impl Engine {
                 // `general.architecture` is lowercase by convention.
                 match crate::model::resolve_deepseek4_arch(&gguf.data, arch_str) {
                     Architecture::DeepSeekV41 => {
-                        return Err(EngineError::Model(
-                            crate::model::ModelError::UnsupportedArchitecture(
-                                crate::model::V41_DISTRIBUTED_UNSUPPORTED.to_string(),
-                            ),
-                        ));
+                        // Plan 3: a cluster naming expert workers takes the
+                        // expert-parallel branch; anything else (pipeline
+                        // shards, or neither) keeps the Plan-1 refusal.
+                        return Self::load_v41_distributed_or_refuse(
+                            config,
+                            gguf,
+                            tokenizer,
+                            &cluster_path,
+                        );
                     }
                     Architecture::DeepSeekV4 => {
                         // Three states: no schedule key at all, or a
@@ -2018,6 +2202,24 @@ impl Engine {
         model_config: &ModelConfig,
         engine_config: &EngineConfig,
     ) -> Result<SelectedModel, EngineError> {
+        let (backend, model) = Self::build_v41_cpu_model(source, model_config, engine_config)?;
+        Ok((backend, Box::new(model)))
+    }
+
+    /// The concrete V41 CPU model behind [`Self::select_v41_model`],
+    /// exposed so the expert-parallel loader can enable sharding on it
+    /// before it is boxed as a trait object.
+    fn build_v41_cpu_model(
+        source: &dyn crate::model::ModelSource,
+        model_config: &ModelConfig,
+        engine_config: &EngineConfig,
+    ) -> Result<
+        (
+            Arc<dyn Backend>,
+            crate::model::deepseek_v41::DeepSeekV41Model,
+        ),
+        EngineError,
+    > {
         let attn = model_config.v41_attn.as_ref().ok_or_else(|| {
             EngineError::Model(crate::model::ModelError::MissingMetadata(
                 "deepseek4.attention.compress_ratios".to_string(),
@@ -2056,10 +2258,7 @@ impl Engine {
         if model.engram_stubbed {
             tracing::warn!("DeepSeek-V4.1 engram layers run as identity (stubbed until Plan 4)");
         }
-        Ok((
-            Arc::new(crate::backend::cpu::CpuBackend::new()),
-            Box::new(model),
-        ))
+        Ok((Arc::new(crate::backend::cpu::CpuBackend::new()), model))
     }
 
     /// Returns the generated text (not including the prompt).
@@ -3825,12 +4024,33 @@ mod tests {
     /// cluster setup runs (mirrors the V4 refusal; the `deepseek4` arch
     /// string promotes to V41 via the schedule discriminator, so the
     /// refusal must name V4.1/Plan 3, not V4).
+    ///
+    /// The cluster names pipeline shards but no expert workers, so Plan 3
+    /// has no expert-parallel branch to take: the Plan-1 refusal stands.
+    /// (Task 4: the file must now exist — the coordinator reads the TOML
+    /// to decide pipeline vs expert-parallel before refusing.)
     #[test]
     fn v41_with_distributed_cluster_is_refused_before_setup() {
         let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-pipeline.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+
+[[shards]]
+name = "a"
+address = "127.0.0.1:50051"
+
+[[shards]]
+name = "b"
+address = "127.0.0.1:50052"
+"#,
+        )
+        .unwrap();
         let config = EngineConfig {
             model_path: path.to_string_lossy().into_owned(),
-            distributed_cluster: Some("/nonexistent/cluster.toml".into()),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
             ..Default::default()
         };
         let err = Engine::load(config)
@@ -3840,6 +4060,261 @@ mod tests {
         assert!(
             msg.contains("DeepSeek-V4.1") && msg.contains("Plan 3"),
             "the refusal must name the model and the plan, got: {msg}"
+        );
+    }
+
+    /// V41 pipeline (layer-range) sharding stays refused under Plan 3:
+    /// only expert-parallel is allowed, and a cluster pinning layers to
+    /// stages takes the same refusal as before.
+    #[test]
+    fn v41_pipeline_layers_still_refused() {
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-layers.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+
+[[shards]]
+name = "a"
+address = "127.0.0.1:50051"
+layer_start = 0
+layer_end = 1
+
+[[shards]]
+name = "b"
+address = "127.0.0.1:50052"
+layer_start = 1
+layer_end = 2
+"#,
+        )
+        .unwrap();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let err = Engine::load(config)
+            .err()
+            .expect("V41 + pipeline layer ranges must stay refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DeepSeek-V4.1") && msg.contains("Plan 3"),
+            "the pipeline refusal must be unchanged, got: {msg}"
+        );
+    }
+
+    /// Expert-parallel V41 over two real loopback workers is bit-identical
+    /// to the single-node run: same file, same tokens, same bytes. The
+    /// local range holds a single expert (0..1) with top-k 2, so EVERY
+    /// selection is forced onto a remote leg — an all-local routing would
+    /// still pass an equality check without ever touching the wire.
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn v41_expert_parallel_matches_single_node() {
+        use crate::distributed::ExpertShardServer;
+
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let gguf_str = path.to_string_lossy().into_owned();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p1 = l1.local_addr().unwrap().port();
+            let p2 = l2.local_addr().unwrap().port();
+            let s1 = ExpertShardServer::load("w1", &path, 1, 2).expect("worker 1..2 must load");
+            let s2 = ExpertShardServer::load("w2", &path, 2, 4).expect("worker 2..4 must load");
+            tokio::spawn(async move {
+                s1.serve_on(l1).await.unwrap();
+            });
+            tokio::spawn(async move {
+                s2.serve_on(l2).await.unwrap();
+            });
+
+            let cluster = _dir.path().join("cluster-experts.toml");
+            std::fs::write(
+                &cluster,
+                format!(
+                    r#"
+model_path = "{gguf_str}"
+local_experts = [0, 1]
+
+[[expert_workers]]
+name = "w1"
+address = "127.0.0.1:{p1}"
+expert_start = 1
+expert_end = 2
+
+[[expert_workers]]
+name = "w2"
+address = "127.0.0.1:{p2}"
+expert_start = 2
+expert_end = 4
+"#
+                ),
+            )
+            .unwrap();
+
+            let sharded = Engine::load(EngineConfig {
+                model_path: gguf_str.clone(),
+                distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .expect("expert-parallel load must succeed");
+            let single = Engine::load(EngineConfig {
+                model_path: gguf_str,
+                ..Default::default()
+            })
+            .expect("single-node load must succeed");
+
+            let tokens = [1u32, 2, 3];
+            let got = sharded
+                .model()
+                .forward(&tokens, &mut sharded.create_inference_context())
+                .expect("sharded forward must run");
+            let want = single
+                .model()
+                .forward(&tokens, &mut single.create_inference_context())
+                .expect("single-node forward must run");
+            assert_eq!(
+                got.as_f32().unwrap(),
+                want.as_f32().unwrap(),
+                "expert-parallel forward must be bit-identical to single-node"
+            );
+        });
+    }
+
+    /// `--gpu` has no expert-parallel path in Plan 3 (V41 distributed is
+    /// CPU-only): the combination is a loud error, not a silent fallback.
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn v41_expert_parallel_refuses_gpu() {
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-gpu.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+local_experts = [0, 2]
+
+[[expert_workers]]
+name = "w1"
+address = "127.0.0.1:50052"
+expert_start = 2
+expert_end = 3
+
+[[expert_workers]]
+name = "w2"
+address = "127.0.0.1:50053"
+expert_start = 3
+expert_end = 4
+"#,
+        )
+        .unwrap();
+        let err = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            use_gpu: true,
+            ..Default::default()
+        })
+        .err()
+        .expect("--gpu + distributed V41 must be refused");
+        assert!(
+            err.to_string().contains("--gpu"),
+            "the refusal must name the flag, got: {err}"
+        );
+    }
+
+    /// Streaming (disk-backed experts) and expert-parallel (dense local
+    /// experts) both own the coordinator's expert weights: the combination
+    /// is refused at load rather than resolved silently either way.
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn v41_expert_parallel_refuses_streaming() {
+        use crate::model::streaming::StreamingConfig;
+
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-streaming.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+local_experts = [0, 2]
+
+[[expert_workers]]
+name = "w1"
+address = "127.0.0.1:50052"
+expert_start = 2
+expert_end = 3
+
+[[expert_workers]]
+name = "w2"
+address = "127.0.0.1:50053"
+expert_start = 3
+expert_end = 4
+"#,
+        )
+        .unwrap();
+        let err = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            streaming: Some(StreamingConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .err()
+        .expect("streaming + distributed V41 must be refused");
+        assert!(
+            err.to_string().contains("streaming"),
+            "the refusal must name streaming, got: {err}"
+        );
+    }
+
+    /// The coordinator's local experts are densely indexed from global 0
+    /// (the sharded executor's contract): a tiling whose local range does
+    /// not start at 0 validates as partition math but is refused at wiring,
+    /// loudly, before any worker is dialed.
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn v41_expert_parallel_requires_local_range_from_zero() {
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-nonzero.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+local_experts = [2, 4]
+
+[[expert_workers]]
+name = "w1"
+address = "127.0.0.1:50052"
+expert_start = 0
+expert_end = 1
+
+[[expert_workers]]
+name = "w2"
+address = "127.0.0.1:50053"
+expert_start = 1
+expert_end = 2
+"#,
+        )
+        .unwrap();
+        let err = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .err()
+        .expect("nonzero local start must be refused");
+        assert!(
+            err.to_string().contains("2..4"),
+            "the refusal must name the local range, got: {err}"
         );
     }
 }
