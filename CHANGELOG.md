@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- DeepSeek-V4.1-Flash (`deepseek4.1` GGUF) arch + config only: `Architecture::DeepSeekV41` detection (V4 schedule discriminator), `V41AttnConfig` with strict `parse_v41_attn` (CSA2 full/reindex/reuse, `k_c`, indexer), engine dispatch stub plus a loud distributed refusal. Forward pass lands in Plan 2.
+
 ## [0.22.0] - 2026-09-11
 
 ### Added
