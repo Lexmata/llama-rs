@@ -359,6 +359,10 @@ pub struct InferenceContext {
     /// V4 attention state (window rings + compressed regions + compressor
     /// states, one per layer). `None` for non-V4 models.
     pub mla_v4_cache: Option<deepseek_v4::DeepSeekV4Cache>,
+    /// V4.1 attention state (window rings + compressor states + per-source
+    /// compressed buffers + shared runtime, one entry per layer).
+    /// `None` for non-V4.1 models.
+    pub v41_cache: Option<deepseek_v41::DeepSeekV41Cache>,
     /// Identity of this sequence for state held elsewhere: distributed
     /// shards keep one KV cache per id. Random and never 0, so two
     /// coordinator processes reaching one shard do not collide, and the id
@@ -404,6 +408,7 @@ impl InferenceContext {
             tq_cache: None,
             mla_cache: None,
             mla_v4_cache: None,
+            v41_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -432,6 +437,7 @@ impl InferenceContext {
             tq_cache,
             mla_cache: None,
             mla_v4_cache: None,
+            v41_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -452,6 +458,7 @@ impl InferenceContext {
             tq_cache: None,
             mla_cache: None,
             mla_v4_cache: None,
+            v41_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -471,6 +478,9 @@ impl InferenceContext {
         }
         if let Some(ref mut v4) = self.mla_v4_cache {
             v4.reset();
+        }
+        if let Some(ref mut v41) = self.v41_cache {
+            v41.reset();
         }
     }
 

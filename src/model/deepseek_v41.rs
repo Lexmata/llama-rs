@@ -30,14 +30,19 @@
 //! multiplier is solved from the `hc_*_base` length and cross-checked
 //! against every layer's `hc_*_fn`.
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use crate::backend::Backend;
+use crate::model::csa2::{
+    Csa2Compressor, Csa2CompressorState, Csa2Indexer, Csa2IndexerConfig, Csa2WindowCache,
+    SharedAttentionRuntime, csa2_attend, csa2_grouped_o, csa2_rope_in_place,
+};
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{Linear, RMSNorm};
 use crate::model::moe::{ExpertExecutor, MoeExpert};
+use crate::model::rope_yarn::{YarnParams, build_yarn_inv_freq};
 use crate::model::{Architecture, InferenceContext, Model, ModelConfig};
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 
 /// Warn-once gate for the engram stub: every build with a non-empty
 /// `engram_layer_ids` trips it, but the process logs the stub line once.
@@ -139,8 +144,18 @@ pub struct DeepSeekV41Layer {
 
 /// Per-sequence attention state: one [`DeepSeekV41LayerCache`] per layer.
 ///
-/// Task 2 sizes only (window rings + compressed slots); Task 3 threads the
-/// actual key/value/index buffers through these entries.
+/// `window_size` / `compress_slots` are the Task 2 sizing contract;
+/// Task 5 threads the live buffers through the same entries: the window
+/// ring, the compressor decode state, and — on kv_source layers — the
+/// layer's OWN compressed-KV and index-key buffers.
+///
+/// The owned buffers (not one merged store) mirror the reference, where
+/// every kv_source layer keeps its own `compress_kv_cache` / `k_cache`
+/// and the shared runtime merely points at the most recent source's.
+/// V4.1 sources compress at different ratios (2 on layers 2–19, 1 from
+/// layer 20), so merged slots would mix token- and group-granularity keys
+/// in one vector; per-source buffers keep every consumer on its own
+/// source's scheme (the driver resolves which source each layer reads).
 ///
 /// `#[non_exhaustive]` for the same future-extension reason as
 /// [`DeepSeekV41Layer`]; all current fields stay `pub`.
@@ -152,31 +167,66 @@ pub struct DeepSeekV41LayerCache {
     /// Compressed-KV slots (`0` on dense layers, else
     /// `max_seq_len / ratio + 1`).
     pub compress_slots: usize,
+    /// Sliding-window ring of post-RoPE KV vectors (oldest-first reads).
+    pub window: Csa2WindowCache,
+    /// Compressor decode state (`None` on dense layers, which own no
+    /// compressor and never pool).
+    pub compressor_state: Option<Csa2CompressorState>,
+    /// This layer's OWN compressed-KV history (roped pooled vectors in
+    /// slot order; only kv_source layers append — the reference's
+    /// per-layer `compress_kv_cache`).
+    pub compressed: Vec<Vec<f32>>,
+    /// This layer's OWN index-key history (only kv_source layers that
+    /// also own an indexer append — the reference's per-layer `k_cache`).
+    pub index_keys: Vec<Vec<f32>>,
 }
 
 /// Per-sequence V4.1 cache: one entry per layer.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DeepSeekV41Cache {
-    /// Per-layer caches (window ring + compressed region sizes).
+    /// Per-layer caches (window ring + compressor + owned source buffers).
     pub layers: Vec<DeepSeekV41LayerCache>,
+    /// Cross-layer shared runtime (selections + candidate mask + the
+    /// last-writer compressed mirror; selections are overwritten in layer
+    /// order exactly like the reference's pointer swaps).
+    pub shared: SharedAttentionRuntime,
     /// Tokens written so far.
     pub seq_len: usize,
     /// Maximum tokens before [`ModelError::ContextLengthExceeded`].
     pub max_seq_len: usize,
+    /// Sequence-independent prepared weights (dequanted routers, HC
+    /// columns, embedding table), built lazily on the first forward and
+    /// kept across `reset()` (which only forgets positions).
+    pub(crate) prepared: Option<V41SeqPrep>,
 }
 
 impl DeepSeekV41Cache {
-    /// Forget all cached positions (start a new sequence).
+    /// Forget all cached positions (start a new sequence). Prepared
+    /// weights survive: they depend only on the checkpoint, not the
+    /// sequence.
     pub fn reset(&mut self) {
+        for layer in &mut self.layers {
+            layer.window.reset();
+            if let Some(state) = layer.compressor_state.as_mut() {
+                state.kv_state.fill(0.0);
+                state.score_state.fill(f32::NEG_INFINITY);
+            }
+            layer.compressed.clear();
+            layer.index_keys.clear();
+        }
+        self.shared.reset();
         self.seq_len = 0;
     }
 }
 
 /// DeepSeek-V4.1 model: embedding + blocks + final norm and head.
 ///
-/// Forward math lands in Task 5; until then every compute entry point
-/// fails loudly with the owning task number, never `todo!()`.
+/// Hyper-connection blocks thread `hc_mult` residual streams per token;
+/// attention uses the previous layer's FFN mix and the FFN uses the
+/// current attention's mix (chained `pre_mix`, exactly like the reference
+/// `Block.forward`). Engram layers run their block normally with the
+/// engram transform stubbed to identity (see [`ENGRAM_FWD_WARNED`]).
 #[derive(Debug)]
 pub struct DeepSeekV41Model {
     config: ModelConfig,
@@ -204,17 +254,31 @@ pub struct DeepSeekV41Model {
 
 impl Model for DeepSeekV41Model {
     fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
-        let _ = (tokens, ctx);
-        Err(ModelError::ConfigError(
-            "V41 forward lands in Task 5".into(),
-        ))
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.v41_cache.as_mut().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DeepSeekV41Model requires an InferenceContext with a V41 cache \
+                 (create it via DeepSeekV41Model::create_context)"
+                    .into(),
+            )
+        })?;
+        let logits = self.forward_with_cache(tokens, cache, backend.as_ref())?;
+        ctx.position = cache.seq_len;
+        Ok(logits)
     }
 
     fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
-        let _ = (tokens, ctx);
-        Err(ModelError::ConfigError(
-            "V41 hidden-states lands in Task 5".into(),
-        ))
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.v41_cache.as_mut().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DeepSeekV41Model requires an InferenceContext with a V41 cache \
+                 (create it via DeepSeekV41Model::create_context)"
+                    .into(),
+            )
+        })?;
+        let hidden = self.final_hidden_with_cache(tokens, cache, backend.as_ref())?;
+        ctx.position = cache.seq_len;
+        Ok(hidden)
     }
 
     fn config(&self) -> &ModelConfig {
@@ -224,13 +288,31 @@ impl Model for DeepSeekV41Model {
     fn architecture(&self) -> Architecture {
         self.architecture
     }
+
+    fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
+        let mut ctx = InferenceContext::new(&self.config, backend);
+        match self.create_cache() {
+            Ok(cache) => ctx.v41_cache = Some(cache),
+            // Unreachable for builder-validated models; degrade to a
+            // cache-less context (forward errors loudly) rather than panic.
+            Err(e) => tracing::warn!("DeepSeekV41Model::create_context: {e}"),
+        }
+        ctx
+    }
 }
 
 impl DeepSeekV41Model {
     /// Per-layer caches sized from the (possibly capped) context length:
-    /// `max_seq_len / ratio + 1` compressed slots (dense layers: none).
+    /// `max_seq_len / ratio + 1` compressed slots (dense layers: none),
+    /// plus live window rings and compressor decode states.
     pub fn create_cache(&self) -> ModelResult<DeepSeekV41Cache> {
         let max_seq = self.config.max_seq_len;
+        let window_size = self.config.sliding_window;
+        if window_size == 0 {
+            return Err(ModelError::ConfigError(
+                "V41 cache needs a nonzero sliding_window".into(),
+            ));
+        }
         let layers = self
             .layers
             .iter()
@@ -244,22 +326,33 @@ impl DeepSeekV41Model {
                 } else {
                     max_seq.checked_div(ratio).unwrap_or(0) + 1
                 };
-                let window_size = self.config.sliding_window;
-                if window_size == 0 {
-                    return Err(ModelError::ConfigError(format!(
-                        "V41 layer {i} cache: sliding_window is 0"
-                    )));
-                }
+                let window = Csa2WindowCache::new(window_size, self.head_dim)
+                    .map_err(|e| ModelError::ConfigError(format!("V41 layer {i} window: {e}")))?;
+                // Dense layers own no compressor (their `step` never runs);
+                // ratio-1/2 layers get a fresh decode state.
+                let compressor_state = if ratio == 0 {
+                    None
+                } else {
+                    Some(Csa2CompressorState::new(ratio, self.head_dim).map_err(|e| {
+                        ModelError::ConfigError(format!("V41 layer {i} compressor state: {e}"))
+                    })?)
+                };
                 Ok(DeepSeekV41LayerCache {
                     window_size,
                     compress_slots: slots,
+                    window,
+                    compressor_state,
+                    compressed: Vec::new(),
+                    index_keys: Vec::new(),
                 })
             })
             .collect::<ModelResult<Vec<_>>>()?;
         Ok(DeepSeekV41Cache {
             layers,
+            shared: SharedAttentionRuntime::default(),
             seq_len: 0,
             max_seq_len: max_seq,
+            prepared: None,
         })
     }
 }
@@ -281,26 +374,21 @@ impl DeepSeekV41Model {
 /// `config.deepseek_moe` stays at its default on a V41 arch (the loader's
 /// non-MLA branch) and must not drive V41 routing.
 //
-// Task 5 wires every item in this section into the live forward path; until
-// then they are test-only, hence the per-item `dead_code` allows below
-// (one line each, so the Task 5 diff that deletes them stays trivial).
-#[allow(dead_code)]
+// `v41_split_experts` and `moe_forward` stay test-only (the live path
+// union-splits via `v41_split_one_expert` + `V41LayerWork`), hence their
+// per-item `dead_code` allows below.
 pub(crate) const V41_ROUTE_SCALE: f32 = 1.5;
-#[allow(dead_code)]
 pub(crate) const V41_SWIGLU_LIMIT: f32 = 10.0;
 /// Training-time normalizer epsilon from the reference `Gate`
 /// (`weights.sum(dim=-1) + 1e-20`) — deliberately NOT the model `norm_eps`.
-#[allow(dead_code)]
 const V41_ROUTE_NORM_EPS: f32 = 1e-20;
 /// PyTorch switches `softplus` to its linear tail at `beta*x > 20`; mirror
 /// that cutoff so large logits cannot overflow `exp` (same rule as
 /// `deepseek_moe`'s private `score_logits`).
-#[allow(dead_code)]
 const V41_SOFTPLUS_LINEAR_THRESHOLD: f32 = 20.0;
 
 /// Reference `Gate` scoring with the released `gate_temp = 1.0` (no
 /// temperature division): `sqrt(softplus(logit))`.
-#[allow(dead_code)]
 pub(crate) fn v41_sqrtsoftplus(logit: f32) -> f32 {
     let softplus = if logit > V41_SOFTPLUS_LINEAR_THRESHOLD {
         logit
@@ -324,7 +412,6 @@ pub(crate) fn v41_sqrtsoftplus(logit: f32) -> f32 {
 /// `exp_probs_b_vl` is deliberately NOT consulted: text-only inference
 /// always routes with the text bias (the reference swaps in `bias_vl`
 /// only under an image-span mask, which never fires here).
-#[allow(dead_code)]
 pub(crate) fn v41_route(
     x: &[f32],
     router: &[f32],
@@ -563,6 +650,1311 @@ impl DeepSeekV41Layer {
             backend,
         }
         .run_experts(x, &idx, &weights)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 5: V4.1 hyper-connections, Block forward, Model::forward.
+// ---------------------------------------------------------------------------
+
+/// Sinkhorn iterations for the V4.1 HC residual mixer, pinned from the
+/// released `inference_config.json` (`hc_sinkhorn_iters: 20`). The GGUF
+/// loader carries no V41 HC keys (unlike V4's `hyper_connection.*`), so
+/// the checkpoint cannot override this — a future converter key would
+/// replace the constant, never silently coexist with it.
+pub(crate) const V41_HC_SINKHORN_ITERS: usize = 20;
+/// Numerical floor for the V4.1 HC mixer (`hc_eps: 1e-6` in
+/// `inference_config.json`). Added to `pre` and to every Sinkhorn
+/// denominator, exactly like the reference `hc_split_sinkhorn` kernel.
+pub(crate) const V41_HC_EPS: f32 = 1e-6;
+
+/// Warn-once gate for the engram forward stub (distinct from the build
+/// gate: the build warns that the tables are absent, this one warns that
+/// tokens are actually flowing through the identity path).
+static ENGRAM_FWD_WARNED: Once = Once::new();
+
+/// One token's V4.1 hyper-connection coefficients: the read weights, the
+/// write weights, and the residual mixer (row-major `[mult, mult]`).
+#[derive(Debug, Clone)]
+pub struct V41HcCoefficients {
+    /// Read weights, one per stream. In `[eps, 1 + eps]`.
+    pub pre: Vec<f32>,
+    /// Write weights, one per stream. In `[0, 2]`.
+    pub post: Vec<f32>,
+    /// Residual mixer, row-major `[mult, mult]`.
+    pub comb: Vec<f32>,
+}
+
+/// V4.1 hyper-connection mixes for one token's residual streams.
+///
+/// Reference: `Block.hc_mixes` + `hc_split_sinkhorn` (the tilelang
+/// kernel, not the V4 `sinkhorn_knopp` path in `mhc.rs` — the two differ,
+/// pinned by `v41_hc_differs_from_v4_sinkhorn_path`):
+/// - `mixes = hc_fn^T @ streams * rsqrt`, `rsqrt` over the flattened
+///   stream with `norm_eps` inside the mean (the model's norm epsilon,
+///   not `hc_eps`);
+/// - `pre = sigmoid(mixes * scale[0] + base) + eps` (the `+eps` is V4.1-
+///   only);
+/// - `post = 2 * sigmoid(mixes * scale[1] + base)` (no eps);
+/// - `comb`: row-softmax (`exp(x - rowmax) / rowsum + eps`), then column
+///   normalization, then `iters - 1` further row/column rounds, every
+///   denominator floored with `+eps`.
+///
+/// `streams` is `[mult * hidden]`, stream-major. `hc_fn` is the GGUF
+/// `[mult * hidden, mix]` tensor (column-major: column `j` is contiguous
+/// and dots directly against `streams`); `mix` must equal
+/// `mult * (mult + 2)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn v41_hc_mixes(
+    streams: &[f32],
+    hc_fn: &Tensor,
+    hc_base: &Tensor,
+    hc_scale: &Tensor,
+    mult: usize,
+    hidden: usize,
+    norm_eps: f32,
+    sinkhorn_iters: usize,
+    hc_eps: f32,
+) -> ModelResult<V41HcCoefficients> {
+    if mult == 0 || hidden == 0 {
+        return Err(ModelError::ConfigError(format!(
+            "v41 hc mixes need nonzero mult and hidden, got {mult} and {hidden}"
+        )));
+    }
+    let flat = mult.checked_mul(hidden).ok_or_else(|| {
+        ModelError::ConfigError("v41 hc mixes: mult * hidden overflows usize".into())
+    })?;
+    if streams.len() != flat {
+        return Err(ModelError::ConfigError(format!(
+            "v41 hc mixes expected {flat} stream elements ({mult} x {hidden}), got {}",
+            streams.len()
+        )));
+    }
+    let mix = mult
+        .checked_add(2)
+        .and_then(|m| m.checked_mul(mult))
+        .ok_or_else(|| ModelError::ConfigError("v41 hc mixes: mix rows overflow".into()))?;
+    if hc_fn.shape() != [flat, mix] {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "hc_*_fn".into(),
+            expected: vec![flat, mix],
+            got: hc_fn.shape().to_vec(),
+        });
+    }
+    if hc_base.numel() != mix {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "hc_*_base".into(),
+            expected: vec![mix],
+            got: hc_base.shape().to_vec(),
+        });
+    }
+    if hc_scale.numel() != 3 {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "hc_*_scale".into(),
+            expected: vec![3],
+            got: hc_scale.shape().to_vec(),
+        });
+    }
+    if sinkhorn_iters == 0 {
+        return Err(ModelError::ConfigError(
+            "v41 hc mixes needs at least one Sinkhorn iteration".into(),
+        ));
+    }
+    let fn_f32 = crate::model::deepseek::tensor_to_f32(hc_fn.clone())?;
+    let fn_data = fn_f32.as_f32()?;
+    let base = hc_base.as_f32()?;
+    let scale = hc_scale.as_f32()?;
+    if fn_data.len() != flat * mix {
+        return Err(ModelError::ConfigError(format!(
+            "v41 hc mixes: dequantized hc_fn len {} != {flat} x {mix}",
+            fn_data.len()
+        )));
+    }
+
+    // F.linear(x, hc_fn): GGUF column-major `[flat, mix]` holds the same
+    // bytes as PyTorch row-major `[mix, flat]`, so output row `j` is the
+    // contiguous column `data[j * flat .. (j + 1) * flat]`.
+    let sum_sq: f32 = streams.iter().map(|v| v * v).sum();
+    let r = ((sum_sq / flat as f32) + norm_eps).sqrt();
+    let inv_r = if r > 0.0 && r.is_finite() {
+        1.0 / r
+    } else {
+        1.0
+    };
+    let mut scaled = Vec::with_capacity(mix);
+    for (j, col) in fn_data.chunks_exact(flat).enumerate() {
+        let dot: f32 = col.iter().zip(streams.iter()).map(|(w, x)| w * x).sum();
+        let alpha = if j < mult {
+            scale[0]
+        } else if j < 2 * mult {
+            scale[1]
+        } else {
+            scale[2]
+        };
+        scaled.push(dot * inv_r * alpha + base[j]);
+    }
+
+    let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let pre = scaled[..mult]
+        .iter()
+        .map(|v| sigmoid(*v) + hc_eps)
+        .collect();
+    let post = scaled[mult..2 * mult]
+        .iter()
+        .map(|v| 2.0 * sigmoid(*v))
+        .collect();
+    let mut comb = Vec::with_capacity(mult * mult);
+    for j in 0..mult {
+        for k in 0..mult {
+            comb.push(scaled[2 * mult + j * mult + k]);
+        }
+    }
+    // Row-softmax first (with the row-max shift for stability), then the
+    // column normalization, then `iters - 1` row/column rounds — the
+    // kernel's order, not mHC's exp-then-columns-first alternation.
+    // Column sums are snapshotted before dividing: normalizing in place
+    // would feed already-scaled entries back into the same column's sum.
+    let mut col_sum = vec![0.0f32; mult];
+    let norm_cols = |comb: &mut Vec<f32>, col_sum: &mut Vec<f32>, hc_eps: f32| {
+        for k in 0..mult {
+            let mut sum = 0.0f32;
+            for i in 0..mult {
+                sum += comb[i * mult + k];
+            }
+            col_sum[k] = sum;
+        }
+        for j in 0..mult {
+            for k in 0..mult {
+                comb[j * mult + k] /= col_sum[k] + hc_eps;
+            }
+        }
+    };
+    for j in 0..mult {
+        let row = &mut comb[j * mult..(j + 1) * mult];
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let shift = if max.is_finite() { max } else { 0.0 };
+        let mut sum = 0.0f32;
+        for v in row.iter_mut() {
+            *v = (*v - shift).exp();
+            sum += *v;
+        }
+        let inv = 1.0 / sum;
+        for v in row.iter_mut() {
+            *v = *v * inv + hc_eps;
+        }
+    }
+    norm_cols(&mut comb, &mut col_sum, hc_eps);
+    for _ in 1..sinkhorn_iters {
+        for j in 0..mult {
+            let mut sum = 0.0f32;
+            for k in 0..mult {
+                sum += comb[j * mult + k];
+            }
+            let inv = 1.0 / (sum + hc_eps);
+            for k in 0..mult {
+                comb[j * mult + k] *= inv;
+            }
+        }
+        norm_cols(&mut comb, &mut col_sum, hc_eps);
+    }
+    if comb.iter().any(|v| !v.is_finite()) {
+        return Err(ModelError::ConfigError(
+            "v41 hc mixes: non-finite mixer (diverged projection?)".into(),
+        ));
+    }
+
+    Ok(V41HcCoefficients { pre, post, comb })
+}
+
+/// Collapse the streams into the sublayer input (`Block.hc_pre`):
+/// `sum_i pre[i] * stream[i]`.
+pub(crate) fn v41_hc_pre(
+    streams: &[f32],
+    pre: &[f32],
+    mult: usize,
+    hidden: usize,
+) -> ModelResult<Vec<f32>> {
+    if pre.len() != mult {
+        return Err(ModelError::ConfigError(format!(
+            "v41 hc_pre: {} weights != mult {mult}",
+            pre.len()
+        )));
+    }
+    if streams.len() != mult * hidden {
+        return Err(ModelError::ConfigError(format!(
+            "v41 hc_pre: {} stream elements != {mult} x {hidden}",
+            streams.len()
+        )));
+    }
+    let mut out = vec![0.0f32; hidden];
+    for (i, &w) in pre.iter().enumerate() {
+        if w == 0.0 {
+            continue;
+        }
+        for (d, s) in out.iter_mut().zip(&streams[i * hidden..(i + 1) * hidden]) {
+            *d += w * s;
+        }
+    }
+    Ok(out)
+}
+
+/// Expand the sublayer output back onto the streams (`Block.hc_post`):
+/// `stream[i] = post[i] * layer_out + sum_k comb[i,k] * residual[k]`.
+pub(crate) fn v41_hc_post(
+    residual: &[f32],
+    layer_out: &[f32],
+    post: &[f32],
+    comb: &[f32],
+    mult: usize,
+    hidden: usize,
+) -> ModelResult<Vec<f32>> {
+    if post.len() != mult || comb.len() != mult * mult {
+        return Err(ModelError::ConfigError(format!(
+            "v41 hc_post: post {} / comb {} do not match mult {mult}",
+            post.len(),
+            comb.len()
+        )));
+    }
+    if residual.len() != mult * hidden {
+        return Err(ModelError::ConfigError(format!(
+            "v41 hc_post: {} residual elements != {mult} x {hidden}",
+            residual.len()
+        )));
+    }
+    if layer_out.len() != hidden {
+        return Err(ModelError::ConfigError(format!(
+            "v41 hc_post: {} output elements != hidden {hidden}",
+            layer_out.len()
+        )));
+    }
+    let mut next = vec![0.0f32; mult * hidden];
+    for i in 0..mult {
+        let dst = &mut next[i * hidden..(i + 1) * hidden];
+        for k in 0..mult {
+            let w = comb[i * mult + k];
+            if w == 0.0 {
+                continue;
+            }
+            for (d, s) in dst.iter_mut().zip(&residual[k * hidden..(k + 1) * hidden]) {
+                *d += w * s;
+            }
+        }
+        let w = post[i];
+        if w != 0.0 {
+            for (d, o) in dst.iter_mut().zip(layer_out.iter()) {
+                *d += w * o;
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// RoPE tables for the forward: the trailing-`rope_dim` inv_freq for
+/// dense layers (plain base frequency) and for compressing layers
+/// (compress base + YaRN from the rope config), mirroring the V4
+/// `dense_rope` / `compress_rope` split and the reference's per-layer
+/// `freqs_cis` choice (`compress_rope_theta` + YaRN iff ratio > 0).
+///
+/// `rope_dim` is `rope_config.n_dims` (the checkpoint's rotated width —
+/// 64 on the released model, not the full head dim); it must be even
+/// and fit inside the head dim the caller rotates over.
+pub(crate) fn v41_rope_tables(
+    config: &ModelConfig,
+    head_dim: usize,
+) -> ModelResult<(usize, Vec<f32>, Vec<f32>)> {
+    let v41 = config.v41_attn.as_ref().ok_or_else(|| {
+        ModelError::MissingMetadata("deepseek4 compress schedule (v41_attn) is required".into())
+    })?;
+    let rope_dim = config.rope_config.n_dims;
+    if rope_dim == 0 || rope_dim % 2 == 1 || rope_dim > head_dim {
+        return Err(ModelError::ConfigError(format!(
+            "V41 rope dim {rope_dim} must be nonzero, even, and <= head_dim {head_dim}"
+        )));
+    }
+    let rc = &config.rope_config;
+    let yarn = |freq_base: f32, factor: f32, orig: f32| YarnParams {
+        freq_base,
+        factor,
+        original_max_position_embeddings: orig,
+        beta_fast: rc.yarn_beta_fast,
+        beta_slow: rc.yarn_beta_slow,
+        mscale: 1.0,
+        mscale_all_dim: 1.0,
+    };
+    let dense = build_yarn_inv_freq(rope_dim, &yarn(rc.freq_base, 1.0, 0.0));
+    let compress = build_yarn_inv_freq(
+        rope_dim,
+        &yarn(
+            v41.compress_rope_base,
+            rc.freq_scale,
+            rc.original_max_position_embeddings as f32,
+        ),
+    );
+    Ok((rope_dim, dense, compress))
+}
+
+/// Sequence-independent prepared weights, built once per sequence on
+/// the first forward and reused by every token: dequanted MoE routers +
+/// HC columns + sinks + the embedding table.
+///
+/// Hoisting the router dequant (and every other weight transform) out of
+/// the per-token path is a correctness-preserving move, not just speed:
+/// `v41_route` reads expert-major rows, so the dequanted layout is part
+/// of the contract. Experts themselves stay fused here and are split per
+/// selected id on first use (see [`v41_split_one_expert`]): a full split
+/// duplicates the whole MoE (~170 GB on the released checkpoint) and
+/// would OOM before the first token.
+#[derive(Debug)]
+pub(crate) struct V41SeqPrep {
+    /// F32 embedding table, GGUF `[hidden, vocab]` (column `t` is token
+    /// `t`'s embedding).
+    embed: Tensor,
+    /// One entry per layer.
+    layers: Vec<V41LayerPrep>,
+}
+
+/// Per-layer prepared weights (router + HC + sinks, all F32).
+#[derive(Debug)]
+pub(crate) struct V41LayerPrep {
+    /// Dequanted `ffn_gate_inp`, expert-major rows (`[n_exp, hidden]`
+    /// logical).
+    router: Vec<f32>,
+    /// Dequanted `exp_probs_b` (text bias; the VL bias never routes here).
+    bias: Vec<f32>,
+    /// Dequanted HC projection + base + scale, attention and FFN (kept
+    /// as tensors so the mix kernel reads them zero-copy).
+    hc_attn_fn: Tensor,
+    hc_attn_base: Tensor,
+    hc_attn_scale: Tensor,
+    hc_ffn_fn: Tensor,
+    hc_ffn_base: Tensor,
+    hc_ffn_scale: Tensor,
+    /// Dequanted per-head attention sinks.
+    sinks: Tensor,
+}
+
+impl V41SeqPrep {
+    /// Dequant/validate every sequence-independent weight once. Router
+    /// and HC shapes are re-checked against the live config (not trusted
+    /// from the build): a cracked file must fail here, not mis-route.
+    fn prepare(model: &DeepSeekV41Model) -> ModelResult<Self> {
+        let hidden = model.config.hidden_size;
+        let n_exp = model.config.num_experts;
+        let mult = model.hc_mult;
+        let flat = mult.checked_mul(hidden).ok_or_else(|| {
+            ModelError::ConfigError("V41 prep: mult * hidden overflows usize".into())
+        })?;
+        let mix = mult
+            .checked_add(2)
+            .and_then(|m| m.checked_mul(mult))
+            .ok_or_else(|| ModelError::ConfigError("V41 prep: hc mix rows overflow".into()))?;
+        let embed = crate::model::deepseek::tensor_to_f32(model.token_embd.clone())?;
+        if embed.shape() != [hidden, model.config.vocab_size] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "token_embd".into(),
+                expected: vec![hidden, model.config.vocab_size],
+                got: embed.shape().to_vec(),
+            });
+        }
+        let mut layers = Vec::with_capacity(model.layers.len());
+        for (i, layer) in model.layers.iter().enumerate() {
+            let p = format!("blk.{i}");
+            let router = crate::model::deepseek::tensor_to_f32(layer.ffn_gate_inp.clone())?;
+            if router.shape() != [hidden, n_exp] {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: format!("{p}.ffn_gate_inp"),
+                    expected: vec![hidden, n_exp],
+                    got: router.shape().to_vec(),
+                });
+            }
+            let bias = crate::model::deepseek::tensor_to_f32(layer.exp_probs_b.clone())?;
+            if bias.numel() != n_exp {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: format!("{p}.exp_probs_b"),
+                    expected: vec![n_exp],
+                    got: bias.shape().to_vec(),
+                });
+            }
+            let load_hc = |kind: &str| -> ModelResult<(Tensor, Tensor, Tensor)> {
+                let (f_t, b_t, s_t) = match kind {
+                    "attn" => (&layer.hc_attn_fn, &layer.hc_attn_base, &layer.hc_attn_scale),
+                    _ => (&layer.hc_ffn_fn, &layer.hc_ffn_base, &layer.hc_ffn_scale),
+                };
+                let f = crate::model::deepseek::tensor_to_f32(f_t.clone())?;
+                if f.shape() != [flat, mix] {
+                    return Err(ModelError::TensorShapeMismatch {
+                        name: format!("{p}.hc_{kind}_fn"),
+                        expected: vec![flat, mix],
+                        got: f.shape().to_vec(),
+                    });
+                }
+                // Base/scale must be F32 vectors (the mix kernel reads
+                // them raw); a quantized base would dequant to the wrong
+                // length semantics, so refuse by dtype, not by value.
+                let b = b_t.as_f32().map_err(|_| ModelError::TensorShapeMismatch {
+                    name: format!("{p}.hc_{kind}_base"),
+                    expected: vec![mix],
+                    got: b_t.shape().to_vec(),
+                })?;
+                if b.len() != mix {
+                    return Err(ModelError::TensorShapeMismatch {
+                        name: format!("{p}.hc_{kind}_base"),
+                        expected: vec![mix],
+                        got: b_t.shape().to_vec(),
+                    });
+                }
+                let s = s_t.as_f32().map_err(|_| ModelError::TensorShapeMismatch {
+                    name: format!("{p}.hc_{kind}_scale"),
+                    expected: vec![3],
+                    got: s_t.shape().to_vec(),
+                })?;
+                if s.len() != 3 {
+                    return Err(ModelError::TensorShapeMismatch {
+                        name: format!("{p}.hc_{kind}_scale"),
+                        expected: vec![3],
+                        got: s_t.shape().to_vec(),
+                    });
+                }
+                Ok((f, b_t.clone(), s_t.clone()))
+            };
+            let (hc_attn_fn, hc_attn_base, hc_attn_scale) = load_hc("attn")?;
+            let (hc_ffn_fn, hc_ffn_base, hc_ffn_scale) = load_hc("ffn")?;
+            let sinks = crate::model::deepseek::tensor_to_f32(layer.attn_sinks.clone())?;
+            if sinks.numel() != model.config.num_heads {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: format!("{p}.attn_sinks"),
+                    expected: vec![model.config.num_heads],
+                    got: sinks.shape().to_vec(),
+                });
+            }
+            layers.push(V41LayerPrep {
+                router: router.as_f32()?.to_vec(),
+                bias: bias.as_f32()?.to_vec(),
+                hc_attn_fn,
+                hc_attn_base,
+                hc_attn_scale,
+                hc_ffn_fn,
+                hc_ffn_base,
+                hc_ffn_scale,
+                sinks,
+            });
+        }
+        Ok(Self { embed, layers })
+    }
+}
+
+/// Split ONE expert out of the fused routed tensors — the same byte-exact
+/// chunking [`v41_split_experts`] (and hence `deepseek::split_experts`)
+/// uses, restricted to expert `e`.
+///
+/// The per-forward union path splits only the selected experts: a full
+/// split copies the whole MoE per call, which is infeasible on the real
+/// checkpoint (see [`V41SeqPrep`]). `Tensor::new` re-validates the sliced
+/// shape, and `split_experts` re-validates the numel divisibility, so a
+/// sliced chunk can no more mis-split than the batch path.
+//
+// `too_many_arguments` allowed: single call-site bundle (three fused
+// tensors + their shared geometry + naming), mirroring the `csa2.rs`
+// constructor bundles; folding would just move the same params down.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn v41_split_one_expert(
+    gate: &Tensor,
+    up: &Tensor,
+    down: &Tensor,
+    e: usize,
+    n_exp: usize,
+    hidden: usize,
+    inter: usize,
+    name_prefix: &str,
+) -> ModelResult<MoeExpert> {
+    if e >= n_exp {
+        return Err(ModelError::ConfigError(format!(
+            "v41 split expert {e} out of bounds ({n_exp} experts)"
+        )));
+    }
+    let mut parts: Vec<(&str, Tensor)> = Vec::with_capacity(3);
+    for (t, name, in_dim, out_dim) in [
+        (gate, "gate", hidden, inter),
+        (up, "up", hidden, inter),
+        (down, "down", inter, hidden),
+    ] {
+        if t.shape().last().copied() != Some(n_exp) {
+            return Err(ModelError::ConfigError(format!(
+                "v41 fused {name} tensor shape {:?} encodes a different expert count than {n_exp}",
+                t.shape()
+            )));
+        }
+        let bytes = t.data();
+        if !bytes.len().is_multiple_of(n_exp) {
+            return Err(ModelError::ConfigError(format!(
+                "v41 fused {name} bytes {} not divisible by {n_exp} experts",
+                bytes.len()
+            )));
+        }
+        let per = bytes.len() / n_exp;
+        let chunk = bytes[e * per..(e + 1) * per].to_vec();
+        let sliced = Tensor::new(chunk, vec![in_dim, out_dim, 1], t.dtype())?;
+        let mut one = crate::model::deepseek::split_experts(
+            &sliced,
+            1,
+            in_dim,
+            &format!("{name_prefix}.ffn_{name}_exps"),
+        )?;
+        let mut proj = one.pop().ok_or_else(|| {
+            ModelError::ConfigError(format!("v41 split produced no tensor for id {e}"))
+        })?;
+        // `split_experts` names the single slice `.0`; restore the batch
+        // path's per-expert name so a future GPU weight store dispatches
+        // single-split and batch-split experts identically.
+        proj.set_name(format!("{name_prefix}.ffn_{name}_exps.{e}.weight"));
+        parts.push((name, proj));
+    }
+    if parts.len() != 3 {
+        return Err(ModelError::ConfigError(
+            "v41 single split assembled the wrong projection count".into(),
+        ));
+    }
+    let (_, down_t) = parts.pop().unwrap();
+    let (_, up_t) = parts.pop().unwrap();
+    let (_, gate_t) = parts.pop().unwrap();
+    Ok(MoeExpert {
+        gate_proj: gate_t,
+        up_proj: up_t,
+        down_proj: down_t,
+        use_gelu: false,
+        swiglu_limit: V41_SWIGLU_LIMIT,
+    })
+}
+
+/// Per-forward, per-layer attention work: cheap Arc-cloned wrappers
+/// around the layer's weights (built once per `forward_with_cache` call,
+/// reused by every position — the attention half of the Task 4 hoist) +
+/// the resolved source links + the union-split experts for this call.
+///
+/// Owns no cache state: windows, compressor states, and source buffers
+/// live in [`DeepSeekV41LayerCache`]; selections live in the shared
+/// runtime. Everything here is sequence-independent except the growing
+/// expert union.
+struct V41LayerWork {
+    compressor: Option<Csa2Compressor>,
+    indexer: Option<Csa2Indexer>,
+    q_a: Linear,
+    q_norm: RMSNorm,
+    q_b: Linear,
+    wkv: Linear,
+    kv_norm: RMSNorm,
+    wo_b: Linear,
+    /// This layer's rope table (compress table iff ratio > 0).
+    rope: Vec<f32>,
+    /// Last kv_source layer `<=` this layer (whose `compressed` buffer
+    /// this layer attends).
+    kv_src: Option<usize>,
+    /// Last index-key owner `<=` this layer (whose `index_keys` the
+    /// indexer scores).
+    idx_owner: Option<usize>,
+    /// Union of experts selected so far this call, dense for
+    /// [`LocalExpertExecutor`].
+    union_ids: Vec<usize>,
+    union_experts: Vec<MoeExpert>,
+    /// Always-on shared expert.
+    shared_exp: MoeExpert,
+}
+
+impl DeepSeekV41Model {
+    /// Look up one token embedding. `token_embd` is GGUF
+    /// `[hidden, vocab]`: column `t` is token `t`'s embedding
+    /// (column-major, contiguous).
+    fn embed_token_prep(prep: &V41SeqPrep, token: u32, hidden: usize) -> ModelResult<Vec<f32>> {
+        let data = prep.embed.as_f32()?;
+        let vocab = data.len().checked_div(hidden).ok_or_else(|| {
+            ModelError::ConfigError("V41 embed table len not divisible by hidden".into())
+        })?;
+        if (token as usize) >= vocab {
+            return Err(ModelError::ConfigError(format!(
+                "Token id {token} >= vocab_size {vocab}"
+            )));
+        }
+        let src = (token as usize) * hidden;
+        Ok(data[src..src + hidden].to_vec())
+    }
+
+    /// Build the per-forward attention work for every layer: wrapper
+    /// linears/norms, compressor/indexer per the source lists, rope table
+    /// per the ratio, and the resolved source links.
+    fn prepare_works(
+        &self,
+        dense_rope: &[f32],
+        compress_rope: &[f32],
+    ) -> ModelResult<Vec<V41LayerWork>> {
+        let v41 = self.config.v41_attn.as_ref().ok_or_else(|| {
+            ModelError::MissingMetadata("deepseek4 compress schedule (v41_attn) is required".into())
+        })?;
+        let hidden = self.config.hidden_size;
+        let eps = self.config.norm_eps;
+        let cand = v41.candidate_source as usize;
+        let mut last_kv: Option<usize> = None;
+        let mut last_owner: Option<usize> = None;
+        let mut works = Vec::with_capacity(self.layers.len());
+        for (li, layer) in self.layers.iter().enumerate() {
+            let p = format!("blk.{li}");
+            if layer.is_kv_source {
+                last_kv = Some(li);
+            }
+            if layer.is_index_source && layer.is_kv_source {
+                last_owner = Some(li);
+            }
+            let ratio = layer.compress_ratio as usize;
+            let rope = if ratio == 0 {
+                dense_rope.to_vec()
+            } else {
+                compress_rope.to_vec()
+            };
+            let lin = |t: &Tensor, name: &str| {
+                Linear::new(t.clone(), None)
+                    .map_err(|e| ModelError::ConfigError(format!("{p}.{name} linear: {e}")))
+            };
+            let norm = |t: &Tensor, name: &str| {
+                RMSNorm::new(t.clone(), eps)
+                    .map_err(|e| ModelError::ConfigError(format!("{p}.{name} norm: {e}")))
+            };
+            let compressor = if layer.is_kv_source {
+                let wkv = lin(
+                    layer.compressor_kv.as_ref().ok_or_else(|| {
+                        ModelError::ConfigError(format!(
+                            "{p}: kv_source without attn_compressor_kv"
+                        ))
+                    })?,
+                    "attn_compressor_kv",
+                )?;
+                let wgate = layer
+                    .compressor_gate
+                    .as_ref()
+                    .map(|g| lin(g, "attn_compressor_gate"))
+                    .transpose()?;
+                let cnorm = norm(
+                    layer.compressor_norm.as_ref().ok_or_else(|| {
+                        ModelError::ConfigError(format!(
+                            "{p}: kv_source without attn_compressor_norm"
+                        ))
+                    })?,
+                    "attn_compressor_norm",
+                )?;
+                Some(
+                    Csa2Compressor::new(ratio, self.head_dim, wkv, wgate, cnorm)
+                        .map_err(|e| ModelError::ConfigError(format!("{p} compressor: {e}")))?,
+                )
+            } else {
+                None
+            };
+            let indexer = if layer.is_index_source {
+                let cfg = Csa2IndexerConfig {
+                    n_heads: v41.index_n_heads,
+                    index_dim: v41.index_head_dim,
+                    rope_dim: rope.len() * 2,
+                    q_lora_rank: self.q_lora_rank,
+                    top_k: v41.index_top_k,
+                    compress_ratio: ratio,
+                    owns_k: layer.is_kv_source,
+                    is_candidate_source: li == cand,
+                    uses_candidates: li > cand,
+                    candidate_topk_blocks: v41.candidate_topk_blocks,
+                    candidate_block_size: v41.candidate_block_size,
+                };
+                let wq_b = lin(
+                    layer.indexer_q_b.as_ref().ok_or_else(|| {
+                        ModelError::ConfigError(format!(
+                            "{p}: index_source without indexer.attn_q_b"
+                        ))
+                    })?,
+                    "indexer.attn_q_b",
+                )?;
+                let proj = lin(
+                    layer.indexer_proj.as_ref().ok_or_else(|| {
+                        ModelError::ConfigError(format!("{p}: index_source without indexer.proj"))
+                    })?,
+                    "indexer.proj",
+                )?;
+                let wk = layer
+                    .indexer_k
+                    .as_ref()
+                    .map(|k| lin(k, "indexer.attn_k"))
+                    .transpose()?;
+                let k_norm = layer
+                    .indexer_k_norm
+                    .as_ref()
+                    .map(|k| norm(k, "indexer.k_norm"))
+                    .transpose()?;
+                Some(
+                    Csa2Indexer::new(
+                        cfg,
+                        hidden,
+                        self.head_dim,
+                        wq_b,
+                        proj,
+                        wk,
+                        k_norm,
+                        rope.clone(),
+                    )
+                    .map_err(|e| ModelError::ConfigError(format!("{p} indexer: {e}")))?,
+                )
+            } else {
+                None
+            };
+            works.push(V41LayerWork {
+                compressor,
+                indexer,
+                q_a: lin(&layer.attn_q_a, "attn_q_a")?,
+                q_norm: norm(&layer.attn_q_a_norm, "attn_q_a_norm")?,
+                q_b: lin(&layer.attn_q_b, "attn_q_b")?,
+                wkv: lin(&layer.attn_kv, "attn_kv")?,
+                kv_norm: norm(&layer.attn_kv_a_norm, "attn_kv_a_norm")?,
+                wo_b: lin(&layer.attn_output_b, "attn_output_b")?,
+                rope,
+                kv_src: last_kv,
+                idx_owner: last_owner,
+                union_ids: Vec::new(),
+                union_experts: Vec::new(),
+                shared_exp: MoeExpert {
+                    gate_proj: layer.ffn_gate_shexp.clone(),
+                    up_proj: layer.ffn_up_shexp.clone(),
+                    down_proj: layer.ffn_down_shexp.clone(),
+                    use_gelu: false,
+                    swiglu_limit: V41_SWIGLU_LIMIT,
+                },
+            });
+        }
+        Ok(works)
+    }
+
+    /// Feed tokens through the full stack one at a time, returning the
+    /// last token's logits.
+    pub fn forward_with_cache(
+        &self,
+        tokens: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        let hidden_normed = self.final_hidden_with_cache(tokens, cache, backend)?;
+        crate::model::deepseek::logits_from_hidden(
+            &self.output_weight,
+            self.config.vocab_size,
+            &hidden_normed,
+            backend,
+        )
+    }
+
+    /// Feed tokens through the full stack, returning the last token's
+    /// post-`output_norm` hidden state. Extends `cache.seq_len` one slot
+    /// per successful token (a mid-batch error leaves the cache
+    /// consistent up to the last completed token).
+    fn final_hidden_with_cache(
+        &self,
+        tokens: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        if tokens.is_empty() {
+            return Err(ModelError::ConfigError("empty token slice".into()));
+        }
+        if cache.seq_len + tokens.len() > cache.max_seq_len {
+            return Err(ModelError::ContextLengthExceeded {
+                current: cache.seq_len + tokens.len(),
+                max: cache.max_seq_len,
+            });
+        }
+        if self.config.num_experts_per_token == 0 {
+            return Err(ModelError::ConfigError(
+                "V41 needs a nonzero expert_used_count for MoE routing".into(),
+            ));
+        }
+        if cache.prepared.is_none() {
+            cache.prepared = Some(V41SeqPrep::prepare(self)?);
+        }
+        let (rope_dim, dense_rope, compress_rope) = v41_rope_tables(&self.config, self.head_dim)?;
+        if cache.layers.len() != self.layers.len() {
+            return Err(ModelError::ConfigError(format!(
+                "V41 cache has {} layers for a {}-layer model",
+                cache.layers.len(),
+                self.layers.len()
+            )));
+        }
+        let mut works = self.prepare_works(&dense_rope, &compress_rope)?;
+        let hidden = self.config.hidden_size;
+        let mult = self.hc_mult;
+        // Chained pre-mix: the identity mix selects stream 0 for the
+        // first layer's attention (reference `make_identity_pre_mix`).
+        let mut pre_mix = vec![0.0f32; mult];
+        pre_mix[0] = 1.0;
+        let mut last_streams = vec![0.0f32; mult * hidden];
+        for &token in tokens.iter() {
+            let position = cache.seq_len;
+            last_streams = self.run_token(
+                token,
+                position,
+                &mut pre_mix,
+                &mut works,
+                cache,
+                backend,
+                rope_dim,
+            )?;
+            cache.seq_len += 1;
+        }
+        // The final streams collapse with the last layer's FFN mix (the
+        // reference's trailing `hc_pre`); there are no `output_hc_*`
+        // tensors.
+        let collapsed = v41_hc_pre(&last_streams, &pre_mix, mult, hidden)?;
+        let head_t = Tensor::from_f32(&collapsed, vec![hidden])?;
+        let mut hidden_normed = Tensor::zeros(vec![hidden], DType::F32);
+        self.output_norm
+            .forward(&head_t, &mut hidden_normed, backend)
+            .map_err(ModelError::Backend)?;
+        if hidden_normed.as_f32()?.iter().any(|v| !v.is_finite()) {
+            return Err(ModelError::ConfigError(
+                "V41 final hidden state is non-finite (corrupt weights?)".into(),
+            ));
+        }
+        Ok(hidden_normed)
+    }
+
+    /// Run one token through every layer at `position`, threading the
+    /// chained `pre_mix` (attention reads the previous mix, the FFN reads
+    /// the current attention's mix, and the outgoing mix is the current
+    /// FFN's). Returns the `[hc_mult * hidden]` output streams.
+    #[allow(clippy::too_many_arguments)]
+    fn run_token(
+        &self,
+        token: u32,
+        position: usize,
+        pre_mix: &mut Vec<f32>,
+        works: &mut [V41LayerWork],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+        rope_dim: usize,
+    ) -> ModelResult<Vec<f32>> {
+        let hidden = self.config.hidden_size;
+        let mult = self.hc_mult;
+        let prep = cache.prepared.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("V41 forward ran without prepared weights".into())
+        })?;
+        let emb = Self::embed_token_prep(prep, token, hidden)?;
+        let mut streams = emb.repeat(mult);
+        let top_k = self.config.num_experts_per_token;
+        for (li, layer) in self.layers.iter().enumerate() {
+            // Engram transform stubbed to identity until Plan 4 (the
+            // block itself still runs); loud once per process.
+            if layer.is_engram {
+                ENGRAM_FWD_WARNED.call_once(|| {
+                    tracing::warn!(
+                        "V41 engram transform is STUBBED (identity) on layers {:?}: \
+                         tables attach in Plan 4",
+                        self.config
+                            .v41_attn
+                            .as_ref()
+                            .map(|v| v.engram_layer_ids.clone())
+                            .unwrap_or_default()
+                    );
+                });
+            }
+            let lp = &prep.layers[li];
+            // Attention sub-block: mixes from the streams, input from the
+            // previous (chained) mix.
+            let attn_coeffs = v41_hc_mixes(
+                &streams,
+                &lp.hc_attn_fn,
+                &lp.hc_attn_base,
+                &lp.hc_attn_scale,
+                mult,
+                hidden,
+                self.config.norm_eps,
+                V41_HC_SINKHORN_ITERS,
+                V41_HC_EPS,
+            )?;
+            let attn_in = v41_hc_pre(&streams, pre_mix, mult, hidden)?;
+            let attn_in_t = Tensor::from_f32(&attn_in, vec![hidden])?;
+            let mut a_norm = Tensor::zeros(vec![hidden], DType::F32);
+            layer
+                .attn_norm
+                .forward(&attn_in_t, &mut a_norm, backend)
+                .map_err(ModelError::Backend)?;
+            let attn_out = self.attn_step(
+                li,
+                layer,
+                a_norm.as_f32()?,
+                position,
+                &mut works[li],
+                &mut cache.layers,
+                &mut cache.shared,
+                backend,
+                rope_dim,
+                &lp.sinks,
+            )?;
+            streams = v41_hc_post(
+                &streams,
+                &attn_out,
+                &attn_coeffs.post,
+                &attn_coeffs.comb,
+                mult,
+                hidden,
+            )?;
+            // FFN sub-block: mixes from the post-attention streams, input
+            // from the current attention's mix; the outgoing mix is this
+            // FFN's (chained into the next layer's attention).
+            let ffn_coeffs = v41_hc_mixes(
+                &streams,
+                &lp.hc_ffn_fn,
+                &lp.hc_ffn_base,
+                &lp.hc_ffn_scale,
+                mult,
+                hidden,
+                self.config.norm_eps,
+                V41_HC_SINKHORN_ITERS,
+                V41_HC_EPS,
+            )?;
+            let ffn_in = v41_hc_pre(&streams, &attn_coeffs.pre, mult, hidden)?;
+            let ffn_in_t = Tensor::from_f32(&ffn_in, vec![hidden])?;
+            let mut f_norm = Tensor::zeros(vec![hidden], DType::F32);
+            layer
+                .ffn_norm
+                .forward(&ffn_in_t, &mut f_norm, backend)
+                .map_err(ModelError::Backend)?;
+            let moe_out = self.moe_step(
+                li,
+                layer,
+                lp,
+                f_norm.as_f32()?,
+                top_k,
+                backend,
+                &mut works[li],
+            )?;
+            streams = v41_hc_post(
+                &streams,
+                &moe_out,
+                &ffn_coeffs.post,
+                &ffn_coeffs.comb,
+                mult,
+                hidden,
+            )?;
+            *pre_mix = ffn_coeffs.pre;
+        }
+        Ok(streams)
+    }
+
+    /// One layer's CSA2 attention over the post-norm vector `a` at
+    /// `position`: Q + window KV + compressor/indexer + sparse attend +
+    /// grouped-O. Sequential driving keeps every read causal: the window
+    /// holds only past positions, pooled counts derive from `position`,
+    /// and the indexer scores exactly the published slots.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_step(
+        &self,
+        li: usize,
+        layer: &DeepSeekV41Layer,
+        a: &[f32],
+        position: usize,
+        work: &mut V41LayerWork,
+        caches: &mut [DeepSeekV41LayerCache],
+        shared: &mut SharedAttentionRuntime,
+        backend: &dyn Backend,
+        rope_dim: usize,
+        sinks: &Tensor,
+    ) -> ModelResult<Vec<f32>> {
+        let p = format!("blk.{li}");
+        let hidden = self.config.hidden_size;
+        let n_heads = self.config.num_heads;
+        let head_dim = self.head_dim;
+        let ratio = layer.compress_ratio as usize;
+
+        // Query: wq_a -> norm -> wq_b, roped per head at `position` with
+        // this layer's table (compress table iff ratio > 0).
+        let a_t = Tensor::from_f32(a, vec![hidden])?;
+        let mut qr_t = Tensor::zeros(vec![self.q_lora_rank], DType::F32);
+        work.q_a
+            .forward(&a_t, &mut qr_t, backend)
+            .map_err(ModelError::Backend)?;
+        let mut qr_n = Tensor::zeros(vec![self.q_lora_rank], DType::F32);
+        work.q_norm
+            .forward(&qr_t, &mut qr_n, backend)
+            .map_err(ModelError::Backend)?;
+        let qr = qr_n.as_f32()?.to_vec();
+        let mut q_t = Tensor::zeros(vec![n_heads * head_dim], DType::F32);
+        work.q_b
+            .forward(&qr_n, &mut q_t, backend)
+            .map_err(ModelError::Backend)?;
+        {
+            let q = q_t.as_f32_mut()?;
+            for h in 0..n_heads {
+                csa2_rope_in_place(
+                    &mut q[h * head_dim..(h + 1) * head_dim],
+                    head_dim,
+                    rope_dim,
+                    position,
+                    &work.rope,
+                    false,
+                )?;
+            }
+        }
+        let q = q_t.as_f32()?.to_vec();
+
+        // Window KV: norm(wkv(a)), roped at `position`, filed into the
+        // ring (the write guard enforces strictly sequential positions).
+        let mut kv_t = Tensor::zeros(vec![head_dim], DType::F32);
+        work.wkv
+            .forward(&a_t, &mut kv_t, backend)
+            .map_err(ModelError::Backend)?;
+        let mut kv_n = Tensor::zeros(vec![head_dim], DType::F32);
+        work.kv_norm
+            .forward(&kv_t, &mut kv_n, backend)
+            .map_err(ModelError::Backend)?;
+        let mut kv = kv_n.as_f32()?.to_vec();
+        csa2_rope_in_place(&mut kv, head_dim, rope_dim, position, &work.rope, false)?;
+        caches[li].window.write(kv, position).map_err(|e| {
+            ModelError::ConfigError(format!("{p} window write at pos {position}: {e}"))
+        })?;
+        let window_keys = caches[li].window.ordered();
+        let offset = window_keys.len();
+
+        // Compressor (kv_source layers): pool boundaries publish a roped
+        // latent into this layer's OWN buffer (mirroring the reference's
+        // per-layer `compress_kv_cache`) plus the shared last-writer
+        // mirror; the indexer consumes the unroped form first.
+        let mut latent: Option<Vec<f32>> = None;
+        if layer.is_kv_source {
+            let comp = work.compressor.as_ref().ok_or_else(|| {
+                ModelError::ConfigError(format!("{p}: kv_source without a compressor"))
+            })?;
+            let state = caches[li].compressor_state.as_mut().ok_or_else(|| {
+                ModelError::ConfigError(format!("{p}: kv_source without compressor state"))
+            })?;
+            if let Some((slot, pooled)) = comp.step(a, position, state, backend)? {
+                // A latent stands for the first token of its group
+                // (`pos + 1 - ratio`), roped with the compress table.
+                let mut roped = pooled.clone();
+                csa2_rope_in_place(
+                    &mut roped,
+                    head_dim,
+                    rope_dim,
+                    position + 1 - ratio,
+                    &work.rope,
+                    false,
+                )?;
+                let own = &mut caches[li].compressed;
+                if slot > own.len() {
+                    return Err(ModelError::ConfigError(format!(
+                        "{p}: compressor slot {slot} skips past {len} published",
+                        len = own.len()
+                    )));
+                }
+                if slot == own.len() {
+                    own.push(roped.clone());
+                } else {
+                    own[slot] = roped.clone();
+                }
+                // Shared last-writer mirror (Task 3's caller-populated
+                // contract; consumers read their resolved source buffer
+                // directly — see below).
+                if slot > shared.compress_kv.len() {
+                    return Err(ModelError::ConfigError(format!(
+                        "{p}: shared compress slot {slot} skips past {}",
+                        shared.compress_kv.len()
+                    )));
+                }
+                if slot == shared.compress_kv.len() {
+                    shared.compress_kv.push(roped);
+                } else {
+                    shared.compress_kv[slot] = roped;
+                }
+                latent = Some(pooled);
+            }
+        }
+
+        // Compressed selection: index sources run their own indexer
+        // (against their resolved owner's key history, swapped in for
+        // the call); other layers reuse the last published selection.
+        let comp_slots: Vec<u32> = if layer.is_index_source {
+            let idxr = work.indexer.as_ref().ok_or_else(|| {
+                ModelError::ConfigError(format!("{p}: index_source without an indexer"))
+            })?;
+            match work.idx_owner {
+                Some(owner) => {
+                    // Swap in the owner's key history so `select` scores
+                    // exactly it (then swap back): O(1), and the only
+                    // writer of either buffer inside the call is `select`
+                    // itself, publishing the fresh key when due.
+                    std::mem::swap(&mut shared.index_k, &mut caches[owner].index_keys);
+                    let out =
+                        idxr.select(a, &qr, latent.as_deref(), position, offset, shared, backend);
+                    std::mem::swap(&mut shared.index_k, &mut caches[owner].index_keys);
+                    out.map_err(|e| {
+                        ModelError::ConfigError(format!("{p} indexer at pos {position}: {e}"))
+                    })?
+                }
+                None => idxr
+                    .select(a, &qr, latent.as_deref(), position, offset, shared, backend)
+                    .map_err(|e| {
+                        ModelError::ConfigError(format!("{p} indexer at pos {position}: {e}"))
+                    })?,
+            }
+        } else if ratio == 0 {
+            Vec::new()
+        } else {
+            let compress_len = (position + 1)
+                .checked_div(ratio)
+                .ok_or_else(|| ModelError::ConfigError(format!("{p}: ratio is 0")))?;
+            if compress_len == 0 {
+                Vec::new()
+            } else {
+                if shared.topk_idxs.is_empty() {
+                    return Err(ModelError::ConfigError(format!(
+                        "{p}: {compress_len} compressed positions but no index source \
+                         has published a selection yet"
+                    )));
+                }
+                for &s in &shared.topk_idxs {
+                    if s < offset as u32 || s >= (offset + compress_len) as u32 {
+                        return Err(ModelError::ConfigError(format!(
+                            "{p}: reused topk idx {s} outside window {offset} + \
+                             {compress_len} compressed slots"
+                        )));
+                    }
+                }
+                shared.topk_idxs.clone()
+            }
+        };
+
+        // Assemble keys: the valid window plus the SELECTED compressed
+        // slots from this layer's resolved source buffer (selection is
+        // encoded by which keys are passed — order is irrelevant).
+        let mut keys: Vec<&[f32]> = Vec::with_capacity(offset + comp_slots.len());
+        keys.extend(window_keys);
+        if !comp_slots.is_empty() {
+            let src = work.kv_src.ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "{p}: compressed selection with no kv_source below layer {li}"
+                ))
+            })?;
+            let buf = &caches[src].compressed;
+            let compress_len = (position + 1) / ratio.max(1);
+            if buf.len() < compress_len {
+                return Err(ModelError::ConfigError(format!(
+                    "{p}: source layer {src} holds {} compressed slots, need {compress_len}",
+                    buf.len()
+                )));
+            }
+            for s in &comp_slots {
+                let slot = (*s as usize).checked_sub(offset).ok_or_else(|| {
+                    ModelError::ConfigError(format!("{p}: topk idx {s} < offset {offset}"))
+                })?;
+                if slot >= compress_len {
+                    return Err(ModelError::ConfigError(format!(
+                        "{p}: topk slot {slot} beyond {compress_len} visible compressed positions"
+                    )));
+                }
+                keys.push(&buf[slot]);
+            }
+        } else if ratio != 0 {
+            // No selection (pooled == 0 this early): the source buffer
+            // must still cover the visible prefix (usually empty too).
+            let src = work.kv_src.ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "{p}: compressing layer with no kv_source below layer {li}"
+                ))
+            })?;
+            let compress_len = (position + 1) / ratio.max(1);
+            if caches[src].compressed.len() < compress_len {
+                return Err(ModelError::ConfigError(format!(
+                    "{p}: source layer {src} holds {} compressed slots, need {compress_len}",
+                    caches[src].compressed.len()
+                )));
+            }
+        }
+        let sinks = sinks.as_f32()?;
+        if sinks.len() != n_heads {
+            return Err(ModelError::ConfigError(format!(
+                "{p}: {} sinks != {n_heads} heads",
+                sinks.len()
+            )));
+        }
+        let scale = (head_dim as f32).powf(-0.5);
+        let mut o = csa2_attend(&q, &keys, sinks, scale);
+        // The output carries the query's rotation; remove it (reference:
+        // `apply_rotary_emb(o[..., -rd:], freqs, inverse=True)`).
+        for h in 0..n_heads {
+            csa2_rope_in_place(
+                &mut o[h * head_dim..(h + 1) * head_dim],
+                head_dim,
+                rope_dim,
+                position,
+                &work.rope,
+                true,
+            )?;
+        }
+        csa2_grouped_o(
+            &o,
+            &layer.attn_output_a,
+            &work.wo_b,
+            self.config
+                .v41_attn
+                .as_ref()
+                .map(|v| v.o_groups)
+                .unwrap_or(0),
+            backend,
+        )
+    }
+
+    /// One layer's MoE over the post-norm vector `f`: route with the
+    /// hoisted router/bias, union-split the newly selected experts, run
+    /// through the stock [`LocalExpertExecutor`]. `top_k` rides the
+    /// config (`expert_used_count`), never a constant.
+    //
+    // `too_many_arguments` allowed: single call-site layer step threading
+    // the model's layer, its prepared weights, and its per-forward work
+    // entry; folding would just move the same params down.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_step(
+        &self,
+        li: usize,
+        layer: &DeepSeekV41Layer,
+        lp: &V41LayerPrep,
+        f: &[f32],
+        top_k: usize,
+        backend: &dyn Backend,
+        work: &mut V41LayerWork,
+    ) -> ModelResult<Vec<f32>> {
+        let p = format!("blk.{li}");
+        let (idx, weights) = v41_route(f, &lp.router, &lp.bias, top_k)?;
+        let hidden = self.config.hidden_size;
+        let inter = self.config.expert_intermediate_size;
+        let n_exp = self.config.num_experts;
+        for &id in &idx {
+            if !work.union_ids.contains(&id) {
+                let expert = v41_split_one_expert(
+                    &layer.ffn_gate_exps,
+                    &layer.ffn_up_exps,
+                    &layer.ffn_down_exps,
+                    id,
+                    n_exp,
+                    hidden,
+                    inter,
+                    &p,
+                )?;
+                work.union_ids.push(id);
+                work.union_experts.push(expert);
+            }
+        }
+        let remapped: Vec<usize> = idx
+            .iter()
+            .map(|id| {
+                work.union_ids.iter().position(|u| u == id).ok_or_else(|| {
+                    ModelError::ConfigError(format!("{p}: union misses selected expert {id}"))
+                })
+            })
+            .collect::<ModelResult<Vec<_>>>()?;
+        LocalExpertExecutor {
+            experts: &work.union_experts,
+            shared: &work.shared_exp,
+            backend,
+        }
+        .run_experts(f, &remapped, &weights)
     }
 }
 
@@ -826,6 +2218,20 @@ fn build_v41_layer(
     let is_kv_source = v41.kv_source.contains(&(layer_idx as u32));
     let is_index_source = v41.index_source.contains(&(layer_idx as u32));
     let is_engram = v41.engram_layer_ids.contains(&(layer_idx as u32));
+    // A kv_source layer with ratio 0 owns nothing to compress, and an
+    // index_source layer with ratio 0 divides by zero in `(pos + 1) /
+    // ratio` — both are file bugs the forward could only avenge with a
+    // mid-generation panic, so the builder refuses them by name.
+    if is_kv_source && ratio == 0 {
+        return Err(ModelError::ConfigError(format!(
+            "v41 layer {layer_idx} is a kv_source with compress ratio 0"
+        )));
+    }
+    if is_index_source && ratio != 1 && ratio != 2 {
+        return Err(ModelError::ConfigError(format!(
+            "v41 layer {layer_idx} is an index_source with compress ratio {ratio} (expected 1 or 2)"
+        )));
+    }
 
     let attn_norm = RMSNorm::new(load_v41_weight(source, &p, "attn_norm")?, config.norm_eps)?;
     expect_shape(&attn_norm.weight, &format!("{p}.attn_norm"), &[hidden])?;
@@ -1061,8 +2467,6 @@ fn build_v41_layer(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use crate::backend::cpu::CpuBackend;
     use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
     use crate::model::loader::ModelLoader;
@@ -1103,7 +2507,10 @@ mod tests {
 
     /// Minimal 2-layer V41 GGUF: ratios `[0, 2]`, kv/index source `[1]`,
     /// engram `[1]`, empty DSpark list (Plan 2 runs without draft). All F32.
-    fn write_v41_fixture(path: &std::path::Path, with_mtp: bool) {
+    /// `candidate` is the candidate-source layer id: forward tests pass the
+    /// index-source layer (`1`) so `uses_candidates` never reads an
+    /// unpublished mask (layer 0 owns no indexer and can publish nothing).
+    fn write_v41_fixture(path: &std::path::Path, with_mtp: bool, candidate: u32) {
         let hc_rows = MULT * H;
         let hc_mix = (2 + MULT) * MULT;
         let mut b = GgufBuilder::new()
@@ -1156,7 +2563,7 @@ mod tests {
             .metadata("deepseek4.attention.index_source_layer_ids", u32s(&[1]))
             .metadata(
                 "deepseek4.attention.candidate_source_layer_id",
-                MetadataValue::Uint32(0),
+                MetadataValue::Uint32(candidate),
             )
             .metadata(
                 "deepseek4.attention.candidate_topk_blocks",
@@ -1306,9 +2713,16 @@ mod tests {
     }
 
     fn load_fixture(with_mtp: bool) -> (tempfile::TempDir, ModelLoader) {
+        load_fixture_with_candidate(with_mtp, 0)
+    }
+
+    fn load_fixture_with_candidate(
+        with_mtp: bool,
+        candidate: u32,
+    ) -> (tempfile::TempDir, ModelLoader) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("v41tiny.gguf");
-        write_v41_fixture(&path, with_mtp);
+        write_v41_fixture(&path, with_mtp, candidate);
         let loader = ModelLoader::load(&path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
         (dir, loader)
@@ -1348,16 +2762,372 @@ mod tests {
         assert_eq!(cache.max_seq_len, CTX);
     }
 
+    // Task 5 (TDD RED): V4.1 hyper-connection mixes match the reference
+    // `Block.hc_mixes` + `hc_split_sinkhorn` kernel formula hand-computed in
+    // f64 (values produced independently in Python, pasted as literals):
+    // mult=2, hidden=2, streams [1,2,3,4], hc_fn columns
+    // [e0,e1,e2,e3,e0+e1,e2+e3,e0+e2,e1+e3], scale [0.5,2,1],
+    // base [0.1,-0.1,0.2,-0.2,0,0,0,0], norm_eps 1e-6, iters 1, eps 1e-6.
     #[test]
-    fn forward_errors_naming_task5() {
+    fn hc_matches_reference_formula() {
+        // GGUF [flat=4, mix=8] column-major: column j is data[j*4..(j+1)*4].
+        let cols: [[f32; 4]; 8] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ];
+        let flat: Vec<f32> = cols.iter().flat_map(|c| c.iter().copied()).collect();
+        let hc_fn = Tensor::from_f32(&flat, vec![4, 8]).unwrap();
+        let hc_base =
+            Tensor::from_f32(&[0.1, -0.1, 0.2, -0.2, 0.0, 0.0, 0.0, 0.0], vec![8]).unwrap();
+        let hc_scale = Tensor::from_f32(&[0.5, 2.0, 1.0], vec![3]).unwrap();
+        let streams = [1.0f32, 2.0, 3.0, 4.0];
+
+        let coeffs = v41_hc_mixes(&streams, &hc_fn, &hc_base, &hc_scale, 2, 2, 1e-6, 1, 1e-6)
+            .expect("hc mixes must compute");
+        assert_eq!(coeffs.pre.len(), 2);
+        assert_eq!(coeffs.post.len(), 2);
+        assert_eq!(coeffs.comb.len(), 4);
+        for (i, (got, want)) in coeffs.pre.iter().zip([0.5701782f32, 0.5659025]).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "pre[{i}]: got {got}, want {want}"
+            );
+        }
+        for (i, (got, want)) in coeffs.post.iter().zip([1.83226f32, 1.8765306]).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "post[{i}]: got {got}, want {want}"
+            );
+        }
+        for (i, (got, want)) in coeffs
+            .comb
+            .iter()
+            .zip([0.3668436f32, 0.5459981, 0.6331544, 0.4540012])
+            .enumerate()
+        {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "comb[{i}]: got {got}, want {want}"
+            );
+        }
+
+        // `hc_pre` collapses with the weights; `hc_post` mixes the residual
+        // through `comb` and adds the scaled sublayer output (row-major
+        // [i,k]).
+        let collapsed = v41_hc_pre(&streams, &coeffs.pre, 2, 2).unwrap();
+        let want_collapsed = [
+            coeffs.pre[0] * 1.0 + coeffs.pre[1] * 3.0,
+            coeffs.pre[0] * 2.0 + coeffs.pre[1] * 4.0,
+        ];
+        for (i, (got, want)) in collapsed.iter().zip(want_collapsed).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "collapsed[{i}]: got {got}, want {want}"
+            );
+        }
+        let posted =
+            v41_hc_post(&streams, &[10.0, 20.0], &coeffs.post, &coeffs.comb, 2, 2).unwrap();
+        let c = &coeffs.comb;
+        let want_posted = [
+            coeffs.post[0] * 10.0 + c[0] * 1.0 + c[1] * 3.0,
+            coeffs.post[0] * 20.0 + c[0] * 2.0 + c[1] * 4.0,
+            coeffs.post[1] * 10.0 + c[2] * 1.0 + c[3] * 3.0,
+            coeffs.post[1] * 20.0 + c[2] * 2.0 + c[3] * 4.0,
+        ];
+        for (i, (got, want)) in posted.iter().zip(want_posted).enumerate() {
+            // 1e-5: `want` compounds the f32-rounded coefficients.
+            assert!(
+                (got - want).abs() < 1e-5,
+                "posted[{i}]: got {got}, want {want}"
+            );
+        }
+    }
+
+    // Task 5 (TDD RED): the V4.1 HC formula is NOT V4's mHC path. Pin the
+    // two differences on identical inputs: `pre` carries `+eps` (mHC has
+    // none) and `comb` starts from a row-softmax (mHC starts from a bare
+    // exp and alternates columns-first).
+    #[test]
+    fn v41_hc_differs_from_v4_sinkhorn_path() {
+        use crate::model::config::MhcConfig;
+        use crate::model::mhc::MhcBlock;
+
+        let flat: Vec<f32> = [
+            [1.0f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ]
+        .iter()
+        .flat_map(|c| c.iter().copied())
+        .collect();
+        // Same bytes, PyTorch `[mix, flat]` row-major view (what V4's
+        // `restamp_f32` produces from the GGUF column-major layout).
+        let gguf = Tensor::from_f32(&flat, vec![4, 8]).unwrap();
+        let proj = gguf.reshape(vec![8, 4]).unwrap();
+        let base = Tensor::from_f32(&[0.1, -0.1, 0.2, -0.2, 0.0, 0.0, 0.0, 0.0], vec![8]).unwrap();
+        let scale = Tensor::from_f32(&[0.5, 2.0, 1.0], vec![3]).unwrap();
+        let streams = [1.0f32, 2.0, 3.0, 4.0];
+
+        let v41 = v41_hc_mixes(&streams, &gguf, &base, &scale, 2, 2, 1e-6, 1, 1e-6).unwrap();
+        // NOTE: `v41_hc_mixes` reads the GGUF `[flat, mix]` layout, so it
+        // takes the original view while `MhcBlock` takes the restamped one.
+        let mhc = MhcBlock::new(
+            proj,
+            &base,
+            &scale,
+            MhcConfig {
+                mult: 2,
+                sinkhorn_iters: 1,
+                eps: 1e-6,
+            },
+            2,
+        )
+        .unwrap()
+        .coefficients(&streams)
+        .unwrap();
+
+        // `pre` differs by exactly the V4.1 `+eps` (the rsqrt-eps
+        // contributes < 1e-7 through the sigmoid here).
+        for (i, (&v, &m)) in v41.pre.iter().zip(mhc.pre.iter()).enumerate() {
+            assert!(
+                ((v - m) - 1e-6).abs() < 1e-7,
+                "pre[{i}] must differ by exactly +eps: v41 {v} vs mhc {m}"
+            );
+        }
+        // `comb` differs structurally (row-softmax-first vs exp +
+        // columns-first).
+        let frob: f32 = v41
+            .comb
+            .iter()
+            .zip(mhc.res.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            frob > 1e-3,
+            "comb paths must differ structurally, got distance {frob}: \
+             v41 {:?} vs mhc {:?}",
+            v41.comb,
+            mhc.res
+        );
+    }
+
+    // Task 5 (TDD RED): the single-expert split used by the per-forward
+    // union path must be byte-identical to the batch split from Task 4.
+    #[test]
+    fn single_expert_split_matches_batch_split() {
         let (_dir, loader) = load_fixture(false);
         let model = build_deepseek_v41_model(&loader).unwrap();
-        let backend = Arc::new(CpuBackend::new());
+        let layer = &model.layers[0];
+        let n_exp = layer.exp_probs_b.numel();
+        let hidden = H;
+        let inter = E;
+        for e in 0..n_exp {
+            let one = v41_split_one_expert(
+                &layer.ffn_gate_exps,
+                &layer.ffn_up_exps,
+                &layer.ffn_down_exps,
+                e,
+                n_exp,
+                hidden,
+                inter,
+                "blk.0",
+            )
+            .unwrap();
+            let batch = v41_split_experts(
+                &layer.ffn_gate_exps,
+                &layer.ffn_up_exps,
+                &layer.ffn_down_exps,
+                n_exp,
+                "blk.0",
+            )
+            .unwrap();
+            for (name, a, b) in [
+                ("gate", &one.gate_proj, &batch[e].gate_proj),
+                ("up", &one.up_proj, &batch[e].up_proj),
+                ("down", &one.down_proj, &batch[e].down_proj),
+            ] {
+                assert_eq!(a.shape(), b.shape(), "expert {e} {name} shape");
+                assert_eq!(a.dtype(), b.dtype(), "expert {e} {name} dtype");
+                assert_eq!(
+                    a.data(),
+                    b.data(),
+                    "expert {e} {name} bytes must match the batch split"
+                );
+            }
+            assert_eq!(one.swiglu_limit, V41_SWIGLU_LIMIT);
+        }
+        // Out-of-range expert ids refuse loudly, never wrap into a sibling.
+        assert!(
+            v41_split_one_expert(
+                &layer.ffn_gate_exps,
+                &layer.ffn_up_exps,
+                &layer.ffn_down_exps,
+                n_exp,
+                n_exp,
+                hidden,
+                inter,
+                "blk.0",
+            )
+            .is_err()
+        );
+    }
+
+    // Task 5 (TDD RED): the per-forward union MoE path (hoisted router
+    // dequant + single-split selected experts through
+    // `LocalExpertExecutor`) must be bit-identical to the Task 4
+    // `moe_forward` (split-all + same executor).
+    #[test]
+    fn prepared_moe_matches_layer_moe_forward() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::moe::ExpertExecutor;
+
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        let backend = CpuBackend::new();
+        let layer = &model.layers[0];
+        let x = vec![0.3f32; H];
+        let top_k = 2;
+
+        let reference = layer.moe_forward(0, &x, top_k, &backend).unwrap();
+
+        // The driver's composition, step by step: dequant once, route,
+        // single-split the union, execute through the stock executor.
+        let router = crate::model::deepseek::tensor_to_f32(layer.ffn_gate_inp.clone()).unwrap();
+        let bias = crate::model::deepseek::tensor_to_f32(layer.exp_probs_b.clone()).unwrap();
+        let (idx, weights) =
+            v41_route(&x, router.as_f32().unwrap(), bias.as_f32().unwrap(), top_k).unwrap();
+        let mut union_ids = Vec::new();
+        let mut union_experts = Vec::new();
+        for &id in &idx {
+            if !union_ids.contains(&id) {
+                union_experts.push(
+                    v41_split_one_expert(
+                        &layer.ffn_gate_exps,
+                        &layer.ffn_up_exps,
+                        &layer.ffn_down_exps,
+                        id,
+                        layer.exp_probs_b.numel(),
+                        H,
+                        E,
+                        "blk.0",
+                    )
+                    .unwrap(),
+                );
+                union_ids.push(id);
+            }
+        }
+        let remapped: Vec<usize> = idx
+            .iter()
+            .map(|id| union_ids.iter().position(|u| u == id).unwrap())
+            .collect();
+        let shared = MoeExpert {
+            gate_proj: layer.ffn_gate_shexp.clone(),
+            up_proj: layer.ffn_up_shexp.clone(),
+            down_proj: layer.ffn_down_shexp.clone(),
+            use_gelu: false,
+            swiglu_limit: V41_SWIGLU_LIMIT,
+        };
+        let got = LocalExpertExecutor {
+            experts: &union_experts,
+            shared: &shared,
+            backend: &backend,
+        }
+        .run_experts(&x, &remapped, &weights)
+        .unwrap();
+        assert_eq!(got.len(), reference.len());
+        for (i, (g, r)) in got.iter().zip(reference.iter()).enumerate() {
+            assert!(
+                (g - r).abs() <= 0.0,
+                "position {i}: prepared {g} != layer MoE {r} (must be bit-identical)"
+            );
+        }
+    }
+
+    // Task 5 (TDD RED): 2-token prefill then 1 decode step through the
+    // sequential driver advances every cache (windows, compressor slots,
+    // shared runtime, seq_len) and yields finite vocab logits.
+    #[test]
+    fn block_threads_caches_sequentially() {
+        use std::sync::Arc;
+
+        use crate::backend::cpu::CpuBackend;
+
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let mut cache = model.create_cache().unwrap();
+        assert_eq!(cache.seq_len, 0);
+
+        // Prefill 2 tokens: every window holds 2, seq advances by 2.
+        let logits = model
+            .forward_with_cache(&[1, 2], &mut cache, backend.as_ref())
+            .unwrap();
+        assert_eq!(logits.shape(), &[V]);
+        assert!(
+            logits.as_f32().unwrap().iter().all(|v| v.is_finite()),
+            "prefill logits must be finite"
+        );
+        assert_eq!(cache.seq_len, 2);
+        assert_eq!(cache.layers[0].window.len, 2);
+        assert_eq!(cache.layers[1].window.len, 2);
+        // Layer 1 (ratio 2) pooled exactly one group (positions 0,1).
+        assert_eq!(cache.layers[1].compressed.len(), 1);
+        assert_eq!(cache.layers[1].index_keys.len(), 1);
+        assert_eq!(cache.shared.compress_kv.len(), 1);
+
+        // Decode 1 more token: windows grow to 3, no new pooled group
+        // (position 2 fills the next group without completing it).
+        let logits = model
+            .forward_with_cache(&[3], &mut cache, backend.as_ref())
+            .unwrap();
+        assert_eq!(logits.shape(), &[V]);
+        assert!(
+            logits.as_f32().unwrap().iter().all(|v| v.is_finite()),
+            "decode logits must be finite"
+        );
+        assert_eq!(cache.seq_len, 3);
+        assert_eq!(cache.layers[0].window.len, 3);
+        assert_eq!(cache.layers[1].window.len, 3);
+        assert_eq!(cache.layers[1].compressed.len(), 1);
+        // Logits are genuinely computed, not a zero fill.
+        assert!(
+            logits.as_f32().unwrap().iter().any(|&v| v != 0.0),
+            "logits must be non-zero"
+        );
+    }
+
+    // Task 5 (TDD RED): `Model::forward` threads the cache through
+    // `InferenceContext` (position tracks seq_len) and `hidden_states`
+    // returns the post-norm single stream.
+    #[test]
+    fn model_forward_uses_context_cache() {
+        use std::sync::Arc;
+
+        use crate::backend::cpu::CpuBackend;
+
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
         let mut ctx = model.create_context(backend);
-        let err = model.forward(&[1, 2, 3], &mut ctx).unwrap_err();
-        assert!(err.to_string().contains("Task 5"), "got: {err}");
-        let err = model.hidden_states(&[1], &mut ctx).unwrap_err();
-        assert!(err.to_string().contains("Task 5"), "got: {err}");
+        let logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
+        assert_eq!(logits.shape(), &[V]);
+        assert_eq!(ctx.position, 3);
+        let hidden = model.hidden_states(&[4], &mut ctx).unwrap();
+        assert_eq!(hidden.shape(), &[H]);
+        assert_eq!(ctx.position, 4);
+        assert!(hidden.as_f32().unwrap().iter().all(|v| v.is_finite()));
     }
 
     #[test]
