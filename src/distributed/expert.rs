@@ -23,6 +23,7 @@ use super::{
     ClusterConfig, DistributedError, DistributedResult, EXPERT_PROTOCOL_VERSION, MAX_MESSAGE_BYTES,
     multi_thread_runtime,
 };
+use crate::model::deepseek_v41::LocalExpertExecutor;
 use crate::model::moe::ExpertExecutor;
 use crate::model::{ModelError, ModelResult};
 use crate::tensor::Tensor;
@@ -209,30 +210,35 @@ impl RemoteExpert {
 /// Coordinator-side [`ExpertExecutor`]: runs the local range directly and
 /// fans the remote ranges out to [`RemoteExpert`] workers concurrently.
 ///
-/// Combining walks the SELECTION order: the local leg returns its weighted
-/// sum (plus the shared expert, per the trait contract) and each remote raw
-/// output is weighted in at its selection position, so the result matches an
-/// all-local run up to floating-point associativity.
+/// Combining gathers UNWEIGHTED per-position terms — local ones via
+/// [`LocalExpertExecutor::run_routed_raw`], remote ones via
+/// `DispatchExpertsResponse.outputs` (already per-expert in request order)
+/// — then accumulates from zero strictly in SELECTION order with the shared
+/// expert ([`LocalExpertExecutor::run_shared`], always on the coordinator by
+/// star design) added last. This is exactly the local path's association
+/// order (routed in selection order, then shared), hence bit-identical to
+/// an all-local run — not merely equal up to floating-point associativity.
 ///
 /// `layer_idx` rides construction because the frozen trait signature has no
 /// layer parameter while `DispatchExpertsRequest` needs one: one executor
-/// per layer, like [`crate::model::deepseek_v41::LocalExpertExecutor`]'s
-/// per-layer borrows.
-pub struct ShardedExpertExecutor {
-    local: Box<dyn ExpertExecutor + Send + Sync>,
+/// per layer, like [`LocalExpertExecutor`]'s per-layer borrows.
+pub struct ShardedExpertExecutor<'a> {
+    local: LocalExpertExecutor<'a>,
     local_range: Range<usize>,
     remotes: Vec<RemoteExpert>,
     layer_idx: u32,
     timeout: Duration,
 }
 
-impl ShardedExpertExecutor {
-    /// Build the sharded executor. `local` must cover `local_range` (it is
-    /// still always called, even with no local experts selected, because it
-    /// contributes the always-on shared expert). Owner ranges must be
-    /// pairwise disjoint; violations fail here, loudly, before any forward.
+impl<'a> ShardedExpertExecutor<'a> {
+    /// Build the sharded executor. `local` must be globally indexed by the
+    /// selection ids (like every [`LocalExpertExecutor`]: `experts[id]`
+    /// serves global expert `id`) and cover `local_range`; it always runs,
+    /// even with no local experts selected, because it contributes the
+    /// always-on shared expert. Owner ranges must be pairwise disjoint;
+    /// violations fail here, loudly, before any forward.
     pub fn new(
-        local: Box<dyn ExpertExecutor + Send + Sync>,
+        local: LocalExpertExecutor<'a>,
         local_range: Range<usize>,
         remotes: Vec<RemoteExpert>,
         layer_idx: u32,
@@ -242,6 +248,15 @@ impl ShardedExpertExecutor {
             return Err(ModelError::ConfigError(format!(
                 "layer {layer_idx}: local expert range {}..{} is empty",
                 local_range.start, local_range.end
+            )));
+        }
+        if local_range.end > local.experts.len() {
+            return Err(ModelError::ConfigError(format!(
+                "layer {layer_idx}: local expert range {}..{} is not covered by {} local experts \
+                 (LocalExpertExecutor is globally indexed: experts[id] must serve expert id)",
+                local_range.start,
+                local_range.end,
+                local.experts.len()
             )));
         }
         let mut owned: Vec<(String, u64, u64)> = Vec::with_capacity(remotes.len() + 1);
@@ -314,11 +329,12 @@ impl ShardedExpertExecutor {
             }
         }
 
-        // Local leg first (synchronous CPU work, includes the shared expert
-        // even when no local routed expert was selected).
-        let local_idx: Vec<usize> = local_pos.iter().map(|&p| idx[p]).collect();
-        let local_weights: Vec<f32> = local_pos.iter().map(|&p| weights[p]).collect();
-        let mut out = self.local.run_experts(x, &local_idx, &local_weights)?;
+        // Local raws first (synchronous CPU work, unweighted, in the local
+        // request order). The shared expert is NOT included here: it runs
+        // separately below so the final association order matches the local
+        // path exactly.
+        let local_ids: Vec<usize> = local_pos.iter().map(|&p| idx[p]).collect();
+        let local_raw = self.local.run_routed_raw(x, &local_ids)?;
 
         // Remote legs concurrently -- `join_all` preserves owner order, and
         // every leg is bounded by `timeout`, so one wedged worker cannot
@@ -344,26 +360,42 @@ impl ShardedExpertExecutor {
                 Ok::<_, ModelError>((positions, raw))
             });
         let results: Vec<ModelResult<_>> = futures::future::join_all(legs).await;
-        let mut by_pos: std::collections::HashMap<usize, Vec<f32>> =
-            std::collections::HashMap::new();
+        // Gather every unweighted term by SELECTION POSITION: local raws
+        // and remote raws alike. Ranges are disjoint by construction, so
+        // each position lands exactly once.
+        let mut raw_by_pos: Vec<Option<Vec<f32>>> = (0..idx.len()).map(|_| None).collect();
+        for (&p, raw) in local_pos.iter().zip(local_raw) {
+            raw_by_pos[p] = Some(raw);
+        }
         for r in results {
             let (positions, raw) = r?;
             for (k, &p) in positions.iter().enumerate() {
-                by_pos.insert(p, raw[k].clone());
+                raw_by_pos[p] = Some(raw[k].clone());
             }
         }
+        // Accumulate from zero strictly in selection order, then the shared
+        // add last — exactly `LocalExpertExecutor::run_experts`' order.
+        let mut out = vec![0.0f32; x.len()];
         for (pos, &w) in weights.iter().enumerate() {
-            if let Some(v) = by_pos.get(&pos) {
-                for (o, e) in out.iter_mut().zip(v.iter()) {
-                    *o += w * e;
-                }
+            let raw = raw_by_pos[pos].as_ref().ok_or_else(|| {
+                ModelError::Distributed(format!(
+                    "layer {}: internal error: no expert term for selection position {pos}",
+                    self.layer_idx
+                ))
+            })?;
+            for (o, e) in out.iter_mut().zip(raw.iter()) {
+                *o += w * e;
             }
+        }
+        let shared = self.local.run_shared(x)?;
+        for (o, e) in out.iter_mut().zip(shared.iter()) {
+            *o += e;
         }
         Ok(out)
     }
 }
 
-impl std::fmt::Debug for ShardedExpertExecutor {
+impl std::fmt::Debug for ShardedExpertExecutor<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShardedExpertExecutor")
             .field("local_range", &self.local_range)
@@ -374,7 +406,7 @@ impl std::fmt::Debug for ShardedExpertExecutor {
     }
 }
 
-impl ExpertExecutor for ShardedExpertExecutor {
+impl ExpertExecutor for ShardedExpertExecutor<'_> {
     fn run_experts(&self, x: &[f32], idx: &[usize], weights: &[f32]) -> ModelResult<Vec<f32>> {
         // Sync -> async bridge, exactly like `DistributedModel`: the frozen
         // trait is sync, the transport is not.
@@ -396,8 +428,8 @@ pub fn expert_dispatch_timeout(config: &ClusterConfig) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::net::SocketAddr;
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -413,28 +445,92 @@ mod tests {
     use super::super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
     use super::super::{ClusterConfig, EXPERT_PROTOCOL_VERSION};
     use super::{RemoteExpert, ShardedExpertExecutor, expert_dispatch_timeout};
-    use crate::model::ModelResult;
-    use crate::model::moe::ExpertExecutor;
+    use crate::backend::cpu::CpuBackend;
+    use crate::model::deepseek_v41::{LocalExpertExecutor, V41_SWIGLU_LIMIT};
+    use crate::model::moe::{ExpertExecutor, MoeExpert};
     use crate::tensor::Tensor;
 
-    /// Fake expert function shared by every fake owner in these tests:
-    /// expert `id` scales the hidden state by `id + 1`. Distinct per expert
-    /// (so mis-grouping changes the result), and with the small-integer
-    /// inputs below every product and partial sum is exactly representable,
-    /// so sharded-vs-local equality can be asserted bit-for-bit.
-    fn fake_expert_output(id: u32, x: &[f32]) -> Vec<f32> {
-        x.iter().map(|v| v * (id as f32 + 1.0)).collect()
+    /// Test geometry: 6 routed experts + 1 shared, hidden = inter = 4.
+    const TEST_HIDDEN: usize = 4;
+    const TEST_INTER: usize = 4;
+    const TEST_N_EXPERTS: usize = 6;
+
+    /// Hostile palette: non-representable magnitudes so every SiLU product
+    /// and partial sum rounds — the old per-group combine differed from the
+    /// oracle by ulps on exactly these values.
+    const HOSTILE: [f32; 8] = [0.1, -0.3, 0.7, 1e-3, 3.7, -1.3, 0.9, -0.05];
+
+    /// One tiny F32 expert with deterministic hostile weights: flat
+    /// row-major fill of the palette rotated by `seed`, so every expert id
+    /// (and the shared expert, `seed = 99`) computes genuinely different
+    /// rounding-sensitive math. Mis-grouping or mis-ordering changes bytes.
+    fn make_expert(seed: usize) -> MoeExpert {
+        let fill = |len: usize, rot: usize| {
+            (0..len)
+                .map(|i| HOSTILE[(i + rot) % HOSTILE.len()])
+                .collect::<Vec<f32>>()
+        };
+        MoeExpert {
+            gate_proj: Tensor::from_f32(
+                &fill(TEST_HIDDEN * TEST_INTER, seed),
+                vec![TEST_HIDDEN, TEST_INTER],
+            )
+            .unwrap(),
+            up_proj: Tensor::from_f32(
+                &fill(TEST_HIDDEN * TEST_INTER, seed + 3),
+                vec![TEST_HIDDEN, TEST_INTER],
+            )
+            .unwrap(),
+            down_proj: Tensor::from_f32(
+                &fill(TEST_INTER * TEST_HIDDEN, seed + 5),
+                vec![TEST_INTER, TEST_HIDDEN],
+            )
+            .unwrap(),
+            use_gelu: false,
+            swiglu_limit: V41_SWIGLU_LIMIT,
+        }
     }
 
-    /// Scripted in-process `ExpertService`: behaves like a Task-3 worker over
-    /// the fake expert function, so these tests exercise the real gRPC
-    /// client path (handshake, dispatch, timeouts) over loopback.
+    /// Owned test world: globally-indexed routed experts + shared + backend.
+    /// The sharded local leg borrows the same experts the loopback workers
+    /// cloned from `make_expert`, so local raws and remote raws agree byte
+    /// for byte and only the COMBINE order can break equality.
+    struct TestWorld {
+        backend: CpuBackend,
+        experts: Vec<MoeExpert>,
+        shared: MoeExpert,
+    }
+
+    impl TestWorld {
+        fn build() -> Self {
+            Self {
+                backend: CpuBackend::new(),
+                experts: (0..TEST_N_EXPERTS).map(make_expert).collect(),
+                shared: make_expert(99),
+            }
+        }
+
+        fn local(&self) -> LocalExpertExecutor<'_> {
+            LocalExpertExecutor {
+                experts: &self.experts,
+                shared: &self.shared,
+                backend: &self.backend,
+            }
+        }
+    }
+
+    /// Scripted in-process `ExpertService`: runs the REAL `MoeExpert`
+    /// forward for each requested id (task-title's "loopback-tested"), so
+    /// these tests exercise the real gRPC client path (handshake, dispatch,
+    /// timeouts) over loopback with production-shaped expert math.
     struct FakeExpertService {
         version: u32,
         start: u32,
         end: u32,
         delay: Duration,
         fail_dispatch: Option<String>,
+        experts: Vec<MoeExpert>,
+        backend: CpuBackend,
         seen_ids: Arc<Mutex<Vec<u32>>>,
         dispatch_calls: Arc<AtomicUsize>,
     }
@@ -466,6 +562,8 @@ mod tests {
                 seen.extend_from_slice(&req.expert_ids);
             }
             self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+            let x_t =
+                Tensor::from_f32(&x, vec![x.len()]).map_err(|e| Status::internal(e.to_string()))?;
             let mut outputs = Vec::with_capacity(req.expert_ids.len());
             for id in &req.expert_ids {
                 if *id < self.start || *id >= self.end {
@@ -474,9 +572,11 @@ mod tests {
                         self.start, self.end
                     )));
                 }
-                let t = Tensor::from_f32(&fake_expert_output(*id, &x), vec![x.len()])
+                let expert = &self.experts[(*id - self.start) as usize];
+                let y = expert
+                    .forward(&x_t, &self.backend)
                     .map_err(|e| Status::internal(e.to_string()))?;
-                outputs.push(tensor_to_proto(&t));
+                outputs.push(tensor_to_proto(&y));
             }
             Ok(Response::new(DispatchExpertsResponse { outputs }))
         }
@@ -518,6 +618,8 @@ mod tests {
             end,
             delay,
             fail_dispatch,
+            experts: (start..end).map(|id| make_expert(id as usize)).collect(),
+            backend: CpuBackend::new(),
             seen_ids: Arc::clone(&seen_ids),
             dispatch_calls: Arc::clone(&dispatch_calls),
         };
@@ -559,50 +661,25 @@ mod tests {
         }
     }
 
-    /// Fake local owner over `start..end`, mirroring `LocalExpertExecutor`'s
-    /// contract: routed weighted sum in selection order PLUS the always-on
-    /// shared expert (here the identity add).
-    struct FakeLocal {
-        start: usize,
-        end: usize,
+    /// Local owner over `start..end` of the world's globally-indexed
+    /// experts — the same [`LocalExpertExecutor`] production wires in, so
+    /// the oracle below is the real Plan-2 path, not a reimplementation.
+    fn local_range() -> Range<usize> {
+        0..2
     }
 
-    impl ExpertExecutor for FakeLocal {
-        fn run_experts(&self, x: &[f32], idx: &[usize], weights: &[f32]) -> ModelResult<Vec<f32>> {
-            let mut out = vec![0.0f32; x.len()];
-            for (&id, &w) in idx.iter().zip(weights.iter()) {
-                assert!(
-                    (self.start..self.end).contains(&id),
-                    "fake local owns {}..{}, got expert {id}",
-                    self.start,
-                    self.end
-                );
-                for (o, v) in out.iter_mut().zip(fake_expert_output(id as u32, x)) {
-                    *o += w * v;
-                }
-            }
-            for (o, v) in out.iter_mut().zip(x.iter()) {
-                *o += v;
-            }
-            Ok(out)
-        }
+    /// All-local oracle: the stock fused executor over every expert, i.e.
+    /// what the sharded run must reproduce bit-for-bit.
+    fn oracle(world: &TestWorld) -> LocalExpertExecutor<'_> {
+        world.local()
     }
 
-    /// All-local oracle: the same math with a single owner, i.e. what the
-    /// sharded run must reproduce exactly.
-    struct FakeAllLocal;
-
-    impl ExpertExecutor for FakeAllLocal {
-        fn run_experts(&self, x: &[f32], idx: &[usize], weights: &[f32]) -> ModelResult<Vec<f32>> {
-            FakeLocal { start: 0, end: 6 }.run_experts(x, idx, weights)
-        }
-    }
-
-    async fn two_worker_executor(
+    async fn two_worker_executor<'w>(
+        world: &'w TestWorld,
         port_a: u16,
         port_b: u16,
         timeout: Duration,
-    ) -> (ShardedExpertExecutor, FakeWorker, FakeWorker) {
+    ) -> (ShardedExpertExecutor<'w>, FakeWorker, FakeWorker) {
         let worker_a =
             spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, port_a, Duration::ZERO, None).await;
         let worker_b =
@@ -612,8 +689,8 @@ mod tests {
         let remote_b =
             connect_retry("worker-b", &worker_b.addr, Duration::from_secs(5), timeout).await;
         let exec = ShardedExpertExecutor::new(
-            Box::new(FakeLocal { start: 0, end: 2 }),
-            0..2,
+            world.local(),
+            local_range(),
             vec![remote_a, remote_b],
             7,
             timeout,
@@ -624,16 +701,17 @@ mod tests {
 
     #[tokio::test]
     async fn groups_by_owner_and_combines_in_selection_order() {
+        let world = TestWorld::build();
         let (exec, worker_a, worker_b) =
-            two_worker_executor(50121, 50122, Duration::from_secs(10)).await;
-        let x = vec![1.0f32, 2.0, 4.0, 8.0];
+            two_worker_executor(&world, 50121, 50122, Duration::from_secs(10)).await;
+        let x = vec![0.1f32, 0.3, 1e-3, 3.7];
         // Interleaved owners on purpose: local, remote-A, remote-B in
         // non-sorted order, so any grouping or ordering bug changes bytes.
         let idx = vec![5usize, 0, 3, 1, 4, 2];
-        let weights = vec![1.0f32, 0.5, 1.0, 0.5, 1.0, 0.25];
+        let weights = vec![0.3f32, 0.1, 1e-3, 0.2, 0.3, 0.1];
 
         let got = exec.run_experts_async(&x, &idx, &weights).await.unwrap();
-        let want = FakeAllLocal.run_experts(&x, &idx, &weights).unwrap();
+        let want = oracle(&world).run_experts(&x, &idx, &weights).unwrap();
         assert_eq!(
             got, want,
             "sharded output must equal the all-local run exactly"
@@ -644,8 +722,30 @@ mod tests {
         assert_eq!(*worker_b.seen_ids.lock().unwrap(), vec![5u32, 4]);
     }
 
+    /// Keystone invariant (review fix round): a mixed local + remote
+    /// selection over hostile non-representable floats is BIT-IDENTICAL to
+    /// the all-local run. The old per-group combine failed this with 1-ulp
+    /// diffs; the selection-order combine must pass with `assert_eq!`, not
+    /// tolerance.
+    #[tokio::test]
+    async fn mixed_selection_hostile_floats_is_bit_identical() {
+        let world = TestWorld::build();
+        let (exec, _, _) = two_worker_executor(&world, 50141, 50142, Duration::from_secs(10)).await;
+        // idx [5,0,3]: remote-B, local, remote-A — every leg contributes.
+        let x = vec![0.1f32, 0.3, 1e-3, 3.7];
+        let idx = vec![5usize, 0, 3];
+        let weights = vec![0.3f32, 0.1, 0.2];
+        let got = exec.run_experts_async(&x, &idx, &weights).await.unwrap();
+        let want = oracle(&world).run_experts(&x, &idx, &weights).unwrap();
+        assert_eq!(
+            got, want,
+            "mixed local/remote selection must be bit-identical to all-local"
+        );
+    }
+
     #[tokio::test]
     async fn owner_error_aborts_loud() {
+        let world = TestWorld::build();
         let worker_b = spawn_fake(
             EXPERT_PROTOCOL_VERSION,
             4,
@@ -671,15 +771,15 @@ mod tests {
         )
         .await;
         let exec = ShardedExpertExecutor::new(
-            Box::new(FakeLocal { start: 0, end: 2 }),
-            0..2,
+            world.local(),
+            local_range(),
             vec![remote_a, remote_b],
             7,
             Duration::from_secs(10),
         )
         .unwrap();
 
-        let x = vec![1.0f32, 2.0];
+        let x = vec![0.1f32, 0.3, 1e-3, 3.7];
         let err = exec
             .run_experts_async(&x, &[0usize, 4], &[1.0, 1.0])
             .await
@@ -748,6 +848,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_timeout_aborts_loud() {
+        let world = TestWorld::build();
         let worker = spawn_fake(
             EXPERT_PROTOCOL_VERSION,
             2,
@@ -765,14 +866,14 @@ mod tests {
         )
         .await;
         let exec = ShardedExpertExecutor::new(
-            Box::new(FakeLocal { start: 0, end: 2 }),
-            0..2,
+            world.local(),
+            local_range(),
             vec![remote],
             7,
             Duration::from_millis(100),
         )
         .unwrap();
-        let x = vec![1.0f32, 2.0];
+        let x = vec![0.1f32, 0.3, 1e-3, 3.7];
         let err = exec
             .run_experts_async(&x, &[2usize], &[1.0])
             .await
@@ -787,14 +888,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn sync_bridge_runs_dispatch() {
-        let (exec, _, _) = two_worker_executor(50127, 50128, Duration::from_secs(10)).await;
-        let x = vec![1.0f32, 2.0, 4.0, 8.0];
+        let world = TestWorld::build();
+        let (exec, _, _) = two_worker_executor(&world, 50127, 50128, Duration::from_secs(10)).await;
+        let x = vec![0.1f32, 0.3, 1e-3, 3.7];
         let idx = vec![5usize, 0, 3, 1, 4, 2];
-        let weights = vec![1.0f32, 0.5, 1.0, 0.5, 1.0, 0.25];
+        let weights = vec![0.3f32, 0.1, 1e-3, 0.2, 0.3, 0.1];
         // The sync trait method bridges into async exactly like
         // `DistributedModel` does; it must agree with the all-local oracle.
         let got = exec.run_experts(&x, &idx, &weights).unwrap();
-        let want = FakeAllLocal.run_experts(&x, &idx, &weights).unwrap();
+        let want = oracle(&world).run_experts(&x, &idx, &weights).unwrap();
         assert_eq!(got, want);
     }
 
@@ -807,6 +909,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
+            let world = TestWorld::build();
             let worker_a =
                 spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 5, 50129, Duration::ZERO, None).await;
             let worker_b =
@@ -826,8 +929,8 @@ mod tests {
             )
             .await;
             let err = ShardedExpertExecutor::new(
-                Box::new(FakeLocal { start: 0, end: 2 }),
-                0..2,
+                world.local(),
+                local_range(),
                 vec![remote_a, remote_b],
                 7,
                 Duration::from_secs(10),
@@ -835,6 +938,22 @@ mod tests {
             .expect_err("overlapping owner ranges must be rejected");
             assert!(err.to_string().contains("overlap"), "{err}");
         });
+    }
+
+    #[test]
+    fn local_range_beyond_local_experts_rejected_at_construction() {
+        // The local executor is globally indexed, so a range it cannot
+        // serve must fail here — not mid-forward as a bare index error.
+        let world = TestWorld::build();
+        let err = ShardedExpertExecutor::new(
+            world.local(),
+            0..TEST_N_EXPERTS + 1,
+            Vec::new(),
+            7,
+            Duration::from_secs(10),
+        )
+        .expect_err("an uncovered local range must be rejected");
+        assert!(err.to_string().contains("not covered"), "{err}");
     }
 
     #[test]
@@ -863,6 +982,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
+            let world = TestWorld::build();
             // Local owns 0..2, remote owns 2..4: expert 5 belongs to nobody.
             let worker =
                 spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, 50131, Duration::ZERO, None).await;
@@ -874,46 +994,54 @@ mod tests {
             )
             .await;
             let exec = ShardedExpertExecutor::new(
-                Box::new(FakeLocal { start: 0, end: 2 }),
-                0..2,
+                world.local(),
+                local_range(),
                 vec![remote],
                 7,
                 Duration::from_secs(10),
             )
             .unwrap();
             let err = exec
-                .run_experts_async(&[1.0f32], &[5usize], &[1.0])
+                .run_experts_async(&[0.1f32, 0.3, 1e-3, 3.7], &[5usize], &[1.0])
                 .await
                 .expect_err("an expert owned by nobody must fail loudly");
             assert!(err.to_string().contains('5'), "{err}");
         });
     }
 
-    /// Sanity on the test oracle itself: the fake expert math is a pure
-    /// function of (id, x), so two all-local runs agree. If this fails, the
-    /// equality assertions above prove nothing.
+    /// Sanity on the test oracle itself: the real expert math is a pure
+    /// function of (weights, x), so two all-local runs agree bit-for-bit.
+    /// If this fails, the equality assertions above prove nothing.
     #[test]
     fn oracle_is_deterministic() {
-        let x = vec![1.0f32, 2.0, 4.0, 8.0];
+        let world = TestWorld::build();
+        let x = vec![0.1f32, 0.3, 1e-3, 3.7];
         let idx = vec![5usize, 0, 3, 1, 4, 2];
-        let weights = vec![1.0f32, 0.5, 1.0, 0.5, 1.0, 0.25];
-        let a = FakeAllLocal.run_experts(&x, &idx, &weights).unwrap();
-        let b = FakeAllLocal.run_experts(&x, &idx, &weights).unwrap();
+        let weights = vec![0.3f32, 0.1, 1e-3, 0.2, 0.3, 0.1];
+        let a = oracle(&world).run_experts(&x, &idx, &weights).unwrap();
+        let b = oracle(&world).run_experts(&x, &idx, &weights).unwrap();
         assert_eq!(a, b);
-        // Spot-check one lane by hand: out[0] = shared(1.0) + sum w*(id+1)*1.0
-        // = 1 + (1*6 + 0.5*1 + 1*4 + 0.5*2 + 1*5 + 0.25*3) = 1 + 17.25.
-        let mut by_id = HashMap::new();
-        for (id, w) in [
-            (5u32, 1.0f32),
-            (0, 0.5),
-            (3, 1.0),
-            (1, 0.5),
-            (4, 1.0),
-            (2, 0.25),
-        ] {
-            *by_id.entry(id).or_insert(0.0) += w * (id as f32 + 1.0);
+        // The oracle genuinely computes: finite, nonzero, lane-diverse.
+        assert!(a.iter().all(|v| v.is_finite()));
+        assert!(a.iter().any(|&v| v != 0.0));
+        assert!(a[0] != a[1], "hostile experts must disagree across lanes");
+        // The unfused pieces agree with the fused whole: raw terms weighted
+        // in selection order plus shared equals the fused run exactly.
+        let local = world.local();
+        let raws = local.run_routed_raw(&x, &idx).unwrap();
+        assert_eq!(raws.len(), idx.len());
+        let mut recombined = vec![0.0f32; x.len()];
+        for (raw, &w) in raws.iter().zip(weights.iter()) {
+            for (o, &e) in recombined.iter_mut().zip(raw.iter()) {
+                *o += w * e;
+            }
         }
-        let expect_lane0 = 1.0 + by_id.values().sum::<f32>();
-        assert_eq!(a[0], expect_lane0);
+        for (o, &e) in recombined
+            .iter_mut()
+            .zip(local.run_shared(&x).unwrap().iter())
+        {
+            *o += e;
+        }
+        assert_eq!(recombined, a);
     }
 }

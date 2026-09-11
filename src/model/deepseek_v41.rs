@@ -563,6 +563,47 @@ pub struct LocalExpertExecutor<'a> {
     pub backend: &'a dyn Backend,
 }
 
+impl LocalExpertExecutor<'_> {
+    /// Run one routed expert (unweighted) and return its output vector.
+    fn expert_output(&self, id: usize, x: &Tensor) -> ModelResult<Vec<f32>> {
+        let expert = self.experts.get(id).ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "run_experts: expert index {id} out of bounds ({} experts)",
+                self.experts.len()
+            ))
+        })?;
+        let y = expert
+            .forward(x, self.backend)
+            .map_err(ModelError::Backend)?;
+        Ok(y.as_f32()?.to_vec())
+    }
+
+    /// Per-position UNWEIGHTED routed-expert outputs in `idx` order (no
+    /// weights applied, no shared expert). The distributed coordinator
+    /// (Plan 3 `ShardedExpertExecutor`) gathers these local raws alongside
+    /// the remote raws and accumulates strictly in selection order with the
+    /// shared add last — exactly the association order below — so a mixed
+    /// local/remote selection is bit-identical to this all-local path.
+    pub(crate) fn run_routed_raw(&self, x: &[f32], idx: &[usize]) -> ModelResult<Vec<Vec<f32>>> {
+        let hidden = x.len();
+        let x_t = Tensor::from_f32(x, vec![hidden])?;
+        idx.iter().map(|&id| self.expert_output(id, &x_t)).collect()
+    }
+
+    /// Shared-expert output alone (no routing, no weights). Always runs on
+    /// the coordinator by star design, so the term is identical by
+    /// construction whether the selection is local, remote, or mixed.
+    pub(crate) fn run_shared(&self, x: &[f32]) -> ModelResult<Vec<f32>> {
+        let hidden = x.len();
+        let x_t = Tensor::from_f32(x, vec![hidden])?;
+        let s = self
+            .shared
+            .forward(&x_t, self.backend)
+            .map_err(ModelError::Backend)?;
+        Ok(s.as_f32()?.to_vec())
+    }
+}
+
 impl ExpertExecutor for LocalExpertExecutor<'_> {
     /// Routed weighted sum in selection order, then the shared add —
     /// mirroring the reference `MoE.forward` (`y[idx] += expert(...)`
@@ -576,29 +617,13 @@ impl ExpertExecutor for LocalExpertExecutor<'_> {
             )));
         }
         let hidden = x.len();
-        let x_t = Tensor::from_f32(x, vec![hidden])?;
         let mut out = vec![0.0f32; hidden];
-        for (&id, &w) in idx.iter().zip(weights.iter()) {
-            let expert = self.experts.get(id).ok_or_else(|| {
-                ModelError::ConfigError(format!(
-                    "run_experts: expert index {id} out of bounds ({} experts)",
-                    self.experts.len()
-                ))
-            })?;
-            let y = expert
-                .forward(&x_t, self.backend)
-                .map_err(ModelError::Backend)?;
-            let y = y.as_f32()?;
-            for (o, &e) in out.iter_mut().zip(y.iter()) {
+        for (raw, &w) in self.run_routed_raw(x, idx)?.iter().zip(weights.iter()) {
+            for (o, &e) in out.iter_mut().zip(raw.iter()) {
                 *o += w * e;
             }
         }
-        let s = self
-            .shared
-            .forward(&x_t, self.backend)
-            .map_err(ModelError::Backend)?;
-        let s = s.as_f32()?;
-        for (o, &e) in out.iter_mut().zip(s.iter()) {
+        for (o, &e) in out.iter_mut().zip(self.run_shared(x)?.iter()) {
             *o += e;
         }
         Ok(out)
