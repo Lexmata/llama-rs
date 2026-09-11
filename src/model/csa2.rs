@@ -128,7 +128,12 @@ pub fn csa2_rope_in_place(
 ///
 /// Shape violations are pinpointed `assert!`s, not `Result`s: the signature
 /// is the Task 3 contract (`-> Vec<f32>`), and a mismatched caller buffer is
-/// a programming bug, never a runtime condition.
+/// a programming bug, never a runtime condition. Shapes are validated by
+/// the callers and the builder before any token flows (`V41SeqPrep::prepare`
+/// checks the router/bias/sink geometry, layer construction checks the
+/// projections), so tripping one of these means the caller mis-sliced, not
+/// that the checkpoint is bad — do NOT widen the signature to `Result` to
+/// "handle" them.
 pub fn csa2_attend(q: &[f32], keys: &[&[f32]], sinks: &[f32], scale: f32) -> Vec<f32> {
     let n_heads = sinks.len();
     assert!(n_heads > 0, "csa2_attend: need at least one head");

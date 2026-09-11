@@ -329,9 +329,9 @@ fn sc_u32(arch: &str, suffix: &str, value: Option<usize>) -> ModelResult<Option<
 /// `{arch}.expert_feed_forward_length`, so the shared MoE read below yields
 /// 0 and `build_deepseek_v41_model` refuses the load before any token.
 /// Controller ruling (binding): V41 is always MoE with no dense FFN, so
-/// resolve `expert_intermediate_size` as GGUF `feed_forward_length` →
-/// GGUF `expert_feed_forward_length` → sidecar `moe_intermediate_size` →
-/// loud error, never a silent 0.
+/// resolve `expert_intermediate_size` as GGUF `expert_feed_forward_length`
+/// (nonzero wins) → GGUF `feed_forward_length` → sidecar
+/// `moe_intermediate_size` → loud error, never a silent 0.
 ///
 /// The GGUF `expert_feed_forward_length` value wins when nonzero (it was
 /// already read by the shared line); this fallback only fires on 0, so
@@ -511,7 +511,9 @@ fn parse_v41_schedule(
 /// Validate a sidecar-sourced V41 schedule with the same strictness as
 /// the GGUF path: absurdly overlong is rejected before use (M2), the
 /// first `num_layers` entries must be in `{0, 1, 2}`, mildly overlong
-/// warns (naming the sidecar file) and truncates.
+/// warns (naming the sidecar file) and truncates — and the dropped
+/// trailing entries must be all-zero padding, else `InvalidMetadata`
+/// naming the first bad index/value (same rule as the GGUF path).
 fn check_v41_sidecar_schedule(
     ratios_key: &str,
     sched: Vec<u32>,
@@ -545,12 +547,26 @@ fn check_v41_sidecar_schedule(
         }
     }
     if sched.len() > num_layers {
+        if let Some((j, &v)) = sched
+            .iter()
+            .enumerate()
+            .skip(num_layers)
+            .find(|(_, v)| **v != 0)
+        {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key.to_owned(),
+                message: format!(
+                    "compress_ratios[{j}] = {v} (trailing entry past num_layers {num_layers} must be 0)"
+                ),
+            });
+        }
         tracing::warn!(
-            "sidecar {} compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored",
+            "sidecar {} compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored: {:?}",
             sidecar
                 .map(|s| s.path.display().to_string())
                 .unwrap_or_default(),
-            sched.len()
+            sched.len(),
+            &sched[num_layers..]
         );
     }
     Ok(sched.into_iter().take(num_layers).collect())
@@ -872,10 +888,28 @@ pub(crate) fn parse_v41_attn_with_sidecar(
     if ratios.len() > num_layers {
         // Overlong schedules are accepted with a warning, mirroring V4:
         // the real checkpoint may carry spare trailing entries past its
-        // layer count.
+        // layer count. Those spares must be all-zero padding: a nonzero
+        // trailing entry is a file bug the truncation would silently
+        // amputate, so it refuses the load naming the first bad
+        // index/value.
+        let ratios_key = format!("{arch}.attention.compress_ratios");
+        if let Some((j, &v)) = ratios
+            .iter()
+            .enumerate()
+            .skip(num_layers)
+            .find(|(_, v)| **v != 0)
+        {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key,
+                message: format!(
+                    "compress_ratios[{j}] = {v} (trailing entry past num_layers {num_layers} must be 0)"
+                ),
+            });
+        }
         tracing::warn!(
-            "compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored",
-            ratios.len()
+            "compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored: {:?}",
+            ratios.len(),
+            &ratios[num_layers..]
         );
     }
     if let Some(sc) = sidecar {
@@ -1529,7 +1563,10 @@ impl ModelLoader {
         // V41 only: the staged file carries no tokenizer block at all, so
         // the shared chain above bottoms out at the 32000 default while the
         // sibling `config.json` carries the real vocab (129280). When none
-        // of the three GGUF vocab sources exist, prefer the sidecar value.
+        // of the three GGUF vocab sources exist AND the
+        // `token_embd.weight`-shape probe misses, prefer the sidecar value.
+        // The probe is a vocab source too: a file whose embedding shape
+        // already fixed the vocab must keep it even with a sidecar on disk.
         // GGUF-present keys always win; other families keep the shared
         // chain untouched.
         if matches!(architecture, Architecture::DeepSeekV41)
@@ -1539,6 +1576,10 @@ impl ModelLoader {
                 .contains_key(&format!("{arch}.vocab_size"))
             && !gguf.data.metadata.contains_key("tokenizer.ggml.vocab_size")
             && !gguf.data.metadata.contains_key("tokenizer.ggml.tokens")
+            && gguf
+                .data
+                .get_tensor("token_embd.weight")
+                .is_none_or(|t| t.dims.len() != 2)
             && let Some(v) = sidecar.and_then(|s| s.hf.vocab_size)
         {
             tracing::warn!(
@@ -5782,13 +5823,14 @@ mod tests {
     /// (so no sidecar is needed for the CSA2 keys), while the three GGUF
     /// vocab sources are all absent — no `{arch}.vocab_size`, no
     /// `tokenizer.ggml.*` keys — and the embedding tensor uses the bare
-    /// `token_embd` name the staged file carries, so the shared
-    /// `token_embd.weight` shape probe misses too. Caller-chosen GGUF
-    /// vocab (`None` omits the key).
+    /// `token_embd` name the staged file carries by default
+    /// (`embed_name`), so the shared `token_embd.weight` shape probe
+    /// misses too. Caller-chosen GGUF vocab (`None` omits the key).
     fn write_v41_vocab_gguf(
         dir: &tempfile::TempDir,
         file_name: &str,
         vocab: Option<u32>,
+        embed_name: &str,
     ) -> std::path::PathBuf {
         use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
         let u32s = |vals: &[u32]| {
@@ -5851,7 +5893,7 @@ mod tests {
             .metadata("deepseek4.attention.engram_layer_ids", u32s(&[1]))
             .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[4, 5]))
             .tensor(TensorToWrite::new(
-                "token_embd",
+                embed_name,
                 vec![64, 64],
                 GgmlType::F32,
                 vec![0u8; 64 * 64 * 4],
@@ -5888,7 +5930,7 @@ mod tests {
     #[test]
     fn v41_vocab_size_falls_back_to_sidecar() {
         let dir = tempfile::TempDir::new().unwrap();
-        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None);
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None, "token_embd");
         write_v41_vocab_sidecar(&dir, Some(129280));
         let loader = ModelLoader::load(&gguf_path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
@@ -5900,7 +5942,7 @@ mod tests {
     #[test]
     fn v41_vocab_size_defaults_without_sidecar() {
         let dir = tempfile::TempDir::new().unwrap();
-        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None);
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None, "token_embd");
         let loader = ModelLoader::load(&gguf_path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
         assert_eq!(loader.config().vocab_size, 32000);
@@ -5911,7 +5953,21 @@ mod tests {
     #[test]
     fn v41_vocab_size_gguf_beats_sidecar() {
         let dir = tempfile::TempDir::new().unwrap();
-        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", Some(64));
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", Some(64), "token_embd");
+        write_v41_vocab_sidecar(&dir, Some(129280));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().vocab_size, 64);
+    }
+
+    /// (d) The `token_embd.weight`-shape probe is a vocab source too: the
+    /// embedding tensor here carries the probe's name (`dims [64, 64]` →
+    /// vocab 64) with all three metadata keys absent and a sidecar on
+    /// disk → the GGUF-derived vocab wins over the sidecar (129280).
+    #[test]
+    fn v41_vocab_size_probe_beats_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None, "token_embd.weight");
         write_v41_vocab_sidecar(&dir, Some(129280));
         let loader = ModelLoader::load(&gguf_path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
@@ -6523,6 +6579,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cfg.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+    }
+
+    /// Dropped trailing entries must be all-zero padding: a nonzero spare
+    /// is a file bug the truncation would silently amputate, so the load
+    /// fails naming the first bad index/value.
+    #[test]
+    fn parse_v41_attn_rejects_nonzero_trailing_schedule_entry() {
+        let (_dir, g) =
+            write_tiny_deepseek4_gguf("deepseek41-badspare.gguf", 6, vec![0, 0, 2, 2, 1, 1, 0, 1]);
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, message }) => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}");
+                assert!(
+                    message.contains("[7]") && message.contains('1'),
+                    "message must name index 7 and value 1: {message}"
+                );
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
     }
 
     /// Candidate-pool geometry must be nonzero and bounded (M1): zero,

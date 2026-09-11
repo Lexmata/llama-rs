@@ -21,9 +21,12 @@ use std::path::{Path, PathBuf};
 ///
 /// Accepts `Uint16` (llama.cpp/Unsloth convention) or `Uint32` (V41 packer
 /// writes U32) iff it fits in `u16`. Returns `Ok(None)` when the key is
-/// absent or of any other type so non-split files still take the
-/// single-shard path; an out-of-range `Uint32` errors loudly instead of
-/// silently degrading to single-shard.
+/// absent so non-split files still take the single-shard path; a
+/// present-but-wrong-typed value errors loudly instead of silently
+/// degrading to single-shard (a String/Int/`split.tensors.count`-shaped
+/// `split.count` next to real shards would otherwise merge nothing and
+/// report success on a partial model). An out-of-range `Uint32` likewise
+/// errors instead of degrading.
 fn get_split_field(data: &GgufData, key: &str) -> Result<Option<u16>, GgufError> {
     match data.metadata.get(key) {
         None => Ok(None),
@@ -32,7 +35,29 @@ fn get_split_field(data: &GgufData, key: &str) -> Result<Option<u16>, GgufError>
         Some(MetadataValue::Uint32(v)) => Err(GgufError::InvalidData(format!(
             "{key} value {v} exceeds u16 range"
         ))),
-        _ => Ok(None),
+        Some(other) => Err(GgufError::InvalidData(format!(
+            "{key} has type {} (expected Uint16 or Uint32)",
+            metadata_value_type_name(other)
+        ))),
+    }
+}
+
+/// Variant name of a [`MetadataValue`] for diagnostics.
+fn metadata_value_type_name(value: &MetadataValue) -> &'static str {
+    match value {
+        MetadataValue::Uint8(_) => "Uint8",
+        MetadataValue::Int8(_) => "Int8",
+        MetadataValue::Uint16(_) => "Uint16",
+        MetadataValue::Int16(_) => "Int16",
+        MetadataValue::Uint32(_) => "Uint32",
+        MetadataValue::Int32(_) => "Int32",
+        MetadataValue::Float32(_) => "Float32",
+        MetadataValue::Bool(_) => "Bool",
+        MetadataValue::String(_) => "String",
+        MetadataValue::Array(_) => "Array",
+        MetadataValue::Uint64(_) => "Uint64",
+        MetadataValue::Int64(_) => "Int64",
+        MetadataValue::Float64(_) => "Float64",
     }
 }
 
@@ -685,6 +710,36 @@ mod tests {
         assert!(
             msg.contains("split.count"),
             "message should name split.count: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_open_split_count_wrong_type_errors() {
+        let dir = TempDir::new().unwrap();
+        let data = vec![1.0f32, 2.0, 3.0, 4.0];
+
+        // A present-but-wrong-typed split.count (String here; Int/Float
+        // take the same arm) must fail loudly, never silently degrade to
+        // single-shard on a partial model.
+        let mut b = GgufBuilder::new().version(3).architecture("llama");
+        b = b
+            .metadata("split.no", MetadataValue::Uint16(0))
+            .metadata("split.count", MetadataValue::String("2".to_string()))
+            .tensor(TensorToWrite::new(
+                "a.weight",
+                vec![4],
+                GgmlType::F32,
+                bytemuck::cast_slice(&data).to_vec(),
+            ));
+        b.write_to_file(dir.path().join("model.gguf")).unwrap();
+
+        let err = GgufFile::open(dir.path().join("model.gguf")).unwrap_err();
+        let GgufError::InvalidData(msg) = &err else {
+            panic!("expected InvalidData, got {err:?}");
+        };
+        assert!(
+            msg.contains("split.count") && msg.contains("String"),
+            "message should name the key and the wrong type: {msg}"
         );
     }
 

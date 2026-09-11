@@ -44,10 +44,6 @@ use crate::model::rope_yarn::{YarnParams, build_yarn_inv_freq};
 use crate::model::{Architecture, InferenceContext, Model, ModelConfig};
 use crate::tensor::{DType, Tensor};
 
-/// Warn-once gate for the engram stub: every build with a non-empty
-/// `engram_layer_ids` trips it, but the process logs the stub line once.
-static ENGRAM_STUB_WARNED: Once = Once::new();
-
 /// One V4.1 transformer block: raw weights now, math in Tasks 3-5.
 ///
 /// `#[non_exhaustive]` so Tasks 3-5 can add built attention/MoE/mixer
@@ -711,8 +707,10 @@ pub(crate) const V41_HC_SINKHORN_ITERS: usize = 20;
 pub(crate) const V41_HC_EPS: f32 = 1e-6;
 
 /// Warn-once gate for the engram forward stub (distinct from the build
-/// gate: the build warns that the tables are absent, this one warns that
-/// tokens are actually flowing through the identity path).
+/// warning, which fires on every build because a `Once` there would hide a
+/// second load with different engram ids: the build warns that the tables
+/// are absent, this one warns that tokens are actually flowing through the
+/// identity path — and this site runs per position, so it stays `Once`).
 static ENGRAM_FWD_WARNED: Once = Once::new();
 
 /// One token's V4.1 hyper-connection coefficients: the read weights, the
@@ -1133,10 +1131,12 @@ impl V41SeqPrep {
                 // Base/scale must be F32 vectors (the mix kernel reads
                 // them raw); a quantized base would dequant to the wrong
                 // length semantics, so refuse by dtype, not by value.
-                let b = b_t.as_f32().map_err(|_| ModelError::TensorShapeMismatch {
-                    name: format!("{p}.hc_{kind}_base"),
-                    expected: vec![mix],
-                    got: b_t.shape().to_vec(),
+                let b = b_t.as_f32().map_err(|_| {
+                    ModelError::ConfigError(format!(
+                        "{p}.hc_{kind}_base: expected F32, got {:?} \
+                         (base/scale must be F32 vectors — the mix kernel reads them raw)",
+                        b_t.dtype()
+                    ))
                 })?;
                 if b.len() != mix {
                     return Err(ModelError::TensorShapeMismatch {
@@ -1145,10 +1145,12 @@ impl V41SeqPrep {
                         got: b_t.shape().to_vec(),
                     });
                 }
-                let s = s_t.as_f32().map_err(|_| ModelError::TensorShapeMismatch {
-                    name: format!("{p}.hc_{kind}_scale"),
-                    expected: vec![3],
-                    got: s_t.shape().to_vec(),
+                let s = s_t.as_f32().map_err(|_| {
+                    ModelError::ConfigError(format!(
+                        "{p}.hc_{kind}_scale: expected F32, got {:?} \
+                         (base/scale must be F32 vectors — the mix kernel reads them raw)",
+                        s_t.dtype()
+                    ))
                 })?;
                 if s.len() != 3 {
                     return Err(ModelError::TensorShapeMismatch {
@@ -1277,6 +1279,11 @@ pub(crate) fn v41_split_one_expert(
 /// live in [`DeepSeekV41LayerCache`]; selections live in the shared
 /// runtime. Everything here is sequence-independent except the growing
 /// expert union.
+///
+/// PERF TRACKING (Plan 3): the per-forward expert union re-splits every
+/// selected expert on every `forward_with_cache` call, and prefill walks
+/// positions one token at a time — both are Plan-3 work (cross-call
+/// expert cache + batched prefill), not this struct's contract.
 struct V41LayerWork {
     compressor: Option<Csa2Compressor>,
     indexer: Option<Csa2Indexer>,
@@ -1495,6 +1502,12 @@ impl DeepSeekV41Model {
     /// post-`output_norm` hidden state. Extends `cache.seq_len` one slot
     /// per successful token (a mid-batch error leaves the cache
     /// consistent up to the last completed token).
+    ///
+    /// PERF TRACKING (Plan 3): prefill is O(positions) sequential
+    /// per-token forwards and each call re-splits the expert union (see
+    /// [`V41LayerWork`]) — the Plan-3 cross-call expert cache + batched
+    /// prefill work targets both; correctness here must not be traded for
+    /// it.
     fn final_hidden_with_cache(
         &self,
         tokens: &[u32],
@@ -2136,8 +2149,8 @@ fn solve_hc_mult(base_len: usize, tensor_name: &str) -> ModelResult<usize> {
 /// map against the parsed config (see the module docs for the exact
 /// shape formulas, pinned against the reference `Attention` / `Gate` /
 /// `Expert` / `Block` constructors and the real MixedQ2 inventory).
-/// Engram layers (from `engram_layer_ids`) set the stub flag with one
-/// process-wide [`tracing::warn!`]; DSpark/MTP tensors refuse the load.
+/// Engram layers (from `engram_layer_ids`) set the stub flag with a
+/// per-build [`tracing::warn!`]; DSpark/MTP tensors refuse the load.
 pub fn build_deepseek_v41_model(
     source: &dyn crate::model::ModelSource,
 ) -> ModelResult<DeepSeekV41Model> {
@@ -2273,13 +2286,20 @@ pub fn build_deepseek_v41_model(
 
     let engram_stubbed = !v41.engram_layer_ids.is_empty();
     if engram_stubbed {
-        ENGRAM_STUB_WARNED.call_once(|| {
-            tracing::warn!(
-                "V41 engram layers {:?} are STUBBED (identity) until Plan 4: \
-                 the GGUF carries no engram tables",
-                v41.engram_layer_ids
-            );
-        });
+        // Per build, not warn-once: a process-wide `Once` would swallow
+        // this for a second `Engine::load` with different engram ids, and
+        // a build runs once per load (never hot), so unconditional is
+        // cheap. The per-token forward path keeps its own `Once`
+        // ([`ENGRAM_FWD_WARNED`]) because that site runs per position.
+        // (No `tracing_test`-style capture harness exists in this repo —
+        // `Cargo.toml` has no such dev-dependency and no warn-count hook —
+        // so the two-builds-two-warnings contract is structural, not
+        // asserted by a test.)
+        tracing::warn!(
+            "V41 engram layers {:?} are STUBBED (identity) until Plan 4: \
+             the GGUF carries no engram tables",
+            v41.engram_layer_ids
+        );
     }
 
     Ok(DeepSeekV41Model {
@@ -2482,6 +2502,17 @@ fn build_v41_layer(
     // (which appends it) does not apply; the spec resolution below is the
     // same fetch-slice-register-wrap sequence with V41 names.
     let store_opt = source.expert_store();
+    // Streaming requested but no store attached must fail loudly: the
+    // silent fallback is a resident load that materializes the fused
+    // ~150 GB experts and OOMs the real checkpoint. (`set_streaming`
+    // always builds the store, so only a foreign `ModelSource` — or a
+    // store dropped mid-flight — can trip this.)
+    if source.streaming_config().enabled && store_opt.is_none() {
+        return Err(ModelError::ConfigError(format!(
+            "V41 layer {layer_idx}: streaming is enabled but no expert store is attached \
+             (refusing the resident fallback: the fused experts would materialize in RAM)"
+        )));
+    }
     let streaming = source.streaming_config().enabled && store_opt.is_some();
     let (ffn_gate_exps, ffn_up_exps, ffn_down_exps, expert_bank): (
         Option<Tensor>,
@@ -2710,19 +2741,20 @@ mod tests {
     /// index-source layer (`1`) so `uses_candidates` never reads an
     /// unpublished mask (layer 0 owns no indexer and can publish nothing).
     fn write_v41_fixture(path: &std::path::Path, with_mtp: bool, candidate: u32) {
-        write_v41_fixture_with_dtype(path, with_mtp, candidate, false);
+        write_v41_fixture_with_dtype(path, with_mtp, candidate, false, false);
     }
 
     /// Fixture variant with BF16-encoded weights, mirroring the staged
     /// dense checkpoint (projections + norm scales in BF16). The HC
-    /// base/scale vectors stay F32: `prepare` reads them via raw
-    /// `.as_f32()`, and the real file carries them as F32 (its load
-    /// succeeds; only the forward failed).
+    /// base/scale vectors stay F32 unless `quant_base` is set: `prepare`
+    /// reads them via raw `.as_f32()`, and the real file carries them as
+    /// F32 (its load succeeds; only the forward failed).
     fn write_v41_fixture_with_dtype(
         path: &std::path::Path,
         with_mtp: bool,
         candidate: u32,
         bf16: bool,
+        quant_base: bool,
     ) {
         let hc_rows = MULT * H;
         let hc_mix = (2 + MULT) * MULT;
@@ -2919,11 +2951,13 @@ mod tests {
             owned.push(("mtp.0.attn_norm".to_string(), vec![H as u64], varied(H)));
         }
         for (name, dims, values) in &owned {
-            let stays_f32 = name.ends_with("hc_attn_base")
+            let is_hc_base_scale = name.ends_with("hc_attn_base")
                 || name.ends_with("hc_attn_scale")
                 || name.ends_with("hc_ffn_base")
                 || name.ends_with("hc_ffn_scale");
-            let (bytes, dtype) = if bf16 && !stays_f32 {
+            let stays_f32 = !quant_base && is_hc_base_scale;
+            let quantize = (bf16 && !stays_f32) || (quant_base && is_hc_base_scale);
+            let (bytes, dtype) = if quantize {
                 (bf16_bytes(values), GgmlType::BF16)
             } else {
                 (f32_bytes(values), GgmlType::F32)
@@ -2952,7 +2986,7 @@ mod tests {
     fn load_bf16_fixture() -> (tempfile::TempDir, ModelLoader) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("v41tiny_bf16.gguf");
-        write_v41_fixture_with_dtype(&path, false, 1, true);
+        write_v41_fixture_with_dtype(&path, false, 1, true, false);
         let loader = ModelLoader::load(&path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
         (dir, loader)
@@ -3757,6 +3791,89 @@ mod tests {
                     .all(|(p, q)| p.to_bits() == q.to_bits()),
                 "layer {i}: streamed moe_forward must be bit-identical to resident"
             );
+        }
+    }
+
+    /// Streaming enabled but no store attached must fail loudly
+    /// (`ConfigError` naming the missing store), never silently fall back
+    /// to a resident load that materializes the fused experts (~150 GB
+    /// OOM on the real checkpoint).
+    #[test]
+    fn streaming_enabled_without_store_errors_loudly() {
+        use crate::model::ModelSource;
+        use crate::model::streaming::StreamingConfig;
+
+        /// Test-only source: delegates to a real loader but reports
+        /// streaming enabled with no store attached.
+        /// `ModelLoader::set_streaming(enabled)` always builds a store, so
+        /// only a foreign source (or a dropped store) can hit this shape.
+        struct StreamingNoStore<'a> {
+            inner: &'a mut ModelLoader,
+            streaming: StreamingConfig,
+        }
+
+        impl ModelSource for StreamingNoStore<'_> {
+            fn config(&self) -> &ModelConfig {
+                self.inner.config()
+            }
+            fn config_mut(&mut self) -> &mut ModelConfig {
+                self.inner.config_mut()
+            }
+            fn architecture(&self) -> Architecture {
+                self.inner.architecture()
+            }
+            fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+                self.inner.load_tensor(name)
+            }
+            fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+                self.inner.try_load_tensor(name)
+            }
+            fn streaming_config(&self) -> &StreamingConfig {
+                &self.streaming
+            }
+        }
+
+        let (_dir, mut loader) = load_fixture_with_candidate(false, 1);
+        let source = StreamingNoStore {
+            inner: &mut loader,
+            streaming: StreamingConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        };
+        match build_deepseek_v41_model(&source) {
+            Err(ModelError::ConfigError(msg)) => {
+                assert!(
+                    msg.contains("streaming is enabled but no expert store is attached"),
+                    "error must name the missing store: {msg}"
+                );
+            }
+            other => panic!("expected ConfigError, got: {other:?}"),
+        }
+    }
+
+    /// A non-F32 HC base must fail `prepare` with a `ConfigError` naming
+    /// the tensor, the expected F32, and the got dtype — never a shape
+    /// mismatch (dtype refusal is not a shape problem).
+    #[test]
+    fn non_f32_hc_base_names_dtype() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v41tiny_qbase.gguf");
+        write_v41_fixture_with_dtype(&path, false, 1, false, true);
+        let loader = ModelLoader::load(&path).unwrap();
+        // The build only shape-checks, so it still succeeds; the dtype
+        // refusal fires in `prepare`.
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        match V41SeqPrep::prepare(&model) {
+            Err(ModelError::ConfigError(msg)) => {
+                assert!(
+                    msg.contains("hc_attn_base")
+                        && msg.contains("expected F32")
+                        && msg.contains("BF16"),
+                    "error must name the tensor, expected F32 and got dtype: {msg}"
+                );
+            }
+            other => panic!("expected ConfigError, got: {other:?}"),
         }
     }
 }
