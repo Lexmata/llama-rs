@@ -937,20 +937,34 @@ impl Engine {
             let ds_model = crate::model::glm::build_glm_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else if arch == Architecture::DeepSeekV4 {
-            // V4 has no fused GPU kernel yet: the Backend-trait path runs
-            // on any backend, but the engine pins CPU and says so rather
-            // than silently eating per-op transfer costs.
-            if config.use_gpu {
-                tracing::warn!(
-                    "DeepSeek-V4 has no fused GPU kernel yet; running on CPU \
-                     even though --gpu was passed"
-                );
-            }
             let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
-            (
-                Arc::new(crate::backend::cpu::CpuBackend::new()),
-                Box::new(v4_model),
-            )
+            // No fused V4 engine yet: --gpu takes the per-op CUDA path
+            // (uploaded Q8/MXFP4 matmuls on GPU, everything else host-side)
+            // with a CPU fallback that never fails the load. Anything
+            // else runs the plain CPU backend.
+            if config.use_gpu {
+                match Self::select_v4_cuda_backend(&v4_model) {
+                    Some(cuda) => {
+                        tracing::info!("DeepSeek-V4 on per-op CUDA (no fused kernel yet)");
+                        (cuda, Box::new(v4_model))
+                    }
+                    None => {
+                        tracing::warn!(
+                            "DeepSeek-V4 per-op CUDA unavailable; running on CPU \
+                             even though --gpu was passed"
+                        );
+                        (
+                            Arc::new(crate::backend::cpu::CpuBackend::new()),
+                            Box::new(v4_model),
+                        )
+                    }
+                }
+            } else {
+                (
+                    Arc::new(crate::backend::cpu::CpuBackend::new()),
+                    Box::new(v4_model),
+                )
+            }
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -1135,17 +1149,31 @@ impl Engine {
             } else if architecture == Architecture::DeepSeekV4 {
                 // GGUF-only for now (the SafeTensors side carries no V4
                 // fields); the builder says exactly what is missing.
-                if config.use_gpu {
-                    tracing::warn!(
-                        "DeepSeek-V4 has no fused GPU kernel yet; running on CPU \
-                         even though --gpu was passed"
-                    );
-                }
+                // Same per-op CUDA selection as the GGUF path below.
                 let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
-                (
-                    Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    Box::new(v4_model),
-                )
+                if config.use_gpu {
+                    match Self::select_v4_cuda_backend(&v4_model) {
+                        Some(cuda) => {
+                            tracing::info!("DeepSeek-V4 on per-op CUDA (no fused kernel yet)");
+                            (cuda, Box::new(v4_model))
+                        }
+                        None => {
+                            tracing::warn!(
+                                "DeepSeek-V4 per-op CUDA unavailable; running on CPU \
+                                 even though --gpu was passed"
+                            );
+                            (
+                                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                                Box::new(v4_model),
+                            )
+                        }
+                    }
+                } else {
+                    (
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(v4_model),
+                    )
+                }
             } else if architecture.uses_mla() {
                 let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
                 Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -1817,6 +1845,41 @@ impl Engine {
                 Box::new(model),
             )
         }
+    }
+
+    /// Per-op CUDA backend for V4 with uploaded weights, or `None` when
+    /// CUDA is unavailable or the upload fails (the caller falls back to
+    /// CPU — neither case fails the load, unlike the fused path whose
+    /// init consumes the model).
+    #[cfg(feature = "cuda")]
+    fn select_v4_cuda_backend(
+        model: &crate::model::deepseek_v4::DeepSeekV4Model,
+    ) -> Option<Arc<dyn Backend>> {
+        let mut cuda = match crate::backend::cuda::CudaBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("CUDA backend init failed ({e}); V4 falls back to CPU");
+                return None;
+            }
+        };
+        match cuda.load_v4_weights(model) {
+            Ok(()) => {
+                tracing::info!("V4 matmul weights uploaded to CUDA (per-op path)");
+                Some(Arc::new(cuda))
+            }
+            Err(e) => {
+                tracing::warn!("V4 CUDA weight upload failed ({e}); falling back to CPU");
+                None
+            }
+        }
+    }
+
+    /// No CUDA in this build: per-op selection is always a fallback.
+    #[cfg(not(feature = "cuda"))]
+    fn select_v4_cuda_backend(
+        _model: &crate::model::deepseek_v4::DeepSeekV4Model,
+    ) -> Option<Arc<dyn Backend>> {
+        None
     }
 
     /// Returns the generated text (not including the prompt).

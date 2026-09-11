@@ -515,6 +515,60 @@ __global__ void vec_mat_q4_0(const unsigned char* weight,  // [num_blocks, n, 18
 }
 
 // ============================================================================
+// Quantized Operations - MXFP4 (OCP microscaling, DeepSeek-V4 experts)
+// ============================================================================
+
+// MXFP4 block layout (17 bytes for 32 values):
+// - e: u8 E8M0 shared scale (value multiplier 2^(e-127))
+// - qs: [16] u8 - 32 E2M1 values packed (low nibble = elements 0..16,
+//   high nibble = elements 16..32). Matches `BlockMxfp4` and ggml's
+//   `block_mxfp4` exactly.
+
+__global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 17]
+                               const float* vec,             // [k]
+                               float* out,                   // [n]
+                               int k, int n) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    // OCP E2M1 codebook in nibble order (matches KVALUES_FP4_DOUBLED,
+    // halved: the halved scale below un-doubles it).
+    static const float E2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+
+    int num_blocks = k / 32;
+    float sum = 0.0f;
+
+    for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
+        const unsigned char* block = weight + (block_idx * n + col) * 17;
+
+        unsigned char e = block[0];
+        // Bit-exact with ggml's `ggml_e8m0_to_fp32_half` (which folds the
+        // codebook doubling into the scale): subnormals via denormal bit
+        // patterns, and 0xFF falls through to 2^127 like ggml.
+        float scale;
+        if (e < 2) {
+            scale = __uint_as_float(0x00200000u << e);
+        } else {
+            scale = __uint_as_float(((unsigned int)(e - 1)) << 23);
+        }
+
+        const unsigned char* qs = block + 1;
+        int vec_base = block_idx * 32;
+
+        for (int i = 0; i < 16; i++) {
+            unsigned char byte = qs[i];
+            sum += vec[vec_base + i] * (E2M1[byte & 0x0F] * scale);
+            sum += vec[vec_base + i + 16] * (E2M1[byte >> 4] * scale);
+        }
+    }
+
+    out[col] = sum;
+}
+
+// ============================================================================
 // Quantized Operations - Q6_K (high quality K-quant)
 // ============================================================================
 
@@ -2887,6 +2941,7 @@ pub struct CudaKernels {
     pub vec_mat_q8_0: CudaFunction,
     pub vec_mat_q6k: CudaFunction,
     pub vec_mat_q5k: CudaFunction,
+    pub vec_mat_qmxfp4: CudaFunction,
 
     // KV cache
     pub update_kv_cache: CudaFunction,
@@ -3019,6 +3074,7 @@ impl CudaKernels {
             vec_mat_q4_0: load("vec_mat_q4_0")?,
             vec_mat_q6k: load("vec_mat_q6k")?,
             vec_mat_q5k: load("vec_mat_q5k")?,
+            vec_mat_qmxfp4: load("vec_mat_qmxfp4")?,
             attention_single_head: load("attention_single_head")?,
             attention_full: load("attention_full")?,
             qk_norm_per_head: load("qk_norm_per_head")?,

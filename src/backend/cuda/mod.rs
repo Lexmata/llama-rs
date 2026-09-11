@@ -209,6 +209,21 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Upload a DeepSeek-V4 model's matmul weights: Q8 dense projections
+    /// and (resident) MXFP4 experts through their kernels, everything else
+    /// host-side. The model stays CPU-orchestrated; there is no fused V4
+    /// engine yet, so this is the per-op CUDA path (activation-sized
+    /// transfers, GPU matmuls).
+    #[cfg(feature = "cuda")]
+    pub fn load_v4_weights(
+        &mut self,
+        model: &crate::model::deepseek_v4::DeepSeekV4Model,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_deepseek_v4_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
     /// Check if GPU weights are loaded
     #[cfg(feature = "cuda")]
     pub fn has_gpu_weights(&self) -> bool {
@@ -683,6 +698,16 @@ impl Backend for CudaBackend {
                         &(k as i32),
                         &(n_out as i32)
                     ),
+                    DType::MXFP4 => crate::launch_kernel!(
+                        self.stream,
+                        self.kernels.vec_mat_qmxfp4,
+                        config,
+                        &qw.data,
+                        &a_gpu,
+                        &mut out_gpu,
+                        &(k as i32),
+                        &(n_out as i32)
+                    ),
                     _ => {
                         self.cpu_fallbacks
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1090,6 +1115,77 @@ mod tests {
         assert!((result[1] - 2.5).abs() < 1e-5);
         assert!((result[2] - 3.5).abs() < 1e-5);
         assert!((result[3] - 4.5).abs() < 1e-5);
+    }
+
+    /// MXFP4 GPU matmul matches the CPU dequantize+dot path: exercises
+    /// NVRTC compilation of `vec_mat_qmxfp4`, the upload byte transpose
+    /// for 17-byte blocks, the E2M1 codebook, and the E8M0 scale quirk.
+    /// No GPU here → returns early like the other CUDA tests.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn test_vec_mat_qmxfp4_matches_cpu() {
+        use crate::backend::Backend;
+        use crate::tensor::DType;
+
+        let mut backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+
+        // Weight [k=256, n=128] (8 blocks/col): GGUF column-major blocks —
+        // all 8 blocks of col 0, then col 1, etc. Even blocks run at unit
+        // scale (e=127), odd blocks at 4x (e=129); block 7 of every 4th
+        // column exercises the subnormal scale (e=0).
+        let (k, n) = (256usize, 128usize);
+        let mut bytes = Vec::with_capacity(k / 32 * n * 17);
+        for col in 0..n {
+            for blk in 0..k / 32 {
+                let e = if blk == 7 && col % 4 == 0 {
+                    0u8
+                } else if blk % 2 == 1 {
+                    129u8
+                } else {
+                    127u8
+                };
+                bytes.push(e);
+                for j in 0..16 {
+                    let lo = ((blk * 16 + j + col) % 16) as u8;
+                    let hi = ((blk * 16 + j + col + 8) % 16) as u8;
+                    bytes.push(lo | (hi << 4));
+                }
+            }
+        }
+        let mut w =
+            Tensor::new(bytes, vec![k, n], DType::MXFP4).expect("fixture dims match MXFP4 blocks");
+        w.set_name("probe_mxfp4.w");
+        let mut store =
+            dequant_weights::GpuWeightStore::new(std::sync::Arc::clone(&backend.stream));
+        store
+            .upload_quantized("probe_mxfp4.w", &w)
+            .expect("MXFP4 upload transposes 17-byte blocks");
+        backend.gpu_weights = Some(store);
+
+        let x: Vec<f32> = (0..k).map(|i| (i as f32) * 0.01 - 1.0).collect();
+        let x_t = Tensor::from_f32(&x, vec![k]).unwrap();
+        let mut out = Tensor::zeros(vec![n], DType::F32);
+        backend
+            .vec_mat_q(&x_t, &w, &mut out)
+            .expect("quantized GPU dispatch must take the MXFP4 kernel");
+        let got = out.as_f32().unwrap().to_vec();
+
+        let cpu = crate::backend::cpu::CpuBackend::new();
+        let mut want = Tensor::zeros(vec![n], DType::F32);
+        cpu.vec_mat_q(&x_t, &w, &mut want).unwrap();
+        let want = want.as_f32().unwrap();
+
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            let tol = 1e-3 * w.abs().max(1.0);
+            assert!(
+                (g - w).abs() <= tol,
+                "col {i}: gpu {g} vs cpu {w} (tol {tol})"
+            );
+        }
     }
 
     #[test]

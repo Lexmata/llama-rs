@@ -29,10 +29,11 @@
 //! max early-token diff vs a prefill-seeded reference over the first two
 //! windows stays within tolerance.
 //!
-//! CPU-only for now: the layer math runs through the `Backend` trait
-//! (quantized linears included), so any backend executes it, but there is
-//! no fused GPU kernel yet and the engine pins V4 to the CPU backend
-//! with a warning when `--gpu` is passed.
+//! CPU and per-op CUDA: the layer math runs through the `Backend` trait
+//! (quantized linears included — Q8 via `vec_mat_q8_0`, MXFP4 experts via
+//! `vec_mat_qmxfp4`), so `--gpu` uploads the matmul weights and runs them
+//! on-device with activation-sized transfers while norms, routing, pooling
+//! and mixing stay host-side. There is no fused V4 engine yet.
 
 use std::sync::Arc;
 
@@ -171,6 +172,21 @@ impl Model for DeepSeekV4Model {
 }
 
 impl DeepSeekV4Model {
+    /// All transformer blocks (for weight upload / inspection).
+    pub fn layers(&self) -> &[DeepSeekV4Layer] {
+        &self.layers
+    }
+
+    /// LM head (for weight upload).
+    pub fn lm_head(&self) -> &Linear {
+        &self.lm_head
+    }
+
+    /// Final norm (for weight upload).
+    pub fn output_norm(&self) -> &RMSNorm {
+        &self.output_norm
+    }
+
     /// Per-layer caches sized from the (possibly capped) context length:
     /// `max_seq_len / ratio + 1` compressed slots (dense layers: none).
     ///
