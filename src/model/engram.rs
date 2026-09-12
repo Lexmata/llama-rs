@@ -16,9 +16,16 @@
 //! 1` is folded away (positions are the outer axis). Task 4 adds streaming
 //! tables and layer wiring on top of these exact names and signatures.
 
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
 use crate::model::engram_consts::{
     ENGRAM_MULTIPLIERS, ENGRAM_OFFSETS, ENGRAM_PAD_COMPRESSED, ENGRAM_PRIMES, ENGRAM_TOKEN_MAP,
 };
+use crate::safetensors::{SafeTensorsDtype, ShardedSafeTensors};
+use crate::tensor::quant::fp8::FP8_E4M3_LUT;
+use crate::tensor::quant::ue8m0_scale;
 
 /// Hash columns per position and layer: `(max_ngram_size - 1)` n-gram
 /// sizes x 8 heads, pinned to the committed offsets layout.
@@ -42,6 +49,7 @@ pub const ENGRAM_GATE_CLAMP: f32 = 1e-6;
 /// start of the sequence; the tail past the start is replaced by the pad
 /// id. `cache` carries the compressed history across the prefill/decode
 /// split, so chunks must be fed contiguously from position 0.
+#[derive(Debug)]
 pub struct NgramHashState {
     /// Compressed-token history (`cache[pos]`), carried across calls.
     /// Length is the `max_seq_len` given to [`NgramHashState::new`].
@@ -291,6 +299,656 @@ impl<T: EngramTables> EngramBlock<T> {
     }
 }
 
+impl<T: EngramTables> std::fmt::Debug for EngramBlock<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngramBlock")
+            .field("layer", &self.layer)
+            .field("dim", &self.dim)
+            .field("hc_mult", &self.hc_mult)
+            .field("n_hash_cols", &self.n_hash_cols)
+            .field("head_dim", &self.head_dim)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Env var naming the ST sidecar directory the V41 builder attaches
+/// engram tables from (`model.safetensors.index.json` + shards, the HF
+/// checkpoint the GGUF was converted from). Unset/empty/absent means no
+/// tables: engram layers stay stubbed with the usual warnings. Checked
+/// once per model build, never per token.
+pub const ENGRAM_DIR_ENV: &str = "LLAMA_RS_ENGRAM_DIR";
+
+/// Default LRU row-cache capacity for attached tables (decoded rows,
+/// shared across the model's engram layers). One row is `head_dim`
+/// f32s (1 KiB at the real 256); 8192 rows hold ~170 tokens of the
+/// 48-rows-per-token working set in ~8 MiB.
+pub const DEFAULT_ENGRAM_CACHE_ROWS: usize = 8192;
+
+/// Failures resolving or decoding the ST engram sidecar. Every variant
+/// names the tensor/dir at fault: a wrong sidecar must fail loudly at
+/// attach time, never serve mis-hashed rows.
+#[derive(thiserror::Error, Debug)]
+pub enum EngramError {
+    /// Filesystem/JSON failure opening the sidecar directory.
+    #[error("engram sidecar IO: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// SafeTensors open failure (missing index/single file, bad header).
+    #[error("engram sidecar safetensors: {0}")]
+    SafeTensors(#[from] crate::safetensors::SafeTensorsError),
+
+    /// No engram layers to attach tables for.
+    #[error("engram attach needs at least one layer id")]
+    NoLayers,
+
+    /// A required tensor is under neither the bare nor the `model.`-prefixed
+    /// name (the converter strips `model.`; the HF source keeps it).
+    #[error("engram tensor missing (tried {candidates:?})")]
+    MissingTensor {
+        /// The bare `layers.{id}.engram.{suffix}` name.
+        name: String,
+        /// Every key tried, in order.
+        candidates: Vec<String>,
+    },
+
+    /// Wrong rank or extents (e.g. a truncated shard or a transposed export).
+    #[error("engram tensor {name}: expected shape {expected:?}, got {got:?}")]
+    ShapeMismatch {
+        name: String,
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+
+    /// Wrong wire dtype (MXFP8 weights must be `F8_E4M3`, scales
+    /// `F8_E8M0`, q/k `BF16`).
+    #[error("engram tensor {name}: expected dtype {expected}, got {got:?}")]
+    DtypeMismatch {
+        name: String,
+        expected: &'static str,
+        got: SafeTensorsDtype,
+    },
+
+    /// A UE8M0 NaN scale byte (`0xFF`): an error, never a silent scale.
+    #[error("engram tensor {name}: UE8M0 NaN scale at block {block}")]
+    InvalidScale { name: String, block: usize },
+}
+
+/// One engram layer's embed table: mmap'd ST ranges, decoded on fetch.
+///
+/// `layer` in [`EngramTables::rows`] is the engram ordinal (position in
+/// `engram_layer_ids`: 0 for layer 1, 1 for layer 14), matching the
+/// reference `layer_hash_index`, NOT the global layer id.
+#[derive(Debug)]
+struct LayerTable {
+    /// Global layer id (1, 14), for log/error messages.
+    global_id: u32,
+    weight_name: String,
+    scale_name: String,
+    /// Table rows (`N`, the committed per-layer count on real tables).
+    n_rows: usize,
+    /// E4M3 bytes per row (`engram_head_dim`, 256 on real tables).
+    row_width: usize,
+    /// UE8M0 scales per row (`row_width / 32` on real tables).
+    n_scales: usize,
+}
+
+/// LRU of decoded embed rows keyed by (engram ordinal, hash id).
+/// `capacity == 0` disables caching (every fetch decodes); otherwise the
+/// least-recently-fetched row is evicted past capacity.
+#[derive(Debug)]
+struct RowCache {
+    map: HashMap<(usize, i64), Vec<f32>>,
+    order: VecDeque<(usize, i64)>,
+    capacity: usize,
+}
+
+impl RowCache {
+    /// Cached row, refreshing its recency.
+    fn get(&mut self, layer: usize, id: i64) -> Option<Vec<f32>> {
+        let row = self.map.get(&(layer, id)).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| *k == (layer, id)) {
+            self.order.remove(pos);
+        }
+        self.order.push_back((layer, id));
+        Some(row)
+    }
+
+    /// Store a decoded row, evicting least-recently-fetched rows past
+    /// capacity. A row already present only refreshes recency.
+    fn insert(&mut self, layer: usize, id: i64, row: Vec<f32>) {
+        if self.map.contains_key(&(layer, id)) {
+            if let Some(pos) = self.order.iter().position(|k| *k == (layer, id)) {
+                self.order.remove(pos);
+            }
+            self.order.push_back((layer, id));
+            return;
+        }
+        if self.capacity == 0 {
+            return;
+        }
+        while self.map.len() >= self.capacity {
+            match self.order.pop_front() {
+                Some(victim) => {
+                    self.map.remove(&victim);
+                }
+                // Every insert pushes an order entry, so an empty order
+                // with a full map cannot happen; never spin if it does.
+                None => return,
+            }
+        }
+        self.order.push_back((layer, id));
+        self.map.insert((layer, id), row);
+    }
+}
+
+/// [`EngramTables`] backed by mmap'd SafeTensors shards: embed rows stay
+/// MXFP8 on disk and decode per 32-wide group on fetch, through a
+/// capacity-bounded LRU. `wkv`/`q`/`k` are NOT streamed (the whole matrix
+/// decodes once at attach; see [`AttachedEngram`]).
+///
+/// Opened from a directory via `model.safetensors.index.json` (sharded)
+/// or `model.safetensors` (single file) — headers only, no torch — using
+/// the existing [`ShardedSafeTensors`] reader.
+#[derive(Debug)]
+pub struct StreamingEngramTables {
+    shards: ShardedSafeTensors,
+    layers: Vec<LayerTable>,
+    cache: Mutex<RowCache>,
+}
+
+impl StreamingEngramTables {
+    /// Open the embed tables for `layer_ids` (global ids) from the ST
+    /// sidecar at `dir`. Validates every tensor's presence, dtype, shape,
+    /// and byte length up front so a wrong directory fails here, not on
+    /// the first generated token.
+    pub fn open(dir: &Path, layer_ids: &[u32], cache_capacity: usize) -> Result<Self, EngramError> {
+        if layer_ids.is_empty() {
+            return Err(EngramError::NoLayers);
+        }
+        let shards = ShardedSafeTensors::open(dir)?;
+        let mut layers = Vec::with_capacity(layer_ids.len());
+        for &id in layer_ids {
+            let weight_name = resolve_tensor_name(&shards, id, "embed.weight")?;
+            let scale_name = resolve_tensor_name(&shards, id, "embed.scale")?;
+            let winfo = shards
+                .tensor_info(&weight_name)
+                .expect("resolved engram names always exist");
+            if winfo.dtype != SafeTensorsDtype::F8E4M3 {
+                return Err(EngramError::DtypeMismatch {
+                    name: weight_name,
+                    expected: "F8_E4M3",
+                    got: winfo.dtype,
+                });
+            }
+            let sinfo = shards
+                .tensor_info(&scale_name)
+                .expect("resolved engram names always exist");
+            // Real checkpoints tag scales `F8_E8M0`; accept bare `U8` too —
+            // both are opaque single bytes and decode identically.
+            if sinfo.dtype != SafeTensorsDtype::F8E8M0 && sinfo.dtype != SafeTensorsDtype::U8 {
+                return Err(EngramError::DtypeMismatch {
+                    name: scale_name,
+                    expected: "F8_E8M0",
+                    got: sinfo.dtype,
+                });
+            }
+            if winfo.shape.len() != 2 {
+                return Err(EngramError::ShapeMismatch {
+                    name: weight_name,
+                    expected: vec![0, 0],
+                    got: winfo.shape.clone(),
+                });
+            }
+            let (n_rows, row_width) = (winfo.shape[0], winfo.shape[1]);
+            let n_scales = if sinfo.shape.len() == 2 && sinfo.shape[0] == n_rows {
+                sinfo.shape[1]
+            } else {
+                return Err(EngramError::ShapeMismatch {
+                    name: scale_name.clone(),
+                    expected: vec![n_rows, row_width / 32],
+                    got: sinfo.shape.clone(),
+                });
+            };
+            if n_rows == 0 || row_width == 0 || n_scales == 0 || !row_width.is_multiple_of(n_scales)
+            {
+                return Err(EngramError::ShapeMismatch {
+                    name: weight_name.clone(),
+                    expected: vec![1, n_scales.max(1)],
+                    got: vec![n_rows, row_width],
+                });
+            }
+            let wbytes =
+                shards
+                    .tensor_data(&weight_name)
+                    .ok_or_else(|| EngramError::ShapeMismatch {
+                        name: weight_name.clone(),
+                        expected: vec![n_rows * row_width],
+                        got: vec![0],
+                    })?;
+            if wbytes.len() != n_rows * row_width {
+                return Err(EngramError::ShapeMismatch {
+                    name: weight_name.clone(),
+                    expected: vec![n_rows * row_width],
+                    got: vec![wbytes.len()],
+                });
+            }
+            let sbytes =
+                shards
+                    .tensor_data(&scale_name)
+                    .ok_or_else(|| EngramError::ShapeMismatch {
+                        name: scale_name.clone(),
+                        expected: vec![n_rows * n_scales],
+                        got: vec![0],
+                    })?;
+            if sbytes.len() != n_rows * n_scales {
+                return Err(EngramError::ShapeMismatch {
+                    name: scale_name.clone(),
+                    expected: vec![n_rows * n_scales],
+                    got: vec![sbytes.len()],
+                });
+            }
+            layers.push(LayerTable {
+                global_id: id,
+                weight_name,
+                scale_name,
+                n_rows,
+                row_width,
+                n_scales,
+            });
+        }
+        Ok(Self {
+            shards,
+            layers,
+            cache: Mutex::new(RowCache {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                capacity: cache_capacity,
+            }),
+        })
+    }
+
+    /// Decoded rows currently cached (all layers). Useful for ops; tests
+    /// assert eviction through it.
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().expect("engram row cache").map.len()
+    }
+
+    /// Head dim (row width) of one engram layer, for attach-time geometry
+    /// checks against `wkv`.
+    pub(crate) fn head_dim(&self, ordinal: usize) -> usize {
+        self.layers[ordinal].row_width
+    }
+
+    fn decode_row(&self, table: &LayerTable, id: i64) -> Vec<f32> {
+        let row = id as usize;
+        // Bounds first: a hash id past the table end is a mis-hashed
+        // read and must be loud, never wrapped or clamped (wrapping
+        // would silently serve the wrong memory).
+        if id < 0 || row >= table.n_rows {
+            panic!(
+                "engram row {id} out of range [0, {}) (layer {})",
+                table.n_rows, table.global_id
+            );
+        }
+        let wbytes = self
+            .shards
+            .tensor_data(&table.weight_name)
+            .expect("engram weight validated at open");
+        let sbytes = self
+            .shards
+            .tensor_data(&table.scale_name)
+            .expect("engram scale validated at open");
+        let wrow = &wbytes[row * table.row_width..(row + 1) * table.row_width];
+        let srow = &sbytes[row * table.n_scales..(row + 1) * table.n_scales];
+        match decode_embed_row(&table.weight_name, wrow, srow) {
+            Ok(row) => row,
+            // The trait returns bare rows, so a corrupt scale panics with
+            // the tensor/row/block attached — loud, never silent.
+            Err(e) => panic!("engram decode of {} row {row}: {e}", table.weight_name),
+        }
+    }
+}
+
+impl EngramTables for StreamingEngramTables {
+    fn rows(&self, layer: usize, ids: &[i64]) -> Vec<f32> {
+        let width = self.layers[layer].row_width;
+        let mut out = Vec::with_capacity(ids.len() * width);
+        for &id in ids {
+            // Hit refreshes recency under one lock; miss decodes outside
+            // the lock (a bad scale panics without poisoning the cache)
+            // and inserts under it. Decode is deterministic, so a lost
+            // insert race still returns identical bytes.
+            let hit = {
+                let mut cache = self.cache.lock().expect("engram row cache");
+                cache.get(layer, id)
+            };
+            if let Some(row) = hit {
+                out.extend_from_slice(&row);
+                continue;
+            }
+            let decoded = self.decode_row(&self.layers[layer], id);
+            {
+                let mut cache = self.cache.lock().expect("engram row cache");
+                cache.insert(layer, id, decoded.clone());
+            }
+            out.extend_from_slice(&decoded);
+        }
+        out
+    }
+}
+
+impl EngramTables for Arc<StreamingEngramTables> {
+    fn rows(&self, layer: usize, ids: &[i64]) -> Vec<f32> {
+        (**self).rows(layer, ids)
+    }
+}
+
+/// Resolve `layers.{id}.engram.{suffix}`, falling back to the
+/// `model.`-prefixed HF source name (the converter strips `model.`; the
+/// sidecar keeps it). Reports both candidates when neither exists.
+fn resolve_tensor_name(
+    shards: &ShardedSafeTensors,
+    layer_id: u32,
+    suffix: &str,
+) -> Result<String, EngramError> {
+    let bare = format!("layers.{layer_id}.engram.{suffix}");
+    if shards.tensor_info(&bare).is_some() {
+        return Ok(bare);
+    }
+    let prefixed = format!("model.{bare}");
+    if shards.tensor_info(&prefixed).is_some() {
+        return Ok(prefixed);
+    }
+    Err(EngramError::MissingTensor {
+        name: bare.clone(),
+        candidates: vec![bare, prefixed],
+    })
+}
+
+/// Decode one embed row: the row's E4M3 bytes split into one contiguous
+/// group per UE8M0 scale (`row_width / n_scales` bytes each, 32 on real
+/// tables), each group multiplied by its scale factor. Bit-identical to
+/// repeated [`crate::tensor::quant::mxfp8::dequantize_mxfp8_block`] calls
+/// on 32-wide groups (same LUT, same scale bits).
+fn decode_embed_row(name: &str, weight: &[u8], scales: &[u8]) -> Result<Vec<f32>, EngramError> {
+    if scales.is_empty() || !weight.len().is_multiple_of(scales.len()) {
+        return Err(EngramError::ShapeMismatch {
+            name: name.to_string(),
+            expected: vec![scales.len().max(1)],
+            got: vec![weight.len()],
+        });
+    }
+    let group = weight.len() / scales.len();
+    let mut out = vec![0.0f32; weight.len()];
+    for (g, &s) in scales.iter().enumerate() {
+        let factor = ue8m0_scale(s).ok_or(EngramError::InvalidScale {
+            name: name.to_string(),
+            block: g,
+        })?;
+        for i in 0..group {
+            out[g * group + i] = FP8_E4M3_LUT[weight[g * group + i] as usize] * factor;
+        }
+    }
+    Ok(out)
+}
+
+/// Decode a 2D MXFP8 matrix (`wkv`): `weight` is `[rows, cols]` E4M3,
+/// `scales` is `[scale_rows, scale_cols]` UE8M0, one scale per
+/// `(rows / scale_rows) x (cols / scale_cols)` block (32x32 on real
+/// tables, matching the converter's `weight_scale_inv` tiling). Same
+/// element formula as the row decoder, tiled in two dimensions.
+pub(crate) fn decode_mxfp8_2d(
+    name: &str,
+    weight: &[u8],
+    scales: &[u8],
+    rows: usize,
+    cols: usize,
+    scale_rows: usize,
+    scale_cols: usize,
+) -> Result<Vec<f32>, EngramError> {
+    let shape_err = |got: Vec<usize>| EngramError::ShapeMismatch {
+        name: name.to_string(),
+        expected: vec![rows * cols, scale_rows * scale_cols],
+        got,
+    };
+    if scale_rows == 0
+        || scale_cols == 0
+        || !rows.is_multiple_of(scale_rows)
+        || !cols.is_multiple_of(scale_cols)
+    {
+        return Err(shape_err(vec![rows, cols, scale_rows, scale_cols]));
+    }
+    if weight.len() != rows * cols || scales.len() != scale_rows * scale_cols {
+        return Err(shape_err(vec![weight.len(), scales.len()]));
+    }
+    let bh = rows / scale_rows;
+    let bw = cols / scale_cols;
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            let s = scales[(r / bh) * scale_cols + c / bw];
+            let factor = ue8m0_scale(s).ok_or(EngramError::InvalidScale {
+                name: name.to_string(),
+                block: (r / bh) * scale_cols + c / bw,
+            })?;
+            out[r * cols + c] = FP8_E4M3_LUT[weight[r * cols + c] as usize] * factor;
+        }
+    }
+    Ok(out)
+}
+
+/// The model's attached engram state: one [`EngramBlock`] per engram
+/// layer sharing a single [`StreamingEngramTables`]. Built once by
+/// [`AttachedEngram::attach`]; the per-token forward only calls
+/// [`AttachedEngram::transform`].
+#[derive(Debug)]
+pub struct AttachedEngram {
+    /// Global layer ids, in block order (ordinal = position here).
+    layer_ids: Vec<u32>,
+    tables: Arc<StreamingEngramTables>,
+    blocks: Vec<EngramBlock<Arc<StreamingEngramTables>>>,
+}
+
+impl AttachedEngram {
+    /// Attach engram tables from the ST sidecar at `dir` for `layer_ids`
+    /// (global ids, e.g. `[1, 14]`): resolves embed ranges (streamed) and
+    /// decodes each layer's `wkv` (2D MXFP8) plus `q`/`k` (BF16) to f32
+    /// block weights up front. `dim`/`hc_mult`/`eps` are the model's own
+    /// geometry; every ST shape is validated against them.
+    pub fn attach(
+        dir: &Path,
+        layer_ids: &[u32],
+        dim: usize,
+        hc_mult: usize,
+        eps: f32,
+        cache_rows: usize,
+    ) -> Result<Self, EngramError> {
+        if layer_ids.is_empty() {
+            return Err(EngramError::NoLayers);
+        }
+        // Ordinals index the committed hash rows one-to-one; more ids
+        // than committed rows could never hash correctly, so refuse at
+        // attach rather than panicking on the first token.
+        if layer_ids.len() > ENGRAM_N_LAYERS {
+            return Err(EngramError::ShapeMismatch {
+                name: "engram_layer_ids".to_string(),
+                expected: vec![ENGRAM_N_LAYERS],
+                got: vec![layer_ids.len()],
+            });
+        }
+        let tables = Arc::new(StreamingEngramTables::open(dir, layer_ids, cache_rows)?);
+        let mut blocks = Vec::with_capacity(layer_ids.len());
+        for (ord, &gid) in layer_ids.iter().enumerate() {
+            let head_dim = tables.head_dim(ord);
+            let wkv_name = resolve_tensor_name(&tables.shards, gid, "wkv.weight")?;
+            let wkv_scale_name = resolve_tensor_name(&tables.shards, gid, "wkv.scale")?;
+            let q_name = resolve_tensor_name(&tables.shards, gid, "q_weight")?;
+            let k_name = resolve_tensor_name(&tables.shards, gid, "k_weight")?;
+            let wkv_out = dim
+                .checked_mul(hc_mult + 1)
+                .expect("engram wkv rows overflow");
+            let wkv_in = ENGRAM_N_HASH_COLS
+                .checked_mul(head_dim)
+                .expect("engram wkv cols overflow");
+            let wkv_weight = Self::load_wkv(&tables, &wkv_name, &wkv_scale_name, wkv_out, wkv_in)?;
+            let q_weight = Self::load_qk(&tables, &q_name, hc_mult, dim)?;
+            let k_weight = Self::load_qk(&tables, &k_name, hc_mult, dim)?;
+            blocks.push(EngramBlock::new(
+                ord,
+                dim,
+                hc_mult,
+                ENGRAM_N_HASH_COLS,
+                head_dim,
+                eps,
+                wkv_weight,
+                q_weight,
+                k_weight,
+                Arc::clone(&tables),
+            ));
+        }
+        Ok(Self {
+            layer_ids: layer_ids.to_vec(),
+            tables,
+            blocks,
+        })
+    }
+
+    /// How many layer blocks were attached (one per layer id).
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Global layer ids, in block order.
+    pub fn layer_ids(&self) -> &[u32] {
+        &self.layer_ids
+    }
+
+    /// Decoded rows currently cached in the shared tables.
+    pub fn cache_len(&self) -> usize {
+        self.tables.cache_len()
+    }
+
+    /// Run the engram transform for the block at ordinal `ord`:
+    /// `layer_hashes` is that token's full per-layer hash slice
+    /// (`hashes[0]` from [`NgramHashState::hash_positions`); the block
+    /// reads its own `n_hash_cols` ids. `streams` is the layer's incoming
+    /// `[hc_mult * dim]` streams; the return value replaces them.
+    pub fn transform(&self, ord: usize, streams: Vec<f32>, layer_hashes: &[Vec<i64>]) -> Vec<f32> {
+        let block = self.blocks.get(ord).expect("engram ordinal out of range");
+        block.forward(&streams, &layer_hashes[ord..ord + 1], None)
+    }
+
+    fn load_wkv(
+        tables: &StreamingEngramTables,
+        weight_name: &str,
+        scale_name: &str,
+        wkv_out: usize,
+        wkv_in: usize,
+    ) -> Result<Vec<f32>, EngramError> {
+        let winfo = tables
+            .shards
+            .tensor_info(weight_name)
+            .expect("resolved engram names always exist");
+        if winfo.dtype != SafeTensorsDtype::F8E4M3 {
+            return Err(EngramError::DtypeMismatch {
+                name: weight_name.to_string(),
+                expected: "F8_E4M3",
+                got: winfo.dtype,
+            });
+        }
+        let sinfo = tables
+            .shards
+            .tensor_info(scale_name)
+            .expect("resolved engram names always exist");
+        if sinfo.dtype != SafeTensorsDtype::F8E8M0 && sinfo.dtype != SafeTensorsDtype::U8 {
+            return Err(EngramError::DtypeMismatch {
+                name: scale_name.to_string(),
+                expected: "F8_E8M0",
+                got: sinfo.dtype,
+            });
+        }
+        if winfo.shape != [wkv_out, wkv_in] {
+            return Err(EngramError::ShapeMismatch {
+                name: weight_name.to_string(),
+                expected: vec![wkv_out, wkv_in],
+                got: winfo.shape.clone(),
+            });
+        }
+        if sinfo.shape.len() != 2
+            || !wkv_out.is_multiple_of(sinfo.shape[0])
+            || !wkv_in.is_multiple_of(sinfo.shape[1])
+        {
+            return Err(EngramError::ShapeMismatch {
+                name: scale_name.to_string(),
+                expected: vec![wkv_out / 32, wkv_in / 32],
+                got: sinfo.shape.clone(),
+            });
+        }
+        let (srows, scols) = (sinfo.shape[0], sinfo.shape[1]);
+        let wbytes =
+            tables
+                .shards
+                .tensor_data(weight_name)
+                .ok_or_else(|| EngramError::ShapeMismatch {
+                    name: weight_name.to_string(),
+                    expected: vec![wkv_out * wkv_in],
+                    got: vec![0],
+                })?;
+        let sbytes =
+            tables
+                .shards
+                .tensor_data(scale_name)
+                .ok_or_else(|| EngramError::ShapeMismatch {
+                    name: scale_name.to_string(),
+                    expected: vec![srows * scols],
+                    got: vec![0],
+                })?;
+        decode_mxfp8_2d(weight_name, wbytes, sbytes, wkv_out, wkv_in, srows, scols)
+    }
+
+    fn load_qk(
+        tables: &StreamingEngramTables,
+        name: &str,
+        hc_mult: usize,
+        dim: usize,
+    ) -> Result<Vec<f32>, EngramError> {
+        let info = tables
+            .shards
+            .tensor_info(name)
+            .expect("resolved engram names always exist");
+        if info.dtype != SafeTensorsDtype::BF16 {
+            return Err(EngramError::DtypeMismatch {
+                name: name.to_string(),
+                expected: "BF16",
+                got: info.dtype,
+            });
+        }
+        if info.shape != [hc_mult, dim] {
+            return Err(EngramError::ShapeMismatch {
+                name: name.to_string(),
+                expected: vec![hc_mult, dim],
+                got: info.shape.clone(),
+            });
+        }
+        let bytes = tables
+            .shards
+            .tensor_data(name)
+            .ok_or_else(|| EngramError::ShapeMismatch {
+                name: name.to_string(),
+                expected: vec![hc_mult * dim * 2],
+                got: vec![0],
+            })?;
+        if bytes.len() != hc_mult * dim * 2 {
+            return Err(EngramError::ShapeMismatch {
+                name: name.to_string(),
+                expected: vec![hc_mult * dim * 2],
+                got: vec![bytes.len()],
+            });
+        }
+        Ok(crate::safetensors::reader::bf16_to_f32(bytes))
+    }
+}
+
 /// Deterministic synthetic [`EngramTables`] for tests: each hash id maps
 /// through a caller-supplied function to one `head_dim` row.
 #[cfg(test)]
@@ -326,7 +984,7 @@ impl EngramTables for StubTables {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngramBlock, NgramHashState, StubTables};
+    use super::{EngramBlock, EngramTables, NgramHashState, StubTables};
     use crate::model::engram_consts::{
         ENGRAM_COMPRESSED_VOCAB_SIZE, ENGRAM_MULTIPLIERS, ENGRAM_NUM_EMBEDDINGS, ENGRAM_OFFSETS,
         ENGRAM_PAD_COMPRESSED, ENGRAM_PRIMES, ENGRAM_TOKEN_MAP,
@@ -703,5 +1361,183 @@ mod tests {
         assert_eq!(got[8..], streams[8..]);
         let all_off = block.forward(&streams, &hash_ids, Some(&[false, false]));
         assert_eq!(all_off, streams);
+    }
+
+    // -- Task 4: streaming tables (fabricated tiny ST) ---------------------
+
+    use crate::safetensors::SafeTensorsDtype;
+
+    /// Fabricated engram ST dir: layer 0 embed `[4, 64]` F8_E4M3 + scale
+    /// `[4, 2]` F8_E8M0 (two 32-wide MXFP8 blocks per row). Row 2 is the
+    /// asserted row: block 0 (`0x38, 0xB8, 0x00, 0x30, 0x7E`, rest zero) at
+    /// unit scale decodes to `[1, -1, 0, 0.5, 448, 0, ...]`; block 1 (all
+    /// `0x38`) at `e = 128` decodes to all `2.0`. Other rows are zero
+    /// bytes at unit scale (decoding to exact `0.0`). `prefix` exercises
+    /// the `model.`-prefixed HF source naming the resolver falls back to.
+    fn write_tiny_engram_st(dir: &std::path::Path) {
+        write_tiny_engram_st_prefixed(dir, "");
+    }
+
+    fn write_tiny_engram_st_prefixed(dir: &std::path::Path, prefix: &str) {
+        let w = format!("{prefix}layers.0.engram.embed.weight");
+        let s = format!("{prefix}layers.0.engram.embed.scale");
+        let mut weight = vec![0u8; 4 * 64];
+        weight[2 * 64] = 0x38;
+        weight[2 * 64 + 1] = 0xB8;
+        weight[2 * 64 + 2] = 0x00;
+        weight[2 * 64 + 3] = 0x30;
+        weight[2 * 64 + 4] = 0x7E;
+        for b in &mut weight[2 * 64 + 32..2 * 64 + 64] {
+            *b = 0x38;
+        }
+        let mut scale = vec![127u8; 4 * 2];
+        scale[2 * 2 + 1] = 128;
+        crate::safetensors::reader::write_test_safetensors(
+            dir,
+            &[
+                (w.as_str(), vec![4, 64], SafeTensorsDtype::F8E4M3, weight),
+                (s.as_str(), vec![4, 2], SafeTensorsDtype::F8E8M0, scale),
+            ],
+        );
+    }
+
+    /// The resolver falls back to `model.`-prefixed HF source names and
+    /// still decodes identical rows.
+    #[test]
+    fn streaming_prefixed_names_resolve() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_st_prefixed(dir.path(), "model.");
+        let tables = super::StreamingEngramTables::open(dir.path(), &[0], 8).unwrap();
+        let got = tables.rows(0, &[2]);
+        assert_eq!(got.len(), 64);
+        assert_eq!(got[0], 1.0);
+        assert_eq!(got[1], -1.0);
+        assert_eq!(got[3], 0.5);
+        assert_eq!(got[4], 448.0);
+        assert!(got[32..64].iter().all(|&v| v == 2.0));
+    }
+
+    #[test]
+    fn streaming_single_row_fetch_decodes_mxfp8() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_st(dir.path());
+        let tables = super::StreamingEngramTables::open(dir.path(), &[0], 8).unwrap();
+        assert_eq!(tables.cache_len(), 0);
+
+        let got = tables.rows(0, &[2]);
+        let mut want = vec![0.0f32; 64];
+        want[0] = 1.0;
+        want[1] = -1.0;
+        want[2] = 0.0;
+        want[3] = 0.5;
+        want[4] = 448.0;
+        for v in &mut want[32..64] {
+            *v = 2.0;
+        }
+        assert_eq!(got, want);
+        assert_eq!(tables.cache_len(), 1);
+
+        // A refetch hits the cache and returns bit-identical rows.
+        let again = tables.rows(0, &[2]);
+        assert_eq!(again, want);
+        assert_eq!(tables.cache_len(), 1);
+    }
+
+    #[test]
+    fn streaming_lru_evicts_oldest_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_st(dir.path());
+        let tables = super::StreamingEngramTables::open(dir.path(), &[0], 2).unwrap();
+
+        tables.rows(0, &[0]);
+        tables.rows(0, &[1]);
+        assert_eq!(tables.cache_len(), 2);
+
+        // Touch row 0 so row 1 is the eviction victim, then fetch row 2.
+        tables.rows(0, &[0]);
+        tables.rows(0, &[2]);
+        assert_eq!(tables.cache_len(), 2);
+        let cache = tables.cache.lock().unwrap();
+        assert!(cache.map.contains_key(&(0, 0)), "row 0 was refreshed");
+        assert!(cache.map.contains_key(&(0, 2)), "row 2 was inserted");
+        assert!(!cache.map.contains_key(&(0, 1)), "row 1 was evicted");
+    }
+
+    /// An `EngramBlock` wired to streaming tables: with an all-zero wkv
+    /// the gate contribution is exactly zero, so streams pass through
+    /// untouched — proving fetched rows flow through the block.
+    #[test]
+    fn streaming_block_runs_on_fetched_rows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_st(dir.path());
+        let tables = super::StreamingEngramTables::open(dir.path(), &[0], 8).unwrap();
+        // dim 2, hc 1, 2 hash cols, head_dim 64 (fabricated width).
+        let dim = 2;
+        let hc = 1;
+        let block = super::EngramBlock::new(
+            0,
+            dim,
+            hc,
+            2,
+            64,
+            1e-5,
+            vec![0.0; dim * (hc + 1) * 2 * 64],
+            vec![1.0; hc * dim],
+            vec![1.0; hc * dim],
+            tables,
+        );
+        let streams = vec![1.0f32, -2.0];
+        let got = block.forward(&streams, &[vec![2, 0]], None);
+        assert_eq!(got, streams);
+        let masked = block.forward(&streams, &[vec![2, 0]], Some(&[false]));
+        assert_eq!(masked, streams);
+
+        // Row 2 decodes nonzero (1.0 in lane 0); a wkv selecting lane 0
+        // into the shared value must move stream 0 and leave stream 1
+        // exactly alone (its value lane is zero).
+        let dir = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_st(dir.path());
+        let tables = super::StreamingEngramTables::open(dir.path(), &[0], 8).unwrap();
+        let mut wkv = vec![0.0f32; dim * (hc + 1) * 2 * 64];
+        wkv[2 * 128] = 1.0; // value lane 0 selects embed lane 0
+        let block = super::EngramBlock::new(
+            0,
+            dim,
+            hc,
+            2,
+            64,
+            1e-5,
+            wkv,
+            vec![1.0; hc * dim],
+            vec![1.0; hc * dim],
+            tables,
+        );
+        let got = block.forward(&streams, &[vec![2, 0]], None);
+        assert_eq!(got.len(), 2);
+        assert!(got[0] > streams[0], "gate*value must lift stream 0");
+        assert!(got[0] < streams[0] + 1.0, "gate is a sigmoid fraction");
+        assert_eq!(got[1], streams[1]);
+        assert!(got.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn streaming_open_rejects_unknown_layer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_st(dir.path());
+        let err = super::StreamingEngramTables::open(dir.path(), &[7], 8).unwrap_err();
+        assert!(
+            err.to_string().contains("layers.7.engram.embed.weight"),
+            "missing tensor must name the key, got: {err}"
+        );
+    }
+
+    #[test]
+    fn streaming_row_out_of_range_is_loud() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_st(dir.path());
+        let tables = super::StreamingEngramTables::open(dir.path(), &[0], 8).unwrap();
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tables.rows(0, &[4])));
+        assert!(caught.is_err(), "row 4 of a 4-row table must panic");
     }
 }

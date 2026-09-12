@@ -22,6 +22,21 @@ use crate::tensor::TensorError;
 /// debug assert, not a silent decode).
 fn ue8m0_to_fp32(e: u8) -> f32 {
     debug_assert!(e != 0xFF, "UE8M0 NaN must be rejected by the caller");
+    ue8m0_scale(e).expect("ue8m0_to_fp32 called with the NaN byte")
+}
+
+/// Shared UE8M0 factor for MXFP8 decoders whose block geometry is not
+/// the fixed 32-wide row: the engram embed rows (one scale per
+/// contiguous group) and the 2D `wkv` blocks (`weight[o, i] *
+/// scale[o / bh, i / bw]`). Bit-identical to the factor inside
+/// [`dequantize_mxfp8_block`] (same bit construction, per-element
+/// multiply), so a 32-wide group decodes exactly like the block entry
+/// point. Returns `None` on the NaN byte (`0xFF`) — the caller must
+/// fail loudly, never substitute a silent scale.
+pub(crate) fn ue8m0_scale(e: u8) -> Option<f32> {
+    if e == 0xFF {
+        return None;
+    }
     let bits = if e == 0 {
         // 2^-127: below the f32 normal floor, exact as a subnormal.
         0x0040_0000u32
@@ -29,7 +44,7 @@ fn ue8m0_to_fp32(e: u8) -> f32 {
         // 2^(e-127): normalized f32 with exponent field e.
         (e as u32) << 23
     };
-    f32::from_bits(bits)
+    Some(f32::from_bits(bits))
 }
 
 /// Dequantize one MXFP8 block (32 E4M3 values, one UE8M0 scale) to f32.
@@ -185,5 +200,22 @@ mod tests {
         assert_eq!(DType::MXFP8.size_for_elements(32), 33);
         assert!(DType::MXFP8.is_quantized());
         assert_eq!(DType::MXFP8.name(), "MXFP8");
+    }
+
+    /// The shared UE8M0 factor the engram row/2D decoders use must agree
+    /// bit-for-bit with the block decoder on a unit-value block, and must
+    /// refuse the NaN byte instead of decoding it.
+    #[test]
+    fn ue8m0_scale_factor_matches_block_decoder() {
+        for e in [0u8, 1, 126, 127, 128, 130, 200, 254] {
+            let values = [0x38u8; 32]; // 1.0
+            let mut out = [0.0f32; 32];
+            dequantize_mxfp8_block(&values, e, &mut out).unwrap();
+            let factor = super::ue8m0_scale(e).unwrap();
+            for &v in &out {
+                assert_eq!(v.to_bits(), factor.to_bits(), "e={e}");
+            }
+        }
+        assert!(super::ue8m0_scale(0xFF).is_none());
     }
 }

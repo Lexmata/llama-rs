@@ -37,6 +37,7 @@ use crate::model::csa2::{
     Csa2Compressor, Csa2CompressorState, Csa2Indexer, Csa2IndexerConfig, Csa2WindowCache,
     SharedAttentionRuntime, csa2_attend, csa2_grouped_o, csa2_rope_in_place,
 };
+use crate::model::engram::{AttachedEngram, NgramHashState};
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{Linear, RMSNorm};
 use crate::model::moe::{ExpertBank, ExpertExecutor, MoeExpert};
@@ -64,7 +65,7 @@ pub struct DeepSeekV41Layer {
     /// Whether this layer owns an indexer (member of `index_source`).
     pub is_index_source: bool,
     /// Whether this layer takes engram memory (member of
-    /// `engram_layer_ids`; stubbed until Plan 4).
+    /// `engram_layer_ids`; identity until tables attach).
     pub is_engram: bool,
     /// Query LoRA down-projection, GGUF `[hidden, q_lora]`.
     pub attn_q_a: Tensor,
@@ -207,6 +208,10 @@ pub struct DeepSeekV41Cache {
     /// columns, embedding table), built lazily on the first forward and
     /// kept across `reset()` (which only forgets positions).
     pub(crate) prepared: Option<V41SeqPrep>,
+    /// Engram n-gram hash history, sized to `max_seq_len`. Present once
+    /// tables attach (lazily, on the first attached forward); `reset()`
+    /// zeroes it alongside the positions.
+    pub engram_hash: Option<NgramHashState>,
 }
 
 impl DeepSeekV41Cache {
@@ -225,6 +230,9 @@ impl DeepSeekV41Cache {
         }
         self.shared.reset();
         self.seq_len = 0;
+        if let Some(hash) = self.engram_hash.as_mut() {
+            hash.cache.fill(0);
+        }
     }
 }
 
@@ -233,8 +241,9 @@ impl DeepSeekV41Cache {
 /// Hyper-connection blocks thread `hc_mult` residual streams per token;
 /// attention uses the previous layer's FFN mix and the FFN uses the
 /// current attention's mix (chained `pre_mix`, exactly like the reference
-/// `Block.forward`). Engram layers run their block normally with the
-/// engram transform stubbed to identity (see [`ENGRAM_FWD_WARNED`]).
+/// `Block.forward`). Engram layers run their block with the engram
+/// transform once tables attach ([`Self::attach_engram_tables`]); until
+/// then the transform is identity (see [`ENGRAM_FWD_WARNED`]).
 #[derive(Debug)]
 pub struct DeepSeekV41Model {
     config: ModelConfig,
@@ -255,9 +264,14 @@ pub struct DeepSeekV41Model {
     pub head_dim: usize,
     /// Hyper-connection multiplier, solved from `hc_*_base`.
     pub hc_mult: usize,
-    /// True while any layer takes engram memory: the tables are absent
-    /// from the GGUF, so those layers run as identity until Plan 4.
+    /// True while any layer takes engram memory AND no tables attached:
+    /// those layers run as identity. Flips to false once
+    /// [`Self::attach_engram_tables`] succeeds.
     pub engram_stubbed: bool,
+    /// Attached engram state (streaming ST tables + per-layer blocks).
+    /// `None` until [`Self::attach_engram_tables`] succeeds — the stock
+    /// GGUF-only path, where engram layers run as identity.
+    pub engram_attached: Option<AttachedEngram>,
     /// Plan-3 expert-parallel state (`None` on the stock single-node
     /// path). Set once at load by [`Self::enable_expert_parallel`].
     #[cfg(feature = "distributed")]
@@ -365,7 +379,91 @@ impl DeepSeekV41Model {
             seq_len: 0,
             max_seq_len: max_seq,
             prepared: None,
+            engram_hash: None,
         })
+    }
+
+    /// Whether streaming engram tables are attached (engram layers run
+    /// their [`EngramBlock`](crate::model::engram::EngramBlock) transform).
+    pub fn has_engram_tables(&self) -> bool {
+        self.engram_attached.is_some()
+    }
+
+    /// Attach engram tables from the ST sidecar at `dir`
+    /// (`model.safetensors.index.json` + shards): resolves each engram
+    /// layer's embed ranges and decodes its `wkv`/`q`/`k` weights, then
+    /// flips [`Self::engram_stubbed`] off with an info log. The model
+    /// must have engram layers; failures leave the model stubbed and
+    /// return the cause (the build-time sidecar hook downgrades that to
+    /// a warning instead).
+    pub fn attach_engram_tables(&mut self, dir: &std::path::Path) -> ModelResult<()> {
+        let ids = self
+            .config
+            .v41_attn
+            .as_ref()
+            .map(|v| v.engram_layer_ids.clone())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Err(ModelError::ConfigError(
+                "V41 engram attach needs engram_layer_ids, found none".into(),
+            ));
+        }
+        let attached = AttachedEngram::attach(
+            dir,
+            &ids,
+            self.config.hidden_size,
+            self.hc_mult,
+            self.config.norm_eps,
+            crate::model::engram::DEFAULT_ENGRAM_CACHE_ROWS,
+        )
+        .map_err(|e| {
+            ModelError::ConfigError(format!(
+                "V41 engram attach from {} failed: {e}",
+                dir.display()
+            ))
+        })?;
+        let blocks = attached.block_count();
+        self.engram_attached = Some(attached);
+        self.engram_stubbed = false;
+        tracing::info!(
+            "V41 engram tables attached from {} (layers {ids:?}, {blocks} blocks)",
+            dir.display()
+        );
+        Ok(())
+    }
+
+    /// Engram ordinal (position in `engram_layer_ids`) for a global layer
+    /// index, or `None` when the layer takes no engram memory.
+    fn engram_ordinal(&self, layer_idx: usize) -> Option<usize> {
+        self.config
+            .v41_attn
+            .as_ref()?
+            .engram_layer_ids
+            .iter()
+            .position(|&id| id == u32::try_from(layer_idx).unwrap_or(u32::MAX))
+    }
+}
+
+/// Build-time ST sidecar hook: when [`ENGRAM_DIR_ENV`](crate::model::engram::ENGRAM_DIR_ENV)
+/// names a directory, attach tables now so the first forward already runs
+/// them. Unset/empty means GGUF-only (stubbed warnings stand); an
+/// unusable directory warns loudly and stays stubbed rather than failing
+/// the load — the GGUF remains the primary artifact.
+fn maybe_attach_engram_sidecar(model: &mut DeepSeekV41Model) {
+    let dir = match std::env::var(crate::model::engram::ENGRAM_DIR_ENV) {
+        Ok(dir) if !dir.is_empty() => dir,
+        _ => return,
+    };
+    if model
+        .config
+        .v41_attn
+        .as_ref()
+        .is_none_or(|v| v.engram_layer_ids.is_empty())
+    {
+        return;
+    }
+    if let Err(e) = model.attach_engram_tables(std::path::Path::new(&dir)) {
+        tracing::warn!("V41 engram sidecar {dir} unusable ({e}); layers run stubbed");
     }
 }
 
@@ -1687,6 +1785,14 @@ impl DeepSeekV41Model {
         if cache.prepared.is_none() {
             cache.prepared = Some(V41SeqPrep::prepare(self)?);
         }
+        // Engram hash history is sized to the sequence, like the
+        // prepared weights it is built once per cache and survives
+        // `reset()` (which zeroes it). Lazily here — not in
+        // `create_cache` — so tables attached after context creation
+        // still engage on the next forward.
+        if self.engram_attached.is_some() && cache.engram_hash.is_none() {
+            cache.engram_hash = Some(NgramHashState::new(cache.max_seq_len));
+        }
         let (rope_dim, dense_rope, compress_rope) = v41_rope_tables(&self.config, self.head_dim)?;
         if cache.layers.len() != self.layers.len() {
             return Err(ModelError::ConfigError(format!(
@@ -1711,6 +1817,22 @@ impl DeepSeekV41Model {
             pre_mix.fill(0.0);
             pre_mix[0] = 1.0;
             let position = cache.seq_len;
+            // Engram hashes are computed once per token (the call
+            // advances the hash cache), then sliced per layer inside
+            // `run_token` — hashing once per engram layer would record
+            // the token twice and shift every later n-gram. Text-only
+            // inference has no image spans, so the mask is always `None`
+            // (every position participates). Computed here rather than
+            // in `run_token` because that function holds `cache.prepared`
+            // borrowed across its layer loop.
+            let engram_hashes = if self.engram_attached.is_some() {
+                let state = cache.engram_hash.as_mut().ok_or_else(|| {
+                    ModelError::ConfigError("V41 engram attached but hash state missing".into())
+                })?;
+                Some(state.hash_positions(&[token], position))
+            } else {
+                None
+            };
             last_streams = self.run_token(
                 token,
                 position,
@@ -1719,6 +1841,7 @@ impl DeepSeekV41Model {
                 cache,
                 backend,
                 rope_dim,
+                engram_hashes.as_ref(),
             )?;
             cache.seq_len += 1;
         }
@@ -1743,6 +1866,10 @@ impl DeepSeekV41Model {
     /// chained `pre_mix` (attention reads the previous mix, the FFN reads
     /// the current attention's mix, and the outgoing mix is the current
     /// FFN's). Returns the `[hc_mult * hidden]` output streams.
+    ///
+    /// `engram_hashes` is this token's hash slice (`None` unless tables
+    /// are attached), computed once per token by the caller — see
+    /// `final_hidden_with_cache`.
     #[allow(clippy::too_many_arguments)]
     fn run_token(
         &self,
@@ -1753,6 +1880,7 @@ impl DeepSeekV41Model {
         cache: &mut DeepSeekV41Cache,
         backend: &dyn Backend,
         rope_dim: usize,
+        engram_hashes: Option<&Vec<Vec<Vec<i64>>>>,
     ) -> ModelResult<Vec<f32>> {
         let hidden = self.config.hidden_size;
         let mult = self.hc_mult;
@@ -1763,20 +1891,34 @@ impl DeepSeekV41Model {
         let mut streams = emb.repeat(mult);
         let top_k = self.config.num_experts_per_token;
         for (li, layer) in self.layers.iter().enumerate() {
-            // Engram transform stubbed to identity until Plan 4 (the
-            // block itself still runs); loud once per process.
+            // Reference `Transformer.forward`: the engram transform runs
+            // on the incoming streams BEFORE the block's attention/FFN.
+            // Attached tables run the real block; without them the layer
+            // is identity (loud once per process).
             if layer.is_engram {
-                ENGRAM_FWD_WARNED.call_once(|| {
-                    tracing::warn!(
-                        "V41 engram transform is STUBBED (identity) on layers {:?}: \
-                         tables attach in Plan 4",
-                        self.config
-                            .v41_attn
-                            .as_ref()
-                            .map(|v| v.engram_layer_ids.clone())
-                            .unwrap_or_default()
-                    );
-                });
+                match (&self.engram_attached, engram_hashes) {
+                    (Some(eng), Some(hashes)) => {
+                        let ord = self.engram_ordinal(li).ok_or_else(|| {
+                            ModelError::ConfigError(format!(
+                                "V41 layer {li} is flagged engram but absent from engram_layer_ids"
+                            ))
+                        })?;
+                        streams = eng.transform(ord, streams, &hashes[0]);
+                    }
+                    _ => {
+                        ENGRAM_FWD_WARNED.call_once(|| {
+                            tracing::warn!(
+                                "V41 engram transform is STUBBED (identity) on layers {:?}: \
+                                 tables attach in Plan 4",
+                                self.config
+                                    .v41_attn
+                                    .as_ref()
+                                    .map(|v| v.engram_layer_ids.clone())
+                                    .unwrap_or_default()
+                            );
+                        });
+                    }
+                }
             }
             let lp = &prep.layers[li];
             // Attention sub-block: mixes from the streams, input from the
@@ -2524,19 +2666,27 @@ fn build_deepseek_v41_model_inner(
         );
     }
 
-    Ok(DeepSeekV41Model {
-        config,
-        architecture: Architecture::DeepSeekV41,
-        layers,
-        token_embd,
-        output_norm,
-        output_weight,
-        q_lora_rank,
-        head_dim,
-        hc_mult,
-        engram_stubbed,
-        #[cfg(feature = "distributed")]
-        expert_parallel: None,
+    Ok({
+        let mut model = DeepSeekV41Model {
+            config,
+            architecture: Architecture::DeepSeekV41,
+            layers,
+            token_embd,
+            output_norm,
+            output_weight,
+            q_lora_rank,
+            head_dim,
+            hc_mult,
+            engram_stubbed,
+            engram_attached: None,
+            #[cfg(feature = "distributed")]
+            expert_parallel: None,
+        };
+        // Task 4: the ST sidecar is not part of the GGUF, so tables
+        // attach after the build when `LLAMA_RS_ENGRAM_DIR` names one.
+        // Absent/unusable sidecar keeps the stubbed warnings above.
+        maybe_attach_engram_sidecar(&mut model);
+        model
     })
 }
 
@@ -3270,6 +3420,91 @@ mod tests {
         assert_eq!(cache.layers[0].compress_slots, 0);
         assert_eq!(cache.layers[1].compress_slots, CTX / 2 + 1);
         assert_eq!(cache.max_seq_len, CTX);
+    }
+
+    /// Fabricated engram ST sidecar sized to the tiny fixture geometry
+    /// (`H = 8`, `MULT = 2`, engram layer 1): embed `[16, 2]`, wkv
+    /// `[24, 48]` (`dim*(hc+1)` rows, `24 hash cols * head_dim 2`), q/k
+    /// `[2, 8]` BF16. All zeros (E4M3 `0x00`, UE8M0 `e = 127`, BF16
+    /// `1.0`), so the attached block is well-formed but contributes
+    /// nothing yet — this pins attach/validation, not gate math.
+    fn write_tiny_engram_sidecar(dir: &std::path::Path) {
+        use crate::safetensors::SafeTensorsDtype;
+        let n_embed = "layers.1.engram.embed.weight".to_string();
+        let n_embed_scale = "layers.1.engram.embed.scale".to_string();
+        let n_wkv = "layers.1.engram.wkv.weight".to_string();
+        let n_wkv_scale = "layers.1.engram.wkv.scale".to_string();
+        let n_q = "layers.1.engram.q_weight".to_string();
+        let n_k = "layers.1.engram.k_weight".to_string();
+        crate::safetensors::reader::write_test_safetensors(
+            dir,
+            &[
+                (
+                    n_embed.as_str(),
+                    vec![16, 2],
+                    SafeTensorsDtype::F8E4M3,
+                    vec![0u8; 16 * 2],
+                ),
+                (
+                    n_embed_scale.as_str(),
+                    vec![16, 2],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![127u8; 16 * 2],
+                ),
+                (
+                    n_wkv.as_str(),
+                    vec![24, 48],
+                    SafeTensorsDtype::F8E4M3,
+                    vec![0u8; 24 * 48],
+                ),
+                (
+                    n_wkv_scale.as_str(),
+                    vec![24, 48],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![127u8; 24 * 48],
+                ),
+                (
+                    n_q.as_str(),
+                    vec![2, 8],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes(&[1.0; 16]),
+                ),
+                (
+                    n_k.as_str(),
+                    vec![2, 8],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes(&[1.0; 16]),
+                ),
+            ],
+        );
+    }
+
+    // Task 4 (TDD RED): attaching a fabricated ST sidecar flips the stub
+    // flag and builds one block for layer 1; a missing sidecar errors and
+    // the model stays stubbed.
+    #[test]
+    fn engram_attach_flips_stub_flag() {
+        let (_dir, loader) = load_fixture(false);
+        let mut model = build_deepseek_v41_model(&loader).unwrap();
+        assert!(model.engram_stubbed);
+
+        let sidecar = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_sidecar(sidecar.path());
+        model.attach_engram_tables(sidecar.path()).unwrap();
+        assert!(!model.engram_stubbed);
+        assert!(model.has_engram_tables());
+
+        let (_dir2, loader2) = load_fixture(false);
+        let mut missing = build_deepseek_v41_model(&loader2).unwrap();
+        let err = missing
+            .attach_engram_tables(std::path::Path::new("/nonexistent-engram-dir"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("engram"),
+            "attach failure must name engram, got: {err}"
+        );
+        assert!(missing.engram_stubbed);
+        assert!(!missing.has_engram_tables());
     }
 
     // Task 5 (TDD RED): V4.1 hyper-connection mixes match the reference
