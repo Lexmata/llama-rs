@@ -118,6 +118,15 @@ pub struct EngineConfig {
     /// guarantees token-identical output to plain greedy decoding.
     pub use_mtp: bool,
 
+    /// Use DeepSeek V4.1 DSpark speculative decoding when the model has an
+    /// attached draft (ST sidecar). Greedy (temperature 0) only — the
+    /// DSpark loop guarantees token-identical output to plain greedy
+    /// decoding, same contract as `use_mtp` but a separate block-draft
+    /// rule. Coordinator-local; has no effect on GPU/distributed paths
+    /// (the model hook returns `None` there and generation falls back to
+    /// plain decode with a warning).
+    pub use_dspark: bool,
+
     /// Opt-in expert weight streaming (phase 1: CPU + GGUF). When `Some`,
     /// routed MoE experts are fetched from disk on demand through an
     /// `ExpertStore` instead of being fully resident. Not part of the TOML
@@ -165,6 +174,7 @@ impl Default for EngineConfig {
             hailo_config: None,
             kv_cache_type: crate::model::KVCacheType::F32,
             use_mtp: false,
+            use_dspark: false,
             streaming: None,
             distributed_cluster: None,
             dsa_enabled: true,
@@ -1988,6 +1998,40 @@ impl Engine {
         Ok(trimmed.trim().to_string())
     }
 
+    /// Report a DSpark run's counters and decode its tokens. Same shared-
+    /// backend discipline as [`Self::finish_mtp`]: one trim path so
+    /// `--dspark` cannot drift from plain decode in what it prints.
+    fn finish_dspark(
+        &self,
+        generated: &[u32],
+        stats: crate::model::speculative::DsparkStats,
+        eos: u32,
+    ) -> Result<String, EngineError> {
+        // eprintln, not tracing: requested output, not a log record.
+        eprintln!(
+            "DSpark: drafted {} accepted {} ({:.0}% acceptance), \
+             draft {:.1}ms verify {:.1}ms",
+            stats.drafted,
+            stats.accepted,
+            100.0 * stats.accepted as f32 / stats.drafted.max(1) as f32,
+            stats.draft_time.as_secs_f64() * 1000.0,
+            stats.verify_time.as_secs_f64() * 1000.0,
+        );
+        let end = generated
+            .iter()
+            .position(|&t| t == eos)
+            .unwrap_or(generated.len());
+        let decoded = self.tokenizer.decode(&generated[..end])?;
+        let mut trimmed = decoded.as_str();
+        for pattern in self.chat_template.stop_patterns() {
+            if let Some(idx) = trimmed.find(pattern) {
+                trimmed = &trimmed[..idx];
+                break;
+            }
+        }
+        Ok(trimmed.trim().to_string())
+    }
+
     /// Generate text from a prompt.
     ///
     /// The prompt is automatically wrapped with the detected chat template
@@ -2361,6 +2405,37 @@ impl Engine {
                     None => tracing::warn!(
                         "--mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
                          head (and, on the CPU path, an MLA cache); running plain decode"
+                    ),
+                }
+            }
+        }
+
+        // DSpark speculative decoding: greedy-only, V4.1 models with
+        // attached draft weights. Token-identical to the plain path by
+        // design, same greedy-only rationale as the MTP branch above (the
+        // draft/verify draws would otherwise perturb the sampler RNG
+        // order). One hook (`Model::dspark_generate`); `None` means "this
+        // model/backend pair cannot draft" and is a fall-back, not an
+        // error.
+        if self.engine_config.use_dspark {
+            if self.sampler_config.temperature != 0.0 {
+                tracing::warn!(
+                    "--dspark requires greedy decoding (temperature 0); \
+                     running plain decode"
+                );
+            } else {
+                let eos = self.tokenizer.special_tokens.eos_token_id;
+                match self
+                    .model
+                    .dspark_generate(&tokens, &mut ctx, max_tokens, eos, &mut sampler)
+                {
+                    Some(run) => {
+                        let (generated, stats) = run.map_err(EngineError::Model)?;
+                        return self.finish_dspark(&generated, stats, eos);
+                    }
+                    None => tracing::warn!(
+                        "--dspark needs a DeepSeek-V4.1 model with attached DSpark \
+                         draft weights (ST sidecar) and a V41 cache; running plain decode"
                     ),
                 }
             }
@@ -4551,5 +4626,12 @@ mod unimplemented_forward_path_tests {
                 "{arch:?} has a forward path and must load"
             );
         }
+    }
+
+    /// DSpark speculation is opt-in (like `--mtp`): default configs decode
+    /// plain greedy, never draft.
+    #[test]
+    fn dspark_flag_defaults_off() {
+        assert!(!crate::engine::EngineConfig::default().use_dspark);
     }
 }

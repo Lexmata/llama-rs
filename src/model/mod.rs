@@ -608,6 +608,31 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Generate with V41 DSpark speculative decoding, or `None` when this
+    /// model/backend pair cannot: no attached DSpark draft weights, or (on
+    /// the CPU path) no V41 cache in `ctx`.
+    ///
+    /// Same "run it" hook shape as [`Model::mtp_generate`] (a driver cannot
+    /// be handed out by reference: the draft run owns per-run window state),
+    /// but a separate rule: DSpark drafts a block of tokens with markov
+    /// chaining, not one MTP token, so the draft-1/verify-2 policy in
+    /// [`speculative::mtp_generate`] does not fit. The contract is the same —
+    /// greedy token-identical to plain decode — and greedy-only for the same
+    /// sampler-RNG-order reason documented on the engine's MTP path.
+    ///
+    /// `None` is the "fall back to plain decode" signal, not an error.
+    fn dspark_generate(
+        &self,
+        prompt: &[u32],
+        ctx: &mut InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<ModelResult<(Vec<u32>, speculative::DsparkStats)>> {
+        let _ = (prompt, ctx, max_tokens, eos_token, sampler);
+        None
+    }
+
     /// Get maximum sequence length
     fn max_seq_len(&self) -> usize {
         self.config().max_seq_len

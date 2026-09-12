@@ -604,7 +604,7 @@ pub trait SpeculativeBackend {
 /// out of the draft head's logits. Deliberately NOT the sampler: the draft is
 /// only a proposal, and running the sampler here would consume its RNG state
 /// on a token that may be thrown away, perturbing the verified stream.
-fn argmax_logit(logits: &Tensor) -> ModelResult<u32> {
+pub(crate) fn argmax_logit(logits: &Tensor) -> ModelResult<u32> {
     let d = logits.as_f32()?;
     Ok(d.iter()
         .enumerate()
@@ -727,6 +727,27 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
     }
 
     Ok((generated, stats))
+}
+
+/// Counters from a V41 DSpark-speculative generation run.
+///
+/// Mirrors [`MtpStats`] field-for-field (including the timing split, for the
+/// same reason: the acceptance rate alone cannot say whether speculation was
+/// a net win). `drafted` counts proposed draft tokens — only tokens the
+/// driver actually verifies, so a confidence-truncated tail is neither
+/// drafted nor accepted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DsparkStats {
+    /// Draft tokens proposed (and verified). Always `>= accepted`.
+    pub drafted: usize,
+    /// Drafts the main model agreed with. Always `<= drafted`.
+    pub accepted: usize,
+    /// Wall-clock spent in the draft stack (including per-slot argmax picks),
+    /// and in main-model verification. The prompt prefill and the
+    /// non-speculative fall-back steps are main-model work speculation
+    /// neither adds nor avoids, so they count toward neither.
+    pub draft_time: std::time::Duration,
+    pub verify_time: std::time::Duration,
 }
 
 #[cfg(test)]

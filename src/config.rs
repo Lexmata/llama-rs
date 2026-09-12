@@ -483,6 +483,7 @@ impl Config {
             hailo_config: None,
             kv_cache_type: parse_kv_cache_type(&self.model.kv_cache_type),
             use_mtp: false,
+            use_dspark: false,
             streaming: None,
             distributed_cluster: None,
             dsa_enabled: true,

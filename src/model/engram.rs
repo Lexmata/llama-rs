@@ -49,7 +49,7 @@ pub const ENGRAM_GATE_CLAMP: f32 = 1e-6;
 /// start of the sequence; the tail past the start is replaced by the pad
 /// id. `cache` carries the compressed history across the prefill/decode
 /// split, so chunks must be fed contiguously from position 0.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NgramHashState {
     /// Compressed-token history (`cache[pos]`), carried across calls.
     /// Length is the `max_seq_len` given to [`NgramHashState::new`].

@@ -42,7 +42,9 @@ use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{Linear, RMSNorm};
 use crate::model::moe::{ExpertBank, ExpertExecutor, MoeExpert};
 use crate::model::rope_yarn::{YarnParams, build_yarn_inv_freq};
+use crate::model::speculative::{DsparkStats, argmax_logit};
 use crate::model::{Architecture, InferenceContext, Model, ModelConfig};
+use crate::sampling::Sampler;
 use crate::tensor::{DType, Tensor};
 
 /// One V4.1 transformer block: raw weights now, math in Tasks 3-5.
@@ -168,7 +170,7 @@ pub struct DeepSeekV41Layer {
 ///
 /// `#[non_exhaustive]` for the same future-extension reason as
 /// [`DeepSeekV41Layer`]; all current fields stay `pub`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DeepSeekV41LayerCache {
     /// Sliding-window ring slots (from `attention.sliding_window`).
@@ -191,7 +193,7 @@ pub struct DeepSeekV41LayerCache {
 }
 
 /// Per-sequence V4.1 cache: one entry per layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DeepSeekV41Cache {
     /// Per-layer caches (window ring + compressor + owned source buffers).
@@ -212,6 +214,13 @@ pub struct DeepSeekV41Cache {
     /// tables attach (lazily, on the first attached forward); `reset()`
     /// zeroes it alongside the positions.
     pub engram_hash: Option<NgramHashState>,
+    /// Last token's concatenated DSpark target-layer means (the reference
+    /// `Transformer.forward`'s `main_hidden`: each target layer's input
+    /// streams averaged over the `hc_mult` copies, concatenated). Stashed
+    /// by every forward while a draft is attached so `forward_spec` can
+    /// project it without re-running the stack; `None` on the stock path.
+    /// `reset()` drops it with the positions.
+    pub dspark_main_hidden: Option<Vec<f32>>,
 }
 
 impl DeepSeekV41Cache {
@@ -233,6 +242,7 @@ impl DeepSeekV41Cache {
         if let Some(hash) = self.engram_hash.as_mut() {
             hash.cache.fill(0);
         }
+        self.dspark_main_hidden = None;
     }
 }
 
@@ -272,6 +282,12 @@ pub struct DeepSeekV41Model {
     /// `None` until [`Self::attach_engram_tables`] succeeds — the stock
     /// GGUF-only path, where engram layers run as identity.
     pub engram_attached: Option<AttachedEngram>,
+    /// Attached DSpark draft state (draft stages + markov/confidence
+    /// heads). `None` until [`Self::attach_dspark_tables`] succeeds or a
+    /// test installs one directly — the stock GGUF-only path, which
+    /// decodes plain greedy. Draft weights live in the ST sidecar, never
+    /// the GGUF (which still refuses `mtp.*` tensors at load).
+    pub dspark_attached: Option<DsparkDraft>,
     /// Plan-3 expert-parallel state (`None` on the stock single-node
     /// path). Set once at load by [`Self::enable_expert_parallel`].
     #[cfg(feature = "distributed")]
@@ -309,6 +325,34 @@ impl Model for DeepSeekV41Model {
 
     fn config(&self) -> &ModelConfig {
         &self.config
+    }
+
+    /// CPU DSpark speculative decoding, via [`DeepSeekV41Model::dspark_generate`].
+    /// `None` when no draft weights are attached, or when `ctx` carries no
+    /// V41 cache to drive them against — both are "fall back to plain
+    /// decode", not errors (mirrors the V3 `mtp_generate` override).
+    fn dspark_generate(
+        &self,
+        prompt: &[u32],
+        ctx: &mut InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<ModelResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
+        if !self.has_dspark() {
+            return None;
+        }
+        let backend = Arc::clone(&ctx.backend);
+        let cache = ctx.v41_cache.as_mut()?;
+        Some(DeepSeekV41Model::dspark_generate(
+            self,
+            prompt,
+            cache,
+            backend.as_ref(),
+            max_tokens,
+            eos_token,
+            sampler,
+        ))
     }
 
     fn architecture(&self) -> Architecture {
@@ -380,6 +424,7 @@ impl DeepSeekV41Model {
             max_seq_len: max_seq,
             prepared: None,
             engram_hash: None,
+            dspark_main_hidden: None,
         })
     }
 
@@ -442,6 +487,240 @@ impl DeepSeekV41Model {
             .iter()
             .position(|&id| id == u32::try_from(layer_idx).unwrap_or(u32::MAX))
     }
+
+    /// Whether DSpark draft weights are attached (speculative block
+    /// drafting is available).
+    pub fn has_dspark(&self) -> bool {
+        self.dspark_attached.is_some()
+    }
+
+    /// Attach DSpark draft weights from the ST sidecar at `dir`
+    /// (`model.safetensors.index.json` + shards): resolves every draft
+    /// stage's `mtp.*` tensors, decodes them to F32, and builds the
+    /// [`DsparkDraft`]. The model must carry `dspark_target_layer_ids`;
+    /// failures leave any previous draft in place and return the cause
+    /// (the build-time sidecar hook downgrades that to a warning).
+    ///
+    /// PROVISIONAL (Task 6 grounds it against real shards): the sidecar
+    /// namespace is the checkpoint namespace (`mtp.{stage}.{tensor}`,
+    /// with `.weight` and `model.`-prefixed fallbacks per tensor); 2D
+    /// tensors read ST row-major `[out, in]` (reused byte-identical as
+    /// GGUF `[in, out]`, the same trick `SafeTensorsLoader` uses); fused
+    /// experts read `[n_exp, out, in]` and transpose per expert into
+    /// GGUF `[in, out, n_exp]`; markov tables stay row-major
+    /// `[vocab, rank]`. Dtypes accepted: F32/BF16/F16, decoded to F32 at
+    /// attach (a 1-stage draft stays small; native-dtype draft weights are
+    /// follow-up work).
+    pub fn attach_dspark_tables(&mut self, dir: &std::path::Path) -> ModelResult<()> {
+        let targets = self
+            .config
+            .v41_attn
+            .as_ref()
+            .map(|v| v.dspark_target_layers.clone())
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return Err(ModelError::ConfigError(
+                "V41 DSpark attach needs dspark_target_layer_ids, found none".into(),
+            ));
+        }
+        let shards = crate::safetensors::ShardedSafeTensors::open(dir).map_err(|e| {
+            ModelError::ConfigError(format!(
+                "V41 DSpark sidecar {} unusable: {e}",
+                dir.display()
+            ))
+        })?;
+        // Stage discovery: stages are numbered from 0; the first gap ends
+        // the scan (a hole would silently reorder stages, so refuse it).
+        let mut stages = Vec::new();
+        for i in 0..64u32 {
+            if dspark_stage_present(&shards, i) {
+                stages.push(i);
+            } else {
+                break;
+            }
+        }
+        if stages.is_empty() {
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark sidecar {} carries no mtp.0.attn_norm (tried {}); \
+                 draft weights live in the ST sidecar, never the GGUF",
+                dir.display(),
+                dspark_candidates(0, "attn_norm").join(", ")
+            )));
+        }
+        let hidden = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        let eps = self.config.norm_eps;
+        let n_last = stages.len() - 1;
+        let mut draft_layers = Vec::with_capacity(stages.len());
+        let mut main_proj = None;
+        let mut main_norm = None;
+        let mut draft_norm = None;
+        let mut markov_embed = None;
+        let mut markov_head = None;
+        let mut confidence_proj = None;
+        for (s, &stage) in stages.iter().enumerate() {
+            let tn = |base: &str| {
+                dspark_resolve_f32(&shards, stage, base)
+                    .map_err(|e| ModelError::ConfigError(format!("V41 DSpark stage {stage}: {e}")))
+            };
+            let t2 = |base: &str, what: &str| -> ModelResult<Tensor> {
+                let (data, shape) = tn(base)?;
+                if shape.len() != 2 {
+                    return Err(ModelError::ConfigError(format!(
+                        "V41 DSpark stage {stage} {base}: need 2D [out, in], got {shape:?}"
+                    )));
+                }
+                // Same-bytes trick as `SafeTensorsLoader`: ST row-major
+                // `[out, in]` bytes are GGUF column-major `[in, out]` bytes.
+                Tensor::from_f32(&data, vec![shape[1], shape[0]])
+                    .map_err(|e| ModelError::ConfigError(format!("{what}: {e}")))
+            };
+            let t1 = |base: &str, what: &str| -> ModelResult<Tensor> {
+                let (data, shape) = tn(base)?;
+                if shape.len() != 1 {
+                    return Err(ModelError::ConfigError(format!(
+                        "V41 DSpark stage {stage} {base}: need 1D, got {shape:?}"
+                    )));
+                }
+                Tensor::from_f32(&data, shape)
+                    .map_err(|e| ModelError::ConfigError(format!("{what}: {e}")))
+            };
+            let norm = |base: &str| -> ModelResult<RMSNorm> {
+                let t = t1(base, base)?;
+                RMSNorm::new(t, eps)
+                    .map_err(|e| ModelError::ConfigError(format!("dspark.{s}.{base} norm: {e}")))
+            };
+            if s == 0 {
+                let (data, shape) = tn("main_proj")?;
+                if shape.len() != 2 {
+                    return Err(ModelError::ConfigError(format!(
+                        "V41 DSpark stage {stage} main_proj: need 2D, got {shape:?}"
+                    )));
+                }
+                main_proj = Some(
+                    Tensor::from_f32(&data, vec![shape[1], shape[0]])
+                        .map_err(|e| ModelError::ConfigError(format!("dspark main_proj: {e}")))?,
+                );
+                main_norm = Some(norm("main_norm")?);
+            }
+            if s == n_last {
+                draft_norm = Some(norm("norm")?);
+                let (data, shape) = tn("markov_embed")?;
+                markov_embed = Some((data, shape));
+                let (data, shape) = tn("markov_head")?;
+                markov_head = Some((data, shape));
+                let (data, shape) = tn("confidence_proj")?;
+                if shape.len() != 1 {
+                    return Err(ModelError::ConfigError(format!(
+                        "V41 DSpark stage {stage} confidence_proj: need 1D, got {shape:?}"
+                    )));
+                }
+                confidence_proj = Some(data);
+            }
+            let (gate_data, gate_shape) = tn("ffn_gate_exps")?;
+            let (up_data, up_shape) = tn("ffn_up_exps")?;
+            let (down_data, down_shape) = tn("ffn_down_exps")?;
+            let gate = dspark_fused_experts(&gate_data, &gate_shape, stage, "gate")?;
+            let up = dspark_fused_experts(&up_data, &up_shape, stage, "up")?;
+            let down = dspark_fused_experts(&down_data, &down_shape, stage, "down")?;
+            draft_layers.push(DeepSeekV41Layer {
+                attn_norm: norm("attn_norm")?,
+                ffn_norm: norm("ffn_norm")?,
+                compress_ratio: 0,
+                is_kv_source: false,
+                is_index_source: false,
+                is_engram: false,
+                attn_q_a: t2("attn_q_a", "attn_q_a")?,
+                attn_q_b: t2("attn_q_b", "attn_q_b")?,
+                attn_kv: t2("attn_kv", "attn_kv")?,
+                attn_sinks: t1("attn_sinks", "attn_sinks")?,
+                attn_output_a: t2("attn_output_a", "attn_output_a")?,
+                attn_output_b: t2("attn_output_b", "attn_output_b")?,
+                attn_q_a_norm: t1("attn_q_a_norm", "attn_q_a_norm")?,
+                attn_kv_a_norm: t1("attn_kv_a_norm", "attn_kv_a_norm")?,
+                compressor_kv: None,
+                compressor_gate: None,
+                compressor_norm: None,
+                indexer_q_b: None,
+                indexer_proj: None,
+                indexer_k: None,
+                indexer_k_norm: None,
+                ffn_gate_inp: t2("ffn_gate_inp", "ffn_gate_inp")?,
+                exp_probs_b: t1("exp_probs_b", "exp_probs_b")?,
+                exp_probs_b_vl: None,
+                ffn_gate_exps: Some(gate),
+                ffn_up_exps: Some(up),
+                ffn_down_exps: Some(down),
+                expert_bank: None,
+                ffn_gate_shexp: t2("ffn_gate_shexp", "ffn_gate_shexp")?,
+                ffn_up_shexp: t2("ffn_up_shexp", "ffn_up_shexp")?,
+                ffn_down_shexp: t2("ffn_down_shexp", "ffn_down_shexp")?,
+                hc_attn_fn: t2("hc_attn_fn", "hc_attn_fn")?,
+                hc_attn_base: t1("hc_attn_base", "hc_attn_base")?,
+                hc_attn_scale: t1("hc_attn_scale", "hc_attn_scale")?,
+                hc_ffn_fn: t2("hc_ffn_fn", "hc_ffn_fn")?,
+                hc_ffn_base: t1("hc_ffn_base", "hc_ffn_base")?,
+                hc_ffn_scale: t1("hc_ffn_scale", "hc_ffn_scale")?,
+            });
+        }
+        let (markov_embed_data, markov_embed_shape) = markov_embed.ok_or_else(|| {
+            ModelError::ConfigError("V41 DSpark: last stage has no markov_embed".into())
+        })?;
+        if markov_embed_shape.len() != 2 {
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark markov_embed: need 2D [vocab, rank], got {markov_embed_shape:?}"
+            )));
+        }
+        let (markov_head_data, markov_head_shape) = markov_head.ok_or_else(|| {
+            ModelError::ConfigError("V41 DSpark: last stage has no markov_head".into())
+        })?;
+        if markov_head_shape.len() != 2 {
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark markov_head: need 2D [vocab, rank], got {markov_head_shape:?}"
+            )));
+        }
+        // Markov tables stay row-major: the driver reads rows directly.
+        let markov_embed_t = Tensor::from_f32(&markov_embed_data, markov_embed_shape)
+            .map_err(|e| ModelError::ConfigError(format!("dspark markov_embed: {e}")))?;
+        let markov_head_t = Tensor::from_f32(&markov_head_data, markov_head_shape)
+            .map_err(|e| ModelError::ConfigError(format!("dspark markov_head: {e}")))?;
+        let draft = DsparkDraft::new(
+            DsparkParams::default(),
+            targets.clone(),
+            self.layers.len(),
+            hidden,
+            vocab,
+            self.hc_mult,
+            main_proj.ok_or_else(|| {
+                ModelError::ConfigError("V41 DSpark: stage 0 has no main_proj".into())
+            })?,
+            main_norm.ok_or_else(|| {
+                ModelError::ConfigError("V41 DSpark: stage 0 has no main_norm".into())
+            })?,
+            draft_layers,
+            draft_norm.ok_or_else(|| {
+                ModelError::ConfigError("V41 DSpark: last stage has no norm".into())
+            })?,
+            markov_embed_t,
+            markov_head_t,
+            confidence_proj.ok_or_else(|| {
+                ModelError::ConfigError("V41 DSpark: last stage has no confidence_proj".into())
+            })?,
+        )
+        .map_err(|e| {
+            ModelError::ConfigError(format!(
+                "V41 DSpark sidecar {} failed validation: {e}",
+                dir.display()
+            ))
+        })?;
+        let stages_n = draft.draft_layers.len();
+        self.dspark_attached = Some(draft);
+        tracing::info!(
+            "V41 DSpark draft attached from {} (targets {targets:?}, {stages_n} stage(s))",
+            dir.display()
+        );
+        Ok(())
+    }
 }
 
 /// Build-time ST sidecar hook: when [`ENGRAM_DIR_ENV`](crate::model::engram::ENGRAM_DIR_ENV)
@@ -464,6 +743,159 @@ fn maybe_attach_engram_sidecar(model: &mut DeepSeekV41Model) {
     }
     if let Err(e) = model.attach_engram_tables(std::path::Path::new(&dir)) {
         tracing::warn!("V41 engram sidecar {dir} unusable ({e}); layers run stubbed");
+    }
+}
+
+/// Candidate ST key names for one DSpark stage tensor: the checkpoint
+/// namespace first, then the `model.`-prefixed HF source names with and
+/// without `.weight` (same fallback shape as the Task 4 engram resolver;
+/// Task 6 confirms the real keys).
+fn dspark_candidates(stage: u32, base: &str) -> Vec<String> {
+    vec![
+        format!("mtp.{stage}.{base}.weight"),
+        format!("mtp.{stage}.{base}"),
+        format!("model.mtp.{stage}.{base}.weight"),
+        format!("model.mtp.{stage}.{base}"),
+    ]
+}
+
+/// Whether any candidate for the stage's probe tensor (`attn_norm`)
+/// exists in the sidecar index.
+fn dspark_stage_present(shards: &crate::safetensors::ShardedSafeTensors, stage: u32) -> bool {
+    dspark_candidates(stage, "attn_norm")
+        .iter()
+        .any(|n| shards.tensor_info(n).is_some())
+}
+
+/// Resolve one stage tensor to F32 + ST shape, trying every candidate.
+/// Accepted wire dtypes: F32/BF16/F16 (decoded here; anything else names
+/// the tensor and refuses — MXFP8 draft weights would be a converter
+/// change, never a silent reinterpretation).
+fn dspark_resolve_f32(
+    shards: &crate::safetensors::ShardedSafeTensors,
+    stage: u32,
+    base: &str,
+) -> ModelResult<(Vec<f32>, Vec<usize>)> {
+    let mut tried = Vec::new();
+    for name in dspark_candidates(stage, base) {
+        if let Some(info) = shards.tensor_info(&name) {
+            let data = shards.tensor_data(&name).ok_or_else(|| {
+                ModelError::ConfigError(format!("V41 DSpark tensor {name}: no data behind index"))
+            })?;
+            let numel: usize = info.shape.iter().product();
+            let values = match info.dtype {
+                crate::safetensors::SafeTensorsDtype::F32 => {
+                    if data.len() != numel * 4 {
+                        return Err(ModelError::ConfigError(format!(
+                            "V41 DSpark tensor {name}: {} bytes != {numel} F32",
+                            data.len()
+                        )));
+                    }
+                    data.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect()
+                }
+                crate::safetensors::SafeTensorsDtype::BF16 => {
+                    if data.len() != numel * 2 {
+                        return Err(ModelError::ConfigError(format!(
+                            "V41 DSpark tensor {name}: {} bytes != {numel} BF16",
+                            data.len()
+                        )));
+                    }
+                    data.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                        .collect()
+                }
+                crate::safetensors::SafeTensorsDtype::F16 => {
+                    if data.len() != numel * 2 {
+                        return Err(ModelError::ConfigError(format!(
+                            "V41 DSpark tensor {name}: {} bytes != {numel} F16",
+                            data.len()
+                        )));
+                    }
+                    data.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                        .collect()
+                }
+                other => {
+                    return Err(ModelError::ConfigError(format!(
+                        "V41 DSpark tensor {name}: unsupported dtype {other:?} \
+                         (need F32/BF16/F16)"
+                    )));
+                }
+            };
+            return Ok((values, info.shape.clone()));
+        }
+        tried.push(name);
+    }
+    Err(ModelError::ConfigError(format!(
+        "V41 DSpark tensor mtp.{stage}.{base} not in sidecar index (tried {})",
+        tried.join(", ")
+    )))
+}
+
+/// Fold one ST fused-expert tensor (`[n_exp, out, in]` row-major,
+/// PROVISIONAL — Task 6 confirms) into the GGUF flat
+/// `[in, out, n_exp]` the union-splitter reads, transposing each expert.
+fn dspark_fused_experts(
+    data: &[f32],
+    shape: &[usize],
+    stage: u32,
+    name: &str,
+) -> ModelResult<Tensor> {
+    if shape.len() != 3 {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark stage {stage} ffn_{name}_exps: need 3D [n_exp, out, in], got {shape:?}"
+        )));
+    }
+    let (n_exp, out_dim, in_dim) = (shape[0], shape[1], shape[2]);
+    if data.len() != n_exp * out_dim * in_dim {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark stage {stage} ffn_{name}_exps: {} values != {shape:?}",
+            data.len()
+        )));
+    }
+    let mut flat = vec![0.0f32; data.len()];
+    for e in 0..n_exp {
+        for o in 0..out_dim {
+            for i in 0..in_dim {
+                // ST row-major (o, i) -> GGUF column-major (i, o) within
+                // expert e's [in, out] slice.
+                flat[e * in_dim * out_dim + i * out_dim + o] =
+                    data[e * out_dim * in_dim + o * in_dim + i];
+            }
+        }
+    }
+    Tensor::from_f32(&flat, vec![in_dim, out_dim, n_exp])
+        .map_err(|e| ModelError::ConfigError(format!("dspark fused {name} experts: {e}")))
+}
+
+/// Build-time ST sidecar hook for the draft (mirrors
+/// [`maybe_attach_engram_sidecar`]): when [`DSPARK_DIR_ENV`] names a
+/// directory, attach now so the first forward can already draft. Unset /
+/// empty means GGUF-only plain decode; an unusable directory warns loudly
+/// and stays detached rather than failing the load.
+fn maybe_attach_dspark_sidecar(model: &mut DeepSeekV41Model) {
+    let dir = match std::env::var(DSPARK_DIR_ENV) {
+        Ok(dir) if !dir.is_empty() => dir,
+        _ => return,
+    };
+    if model
+        .config
+        .v41_attn
+        .as_ref()
+        .is_none_or(|v| v.dspark_target_layers.is_empty())
+    {
+        return;
+    }
+    if let Err(e) = model.attach_dspark_tables(std::path::Path::new(&dir)) {
+        tracing::warn!("V41 DSpark sidecar {dir} unusable ({e}); decoding plain greedy");
     }
 }
 
@@ -1298,7 +1730,7 @@ pub(crate) fn v41_rope_tables(
 /// selected id on first use (see [`v41_split_one_expert`]): a full split
 /// duplicates the whole MoE (~170 GB on the released checkpoint) and
 /// would OOM before the first token.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct V41SeqPrep {
     /// F32 embedding table, GGUF `[hidden, vocab]` (column `t` is token
     /// `t`'s embedding).
@@ -1308,7 +1740,7 @@ pub(crate) struct V41SeqPrep {
 }
 
 /// Per-layer prepared weights (router + HC + sinks, all F32).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct V41LayerPrep {
     /// Dequanted `ffn_gate_inp`, expert-major rows (`[n_exp, hidden]`
     /// logical).
@@ -1589,6 +2021,19 @@ impl DeepSeekV41Model {
         dense_rope: &[f32],
         compress_rope: &[f32],
     ) -> ModelResult<Vec<V41LayerWork>> {
+        self.prepare_works_for(&self.layers, dense_rope, compress_rope)
+    }
+
+    /// Slice-parameterized work builder behind [`Self::prepare_works`].
+    /// The DSpark draft stages reuse it for their own dense layers (same
+    /// attention geometry as the main stack, so the same wrappers apply;
+    /// a draft-only slice simply never resolves a kv/index source).
+    fn prepare_works_for(
+        &self,
+        layers: &[DeepSeekV41Layer],
+        dense_rope: &[f32],
+        compress_rope: &[f32],
+    ) -> ModelResult<Vec<V41LayerWork>> {
         let v41 = self.config.v41_attn.as_ref().ok_or_else(|| {
             ModelError::MissingMetadata("deepseek4 compress schedule (v41_attn) is required".into())
         })?;
@@ -1597,8 +2042,8 @@ impl DeepSeekV41Model {
         let cand = v41.candidate_source as usize;
         let mut last_kv: Option<usize> = None;
         let mut last_owner: Option<usize> = None;
-        let mut works = Vec::with_capacity(self.layers.len());
-        for (li, layer) in self.layers.iter().enumerate() {
+        let mut works = Vec::with_capacity(layers.len());
+        for (li, layer) in layers.iter().enumerate() {
             let p = format!("blk.{li}");
             if layer.is_kv_source {
                 last_kv = Some(li);
@@ -1768,6 +2213,24 @@ impl DeepSeekV41Model {
         cache: &mut DeepSeekV41Cache,
         backend: &dyn Backend,
     ) -> ModelResult<Tensor> {
+        self.final_hidden_inner(tokens, cache, backend, None)
+    }
+
+    /// [`Self::final_hidden_with_cache`] plus optional DSpark window sync:
+    /// with `dsync`, every committed token's `main_x` is projected and
+    /// filed into the draft windows at its own position, keeping them
+    /// aligned with the main cache for the next draft step. The stock path
+    /// passes `None` (draft windows are driver state, never touched by
+    /// plain forwards — verification runs on a clone, so it must not sync
+    /// either). The last-token `dspark_main_hidden` stash happens whenever
+    /// a draft is attached, with or without sync.
+    fn final_hidden_inner(
+        &self,
+        tokens: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+        mut dsync: Option<&mut DsparkWindowSync>,
+    ) -> ModelResult<Tensor> {
         if tokens.is_empty() {
             return Err(ModelError::ConfigError("empty token slice".into()));
         }
@@ -1804,12 +2267,52 @@ impl DeepSeekV41Model {
         let mut works = self.prepare_works(&dense_rope, &compress_rope)?;
         let hidden = self.config.hidden_size;
         let mult = self.hc_mult;
+        // DSpark draft-window sync state, built once per call (not per
+        // token): one (wkv, kv_norm) pair per draft stage plus the dense
+        // rope table the draft attention shares with dense main layers.
+        // Requesting a sync without an attached draft is a driver bug, not
+        // a silent no-op.
+        let draft_kv: Option<Vec<(Linear, RMSNorm)>> =
+            match (dsync.as_mut(), self.dspark_attached.as_ref()) {
+                (Some(_), None) => {
+                    return Err(ModelError::ConfigError(
+                        "V41 DSpark window sync needs an attached draft head".into(),
+                    ));
+                }
+                (Some(_), Some(draft)) => Some(
+                    draft
+                        .draft_layers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, layer)| {
+                            let wkv = Linear::new(layer.attn_kv.clone(), None).map_err(|e| {
+                                ModelError::ConfigError(format!("dspark.{i}.attn_kv linear: {e}"))
+                            })?;
+                            let norm_src =
+                                crate::model::deepseek::tensor_to_f32(layer.attn_kv_a_norm.clone())
+                                    .map_err(|e| {
+                                        ModelError::ConfigError(format!(
+                                            "dspark.{i}.attn_kv_a_norm dequant: {e}"
+                                        ))
+                                    })?;
+                            let kv_norm =
+                                RMSNorm::new(norm_src, self.config.norm_eps).map_err(|e| {
+                                    ModelError::ConfigError(format!(
+                                        "dspark.{i}.attn_kv_a_norm norm: {e}"
+                                    ))
+                                })?;
+                            Ok((wkv, kv_norm))
+                        })
+                        .collect::<ModelResult<Vec<_>>>()?,
+                ),
+                _ => None,
+            };
         // Chained pre-mix: the identity mix selects stream 0 for the
         // first layer's attention (reference `make_identity_pre_mix`).
         let mut pre_mix = vec![0.0f32; mult];
         pre_mix[0] = 1.0;
         let mut last_streams = vec![0.0f32; mult * hidden];
-        for &token in tokens.iter() {
+        for (ti, &token) in tokens.iter().enumerate() {
             // Every position restarts from identity (reference
             // `Transformer.forward` calls `make_identity_pre_mix` per
             // position): without this, tokens 2..n would feed layer-0
@@ -1833,6 +2336,14 @@ impl DeepSeekV41Model {
             } else {
                 None
             };
+            // DSpark target means for this token (empty unless a draft is
+            // attached — `run_token` only fills the sink when targets are
+            // configured).
+            let mut means: Vec<Vec<f32>> = Vec::new();
+            let dspark_arg = self
+                .dspark_attached
+                .as_ref()
+                .map(|d| (d.target_layers.as_slice(), &mut means));
             last_streams = self.run_token(
                 token,
                 position,
@@ -1842,7 +2353,60 @@ impl DeepSeekV41Model {
                 backend,
                 rope_dim,
                 engram_hashes.as_ref(),
+                dspark_arg,
             )?;
+            // Stash + sync the target means: the concatenated means are
+            // the reference `main_hidden` for this token. The stash feeds
+            // the next draft's `forward_embed`; the sync files this
+            // token's `main_x` into every draft window at its own position
+            // (reference `DSparkAttention` prefill/decode seeding).
+            if let Some(draft) = self.dspark_attached.as_ref() {
+                if means.len() != draft.target_layers.len() {
+                    return Err(ModelError::ConfigError(format!(
+                        "V41 DSpark collected {} target means for {} target layers",
+                        means.len(),
+                        draft.target_layers.len()
+                    )));
+                }
+                let main_hidden: Vec<f32> = means.into_iter().flatten().collect();
+                if ti + 1 == tokens.len() {
+                    cache.dspark_main_hidden = Some(main_hidden.clone());
+                }
+                if let (Some(sync), Some(kv_pairs)) = (dsync.as_mut(), draft_kv.as_ref()) {
+                    let main_x = draft.main_x(&main_hidden, backend)?;
+                    let n_win = sync.windows.len();
+                    for (stage, (wkv, kv_norm)) in kv_pairs.iter().enumerate() {
+                        let x_t = Tensor::from_f32(&main_x, vec![hidden])?;
+                        let mut kv_t = Tensor::zeros(vec![self.head_dim], DType::F32);
+                        wkv.forward(&x_t, &mut kv_t, backend)
+                            .map_err(ModelError::Backend)?;
+                        let mut kv_n = Tensor::zeros(vec![self.head_dim], DType::F32);
+                        kv_norm
+                            .forward(&kv_t, &mut kv_n, backend)
+                            .map_err(ModelError::Backend)?;
+                        let mut kv = kv_n.as_f32()?.to_vec();
+                        csa2_rope_in_place(
+                            &mut kv,
+                            self.head_dim,
+                            rope_dim,
+                            position,
+                            &dense_rope,
+                            false,
+                        )?;
+                        let win = sync.windows.get_mut(stage).ok_or_else(|| {
+                            ModelError::ConfigError(format!(
+                                "V41 DSpark sync has {n_win} windows for {} draft stages",
+                                draft.draft_layers.len()
+                            ))
+                        })?;
+                        win.window.write(kv, position).map_err(|e| {
+                            ModelError::ConfigError(format!(
+                                "dspark.{stage} window write at pos {position}: {e}"
+                            ))
+                        })?;
+                    }
+                }
+            }
             cache.seq_len += 1;
         }
         // The final streams collapse with the last layer's FFN mix (the
@@ -1870,6 +2434,12 @@ impl DeepSeekV41Model {
     /// `engram_hashes` is this token's hash slice (`None` unless tables
     /// are attached), computed once per token by the caller — see
     /// `final_hidden_with_cache`.
+    ///
+    /// `dspark` collects this token's target-layer input-stream means for
+    /// the DSpark draft (`targets` selects layers, `means` receives one
+    /// `[hidden]` mean per target in layer order — the reference
+    /// `main_hiddens.append(h.mean(dim=2))`, read at the attention input,
+    /// not the output). `None` on the stock path.
     #[allow(clippy::too_many_arguments)]
     fn run_token(
         &self,
@@ -1881,6 +2451,7 @@ impl DeepSeekV41Model {
         backend: &dyn Backend,
         rope_dim: usize,
         engram_hashes: Option<&Vec<Vec<Vec<i64>>>>,
+        dspark: Option<(&[u32], &mut Vec<Vec<f32>>)>,
     ) -> ModelResult<Vec<f32>> {
         let hidden = self.config.hidden_size;
         let mult = self.hc_mult;
@@ -1890,7 +2461,26 @@ impl DeepSeekV41Model {
         let emb = Self::embed_token_prep(prep, token, hidden)?;
         let mut streams = emb.repeat(mult);
         let top_k = self.config.num_experts_per_token;
+        let mut dspark = dspark;
         for (li, layer) in self.layers.iter().enumerate() {
+            // Reference `Transformer.forward`: the MTP head reads the
+            // attention INPUT of its target layers — the incoming streams,
+            // averaged over the `hc_mult` copies.
+            if let Some((targets, means)) = dspark.as_mut()
+                && targets.iter().any(|&t| t as usize == li)
+            {
+                let mut mean = vec![0.0f32; hidden];
+                for c in 0..mult {
+                    for (d, s) in mean.iter_mut().zip(&streams[c * hidden..(c + 1) * hidden]) {
+                        *d += *s;
+                    }
+                }
+                let inv = 1.0 / mult as f32;
+                for d in mean.iter_mut() {
+                    *d *= inv;
+                }
+                means.push(mean);
+            }
             // Reference `Transformer.forward`: the engram transform runs
             // on the incoming streams BEFORE the block's attention/FFN.
             // Attached tables run the real block; without them the layer
@@ -1990,6 +2580,9 @@ impl DeepSeekV41Model {
                 top_k,
                 backend,
                 &mut works[li],
+                self.config.num_experts,
+                self.config.expert_intermediate_size,
+                true,
             )?;
             streams = v41_hc_post(
                 &streams,
@@ -2277,6 +2870,13 @@ impl DeepSeekV41Model {
     /// streamed layers resolve them through the [`ExpertBank`] (`get_many`
     /// fetch) — both accumulate in selection order, identically.
     /// `top_k` rides the config (`expert_used_count`), never a constant.
+    ///
+    /// `n_exp`/`inter` ride the caller rather than the config so the DSpark
+    /// draft stages (128 routed experts, own inter dim) can share this
+    /// executor instead of full-splitting per slot: the main path passes
+    /// the config values, behavior unchanged. `allow_remote` gates the
+    /// Plan-3 expert-parallel branch — the draft runs coordinator-local by
+    /// design (Plan 4), so it always passes `false`.
     //
     // `too_many_arguments` allowed: single call-site layer step threading
     // the model's layer, its prepared weights, and its per-forward work
@@ -2291,7 +2891,15 @@ impl DeepSeekV41Model {
         top_k: usize,
         backend: &dyn Backend,
         work: &mut V41LayerWork,
+        n_exp: usize,
+        inter: usize,
+        allow_remote: bool,
     ) -> ModelResult<Vec<f32>> {
+        // `allow_remote` only reads under `feature = "distributed"` (the
+        // expert-parallel branch below); the binding keeps the signature
+        // honest on all feature sets.
+        #[cfg(not(feature = "distributed"))]
+        let _ = allow_remote;
         let p = format!("blk.{li}");
         let (idx, weights) = v41_route(f, &lp.router, &lp.bias, top_k)?;
         // Plan-3 expert-parallel: the local range is dense per layer
@@ -2299,9 +2907,10 @@ impl DeepSeekV41Model {
         // workers; the sharded executor groups this selection by owner and
         // combines in selection order — bit-identical to the local path
         // below. The sync→async bridge needs the multi-thread runtime the
-        // engine checked at load.
+        // engine checked at load. Draft stages never take this branch
+        // (`allow_remote == false`): their experts are coordinator-local.
         #[cfg(feature = "distributed")]
-        if let Some(xp) = self.expert_parallel.as_ref() {
+        if allow_remote && let Some(xp) = self.expert_parallel.as_ref() {
             let local = xp.local_experts.get(li).ok_or_else(|| {
                 ModelError::ConfigError(format!(
                     "{p}: expert-parallel holds no local experts for this layer"
@@ -2358,8 +2967,6 @@ impl DeepSeekV41Model {
                 )));
             }
         };
-        let inter = self.config.expert_intermediate_size;
-        let n_exp = self.config.num_experts;
         for &id in &idx {
             if !work.union_ids.contains(&id) {
                 let expert =
@@ -2385,22 +2992,1181 @@ impl DeepSeekV41Model {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Task 5 (Plan 4): V4.1 DSpark draft + verify.
+//
+// Reference: `DSparkBlock` / `DSparkAttention` / `DSparkMarkovHead` /
+// `DSparkConfidenceHead` / `forward_spec` / `forward_head` /
+// `get_dspark_topk_idxs` / `sample` in `inference_model.py`. The draft
+// stage is a dense single transformer block under the `mtp.*` checkpoint
+// namespace sharing the main embedding and LM head, with its own MoE
+// (128 routed top-3 on the released checkpoint), a markov bias head, and
+// a confidence head. The speculative-decoding LOOP is out of scope
+// upstream ("nothing calls forward_spec"); the loop here is ours, under
+// the same greedy token-identical contract as the V3 MTP path.
+// ---------------------------------------------------------------------------
+
+/// Released-checkpoint DSpark geometry (plan ground truth): block size 5,
+/// noise token 128799, markov rank 256, 128 draft experts top-3. These are
+/// the `DsparkParams::default()` values the ST attach uses; tests pass
+/// their own tiny geometry explicitly.
+pub(crate) const DSPARK_BLOCK_SIZE: usize = 5;
+pub(crate) const DSPARK_NOISE_TOKEN_ID: u32 = 128799;
+pub(crate) const DSPARK_MARKOV_RANK: usize = 256;
+pub(crate) const DSPARK_N_ROUTED: usize = 128;
+pub(crate) const DSPARK_TOP_K: usize = 3;
+/// Env var naming the ST sidecar directory carrying the draft weights
+/// (same pattern as [`crate::model::engram::ENGRAM_DIR_ENV`]).
+pub(crate) const DSPARK_DIR_ENV: &str = "LLAMA_RS_DSPARK_DIR";
+
+/// DSpark draft geometry + schedule knob.
+#[derive(Debug, Clone)]
+pub struct DsparkParams {
+    /// Draft slots per block (reference `dspark_block_size`).
+    pub block_size: usize,
+    /// Filler id for non-input draft slots (reference
+    /// `dspark_noise_token_id`).
+    pub noise_token_id: u32,
+    /// Markov head rank (reference `dspark_markov_rank`).
+    pub markov_rank: usize,
+    /// Draft routed experts (reference `dspark_n_routed_experts`).
+    pub n_routed: usize,
+    /// Draft experts per token (reference `dspark_n_activated_experts`).
+    pub top_k: usize,
+    /// Confidence schedule: only the leading run of slots with confidence
+    /// `>= threshold` is verified; the tail is never proposed. `0.0`
+    /// verifies everything (raw confidence is an unbounded linear
+    /// projection, so the calibrated value lands in Task 6).
+    pub confidence_threshold: f32,
+}
+
+impl Default for DsparkParams {
+    fn default() -> Self {
+        Self {
+            block_size: DSPARK_BLOCK_SIZE,
+            noise_token_id: DSPARK_NOISE_TOKEN_ID,
+            markov_rank: DSPARK_MARKOV_RANK,
+            n_routed: DSPARK_N_ROUTED,
+            top_k: DSPARK_TOP_K,
+            confidence_threshold: 0.0,
+        }
+    }
+}
+
+/// One draft-block proposal: the `block + 1` ids (`[input, d_1..d_block]`),
+/// the per-slot logit rows (markov bias included), and the per-slot
+/// confidence scalars.
+type DsparkDraftOutput = (Vec<u32>, Vec<Vec<f32>>, Vec<f32>);
+
+/// Attached DSpark draft state: the draft stages plus the stage-0 input
+/// projection and the last-stage heads.
+///
+/// A draft stage is a [`DeepSeekV41Layer`] with the dense geometry (ratio
+/// 0, no compressor/indexer/engram) and resident fused experts — the
+/// reference `DSparkBlock` minus its attention class, which the driver
+/// handles by key assembly (see [`DeepSeekV41Model::dspark_slot`]). Draft
+/// experts stay resident by design (Task 5): the ST attach decodes them to
+/// F32 once, and streaming draft experts are follow-up work.
+#[derive(Debug)]
+pub struct DsparkDraft {
+    /// Draft geometry + schedule.
+    pub params: DsparkParams,
+    /// Main layers whose attention-input means feed the draft (reference
+    /// `dspark_target_layer_ids`; `[37, 38, 39]` on the released
+    /// checkpoint).
+    pub target_layers: Vec<u32>,
+    /// Stage-0 input projection, GGUF `[hidden*n_targets, hidden]`
+    /// (reference `main_proj`).
+    pub main_proj: Tensor,
+    /// Stage-0 input norm (reference `main_norm`).
+    pub main_norm: RMSNorm,
+    /// The draft stages (reference `mtp[i]`; one on the released
+    /// checkpoint).
+    pub draft_layers: Vec<DeepSeekV41Layer>,
+    /// Hoisted per-stage weights (router/bias/HC/sinks), built once in
+    /// [`Self::new`] like [`V41SeqPrep::prepare`].
+    pub(crate) draft_prep: Vec<V41LayerPrep>,
+    /// Last-stage output norm (reference `DSparkBlock.norm`).
+    pub draft_norm: RMSNorm,
+    /// Markov embed table, F32 row-major `[vocab, rank]` (reference
+    /// `markov_head.embed`).
+    pub markov_embed: Vec<f32>,
+    /// Markov bias head, F32 row-major `[vocab, rank]` (reference
+    /// `markov_head.head`).
+    pub markov_head: Vec<f32>,
+    /// Confidence projection, `[hidden + rank]` (reference
+    /// `confidence_head.proj`).
+    pub confidence_proj: Vec<f32>,
+}
+
+/// Hoist one draft layer's sequence-independent weights (router + bias +
+/// HC + sinks), mirroring the per-layer body of [`V41SeqPrep::prepare`]
+/// with the draft expert count. Kept as a free function rather than a
+/// `prepare` refactor so the main path is untouched.
+fn prepare_draft_prep(
+    layer: &DeepSeekV41Layer,
+    hidden: usize,
+    n_exp: usize,
+    mult: usize,
+    stage: usize,
+) -> ModelResult<V41LayerPrep> {
+    let p = format!("dspark.{stage}");
+    let flat = mult
+        .checked_mul(hidden)
+        .ok_or_else(|| ModelError::ConfigError(format!("{p}: mult * hidden overflows usize")))?;
+    let mix = mult
+        .checked_add(2)
+        .and_then(|m| m.checked_mul(mult))
+        .ok_or_else(|| ModelError::ConfigError(format!("{p}: hc mix rows overflow")))?;
+    let router = crate::model::deepseek::tensor_to_f32(layer.ffn_gate_inp.clone())?;
+    if router.shape() != [hidden, n_exp] {
+        return Err(ModelError::TensorShapeMismatch {
+            name: format!("{p}.ffn_gate_inp"),
+            expected: vec![hidden, n_exp],
+            got: router.shape().to_vec(),
+        });
+    }
+    let bias = crate::model::deepseek::tensor_to_f32(layer.exp_probs_b.clone())?;
+    if bias.numel() != n_exp {
+        return Err(ModelError::TensorShapeMismatch {
+            name: format!("{p}.exp_probs_b"),
+            expected: vec![n_exp],
+            got: bias.shape().to_vec(),
+        });
+    }
+    let load_hc = |kind: &str| -> ModelResult<(Tensor, Tensor, Tensor)> {
+        let (f_t, b_t, s_t) = match kind {
+            "attn" => (&layer.hc_attn_fn, &layer.hc_attn_base, &layer.hc_attn_scale),
+            _ => (&layer.hc_ffn_fn, &layer.hc_ffn_base, &layer.hc_ffn_scale),
+        };
+        let f = crate::model::deepseek::tensor_to_f32(f_t.clone())?;
+        if f.shape() != [flat, mix] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("{p}.hc_{kind}_fn"),
+                expected: vec![flat, mix],
+                got: f.shape().to_vec(),
+            });
+        }
+        let b = b_t.as_f32().map_err(|_| {
+            ModelError::ConfigError(format!(
+                "{p}.hc_{kind}_base: expected F32, got {:?}",
+                b_t.dtype()
+            ))
+        })?;
+        if b.len() != mix {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("{p}.hc_{kind}_base"),
+                expected: vec![mix],
+                got: b_t.shape().to_vec(),
+            });
+        }
+        let s = s_t.as_f32().map_err(|_| {
+            ModelError::ConfigError(format!(
+                "{p}.hc_{kind}_scale: expected F32, got {:?}",
+                s_t.dtype()
+            ))
+        })?;
+        if s.len() != 3 {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("{p}.hc_{kind}_scale"),
+                expected: vec![3],
+                got: s_t.shape().to_vec(),
+            });
+        }
+        Ok((f, b_t.clone(), s_t.clone()))
+    };
+    let (hc_attn_fn, hc_attn_base, hc_attn_scale) = load_hc("attn")?;
+    let (hc_ffn_fn, hc_ffn_base, hc_ffn_scale) = load_hc("ffn")?;
+    let sinks = crate::model::deepseek::tensor_to_f32(layer.attn_sinks.clone())?;
+    Ok(V41LayerPrep {
+        router: router.as_f32()?.to_vec(),
+        bias: bias.as_f32()?.to_vec(),
+        hc_attn_fn,
+        hc_attn_base,
+        hc_attn_scale,
+        hc_ffn_fn,
+        hc_ffn_base,
+        hc_ffn_scale,
+        sinks,
+    })
+}
+
+impl DsparkDraft {
+    /// Build and validate an attached draft. Every shape the driver reads
+    /// is checked here so the per-token path never shape-tests: target
+    /// ids, noise id, top-k, projection/norm/markov/confidence geometry,
+    /// per-stage dense geometry with resident fused experts at exactly
+    /// `params.n_routed`.
+    //
+    // `too_many_arguments` allowed: one constructor bundling the whole
+    // draft inventory (tensors + geometry); callers pass it once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        params: DsparkParams,
+        target_layers: Vec<u32>,
+        n_main_layers: usize,
+        hidden: usize,
+        vocab: usize,
+        mult: usize,
+        main_proj: Tensor,
+        main_norm: RMSNorm,
+        draft_layers: Vec<DeepSeekV41Layer>,
+        draft_norm: RMSNorm,
+        markov_embed: Tensor,
+        markov_head: Tensor,
+        confidence_proj: Vec<f32>,
+    ) -> ModelResult<Self> {
+        if params.block_size == 0 {
+            return Err(ModelError::ConfigError(
+                "DSpark block_size must be nonzero".into(),
+            ));
+        }
+        if params.markov_rank == 0 {
+            return Err(ModelError::ConfigError(
+                "DSpark markov_rank must be nonzero".into(),
+            ));
+        }
+        if params.top_k == 0 || params.top_k > params.n_routed {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark top_k must be in [1, {}], got {}",
+                params.n_routed, params.top_k
+            )));
+        }
+        if target_layers.is_empty() {
+            return Err(ModelError::ConfigError(
+                "DSpark needs at least one target layer (dspark_target_layer_ids)".into(),
+            ));
+        }
+        for &t in &target_layers {
+            if t as usize >= n_main_layers {
+                return Err(ModelError::ConfigError(format!(
+                    "DSpark target layer {t} is outside the {n_main_layers}-layer stack"
+                )));
+            }
+        }
+        if params.noise_token_id as usize >= vocab {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark noise id {} >= vocab_size {vocab}",
+                params.noise_token_id
+            )));
+        }
+        if draft_layers.is_empty() {
+            return Err(ModelError::ConfigError(
+                "DSpark needs at least one draft stage".into(),
+            ));
+        }
+        let n_targets = target_layers.len();
+        if main_proj.shape() != [hidden * n_targets, hidden] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "dspark.main_proj".into(),
+                expected: vec![hidden * n_targets, hidden],
+                got: main_proj.shape().to_vec(),
+            });
+        }
+        let markov_embed_f = crate::model::deepseek::tensor_to_f32(markov_embed.clone())?;
+        if markov_embed_f.shape() != [vocab, params.markov_rank] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "dspark.markov_embed".into(),
+                expected: vec![vocab, params.markov_rank],
+                got: markov_embed_f.shape().to_vec(),
+            });
+        }
+        let markov_head_f = crate::model::deepseek::tensor_to_f32(markov_head.clone())?;
+        if markov_head_f.shape() != [vocab, params.markov_rank] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "dspark.markov_head".into(),
+                expected: vec![vocab, params.markov_rank],
+                got: markov_head_f.shape().to_vec(),
+            });
+        }
+        if confidence_proj.len() != hidden + params.markov_rank {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark confidence proj len {} != hidden {hidden} + rank {}",
+                confidence_proj.len(),
+                params.markov_rank
+            )));
+        }
+        // Per-stage dense geometry + resident fused experts at the draft
+        // count, then hoist. The expert trailing axis is the count: a
+        // cracked sidecar must fail here, not mis-route.
+        let mut draft_prep = Vec::with_capacity(draft_layers.len());
+        for (stage, layer) in draft_layers.iter().enumerate() {
+            let p = format!("dspark.{stage}");
+            if layer.compress_ratio != 0 || layer.is_kv_source || layer.is_index_source {
+                return Err(ModelError::ConfigError(format!(
+                    "{p}: draft stages must be dense (DSparkAttention asserts compress_ratio == 0)"
+                )));
+            }
+            if layer.is_engram {
+                return Err(ModelError::ConfigError(format!(
+                    "{p}: draft stages never take engram memory"
+                )));
+            }
+            if layer.expert_bank.is_some() {
+                return Err(ModelError::ConfigError(format!(
+                    "{p}: streamed draft experts are follow-up work; Task 5 decodes them resident"
+                )));
+            }
+            let (gate_t, up_t, down_t) = match (
+                layer.ffn_gate_exps.as_ref(),
+                layer.ffn_up_exps.as_ref(),
+                layer.ffn_down_exps.as_ref(),
+            ) {
+                (Some(g), Some(u), Some(d)) => (g, u, d),
+                _ => {
+                    return Err(ModelError::ConfigError(format!(
+                        "{p}: draft stage without resident fused expert tensors"
+                    )));
+                }
+            };
+            for (t, name) in [(gate_t, "gate"), (up_t, "up"), (down_t, "down")] {
+                let shape = t.shape();
+                if shape.len() != 3 || shape[2] != params.n_routed {
+                    return Err(ModelError::ConfigError(format!(
+                        "{p}.ffn_{name}_exps shape {shape:?} is not [dim, dim, {}]",
+                        params.n_routed
+                    )));
+                }
+                if shape[1] == 0 {
+                    return Err(ModelError::ConfigError(format!(
+                        "{p}.ffn_{name}_exps has an empty intermediate dim"
+                    )));
+                }
+            }
+            // Gate and up project hidden -> inter; down mirrors inter ->
+            // hidden. The trailing axis (validated above) is the expert
+            // count.
+            if gate_t.shape()[0] != hidden || up_t.shape()[0] != hidden {
+                return Err(ModelError::ConfigError(format!(
+                    "{p}: draft gate/up leading dim {:?} / {:?} != hidden {hidden}",
+                    gate_t.shape(),
+                    up_t.shape()
+                )));
+            }
+            let inter = gate_t.shape()[1];
+            if up_t.shape()[1] != inter || down_t.shape() != [inter, hidden, params.n_routed] {
+                return Err(ModelError::ConfigError(format!(
+                    "{p}: expert inter dims disagree (gate {inter}, up {:?}, down {:?})",
+                    up_t.shape(),
+                    down_t.shape()
+                )));
+            }
+            draft_prep.push(prepare_draft_prep(
+                layer,
+                hidden,
+                params.n_routed,
+                mult,
+                stage,
+            )?);
+        }
+        Ok(Self {
+            params,
+            target_layers,
+            main_proj,
+            main_norm,
+            draft_layers,
+            draft_prep,
+            draft_norm,
+            markov_embed: markov_embed_f.as_f32()?.to_vec(),
+            markov_head: markov_head_f.as_f32()?.to_vec(),
+            confidence_proj,
+        })
+    }
+
+    /// Stage-0 input: `main_norm(main_proj(main_hidden))`, the reference
+    /// `forward_embed`'s `main_x`.
+    fn main_x(&self, main_hidden: &[f32], backend: &dyn Backend) -> ModelResult<Vec<f32>> {
+        let hidden = self.main_proj.shape().get(1).copied().unwrap_or(0);
+        if self.main_proj.shape().first().copied().unwrap_or(0) != main_hidden.len() {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark main_proj rows {} != main_hidden len {}",
+                self.main_proj.shape().first().copied().unwrap_or(0),
+                main_hidden.len()
+            )));
+        }
+        let x_t = Tensor::from_f32(main_hidden, vec![main_hidden.len()])?;
+        let mut y_t = Tensor::zeros(vec![hidden], DType::F32);
+        Linear::new(self.main_proj.clone(), None)
+            .map_err(|e| ModelError::ConfigError(format!("dspark.main_proj linear: {e}")))?
+            .forward(&x_t, &mut y_t, backend)
+            .map_err(ModelError::Backend)?;
+        let mut out = Tensor::zeros(vec![hidden], DType::F32);
+        self.main_norm
+            .forward(&y_t, &mut out, backend)
+            .map_err(ModelError::Backend)?;
+        Ok(out.as_f32()?.to_vec())
+    }
+}
+
+/// Per-run DSpark window state: one [`DeepSeekV41LayerCache`] per draft
+/// stage (only the window ring is ever read — the stages are dense).
+/// Created fresh per [`DeepSeekV41Model::dspark_generate`] run and synced
+/// from main position 0, which is why generation needs a fresh main cache.
+#[derive(Debug)]
+pub struct DsparkWindowSync {
+    /// One window cache per draft stage.
+    pub windows: Vec<DeepSeekV41LayerCache>,
+}
+
+impl DsparkWindowSync {
+    /// Empty windows for `n_stages` dense draft stages.
+    pub fn new(n_stages: usize, window: usize, head_dim: usize) -> ModelResult<Self> {
+        if n_stages == 0 {
+            return Err(ModelError::ConfigError(
+                "DSpark sync needs at least one draft stage".into(),
+            ));
+        }
+        let windows = (0..n_stages)
+            .map(|stage| {
+                Ok(DeepSeekV41LayerCache {
+                    window_size: window,
+                    compress_slots: 0,
+                    window: Csa2WindowCache::new(window, head_dim).map_err(|e| {
+                        ModelError::ConfigError(format!("dspark.{stage} window: {e}"))
+                    })?,
+                    compressor_state: None,
+                    compressed: Vec::new(),
+                    index_keys: Vec::new(),
+                })
+            })
+            .collect::<ModelResult<Vec<_>>>()?;
+        Ok(Self { windows })
+    }
+
+    /// Snapshot every window (lengths + slot rows) before a speculative
+    /// draft step. The draft slots share the mains' ring, so a wrapped
+    /// ring overwrites live main rows — lengths alone cannot restore them.
+    pub fn snapshot(&self) -> Vec<(usize, Vec<Vec<f32>>)> {
+        self.windows
+            .iter()
+            .map(|w| (w.window.len, w.window.slots.clone()))
+            .collect()
+    }
+
+    /// Restore a [`Self::snapshot`]: roll back the speculative tail (which
+    /// re-arms the sequential-write invariant) and put the saved rows back.
+    pub fn restore(&mut self, snap: Vec<(usize, Vec<Vec<f32>>)>) -> ModelResult<()> {
+        if snap.len() != self.windows.len() {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark restore has {} snapshots for {} windows",
+                snap.len(),
+                self.windows.len()
+            )));
+        }
+        for (stage, (w, (len, slots))) in self.windows.iter_mut().zip(snap).enumerate() {
+            let tail = w.window.len.checked_sub(len).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "dspark.{stage}: window len {} is behind snapshot len {len}",
+                    w.window.len
+                ))
+            })?;
+            w.window.rollback(tail)?;
+            w.window.slots = slots;
+        }
+        Ok(())
+    }
+}
+
+/// Reference `get_dspark_topk_idxs` (without the batch expansion, which is
+/// a GPU batching detail): `[arange(min(win, start+1)),
+/// win+arange(block)]`. The reference asserts `start_pos > 0` — drafting
+/// with no main history has no window to attend — so this errors there.
+///
+/// The driver assembles exactly this key set (every valid window row plus
+/// every block slot), which is why the draft decode can reuse the dense
+/// [`DeepSeekV41Model::attn_step`] path instead of a sparse kernel.
+pub(crate) fn dspark_topk_idxs(
+    window_size: usize,
+    block_size: usize,
+    start_pos: usize,
+) -> ModelResult<Vec<u32>> {
+    if start_pos == 0 {
+        return Err(ModelError::ConfigError(
+            "DSpark topk idxs need start_pos > 0 (no main history to draft from)".into(),
+        ));
+    }
+    if window_size == 0 || block_size == 0 {
+        return Err(ModelError::ConfigError(format!(
+            "DSpark topk idxs need nonzero window and block, got {window_size} and {block_size}"
+        )));
+    }
+    let valid = window_size.min(start_pos + 1);
+    let end = window_size
+        .checked_add(block_size)
+        .ok_or_else(|| ModelError::ConfigError("DSpark topk idx end overflows usize".into()))?;
+    let mut out = Vec::with_capacity(valid + block_size);
+    for i in 0..valid {
+        out.push(u32::try_from(i).map_err(|_| {
+            ModelError::ConfigError(format!("DSpark topk window idx {i} overflows u32"))
+        })?);
+    }
+    for i in window_size..end {
+        out.push(u32::try_from(i).map_err(|_| {
+            ModelError::ConfigError(format!("DSpark topk block idx {i} overflows u32"))
+        })?);
+    }
+    Ok(out)
+}
+
+/// Reference `DSparkMarkovHead.forward` for one token: the embed row plus
+/// the `embed @ head^T` bias over the vocab. Tables are F32 row-major
+/// `[vocab, rank]`; out-of-range ids refuse loudly (a noise id past the
+/// vocab would otherwise wrap into another token's row).
+pub(crate) fn dspark_markov_step(
+    embed_table: &[f32],
+    head_table: &[f32],
+    token: u32,
+    vocab: usize,
+    rank: usize,
+) -> ModelResult<(Vec<f32>, Vec<f32>)> {
+    if vocab == 0 || rank == 0 {
+        return Err(ModelError::ConfigError(format!(
+            "DSpark markov step needs nonzero vocab and rank, got {vocab} and {rank}"
+        )));
+    }
+    if embed_table.len() != vocab * rank || head_table.len() != vocab * rank {
+        return Err(ModelError::ConfigError(format!(
+            "DSpark markov tables len {} / {} != {vocab} x {rank}",
+            embed_table.len(),
+            head_table.len()
+        )));
+    }
+    let t = token as usize;
+    if t >= vocab {
+        return Err(ModelError::ConfigError(format!(
+            "DSpark markov token id {token} >= vocab_size {vocab}"
+        )));
+    }
+    let emb = embed_table[t * rank..(t + 1) * rank].to_vec();
+    let mut bias = Vec::with_capacity(vocab);
+    for v in 0..vocab {
+        let row = &head_table[v * rank..(v + 1) * rank];
+        bias.push(row.iter().zip(emb.iter()).map(|(a, b)| a * b).sum());
+    }
+    Ok((bias, emb))
+}
+
+/// Reference `DSparkConfidenceHead.forward` for one slot: the scalar
+/// projection of `[hidden || markov_embed]`. No sigmoid — the raw score
+/// schedules verification against `confidence_threshold`.
+pub(crate) fn dspark_confidence(
+    hidden: &[f32],
+    markov_embed: &[f32],
+    proj: &[f32],
+) -> ModelResult<f32> {
+    if proj.is_empty() || hidden.len() + markov_embed.len() != proj.len() {
+        return Err(ModelError::ConfigError(format!(
+            "DSpark confidence needs hidden {} + markov {} == proj {}, got lengths that disagree",
+            hidden.len(),
+            markov_embed.len(),
+            proj.len()
+        )));
+    }
+    Ok(hidden
+        .iter()
+        .chain(markov_embed.iter())
+        .zip(proj.iter())
+        .map(|(a, b)| a * b)
+        .sum())
+}
+
+impl DeepSeekV41Model {
+    /// Reference `DSparkBlock.forward_embed`: project the stashed
+    /// `main_hidden` to `main_x`, seed `block_size` draft slots with
+    /// `[input_id, noise * (block-1)]`, and embed every slot across the
+    /// `hc_mult` stream copies. Returns the ids, the per-slot streams, and
+    /// `main_x` (the caller files it into the draft windows at the current
+    /// position — or, on the synced path, it is already there).
+    pub(crate) fn dspark_forward_embed(
+        &self,
+        prep: &V41SeqPrep,
+        main_hidden: &[f32],
+        input_id: u32,
+        backend: &dyn Backend,
+    ) -> ModelResult<DsparkDraftOutput> {
+        let draft = self.dspark_attached.as_ref().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DSpark forward_embed needs attached draft weights (ST sidecar)".into(),
+            )
+        })?;
+        let hidden = self.config.hidden_size;
+        let mult = self.hc_mult;
+        let block = draft.params.block_size;
+        if input_id as usize >= self.config.vocab_size {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark input id {input_id} >= vocab_size {}",
+                self.config.vocab_size
+            )));
+        }
+        let main_x = draft.main_x(main_hidden, backend)?;
+        let mut ids = vec![draft.params.noise_token_id; block];
+        ids[0] = input_id;
+        let mut slots = Vec::with_capacity(block);
+        for &id in &ids {
+            // The noise id was validated against the vocab at attach, so a
+            // failure here names a corrupt draft, never a silent wrap.
+            let emb = Self::embed_token_prep(prep, id, hidden)?;
+            slots.push(emb.repeat(mult));
+        }
+        Ok((ids, slots, main_x))
+    }
+
+    /// Run one draft slot's streams through every draft stage at `position`
+    /// (mirror of [`Self::run_token`'s] layer body for the draft stack:
+    /// chained `pre_mix`, attention then MoE, no engram — draft stages
+    /// never take it).
+    ///
+    /// `dcaches` is stage-indexed (one entry per draft stage), so the
+    /// `li` argument to the shared steps is the STAGE index; error prefixes
+    /// name draft stages, not main layers. `dummy_shared` is never touched
+    /// (dense stages own no compressor/indexer) but the shared step
+    /// signature carries it. The rope table rides the per-stage work entry
+    /// (built by `prepare_works_for`), so no table is threaded here.
+    //
+    // `too_many_arguments` allowed: single call-site slot step threading
+    // the draft stage's weights, work entry, and cache; folding would just
+    // move the same params down.
+    #[allow(clippy::too_many_arguments)]
+    fn dspark_slot(
+        &self,
+        streams: Vec<f32>,
+        pre_mix: &mut Vec<f32>,
+        position: usize,
+        dworks: &mut [V41LayerWork],
+        dcaches: &mut [DeepSeekV41LayerCache],
+        dummy_shared: &mut SharedAttentionRuntime,
+        backend: &dyn Backend,
+        rope_dim: usize,
+    ) -> ModelResult<Vec<f32>> {
+        let draft = self.dspark_attached.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("DSpark slot ran without attached draft weights".into())
+        })?;
+        let hidden = self.config.hidden_size;
+        let mult = self.hc_mult;
+        let mut streams = streams;
+        for (stage, layer) in draft.draft_layers.iter().enumerate() {
+            let lp = &draft.draft_prep[stage];
+            let attn_coeffs = v41_hc_mixes(
+                &streams,
+                &lp.hc_attn_fn,
+                &lp.hc_attn_base,
+                &lp.hc_attn_scale,
+                mult,
+                hidden,
+                self.config.norm_eps,
+                V41_HC_SINKHORN_ITERS,
+                V41_HC_EPS,
+            )?;
+            let attn_in = v41_hc_pre(&streams, pre_mix, mult, hidden)?;
+            let attn_in_t = Tensor::from_f32(&attn_in, vec![hidden])?;
+            let mut a_norm = Tensor::zeros(vec![hidden], DType::F32);
+            layer
+                .attn_norm
+                .forward(&attn_in_t, &mut a_norm, backend)
+                .map_err(ModelError::Backend)?;
+            let attn_out = self.attn_step(
+                stage,
+                layer,
+                a_norm.as_f32()?,
+                position,
+                &mut dworks[stage],
+                dcaches,
+                dummy_shared,
+                backend,
+                rope_dim,
+                &lp.sinks,
+            )?;
+            streams = v41_hc_post(
+                &streams,
+                &attn_out,
+                &attn_coeffs.post,
+                &attn_coeffs.comb,
+                mult,
+                hidden,
+            )?;
+            let ffn_coeffs = v41_hc_mixes(
+                &streams,
+                &lp.hc_ffn_fn,
+                &lp.hc_ffn_base,
+                &lp.hc_ffn_scale,
+                mult,
+                hidden,
+                self.config.norm_eps,
+                V41_HC_SINKHORN_ITERS,
+                V41_HC_EPS,
+            )?;
+            let ffn_in = v41_hc_pre(&streams, &attn_coeffs.pre, mult, hidden)?;
+            let ffn_in_t = Tensor::from_f32(&ffn_in, vec![hidden])?;
+            let mut f_norm = Tensor::zeros(vec![hidden], DType::F32);
+            layer
+                .ffn_norm
+                .forward(&ffn_in_t, &mut f_norm, backend)
+                .map_err(ModelError::Backend)?;
+            let inter = layer
+                .ffn_gate_exps
+                .as_ref()
+                .and_then(|g| g.shape().get(1).copied())
+                .ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "dspark.{stage}: draft stage without resident fused gate experts"
+                    ))
+                })?;
+            let moe_out = self.moe_step(
+                stage,
+                layer,
+                lp,
+                f_norm.as_f32()?,
+                draft.params.top_k,
+                backend,
+                &mut dworks[stage],
+                draft.params.n_routed,
+                inter,
+                false,
+            )?;
+            streams = v41_hc_post(
+                &streams,
+                &moe_out,
+                &ffn_coeffs.post,
+                &ffn_coeffs.comb,
+                mult,
+                hidden,
+            )?;
+            *pre_mix = ffn_coeffs.pre;
+        }
+        Ok(streams)
+    }
+
+    /// Reference `DSparkBlock.forward_head`: collapse every slot with its
+    /// outgoing mix, run the shared LM head, then chain markov bias +
+    /// greedy sample per slot (`output_ids[:, 0]` is the input id, exactly
+    /// like the reference). Returns the `block+1` ids, the per-slot logit
+    /// rows (bias included), and the per-slot confidences from the
+    /// pre-norm collapsed hidden plus the slot's markov embed.
+    fn dspark_forward_head(
+        &self,
+        slot_streams: &[Vec<f32>],
+        slot_pre: &[Vec<f32>],
+        ids: &[u32],
+        backend: &dyn Backend,
+    ) -> ModelResult<DsparkDraftOutput> {
+        let draft = self.dspark_attached.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("DSpark forward_head ran without attached draft".into())
+        })?;
+        let hidden = self.config.hidden_size;
+        let mult = self.hc_mult;
+        let vocab = self.config.vocab_size;
+        let rank = draft.params.markov_rank;
+        let block = draft.params.block_size;
+        if slot_streams.len() != block || slot_pre.len() != block || ids.len() != block {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark head needs {block} slots, ids and mixes, got {} / {} / {}",
+                slot_streams.len(),
+                slot_pre.len(),
+                ids.len()
+            )));
+        }
+        let mut output_ids = Vec::with_capacity(block + 1);
+        output_ids.push(ids[0]);
+        let mut all_logits = Vec::with_capacity(block);
+        let mut markov_embs = Vec::with_capacity(block);
+        let mut collapsed_all = Vec::with_capacity(block);
+        for i in 0..block {
+            let collapsed = v41_hc_pre(&slot_streams[i], &slot_pre[i], mult, hidden)?;
+            let head_t = Tensor::from_f32(&collapsed, vec![hidden])?;
+            let mut normed = Tensor::zeros(vec![hidden], DType::F32);
+            draft
+                .draft_norm
+                .forward(&head_t, &mut normed, backend)
+                .map_err(ModelError::Backend)?;
+            let logits_t = crate::model::deepseek::logits_from_hidden(
+                &self.output_weight,
+                vocab,
+                &normed,
+                backend,
+            )?;
+            // Markov bias adds in place (reference `logits[:, i].add_`),
+            // then the slot is sampled greedily (temperature 0 — the only
+            // setting where the token-identical contract is checkable, same
+            // reason the engine gates MTP on greedy).
+            let mut row = logits_t.as_f32()?.to_vec();
+            let (bias, emb) = dspark_markov_step(
+                &draft.markov_embed,
+                &draft.markov_head,
+                output_ids[i],
+                vocab,
+                rank,
+            )?;
+            for (l, x) in row.iter_mut().zip(bias.iter()) {
+                *l += *x;
+            }
+            let row_t = Tensor::from_f32(&row, vec![vocab])?;
+            output_ids.push(argmax_logit(&row_t)?);
+            all_logits.push(row);
+            markov_embs.push(emb);
+            collapsed_all.push(collapsed);
+        }
+        let mut confidences = Vec::with_capacity(block);
+        for i in 0..block {
+            confidences.push(dspark_confidence(
+                &collapsed_all[i],
+                &markov_embs[i],
+                &draft.confidence_proj,
+            )?);
+        }
+        Ok((output_ids, all_logits, confidences))
+    }
+
+    /// Reference `forward_spec` for one decode step: embed the stashed
+    /// `main_hidden` with the input id, run every slot through the draft
+    /// stages at positions `P..P+block` (`P` = current main length), then
+    /// the markov-chained head. The slot KV writes land in the draft
+    /// windows' tail — the caller snapshots them first and restores the
+    /// snapshot before committing, so speculation never leaks into the
+    /// committed prefix.
+    ///
+    /// Returns the `block+1` ids (`[input, d_1..d_block]`), the per-slot
+    /// logit rows, and the per-slot confidences. Prefill never calls this:
+    /// with no main history there is nothing to draft from (the reference
+    /// returns `None` at `start_pos == 0`; here the driver only drafts at
+    /// `seq_len >= 1`, and errors loudly otherwise).
+    fn dspark_draft_block(
+        &self,
+        input_id: u32,
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+        sync: &mut DsparkWindowSync,
+    ) -> ModelResult<DsparkDraftOutput> {
+        let draft = self.dspark_attached.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("DSpark draft ran without attached draft weights".into())
+        })?;
+        let block = draft.params.block_size;
+        let n_stages = draft.draft_layers.len();
+        let position = cache.seq_len;
+        if position == 0 {
+            return Err(ModelError::ConfigError(
+                "DSpark draft needs main history (seq_len >= 1); prefill seeds windows only".into(),
+            ));
+        }
+        // Reference `get_dspark_topk_idxs` gate: drafting with no main
+        // history has no window to attend. The assembled key set is every
+        // valid window row plus every block slot (see `dspark_topk_idxs`),
+        // provided here by the ring-ordered window plus the in-position
+        // slot writes below.
+        let _ = dspark_topk_idxs(self.config.sliding_window, block, position)?;
+        if sync.windows.len() != n_stages {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark sync has {} windows for {n_stages} draft stages",
+                sync.windows.len()
+            )));
+        }
+        // Sequential invariant: every window holds exactly the committed
+        // main prefix, so the slot writes below land at `position..`.
+        for (stage, w) in sync.windows.iter().enumerate() {
+            if w.window.len != position {
+                return Err(ModelError::ConfigError(format!(
+                    "dspark.{stage} window len {} != main position {position} (windows drifted)",
+                    w.window.len
+                )));
+            }
+        }
+        let main_hidden = cache.dspark_main_hidden.clone().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DSpark draft needs the stashed target means (run a forward with the draft attached first)".into(),
+            )
+        })?;
+        let prep = cache.prepared.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("V41 draft ran without prepared weights".into())
+        })?;
+        let (rope_dim, dense_rope, _) = v41_rope_tables(&self.config, self.head_dim)?;
+        let (ids, slots, _main_x) =
+            self.dspark_forward_embed(prep, &main_hidden, input_id, backend)?;
+        let mut dworks = self.prepare_works_for(&draft.draft_layers, &dense_rope, &dense_rope)?;
+        let mut dummy_shared = SharedAttentionRuntime::default();
+        let mult = self.hc_mult;
+        let mut finals = Vec::with_capacity(block);
+        let mut pres = Vec::with_capacity(block);
+        for (s, slot) in slots.iter().enumerate() {
+            // Every slot restarts from the identity mix (reference
+            // `make_identity_pre_mix` per `forward_spec` call).
+            let mut pre = vec![0.0f32; mult];
+            pre[0] = 1.0;
+            let out = self.dspark_slot(
+                slot.clone(),
+                &mut pre,
+                position + s,
+                &mut dworks,
+                &mut sync.windows,
+                &mut dummy_shared,
+                backend,
+                rope_dim,
+            )?;
+            pres.push(pre);
+            finals.push(out);
+        }
+        self.dspark_forward_head(&finals, &pres, &ids, backend)
+    }
+}
+
+impl DeepSeekV41Model {
+    /// Feed tokens through the full stack (logits for the last token) while
+    /// syncing every committed token's `main_x` into the draft windows.
+    /// The DSpark driver's commit/prefill/fall-back entry point: plain
+    /// forwards ([`Self::forward_with_cache`]) never sync, so draft
+    /// windows only ever observe committed tokens in order.
+    pub fn forward_with_dspark_sync(
+        &self,
+        tokens: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+        sync: &mut DsparkWindowSync,
+    ) -> ModelResult<Tensor> {
+        let hidden_normed = self.final_hidden_inner(tokens, cache, backend, Some(sync))?;
+        crate::model::deepseek::logits_from_hidden(
+            &self.output_weight,
+            self.config.vocab_size,
+            &hidden_normed,
+            backend,
+        )
+    }
+
+    /// Per-row logits for `tokens`, without any draft sync. The verify
+    /// pass runs on a CLONED cache (speculation must not advance the real
+    /// one), so syncing there would file speculative positions into the
+    /// clone's future — and the clone is discarded anyway.
+    ///
+    /// PERF: one `prepare_works` per token (the per-forward hoist is not
+    /// shared across the rows). Correctness first; the verify batch is
+    /// `block + 1` rows on tiny fixtures.
+    fn forward_rows_unsynced(
+        &self,
+        tokens: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<Tensor>> {
+        let mut rows = Vec::with_capacity(tokens.len());
+        for &t in tokens {
+            let hidden = self.final_hidden_inner(std::slice::from_ref(&t), cache, backend, None)?;
+            rows.push(crate::model::deepseek::logits_from_hidden(
+                &self.output_weight,
+                self.config.vocab_size,
+                &hidden,
+                backend,
+            )?);
+        }
+        Ok(rows)
+    }
+
+    /// DSpark speculative generation: draft a block, verify it against the
+    /// main stack on a cloned cache, commit the accepted prefix plus one
+    /// main-model bonus token through the real cache.
+    ///
+    /// Exactness property (same as [`crate::model::speculative::mtp_generate`],
+    /// separate code because a markov-chained block does not fit the
+    /// draft-1/verify-2 trait): emits the identical greedy sequence plain
+    /// decode would emit. A draft token is emitted only after the MAIN
+    /// model's own sample at that position turns out to equal it, and the
+    /// bonus token is always the main model's own sample — so draft
+    /// quality moves [`DsparkStats::accepted`] and nothing else.
+    /// Greedy-only, for the same sampler-RNG-order reason documented on
+    /// the engine's MTP path (the driver never checks the temperature;
+    /// the engine gates it).
+    ///
+    /// Draft-attention fidelity note: the draft slots share one window
+    /// ring with the synced mains, so past `sliding_window` total entries
+    /// the oldest mains age out in favor of earlier slots, while the
+    /// reference keeps all `win` mains plus every slot (`sparse_attn` over
+    /// the `get_dspark_topk_idxs` set). Only draft PROPOSALS change, never
+    /// the verified stream — but if Task 6 acceptance misses its target,
+    /// separate slot buffers are candidate fix #1.
+    ///
+    /// PERF notes (correctness first, all follow-ups): verification runs
+    /// on a full cache clone (the compressor/indexer/hash states have no
+    /// un-step, so the real cache only ever sees committed tokens), and
+    /// the commit recomputes the accepted prefix the clone already ran.
+    /// The clone copies the hoisted [`V41SeqPrep`] weights per step —
+    /// sharing them behind `Arc` is the first optimization if Task 6
+    /// shows the clone dominating step time.
+    pub fn dspark_generate(
+        &self,
+        prompt: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut Sampler,
+    ) -> ModelResult<(Vec<u32>, DsparkStats)> {
+        let draft = self.dspark_attached.as_ref().ok_or_else(|| {
+            ModelError::ConfigError(
+                "DSpark generate needs attached draft weights (ST sidecar); \
+                 refusing to silently decode plain"
+                    .into(),
+            )
+        })?;
+        if prompt.is_empty() {
+            return Err(ModelError::ConfigError("empty prompt".into()));
+        }
+        if cache.seq_len != 0 {
+            return Err(ModelError::ConfigError(format!(
+                "DSpark generate needs a fresh cache (seq_len 0): draft windows \
+                 track main positions from 0 and cannot align to a reused cache \
+                 (got seq_len {})",
+                cache.seq_len
+            )));
+        }
+        let block = draft.params.block_size;
+        let threshold = draft.params.confidence_threshold;
+        if self.config.sliding_window == 0 {
+            return Err(ModelError::ConfigError(
+                "DSpark generate needs a nonzero sliding_window for the draft windows".into(),
+            ));
+        }
+        // Context for the sampler's repetition penalty — mirrors the plain
+        // decode path exactly or outputs diverge. Tracks every committed
+        // token, prompt included; a rejected draft is never pushed.
+        let mut all_tokens = prompt.to_vec();
+        let mut sync = DsparkWindowSync::new(
+            draft.draft_layers.len(),
+            self.config.sliding_window,
+            self.head_dim,
+        )?;
+        let last_logits = self.forward_with_dspark_sync(prompt, cache, backend, &mut sync)?;
+        let mut next = sampler.sample(&last_logits, &all_tokens);
+        let mut generated = Vec::new();
+        let mut stats = DsparkStats::default();
+
+        while generated.len() < max_tokens {
+            if next == eos_token {
+                generated.push(next);
+                break;
+            }
+            let remaining = cache.max_seq_len.saturating_sub(cache.seq_len);
+            if remaining == 0 {
+                // Context exhausted: stop cleanly with what exists rather
+                // than erroring mid-generation (mirrors `mtp_generate`).
+                break;
+            }
+            if remaining < block + 2 {
+                // No room for a full draft block: verify needs `block + 1`
+                // positions and a fully accepted block commits one more
+                // (the bonus token), so `block + 2` is the worst case.
+                // Plain single-token steps instead, still synced so the
+                // windows stay aligned for later steps.
+                let l = self.forward_with_dspark_sync(&[next], cache, backend, &mut sync)?;
+                generated.push(next);
+                all_tokens.push(next);
+                next = sampler.sample(&l, &all_tokens);
+                continue;
+            }
+
+            // Draft `block` tokens from (stashed main_hidden, next). The
+            // slot writes land in the windows' tail; the snapshot restores
+            // them before the commit below.
+            let draft_start = std::time::Instant::now();
+            let snap = sync.snapshot();
+            let draft_out = self.dspark_draft_block(next, cache, backend, &mut sync);
+            stats.draft_time += draft_start.elapsed();
+            let (block_ids, _rows, confidences) = draft_out?;
+            // Confidence schedule: verify the leading run at or above the
+            // threshold. Unverified tail tokens were still proposed, but
+            // they are never checked and never emitted, so they count as
+            // neither drafted nor accepted.
+            let mut n_verify = 0;
+            while n_verify < block && confidences[n_verify] >= threshold {
+                n_verify += 1;
+            }
+            let verify_ids = &block_ids[..1 + n_verify];
+
+            // One main pass over [next, d_1..] on a CLONE: the real cache
+            // only ever advances over committed tokens (the compressor /
+            // indexer / hash states have no un-step).
+            let verify_start = std::time::Instant::now();
+            let mut vcache = cache.clone();
+            let rows = self.forward_rows_unsynced(verify_ids, &mut vcache, backend)?;
+            stats.verify_time += verify_start.elapsed();
+            if rows.len() != verify_ids.len() {
+                return Err(ModelError::ConfigError(format!(
+                    "DSpark verify returned {} rows for {} tokens",
+                    rows.len(),
+                    verify_ids.len()
+                )));
+            }
+            stats.drafted += n_verify;
+            // The speculation is over: restore the windows before the
+            // commit-sync writes the committed mains at the same positions.
+            sync.restore(snap)?;
+
+            // THE acceptance rule (same shape as `mtp_generate`'s): the
+            // draft token at each position is emitted only if the main
+            // model's own sample there agrees. `generated` takes `next`
+            // first, exactly like the MTP loop.
+            generated.push(next);
+            all_tokens.push(next);
+            let mut accepted = 0;
+            while accepted < n_verify {
+                let verified = sampler.sample(&rows[accepted], &all_tokens);
+                if verified != block_ids[accepted + 1] {
+                    break;
+                }
+                stats.accepted += 1;
+                all_tokens.push(verified);
+                accepted += 1;
+            }
+            // Bonus: the main sample at the first unverified position.
+            let bonus = sampler.sample(&rows[accepted], &all_tokens);
+            all_tokens.push(bonus);
+            for i in 0..accepted {
+                if generated.len() >= max_tokens {
+                    break;
+                }
+                generated.push(block_ids[1 + i]);
+            }
+            let mut emitted_bonus = false;
+            if generated.len() < max_tokens {
+                generated.push(bonus);
+                emitted_bonus = true;
+            }
+            if bonus == eos_token {
+                break;
+            }
+            if !emitted_bonus {
+                // Max tokens reached: the cache state no longer matters.
+                break;
+            }
+            // Commit the emitted mainstream `[next, d_1..d_k, bonus]`
+            // through the real cache: advances positions, syncs the
+            // windows, and stashes `main_hidden(bonus)` for the next draft.
+            // A recompute of rows the clone already ran — correctness
+            // first (see the PERF note above).
+            let mut commit_ids = Vec::with_capacity(2 + accepted);
+            commit_ids.push(next);
+            commit_ids.extend_from_slice(&block_ids[1..1 + accepted]);
+            commit_ids.push(bonus);
+            let commit_logits =
+                self.forward_with_dspark_sync(&commit_ids, cache, backend, &mut sync)?;
+            next = sampler.sample(&commit_logits, &all_tokens);
+        }
+
+        Ok((generated, stats))
+    }
+}
+
 /// DSpark/MTP checkpoint namespace probes. The reference stores every
-/// DSpark draft stage under `mtp.*`; Plan 2 runs without draft, so any
-/// hit refuses the load loudly. The exact per-tensor MTP inventory lands
-/// with the Plan 5 converter — extend this list then, never silently
-/// accept a draft-carrying file before that.
+/// DSpark draft stage under `mtp.*`; the GGUF never carries them (Plan 4
+/// attaches the draft from the ST sidecar instead), so any hit refuses the
+/// load loudly. The exact per-tensor MTP inventory lands with the Plan 5
+/// converter — extend this list then, never silently accept a
+/// draft-carrying file before that.
 const MTP_PROBE_TENSORS: &[&str] = &["mtp.embed", "mtp.head", "mtp.0.attn_norm", "mtp.0.ffn_norm"];
 
-/// Refuse draft-carrying checkpoints: Plan 2 runs without DSpark, and a
-/// draft stage silently ignored would generate with the wrong acceptance
-/// path rather than erroring.
+/// Refuse draft-carrying checkpoints: the draft lives in the ST sidecar
+/// (Plan 4), and a GGUF draft stage silently ignored would generate with
+/// the wrong acceptance behavior while claiming to draft.
 fn reject_dspark_tensors(source: &dyn crate::model::ModelSource) -> ModelResult<()> {
     for name in MTP_PROBE_TENSORS {
         if source.try_load_tensor(name)?.is_some() {
             return Err(ModelError::ConfigError(format!(
                 "checkpoint carries DSpark draft tensor {name}; \
-                 Plan 2 runs without draft (DSpark verify lands in Plan 4)"
+                 the draft lives in the ST sidecar, never the GGUF"
             )));
         }
     }
@@ -2679,6 +4445,7 @@ fn build_deepseek_v41_model_inner(
             hc_mult,
             engram_stubbed,
             engram_attached: None,
+            dspark_attached: None,
             #[cfg(feature = "distributed")]
             expert_parallel: None,
         };
@@ -2686,6 +4453,10 @@ fn build_deepseek_v41_model_inner(
         // attach after the build when `LLAMA_RS_ENGRAM_DIR` names one.
         // Absent/unusable sidecar keeps the stubbed warnings above.
         maybe_attach_engram_sidecar(&mut model);
+        // Task 5: same sidecar pattern for the DSpark draft weights (the
+        // GGUF never carries `mtp.*` tensors — the loader still refuses
+        // them; the sidecar is the only draft source).
+        maybe_attach_dspark_sidecar(&mut model);
         model
     })
 }
@@ -4455,6 +6226,450 @@ mod tests {
                         && msg.contains("BF16"),
                     "error must name the tensor, expected F32 and got dtype: {msg}"
                 );
+            }
+            other => panic!("expected ConfigError, got: {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 5 (Plan 4): DSpark draft + verify — TDD tests (RED first).
+    // -----------------------------------------------------------------------
+
+    const DSPARK_TEST_RANK: usize = 4;
+    const DSPARK_TEST_NE: usize = 2;
+    const DSPARK_TEST_TOPK: usize = 2;
+    const DSPARK_TEST_BLOCK: usize = 5;
+    const DSPARK_TEST_NOISE: u32 = 30;
+
+    fn const_f32(shape: Vec<usize>, v: f32) -> Tensor {
+        let n: usize = shape.iter().product();
+        Tensor::from_f32(&vec![v; n], shape).unwrap()
+    }
+
+    /// One dense synthetic draft stage (same attention geometry as the
+    /// fixture main layers; 2 experts top-2). Constant weights keep every
+    /// intermediate finite; routing ties resolve in expert order (stable
+    /// sort), so the path is fully deterministic.
+    fn tiny_draft_layer() -> DeepSeekV41Layer {
+        let hc_mix = (2 + MULT) * MULT;
+        let hc_rows = MULT * H;
+        DeepSeekV41Layer {
+            attn_norm: RMSNorm::new(const_f32(vec![H], 1.0), 1e-6).unwrap(),
+            ffn_norm: RMSNorm::new(const_f32(vec![H], 1.0), 1e-6).unwrap(),
+            compress_ratio: 0,
+            is_kv_source: false,
+            is_index_source: false,
+            is_engram: false,
+            attn_q_a: const_f32(vec![H, QL], 0.02),
+            attn_q_b: const_f32(vec![QL, NH * HD], 0.02),
+            attn_kv: const_f32(vec![H, HD], 0.02),
+            attn_sinks: const_f32(vec![NH], 0.0),
+            attn_output_a: const_f32(vec![NH * HD / GROUPS, GROUPS * OLORA], 0.02),
+            attn_output_b: const_f32(vec![GROUPS * OLORA, H], 0.02),
+            attn_q_a_norm: const_f32(vec![QL], 1.0),
+            attn_kv_a_norm: const_f32(vec![HD], 1.0),
+            compressor_kv: None,
+            compressor_gate: None,
+            compressor_norm: None,
+            indexer_q_b: None,
+            indexer_proj: None,
+            indexer_k: None,
+            indexer_k_norm: None,
+            ffn_gate_inp: const_f32(vec![H, DSPARK_TEST_NE], 0.02),
+            exp_probs_b: const_f32(vec![DSPARK_TEST_NE], 0.0),
+            exp_probs_b_vl: None,
+            ffn_gate_exps: Some(const_f32(vec![H, E, DSPARK_TEST_NE], 0.02)),
+            ffn_up_exps: Some(const_f32(vec![H, E, DSPARK_TEST_NE], 0.02)),
+            ffn_down_exps: Some(const_f32(vec![E, H, DSPARK_TEST_NE], 0.02)),
+            expert_bank: None,
+            ffn_gate_shexp: const_f32(vec![H, E], 0.02),
+            ffn_up_shexp: const_f32(vec![H, E], 0.02),
+            ffn_down_shexp: const_f32(vec![E, H], 0.02),
+            hc_attn_fn: const_f32(vec![hc_rows, hc_mix], 0.02),
+            hc_attn_base: const_f32(vec![hc_mix], 0.0),
+            hc_attn_scale: const_f32(vec![3], 1.0),
+            hc_ffn_fn: const_f32(vec![hc_rows, hc_mix], 0.02),
+            hc_ffn_base: const_f32(vec![hc_mix], 0.0),
+            hc_ffn_scale: const_f32(vec![3], 1.0),
+        }
+    }
+
+    fn tiny_dspark_params() -> DsparkParams {
+        DsparkParams {
+            block_size: DSPARK_TEST_BLOCK,
+            noise_token_id: DSPARK_TEST_NOISE,
+            markov_rank: DSPARK_TEST_RANK,
+            n_routed: DSPARK_TEST_NE,
+            top_k: DSPARK_TEST_TOPK,
+            confidence_threshold: 0.0,
+        }
+    }
+
+    /// Synthetic draft head: all-ones markov embeds, markov head row `hot`
+    /// at `+hot_val` and every other row at `-hot_val`, zero confidence
+    /// projection. The markov bias then dominates every slot's argmax toward
+    /// `hot`, whatever the draft stack computes.
+    fn tiny_dspark_draft(hot: u32, hot_val: f32) -> DsparkDraft {
+        let mut head = vec![-hot_val; V * DSPARK_TEST_RANK];
+        for r in 0..DSPARK_TEST_RANK {
+            head[hot as usize * DSPARK_TEST_RANK + r] = hot_val;
+        }
+        DsparkDraft::new(
+            tiny_dspark_params(),
+            vec![0],
+            2,
+            H,
+            V,
+            MULT,
+            const_f32(vec![H, H], 0.02),
+            RMSNorm::new(const_f32(vec![H], 1.0), 1e-6).unwrap(),
+            vec![tiny_draft_layer()],
+            RMSNorm::new(const_f32(vec![H], 1.0), 1e-6).unwrap(),
+            Tensor::from_f32(&vec![1.0; V * DSPARK_TEST_RANK], vec![V, DSPARK_TEST_RANK]).unwrap(),
+            Tensor::from_f32(&head, vec![V, DSPARK_TEST_RANK]).unwrap(),
+            vec![0.0; H + DSPARK_TEST_RANK],
+        )
+        .unwrap()
+    }
+
+    /// Rig the shared LM head so greedy decoding always emits `winner`: a
+    /// +1000 output bias on that row swamps every hidden-state contribution.
+    /// Both the plain and the DSpark path read the same head, so any
+    /// divergence is a verify bug, never a fixture tie.
+    fn rigged_output(model: &mut DeepSeekV41Model, winner: u32) {
+        let mut bias = vec![0.0f32; V];
+        bias[winner as usize] = 1e3;
+        model.output_weight = Linear::new(
+            const_f32(vec![H, V], 0.01),
+            Some(Tensor::from_f32(&bias, vec![V]).unwrap()),
+        )
+        .unwrap();
+    }
+
+    fn greedy_sampler() -> crate::sampling::Sampler {
+        crate::sampling::Sampler::new(
+            crate::sampling::SamplerConfig {
+                temperature: 0.0,
+                repeat_penalty: 1.0,
+                ..Default::default()
+            },
+            V,
+        )
+    }
+
+    /// Plain single-token greedy decode (the reference stream DSpark must
+    /// reproduce exactly).
+    fn plain_greedy(
+        model: &DeepSeekV41Model,
+        backend: &dyn crate::backend::Backend,
+        prompt: &[u32],
+        n: usize,
+    ) -> Vec<u32> {
+        let mut cache = model.create_cache().unwrap();
+        let mut sampler = greedy_sampler();
+        let mut logits = model
+            .forward_with_cache(prompt, &mut cache, backend)
+            .unwrap();
+        let mut all = prompt.to_vec();
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let t = sampler.sample(&logits, &all);
+            out.push(t);
+            all.push(t);
+            logits = model.forward_with_cache(&[t], &mut cache, backend).unwrap();
+        }
+        out
+    }
+
+    /// Reference `get_dspark_topk_idxs`: `[arange(min(win, start+1)),
+    /// win+arange(block)]`, with the `start_pos > 0` assert as an error.
+    #[test]
+    fn dspark_topk_idxs_mirrors_reference() {
+        assert_eq!(
+            dspark_topk_idxs(4, 5, 3).unwrap(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            dspark_topk_idxs(8, 5, 3).unwrap(),
+            vec![0, 1, 2, 3, 8, 9, 10, 11, 12]
+        );
+        assert!(dspark_topk_idxs(4, 5, 0).is_err());
+    }
+
+    /// Reference `forward_embed`: slot 0 is the input id, the remaining
+    /// block slots are the noise token; every slot expands to `hc_mult`
+    /// stream copies.
+    #[test]
+    fn dspark_forward_embed_seeds_input_then_noise() {
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let mut model = build_deepseek_v41_model(&loader).unwrap();
+        model.dspark_attached = Some(tiny_dspark_draft(3, 200.0));
+        let backend = CpuBackend::new();
+        let mut cache = model.create_cache().unwrap();
+        model
+            .forward_with_cache(&[1, 2], &mut cache, &backend)
+            .unwrap();
+        let prep = cache.prepared.as_ref().unwrap();
+        let main_hidden = cache.dspark_main_hidden.clone().unwrap();
+        let (ids, slots, _main_x) = model
+            .dspark_forward_embed(prep, &main_hidden, 7, &backend)
+            .unwrap();
+        assert_eq!(ids, vec![7, 30, 30, 30, 30]);
+        assert_eq!(slots.len(), DSPARK_TEST_BLOCK);
+        for s in &slots {
+            assert_eq!(s.len(), MULT * H);
+            assert!(s.iter().all(|v| v.is_finite()));
+        }
+        // Slot 0 embeds the input id; noise slots share one embedding that
+        // differs from the input's.
+        assert_ne!(slots[0], slots[1]);
+        assert_eq!(slots[1], slots[2]);
+        assert_eq!(slots[1], slots[4]);
+    }
+
+    /// Reference `DSparkMarkovHead.forward`: row lookup + `embed @ head^T`
+    /// bias. Hand-computed: embed row 2 is `[1, 1]`, so the bias is the
+    /// head-row sum per vocab entry.
+    #[test]
+    fn dspark_markov_bias_add_matches_reference() {
+        let embed = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 0.0];
+        let head = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0];
+        let (bias, emb) = dspark_markov_step(&embed, &head, 2, 4, 2).unwrap();
+        assert_eq!(emb, vec![1.0, 1.0]);
+        assert_eq!(bias, vec![1.0, 1.0, 2.0, 0.0]);
+        // Out-of-range ids refuse loudly (the noise id must be < vocab).
+        assert!(dspark_markov_step(&embed, &head, 9, 4, 2).is_err());
+    }
+
+    /// Reference `DSparkConfidenceHead.forward`: scalar projection of
+    /// `[hidden || markov_embed]`. Hand-computed: `1*1 + 4*1 = 5`.
+    #[test]
+    fn dspark_confidence_head_is_scalar_projection() {
+        let c = dspark_confidence(&[1.0, 2.0], &[3.0, 4.0], &[1.0, 0.0, 0.0, 1.0]).unwrap();
+        assert_eq!(c, 5.0);
+        assert!(dspark_confidence(&[1.0], &[3.0, 4.0], &[1.0, 0.0, 0.0, 1.0]).is_err());
+    }
+
+    /// Token-identical contract, accept path: a markov head aligned with the
+    /// rigged LM head drafts the winner every slot, so every draft verifies.
+    /// Mirrors the V3 MTP token-identical test.
+    #[test]
+    fn dspark_accept_path_matches_plain_greedy() {
+        use std::sync::Arc;
+
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let mut model = build_deepseek_v41_model(&loader).unwrap();
+        rigged_output(&mut model, 3);
+        model.dspark_attached = Some(tiny_dspark_draft(3, 200.0));
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let prompt = vec![1, 2];
+        let plain = plain_greedy(&model, backend.as_ref(), &prompt, 6);
+        assert!(plain.iter().all(|&t| t == 3), "rigged head must emit 3s");
+        let mut cache = model.create_cache().unwrap();
+        let mut sampler = greedy_sampler();
+        let (tokens, stats) = model
+            .dspark_generate(
+                &prompt,
+                &mut cache,
+                backend.as_ref(),
+                6,
+                u32::MAX,
+                &mut sampler,
+            )
+            .unwrap();
+        assert_eq!(tokens, plain, "DSpark must not change greedy output");
+        assert!(stats.drafted > 0, "drafting happened");
+        assert_eq!(
+            stats.accepted, stats.drafted,
+            "aligned markov head must verify every draft"
+        );
+    }
+
+    /// Token-identical contract, reject path: a hostile markov head drafts a
+    /// different token every slot, so every draft rejects — yet the emitted
+    /// stream still equals plain greedy (the bonus token carries the run).
+    #[test]
+    fn dspark_reject_path_matches_plain_greedy() {
+        use std::sync::Arc;
+
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let mut model = build_deepseek_v41_model(&loader).unwrap();
+        rigged_output(&mut model, 3);
+        // +500/slot overcomes the rigged head's +1000 at token 3 only when
+        // aimed elsewhere: bias[7] = +2000, bias[3] = -2000.
+        model.dspark_attached = Some(tiny_dspark_draft(7, 500.0));
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let prompt = vec![1, 2];
+        let plain = plain_greedy(&model, backend.as_ref(), &prompt, 6);
+        let mut cache = model.create_cache().unwrap();
+        let mut sampler = greedy_sampler();
+        let (tokens, stats) = model
+            .dspark_generate(
+                &prompt,
+                &mut cache,
+                backend.as_ref(),
+                6,
+                u32::MAX,
+                &mut sampler,
+            )
+            .unwrap();
+        assert_eq!(tokens, plain, "rejections must not change greedy output");
+        assert!(stats.drafted > 0, "drafting happened");
+        assert_eq!(stats.accepted, 0, "hostile markov head must verify nothing");
+    }
+
+    /// Confidence scheduling: a threshold above every slot's confidence
+    /// verifies nothing, yet generation still terminates with the plain
+    /// greedy stream (each step commits next + bonus).
+    #[test]
+    fn dspark_confidence_threshold_truncates_but_stays_identical() {
+        use std::sync::Arc;
+
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let mut model = build_deepseek_v41_model(&loader).unwrap();
+        rigged_output(&mut model, 3);
+        let mut draft = tiny_dspark_draft(3, 200.0);
+        // Zero confidence projection ⇒ every confidence is exactly 0.
+        draft.params.confidence_threshold = 1.0;
+        model.dspark_attached = Some(draft);
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let prompt = vec![1, 2];
+        let plain = plain_greedy(&model, backend.as_ref(), &prompt, 6);
+        let mut cache = model.create_cache().unwrap();
+        let mut sampler = greedy_sampler();
+        let (tokens, stats) = model
+            .dspark_generate(
+                &prompt,
+                &mut cache,
+                backend.as_ref(),
+                6,
+                u32::MAX,
+                &mut sampler,
+            )
+            .unwrap();
+        assert_eq!(tokens, plain);
+        assert_eq!(stats.drafted, 0);
+        assert_eq!(stats.accepted, 0);
+    }
+
+    /// Like `CpuMtpDriver::new`: without an attached draft head there is
+    /// nothing to draft with, and silently falling back would misreport a
+    /// misconfigured `--dspark` run as working.
+    #[test]
+    fn dspark_generate_needs_attached_head() {
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        assert!(!model.has_dspark());
+        let backend = CpuBackend::new();
+        let mut cache = model.create_cache().unwrap();
+        let mut sampler = greedy_sampler();
+        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, u32::MAX, &mut sampler) {
+            Err(ModelError::ConfigError(msg)) => assert!(msg.contains("DSpark"), "got: {msg}"),
+            other => panic!("expected ConfigError, got: {other:?}"),
+        }
+    }
+
+    /// Draft windows track main positions from 0; a reused cache has main
+    /// history the windows never saw, so generation refuses it loudly
+    /// instead of drafting from misaligned rows.
+    #[test]
+    fn dspark_generate_needs_fresh_cache() {
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let mut model = build_deepseek_v41_model(&loader).unwrap();
+        model.dspark_attached = Some(tiny_dspark_draft(3, 200.0));
+        let backend = CpuBackend::new();
+        let mut cache = model.create_cache().unwrap();
+        model
+            .forward_with_cache(&[1], &mut cache, &backend)
+            .unwrap();
+        let mut sampler = greedy_sampler();
+        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, u32::MAX, &mut sampler) {
+            Err(ModelError::ConfigError(msg)) => assert!(msg.contains("fresh"), "got: {msg}"),
+            other => panic!("expected ConfigError, got: {other:?}"),
+        }
+    }
+
+    /// Near the context end there is no room for a full draft block; the
+    /// driver finishes with plain single-token steps rather than failing.
+    #[test]
+    fn dspark_falls_back_to_plain_near_context_end() {
+        use std::sync::Arc;
+
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let mut model = build_deepseek_v41_model(&loader).unwrap();
+        rigged_output(&mut model, 3);
+        model.dspark_attached = Some(tiny_dspark_draft(3, 200.0));
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        // CTX is 64: prefill 59, leaving room for < block+1, so every
+        // step falls back to plain single-token decode.
+        let prompt: Vec<u32> = (0..59).map(|i| (i % V) as u32).collect();
+        let plain = plain_greedy(&model, backend.as_ref(), &prompt, 5);
+        let mut cache = model.create_cache().unwrap();
+        let mut sampler = greedy_sampler();
+        let (tokens, _stats) = model
+            .dspark_generate(
+                &prompt,
+                &mut cache,
+                backend.as_ref(),
+                5,
+                u32::MAX,
+                &mut sampler,
+            )
+            .unwrap();
+        assert_eq!(tokens, plain);
+    }
+
+    /// `DsparkDraft::new` validates its geometry loudly: empty targets, an
+    /// out-of-range target, a noise id outside the vocab, top-k above the
+    /// expert count, and misshapen projections all refuse.
+    #[test]
+    fn dspark_new_validates_geometry() {
+        let bad_targets = DsparkDraft::new(
+            tiny_dspark_params(),
+            vec![],
+            2,
+            H,
+            V,
+            MULT,
+            const_f32(vec![H, H], 0.02),
+            RMSNorm::new(const_f32(vec![H], 1.0), 1e-6).unwrap(),
+            vec![tiny_draft_layer()],
+            RMSNorm::new(const_f32(vec![H], 1.0), 1e-6).unwrap(),
+            const_f32(vec![V, DSPARK_TEST_RANK], 1.0),
+            const_f32(vec![V, DSPARK_TEST_RANK], 0.0),
+            vec![0.0; H + DSPARK_TEST_RANK],
+        );
+        assert!(bad_targets.is_err());
+        let mut params = tiny_dspark_params();
+        params.noise_token_id = V as u32;
+        let bad_noise = DsparkDraft::new(
+            params,
+            vec![0],
+            2,
+            H,
+            V,
+            MULT,
+            const_f32(vec![H, H], 0.02),
+            RMSNorm::new(const_f32(vec![H], 1.0), 1e-6).unwrap(),
+            vec![tiny_draft_layer()],
+            RMSNorm::new(const_f32(vec![H], 1.0), 1e-6).unwrap(),
+            const_f32(vec![V, DSPARK_TEST_RANK], 1.0),
+            const_f32(vec![V, DSPARK_TEST_RANK], 0.0),
+            vec![0.0; H + DSPARK_TEST_RANK],
+        );
+        assert!(bad_noise.is_err());
+    }
+
+    /// Attaching without configured target layers refuses loudly (the stock
+    /// fixture carries an empty DSpark list: draft lives in the ST sidecar,
+    /// never the GGUF).
+    #[test]
+    fn dspark_attach_needs_target_layers() {
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let mut model = build_deepseek_v41_model(&loader).unwrap();
+        match model.attach_dspark_tables(std::path::Path::new("/nonexistent")) {
+            Err(ModelError::ConfigError(msg)) => {
+                assert!(msg.contains("dspark_target"), "got: {msg}")
             }
             other => panic!("expected ConfigError, got: {other:?}"),
         }
