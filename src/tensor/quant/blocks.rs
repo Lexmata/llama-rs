@@ -310,6 +310,22 @@ impl BlockMxfp4 {
     pub const TYPE_SIZE: usize = 17; // 1 + 16 = 17
 }
 
+/// MXFP8: OCP microscaling FP8, 32 elements, 33 bytes.
+///
+/// One shared UE8M0 scale byte (`e`, biased exponent, value 2^(e-127);
+/// `0xFF` is NaN) followed by 32 E4M3 value bytes, one per element.
+/// Shipped by DeepSeek-V4.1 checkpoints for engram memory tables.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct BlockMxfp8 {
+    pub e: u8,        // UE8M0 shared scale
+    pub qs: [u8; 32], // 32 x E4M3 values, one byte each
+}
+impl BlockMxfp8 {
+    pub const BLOCK_SIZE: usize = 32;
+    pub const TYPE_SIZE: usize = 33; // 1 + 32 = 33
+}
+
 // Compile-time size assertions
 const _: () = {
     assert!(std::mem::size_of::<BlockQ4_0>() == BlockQ4_0::TYPE_SIZE);
@@ -334,4 +350,5 @@ const _: () = {
     assert!(std::mem::size_of::<BlockIQ4XS>() == BlockIQ4XS::TYPE_SIZE);
     assert!(std::mem::size_of::<BlockIQ4NL>() == BlockIQ4NL::TYPE_SIZE);
     assert!(std::mem::size_of::<BlockMxfp4>() == BlockMxfp4::TYPE_SIZE);
+    assert!(std::mem::size_of::<BlockMxfp8>() == BlockMxfp8::TYPE_SIZE);
 };

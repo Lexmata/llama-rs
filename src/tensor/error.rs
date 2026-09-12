@@ -13,4 +13,9 @@ pub enum TensorError {
 
     #[error("Tensor is not contiguous")]
     NotContiguous,
+
+    #[error(
+        "MXFP8 scale byte is 0xFF (UE8M0 NaN); a microscaled block scale must be a finite power of two"
+    )]
+    InvalidMxfp8Scale,
 }

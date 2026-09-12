@@ -55,6 +55,14 @@ pub enum DType {
     /// E8M0 scale byte, 17 bytes per block. Shipped by DeepSeek-V4
     /// checkpoints for routed-expert weights (`expert_dtype: fp4`).
     MXFP4,
+    /// OCP microscaling MXFP8: 32 E4M3 values sharing one UE8M0 scale
+    /// byte, 33 bytes per block. Shipped by DeepSeek-V4.1 checkpoints
+    /// for engram memory tables. Unlike [`Self::FP8E4M3`], the scale
+    /// rides inline in every block, so this variant is self-contained.
+    ///
+    /// There is no GGML type for MXFP8, so `From<GgmlType>` never yields
+    /// this variant, exactly like `FP8E4M3`.
+    MXFP8,
     /// 8-bit float, OCP E4M3FN (1 sign / 4 exponent / 3 mantissa, no
     /// infinities, `0x7F` = NaN).
     ///
@@ -113,6 +121,7 @@ impl DType {
         Self::TQ2_0,
         Self::FP8E4M3,
         Self::MXFP4,
+        Self::MXFP8,
     ];
 
     /// Block size for this type (number of elements per block)
@@ -142,6 +151,8 @@ impl DType {
             Self::TQ1_0 | Self::TQ2_0 => 256,
             // MXFP4 microscaling: 32 elements per block
             Self::MXFP4 => 32,
+            // MXFP8 microscaling: 32 elements per block
+            Self::MXFP8 => 32,
         }
     }
 
@@ -179,6 +190,7 @@ impl DType {
             Self::TQ1_0 => 54,
             Self::TQ2_0 => 66,
             Self::MXFP4 => 17,
+            Self::MXFP8 => 33,
         }
     }
 
@@ -247,6 +259,7 @@ impl DType {
             Self::TQ1_0 => "TQ1_0",
             Self::TQ2_0 => "TQ2_0",
             Self::MXFP4 => "MXFP4",
+            Self::MXFP8 => "MXFP8",
             // Matches the SafeTensors header spelling so a dtype in a log
             // line can be grepped straight back to the checkpoint.
             Self::FP8E4M3 => "F8_E4M3",
@@ -495,7 +508,8 @@ mod tests {
                 | DType::TQ1_0
                 | DType::TQ2_0
                 | DType::FP8E4M3
-                | DType::MXFP4 => {}
+                | DType::MXFP4
+                | DType::MXFP8 => {}
             }
         }
         // No duplicates: a copy-paste slip in ALL would otherwise hide a
