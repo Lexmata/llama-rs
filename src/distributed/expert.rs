@@ -488,7 +488,6 @@ pub async fn connect_expert_workers(
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -660,13 +659,17 @@ mod tests {
         dispatch_calls: Arc<AtomicUsize>,
     }
 
-    /// Serve a fake worker on 127.0.0.1:`port`. Each test uses its own port
-    /// so tests can run in parallel.
+    /// Serve a fake worker on an OS-assigned loopback port. Each worker
+    /// binds its own ephemeral port (`127.0.0.1:0`) before serving, so tests
+    /// stay isolated under full-suite parallelism: fixed ports collide when
+    /// the suite runs tests concurrently (each passes solo), while an
+    /// already-bound listener can never lose its port to another test.
+    /// This mirrors the bind-first `serve_on` pattern `ShardServer` and
+    /// `ExpertShardServer` use in production.
     async fn spawn_fake(
         version: u32,
         start: u32,
         end: u32,
-        port: u16,
         delay: Duration,
         fail_dispatch: Option<String>,
     ) -> FakeWorker {
@@ -683,16 +686,19 @@ mod tests {
             seen_ids: Arc::clone(&seen_ids),
             dispatch_calls: Arc::clone(&dispatch_calls),
         };
-        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback bind for a fake worker must succeed");
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(ExpertServiceServer::new(svc))
-                .serve(addr)
+                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
                 .await
                 .unwrap();
         });
         FakeWorker {
-            addr: format!("127.0.0.1:{port}"),
+            addr: addr.to_string(),
             seen_ids,
             dispatch_calls,
         }
@@ -736,14 +742,10 @@ mod tests {
 
     async fn two_worker_executor<'w>(
         world: &'w TestWorld,
-        port_a: u16,
-        port_b: u16,
         timeout: Duration,
     ) -> (ShardedExpertExecutor<'w>, FakeWorker, FakeWorker) {
-        let worker_a =
-            spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, port_a, Duration::ZERO, None).await;
-        let worker_b =
-            spawn_fake(EXPERT_PROTOCOL_VERSION, 4, 6, port_b, Duration::ZERO, None).await;
+        let worker_a = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, Duration::ZERO, None).await;
+        let worker_b = spawn_fake(EXPERT_PROTOCOL_VERSION, 4, 6, Duration::ZERO, None).await;
         let remote_a =
             connect_retry("worker-a", &worker_a.addr, Duration::from_secs(5), timeout).await;
         let remote_b =
@@ -762,8 +764,7 @@ mod tests {
     #[tokio::test]
     async fn groups_by_owner_and_combines_in_selection_order() {
         let world = TestWorld::build();
-        let (exec, worker_a, worker_b) =
-            two_worker_executor(&world, 50121, 50122, Duration::from_secs(10)).await;
+        let (exec, worker_a, worker_b) = two_worker_executor(&world, Duration::from_secs(10)).await;
         let x = vec![0.1f32, 0.3, 1e-3, 3.7];
         // Interleaved owners on purpose: local, remote-A, remote-B in
         // non-sorted order, so any grouping or ordering bug changes bytes.
@@ -790,7 +791,7 @@ mod tests {
     #[tokio::test]
     async fn mixed_selection_hostile_floats_is_bit_identical() {
         let world = TestWorld::build();
-        let (exec, _, _) = two_worker_executor(&world, 50141, 50142, Duration::from_secs(10)).await;
+        let (exec, _, _) = two_worker_executor(&world, Duration::from_secs(10)).await;
         // idx [5,0,3]: remote-B, local, remote-A — every leg contributes.
         let x = vec![0.1f32, 0.3, 1e-3, 3.7];
         let idx = vec![5usize, 0, 3];
@@ -810,12 +811,11 @@ mod tests {
             EXPERT_PROTOCOL_VERSION,
             4,
             6,
-            50123,
             Duration::ZERO,
             Some("boom-b".to_string()),
         )
         .await;
-        let worker_a = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, 50124, Duration::ZERO, None).await;
+        let worker_a = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, Duration::ZERO, None).await;
         let remote_a = connect_retry(
             "worker-a",
             &worker_a.addr,
@@ -855,15 +855,7 @@ mod tests {
 
     #[tokio::test]
     async fn version_mismatch_refused() {
-        let worker = spawn_fake(
-            EXPERT_PROTOCOL_VERSION + 99,
-            2,
-            4,
-            50125,
-            Duration::ZERO,
-            None,
-        )
-        .await;
+        let worker = spawn_fake(EXPERT_PROTOCOL_VERSION + 99, 2, 4, Duration::ZERO, None).await;
         // Retry loop would mask the refusal, so retry ONLY transport-level
         // "not listening yet" errors and stop at the handshake verdict.
         // The server binds asynchronously inside `serve`, so the first dial
@@ -909,15 +901,7 @@ mod tests {
     #[tokio::test]
     async fn remote_timeout_aborts_loud() {
         let world = TestWorld::build();
-        let worker = spawn_fake(
-            EXPERT_PROTOCOL_VERSION,
-            2,
-            4,
-            50126,
-            Duration::from_secs(5),
-            None,
-        )
-        .await;
+        let worker = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, Duration::from_secs(5), None).await;
         let remote = connect_retry(
             "worker-slow",
             &worker.addr,
@@ -949,7 +933,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn sync_bridge_runs_dispatch() {
         let world = TestWorld::build();
-        let (exec, _, _) = two_worker_executor(&world, 50127, 50128, Duration::from_secs(10)).await;
+        let (exec, _, _) = two_worker_executor(&world, Duration::from_secs(10)).await;
         let x = vec![0.1f32, 0.3, 1e-3, 3.7];
         let idx = vec![5usize, 0, 3, 1, 4, 2];
         let weights = vec![0.3f32, 0.1, 1e-3, 0.2, 0.3, 0.1];
@@ -970,10 +954,8 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let world = TestWorld::build();
-            let worker_a =
-                spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 5, 50129, Duration::ZERO, None).await;
-            let worker_b =
-                spawn_fake(EXPERT_PROTOCOL_VERSION, 4, 6, 50130, Duration::ZERO, None).await;
+            let worker_a = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 5, Duration::ZERO, None).await;
+            let worker_b = spawn_fake(EXPERT_PROTOCOL_VERSION, 4, 6, Duration::ZERO, None).await;
             let remote_a = connect_retry(
                 "worker-a",
                 &worker_a.addr,
@@ -1044,8 +1026,7 @@ mod tests {
         rt.block_on(async {
             let world = TestWorld::build();
             // Local owns 0..2, remote owns 2..4: expert 5 belongs to nobody.
-            let worker =
-                spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, 50131, Duration::ZERO, None).await;
+            let worker = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, Duration::ZERO, None).await;
             let remote = connect_retry(
                 "worker-a",
                 &worker.addr,
@@ -1114,8 +1095,8 @@ mod tests {
     /// `config.rs` at full scale.
     #[tokio::test(flavor = "multi_thread")]
     async fn expert_workers_config_builds_sharded_executor() {
-        let worker_a = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, 50132, Duration::ZERO, None).await;
-        let worker_b = spawn_fake(EXPERT_PROTOCOL_VERSION, 4, 6, 50133, Duration::ZERO, None).await;
+        let worker_a = spawn_fake(EXPERT_PROTOCOL_VERSION, 2, 4, Duration::ZERO, None).await;
+        let worker_b = spawn_fake(EXPERT_PROTOCOL_VERSION, 4, 6, Duration::ZERO, None).await;
         let toml_str = format!(
             r#"
 model_path = "model.gguf"
@@ -1169,7 +1150,7 @@ expert_end = 6
     /// the partition the coordinator validated.
     #[tokio::test(flavor = "multi_thread")]
     async fn expert_worker_range_mismatch_refused_at_connect() {
-        let worker = spawn_fake(EXPERT_PROTOCOL_VERSION, 9, 11, 50134, Duration::ZERO, None).await;
+        let worker = spawn_fake(EXPERT_PROTOCOL_VERSION, 9, 11, Duration::ZERO, None).await;
         let toml_str = format!(
             r#"
 model_path = "model.gguf"
