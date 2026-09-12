@@ -1112,6 +1112,17 @@ impl ModelLoader {
         }
     }
 
+    /// Borrow the retained memory-mapped GGUF.
+    ///
+    /// The expert-parallel coordinator slices its local expert range
+    /// straight from these bytes (never materializing the fused tensors),
+    /// reusing the same mapping the dense weights load from rather than
+    /// opening the file twice.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn gguf_file(&self) -> &GgufFile {
+        &self.gguf
+    }
+
     /// Build only the layers in `range`, as a pipeline shard does.
     ///
     /// Runs the same expert-budget validation `build_model` does, so a

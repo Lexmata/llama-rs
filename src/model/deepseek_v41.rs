@@ -112,14 +112,16 @@ pub struct DeepSeekV41Layer {
     /// it (Task 4 wires the text bias; the VL bias stays stored).
     pub exp_probs_b_vl: Option<Tensor>,
     /// Fused routed gate projections, `[hidden, inter, n_experts]`
-    /// (`None` when streaming: the bytes stay on disk and experts resolve
-    /// through [`Self::expert_bank`]).
+    /// (`None` when streaming — the bytes stay on disk and experts resolve
+    /// through [`Self::expert_bank`] — or in an expert-parallel coordinator
+    /// build, whose local range is sliced from GGUF bytes without ever
+    /// materializing the fused tensors).
     pub ffn_gate_exps: Option<Tensor>,
     /// Fused routed up projections, `[hidden, inter, n_experts]` (`None`
-    /// when streaming).
+    /// when streaming or in an expert-parallel coordinator build).
     pub ffn_up_exps: Option<Tensor>,
     /// Fused routed down projections, `[inter, hidden, n_experts]` (`None`
-    /// when streaming).
+    /// when streaming or in an expert-parallel coordinator build).
     pub ffn_down_exps: Option<Tensor>,
     /// Routed-expert routing handle. `None` on the resident path (experts
     /// split on demand from the fused tensors above); `Some(Streamed)` when
@@ -658,17 +660,23 @@ pub struct V41ExpertParallel {
 
 #[cfg(feature = "distributed")]
 impl DeepSeekV41Model {
-    /// Enable Plan-3 expert-parallel dispatch: split the coordinator's
-    /// `local_range` dense per layer and route every MoE through the
-    /// sharded executor from here on.
+    /// Enable Plan-3 expert-parallel dispatch: slice the coordinator's
+    /// `local_range` dense per layer straight from the GGUF's mmap bytes
+    /// and route every MoE through the sharded executor from here on.
     ///
-    /// Splits each owned expert once (per-expert byte copies, the same
-    /// chunking the forward union path uses) and drops the fused expert
-    /// tensors afterwards: they carried every expert including the remote
-    /// ones, and keeping them would hold the whole MoE resident twice.
-    /// Load-time only — the forward path never mutates this state.
+    /// The owned experts come from the single shared range-loading path
+    /// (`crate::model::moe::load_owned_expert_range`, the same slicing the
+    /// expert workers use): the fused tensors are never materialized — not
+    /// even transiently. The model MUST therefore be built without resident
+    /// fused experts (via
+    /// [`build_deepseek_v41_model_for_expert_parallel`]); a model that
+    /// still holds them is refused rather than split-and-dropped, because
+    /// splitting from resident fused would peak the full MoE — the exact
+    /// failure this exists to prevent. Load-time only — the forward path
+    /// never mutates this state.
     pub fn enable_expert_parallel(
         &mut self,
+        gguf: &crate::gguf::GgufFile,
         local_range: std::ops::Range<u32>,
         remotes: Vec<crate::distributed::expert::RemoteExpert>,
         timeout: std::time::Duration,
@@ -702,52 +710,42 @@ impl DeepSeekV41Model {
         let hidden = self.config.hidden_size;
         let inter = self.config.expert_intermediate_size;
         let mut local_experts = Vec::with_capacity(self.layers.len());
-        for (li, layer) in self.layers.iter_mut().enumerate() {
+        for (li, layer) in self.layers.iter().enumerate() {
             if layer.expert_bank.is_some() {
                 return Err(ModelError::ConfigError(format!(
                     "blk.{li}: streaming expert bank + expert-parallel: Plan 3 \
                      needs resident local experts; drop --streaming"
                 )));
             }
-            let (gate_t, up_t, down_t) = match (
-                layer.ffn_gate_exps.as_ref(),
-                layer.ffn_up_exps.as_ref(),
-                layer.ffn_down_exps.as_ref(),
-            ) {
-                (Some(g), Some(u), Some(d)) => (g, u, d),
-                _ => {
-                    return Err(ModelError::ConfigError(format!(
-                        "blk.{li}: expert-parallel needs resident fused expert \
-                         tensors to split the local range from (no fused \
-                         tensors and no streamed bank)"
-                    )));
-                }
-            };
-            let p = format!("blk.{li}");
-            let mut owned = Vec::with_capacity(local_range.len());
-            for id in local_range.clone() {
-                owned.push(v41_split_one_expert(
-                    gate_t,
-                    up_t,
-                    down_t,
-                    id as usize,
-                    n_exp,
+            if layer.ffn_gate_exps.is_some()
+                || layer.ffn_up_exps.is_some()
+                || layer.ffn_down_exps.is_some()
+            {
+                return Err(ModelError::ConfigError(format!(
+                    "blk.{li}: resident fused expert tensors + expert-parallel: \
+                     build the coordinator with \
+                     build_deepseek_v41_model_for_expert_parallel so the fused \
+                     tensors never materialize (splitting the local range out \
+                     of resident fused would peak the full MoE)"
+                )));
+            }
+            local_experts.push(
+                crate::model::moe::load_owned_expert_range(
+                    gguf,
+                    li,
+                    local_range.start,
+                    local_range.end,
+                    n_exp as u32,
                     hidden,
                     inter,
-                    &p,
-                )?);
-            }
-            local_experts.push(owned);
-            // The fused tensors carried all experts including the remote
-            // ones: with the local range split out, drop them rather than
-            // holding the whole MoE resident alongside the dense local
-            // copy and the workers' ranges.
-            layer.ffn_gate_exps = None;
-            layer.ffn_up_exps = None;
-            layer.ffn_down_exps = None;
+                    false,
+                    V41_SWIGLU_LIMIT,
+                )
+                .map_err(ModelError::ConfigError)?,
+            );
         }
         tracing::info!(
-            "V41 expert-parallel on: local experts {}..{} dense across {} layers, {} remote worker(s)",
+            "V41 expert-parallel on: local experts {}..{} dense across {} layers, {} remote worker(s) (fused tensors never resident)",
             local_range.start,
             local_range.end,
             local_experts.len(),
@@ -2338,6 +2336,38 @@ fn solve_hc_mult(base_len: usize, tensor_name: &str) -> ModelResult<usize> {
 pub fn build_deepseek_v41_model(
     source: &dyn crate::model::ModelSource,
 ) -> ModelResult<DeepSeekV41Model> {
+    build_deepseek_v41_model_inner(source, false)
+}
+
+/// Build a V41 coordinator for Plan-3 expert-parallel (star): all dense
+/// weights plus ONLY the `local_range` experts resident, sliced straight
+/// from the GGUF's mmap bytes via the shared range-loading path
+/// (`crate::model::moe::load_owned_expert_range`, the same slicing the
+/// expert workers use).
+///
+/// The fused `ffn_*_exps` tensors are never materialized — not even
+/// transiently: `skip_fused_experts` leaves them `None` at layer-build
+/// time (the full ~190 GB fused set peaked the coordinator on the live
+/// run), and [`DeepSeekV41Model::enable_expert_parallel`] refuses a model
+/// that still holds them. Gated strictly on expert-parallel mode: the
+/// single-node path above always passes `false` and is byte-identical.
+#[cfg(feature = "distributed")]
+pub fn build_deepseek_v41_model_for_expert_parallel(
+    source: &dyn crate::model::ModelSource,
+    gguf: &crate::gguf::GgufFile,
+    local_range: std::ops::Range<u32>,
+    remotes: Vec<crate::distributed::expert::RemoteExpert>,
+    timeout: std::time::Duration,
+) -> ModelResult<DeepSeekV41Model> {
+    let mut model = build_deepseek_v41_model_inner(source, true)?;
+    model.enable_expert_parallel(gguf, local_range, remotes, timeout)?;
+    Ok(model)
+}
+
+fn build_deepseek_v41_model_inner(
+    source: &dyn crate::model::ModelSource,
+    skip_fused_experts: bool,
+) -> ModelResult<DeepSeekV41Model> {
     let config = source.config().clone();
     if source.architecture() != Architecture::DeepSeekV41 {
         return Err(ModelError::ConfigError(format!(
@@ -2430,7 +2460,15 @@ pub fn build_deepseek_v41_model(
     let mut layers = Vec::with_capacity(config.num_layers);
     let mut q_lora_rank: Option<usize> = None;
     for layer_idx in 0..config.num_layers {
-        let layer = build_v41_layer(source, layer_idx, &config, &v41, head_dim, hc_mult)?;
+        let layer = build_v41_layer(
+            source,
+            layer_idx,
+            &config,
+            &v41,
+            head_dim,
+            hc_mult,
+            skip_fused_experts,
+        )?;
         // The Q-LoRA rank rides no V41 metadata key: derive it from layer
         // 0's `attn_q_a` and require every layer (and its indexer) to
         // agree with it.
@@ -2504,6 +2542,11 @@ pub fn build_deepseek_v41_model(
 
 /// Build one V41 layer: norms, attention weights (+ compressor/indexer per
 /// the kv/index source lists), MoE weights, hyper-connection weights.
+///
+/// `skip_fused_experts` is the expert-parallel coordinator mode (Plan 3):
+/// the fused `ffn_*_exps` tensors stay `None` (the owned local range is
+/// sliced from GGUF bytes afterwards) instead of loading resident. The
+/// single-node path always passes `false`.
 fn build_v41_layer(
     source: &dyn crate::model::ModelSource,
     layer_idx: usize,
@@ -2511,6 +2554,7 @@ fn build_v41_layer(
     v41: &crate::model::V41AttnConfig,
     head_dim: usize,
     hc_mult: usize,
+    skip_fused_experts: bool,
 ) -> ModelResult<DeepSeekV41Layer> {
     let hidden = config.hidden_size;
     let heads = config.num_heads;
@@ -2776,6 +2820,22 @@ fn build_v41_layer(
                 num_experts: n_exp,
             }),
         )
+    } else if skip_fused_experts {
+        // Expert-parallel coordinator range (Plan 3): the fused tensors
+        // never materialize — not even transiently. Presence still comes
+        // from the header specs (no data is faulted in), so a missing
+        // tensor fails here, during the layer build, exactly where the
+        // resident path would fail; the owned per-expert load validates
+        // shapes afterwards.
+        for proj in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+            if source.try_tensor_spec(&format!("{p}.{proj}")).is_none() {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 layer {layer_idx}: fused tensor {p}.{proj} is missing \
+                     (expert-parallel slices the local range from it)"
+                )));
+            }
+        }
+        (None, None, None, None)
     } else {
         let gate_b = load_v41_weight(source, &p, "ffn_gate_exps")?;
         expect_shape(
@@ -3917,6 +3977,108 @@ mod tests {
                     assert_eq!(*num_experts, NE);
                 }
                 other => panic!("streamed layer {i} must hold a Streamed bank, got {other:?}"),
+            }
+        }
+    }
+
+    /// The coordinator's expert-parallel build holds ONLY its `local_experts`
+    /// range: dense weights + the owned range experts, with no fused expert
+    /// tensor retained on any layer (the live run peaked the FULL fused set
+    /// — ~190 GB across all 384 experts × 40 layers — and only survived on
+    /// swap). No full-fused `Tensor` retained anywhere is the peak-RSS
+    /// proxy: the peak cannot exist by construction.
+    ///
+    /// Owned values must equal the same experts split from the stock
+    /// single-node build (which keeps the fused tensors resident), and
+    /// non-owned experts must be absent (no fused tensors to split them
+    /// from, no owned copies).
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn coordinator_loads_only_local_range() {
+        use std::time::Duration;
+
+        let (_dir, loader) = load_fixture(false);
+        // Reference: the stock single-node build materializes the FULL
+        // fused set — the resident `Some` below is what makes the
+        // comparison meaningful.
+        let full = build_deepseek_v41_model(&loader).unwrap();
+        for (i, layer) in full.layers.iter().enumerate() {
+            assert!(
+                layer.ffn_gate_exps.is_some()
+                    && layer.ffn_up_exps.is_some()
+                    && layer.ffn_down_exps.is_some(),
+                "reference layer {i} must keep the fused tensors"
+            );
+        }
+
+        // Coordinator range build: local 0..2 of NE=4 (empty remotes: this
+        // asserts load state, not dispatch).
+        let coord = build_deepseek_v41_model_for_expert_parallel(
+            &loader,
+            loader.gguf_file(),
+            0..2,
+            Vec::new(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(coord.layers.len(), full.layers.len());
+        let xp = coord
+            .expert_parallel
+            .as_ref()
+            .expect("expert-parallel must be enabled on the coordinator build");
+        assert_eq!(xp.local_range, 0..2);
+        assert_eq!(xp.local_experts.len(), coord.layers.len());
+
+        for (li, layer) in coord.layers.iter().enumerate() {
+            // No full-fused Tensor retained: neither resident fused nor a
+            // streamed bank (which would reintroduce the bytes on demand).
+            assert!(
+                layer.ffn_gate_exps.is_none()
+                    && layer.ffn_up_exps.is_none()
+                    && layer.ffn_down_exps.is_none(),
+                "coordinator layer {li} must NOT retain the fused tensors"
+            );
+            assert!(
+                layer.expert_bank.is_none(),
+                "coordinator layer {li} must not carry an expert bank"
+            );
+            // Exactly the owned range resident: experts 0..2 present,
+            // experts 2..NE absent (no fused tensors to split them from).
+            let owned = &xp.local_experts[li];
+            assert_eq!(
+                owned.len(),
+                2,
+                "coordinator layer {li}: exactly the owned range resident"
+            );
+            let (g, u, d) = (
+                full.layers[li].ffn_gate_exps.as_ref().unwrap(),
+                full.layers[li].ffn_up_exps.as_ref().unwrap(),
+                full.layers[li].ffn_down_exps.as_ref().unwrap(),
+            );
+            for (j, expert) in owned.iter().enumerate() {
+                let want =
+                    v41_split_one_expert(g, u, d, j, NE, H, E, &format!("blk.{li}")).unwrap();
+                for (got_t, want_t, proj) in [
+                    (&expert.gate_proj, &want.gate_proj, "gate"),
+                    (&expert.up_proj, &want.up_proj, "up"),
+                    (&expert.down_proj, &want.down_proj, "down"),
+                ] {
+                    assert_eq!(
+                        got_t.shape(),
+                        want_t.shape(),
+                        "blk.{li} expert {j} {proj}: shape must match the resident split"
+                    );
+                    assert_eq!(
+                        got_t.dtype(),
+                        want_t.dtype(),
+                        "blk.{li} expert {j} {proj}: dtype must match the resident split"
+                    );
+                    assert_eq!(
+                        got_t.data(),
+                        want_t.data(),
+                        "blk.{li} expert {j} {proj}: bytes must match the resident split"
+                    );
+                }
             }
         }
     }

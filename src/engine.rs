@@ -1024,7 +1024,7 @@ impl Engine {
                 .map_err(|e| EngineError::Other(format!("expert worker connect failed: {e}")))?;
 
         tracing::info!(
-            "Loading V41 model weights (coordinator holds all non-expert weights + local experts {local_start}..{local_end})..."
+            "Loading V41 model weights (coordinator holds all non-expert weights + local experts {local_start}..{local_end}; fused tensors never resident)..."
         );
         let loader = ModelLoader::load(&config.model_path)?;
         let model_config = loader.config().clone();
@@ -1039,14 +1039,13 @@ impl Engine {
                 )));
             }
         }
-        let (backend, mut model) = Self::build_v41_cpu_model(&loader, &model_config, &config)?;
-        model
-            .enable_expert_parallel(
-                local_start..local_end,
-                remotes,
-                expert_dispatch_timeout(&cluster),
-            )
-            .map_err(EngineError::Model)?;
+        let (backend, model) = Self::build_v41_coordinator_cpu_model(
+            &loader,
+            &model_config,
+            local_start..local_end,
+            remotes,
+            expert_dispatch_timeout(&cluster),
+        )?;
 
         let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
         tracing::info!("Engine ready (V41 expert-parallel)");
@@ -2220,6 +2219,27 @@ impl Engine {
         ),
         EngineError,
     > {
+        Self::check_v41_attn_config(model_config)?;
+        if engine_config.use_gpu {
+            tracing::warn!(
+                "GPU requested but DeepSeek-V4.1 has no GPU forward yet (Plan 2); using CPU"
+            );
+        }
+        let model = crate::model::deepseek_v41::build_deepseek_v41_model(source)
+            .map_err(EngineError::Model)?;
+        if model.engram_stubbed {
+            tracing::warn!("DeepSeek-V4.1 engram layers run as identity (stubbed until Plan 4)");
+        }
+        Ok((Arc::new(crate::backend::cpu::CpuBackend::new()), model))
+    }
+
+    /// V41 attention-geometry gate shared by the single-node and
+    /// expert-parallel CPU builders: a config reaching either without a
+    /// parsed schedule (or with degenerate grouped-O geometry, or a short
+    /// schedule) fails `Engine::load` rather than serving a model whose
+    /// geometry was never validated. Worded once so the two builders
+    /// cannot drift apart.
+    fn check_v41_attn_config(model_config: &ModelConfig) -> Result<(), EngineError> {
         let attn = model_config.v41_attn.as_ref().ok_or_else(|| {
             EngineError::Model(crate::model::ModelError::MissingMetadata(
                 "deepseek4.attention.compress_ratios".to_string(),
@@ -2248,13 +2268,41 @@ impl Engine {
                 },
             ));
         }
-        if engine_config.use_gpu {
-            tracing::warn!(
-                "GPU requested but DeepSeek-V4.1 has no GPU forward yet (Plan 2); using CPU"
-            );
-        }
-        let model = crate::model::deepseek_v41::build_deepseek_v41_model(source)
-            .map_err(EngineError::Model)?;
+        Ok(())
+    }
+
+    /// The expert-parallel twin of [`Self::build_v41_cpu_model`]: the
+    /// coordinator's local expert range is sliced from GGUF bytes without
+    /// ever materializing the fused tensors (the full fused set peaked the
+    /// live run). Gated strictly on expert-parallel mode — the single-node
+    /// builder above is untouched.
+    #[cfg(feature = "distributed")]
+    fn build_v41_coordinator_cpu_model(
+        loader: &ModelLoader,
+        model_config: &ModelConfig,
+        local_range: std::ops::Range<u32>,
+        remotes: Vec<crate::distributed::expert::RemoteExpert>,
+        timeout: std::time::Duration,
+    ) -> Result<
+        (
+            Arc<dyn Backend>,
+            crate::model::deepseek_v41::DeepSeekV41Model,
+        ),
+        EngineError,
+    > {
+        Self::check_v41_attn_config(model_config)?;
+        // `--gpu` and `--streaming` are refused in
+        // `load_v41_expert_parallel` before this runs (and the model
+        // builder refuses a streamed bank again at enable time), so there
+        // is no engine-config gate left here.
+        let model = crate::model::deepseek_v41::build_deepseek_v41_model_for_expert_parallel(
+            loader,
+            loader.gguf_file(),
+            local_range,
+            remotes,
+            timeout,
+        )
+        .map_err(EngineError::Model)?;
         if model.engram_stubbed {
             tracing::warn!("DeepSeek-V4.1 engram layers run as identity (stubbed until Plan 4)");
         }

@@ -174,11 +174,11 @@ pub fn parse_expert_range(s: &str) -> DistributedResult<(u32, u32)> {
 /// embedding_length` plus the shared `resolve_v41_expert_ffn` chain for
 /// the expert width) plus the bare per-layer
 /// fused names (`blk.{i}.ffn_{gate,up,down}_exps` — never a `.weight`
-/// suffix), and copies each owned expert's byte range (via
-/// `TensorSpec::expert_slice_major`, the same equal-chunk math as
-/// `deepseek::split_experts`) into an owned [`MoeExpert`]. The fused
-/// tensors are never materialized — not even transiently — and nothing
-/// but the owned experts is kept.
+/// suffix), and slices each owned expert via the single shared
+/// range-loading path (`crate::model::moe::load_owned_expert_range` — the
+/// same slicing the expert-parallel coordinator uses for its local range).
+/// The fused tensors are never materialized — not even transiently — and
+/// nothing but the owned experts is kept.
 ///
 /// Range errors (empty, `end > n_experts`) and missing/misshapen fused
 /// tensors fail LOUDLY here, before any port is bound.
@@ -263,88 +263,31 @@ pub fn load_expert_range(
         )));
     }
 
+    // Owned per-expert copies for the range, sliced straight from the
+    // fused tensors' mmap byte ranges via the single shared range-loading
+    // path (`crate::model::moe::load_owned_expert_range` — the same
+    // slicing the expert-parallel coordinator uses for its local range,
+    // so the two cannot drift). The fused tensors are never materialized
+    // — not even transiently — and nothing but the owned experts is kept.
     let mut experts = Vec::with_capacity(num_layers);
     for layer_idx in 0..num_layers {
-        let p = format!("blk.{layer_idx}");
-        let mut layer: Vec<MoeExpert> = Vec::with_capacity((end - start) as usize);
-        // Per-projection owned experts for the range, copied straight
-        // from each fused tensor's mmap byte ranges. `expert_slice_major`
-        // cross-checks the stamped `[in, out]` shape against the byte
-        // length, so a cracked file fails here with the tensor named.
-        let mut proj_experts: Vec<Vec<Tensor>> = Vec::with_capacity(3);
-        for proj in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
-            let name = format!("{p}.{proj}");
-            let spec = gguf.tensor_spec(&name).ok_or_else(|| {
-                DistributedError::Config(format!(
-                    "expert worker (layer {layer_idx}): fused tensor '{name}' is missing"
-                ))
-            })?;
-            // Confirm the fused tensor really encodes `n_experts` before
-            // slicing: `expert_slice_major` accepts EITHER axis, and a
-            // file whose NEITHER axis matches must fail named, not
-            // mis-slice.
-            let shape = spec.shape.clone();
-            if shape.len() != 3 || (shape[0] as u32 != n_experts && shape[2] as u32 != n_experts) {
-                return Err(DistributedError::Config(format!(
-                    "expert worker (layer {layer_idx}): fused tensor '{name}' shape {shape:?} encodes neither expert-major nor GGUF order for {n_experts} experts"
-                )));
-            }
-            let mut owned = Vec::with_capacity((end - start) as usize);
-            for id in start..end {
-                let sub = spec.expert_slice_major(id as usize, n_experts as usize).map_err(|e| {
-                    DistributedError::Config(format!(
-                        "expert worker (layer {layer_idx}): cannot slice expert {id} of '{name}': {e}"
-                    ))
-                })?;
-                let bytes = gguf.tensor_slice(sub.shard, sub.offset, sub.len).ok_or_else(|| {
-                    DistributedError::Config(format!(
-                        "expert worker (layer {layer_idx}): expert {id} byte range of '{name}' is out of bounds"
-                    ))
-                })?;
-                let mut t = Tensor::new(bytes.to_vec(), sub.shape.clone(), sub.dtype).map_err(|e| {
-                    DistributedError::Config(format!(
-                        "expert worker (layer {layer_idx}): expert {id} tensor of '{name}' is undecodable: {e}"
-                    ))
-                })?;
-                t.set_name(format!("{name}.expert.{id}"));
-                owned.push(t);
-            }
-            proj_experts.push(owned);
-        }
-        let [gate, up, down] = proj_experts.try_into().map_err(|_| {
-            DistributedError::Config(
-                "expert worker: internal error building expert projections".to_string(),
-            )
+        let owned = crate::model::moe::load_owned_expert_range(
+            &gguf,
+            layer_idx,
+            start,
+            end,
+            n_experts,
+            hidden,
+            inter,
+            false,
+            V41_SWIGLU_LIMIT,
+        )
+        .map_err(|e| {
+            DistributedError::Config(format!(
+                "expert worker: cannot load owned experts for layer {layer_idx}: {e}"
+            ))
         })?;
-        let gate: Vec<Tensor> = gate;
-        let up: Vec<Tensor> = up;
-        let down: Vec<Tensor> = down;
-        // The stamped shapes are the contract with `MoeExpert::forward`:
-        // gate/up `[hidden, inter]`, down `[inter, hidden]`.
-        for ((g, u), d) in gate.into_iter().zip(up).zip(down) {
-            let id = start + layer.len() as u32;
-            if g.shape() != [hidden, inter] || u.shape() != [hidden, inter] {
-                return Err(DistributedError::Config(format!(
-                    "expert worker (layer {layer_idx}): expert {id} gate/up shape {:?}/{:?} is not [{hidden}, {inter}]",
-                    g.shape(),
-                    u.shape()
-                )));
-            }
-            if d.shape() != [inter, hidden] {
-                return Err(DistributedError::Config(format!(
-                    "expert worker (layer {layer_idx}): expert {id} down shape {:?} is not [{inter}, {hidden}]",
-                    d.shape()
-                )));
-            }
-            layer.push(MoeExpert {
-                gate_proj: g,
-                up_proj: u,
-                down_proj: d,
-                use_gelu: false,
-                swiglu_limit: V41_SWIGLU_LIMIT,
-            });
-        }
-        experts.push(layer);
+        experts.push(owned);
     }
     tracing::info!(
         "expert worker: materialized experts {start}..{end} of {n_experts} across {num_layers} layers from '{}' (fused tensors never resident)",
