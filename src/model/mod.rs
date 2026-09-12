@@ -20,6 +20,8 @@ pub mod deepseek_v41;
 pub mod deltanet;
 pub mod dsa;
 pub mod embeddings;
+pub mod engram;
+pub mod engram_consts;
 mod error;
 pub mod glm;
 pub mod hf_config;
