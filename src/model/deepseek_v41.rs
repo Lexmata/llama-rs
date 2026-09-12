@@ -501,16 +501,21 @@ impl DeepSeekV41Model {
     /// failures leave any previous draft in place and return the cause
     /// (the build-time sidecar hook downgrades that to a warning).
     ///
-    /// PROVISIONAL (Task 6 grounds it against real shards): the sidecar
-    /// namespace is the checkpoint namespace (`mtp.{stage}.{tensor}`,
-    /// with `.weight` and `model.`-prefixed fallbacks per tensor); 2D
-    /// tensors read ST row-major `[out, in]` (reused byte-identical as
-    /// GGUF `[in, out]`, the same trick `SafeTensorsLoader` uses); fused
-    /// experts read `[n_exp, out, in]` and transpose per expert into
-    /// GGUF `[in, out, n_exp]`; markov tables stay row-major
-    /// `[vocab, rank]`. Dtypes accepted: F32/BF16/F16, decoded to F32 at
-    /// attach (a 1-stage draft stays small; native-dtype draft weights are
-    /// follow-up work).
+    /// Key vocabulary, pinned to the real-checkpoint 64-stem ST weight-map
+    /// inventory (stages 0-2; see `DSPARK_EVERY_STAGE_BASES` and
+    /// `attach_key_vocabulary_matches_inventory`): per-layer
+    /// `attn.wq_a`/`wq_b`/`wkv`/`attn_sink`/`wo_a`/`wo_b`/`q_norm`/`kv_norm`,
+    /// `attn_norm`/`ffn_norm`, stage-0 `main_proj`/`main_norm`, last-stage
+    /// `norm`/`markov_head.embed`/`markov_head.head`/`confidence_head.proj`,
+    /// `hc_*`, plus the three per-tensor `ffn.*` groups. Quant scale
+    /// companions (`main_proj.scale`, per-tensor weight scales) are NOT
+    /// consumed — the F32 draft path has nothing to dequantize with, so a
+    /// quantized sidecar refuses loudly at decode instead of misreading
+    /// bytes. 2D tensors read ST row-major `[out, in]` (reused byte-identical
+    /// as GGUF `[in, out]`, the same trick `SafeTensorsLoader` uses);
+    /// markov tables stay row-major `[vocab, rank]`. Dtypes accepted:
+    /// F32/BF16/F16, decoded to F32 at attach (a 1-stage draft stays small;
+    /// native-dtype draft weights are follow-up work).
     pub fn attach_dspark_tables(&mut self, dir: &std::path::Path) -> ModelResult<()> {
         let targets = self
             .config
@@ -550,6 +555,7 @@ impl DeepSeekV41Model {
         let hidden = self.config.hidden_size;
         let vocab = self.config.vocab_size;
         let eps = self.config.norm_eps;
+        let dsp_params = DsparkParams::default();
         let n_last = stages.len() - 1;
         let mut draft_layers = Vec::with_capacity(stages.len());
         let mut main_proj = None;
@@ -559,7 +565,17 @@ impl DeepSeekV41Model {
         let mut markov_head = None;
         let mut confidence_proj = None;
         for (s, &stage) in stages.iter().enumerate() {
+            // Every base resolved below must be listed in the pinned
+            // vocabulary consts (`DSPARK_*_BASES`), enforced by the
+            // debug_assert in `tn` and covered by
+            // `attach_key_vocabulary_matches_inventory`.
             let tn = |base: &str| {
+                debug_assert!(
+                    DSPARK_EVERY_STAGE_BASES.contains(&base)
+                        || DSPARK_FIRST_STAGE_BASES.contains(&base)
+                        || DSPARK_LAST_STAGE_BASES.contains(&base),
+                    "DSpark ST base {base} not in the pinned vocabulary consts"
+                );
                 dspark_resolve_f32(&shards, stage, base)
                     .map_err(|e| ModelError::ConfigError(format!("V41 DSpark stage {stage}: {e}")))
             };
@@ -605,24 +621,22 @@ impl DeepSeekV41Model {
             }
             if s == n_last {
                 draft_norm = Some(norm("norm")?);
-                let (data, shape) = tn("markov_embed")?;
+                let (data, shape) = tn("markov_head.embed")?;
                 markov_embed = Some((data, shape));
-                let (data, shape) = tn("markov_head")?;
+                let (data, shape) = tn("markov_head.head")?;
                 markov_head = Some((data, shape));
-                let (data, shape) = tn("confidence_proj")?;
+                let (data, shape) = tn("confidence_head.proj")?;
                 if shape.len() != 1 {
                     return Err(ModelError::ConfigError(format!(
-                        "V41 DSpark stage {stage} confidence_proj: need 1D, got {shape:?}"
+                        "V41 DSpark stage {stage} confidence_head.proj: need 1D, got {shape:?}"
                     )));
                 }
                 confidence_proj = Some(data);
             }
-            let (gate_data, gate_shape) = tn("ffn_gate_exps")?;
-            let (up_data, up_shape) = tn("ffn_up_exps")?;
-            let (down_data, down_shape) = tn("ffn_down_exps")?;
-            let gate = dspark_fused_experts(&gate_data, &gate_shape, stage, "gate")?;
-            let up = dspark_fused_experts(&up_data, &up_shape, stage, "up")?;
-            let down = dspark_fused_experts(&down_data, &down_shape, stage, "down")?;
+            let n_exp = dsp_params.n_routed;
+            let (router_t, bias_t) = dspark_gate_group(&shards, stage, hidden, n_exp)?;
+            let (gate, up, down, inter) = dspark_expert_group(&shards, stage, hidden, n_exp)?;
+            let (she_gate, she_up, she_down) = dspark_shared_group(&shards, stage, hidden, inter)?;
             draft_layers.push(DeepSeekV41Layer {
                 attn_norm: norm("attn_norm")?,
                 ffn_norm: norm("ffn_norm")?,
@@ -630,14 +644,14 @@ impl DeepSeekV41Model {
                 is_kv_source: false,
                 is_index_source: false,
                 is_engram: false,
-                attn_q_a: t2("attn_q_a", "attn_q_a")?,
-                attn_q_b: t2("attn_q_b", "attn_q_b")?,
-                attn_kv: t2("attn_kv", "attn_kv")?,
-                attn_sinks: t1("attn_sinks", "attn_sinks")?,
-                attn_output_a: t2("attn_output_a", "attn_output_a")?,
-                attn_output_b: t2("attn_output_b", "attn_output_b")?,
-                attn_q_a_norm: t1("attn_q_a_norm", "attn_q_a_norm")?,
-                attn_kv_a_norm: t1("attn_kv_a_norm", "attn_kv_a_norm")?,
+                attn_q_a: t2("attn.wq_a", "attn.wq_a")?,
+                attn_q_b: t2("attn.wq_b", "attn.wq_b")?,
+                attn_kv: t2("attn.wkv", "attn.wkv")?,
+                attn_sinks: t1("attn.attn_sink", "attn.attn_sink")?,
+                attn_output_a: t2("attn.wo_a", "attn.wo_a")?,
+                attn_output_b: t2("attn.wo_b", "attn.wo_b")?,
+                attn_q_a_norm: t1("attn.q_norm", "attn.q_norm")?,
+                attn_kv_a_norm: t1("attn.kv_norm", "attn.kv_norm")?,
                 compressor_kv: None,
                 compressor_gate: None,
                 compressor_norm: None,
@@ -645,16 +659,16 @@ impl DeepSeekV41Model {
                 indexer_proj: None,
                 indexer_k: None,
                 indexer_k_norm: None,
-                ffn_gate_inp: t2("ffn_gate_inp", "ffn_gate_inp")?,
-                exp_probs_b: t1("exp_probs_b", "exp_probs_b")?,
+                ffn_gate_inp: router_t,
+                exp_probs_b: bias_t,
                 exp_probs_b_vl: None,
                 ffn_gate_exps: Some(gate),
                 ffn_up_exps: Some(up),
                 ffn_down_exps: Some(down),
                 expert_bank: None,
-                ffn_gate_shexp: t2("ffn_gate_shexp", "ffn_gate_shexp")?,
-                ffn_up_shexp: t2("ffn_up_shexp", "ffn_up_shexp")?,
-                ffn_down_shexp: t2("ffn_down_shexp", "ffn_down_shexp")?,
+                ffn_gate_shexp: she_gate,
+                ffn_up_shexp: she_up,
+                ffn_down_shexp: she_down,
                 hc_attn_fn: t2("hc_attn_fn", "hc_attn_fn")?,
                 hc_attn_base: t1("hc_attn_base", "hc_attn_base")?,
                 hc_attn_scale: t1("hc_attn_scale", "hc_attn_scale")?,
@@ -685,7 +699,7 @@ impl DeepSeekV41Model {
         let markov_head_t = Tensor::from_f32(&markov_head_data, markov_head_shape)
             .map_err(|e| ModelError::ConfigError(format!("dspark markov_head: {e}")))?;
         let draft = DsparkDraft::new(
-            DsparkParams::default(),
+            dsp_params.clone(),
             targets.clone(),
             self.layers.len(),
             hidden,
@@ -746,10 +760,136 @@ fn maybe_attach_engram_sidecar(model: &mut DeepSeekV41Model) {
     }
 }
 
+/// Real-checkpoint MTP vocabulary: the single-tensor stems resolved for
+/// EVERY draft stage, pinned to the 64-stem ST weight-map inventory
+/// (stages 0-2). `attach_key_vocabulary_matches_inventory` asserts each
+/// `mtp.{stage}.{base}` against the checked-in transcription, and the
+/// `tn` closure in [`DeepSeekV41Model::attach_dspark_tables`] debug-asserts
+/// every resolved base is listed here (or in the first/last-stage lists),
+/// so a rename that drifts from the inventory fails tests, not silently.
+pub(crate) const DSPARK_EVERY_STAGE_BASES: &[&str] = &[
+    "attn_norm",
+    "ffn_norm",
+    "attn.wq_a",
+    "attn.wq_b",
+    "attn.wkv",
+    "attn.attn_sink",
+    "attn.wo_a",
+    "attn.wo_b",
+    "attn.q_norm",
+    "attn.kv_norm",
+    "hc_attn_fn",
+    "hc_attn_base",
+    "hc_attn_scale",
+    "hc_ffn_fn",
+    "hc_ffn_base",
+    "hc_ffn_scale",
+];
+/// Stage-0-only single-tensor stems (input projection + norm).
+pub(crate) const DSPARK_FIRST_STAGE_BASES: &[&str] = &["main_proj", "main_norm"];
+/// Last-stage-only single-tensor stems (output norm + markov/confidence
+/// heads).
+pub(crate) const DSPARK_LAST_STAGE_BASES: &[&str] = &[
+    "norm",
+    "markov_head.embed",
+    "markov_head.head",
+    "confidence_head.proj",
+];
+/// Multi-tensor stem for the routed experts (`ffn.experts`, 768 tensors =
+/// 128 experts × 6), resolved per-tensor via [`dspark_stem_group`] — never
+/// as one fused `[n_exp, out, in]` chunk.
+pub(crate) const DSPARK_EXPERTS_STEM: &str = "ffn.experts";
+/// Multi-tensor stem for the draft router group (`ffn.gate`, 3 tensors:
+/// router + bias + one companion).
+pub(crate) const DSPARK_GATE_STEM: &str = "ffn.gate";
+/// Multi-tensor stem for the shared experts (`ffn.shared_experts`, 6
+/// tensors).
+pub(crate) const DSPARK_SHARED_STEM: &str = "ffn.shared_experts";
+/// All multi-tensor stems, for the inventory test (the live loaders use
+/// the individual stem consts above).
+#[cfg(test)]
+pub(crate) const DSPARK_GROUP_STEMS: &[&str] =
+    &[DSPARK_EXPERTS_STEM, DSPARK_GATE_STEM, DSPARK_SHARED_STEM];
+
+/// All 64 real-checkpoint MTP stems, transcribed verbatim from the ST
+/// weight-map inventory (every `mtp.*` key collapsed to its stem; counts
+/// stripped). No file I/O, no network: the transcription is the ground
+/// truth `attach_key_vocabulary_matches_inventory` checks the constructed
+/// keys against.
+#[cfg(test)]
+const MTP_INVENTORY_STEMS: &[&str] = &[
+    "mtp.0.attn.attn_sink",
+    "mtp.0.attn.kv_norm",
+    "mtp.0.attn.q_norm",
+    "mtp.0.attn.wkv",
+    "mtp.0.attn.wo_a",
+    "mtp.0.attn.wo_b",
+    "mtp.0.attn.wq_a",
+    "mtp.0.attn.wq_b",
+    "mtp.0.attn_norm.weight",
+    "mtp.0.ffn.experts",
+    "mtp.0.ffn.gate",
+    "mtp.0.ffn.shared_experts",
+    "mtp.0.ffn_norm.weight",
+    "mtp.0.hc_attn_base",
+    "mtp.0.hc_attn_fn",
+    "mtp.0.hc_attn_scale",
+    "mtp.0.hc_ffn_base",
+    "mtp.0.hc_ffn_fn",
+    "mtp.0.hc_ffn_scale",
+    "mtp.0.main_norm.weight",
+    "mtp.0.main_proj.scale",
+    "mtp.0.main_proj.weight",
+    "mtp.1.attn.attn_sink",
+    "mtp.1.attn.kv_norm",
+    "mtp.1.attn.q_norm",
+    "mtp.1.attn.wkv",
+    "mtp.1.attn.wo_a",
+    "mtp.1.attn.wo_b",
+    "mtp.1.attn.wq_a",
+    "mtp.1.attn.wq_b",
+    "mtp.1.attn_norm.weight",
+    "mtp.1.ffn.experts",
+    "mtp.1.ffn.gate",
+    "mtp.1.ffn.shared_experts",
+    "mtp.1.ffn_norm.weight",
+    "mtp.1.hc_attn_base",
+    "mtp.1.hc_attn_fn",
+    "mtp.1.hc_attn_scale",
+    "mtp.1.hc_ffn_base",
+    "mtp.1.hc_ffn_fn",
+    "mtp.1.hc_ffn_scale",
+    "mtp.2.attn.attn_sink",
+    "mtp.2.attn.kv_norm",
+    "mtp.2.attn.q_norm",
+    "mtp.2.attn.wkv",
+    "mtp.2.attn.wo_a",
+    "mtp.2.attn.wo_b",
+    "mtp.2.attn.wq_a",
+    "mtp.2.attn.wq_b",
+    "mtp.2.attn_norm.weight",
+    "mtp.2.confidence_head.proj",
+    "mtp.2.ffn.experts",
+    "mtp.2.ffn.gate",
+    "mtp.2.ffn.shared_experts",
+    "mtp.2.ffn_norm.weight",
+    "mtp.2.hc_attn_base",
+    "mtp.2.hc_attn_fn",
+    "mtp.2.hc_attn_scale",
+    "mtp.2.hc_ffn_base",
+    "mtp.2.hc_ffn_fn",
+    "mtp.2.hc_ffn_scale",
+    "mtp.2.markov_head.embed",
+    "mtp.2.markov_head.head",
+    "mtp.2.norm.weight",
+];
+
 /// Candidate ST key names for one DSpark stage tensor: the checkpoint
 /// namespace first, then the `model.`-prefixed HF source names with and
-/// without `.weight` (same fallback shape as the Task 4 engram resolver;
-/// Task 6 confirms the real keys).
+/// without `.weight` (same fallback shape as the Task 4 engram resolver).
+/// The first candidate is the exact inventory key for stems the checkpoint
+/// stores with a `.weight` suffix (e.g. `mtp.0.attn.wq_a.weight`); bare
+/// stems (e.g. `mtp.0.hc_attn_fn`) hit the second.
 fn dspark_candidates(stage: u32, base: &str) -> Vec<String> {
     vec![
         format!("mtp.{stage}.{base}.weight"),
@@ -767,10 +907,71 @@ fn dspark_stage_present(shards: &crate::safetensors::ShardedSafeTensors, stage: 
         .any(|n| shards.tensor_info(n).is_some())
 }
 
+/// Decode one named sidecar tensor to F32 + ST shape. Accepted wire
+/// dtypes: F32/BF16/F16; anything else names the tensor and refuses —
+/// quantized draft weights would be a converter change, never a silent
+/// reinterpretation.
+fn dspark_decode_named(
+    shards: &crate::safetensors::ShardedSafeTensors,
+    name: &str,
+) -> ModelResult<(Vec<f32>, Vec<usize>)> {
+    let info = shards.tensor_info(name).ok_or_else(|| {
+        ModelError::ConfigError(format!("V41 DSpark tensor {name}: not in sidecar index"))
+    })?;
+    let data = shards.tensor_data(name).ok_or_else(|| {
+        ModelError::ConfigError(format!("V41 DSpark tensor {name}: no data behind index"))
+    })?;
+    let numel: usize = info.shape.iter().product();
+    let values = match info.dtype {
+        crate::safetensors::SafeTensorsDtype::F32 => {
+            if data.len() != numel * 4 {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: {} bytes != {numel} F32",
+                    data.len()
+                )));
+            }
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+        crate::safetensors::SafeTensorsDtype::BF16 => {
+            if data.len() != numel * 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: {} bytes != {numel} BF16",
+                    data.len()
+                )));
+            }
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect()
+        }
+        crate::safetensors::SafeTensorsDtype::F16 => {
+            if data.len() != numel * 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: {} bytes != {numel} F16",
+                    data.len()
+                )));
+            }
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                .collect()
+        }
+        other => {
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark tensor {name}: unsupported dtype {other:?} (need F32/BF16/F16)"
+            )));
+        }
+    };
+    Ok((values, info.shape.clone()))
+}
+
 /// Resolve one stage tensor to F32 + ST shape, trying every candidate.
-/// Accepted wire dtypes: F32/BF16/F16 (decoded here; anything else names
-/// the tensor and refuses — MXFP8 draft weights would be a converter
-/// change, never a silent reinterpretation).
 fn dspark_resolve_f32(
     shards: &crate::safetensors::ShardedSafeTensors,
     stage: u32,
@@ -778,59 +979,8 @@ fn dspark_resolve_f32(
 ) -> ModelResult<(Vec<f32>, Vec<usize>)> {
     let mut tried = Vec::new();
     for name in dspark_candidates(stage, base) {
-        if let Some(info) = shards.tensor_info(&name) {
-            let data = shards.tensor_data(&name).ok_or_else(|| {
-                ModelError::ConfigError(format!("V41 DSpark tensor {name}: no data behind index"))
-            })?;
-            let numel: usize = info.shape.iter().product();
-            let values = match info.dtype {
-                crate::safetensors::SafeTensorsDtype::F32 => {
-                    if data.len() != numel * 4 {
-                        return Err(ModelError::ConfigError(format!(
-                            "V41 DSpark tensor {name}: {} bytes != {numel} F32",
-                            data.len()
-                        )));
-                    }
-                    data.as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect()
-                }
-                crate::safetensors::SafeTensorsDtype::BF16 => {
-                    if data.len() != numel * 2 {
-                        return Err(ModelError::ConfigError(format!(
-                            "V41 DSpark tensor {name}: {} bytes != {numel} BF16",
-                            data.len()
-                        )));
-                    }
-                    data.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
-                        .collect()
-                }
-                crate::safetensors::SafeTensorsDtype::F16 => {
-                    if data.len() != numel * 2 {
-                        return Err(ModelError::ConfigError(format!(
-                            "V41 DSpark tensor {name}: {} bytes != {numel} F16",
-                            data.len()
-                        )));
-                    }
-                    data.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
-                        .collect()
-                }
-                other => {
-                    return Err(ModelError::ConfigError(format!(
-                        "V41 DSpark tensor {name}: unsupported dtype {other:?} \
-                         (need F32/BF16/F16)"
-                    )));
-                }
-            };
-            return Ok((values, info.shape.clone()));
+        if shards.tensor_info(&name).is_some() {
+            return dspark_decode_named(shards, &name);
         }
         tried.push(name);
     }
@@ -840,40 +990,371 @@ fn dspark_resolve_f32(
     )))
 }
 
-/// Fold one ST fused-expert tensor (`[n_exp, out, in]` row-major,
-/// PROVISIONAL — Task 6 confirms) into the GGUF flat
-/// `[in, out, n_exp]` the union-splitter reads, transposing each expert.
-fn dspark_fused_experts(
-    data: &[f32],
-    shape: &[usize],
+/// Collect every sidecar tensor under one multi-tensor inventory stem
+/// (`mtp.{stage}.{stem}` plus dotted suffixes, with `model.`-prefixed
+/// variants), sorted expert-numerically (digit runs compare by value, so
+/// `experts.2.` sorts before `experts.10.` whether or not the checkpoint
+/// zero-pads indices). Real shards store these groups per-tensor.
+fn dspark_stem_group(
+    shards: &crate::safetensors::ShardedSafeTensors,
     stage: u32,
-    name: &str,
-) -> ModelResult<Tensor> {
-    if shape.len() != 3 {
-        return Err(ModelError::ConfigError(format!(
-            "V41 DSpark stage {stage} ffn_{name}_exps: need 3D [n_exp, out, in], got {shape:?}"
-        )));
-    }
-    let (n_exp, out_dim, in_dim) = (shape[0], shape[1], shape[2]);
-    if data.len() != n_exp * out_dim * in_dim {
-        return Err(ModelError::ConfigError(format!(
-            "V41 DSpark stage {stage} ffn_{name}_exps: {} values != {shape:?}",
-            data.len()
-        )));
-    }
-    let mut flat = vec![0.0f32; data.len()];
-    for e in 0..n_exp {
-        for o in 0..out_dim {
-            for i in 0..in_dim {
-                // ST row-major (o, i) -> GGUF column-major (i, o) within
-                // expert e's [in, out] slice.
-                flat[e * in_dim * out_dim + i * out_dim + o] =
-                    data[e * out_dim * in_dim + o * in_dim + i];
-            }
+    stem: &str,
+) -> Vec<String> {
+    let exact = format!("mtp.{stage}.{stem}");
+    let prefix = format!("{exact}.");
+    let model_exact = format!("model.{exact}");
+    let model_prefix = format!("{model_exact}.");
+    let mut names: Vec<String> = shards
+        .tensor_names()
+        .into_iter()
+        .filter(|n| {
+            n == &exact
+                || n.starts_with(&prefix)
+                || n == &model_exact
+                || n.starts_with(&model_prefix)
+        })
+        .collect();
+    dspark_sort_numeric(&mut names);
+    names
+}
+
+/// Numeric-aware name sort: split into digit/non-digit runs, compare digit
+/// runs by value. Keeps per-expert groups of N consecutive tensors aligned
+/// to expert order under either zero-padded or plain index suffixes.
+fn dspark_sort_numeric(names: &mut [String]) {
+    names.sort_by_key(|n| dspark_name_key(n));
+}
+
+/// Sort key for [`dspark_sort_numeric`]: alternating text/numeric chunks.
+fn dspark_name_key(name: &str) -> Vec<DsparkNameChunk> {
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut digits = String::new();
+    let flush_text = |text: &mut String, out: &mut Vec<DsparkNameChunk>| {
+        if !text.is_empty() {
+            out.push(DsparkNameChunk::Text(std::mem::take(text)));
+        }
+    };
+    let flush_digits = |digits: &mut String, out: &mut Vec<DsparkNameChunk>| {
+        if !digits.is_empty() {
+            let raw = std::mem::take(digits);
+            out.push(DsparkNameChunk::Num(raw.parse::<u64>().unwrap_or(u64::MAX)));
+            out.push(DsparkNameChunk::Text(raw.len().to_string()));
+        }
+    };
+    for c in name.chars() {
+        if c.is_ascii_digit() {
+            flush_text(&mut text, &mut out);
+            digits.push(c);
+        } else {
+            flush_digits(&mut digits, &mut out);
+            text.push(c);
         }
     }
-    Tensor::from_f32(&flat, vec![in_dim, out_dim, n_exp])
-        .map_err(|e| ModelError::ConfigError(format!("dspark fused {name} experts: {e}")))
+    flush_digits(&mut digits, &mut out);
+    flush_text(&mut text, &mut out);
+    out
+}
+
+/// One chunk of a [`dspark_name_key`]: text compares lexicographically,
+/// numbers by value (plus a digit-length tiebreak so `02` and `2` order
+/// deterministically).
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DsparkNameChunk {
+    Num(u64),
+    Text(String),
+}
+
+/// Pick one SwiGLU role out of a decoded name group by suffix aliases,
+/// ignoring quant scale companions (`*scale*`, `*inv*`). Requires exactly
+/// one hit — zero or several refuse loudly listing the group, so a
+/// checkpoint whose suffix convention differs (Task 6 grounds it against
+/// real headers) can never misroute gate/up/down silently.
+fn dspark_pick_role<'a>(
+    names: &[&'a str],
+    stage: u32,
+    stem: &str,
+    role: &str,
+    aliases: &[&str],
+) -> ModelResult<&'a str> {
+    let hits: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| {
+            let lower = n.to_lowercase();
+            !lower.contains("scale")
+                && !lower.contains("inv")
+                && aliases.iter().any(|a| lower.contains(a))
+        })
+        .collect();
+    if hits.len() == 1 {
+        return Ok(hits[0]);
+    }
+    Err(ModelError::ConfigError(format!(
+        "V41 DSpark stage {stage} mtp.{stage}.{stem}: need exactly one {role} tensor, found {} in [{}]",
+        hits.len(),
+        names.join(", ")
+    )))
+}
+
+/// Fold one ST 2D weight (`[out, in]` row-major) into a GGUF `[in, out]`
+/// tensor: same bytes, swapped shape (ST row-major `[out, in]` bytes ARE
+/// GGUF column-major `[in, out]` bytes — the trick `SafeTensorsLoader`
+/// uses, matching the old `t2` closure this replaced).
+fn dspark_wrap_2d(
+    data: Vec<f32>,
+    shape: &[usize],
+    stage: u32,
+    what: &str,
+    hidden: usize,
+    out_dim: usize,
+) -> ModelResult<Tensor> {
+    if shape != [out_dim, hidden] {
+        return Err(ModelError::TensorShapeMismatch {
+            name: format!("mtp.{stage}.{what}"),
+            expected: vec![out_dim, hidden],
+            got: shape.to_vec(),
+        });
+    }
+    Tensor::from_f32(&data, vec![hidden, out_dim])
+        .map_err(|e| ModelError::ConfigError(format!("V41 DSpark stage {stage} {what}: {e}")))
+}
+
+/// Router + bias from the `ffn.gate` stem group. The inventory carries 3
+/// tensors per stage here: the 2D `[n_exp, hidden]` router (GGUF
+/// `[hidden, n_exp]`, expert-major rows for [`v41_route`]) and the 1D
+/// `[n_exp]` routing bias (`exp_probs_b`). The reference `Gate` adds the
+/// bias before top-k, so a group without one refuses loudly instead of
+/// routing bias-free and silently selecting different experts — and the
+/// 64-stem inventory carries no standalone bias-like `mtp.*` tensor
+/// (verified: no `bias`/`exp_probs` stem), so there is nothing else to
+/// fall back to. Any third group member is named in the refusal: Task 6
+/// grounds the gate-group layout against real headers.
+fn dspark_gate_group(
+    shards: &crate::safetensors::ShardedSafeTensors,
+    stage: u32,
+    hidden: usize,
+    n_exp: usize,
+) -> ModelResult<(Tensor, Tensor)> {
+    let names = dspark_stem_group(shards, stage, DSPARK_GATE_STEM);
+    if names.len() != 3 {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark stage {stage} mtp.{stage}.ffn.gate: need 3 tensors (router + bias + companion), found {} in [{}]",
+            names.len(),
+            names.join(", ")
+        )));
+    }
+    let mut decoded = Vec::with_capacity(names.len());
+    for name in &names {
+        decoded.push((name.clone(), dspark_decode_named(shards, name)?));
+    }
+    let router_hit = decoded
+        .iter()
+        .filter(|(_, (_, shape))| shape.len() == 2)
+        .collect::<Vec<_>>();
+    if router_hit.len() != 1 {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark stage {stage} mtp.{stage}.ffn.gate: need exactly one 2D router, found {} in [{}]",
+            router_hit.len(),
+            names.join(", ")
+        )));
+    }
+    let (router_name, (router_data, router_shape)) = router_hit[0].clone();
+    let router = dspark_wrap_2d(
+        router_data,
+        &router_shape,
+        stage,
+        "ffn.gate(router)",
+        hidden,
+        n_exp,
+    )?;
+    let bias_hit = decoded
+        .iter()
+        .filter(|(_, (_, shape))| shape.len() == 1)
+        .collect::<Vec<_>>();
+    let bias_name = bias_hit
+        .iter()
+        .find(|(_, (_, shape))| shape[0] == n_exp)
+        .map(|(name, _)| name.clone());
+    let Some(bias_name) = bias_name else {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark stage {stage}: no 1D [{n_exp}] routing bias in mtp.{stage}.ffn.gate [{}]; \
+             the reference Gate adds exp_probs_b before top-k, so bias-free routing would select \
+             different experts — refusing instead of silently degrading (the ST inventory carries \
+             no standalone bias-like mtp.* tensor)",
+            names.join(", ")
+        )));
+    };
+    let (bias_data, bias_shape) = dspark_decode_named(shards, &bias_name)?;
+    let bias = Tensor::from_f32(&bias_data, bias_shape).map_err(|e| {
+        ModelError::ConfigError(format!("V41 DSpark stage {stage} ffn.gate(bias): {e}"))
+    })?;
+    for (name, _) in &decoded {
+        if name != &router_name && name != &bias_name {
+            let (_, shape) = dspark_decode_named(shards, name)?;
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark stage {stage} mtp.{stage}.ffn.gate: unexpected third tensor {name} with shape {shape:?} \
+                 (router {router_name} + bias {bias_name} identified; Task 6 grounds the gate-group layout)"
+            )));
+        }
+    }
+    Ok((router, bias))
+}
+
+/// Routed experts from the `ffn.experts` stem group: `n_exp` per-expert
+/// groups of 6 consecutive tensors (sorted expert-numerically), gate/up/
+/// down picked by role suffix, each ST `[inter, hidden]` transposed into
+/// the fused GGUF `[hidden, inter, n_exp]` the splitter reads. SwiGLU
+/// shape cross-checks (gate == up, down transposed) run per expert; every
+/// expert's gate shape must match the first, so a misaligned grouping
+/// refuses instead of shuffling experts. Returns the three fused tensors
+/// plus the intermediate dim.
+fn dspark_expert_group(
+    shards: &crate::safetensors::ShardedSafeTensors,
+    stage: u32,
+    hidden: usize,
+    n_exp: usize,
+) -> ModelResult<(Tensor, Tensor, Tensor, usize)> {
+    let names = dspark_stem_group(shards, stage, DSPARK_EXPERTS_STEM);
+    if names.len() != n_exp * 6 {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark stage {stage} mtp.{stage}.ffn.experts: need {n_exp} x 6 = {} per-tensor experts, found {}",
+            n_exp * 6,
+            names.len()
+        )));
+    }
+    let mut gate_parts: Vec<Vec<f32>> = Vec::with_capacity(n_exp);
+    let mut up_parts: Vec<Vec<f32>> = Vec::with_capacity(n_exp);
+    let mut down_parts: Vec<Vec<f32>> = Vec::with_capacity(n_exp);
+    let mut inter = 0usize;
+    for (e, chunk) in names.chunks(6).enumerate() {
+        let chunk_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let gate_name = dspark_pick_role(
+            &chunk_refs,
+            stage,
+            DSPARK_EXPERTS_STEM,
+            "gate",
+            &["gate", "w1"],
+        )?;
+        let up_name =
+            dspark_pick_role(&chunk_refs, stage, DSPARK_EXPERTS_STEM, "up", &["up", "w2"])?;
+        let down_name = dspark_pick_role(
+            &chunk_refs,
+            stage,
+            DSPARK_EXPERTS_STEM,
+            "down",
+            &["down", "w3"],
+        )?;
+        let (gate_data, gate_shape) = dspark_decode_named(shards, gate_name)?;
+        let (up_data, up_shape) = dspark_decode_named(shards, up_name)?;
+        let (down_data, down_shape) = dspark_decode_named(shards, down_name)?;
+        if gate_shape.len() != 2 || gate_shape[1] != hidden || up_shape != gate_shape {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("mtp.{stage}.ffn.experts expert {e} gate/up"),
+                expected: vec![gate_shape[0], hidden],
+                got: up_shape.clone(),
+            });
+        }
+        if down_shape != [hidden, gate_shape[0]] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("mtp.{stage}.ffn.experts expert {e} down"),
+                expected: vec![hidden, gate_shape[0]],
+                got: down_shape.clone(),
+            });
+        }
+        if e == 0 {
+            inter = gate_shape[0];
+        } else if gate_shape[0] != inter {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("mtp.{stage}.ffn.experts expert {e} gate"),
+                expected: vec![inter, hidden],
+                got: gate_shape.clone(),
+            });
+        }
+        gate_parts.push(gate_data);
+        up_parts.push(up_data);
+        down_parts.push(down_data);
+    }
+    let stack = |parts: Vec<Vec<f32>>, what: &str| -> ModelResult<Tensor> {
+        let mut flat = vec![0.0f32; n_exp * inter * hidden];
+        for (e, data) in parts.iter().enumerate() {
+            for o in 0..inter {
+                for i in 0..hidden {
+                    flat[e * hidden * inter + i * inter + o] = data[o * hidden + i];
+                }
+            }
+        }
+        Tensor::from_f32(&flat, vec![hidden, inter, n_exp])
+            .map_err(|e| ModelError::ConfigError(format!("V41 DSpark stage {stage} {what}: {e}")))
+    };
+    Ok((
+        stack(gate_parts, "ffn.experts(gate)")?,
+        stack(up_parts, "ffn.experts(up)")?,
+        stack(down_parts, "ffn.experts(down)")?,
+        inter,
+    ))
+}
+
+/// Shared experts from the `ffn.shared_experts` stem group (6 tensors):
+/// gate/up/down 2D weights by role suffix, each ST `[inter, hidden]`
+/// transposed to GGUF `[hidden, inter]` and cross-checked against the
+/// routed experts' intermediate dim. The remaining group members are
+/// named in the refusal (Task 6 grounds the shared-group layout).
+fn dspark_shared_group(
+    shards: &crate::safetensors::ShardedSafeTensors,
+    stage: u32,
+    hidden: usize,
+    inter: usize,
+) -> ModelResult<(Tensor, Tensor, Tensor)> {
+    let names = dspark_stem_group(shards, stage, DSPARK_SHARED_STEM);
+    if names.len() != 6 {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark stage {stage} mtp.{stage}.ffn.shared_experts: need 6 tensors, found {} in [{}]",
+            names.len(),
+            names.join(", ")
+        )));
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let gate_name = dspark_pick_role(&refs, stage, DSPARK_SHARED_STEM, "gate", &["gate", "w1"])?;
+    let up_name = dspark_pick_role(&refs, stage, DSPARK_SHARED_STEM, "up", &["up", "w2"])?;
+    let down_name = dspark_pick_role(&refs, stage, DSPARK_SHARED_STEM, "down", &["down", "w3"])?;
+    let (gate_data, gate_shape) = dspark_decode_named(shards, gate_name)?;
+    let (up_data, up_shape) = dspark_decode_named(shards, up_name)?;
+    let (down_data, down_shape) = dspark_decode_named(shards, down_name)?;
+    let gate = dspark_wrap_2d(
+        gate_data,
+        &gate_shape,
+        stage,
+        "ffn.shared_experts(gate)",
+        hidden,
+        inter,
+    )?;
+    let up = dspark_wrap_2d(
+        up_data,
+        &up_shape,
+        stage,
+        "ffn.shared_experts(up)",
+        hidden,
+        inter,
+    )?;
+    let down = dspark_wrap_2d(
+        down_data,
+        &down_shape,
+        stage,
+        "ffn.shared_experts(down)",
+        inter,
+        hidden,
+    )?;
+    for name in &names {
+        if name != gate_name && name != up_name && name != down_name {
+            let (_, shape) = dspark_decode_named(shards, name)?;
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark stage {stage} mtp.{stage}.ffn.shared_experts: unexpected tensor {name} with shape {shape:?} \
+                 (gate/up/down identified; Task 6 grounds the shared-group layout)"
+            )));
+        }
+    }
+    Ok((gate, up, down))
 }
 
 /// Build-time ST sidecar hook for the draft (mirrors
@@ -3472,9 +3953,13 @@ impl DsparkWindowSync {
 /// win+arange(block)]`. The reference asserts `start_pos > 0` — drafting
 /// with no main history has no window to attend — so this errors there.
 ///
-/// The driver assembles exactly this key set (every valid window row plus
-/// every block slot), which is why the draft decode can reuse the dense
-/// [`DeepSeekV41Model::attn_step`] path instead of a sparse kernel.
+/// Boundary: the driver assembles this key set (every valid window row
+/// plus every block slot) only while the draft history fits the window —
+/// true below ~123 positions on real geometry. Past the sliding-window
+/// total the reference attends every slot against the full window while
+/// the driver reuses [`DeepSeekV41Model::attn_step`] on one shared ring,
+/// so the key sets diverge. Only draft PROPOSALS ever change, never the
+/// verified stream (verification-gated, token-identical by construction).
 pub(crate) fn dspark_topk_idxs(
     window_size: usize,
     block_size: usize,
@@ -4153,10 +4638,15 @@ impl DeepSeekV41Model {
 /// DSpark/MTP checkpoint namespace probes. The reference stores every
 /// DSpark draft stage under `mtp.*`; the GGUF never carries them (Plan 4
 /// attaches the draft from the ST sidecar instead), so any hit refuses the
-/// load loudly. The exact per-tensor MTP inventory lands with the Plan 5
-/// converter — extend this list then, never silently accept a
-/// draft-carrying file before that.
-const MTP_PROBE_TENSORS: &[&str] = &["mtp.embed", "mtp.head", "mtp.0.attn_norm", "mtp.0.ffn_norm"];
+/// load loudly. Probes are exact inventory stems from the 64-stem ST
+/// weight-map inventory — extend this list if the inventory grows, never
+/// silently accept a draft-carrying file.
+const MTP_PROBE_TENSORS: &[&str] = &[
+    "mtp.0.attn_norm.weight",
+    "mtp.0.ffn_norm.weight",
+    "mtp.2.markov_head.embed",
+    "mtp.2.confidence_head.proj",
+];
 
 /// Refuse draft-carrying checkpoints: the draft lives in the ST sidecar
 /// (Plan 4), and a GGUF draft stage silently ignored would generate with
@@ -5115,7 +5605,13 @@ mod tests {
             }
         }
         if with_mtp {
-            owned.push(("mtp.0.attn_norm".to_string(), vec![H as u64], varied(H)));
+            // Real inventory stem (`mtp.0.attn_norm.weight`), not the bare
+            // pre-grounding guess: the probe matches exact checkpoint keys.
+            owned.push((
+                "mtp.0.attn_norm.weight".to_string(),
+                vec![H as u64],
+                varied(H),
+            ));
         }
         for (name, dims, values) in &owned {
             let is_hc_base_scale = name.ends_with("hc_attn_base")
@@ -6673,5 +7169,81 @@ mod tests {
             }
             other => panic!("expected ConfigError, got: {other:?}"),
         }
+    }
+
+    /// ST `mtp.*` key vocabulary: every stem the attach path constructs
+    /// must appear in the checked-in 64-stem inventory transcription (no
+    /// file I/O, no network). Stage-conditional stems (`main_*` on stage
+    /// 0, `norm`/markov/confidence on the last stage) mirror the attach
+    /// loop; the bias absence is pinned too — the inventory carries no
+    /// bias-like `mtp.*` stem, which is why a gate group without a 1D
+    /// bias refuses loudly instead of routing bias-free.
+    #[test]
+    fn attach_key_vocabulary_matches_inventory() {
+        assert_eq!(
+            MTP_INVENTORY_STEMS.len(),
+            64,
+            "inventory transcription must hold all 64 stems"
+        );
+        let mut sorted = MTP_INVENTORY_STEMS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 64, "inventory stems must be unique");
+        let n_stages = 3u32;
+        for stage in 0..n_stages {
+            for base in DSPARK_EVERY_STAGE_BASES {
+                // The attach path resolves each base through
+                // `dspark_candidates`: at least the hitting candidate must
+                // be an exact inventory stem (`.weight`-suffixed checkpoint
+                // keys hit the first candidate, bare stems the second).
+                let candidates = dspark_candidates(stage, base);
+                assert!(
+                    candidates
+                        .iter()
+                        .any(|c| MTP_INVENTORY_STEMS.contains(&c.as_str())),
+                    "no candidate for mtp.{stage}.{base} in ST inventory (tried {})",
+                    candidates.join(", ")
+                );
+            }
+            for stem in DSPARK_GROUP_STEMS {
+                let full = format!("mtp.{stage}.{stem}");
+                assert!(
+                    MTP_INVENTORY_STEMS.contains(&full.as_str()),
+                    "attach group stem {full} missing from ST inventory"
+                );
+            }
+        }
+        for base in DSPARK_FIRST_STAGE_BASES {
+            let candidates = dspark_candidates(0, base);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|c| MTP_INVENTORY_STEMS.contains(&c.as_str())),
+                "no candidate for stage-0 mtp.0.{base} in ST inventory (tried {})",
+                candidates.join(", ")
+            );
+        }
+        for base in DSPARK_LAST_STAGE_BASES {
+            let last = n_stages - 1;
+            let candidates = dspark_candidates(last, base);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|c| MTP_INVENTORY_STEMS.contains(&c.as_str())),
+                "no candidate for last-stage mtp.{last}.{base} in ST inventory (tried {})",
+                candidates.join(", ")
+            );
+        }
+        // The main_proj.scale companion exists but is never consumed (the
+        // F32 draft path has nothing to dequantize with).
+        assert!(MTP_INVENTORY_STEMS.contains(&"mtp.0.main_proj.scale"));
+        // No standalone bias tensor anywhere under mtp.*: verified by
+        // grepping the inventory for bias-like stems.
+        assert!(
+            MTP_INVENTORY_STEMS
+                .iter()
+                .all(|s| !s.contains("bias") && !s.contains("exp_probs")),
+            "inventory gained a bias-like mtp stem; re-decide exp_probs_b handling"
+        );
     }
 }
