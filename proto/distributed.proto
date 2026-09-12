@@ -322,6 +322,9 @@ message DispatchExpertsRequest {
     TensorData hidden = 3;
 }
 message DispatchExpertsResponse {
+    // Field number 4 is deliberate, not a typo: the shape was copied from
+    // `AllReduceResponse`, and field numbers are frozen wire compat — never
+    // renumber to close the gap.
     repeated TensorData outputs = 4;
 }
 message ExpertCapabilitiesRequest {}

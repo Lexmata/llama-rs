@@ -188,14 +188,19 @@ impl RemoteExpert {
             expert_ids: expert_ids.to_vec(),
             hidden: Some(tensor_to_proto(&tensor)),
         });
-        // Both bounds, like `PipelineExecutor`: the header is the server's
-        // deadline, the tokio timeout is ours -- a worker wedged before it
-        // reads the request never applies the header.
+        // Single-bound design: the header is the server's deadline AND our
+        // per-call bound (tonic surfaces an expired header as an error on
+        // this await). The fan-out in `run_experts_async` adds the one outer
+        // `tokio::timeout` that bounds a whole wedged leg; no second
+        // `tokio::timeout` here, so a slow-but-live worker gets exactly one
+        // deadline, not two nested ones racing each other. (A worker wedged
+        // before it reads the request never applies the header — that leg
+        // is caught by the outer fan-out bound instead.)
         request.set_timeout(self.timeout);
         let mut client = self.client.clone();
-        let response = tokio::time::timeout(self.timeout, client.dispatch_experts(request))
+        let response = client
+            .dispatch_experts(request)
             .await
-            .map_err(|_| fail(format!("dispatch timed out after {:?}", self.timeout)))?
             .map_err(|e| fail(format!("dispatch failed: {e}")))?
             .into_inner();
         if response.outputs.len() != expert_ids.len() {
@@ -387,8 +392,13 @@ impl<'a> ShardedExpertExecutor<'a> {
         }
         for r in results {
             let (positions, raw) = r?;
-            for (k, &p) in positions.iter().enumerate() {
-                raw_by_pos[p] = Some(raw[k].clone());
+            // `dispatch_raw` returns exactly one term per requested id, and
+            // `ids` was built 1:1 from `positions`, so the zip is exact.
+            debug_assert_eq!(positions.len(), raw.len());
+            // Zero-copy gather: `raw` is owned by this leg, so each term
+            // moves straight into its selection slot — no per-token clone.
+            for (&p, term) in positions.iter().zip(raw) {
+                raw_by_pos[p] = Some(term);
             }
         }
         // Accumulate from zero strictly in selection order, then the shared
@@ -439,9 +449,15 @@ impl ExpertExecutor for ShardedExpertExecutor<'_> {
 
 /// Per-dispatch timeout for expert RPCs: the configured request bound,
 /// capped by the forward ceiling so a misconfigured 9-hour request timeout
-/// cannot hide a wedged worker for 9 hours.
+/// cannot hide a wedged worker for 9 hours. A zero
+/// `max_forward_timeout_secs` means uncapped (the same `0 = no bound`
+/// convention as `load_timeout_secs`), so the request bound applies as-is.
 pub fn expert_dispatch_timeout(config: &ClusterConfig) -> Duration {
-    config.request_timeout().min(config.max_forward_timeout())
+    let max = config.max_forward_timeout();
+    if max.is_zero() {
+        return config.request_timeout();
+    }
+    config.request_timeout().min(max)
 }
 
 /// Connect every `[[expert_workers]]` range in cluster order, verifying
@@ -1015,6 +1031,25 @@ mod tests {
             Duration::from_secs(7200),
             "the dispatch bound must never exceed the forward ceiling"
         );
+    }
+
+    #[test]
+    fn expert_dispatch_timeout_zero_max_means_uncapped() {
+        // `max_forward_timeout_secs = 0` is "no bound" (the same convention
+        // as `load_timeout_secs`): the request value applies as-is instead
+        // of collapsing `min(request, 0)` to an instant timeout.
+        let config = ClusterConfig {
+            request_timeout_secs: 30,
+            max_forward_timeout_secs: 0,
+            ..ClusterConfig::default()
+        };
+        assert_eq!(expert_dispatch_timeout(&config), Duration::from_secs(30));
+        // Nonzero ceiling still caps as before.
+        let config = ClusterConfig {
+            max_forward_timeout_secs: 10,
+            ..config
+        };
+        assert_eq!(expert_dispatch_timeout(&config), Duration::from_secs(10));
     }
 
     #[test]
