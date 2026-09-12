@@ -110,7 +110,7 @@ Models verified to work correctly:
 | Qwen3Next | NeoX | Hybrid attention + DeltaNet recurrent layers, MoE |
 | Mixtral | Normal | MoE with top-2 expert routing |
 | DeepSeek-V4-Flash | Normal | Hyper-connections + hybrid compressed attention (dense/CSA/HCA), sqrtsoftplus + hash MoE, MXFP4 experts. GGUF, CPU + fused CUDA engine (`v4_gpu.rs`, keeping all model/cache/intermediate tensors in VRAM, overlaps the new `v4_*` kernels) with per-op CUDA as a fallback; both GPU paths degrade to CPU rather than failing the load (CPU + per-op remains byte-identical) |
-| DeepSeek-V4.1-Flash | Normal | CPU forward (engram stubbed, DSpark off; fidelity TBD). Any `deepseek4` file whose schedule contains 1/2 loads as V4.1. GGUF with sidecar `config.json` fallback for absent keys; SafeTensors mapping lands in a later plan. |
+| DeepSeek-V4.1-Flash | Normal | CPU forward (engram stubbed, DSpark off; fidelity TBD) + expert-parallel sharding, live-validated 2026-09-12 (coordinator local 0–127 + workers 128–255/256–383): 5-token output byte-exact vs single-node, killed worker aborts loudly naming worker + layer, coordinator peak ~65 GiB RSS with no temp swap. Coordinator holds its local range resident (`--streaming` is refused with expert-parallel). Any `deepseek4` file whose schedule contains 1/2 loads as V4.1. GGUF with sidecar `config.json` fallback for absent keys; SafeTensors mapping lands in a later plan. |
 | TinyLlama | Normal | GQA with 4 KV heads |
 | Mistral | Normal | Requires instruction format `[INST]...[/INST]` |
 | DeepSeek-Coder | Normal | Uses `scale_linear=4.0` for RoPE |
