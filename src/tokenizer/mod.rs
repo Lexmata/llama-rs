@@ -1758,9 +1758,11 @@ impl Tokenizer {
             }
         }
 
-        let vocab_size = id_to_token.len();
-
         // Parse added_tokens and detect special token roles
+        // NOTE: added-token ids may lie beyond the base vocab length
+        // (e.g. ids 128000..129282 on a 128000 base). Grow `id_to_token`
+        // and the length-coupled `scores` so every added id maps; gaps keep
+        // defaults. `token_types`/`vocab_size` are derived after this block.
         let mut bos_token_id: Option<u32> = None;
         let mut eos_token_id: Option<u32> = None;
         let mut pad_token_id: Option<u32> = None;
@@ -1784,9 +1786,12 @@ impl Tokenizer {
 
                 if let Some(id) = id {
                     token_to_id.insert(content.to_string(), id);
-                    if (id as usize) < id_to_token.len() {
-                        id_to_token[id as usize] = content.to_string();
+                    let idx = id as usize;
+                    if idx >= id_to_token.len() {
+                        id_to_token.resize(idx + 1, String::new());
+                        scores.resize(idx + 1, 0.0);
                     }
+                    id_to_token[idx] = content.to_string();
                     if !special && !content.is_empty() {
                         non_special_added.push(content.to_string());
                     }
@@ -1820,6 +1825,8 @@ impl Tokenizer {
         }
 
         // Resolve unk from model section if not found in added_tokens
+        // (sized after added_tokens so beyond-base ids are included)
+        let vocab_size = id_to_token.len();
         if unk_token_id.is_none()
             && let Some(ref unk_str) = model_unk_token
         {
@@ -2852,6 +2859,50 @@ mod tests {
         .unwrap();
         let result = Tokenizer::parse_normalizer(&seq);
         assert!(matches!(result, Some(Normalizer::Sequence(_))));
+    }
+
+    /// Added tokens with ids beyond the base vocab length must still decode.
+    /// Regression: `id_to_token` was sized to the base vocab, so added ids
+    /// (e.g. 128000..129282 on a 128000 base) failed decode with
+    /// `Unknown token ID`.
+    #[test]
+    fn added_tokens_beyond_base_decode() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
+            "added_tokens": [
+                {"id": 5, "content": "<foo>", "special": true},
+                {"id": 6, "content": "bar", "special": false}
+            ]
+        }"#;
+
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(tok.decode(&[5]).unwrap(), "<foo>");
+        assert_eq!(tok.decode(&[6]).unwrap(), "bar");
+        // Id 1 coincides with the default BOS id and is skipped on decode;
+        // the added id must still render alongside the base token.
+        let s = tok.decode(&[0, 5, 1]).unwrap();
+        assert!(
+            s.contains('a') && s.contains("<foo>"),
+            "added id must render with base tokens, got {s:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_id_still_errors() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
+            "added_tokens": [
+                {"id": 5, "content": "<foo>", "special": true},
+                {"id": 6, "content": "bar", "special": false}
+            ]
+        }"#;
+
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        let err = tok.decode(&[999]).unwrap_err();
+        assert!(
+            matches!(err, TokenizerError::InvalidToken(_)),
+            "expected InvalidToken, got {err:?}"
+        );
     }
 
     #[test]
