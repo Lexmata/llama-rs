@@ -626,12 +626,11 @@ impl DeepSeekV41Model {
                 let (data, shape) = tn("markov_head.head")?;
                 markov_head = Some((data, shape));
                 let (data, shape) = tn("confidence_head.proj")?;
-                if shape.len() != 1 {
-                    return Err(ModelError::ConfigError(format!(
-                        "V41 DSpark stage {stage} confidence_head.proj: need 1D, got {shape:?}"
-                    )));
-                }
-                confidence_proj = Some(data);
+                confidence_proj = Some(dspark_flatten_projection(
+                    "confidence_head.proj",
+                    data,
+                    &shape,
+                )?);
             }
             let n_exp = dsp_params.n_routed;
             let (router_t, bias_t) = dspark_gate_group(&shards, stage, hidden, n_exp)?;
@@ -907,9 +906,96 @@ fn dspark_stage_present(shards: &crate::safetensors::ShardedSafeTensors, stage: 
         .any(|n| shards.tensor_info(n).is_some())
 }
 
-/// Decode one named sidecar tensor to F32 + ST shape. Accepted wire
-/// dtypes: F32/BF16/F16; anything else names the tensor and refuses —
-/// quantized draft weights would be a converter change, never a silent
+/// Fold a single-output projection weight to a 1D vector. The checkpoint's
+/// `confidence_head.proj` is an `nn.Linear(input_dim, 1)` weight stored
+/// `[1, K]`, while the draft consumes a plain dot-product vector; a
+/// genuinely 1D tensor is passed through. Any other rank refuses loudly so
+/// a differently-shaped export cannot be silently reinterpreted.
+fn dspark_flatten_projection(name: &str, data: Vec<f32>, shape: &[usize]) -> ModelResult<Vec<f32>> {
+    match shape {
+        [_] | [1, _] => Ok(data),
+        _ => Err(ModelError::ConfigError(format!(
+            "V41 DSpark tensor {name}: expected a 1D vector or a [1, K] single-output \
+             weight, got {shape:?}"
+        ))),
+    }
+}
+
+/// The `.scale` companion name for a quantized DSpark tensor. Quantized
+/// weights end in `.weight`; refuse anything else loudly rather than
+/// producing a nonsense `...scalescale` name that would fail obscurely.
+fn dspark_scale_name(name: &str) -> ModelResult<String> {
+    name.strip_suffix("weight")
+        .map(|p| format!("{p}scale"))
+        .ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "V41 DSpark tensor {name}: a quantized weight must end in `.weight` to \
+                 locate its `.scale` companion"
+            ))
+        })
+}
+
+/// Decode one packed-E2M1 expert weight: `[out, in/2]` I8 bytes where
+/// byte `j` holds K element `2j` in its low nibble and `2j+1` in its high
+/// nibble, plus one UE8M0 scale per 32 K elements (`[out, in/32]`).
+/// Returns F32 row-major `[out, in]`.
+///
+/// The nibble order is SafeTensors' consecutive-pair packing, NOT the
+/// GGUF `block_mxfp4` order `dequantize_mxfp4` returns (`[low0..low15,
+/// high0..high15]`), so each 16-byte block is un-permuted after decode.
+/// Routing through `dequantize_mxfp4` keeps the E2M1 codebook and E8M0
+/// scale single-sourced with the rest of the engine.
+fn dspark_decode_packed_fp4(
+    name: &str,
+    weight: &[u8],
+    scales: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    scale_cols: usize,
+) -> ModelResult<(Vec<f32>, Vec<usize>)> {
+    let packed_cols = in_dim / 2;
+    if weight.len() != out_dim * packed_cols {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark tensor {name}: {} bytes != {out_dim} x {packed_cols} packed FP4",
+            weight.len()
+        )));
+    }
+    if !in_dim.is_multiple_of(32)
+        || scale_cols != in_dim / 32
+        || scales.len() != out_dim * scale_cols
+    {
+        return Err(ModelError::ConfigError(format!(
+            "V41 DSpark tensor {name}: scale {} bytes != {out_dim} x {} (one per 32 K elements)",
+            scales.len(),
+            in_dim / 32
+        )));
+    }
+    let mut out = vec![0.0f32; out_dim * in_dim];
+    for o in 0..out_dim {
+        for b in 0..scale_cols {
+            let mut block = crate::tensor::quant::BlockMxfp4 {
+                e: scales[o * scale_cols + b],
+                qs: [0u8; 16],
+            };
+            let wrow = &weight[o * packed_cols + b * 16..o * packed_cols + (b + 1) * 16];
+            block.qs.copy_from_slice(wrow);
+            let mut deq = [0.0f32; 32];
+            crate::tensor::quant::dequantize_mxfp4(&block, &mut deq);
+            let base = o * in_dim + b * 32;
+            for j in 0..16 {
+                out[base + 2 * j] = deq[j];
+                out[base + 2 * j + 1] = deq[j + 16];
+            }
+        }
+    }
+    Ok((out, vec![out_dim, in_dim]))
+}
+
+/// Decode one named sidecar tensor to F32 + ST (logical, dequantized)
+/// shape. Accepted wire dtypes: F32/BF16/F16 pass through; F8_E4M3
+/// (MXFP8, 32x32 UE8M0 blocks) and I8 (packed E2M1 FP4, one UE8M0 scale
+/// per 32 K elements) resolve their `.scale` companion and dequantize.
+/// Anything else names the tensor and refuses — never a silent
 /// reinterpretation.
 fn dspark_decode_named(
     shards: &crate::safetensors::ShardedSafeTensors,
@@ -923,6 +1009,72 @@ fn dspark_decode_named(
     })?;
     let numel: usize = info.shape.iter().product();
     let values = match info.dtype {
+        crate::safetensors::SafeTensorsDtype::F8E4M3 => {
+            if info.shape.len() != 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: MXFP8 weight must be 2D, got {:?}",
+                    info.shape
+                )));
+            }
+            let (out_dim, in_dim) = (info.shape[0], info.shape[1]);
+            let scale_name = dspark_scale_name(name)?;
+            let sinfo = shards.tensor_info(&scale_name).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: MXFP8 weight has no scale companion {scale_name}"
+                ))
+            })?;
+            let sdata = shards.tensor_data(&scale_name).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {scale_name}: no data behind index"
+                ))
+            })?;
+            if sinfo.shape.len() != 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {scale_name}: scale must be 2D, got {:?}",
+                    sinfo.shape
+                )));
+            }
+            let decoded = crate::model::engram::decode_mxfp8_2d(
+                name,
+                data,
+                sdata,
+                out_dim,
+                in_dim,
+                sinfo.shape[0],
+                sinfo.shape[1],
+            )
+            .map_err(|e| ModelError::ConfigError(format!("V41 DSpark tensor {name}: {e}")))?;
+            return Ok((decoded, vec![out_dim, in_dim]));
+        }
+        crate::safetensors::SafeTensorsDtype::I8 => {
+            if info.shape.len() != 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: packed FP4 weight must be 2D, got {:?}",
+                    info.shape
+                )));
+            }
+            let (out_dim, packed_cols) = (info.shape[0], info.shape[1]);
+            let in_dim = packed_cols * 2;
+            let scale_name = dspark_scale_name(name)?;
+            let sinfo = shards.tensor_info(&scale_name).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: packed FP4 weight has no scale companion {scale_name}"
+                ))
+            })?;
+            let sdata = shards.tensor_data(&scale_name).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {scale_name}: no data behind index"
+                ))
+            })?;
+            if sinfo.shape.len() != 2 || sinfo.shape[0] != out_dim {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {scale_name}: expected [{out_dim}, {}], got {:?}",
+                    in_dim / 32,
+                    sinfo.shape
+                )));
+            }
+            return dspark_decode_packed_fp4(name, data, sdata, out_dim, in_dim, sinfo.shape[1]);
+        }
         crate::safetensors::SafeTensorsDtype::F32 => {
             if data.len() != numel * 4 {
                 return Err(ModelError::ConfigError(format!(
@@ -964,7 +1116,8 @@ fn dspark_decode_named(
         }
         other => {
             return Err(ModelError::ConfigError(format!(
-                "V41 DSpark tensor {name}: unsupported dtype {other:?} (need F32/BF16/F16)"
+                "V41 DSpark tensor {name}: unsupported dtype {other:?} \
+                 (need F32/BF16/F16/F8_E4M3/I8)"
             )));
         }
     };
@@ -1168,32 +1321,48 @@ fn dspark_gate_group(
         hidden,
         n_exp,
     )?;
-    let bias_hit = decoded
+    // Text-only inference uses the plain bias; `bias_vl` is the vision-span
+    // routing bias (reference `Gate.forward` reads it only when
+    // `image_mask` is Some). Select the non-`vl` 1D `[n_exp]` tensor
+    // explicitly — several 1D members share the shape, and picking the
+    // wrong one would silently misroute.
+    let bias_hits = decoded
         .iter()
-        .filter(|(_, (_, shape))| shape.len() == 1)
+        .filter(|(name, (_, shape))| {
+            shape.len() == 1 && shape[0] == n_exp && !name.to_lowercase().contains("vl")
+        })
         .collect::<Vec<_>>();
-    let bias_name = bias_hit
-        .iter()
-        .find(|(_, (_, shape))| shape[0] == n_exp)
-        .map(|(name, _)| name.clone());
-    let Some(bias_name) = bias_name else {
-        return Err(ModelError::ConfigError(format!(
-            "V41 DSpark stage {stage}: no 1D [{n_exp}] routing bias in mtp.{stage}.ffn.gate [{}]; \
-             the reference Gate adds exp_probs_b before top-k, so bias-free routing would select \
-             different experts — refusing instead of silently degrading (the ST inventory carries \
-             no standalone bias-like mtp.* tensor)",
-            names.join(", ")
-        )));
+    let bias_name = match bias_hits.as_slice() {
+        [(name, _)] => name.clone(),
+        [] => {
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark stage {stage}: no 1D [{n_exp}] text routing bias in \
+                 mtp.{stage}.ffn.gate [{}]; the reference Gate adds exp_probs_b before top-k, \
+                 so bias-free routing would select different experts — refusing instead of \
+                 silently degrading",
+                names.join(", ")
+            )));
+        }
+        _ => {
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark stage {stage}: {} 1D [{n_exp}] text routing biases in \
+                 mtp.{stage}.ffn.gate [{}]; exactly one is expected",
+                bias_hits.len(),
+                names.join(", ")
+            )));
+        }
     };
     let (bias_data, bias_shape) = dspark_decode_named(shards, &bias_name)?;
     let bias = Tensor::from_f32(&bias_data, bias_shape).map_err(|e| {
         ModelError::ConfigError(format!("V41 DSpark stage {stage} ffn.gate(bias): {e}"))
     })?;
     for (name, _) in &decoded {
-        if name != &router_name && name != &bias_name {
+        // `bias_vl` is the unused companion on the text path; every other
+        // member must be the router or the text bias.
+        if name != &router_name && name != &bias_name && !name.to_lowercase().contains("vl") {
             let (_, shape) = dspark_decode_named(shards, name)?;
             return Err(ModelError::ConfigError(format!(
-                "V41 DSpark stage {stage} mtp.{stage}.ffn.gate: unexpected third tensor {name} with shape {shape:?} \
+                "V41 DSpark stage {stage} mtp.{stage}.ffn.gate: unexpected tensor {name} with shape {shape:?} \
                  (router {router_name} + bias {bias_name} identified; Task 6 grounds the gate-group layout)"
             )));
         }
@@ -1229,6 +1398,7 @@ fn dspark_expert_group(
     let mut inter = 0usize;
     for (e, chunk) in names.chunks(6).enumerate() {
         let chunk_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        // Reference `Expert`: gate = w1, up = w3, down = w2.
         let gate_name = dspark_pick_role(
             &chunk_refs,
             stage,
@@ -1237,13 +1407,13 @@ fn dspark_expert_group(
             &["gate", "w1"],
         )?;
         let up_name =
-            dspark_pick_role(&chunk_refs, stage, DSPARK_EXPERTS_STEM, "up", &["up", "w2"])?;
+            dspark_pick_role(&chunk_refs, stage, DSPARK_EXPERTS_STEM, "up", &["up", "w3"])?;
         let down_name = dspark_pick_role(
             &chunk_refs,
             stage,
             DSPARK_EXPERTS_STEM,
             "down",
-            &["down", "w3"],
+            &["down", "w2"],
         )?;
         let (gate_data, gate_shape) = dspark_decode_named(shards, gate_name)?;
         let (up_data, up_shape) = dspark_decode_named(shards, up_name)?;
@@ -1275,22 +1445,30 @@ fn dspark_expert_group(
         up_parts.push(up_data);
         down_parts.push(down_data);
     }
-    let stack = |parts: Vec<Vec<f32>>, what: &str| -> ModelResult<Tensor> {
-        let mut flat = vec![0.0f32; n_exp * inter * hidden];
+    // Each decoded weight is already in fused byte order: an ST `[out, in]`
+    // row-major blob is the same bytes as a GGUF `[in, out]` column-major
+    // one, and expert `e` occupies the contiguous trailing slice, so the
+    // expert blobs concatenate verbatim. Gate/up fuse to
+    // `[hidden, inter, n_exp]`, down to `[inter, hidden, n_exp]`.
+    let stack = |parts: Vec<Vec<f32>>, shape: Vec<usize>, what: &str| -> ModelResult<Tensor> {
+        let expected = hidden * inter;
+        let mut flat = Vec::with_capacity(n_exp * expected);
         for (e, data) in parts.iter().enumerate() {
-            for o in 0..inter {
-                for i in 0..hidden {
-                    flat[e * hidden * inter + i * inter + o] = data[o * hidden + i];
-                }
+            if data.len() != expected {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark stage {stage} {what} expert {e}: {} values != {hidden} x {inter}",
+                    data.len()
+                )));
             }
+            flat.extend_from_slice(data);
         }
-        Tensor::from_f32(&flat, vec![hidden, inter, n_exp])
+        Tensor::from_f32(&flat, shape)
             .map_err(|e| ModelError::ConfigError(format!("V41 DSpark stage {stage} {what}: {e}")))
     };
     Ok((
-        stack(gate_parts, "ffn.experts(gate)")?,
-        stack(up_parts, "ffn.experts(up)")?,
-        stack(down_parts, "ffn.experts(down)")?,
+        stack(gate_parts, vec![hidden, inter, n_exp], "ffn.experts(gate)")?,
+        stack(up_parts, vec![hidden, inter, n_exp], "ffn.experts(up)")?,
+        stack(down_parts, vec![inter, hidden, n_exp], "ffn.experts(down)")?,
         inter,
     ))
 }
@@ -1315,9 +1493,10 @@ fn dspark_shared_group(
         )));
     }
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    // Reference `Expert`: gate = w1, up = w3, down = w2.
     let gate_name = dspark_pick_role(&refs, stage, DSPARK_SHARED_STEM, "gate", &["gate", "w1"])?;
-    let up_name = dspark_pick_role(&refs, stage, DSPARK_SHARED_STEM, "up", &["up", "w2"])?;
-    let down_name = dspark_pick_role(&refs, stage, DSPARK_SHARED_STEM, "down", &["down", "w3"])?;
+    let up_name = dspark_pick_role(&refs, stage, DSPARK_SHARED_STEM, "up", &["up", "w3"])?;
+    let down_name = dspark_pick_role(&refs, stage, DSPARK_SHARED_STEM, "down", &["down", "w2"])?;
     let (gate_data, gate_shape) = dspark_decode_named(shards, gate_name)?;
     let (up_data, up_shape) = dspark_decode_named(shards, up_name)?;
     let (down_data, down_shape) = dspark_decode_named(shards, down_name)?;
@@ -1346,6 +1525,13 @@ fn dspark_shared_group(
         hidden,
     )?;
     for name in &names {
+        // Each quantized weight carries its own `.scale` companion (the
+        // group is 3 weights + 3 scales); the scales are consumed inside
+        // `dspark_decode_named`, so step over them here.
+        let lower = name.to_lowercase();
+        if lower.contains("scale") || lower.contains("inv") {
+            continue;
+        }
         if name != gate_name && name != up_name && name != down_name {
             let (_, shape) = dspark_decode_named(shards, name)?;
             return Err(ModelError::ConfigError(format!(
@@ -7234,8 +7420,8 @@ mod tests {
                 candidates.join(", ")
             );
         }
-        // The main_proj.scale companion exists but is never consumed (the
-        // F32 draft path has nothing to dequantize with).
+        // main_proj is MXFP8, so its scale companion is consumed by the
+        // F8_E4M3 decoder; pin it in the inventory alongside the weight.
         assert!(MTP_INVENTORY_STEMS.contains(&"mtp.0.main_proj.scale"));
         // No standalone bias tensor anywhere under mtp.*: verified by
         // grepping the inventory for bias-like stems.
@@ -7245,5 +7431,316 @@ mod tests {
                 .all(|s| !s.contains("bias") && !s.contains("exp_probs")),
             "inventory gained a bias-like mtp stem; re-decide exp_probs_b handling"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan 4 Task 5 follow-up: DSpark F8_E4M3 + I8 (packed E2M1) weights.
+    //
+    // The released ST checkpoint stores the draft's attention and shared
+    // projections as MXFP8 (F8_E4M3 weight + F8_E8M0 32x32 scale) and its
+    // routed experts as packed E2M1 FP4 (one I8 byte per K pair + one
+    // F8_E8M0 scale per 32 K elements). These tests pin both decoders and
+    // the group readers that consume them.
+    // -----------------------------------------------------------------------
+
+    fn write_dspark_st(
+        dir: &std::path::Path,
+        tensors: &[(
+            &str,
+            Vec<usize>,
+            crate::safetensors::SafeTensorsDtype,
+            Vec<u8>,
+        )],
+    ) {
+        crate::safetensors::reader::write_test_safetensors(dir, tensors);
+    }
+
+    /// F8_E4M3 weight (32x32 UE8M0 blocks) decodes to
+    /// `E4M3(byte) * 2^(scale-127)` at the right block. Every scale byte
+    /// differs, so a decoder that drops the scale or mis-indexes blocks
+    /// fails rather than accidentally reading 1.0 everywhere.
+    #[test]
+    fn dspark_decode_f8_e4m3_mxfp8_weight() {
+        use crate::safetensors::{SafeTensorsDtype, ShardedSafeTensors};
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut w = vec![0x38u8; 64 * 64]; // E4M3 1.0 (exp 7, mantissa 0)
+        w[5 * 64 + 5] = 0xB8; // sign bit set -> -1.0
+        write_dspark_st(
+            dir.path(),
+            &[
+                (
+                    "mtp.0.attn.wq_a.weight",
+                    vec![64, 64],
+                    SafeTensorsDtype::F8E4M3,
+                    w,
+                ),
+                (
+                    "mtp.0.attn.wq_a.scale",
+                    vec![2, 2],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![0x7F, 0x80, 0x81, 0x82],
+                ),
+            ],
+        );
+        let shards = ShardedSafeTensors::open(dir.path()).unwrap();
+        let (data, shape) = dspark_decode_named(&shards, "mtp.0.attn.wq_a.weight").unwrap();
+        assert_eq!(shape, vec![64, 64]);
+        assert_eq!(data[0], 1.0, "block (0,0), scale 2^0");
+        assert_eq!(data[32], 2.0, "block (0,1), scale 2^1");
+        assert_eq!(data[32 * 64], 4.0, "block (1,0), scale 2^2");
+        assert_eq!(data[32 * 64 + 32], 8.0, "block (1,1), scale 2^3");
+        assert_eq!(data[5 * 64 + 5], -1.0, "sign survives dequant");
+    }
+
+    /// I8 packed-E2M1 weight decodes consecutive K elements from one byte
+    /// (low nibble = even K, high nibble = odd K) with one E8M0 scale per
+    /// 32 K elements, returning the *logical* `[out, in]` shape rather
+    /// than the packed `[out, in/2]` on disk.
+    #[test]
+    fn dspark_decode_i8_packed_fp4_expert_weight() {
+        use crate::safetensors::{SafeTensorsDtype, ShardedSafeTensors};
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut w = vec![0u8; 2 * 16];
+        for row in 0..2 {
+            let b = row * 16;
+            w[b] = 0x10; // low 0, high 1 -> 0.0, 0.5
+            w[b + 1] = 0x32; // 2,3 -> 1.0, 1.5
+            w[b + 2] = 0x54; // 4,5 -> 2.0, 3.0
+            w[b + 3] = 0x76; // 6,7 -> 4.0, 6.0
+            w[b + 4] = 0x98; // 8,9 -> -0.0, -0.5
+        }
+        write_dspark_st(
+            dir.path(),
+            &[
+                (
+                    "mtp.0.ffn.experts.0.w1.weight",
+                    vec![2, 16],
+                    SafeTensorsDtype::I8,
+                    w,
+                ),
+                (
+                    "mtp.0.ffn.experts.0.w1.scale",
+                    vec![2, 1],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![0x7F, 0x80],
+                ),
+            ],
+        );
+        let shards = ShardedSafeTensors::open(dir.path()).unwrap();
+        let (data, shape) = dspark_decode_named(&shards, "mtp.0.ffn.experts.0.w1.weight").unwrap();
+        assert_eq!(shape, vec![2, 32], "packed [2,16] -> logical [2,32]");
+        assert_eq!(data[0], 0.0);
+        assert_eq!(data[1], 0.5);
+        assert_eq!(data[2], 1.0);
+        assert_eq!(data[3], 1.5);
+        assert_eq!(data[4], 2.0);
+        assert_eq!(data[5], 3.0);
+        assert_eq!(data[6], 4.0);
+        assert_eq!(data[7], 6.0);
+        assert_eq!(data[9], -0.5);
+        // Row 1 scale 2^1 doubles every value.
+        assert_eq!(data[32 + 1], 1.0);
+        assert_eq!(data[32 + 7], 12.0);
+    }
+
+    /// The shared-expert group carries a `.scale` companion per weight
+    /// (6 tensors); the reader must consume the F8 weights, step over the
+    /// scales instead of naming them "unexpected", and map w1/w3 to
+    /// gate/up and w2 to down (reference `Expert`: gate=w1, up=w3,
+    /// down=w2). `inter != hidden` makes a swapped w2/w3 a shape error
+    /// rather than a silent misroute.
+    #[test]
+    fn dspark_shared_group_decodes_f8_with_w3_up_and_w2_down() {
+        use crate::safetensors::{SafeTensorsDtype, ShardedSafeTensors};
+        let dir = tempfile::TempDir::new().unwrap();
+        let all = |bytes: usize| vec![0x38u8; bytes]; // E4M3 1.0
+        write_dspark_st(
+            dir.path(),
+            &[
+                // gate/up are [inter, hidden] = [64, 32]; scale [2, 1].
+                (
+                    "mtp.0.ffn.shared_experts.w1.weight",
+                    vec![64, 32],
+                    SafeTensorsDtype::F8E4M3,
+                    all(64 * 32),
+                ),
+                (
+                    "mtp.0.ffn.shared_experts.w1.scale",
+                    vec![2, 1],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![0x80; 2],
+                ),
+                (
+                    "mtp.0.ffn.shared_experts.w3.weight",
+                    vec![64, 32],
+                    SafeTensorsDtype::F8E4M3,
+                    all(64 * 32),
+                ),
+                (
+                    "mtp.0.ffn.shared_experts.w3.scale",
+                    vec![2, 1],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![0x80; 2],
+                ),
+                // down is [hidden, inter] = [32, 64]; scale [1, 2].
+                (
+                    "mtp.0.ffn.shared_experts.w2.weight",
+                    vec![32, 64],
+                    SafeTensorsDtype::F8E4M3,
+                    all(32 * 64),
+                ),
+                (
+                    "mtp.0.ffn.shared_experts.w2.scale",
+                    vec![1, 2],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![0x80; 2],
+                ),
+            ],
+        );
+        let shards = ShardedSafeTensors::open(dir.path()).unwrap();
+        let (gate, up, down) = dspark_shared_group(&shards, 0, 32, 64).unwrap();
+        assert_eq!(gate.shape(), &[32, 64], "GGUF [hidden, inter]");
+        assert_eq!(up.shape(), &[32, 64]);
+        assert_eq!(down.shape(), &[64, 32], "GGUF [inter, hidden]");
+        for t in [&gate, &up, &down] {
+            assert!(
+                t.as_f32().unwrap().iter().all(|&x| x == 2.0),
+                "F8 1.0 x scale 2^1 should decode to 2.0"
+            );
+        }
+    }
+
+    /// The gate group carries a `bias_vl` (vision routing bias) alongside
+    /// the text `bias`. Text-only draft inference uses `bias`; the reader
+    /// must select it by name and step over `bias_vl` rather than
+    /// rejecting it or, worse, selecting it.
+    #[test]
+    fn dspark_gate_group_prefers_text_bias_over_bias_vl() {
+        use crate::safetensors::{SafeTensorsDtype, ShardedSafeTensors};
+        let dir = tempfile::TempDir::new().unwrap();
+        write_dspark_st(
+            dir.path(),
+            &[
+                (
+                    "mtp.0.ffn.gate.weight",
+                    vec![2, 32],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes(&vec![0.5f32; 64]),
+                ),
+                (
+                    "mtp.0.ffn.gate.bias",
+                    vec![2],
+                    SafeTensorsDtype::F32,
+                    [1.0f32, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect(),
+                ),
+                (
+                    "mtp.0.ffn.gate.bias_vl",
+                    vec![2],
+                    SafeTensorsDtype::F32,
+                    [9.0f32, 9.0].iter().flat_map(|x| x.to_le_bytes()).collect(),
+                ),
+            ],
+        );
+        let shards = ShardedSafeTensors::open(dir.path()).unwrap();
+        let (router, bias) = dspark_gate_group(&shards, 0, 32, 2).unwrap();
+        assert_eq!(router.shape(), &[32, 2]);
+        assert_eq!(
+            bias.as_f32().unwrap(),
+            &[1.0, 2.0],
+            "text bias, not bias_vl"
+        );
+    }
+
+    /// `confidence_head.proj` is an `nn.Linear(input_dim, 1)` weight in the
+    /// checkpoint, stored `[1, K]`, while the draft consumes a plain 1D
+    /// dot-product vector. A genuinely 1D tensor also passes through; any
+    /// other rank is a loud error, never a silent reshape.
+    #[test]
+    fn dspark_flatten_projection_accepts_row_vector_and_1d() {
+        assert_eq!(
+            dspark_flatten_projection("p", vec![1.0, 2.0, 3.0], &[3]).unwrap(),
+            vec![1.0, 2.0, 3.0]
+        );
+        assert_eq!(
+            dspark_flatten_projection("p", vec![1.0, 2.0, 3.0], &[1, 3]).unwrap(),
+            vec![1.0, 2.0, 3.0]
+        );
+        assert!(dspark_flatten_projection("p", vec![0.0; 6], &[2, 3]).is_err());
+        assert!(dspark_flatten_projection("p", vec![0.0; 6], &[2, 1, 3]).is_err());
+    }
+
+    /// The routed-expert group reads I8 packed FP4 weights (w1=gate,
+    /// w3=up, w2=down; 6 tensors per expert with the scale companions) and
+    /// fuses them so that splitting expert 0 back out reproduces the
+    /// decoded logical weights byte-for-byte. The round-trip through the
+    /// production `v41_split_one_expert` pins both the w2/w3 mapping and
+    /// the fused `[hidden, inter, n]` / `[inter, hidden, n]` layouts, which
+    /// `inter != hidden` makes discriminating; row-varying scales make a
+    /// permuted layout fail rather than coincidentally matching.
+    #[test]
+    fn dspark_expert_group_fuses_w1_w3_w2_with_round_trip() {
+        use crate::safetensors::{SafeTensorsDtype, ShardedSafeTensors};
+        let (hidden, inter) = (32usize, 64usize);
+        let dir = tempfile::TempDir::new().unwrap();
+        // gate/up packed [inter, hidden/2] = [64, 16]; down [hidden, inter/2] = [32, 32].
+        let gate_scale: Vec<u8> = (0..inter).map(|o| 0x7F + (o % 3) as u8).collect();
+        let down_scale: Vec<u8> = (0..hidden)
+            .flat_map(|r| [0x7F + (r % 2) as u8, 0x7F])
+            .collect();
+        write_dspark_st(
+            dir.path(),
+            &[
+                (
+                    "mtp.0.ffn.experts.0.w1.weight",
+                    vec![inter, hidden / 2],
+                    SafeTensorsDtype::I8,
+                    vec![0x11u8; inter * hidden / 2],
+                ),
+                (
+                    "mtp.0.ffn.experts.0.w1.scale",
+                    vec![inter, 1],
+                    SafeTensorsDtype::F8E8M0,
+                    gate_scale.clone(),
+                ),
+                (
+                    "mtp.0.ffn.experts.0.w3.weight",
+                    vec![inter, hidden / 2],
+                    SafeTensorsDtype::I8,
+                    vec![0x33u8; inter * hidden / 2],
+                ),
+                (
+                    "mtp.0.ffn.experts.0.w3.scale",
+                    vec![inter, 1],
+                    SafeTensorsDtype::F8E8M0,
+                    gate_scale.clone(),
+                ),
+                (
+                    "mtp.0.ffn.experts.0.w2.weight",
+                    vec![hidden, inter / 2],
+                    SafeTensorsDtype::I8,
+                    vec![0x55u8; hidden * inter / 2],
+                ),
+                (
+                    "mtp.0.ffn.experts.0.w2.scale",
+                    vec![hidden, inter / 32],
+                    SafeTensorsDtype::F8E8M0,
+                    down_scale,
+                ),
+            ],
+        );
+        let shards = ShardedSafeTensors::open(dir.path()).unwrap();
+        let (gate, up, down, got_inter) = dspark_expert_group(&shards, 0, hidden, 1).unwrap();
+        assert_eq!(got_inter, inter);
+        assert_eq!(gate.shape(), &[hidden, inter, 1]);
+        assert_eq!(up.shape(), &[hidden, inter, 1]);
+        assert_eq!(down.shape(), &[inter, hidden, 1]);
+
+        let (w1, _) = dspark_decode_named(&shards, "mtp.0.ffn.experts.0.w1.weight").unwrap();
+        let (w3, _) = dspark_decode_named(&shards, "mtp.0.ffn.experts.0.w3.weight").unwrap();
+        let (w2, _) = dspark_decode_named(&shards, "mtp.0.ffn.experts.0.w2.weight").unwrap();
+        let expert = v41_split_one_expert(&gate, &up, &down, 0, 1, hidden, inter, "test").unwrap();
+        assert_eq!(expert.gate_proj.as_f32().unwrap(), w1.as_slice());
+        assert_eq!(expert.up_proj.as_f32().unwrap(), w3.as_slice());
+        assert_eq!(expert.down_proj.as_f32().unwrap(), w2.as_slice());
     }
 }
