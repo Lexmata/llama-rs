@@ -8,7 +8,7 @@ use crate::tensor::Tensor;
 use super::proto::shard_service_client::ShardServiceClient;
 use super::proto::{ForwardRequest, ResetRequest};
 use super::tensor_transfer::{
-    selections_from_proto, selections_to_proto, tensor_from_proto, tensor_to_proto,
+    WireDtype, hidden_from_proto, selections_from_proto, selections_to_proto, tensor_to_proto_as,
 };
 use super::{DistributedError, DistributedResult};
 
@@ -36,6 +36,12 @@ pub struct PipelineExecutor {
     /// Ceiling on the scaled budget, so a wedged shard is still detected on
     /// a long prompt instead of waited on for hours.
     forward_ceiling: std::time::Duration,
+    /// Precision hidden-state activations take on the wire. `F32` (default)
+    /// is byte-identical to the historical behaviour; `Bf16`/`F16` halve the
+    /// per-hop payload. Applied symmetrically: outgoing hidden states are
+    /// encoded at this precision, and shard responses are decoded from it.
+    /// The shard was told the same precision at `Configure`.
+    wire_dtype: WireDtype,
 }
 
 /// The client-side bound for a forward request of `rows` rows: `row_timeout`
@@ -52,10 +58,15 @@ pub fn forward_timeout(
 
 impl PipelineExecutor {
     /// Create a new pipeline executor from a list of connected shards.
-    pub fn new(
+    ///
+    /// `wire_dtype` is the precision hidden states cross the wire at; it must
+    /// match what the shards were told at `Configure`. Use
+    /// [`PipelineExecutor::new`] for the F32 default.
+    pub fn with_wire_dtype(
         shards: Vec<ShardConnection>,
         row_timeout: std::time::Duration,
         forward_ceiling: std::time::Duration,
+        wire_dtype: WireDtype,
     ) -> DistributedResult<Self> {
         if shards.is_empty() {
             return Err(DistributedError::NoShards);
@@ -64,7 +75,18 @@ impl PipelineExecutor {
             shards,
             row_timeout,
             forward_ceiling,
+            wire_dtype,
         })
+    }
+
+    /// Create a new pipeline executor from a list of connected shards, with
+    /// the byte-identical F32 wire precision.
+    pub fn new(
+        shards: Vec<ShardConnection>,
+        row_timeout: std::time::Duration,
+        forward_ceiling: std::time::Duration,
+    ) -> DistributedResult<Self> {
+        Self::with_wire_dtype(shards, row_timeout, forward_ceiling, WireDtype::F32)
     }
 
     /// Number of shards in the pipeline.
@@ -104,7 +126,7 @@ impl PipelineExecutor {
             // tonic channels are cheap to clone and multiplex one connection.
             let mut client = shard.client.clone();
             let request = ForwardRequest {
-                hidden_state: Some(tensor_to_proto(&current_hidden)),
+                hidden_state: Some(tensor_to_proto_as(&current_hidden, self.wire_dtype)?),
                 position: position as u32,
                 seq_len: (position + rows) as u32,
                 sequence_id,
@@ -162,7 +184,7 @@ impl PipelineExecutor {
                 ))
             })?;
 
-            current_hidden = tensor_from_proto(&output_proto)?;
+            current_hidden = hidden_from_proto(&output_proto)?;
             if response.row_selections.len() != rows {
                 return Err(DistributedError::Shard(format!(
                     "shard '{}' returned {} row selections for {rows} row(s)",

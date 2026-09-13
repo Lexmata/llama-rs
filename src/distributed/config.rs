@@ -58,6 +58,14 @@ pub struct ClusterConfig {
     #[serde(default = "default_max_sequences")]
     pub max_sequences: usize,
 
+    /// Precision hidden-state activations take on the wire between pipeline
+    /// stages: `"f32"` (default, byte-identical to the historical wire),
+    /// `"bf16"`, or `"f16"`. Reduced precision halves per-hop bytes at a
+    /// bounded, measured accuracy cost. Parsed via [`ClusterConfig::wire_dtype`];
+    /// an unrecognized value is a loud error at setup, not a silent F32.
+    #[serde(default = "default_wire_dtype")]
+    pub wire_dtype: String,
+
     /// Parallelism mode: pipeline (default), tensor_parallel, or hybrid
     #[serde(default)]
     pub parallelism: ParallelismMode,
@@ -165,6 +173,10 @@ fn default_local_experts() -> (u32, u32) {
     (0, 128)
 }
 
+fn default_wire_dtype() -> String {
+    "f32".to_string()
+}
+
 /// Specification for a single shard node in the cluster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShardSpec {
@@ -246,6 +258,7 @@ impl Default for ClusterConfig {
             streaming_config: None,
             expert_workers: Vec::new(),
             local_experts: default_local_experts(),
+            wire_dtype: default_wire_dtype(),
         }
     }
 }
@@ -264,6 +277,26 @@ impl ClusterConfig {
     /// Connection timeout as a Duration.
     pub fn connect_timeout(&self) -> Duration {
         Duration::from_secs(self.connect_timeout_secs)
+    }
+
+    /// Parse the configured wire precision for hidden-state activations.
+    ///
+    /// Accepts `"f32"` (default), `"bf16"`, or `"f16"`, case-insensitively.
+    /// An unrecognized value is a loud configuration error rather than a
+    /// silent fall back to F32 — the whole point of the setting is to change
+    /// numerics deliberately.
+    pub fn wire_dtype(
+        &self,
+    ) -> Result<super::tensor_transfer::WireDtype, DistributedError> {
+        use super::tensor_transfer::WireDtype;
+        match self.wire_dtype.trim().to_ascii_lowercase().as_str() {
+            "" | "f32" => Ok(WireDtype::F32),
+            "bf16" | "bfloat16" => Ok(WireDtype::Bf16),
+            "f16" | "fp16" | "float16" | "half" => Ok(WireDtype::F16),
+            other => Err(DistributedError::Config(format!(
+                "unknown wire_dtype {other:?}; expected \"f32\", \"bf16\", or \"f16\""
+            ))),
+        }
     }
 
     /// Request timeout as a Duration.
@@ -586,6 +619,39 @@ impl ClusterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_dtype_parses_the_three_precisions_and_defaults_to_f32() {
+        use super::super::tensor_transfer::WireDtype;
+        let base = ClusterConfig::default();
+        // Default field value is "f32".
+        assert_eq!(base.wire_dtype().unwrap(), WireDtype::F32);
+
+        let mk = |s: &str| ClusterConfig {
+            wire_dtype: s.to_string(),
+            ..ClusterConfig::default()
+        };
+        assert_eq!(mk("f32").wire_dtype().unwrap(), WireDtype::F32);
+        assert_eq!(mk("F32").wire_dtype().unwrap(), WireDtype::F32);
+        assert_eq!(mk("").wire_dtype().unwrap(), WireDtype::F32);
+        assert_eq!(mk("bf16").wire_dtype().unwrap(), WireDtype::Bf16);
+        assert_eq!(mk("BF16").wire_dtype().unwrap(), WireDtype::Bf16);
+        assert_eq!(mk("f16").wire_dtype().unwrap(), WireDtype::F16);
+        assert_eq!(mk("half").wire_dtype().unwrap(), WireDtype::F16);
+    }
+
+    #[test]
+    fn unknown_wire_dtype_is_a_loud_error_not_a_silent_f32() {
+        let cfg = ClusterConfig {
+            wire_dtype: "int4".to_string(),
+            ..ClusterConfig::default()
+        };
+        let err = cfg.wire_dtype().unwrap_err();
+        assert!(
+            err.to_string().contains("int4"),
+            "error must name the offending value, got: {err}"
+        );
+    }
 
     fn test_shard(name: &str, addr: &str) -> ShardSpec {
         ShardSpec {

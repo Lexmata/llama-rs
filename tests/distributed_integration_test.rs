@@ -236,6 +236,7 @@ async fn test_shard_configure() {
             layer_start: 0,
             layer_end: 2,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .unwrap()
@@ -271,6 +272,7 @@ async fn test_shard_load_and_forward() {
             layer_start: 0,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .unwrap();
@@ -345,6 +347,7 @@ async fn test_two_shard_pipeline() {
         layer_start: 0,
         layer_end: 1,
         use_gpu: false,
+        wire_dtype: 0,
     };
 
     client1.configure(base_config).await.unwrap();
@@ -453,6 +456,7 @@ async fn test_kv_cache_reset() {
             layer_start: 0,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .unwrap();
@@ -618,6 +622,7 @@ async fn a_layer_missing_its_ffn_is_rejected_not_silently_accepted() {
             layer_start: 0,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .expect("configure must succeed");
@@ -664,6 +669,7 @@ async fn an_unrecognised_tensor_name_is_rejected_not_ignored() {
             layer_start: 0,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .expect("configure must succeed");
@@ -727,6 +733,7 @@ async fn reloading_layers_replaces_them_rather_than_duplicating() {
             layer_start: 0,
             layer_end: 2,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .expect("configure must succeed");
@@ -783,6 +790,7 @@ async fn a_layer_outside_the_assigned_range_is_refused() {
             layer_start: 0,
             layer_end: 2,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .expect("configure must succeed");
@@ -834,6 +842,7 @@ async fn configure_from_gguf(
             layer_start: range.start as u32,
             layer_end: range.end as u32,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .expect("configure must succeed");
@@ -1629,6 +1638,7 @@ async fn an_inverted_configure_range_is_refused() {
             layer_start: 3,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .expect_err("3..1 must be refused");
@@ -1671,6 +1681,7 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
             layer_start: 0,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .unwrap();
@@ -2239,6 +2250,7 @@ async fn configured_dense_shard(name: &str) -> ShardServiceClient<tonic::transpo
             layer_start: 0,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .unwrap();
@@ -2351,6 +2363,7 @@ async fn a_coordinator_on_another_protocol_version_is_refused() {
             layer_start: 0,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .expect_err("protocol 0 must be refused");
@@ -2387,6 +2400,7 @@ async fn resetting_one_sequence_leaves_the_others_intact() {
             layer_start: 0,
             layer_end: 1,
             use_gpu: false,
+            wire_dtype: 0,
         })
         .await
         .unwrap();

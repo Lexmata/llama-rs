@@ -76,10 +76,11 @@ impl Coordinator {
         }
 
         // Build the pipeline
-        let pipeline = PipelineExecutor::new(
+        let pipeline = PipelineExecutor::with_wire_dtype(
             shard_connections,
             self.config.request_timeout(),
             self.config.max_forward_timeout(),
+            self.config.wire_dtype()?,
         )?;
 
         // Coordinator-local components from the loader itself, so a LayerNorm
@@ -256,10 +257,11 @@ impl Coordinator {
                 });
         let shard_connections = futures::future::try_join_all(futures).await?;
 
-        let pipeline = PipelineExecutor::new(
+        let pipeline = PipelineExecutor::with_wire_dtype(
             shard_connections,
             self.config.request_timeout(),
             self.config.max_forward_timeout(),
+            self.config.wire_dtype()?,
         )?;
         let head = loader.build_head_and_tail()?;
 
@@ -443,6 +445,7 @@ impl Coordinator {
             use_gpu: self.config.use_gpu,
             max_sequences: self.config.max_sequences as u32,
             protocol_version: super::PROTOCOL_VERSION,
+            wire_dtype: self.config.wire_dtype()?.to_u32(),
         });
         configure.set_timeout(self.config.request_timeout());
         let configured = client

@@ -28,7 +28,8 @@ use super::proto::{
     HealthResponse, LayerData, LoadLocalRequest, LoadResponse, ResetRequest, ResetResponse,
 };
 use super::tensor_transfer::{
-    selections_from_proto, selections_to_proto, tensor_from_proto, tensor_to_proto,
+    hidden_from_proto, selections_from_proto, selections_to_proto, tensor_from_proto,
+    tensor_to_proto, tensor_to_proto_as,
 };
 
 /// Refuse an architecture whose configuration the shard's loader can read
@@ -416,6 +417,10 @@ struct ShardState {
     model_config: Option<ModelConfig>,
     /// Whether configuration has been received
     configured: bool,
+    /// Precision hidden states take on the wire, negotiated at `Configure`.
+    /// Incoming hidden states are decoded to F32 for compute; the response is
+    /// re-encoded to this same precision. Default F32 = byte-identical wire.
+    wire_dtype: super::tensor_transfer::WireDtype,
 }
 
 /// A gRPC shard server that participates in distributed pipeline-parallel inference.
@@ -507,6 +512,7 @@ impl ShardServer {
                 layer_range: 0..0,
                 model_config: None,
                 configured: false,
+                wire_dtype: super::tensor_transfer::WireDtype::F32,
             })),
             name: name.into(),
             use_gpu,
@@ -918,7 +924,14 @@ impl ShardService for ShardServer {
                 super::PROTOCOL_VERSION
             )));
         }
+        // Decode the negotiated wire precision before touching state: an
+        // unrecognized value is a loud configuration error, not a silent
+        // fall back to F32. The `protocol_version` guard above guarantees a
+        // peer that does not set this field at all is already refused.
+        let wire_dtype = super::tensor_transfer::WireDtype::from_u32(req.wire_dtype)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let mut state = self.state.lock().await;
+        state.wire_dtype = wire_dtype;
 
         let rope_config = RopeConfig {
             freq_base: req.rope_freq_base,
@@ -1440,7 +1453,9 @@ impl ShardService for ShardServer {
             .hidden_state
             .take()
             .ok_or_else(|| Status::invalid_argument("missing hidden_state"))?;
-        let hidden = tensor_from_proto(&hidden_proto)
+        // Decode to F32 on entry: hidden states may arrive at reduced wire
+        // precision (F16/BF16), but the whole layer stack computes in F32.
+        let hidden = hidden_from_proto(&hidden_proto)
             .map_err(|e| Status::invalid_argument(format!("hidden_state: {e}")))?;
 
         // Take the lock here, then compute on a blocking thread with the
@@ -1450,15 +1465,22 @@ impl ShardService for ShardServer {
         // when the handler yields -- could never fire, and every other
         // connection's RPCs would wait on that worker.
         let state = Arc::clone(&self.state).lock_owned().await;
+        // The precision to re-encode the response at, negotiated at Configure.
+        // Read under the guard so a concurrent re-Configure cannot race it.
+        let wire_dtype = state.wire_dtype;
         let name = self.name.clone();
         let (hidden, carried) =
             tokio::task::spawn_blocking(move || forward_on(state, &name, hidden, &req))
                 .await
                 .map_err(|e| Status::internal(format!("forward task failed: {e}")))??;
 
+        // Re-encode the response at the negotiated wire precision (symmetric
+        // with the incoming direction). F32 is the byte-identical default.
+        let hidden_state = tensor_to_proto_as(&hidden, wire_dtype)
+            .map_err(|e| Status::internal(format!("encode response hidden: {e}")))?;
         Ok(Response::new(ForwardResponse {
             row_selections: selections_to_proto(&carried),
-            hidden_state: Some(tensor_to_proto(&hidden)),
+            hidden_state: Some(hidden_state),
             success: true,
             error: String::new(),
             forward_latency_us: start.elapsed().as_micros() as u64,

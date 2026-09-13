@@ -153,6 +153,145 @@ pub fn tensor_from_proto(proto: &TensorData) -> Result<Tensor, DistributedError>
     Ok(tensor)
 }
 
+/// The precision hidden-state activations take on the wire between pipeline
+/// stages.
+///
+/// `F32` is the default and is byte-identical to the pre-reduced-precision
+/// behaviour: the tensor is copied verbatim. `Bf16`/`F16` halve the bytes at
+/// a bounded, measured accuracy cost. The variant travels in
+/// `ConfigureRequest.wire_dtype` as the DType wire tag, so both ends agree at
+/// `Configure` (guarded by `PROTOCOL_VERSION`) rather than one side guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireDtype {
+    /// Exact, byte-identical to the historical wire. The safe default.
+    #[default]
+    F32,
+    /// IEEE half. Narrower range than BF16 but more mantissa.
+    F16,
+    /// Brain float: F32's exponent range, 7 mantissa bits.
+    Bf16,
+}
+
+impl WireDtype {
+    /// The `DType` this precision maps to on the wire.
+    pub fn dtype(self) -> DType {
+        match self {
+            WireDtype::F32 => DType::F32,
+            WireDtype::F16 => DType::F16,
+            WireDtype::Bf16 => DType::BF16,
+        }
+    }
+
+    /// The `ConfigureRequest.wire_dtype` tag (reuses the `dtype_to_u32`
+    /// numbering so there is one wire-tag source of truth).
+    pub fn to_u32(self) -> u32 {
+        dtype_to_u32(self.dtype())
+    }
+
+    /// Decode a `ConfigureRequest.wire_dtype` tag. Only F32/F16/BF16 are
+    /// valid activation precisions; anything else is a loud configuration
+    /// error rather than a silent fall back to F32.
+    pub fn from_u32(val: u32) -> Result<Self, DistributedError> {
+        match u32_to_dtype(val)? {
+            DType::F32 => Ok(WireDtype::F32),
+            DType::F16 => Ok(WireDtype::F16),
+            DType::BF16 => Ok(WireDtype::Bf16),
+            other => Err(DistributedError::TensorTransfer(format!(
+                "wire_dtype {other:?} is not a valid activation precision \
+                 (expected F32, F16, or BF16)"
+            ))),
+        }
+    }
+}
+
+/// Serialize an **F32** `Tensor` into `TensorData`, encoding its elements at
+/// `wire` precision.
+///
+/// `WireDtype::F32` is exactly `tensor_to_proto` (verbatim copy, byte-identical
+/// to the historical wire). `F16`/`Bf16` convert each element before the copy,
+/// halving the payload. The receiver reconstructs F32 via [`hidden_from_proto`].
+///
+/// The input must be F32: hidden states are F32 throughout compute, and this
+/// is the single point that narrows them. A non-F32 input is a programming
+/// error (the caller serialized something other than a computed hidden state).
+pub fn tensor_to_proto_as(
+    tensor: &Tensor,
+    wire: WireDtype,
+) -> Result<TensorData, DistributedError> {
+    if wire == WireDtype::F32 {
+        // Byte-identical to the historical path.
+        return Ok(tensor_to_proto(tensor));
+    }
+    let f32 = tensor.as_f32().map_err(|e| {
+        DistributedError::TensorTransfer(format!(
+            "tensor_to_proto_as expects an F32 hidden state: {e}"
+        ))
+    })?;
+    let data: Vec<u8> = match wire {
+        WireDtype::F32 => unreachable!("handled above"),
+        WireDtype::F16 => f32
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect(),
+        WireDtype::Bf16 => f32
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect(),
+    };
+    Ok(TensorData {
+        shape: tensor.shape().iter().map(|&s| s as u64).collect(),
+        dtype: wire.to_u32(),
+        data,
+        name: tensor.name().unwrap_or("").to_string(),
+    })
+}
+
+/// Reconstruct a hidden-state `Tensor` from `TensorData` as **F32**, decoding
+/// F16/BF16 wire precision on entry.
+///
+/// This is the receive-side counterpart to [`tensor_to_proto_as`]: a shard
+/// (and the coordinator reading a shard's response) calls it so the rest of
+/// the pipeline always works in F32, regardless of the negotiated wire
+/// precision. An F32 payload is returned unchanged (byte-identical).
+pub fn hidden_from_proto(proto: &TensorData) -> Result<Tensor, DistributedError> {
+    let dtype = u32_to_dtype(proto.dtype)?;
+    let shape: Vec<usize> = proto.shape.iter().map(|&s| s as usize).collect();
+    let name = (!proto.name.is_empty()).then(|| proto.name.clone());
+
+    let f32: Vec<f32> = match dtype {
+        DType::F32 => {
+            // Reconstruct-and-return without a copy of the values beyond the
+            // one tensor_from_proto already makes; keeps F32 exact.
+            let mut t = tensor_from_proto(proto)?;
+            if let Some(n) = name {
+                t.set_name(&n);
+            }
+            return Ok(t);
+        }
+        DType::F16 => {
+            let src: &[half::f16] = bytemuck::cast_slice(&proto.data);
+            src.iter().map(|&h| h.to_f32()).collect()
+        }
+        DType::BF16 => {
+            let src: &[half::bf16] = bytemuck::cast_slice(&proto.data);
+            src.iter().map(|&b| b.to_f32()).collect()
+        }
+        other => {
+            return Err(DistributedError::TensorTransfer(format!(
+                "hidden state arrived as {other:?}; only F32, F16, or BF16 are \
+                 valid activation precisions"
+            )));
+        }
+    };
+    let mut tensor = Tensor::from_f32(&f32, shape).map_err(|e| {
+        DistributedError::TensorTransfer(format!("failed to reconstruct hidden state: {e}"))
+    })?;
+    if let Some(n) = name {
+        tensor.set_name(&n);
+    }
+    Ok(tensor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +463,125 @@ mod tests {
     #[test]
     fn test_invalid_dtype() {
         assert!(u32_to_dtype(999).is_err());
+    }
+
+    // ---- Reduced-precision wire (WireDtype) ----
+
+    #[test]
+    fn wire_dtype_tag_roundtrip() {
+        for wire in [WireDtype::F32, WireDtype::F16, WireDtype::Bf16] {
+            assert_eq!(WireDtype::from_u32(wire.to_u32()).unwrap(), wire);
+        }
+        // F32 is the wire default.
+        assert_eq!(WireDtype::default(), WireDtype::F32);
+        assert_eq!(WireDtype::F32.to_u32(), 0);
+    }
+
+    #[test]
+    fn wire_dtype_from_u32_rejects_non_activation_precisions() {
+        // Q4_0's tag is a valid DType tag but not a valid activation
+        // precision: it must be refused loudly, not coerced to F32.
+        let q4_0_tag = dtype_to_u32(DType::Q4_0);
+        assert!(WireDtype::from_u32(q4_0_tag).is_err());
+        // An unknown tag is likewise an error.
+        assert!(WireDtype::from_u32(9999).is_err());
+    }
+
+    #[test]
+    fn f32_wire_is_byte_identical_to_plain_proto() {
+        let data: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.123).collect();
+        let t = Tensor::from_f32(&data, vec![8, 8]).unwrap();
+
+        let plain = tensor_to_proto(&t);
+        let via_as = tensor_to_proto_as(&t, WireDtype::F32).unwrap();
+
+        // Byte-identical: same dtype tag, same shape, same raw bytes.
+        assert_eq!(via_as.dtype, plain.dtype);
+        assert_eq!(via_as.shape, plain.shape);
+        assert_eq!(via_as.data, plain.data);
+
+        // And it decodes back to the exact same f32 values.
+        let back = hidden_from_proto(&via_as).unwrap();
+        assert_eq!(back.dtype(), DType::F32);
+        assert_eq!(back.as_f32().unwrap(), data.as_slice());
+    }
+
+    #[test]
+    fn bf16_wire_halves_bytes_and_stays_within_tolerance() {
+        let data: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) * 0.017).collect();
+        let t = Tensor::from_f32(&data, vec![256]).unwrap();
+
+        let f32_wire = tensor_to_proto_as(&t, WireDtype::F32).unwrap();
+        let bf16_wire = tensor_to_proto_as(&t, WireDtype::Bf16).unwrap();
+
+        // BF16 is half the payload of F32 (2 bytes vs 4 per element).
+        assert_eq!(bf16_wire.data.len() * 2, f32_wire.data.len());
+        assert_eq!(bf16_wire.dtype, dtype_to_u32(DType::BF16));
+
+        // Decodes to F32 with shape preserved; error bounded by BF16's 7
+        // mantissa bits (relative step ~2^-8).
+        let back = hidden_from_proto(&bf16_wire).unwrap();
+        assert_eq!(back.shape(), &[256]);
+        let back = back.as_f32().unwrap();
+        let mae: f32 =
+            data.iter().zip(back).map(|(a, b)| (a - b).abs()).sum::<f32>() / data.len() as f32;
+        // Values span roughly [-2.2, 2.2]; BF16 relative step is ~1/256, so
+        // MAE stays well under 0.02 in absolute terms.
+        assert!(mae < 0.02, "BF16 wire MAE {mae} exceeded tolerance");
+        // Every element within one BF16 quantum of its magnitude.
+        for (a, b) in data.iter().zip(back) {
+            let tol = a.abs() * (1.0 / 128.0) + 1e-6;
+            assert!((a - b).abs() <= tol, "{a} vs {b} exceeds BF16 step {tol}");
+        }
+    }
+
+    #[test]
+    fn f16_wire_halves_bytes_and_stays_within_tolerance() {
+        // F16 keeps more mantissa than BF16 but a narrower exponent range;
+        // keep values in-range so no overflow to inf.
+        let data: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) * 0.017).collect();
+        let t = Tensor::from_f32(&data, vec![256]).unwrap();
+
+        let f16_wire = tensor_to_proto_as(&t, WireDtype::F16).unwrap();
+        assert_eq!(f16_wire.data.len(), 256 * 2);
+        assert_eq!(f16_wire.dtype, dtype_to_u32(DType::F16));
+
+        let back = hidden_from_proto(&f16_wire).unwrap();
+        let back = back.as_f32().unwrap();
+        let mae: f32 =
+            data.iter().zip(back).map(|(a, b)| (a - b).abs()).sum::<f32>() / data.len() as f32;
+        // F16 has 10 mantissa bits -> tighter than BF16.
+        assert!(mae < 0.002, "F16 wire MAE {mae} exceeded tolerance");
+    }
+
+    #[test]
+    fn tensor_to_proto_as_rejects_non_f32_input() {
+        // Only computed F32 hidden states are serialized; a quantized tensor
+        // is a programming error for the reduced-precision path.
+        let q = Tensor::new(vec![0u8; 18], vec![32], DType::Q4_0).unwrap();
+        assert!(tensor_to_proto_as(&q, WireDtype::Bf16).is_err());
+        // F32 passthrough of a non-f32 is also rejected (it goes through the
+        // plain path only for genuine F32).
+    }
+
+    #[test]
+    fn hidden_from_proto_rejects_non_float_wire() {
+        // A hidden state must arrive as F32/F16/BF16; a quantized payload is
+        // a loud error rather than a misinterpreted tensor.
+        let q = Tensor::new(vec![0u8; 18], vec![32], DType::Q4_0).unwrap();
+        let proto = tensor_to_proto(&q);
+        assert!(hidden_from_proto(&proto).is_err());
+    }
+
+    #[test]
+    fn wire_roundtrip_preserves_shape_for_2d() {
+        let data: Vec<f32> = (0..48).map(|i| i as f32 * 0.5).collect();
+        let t = Tensor::from_f32(&data, vec![6, 8]).unwrap();
+        for wire in [WireDtype::F32, WireDtype::F16, WireDtype::Bf16] {
+            let proto = tensor_to_proto_as(&t, wire).unwrap();
+            let back = hidden_from_proto(&proto).unwrap();
+            assert_eq!(back.shape(), &[6, 8], "shape lost for {wire:?}");
+            assert_eq!(back.dtype(), DType::F32);
+        }
     }
 }

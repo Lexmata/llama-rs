@@ -72,7 +72,11 @@ pub use tensor_parallel_distributed::{
 /// 1: one KV cache per shard, single-row DSA selection fields.
 /// 2: per-sequence KV caches (`sequence_id`), per-row `row_selections`
 ///    only, the shard resets a sequence itself at position 0.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3: `ConfigureRequest.wire_dtype` — hidden-state activations may cross the
+///    wire as F16/BF16 (F32 default is byte-identical to 2). A version-2 peer
+///    ignores the field and would send/expect F32 while the other side used
+///    reduced precision, so the bump forces a loud refusal instead.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Wire protocol version for `ExpertService` (V41 expert-parallel, Plan 3).
 ///

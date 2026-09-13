@@ -32,7 +32,7 @@ use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
 use llama_rs::distributed::proto::{
     ConfigureRequest, ForwardRequest, HealthRequest, LayerData, NamedTensor,
 };
-use llama_rs::distributed::tensor_transfer::tensor_to_proto;
+use llama_rs::distributed::tensor_transfer::{WireDtype, tensor_to_proto};
 use llama_rs::distributed::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ShardServer};
 use llama_rs::tensor::Tensor;
 use prost::Message as _;
@@ -155,8 +155,9 @@ fn layer_ranges(num_layers: usize, num_shards: usize) -> Vec<(usize, usize)> {
 }
 
 /// Serialized size of the `ForwardRequest` for a hidden state of `rows` rows
-/// at the given position — the bytes that cross the wire to ONE shard.
-fn forward_request_bytes(rows: usize, position: usize) -> usize {
+/// at the given position, encoded at `wire` precision — the bytes that cross
+/// the wire to ONE shard.
+fn forward_request_bytes(rows: usize, position: usize, wire: WireDtype) -> usize {
     let hidden = if rows == 1 {
         Tensor::from_f32(&vec![0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap()
     } else {
@@ -164,7 +165,9 @@ fn forward_request_bytes(rows: usize, position: usize) -> usize {
     };
     let req = ForwardRequest {
         sequence_id: 1,
-        hidden_state: Some(tensor_to_proto(&hidden)),
+        hidden_state: Some(
+            llama_rs::distributed::tensor_transfer::tensor_to_proto_as(&hidden, wire).unwrap(),
+        ),
         position: position as u32,
         seq_len: (position + rows) as u32,
         ..Default::default()
@@ -187,6 +190,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let num_layers: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(8);
     let prompt_tokens: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(16);
     let gen_tokens: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(32);
+    let wire_arg = args.next().unwrap_or_else(|| "f32".to_string());
+    let (wire_dtype, wire_name): (WireDtype, &str) =
+        match wire_arg.trim().to_ascii_lowercase().as_str() {
+            "" | "f32" => (WireDtype::F32, "f32"),
+            "bf16" => (WireDtype::Bf16, "bf16"),
+            "f16" => (WireDtype::F16, "f16"),
+            other => return Err(format!("unknown wire_dtype {other:?} (f32|bf16|f16)").into()),
+        };
 
     if num_shards == 0 || num_layers < num_shards || prompt_tokens == 0 || gen_tokens == 0 {
         return Err("need shards>=1, layers>=shards, prompt>=1, gen>=1".into());
@@ -195,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ranges = layer_ranges(num_layers, num_shards);
     eprintln!(
         "baseline: {num_shards} shards, {num_layers} layers {ranges:?}, \
-         prompt={prompt_tokens}, gen={gen_tokens}"
+         prompt={prompt_tokens}, gen={gen_tokens}, wire={wire_name}"
     );
 
     // Stand up shards, configure, and load their synthetic layer ranges.
@@ -226,6 +237,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 layer_start: start as u32,
                 layer_end: end as u32,
                 use_gpu: false,
+                wire_dtype: wire_dtype.to_u32(),
             })
             .await?;
 
@@ -242,10 +254,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
     }
 
-    let pipeline = PipelineExecutor::new(
+    let pipeline = PipelineExecutor::with_wire_dtype(
         connections,
         Duration::from_secs(120),
         Duration::from_secs(7200),
+        wire_dtype,
     )?;
     let sequence_id = 1u64;
 
@@ -290,10 +303,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let decode_wire_bytes_per_token: usize = ranges
         .iter()
         .enumerate()
-        .map(|(i, _)| forward_request_bytes(1, prompt_tokens + i))
+        .map(|(i, _)| forward_request_bytes(1, prompt_tokens + i, wire_dtype))
         .sum();
     let prefill_wire_bytes: usize = (0..num_shards)
-        .map(|_| forward_request_bytes(prompt_tokens, 0))
+        .map(|_| forward_request_bytes(prompt_tokens, 0, wire_dtype))
         .sum();
     let kv_bytes_per_sequence = kv_bytes_per_sequence(num_layers);
 
@@ -319,7 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     "num_kv_heads": {NUM_KV_HEADS},
     "head_dim": {HEAD_DIM},
     "max_seq_len": {MAX_SEQ_LEN},
-    "wire_dtype": "f32",
+    "wire_dtype": "{wire_name}",
     "kv_cache": "fixed_f32"
   }},
   "metrics": {{

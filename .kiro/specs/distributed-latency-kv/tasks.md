@@ -56,17 +56,19 @@ work defaults OFF (F32 / fixed cache / no batching) to preserve the correctness 
 
 ## Step 2 — Reduced-precision activations on the wire (Tier 1.1)
 
-- [ ] 2.1 Add a `WireDtype` (F32 default, BF16, F16) to the cluster/forward config and `ConfigureRequest`
+- [x] 2.1 Add a `WireDtype` (F32 default, BF16, F16) to the cluster/forward config and `ConfigureRequest`
   - Bump `PROTOCOL_VERSION`; both ends must agree at `Configure` or refuse (reuse existing version guard)
   - _Requirements: 1.1.3, 1.1.4_
 
-- [ ] 2.2 Implement `tensor_to_proto_as(tensor, wire_dtype)` converting before copy; keep F32 exact
+- [x] 2.2 Implement `tensor_to_proto_as(tensor, wire_dtype)` converting before copy; keep F32 exact
   - _Requirements: 1.1.1, 1.1.6_
 
-- [ ] 2.3 Replace F32 asserts in `split_rows`/`join_rows` (`shard.rs`) with dtype-aware accept + convert-on-entry
+- [x] 2.3 Replace F32 asserts in `split_rows`/`join_rows` (`shard.rs`) with dtype-aware accept + convert-on-entry
+  - Implemented via convert-on-entry in the shard `forward` handler (`hidden_from_proto` decodes to F32 before `split_rows`), and re-encode-on-exit (`tensor_to_proto_as`) on the response; `split_rows`/`join_rows` stay F32-only, always fed F32.
   - _Requirements: 1.1.2_
 
-- [ ] 2.4 Measure BF16 vs F32 logit MAE against the oracle; document tolerance; confirm F32 byte-identical
+- [x] 2.4 Measure BF16 vs F32 logit MAE against the oracle; document tolerance; confirm F32 byte-identical
+  - Wire bytes/token halve (2080→1060 F32→BF16, ~49%); F32 byte-identical (unit test); BF16 per-element |err|≤|x|/128, MAE<0.02; F16 MAE<0.002. See `step2-wire-precision.json`.
   - _Requirements: 1.1.5, 1.1.6_
 
 ---

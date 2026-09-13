@@ -242,6 +242,14 @@ message ConfigureRequest {
     // then attend over nothing, or continue a sequence it never reset, must
     // refuse instead. Both sides compare this and fail loudly on a mismatch.
     uint32 protocol_version = 16;
+    // Precision of hidden-state activations on the wire, as the DType wire tag
+    // (`tensor_transfer::dtype_to_u32`): 0 = F32 (default, byte-identical to
+    // the pre-reduced-precision behaviour), 1 = F16, 2 = BF16. The shard
+    // decodes incoming hidden states to F32 for compute and encodes its
+    // response back to this same precision, so it applies symmetrically to
+    // both directions. proto3 default 0 keeps an older coordinator on F32.
+    // A mismatch is caught by `protocol_version` above, bumped for this field.
+    uint32 wire_dtype = 17;
 }
 
 message ConfigureResponse {
