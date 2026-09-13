@@ -192,7 +192,7 @@ pub fn load_expert_range(
             "expert worker range {start}..{end} is empty: --experts takes an INCLUSIVE 'START-END' with END >= START"
         )));
     }
-    let gguf = GgufFile::open(model_path).map_err(|e| {
+    let mut gguf = GgufFile::open(model_path).map_err(|e| {
         DistributedError::Config(format!(
             "expert worker: cannot open GGUF '{}': {e}",
             model_path.display()
@@ -205,10 +205,16 @@ pub fn load_expert_range(
             DistributedError::Config(
                 "expert worker: GGUF has no 'general.architecture' metadata".to_string(),
             )
-        })?;
-    if arch != "deepseek4" {
+        })?
+        .to_string();
+    // Accept both V4.1 arch spellings; llama.cpp writes `deepseek41` with
+    // a `deepseek41.*` key namespace, so mirror it onto `deepseek4.*`
+    // before the geometry reads below (identical to `ModelLoader::load`).
+    if arch.eq_ignore_ascii_case("deepseek41") {
+        gguf.data.alias_key_prefix("deepseek41", "deepseek4");
+    } else if arch != "deepseek4" {
         return Err(DistributedError::Config(format!(
-            "expert worker: GGUF architecture is '{arch}', not 'deepseek4' (V41 expert ranges)"
+            "expert worker: GGUF architecture is '{arch}', not 'deepseek4'/'deepseek41' (V41 expert ranges)"
         )));
     }
     let meta = |key: &str| {
