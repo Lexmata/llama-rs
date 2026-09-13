@@ -1988,6 +1988,7 @@ impl TransformerLayer {
         &self,
         x: &Tensor,
         tq_cache: &mut super::kv_turboquant::TurboQuantKVCache,
+        cache_layer_idx: usize,
         _k_cache: &mut Tensor,
         _v_cache: &mut Tensor,
         pos: usize,
@@ -2003,10 +2004,15 @@ impl TransformerLayer {
         self.attn_norm.forward(x, &mut norm_out, backend)?;
 
         let attn_out = match &self.attn_layer {
+            // `cache_layer_idx` is the index into `tq_cache`, which is NOT the
+            // model-absolute `self.layer_idx` when the cache holds only a
+            // contiguous SUBRANGE of layers (a distributed shard sizes its
+            // cache to its own range and indexes it locally). The caller owns
+            // that mapping; a single-node run passes `self.layer_idx`.
             AttentionLayer::FullAttention(attn) => attn.forward_turboquant(
                 &norm_out,
                 tq_cache,
-                self.layer_idx,
+                cache_layer_idx,
                 pos,
                 freq_base,
                 freq_scale,

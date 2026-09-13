@@ -787,11 +787,16 @@ impl Engine {
             cluster.streaming_config = Some(st.clone());
         }
         if config.kv_cache_type != crate::model::KVCacheType::F32 {
-            return Err(EngineError::Other(
-                "--kv-cache-type is not supported with --distributed: the shards own the \
-                 KV caches and hold them in F32"
-                    .into(),
-            ));
+            // Quantized KV is honoured on the CPU dense shard path (Req 1.3);
+            // the shard validates its own backend support at Configure and
+            // refuses loudly if it cannot (e.g. a GPU shard). Surface the
+            // chosen type to the cluster config so every shard is told, in the
+            // cluster's string vocabulary.
+            cluster.kv_cache_type = match config.kv_cache_type {
+                crate::model::KVCacheType::F32 => "f32".to_string(),
+                crate::model::KVCacheType::TurboQuantMSE { bits } => format!("tq{bits}"),
+                crate::model::KVCacheType::TurboQuantProd { bits } => format!("tq{bits}-qjl"),
+            };
         }
         if config.use_mtp {
             tracing::warn!(

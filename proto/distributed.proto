@@ -250,6 +250,17 @@ message ConfigureRequest {
     // both directions. proto3 default 0 keeps an older coordinator on F32.
     // A mismatch is caught by `protocol_version` above, bumped for this field.
     uint32 wire_dtype = 17;
+    // KV-cache quantization for this shard's dense layers, per Req 1.3:
+    //   0 = F32 (default, unquantized, byte-identical to the historical path)
+    //   1 = TurboQuant MSE  (Hadamard rotation + scalar quant, biased)
+    //   2 = TurboQuant prod (MSE + QJL correction, unbiased)
+    // `kv_cache_bits` is the quantizer bit-width (2 or 3) and is ignored when
+    // the type is F32. A shard whose backend cannot honour the requested type
+    // refuses at Configure (loud), never silently falls back. proto3 default 0
+    // keeps an older coordinator on the F32 cache; the `protocol_version` bump
+    // guards a peer that would otherwise ignore these fields.
+    uint32 kv_cache_type = 18;
+    uint32 kv_cache_bits = 19;
 }
 
 message ConfigureResponse {

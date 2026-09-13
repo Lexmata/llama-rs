@@ -334,6 +334,63 @@ impl KVCacheType {
     pub fn is_turboquant(&self) -> bool {
         !matches!(self, Self::F32)
     }
+
+    /// Encode as a `(type_tag, bits)` pair for the distributed wire
+    /// (`ConfigureRequest.kv_cache_type` / `kv_cache_bits`):
+    /// 0 = F32 (bits ignored), 1 = TurboQuant MSE, 2 = TurboQuant prod.
+    pub fn to_wire(&self) -> (u32, u32) {
+        match *self {
+            Self::F32 => (0, 0),
+            Self::TurboQuantMSE { bits } => (1, bits as u32),
+            Self::TurboQuantProd { bits } => (2, bits as u32),
+        }
+    }
+
+    /// Decode a `(type_tag, bits)` pair from the distributed wire. An
+    /// unrecognized tag, or a bit-width the TurboQuant quantizer does not
+    /// support (only 2 or 3), is an error rather than a silent F32 — the
+    /// caller must refuse loudly, per Req 1.3.5.
+    pub fn from_wire(type_tag: u32, bits: u32) -> Result<Self, String> {
+        match type_tag {
+            0 => Ok(Self::F32),
+            1 | 2 => {
+                let bits = match bits {
+                    2 | 3 => bits as u8,
+                    other => {
+                        return Err(format!(
+                            "TurboQuant KV cache supports 2 or 3 bits, not {other}"
+                        ));
+                    }
+                };
+                Ok(if type_tag == 1 {
+                    Self::TurboQuantMSE { bits }
+                } else {
+                    Self::TurboQuantProd { bits }
+                })
+            }
+            other => Err(format!("unknown kv_cache_type tag {other} (expected 0, 1, or 2)")),
+        }
+    }
+
+    /// Parse a KV cache type string, failing loudly on an unrecognized value.
+    ///
+    /// Unlike `crate::config::parse_kv_cache_type` (which defaults unknown
+    /// values to F32 for lenient CLI parsing), this refuses so a distributed
+    /// cluster config cannot silently run an unquantized cache when the
+    /// operator asked for a quantized one.
+    pub fn parse_strict(s: &str) -> Result<Self, String> {
+        match s.trim().to_lowercase().as_str() {
+            "" | "f32" => Ok(Self::F32),
+            "turboquant2" | "tq2" => Ok(Self::TurboQuantMSE { bits: 2 }),
+            "turboquant3" | "tq3" => Ok(Self::TurboQuantMSE { bits: 3 }),
+            "turboquant2-qjl" | "tq2-qjl" => Ok(Self::TurboQuantProd { bits: 2 }),
+            "turboquant3-qjl" | "tq3-qjl" => Ok(Self::TurboQuantProd { bits: 3 }),
+            other => Err(format!(
+                "unknown kv_cache_type {other:?}; expected \"f32\", \"tq2\", \"tq3\", \
+                 \"tq2-qjl\", or \"tq3-qjl\""
+            )),
+        }
+    }
 }
 
 /// Context for model inference
@@ -638,6 +695,57 @@ mod tests {
         assert!(!KVCacheType::F32.is_turboquant());
         assert!(KVCacheType::TurboQuantMSE { bits: 2 }.is_turboquant());
         assert!(KVCacheType::TurboQuantProd { bits: 3 }.is_turboquant());
+    }
+
+    #[test]
+    fn test_kv_cache_type_wire_roundtrip() {
+        for ct in [
+            KVCacheType::F32,
+            KVCacheType::TurboQuantMSE { bits: 2 },
+            KVCacheType::TurboQuantMSE { bits: 3 },
+            KVCacheType::TurboQuantProd { bits: 2 },
+            KVCacheType::TurboQuantProd { bits: 3 },
+        ] {
+            let (tag, bits) = ct.to_wire();
+            assert_eq!(KVCacheType::from_wire(tag, bits).unwrap(), ct);
+        }
+        // F32 encodes to (0, 0); bits are ignored on decode for F32.
+        assert_eq!(KVCacheType::F32.to_wire(), (0, 0));
+        assert_eq!(KVCacheType::from_wire(0, 7).unwrap(), KVCacheType::F32);
+    }
+
+    #[test]
+    fn test_kv_cache_type_from_wire_rejects_bad_values() {
+        // Unknown type tag.
+        assert!(KVCacheType::from_wire(9, 2).is_err());
+        // Unsupported bit widths for a quantized type (only 2 or 3).
+        assert!(KVCacheType::from_wire(1, 1).is_err());
+        assert!(KVCacheType::from_wire(1, 4).is_err());
+        assert!(KVCacheType::from_wire(2, 8).is_err());
+        // Supported widths pass.
+        assert!(KVCacheType::from_wire(1, 2).is_ok());
+        assert!(KVCacheType::from_wire(2, 3).is_ok());
+    }
+
+    #[test]
+    fn test_kv_cache_type_parse_strict() {
+        assert_eq!(KVCacheType::parse_strict("f32").unwrap(), KVCacheType::F32);
+        assert_eq!(KVCacheType::parse_strict("").unwrap(), KVCacheType::F32);
+        assert_eq!(
+            KVCacheType::parse_strict("tq2").unwrap(),
+            KVCacheType::TurboQuantMSE { bits: 2 }
+        );
+        assert_eq!(
+            KVCacheType::parse_strict("TQ3").unwrap(),
+            KVCacheType::TurboQuantMSE { bits: 3 }
+        );
+        assert_eq!(
+            KVCacheType::parse_strict("tq2-qjl").unwrap(),
+            KVCacheType::TurboQuantProd { bits: 2 }
+        );
+        // Unknown value is a loud error, not a silent F32.
+        let err = KVCacheType::parse_strict("int4").unwrap_err();
+        assert!(err.contains("int4"), "error must name the value: {err}");
     }
 
     #[test]

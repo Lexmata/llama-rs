@@ -66,6 +66,14 @@ pub struct ClusterConfig {
     #[serde(default = "default_wire_dtype")]
     pub wire_dtype: String,
 
+    /// KV-cache quantization for dense shards: `"f32"` (default, unquantized),
+    /// `"tq2"`/`"tq3"` (TurboQuant MSE, 2/3-bit), or `"tq2-qjl"`/`"tq3-qjl"`
+    /// (TurboQuant prod). Reduces per-sequence KV memory 5–8× at 2–3 bits.
+    /// Parsed via [`ClusterConfig::kv_cache_type`]; a shard whose backend
+    /// cannot honour the type refuses at Configure. Unknown value = loud error.
+    #[serde(default = "default_kv_cache_type")]
+    pub kv_cache_type: String,
+
     /// Parallelism mode: pipeline (default), tensor_parallel, or hybrid
     #[serde(default)]
     pub parallelism: ParallelismMode,
@@ -177,6 +185,10 @@ fn default_wire_dtype() -> String {
     "f32".to_string()
 }
 
+fn default_kv_cache_type() -> String {
+    "f32".to_string()
+}
+
 /// Specification for a single shard node in the cluster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShardSpec {
@@ -259,6 +271,7 @@ impl Default for ClusterConfig {
             expert_workers: Vec::new(),
             local_experts: default_local_experts(),
             wire_dtype: default_wire_dtype(),
+            kv_cache_type: default_kv_cache_type(),
         }
     }
 }
@@ -277,6 +290,13 @@ impl ClusterConfig {
     /// Connection timeout as a Duration.
     pub fn connect_timeout(&self) -> Duration {
         Duration::from_secs(self.connect_timeout_secs)
+    }
+
+    /// Parse the configured KV-cache quantization type, failing loudly on an
+    /// unrecognized value (never a silent F32 — a quantized run the operator
+    /// asked for must not become unquantized).
+    pub fn kv_cache_type(&self) -> Result<crate::model::KVCacheType, DistributedError> {
+        crate::model::KVCacheType::parse_strict(&self.kv_cache_type).map_err(DistributedError::Config)
     }
 
     /// Parse the configured wire precision for hidden-state activations.

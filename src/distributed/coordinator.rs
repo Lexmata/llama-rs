@@ -446,6 +446,8 @@ impl Coordinator {
             max_sequences: self.config.max_sequences as u32,
             protocol_version: super::PROTOCOL_VERSION,
             wire_dtype: self.config.wire_dtype()?.to_u32(),
+            kv_cache_type: self.config.kv_cache_type()?.to_wire().0,
+            kv_cache_bits: self.config.kv_cache_type()?.to_wire().1,
         });
         configure.set_timeout(self.config.request_timeout());
         let configured = client

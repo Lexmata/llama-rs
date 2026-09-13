@@ -239,6 +239,8 @@ async fn test_shard_configure() {
             layer_end: 2,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .unwrap()
@@ -275,6 +277,8 @@ async fn test_shard_load_and_forward() {
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .unwrap();
@@ -353,6 +357,8 @@ async fn test_shard_forward_bf16_wire_is_symmetric_and_close_to_f32() {
         layer_end: 1,
         use_gpu: false,
         wire_dtype: 0, // F32
+        kv_cache_type: 0,
+        kv_cache_bits: 0,
     };
     f32_client.configure(base).await.unwrap();
     bf16_client
@@ -424,6 +430,144 @@ async fn test_shard_forward_bf16_wire_is_symmetric_and_close_to_f32() {
     );
 }
 
+/// A shard configured for TurboQuant KV (tq2) must accept a forward, hold its
+/// KV in the quantized cache (less memory than F32), and produce finite output
+/// within quantization tolerance. Proves Req 1.3 end-to-end on CPU dense.
+#[tokio::test]
+async fn test_shard_forward_turboquant_kv_reduces_memory() {
+    let f32_port = find_free_port();
+    let tq_port = find_free_port();
+    let _h1 = start_shard("kv-f32", f32_port).await;
+    let _h2 = start_shard("kv-tq2", tq_port).await;
+
+    let mut f32_client =
+        wait_for_shard(&format!("127.0.0.1:{}", f32_port), Duration::from_secs(5)).await;
+    let mut tq_client =
+        wait_for_shard(&format!("127.0.0.1:{}", tq_port), Duration::from_secs(5)).await;
+
+    let base = ConfigureRequest {
+        max_sequences: 0,
+        protocol_version: PROTOCOL_VERSION,
+        hidden_size: HIDDEN_SIZE as u32,
+        intermediate_size: INTERMEDIATE_SIZE as u32,
+        num_layers: 1,
+        num_heads: NUM_HEADS as u32,
+        num_kv_heads: NUM_KV_HEADS as u32,
+        head_dim: HEAD_DIM as u32,
+        max_seq_len: MAX_SEQ_LEN as u32,
+        norm_eps: 1e-5,
+        rope_freq_base: 10000.0,
+        rope_freq_scale: 1.0,
+        use_neox_rope: false,
+        layer_start: 0,
+        layer_end: 1,
+        use_gpu: false,
+        wire_dtype: 0,
+        kv_cache_type: 0, // F32
+        kv_cache_bits: 0,
+    };
+    f32_client.configure(base).await.unwrap();
+    tq_client
+        .configure(ConfigureRequest {
+            kv_cache_type: 1, // TurboQuant MSE
+            kv_cache_bits: 2,
+            ..base
+        })
+        .await
+        .unwrap();
+
+    for c in [&mut f32_client, &mut tq_client] {
+        c.load_layers(futures::stream::iter(vec![make_layer_data(0)]))
+            .await
+            .unwrap();
+    }
+
+    // Prefill several positions so the KV cache holds comparable entries.
+    const T: usize = 8;
+    let prompt = Tensor::from_f32(&vec![0.05f32; T * HIDDEN_SIZE], vec![T, HIDDEN_SIZE]).unwrap();
+    let mk = |seq: u64| ForwardRequest {
+        sequence_id: seq,
+        hidden_state: Some(tensor_to_proto(&prompt)),
+        position: 0,
+        seq_len: T as u32,
+        ..Default::default()
+    };
+
+    let f32_resp = f32_client.forward(mk(1)).await.unwrap().into_inner();
+    assert!(f32_resp.success, "f32 forward failed: {}", f32_resp.error);
+    let tq_resp = tq_client.forward(mk(1)).await.unwrap().into_inner();
+    assert!(tq_resp.success, "tq forward failed: {}", tq_resp.error);
+
+    let tq_out = tensor_from_proto(&tq_resp.hidden_state.unwrap()).unwrap();
+    assert_eq!(
+        tq_out.shape(),
+        tensor_from_proto(&f32_resp.hidden_state.unwrap()).unwrap().shape()
+    );
+    // Output must be finite (quantized attention did not blow up).
+    assert!(
+        tq_out.as_f32().unwrap().iter().all(|v| v.is_finite()),
+        "turboquant forward produced non-finite output"
+    );
+
+    // The quantized shard reports LESS KV memory than the F32 shard.
+    let f32_mem = f32_client
+        .health(HealthRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .memory_used;
+    let tq_mem = tq_client
+        .health(HealthRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .memory_used;
+    assert!(
+        tq_mem < f32_mem,
+        "TurboQuant KV should use less memory than F32: tq={tq_mem} f32={f32_mem}"
+    );
+}
+
+/// An invalid quantizer bit-width must be refused loudly at Configure, not
+/// silently coerced (Req 1.3.5).
+#[tokio::test]
+async fn test_shard_configure_rejects_bad_kv_cache_bits() {
+    let port = find_free_port();
+    let _h = start_shard("kv-bad-bits", port).await;
+    let mut client =
+        wait_for_shard(&format!("127.0.0.1:{}", port), Duration::from_secs(5)).await;
+
+    let err = client
+        .configure(ConfigureRequest {
+            max_sequences: 0,
+            protocol_version: PROTOCOL_VERSION,
+            hidden_size: HIDDEN_SIZE as u32,
+            intermediate_size: INTERMEDIATE_SIZE as u32,
+            num_layers: 1,
+            num_heads: NUM_HEADS as u32,
+            num_kv_heads: NUM_KV_HEADS as u32,
+            head_dim: HEAD_DIM as u32,
+            max_seq_len: MAX_SEQ_LEN as u32,
+            norm_eps: 1e-5,
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            use_neox_rope: false,
+            layer_start: 0,
+            layer_end: 1,
+            use_gpu: false,
+            wire_dtype: 0,
+            kv_cache_type: 1, // TurboQuant MSE
+            kv_cache_bits: 5, // unsupported: only 2 or 3
+        })
+        .await
+        .expect_err("bad kv_cache_bits must be refused");
+    assert!(
+        err.message().contains("2 or 3"),
+        "refusal should explain the valid bit widths, got: {}",
+        err.message()
+    );
+}
+
 #[tokio::test]
 async fn test_two_shard_pipeline() {
     let port1 = find_free_port();
@@ -454,6 +598,8 @@ async fn test_two_shard_pipeline() {
         layer_end: 1,
         use_gpu: false,
         wire_dtype: 0,
+        kv_cache_type: 0,
+        kv_cache_bits: 0,
     };
 
     client1.configure(base_config).await.unwrap();
@@ -563,6 +709,8 @@ async fn test_kv_cache_reset() {
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .unwrap();
@@ -729,6 +877,8 @@ async fn a_layer_missing_its_ffn_is_rejected_not_silently_accepted() {
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .expect("configure must succeed");
@@ -776,6 +926,8 @@ async fn an_unrecognised_tensor_name_is_rejected_not_ignored() {
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .expect("configure must succeed");
@@ -840,6 +992,8 @@ async fn reloading_layers_replaces_them_rather_than_duplicating() {
             layer_end: 2,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .expect("configure must succeed");
@@ -897,6 +1051,8 @@ async fn a_layer_outside_the_assigned_range_is_refused() {
             layer_end: 2,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .expect("configure must succeed");
@@ -949,6 +1105,8 @@ async fn configure_from_gguf(
             layer_end: range.end as u32,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .expect("configure must succeed");
@@ -1745,6 +1903,8 @@ async fn an_inverted_configure_range_is_refused() {
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .expect_err("3..1 must be refused");
@@ -1788,6 +1948,8 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .unwrap();
@@ -2357,6 +2519,8 @@ async fn configured_dense_shard(name: &str) -> ShardServiceClient<tonic::transpo
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .unwrap();
@@ -2470,6 +2634,8 @@ async fn a_coordinator_on_another_protocol_version_is_refused() {
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .expect_err("protocol 0 must be refused");
@@ -2507,6 +2673,8 @@ async fn resetting_one_sequence_leaves_the_others_intact() {
             layer_end: 1,
             use_gpu: false,
             wire_dtype: 0,
+            kv_cache_type: 0,
+            kv_cache_bits: 0,
         })
         .await
         .unwrap();

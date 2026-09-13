@@ -18,7 +18,7 @@ use crate::model::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, Linear, NormLayer, RMSNorm, TransformerLayer,
 };
 use crate::model::streaming::StreamingConfig;
-use crate::model::{KVCache, ModelConfig, ModelLoader, RopeConfig, RopeScalingType, RopeType};
+use crate::model::{KVCache, KVCacheType, ModelConfig, ModelLoader, RopeConfig, RopeScalingType, RopeType};
 use crate::tensor::Tensor;
 
 use super::proto::shard_service_server::{ShardService, ShardServiceServer};
@@ -147,11 +147,48 @@ fn join_rows(rows: &[Tensor], hidden_size: usize) -> Result<Tensor, Status> {
     .map_err(|e| Status::internal(format!("reassemble hidden: {e}")))
 }
 
-/// The dense KV cache for the configured geometry.
-fn dense_cache(geometry: Option<(usize, usize, usize, usize)>) -> Result<KVCache, Status> {
-    let (layers, kv_heads, max_seq, head_dim) =
-        geometry.ok_or_else(|| Status::failed_precondition("shard not configured"))?;
-    Ok(KVCache::new(layers, kv_heads, max_seq, head_dim))
+/// A dense shard's per-sequence KV cache: either the fixed F32 cache (the
+/// byte-identical default) or a TurboQuant-quantized cache (Req 1.3). The
+/// enum keeps `ShardLayers::Dense` a single variant while letting a shard
+/// choose the cache kind at `Configure` from the negotiated `KVCacheType`.
+enum DenseKvCache {
+    /// Fixed F32 cache; numerically identical to the pre-quantization path.
+    Fixed(KVCache),
+    /// TurboQuant-quantized cache; dequantized on read for attention.
+    Quant(Box<crate::model::kv_turboquant::TurboQuantKVCache>),
+}
+
+impl DenseKvCache {
+    /// Build the configured cache kind for `geometry`. `kv_cache_type`
+    /// decides fixed vs quantized; the head dim seeds the TurboQuant config.
+    /// Both caches are indexed by SHARD-LOCAL layer (0..local_count): the
+    /// fixed cache via `k_cache[local_idx]`, the quantized cache via the
+    /// `cache_layer_idx` passed to `forward_tq`. So both are sized by the
+    /// local layer count from `geometry`.
+    fn build(
+        geometry: Option<(usize, usize, usize, usize)>,
+        kv_cache_type: KVCacheType,
+    ) -> Result<Self, Status> {
+        let (layers, kv_heads, max_seq, head_dim) =
+            geometry.ok_or_else(|| Status::failed_precondition("shard not configured"))?;
+        match kv_cache_type.to_tq_config(head_dim) {
+            None => Ok(DenseKvCache::Fixed(KVCache::new(
+                layers, kv_heads, max_seq, head_dim,
+            ))),
+            Some(tq) => Ok(DenseKvCache::Quant(Box::new(
+                crate::model::kv_turboquant::TurboQuantKVCache::new(
+                    layers, kv_heads, max_seq, head_dim, tq,
+                ),
+            ))),
+        }
+    }
+
+    fn memory_usage(&self) -> usize {
+        match self {
+            DenseKvCache::Fixed(c) => c.memory_usage(),
+            DenseKvCache::Quant(c) => c.memory_usage(),
+        }
+    }
 }
 
 /// One sequence's attention state on this shard.
@@ -291,7 +328,7 @@ impl<C> SequenceTable<C> {
 enum ShardLayers {
     Dense {
         layers: Vec<TransformerLayer>,
-        sequences: SequenceTable<KVCache>,
+        sequences: SequenceTable<DenseKvCache>,
     },
     Mla {
         layers: Vec<crate::model::deepseek::DeepSeekLayer>,
@@ -361,7 +398,9 @@ impl ShardLayers {
     }
     fn memory_used(&self) -> u64 {
         match self {
-            ShardLayers::Dense { sequences, .. } => sequences.memory_used(KVCache::memory_usage),
+            ShardLayers::Dense { sequences, .. } => {
+                sequences.memory_used(DenseKvCache::memory_usage)
+            }
             ShardLayers::Mla { sequences, .. } => sequences.memory_used(|c| c.memory_usage()),
             #[cfg(feature = "cuda")]
             ShardLayers::MlaGpu { sequences, .. } => {
@@ -421,6 +460,11 @@ struct ShardState {
     /// Incoming hidden states are decoded to F32 for compute; the response is
     /// re-encoded to this same precision. Default F32 = byte-identical wire.
     wire_dtype: super::tensor_transfer::WireDtype,
+    /// KV-cache quantization for dense layers, negotiated at `Configure`.
+    /// Default `F32` = the fixed unquantized cache (byte-identical). A
+    /// quantized type is only accepted when the backend supports it (CPU in
+    /// this tier); otherwise `Configure` refuses.
+    kv_cache_type: KVCacheType,
 }
 
 /// A gRPC shard server that participates in distributed pipeline-parallel inference.
@@ -513,6 +557,7 @@ impl ShardServer {
                 model_config: None,
                 configured: false,
                 wire_dtype: super::tensor_transfer::WireDtype::F32,
+                kv_cache_type: KVCacheType::F32,
             })),
             name: name.into(),
             use_gpu,
@@ -743,6 +788,7 @@ fn forward_on(
         kv_geometry,
         max_sequences,
         tick,
+        kv_cache_type,
         ..
     } = *state;
     let freq_base = config.rope_config.freq_base;
@@ -752,7 +798,7 @@ fn forward_on(
     match layers {
         ShardLayers::Dense { layers, sequences } => {
             let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
-                dense_cache(kv_geometry)
+                DenseKvCache::build(kv_geometry, kv_cache_type)
             })?;
             // Per row, layer-major. `TransformerLayer::forward` on a
             // [T, hidden] input runs the FFN for the LAST row only and
@@ -761,30 +807,88 @@ fn forward_on(
             // every row must travel on, so rows are run one at a time at
             // their own positions. Causality holds: row t writes its KV at
             // position+t before row t+1 attends.
-            for (local_idx, layer) in layers.iter().enumerate() {
-                for (t, row) in row_tensors.iter_mut().enumerate() {
-                    *row = layer
-                        .forward(
-                            row,
-                            &mut kv_cache.k_cache[local_idx],
-                            &mut kv_cache.v_cache[local_idx],
-                            position + t,
-                            freq_base,
-                            freq_scale,
-                            backend.as_ref(),
-                            None,
-                            None,  // PLIE not supported in distributed shard path
-                            false, // skip_kv: distributed shards always update their local KV cache
-                        )
-                        .map_err(|e| {
-                            Status::internal(format!(
-                                "forward failed at layer {}, row {t}: {}",
-                                layer.layer_idx, e
-                            ))
-                        })?;
+            match kv_cache {
+                DenseKvCache::Fixed(kv_cache) => {
+                    for (local_idx, layer) in layers.iter().enumerate() {
+                        for (t, row) in row_tensors.iter_mut().enumerate() {
+                            *row = layer
+                                .forward(
+                                    row,
+                                    &mut kv_cache.k_cache[local_idx],
+                                    &mut kv_cache.v_cache[local_idx],
+                                    position + t,
+                                    freq_base,
+                                    freq_scale,
+                                    backend.as_ref(),
+                                    None,
+                                    None,  // PLIE not supported in distributed shard path
+                                    false, // skip_kv: shards always update their local KV cache
+                                )
+                                .map_err(|e| {
+                                    Status::internal(format!(
+                                        "forward failed at layer {}, row {t}: {}",
+                                        layer.layer_idx, e
+                                    ))
+                                })?;
+                        }
+                    }
+                    kv_cache.seq_len = end;
+                }
+                DenseKvCache::Quant(tq_cache) => {
+                    // TurboQuant path: attention runs inside the cache
+                    // (compress on write, dequantize on read), exactly as the
+                    // single-node engine's `forward_tq`. `forward_tq` still
+                    // takes two `&mut Tensor` cache placeholders it ignores;
+                    // hand it throwaway 1-element tensors.
+                    //
+                    // POSITION-MAJOR, not layer-major: `TurboQuantKVCache`
+                    // appends one entry per `write_kv` and advances its shared
+                    // `seq_len` on local layer 0, and `attention_head` reads
+                    // `k_entries[..seq_len]`. A layer-major loop would drive
+                    // seq_len to T after layer 0's T rows, then have layer 1
+                    // read T entries when it has written only one -- an
+                    // out-of-range slice. Feeding each position through every
+                    // layer before the next keeps every layer's entry count in
+                    // step with seq_len. (Causality holds either way; the fixed
+                    // arm above is layer-major only because its per-layer
+                    // Tensor cache indexes by absolute position.)
+                    let mut dummy_k = Tensor::zeros(vec![1], crate::tensor::DType::F32);
+                    let mut dummy_v = Tensor::zeros(vec![1], crate::tensor::DType::F32);
+                    for (t, row) in row_tensors.iter_mut().enumerate() {
+                        for (local_idx, layer) in layers.iter().enumerate() {
+                            *row = layer
+                                .forward_tq(
+                                    row,
+                                    tq_cache,
+                                    local_idx,
+                                    &mut dummy_k,
+                                    &mut dummy_v,
+                                    position + t,
+                                    freq_base,
+                                    freq_scale,
+                                    backend.as_ref(),
+                                    None,
+                                    None, // PLIE not supported in distributed shard path
+                                )
+                                .map_err(|e| {
+                                    Status::internal(format!(
+                                        "turboquant forward failed at layer {} \
+                                         (local {local_idx}), row {t}: {}",
+                                        layer.layer_idx, e
+                                    ))
+                                })?;
+                        }
+                    }
+                    // seq_len is advanced inside write_kv (on layer 0); nothing
+                    // to set here. Guard the invariant so a future refactor that
+                    // breaks the per-layer append order is caught loudly.
+                    debug_assert_eq!(
+                        tq_cache.seq_len(),
+                        end,
+                        "turboquant cache seq_len should track position+rows"
+                    );
                 }
             }
-            kv_cache.seq_len = end;
         }
         ShardLayers::Mla { layers, sequences } => {
             let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
@@ -1003,6 +1107,23 @@ impl ShardService for ShardServer {
         };
 
         let backend_name = backend.name().to_string();
+
+        // Decode the negotiated KV-cache quantization. Validate it against the
+        // selected backend HERE and refuse loudly on an unsupported combination
+        // (Req 1.3.5) rather than discovering it mid-inference. This tier
+        // supports TurboQuant only on the CPU dense path; a GPU shard keeps its
+        // resident F32/compressed caches and refuses a TurboQuant request.
+        let kv_cache_type = KVCacheType::from_wire(req.kv_cache_type, req.kv_cache_bits)
+            .map_err(Status::invalid_argument)?;
+        if kv_cache_type.is_turboquant() && backend_name != "cpu" {
+            return Err(Status::failed_precondition(format!(
+                "shard '{}' selected the {backend_name} backend, which does not support \
+                 TurboQuant KV-cache quantization; only the CPU dense path does in this \
+                 release (configure with kv_cache_type f32, or run this shard on CPU)",
+                self.name
+            )));
+        }
+        state.kv_cache_type = kv_cache_type;
 
         state.model_config = Some(model_config);
         state.backend = backend;

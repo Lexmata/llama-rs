@@ -76,7 +76,11 @@ pub use tensor_parallel_distributed::{
 ///    wire as F16/BF16 (F32 default is byte-identical to 2). A version-2 peer
 ///    ignores the field and would send/expect F32 while the other side used
 ///    reduced precision, so the bump forces a loud refusal instead.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: `ConfigureRequest.kv_cache_type`/`kv_cache_bits` — a shard's dense KV
+///    cache may be TurboQuant-quantized (F32 default is byte-identical to 3).
+///    A version-3 peer ignores the fields and would keep an F32 cache while
+///    the coordinator believed it quantized, so the bump forces refusal.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Wire protocol version for `ExpertService` (V41 expert-parallel, Plan 3).
 ///

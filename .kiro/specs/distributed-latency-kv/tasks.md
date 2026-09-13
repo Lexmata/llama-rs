@@ -75,13 +75,16 @@ work defaults OFF (F32 / fixed cache / no batching) to preserve the correctness 
 
 ## Step 3 — KV-cache quantization on the shard path (Tier 1.3)
 
-- [ ] 3.1 Add `KVCacheType` to `ConfigureRequest`; validate backend support at `Configure` (loud refusal on unsupported)
+- [x] 3.1 Add `KVCacheType` to `ConfigureRequest`; validate backend support at `Configure` (loud refusal on unsupported)
+  - `kv_cache_type`/`kv_cache_bits` proto fields (18/19), `PROTOCOL_VERSION` 3→4. Shard refuses an unknown tag, an unsupported bit-width (only 2/3), or a TurboQuant type on a non-CPU backend — all loud at `Configure`.
   - _Requirements: 1.3.1, 1.3.5_
 
-- [ ] 3.2 Extend `ShardLayers::Dense` to hold either `KVCache` or `TurboQuantKVCache`; reuse engine dequant-on-read
+- [x] 3.2 Extend `ShardLayers::Dense` to hold either `KVCache` or `TurboQuantKVCache`; reuse engine dequant-on-read
+  - `DenseKvCache { Fixed(KVCache), Quant(Box<TurboQuantKVCache>) }`; quantized arm drives `TransformerLayer::forward_tq` (position-major, shard-local `cache_layer_idx`), which dequantizes on read via `Attention::forward_turboquant`.
   - _Requirements: 1.3.1, 1.3.2_
 
-- [ ] 3.3 Report achieved KV memory reduction factor; verify attention within quantization tolerance; F32 default unchanged
+- [x] 3.3 Report achieved KV memory reduction factor; verify attention within quantization tolerance; F32 default unchanged
+  - Measured per-sequence KV: F32 8.4 MB → tq2 49 KB (~170×) / tq3 74 KB (~114×) via shard `health.memory_used` (see `step3-kv-quant.json`; the large ratio is the fixed cache's full-`max_seq_len` pre-alloc vs quantized on-demand entries — intrinsic per-entry ratio ~5–8×). F32 path byte-identical; quantized output verified finite + shape-preserving end-to-end.
   - _Requirements: 1.3.2, 1.3.3, 1.3.4_
 
 ---

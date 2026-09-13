@@ -198,6 +198,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "f16" => (WireDtype::F16, "f16"),
             other => return Err(format!("unknown wire_dtype {other:?} (f32|bf16|f16)").into()),
         };
+    let kv_arg = args.next().unwrap_or_else(|| "f32".to_string());
+    let (kv_type_tag, kv_bits, kv_name): (u32, u32, String) =
+        match kv_arg.trim().to_ascii_lowercase().as_str() {
+            "" | "f32" => (0, 0, "f32".into()),
+            "tq2" => (1, 2, "tq2".into()),
+            "tq3" => (1, 3, "tq3".into()),
+            "tq2-qjl" => (2, 2, "tq2-qjl".into()),
+            "tq3-qjl" => (2, 3, "tq3-qjl".into()),
+            other => {
+                return Err(format!("unknown kv_cache_type {other:?} (f32|tq2|tq3|tq2-qjl|tq3-qjl)").into());
+            }
+        };
 
     if num_shards == 0 || num_layers < num_shards || prompt_tokens == 0 || gen_tokens == 0 {
         return Err("need shards>=1, layers>=shards, prompt>=1, gen>=1".into());
@@ -212,6 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Stand up shards, configure, and load their synthetic layer ranges.
     let mut connections = Vec::with_capacity(num_shards);
     let mut _handles = Vec::with_capacity(num_shards);
+    let mut health_clients = Vec::with_capacity(num_shards);
     for (i, &(start, end)) in ranges.iter().enumerate() {
         let (port, listener) = reserve_port();
         let name = format!("shard-{i}");
@@ -238,6 +251,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 layer_end: end as u32,
                 use_gpu: false,
                 wire_dtype: wire_dtype.to_u32(),
+                kv_cache_type: kv_type_tag,
+                kv_cache_bits: kv_bits,
             })
             .await?;
 
@@ -245,6 +260,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         client
             .load_layers(futures::stream::iter(layers))
             .await?;
+
+        // Keep a health client to read the shard's actual KV memory after
+        // the run (the analytic figure below is the F32 upper bound).
+        health_clients.push(client.clone());
 
         connections.push(ShardConnection {
             client,
@@ -292,6 +311,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
     let decode_wall = decode_start.elapsed();
+
+    // Read each shard's actual KV memory now, BEFORE releasing the sequence
+    // (release frees the cache, so memory_used would drop to 0). Sum across
+    // shards for the whole-cluster per-sequence KV footprint.
+    let mut measured_kv_bytes: u64 = 0;
+    for hc in &mut health_clients {
+        let h = hc.health(HealthRequest {}).await?.into_inner();
+        measured_kv_bytes += h.memory_used;
+    }
+
     pipeline.release_sequence(sequence_id).await?;
 
     // --- Metrics ---
@@ -333,7 +362,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     "head_dim": {HEAD_DIM},
     "max_seq_len": {MAX_SEQ_LEN},
     "wire_dtype": "{wire_name}",
-    "kv_cache": "fixed_f32"
+    "kv_cache_type": "{kv_name}"
   }},
   "metrics": {{
     "tokens_per_s": {tokens_per_s:.4},
@@ -343,7 +372,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     "round_trips_per_token": {round_trips_per_token},
     "decode_wire_bytes_per_token": {decode_wire_bytes_per_token},
     "prefill_wire_bytes_total": {prefill_wire_bytes},
-    "kv_bytes_per_sequence": {kv_bytes_per_sequence}
+    "kv_bytes_per_sequence_f32_analytic": {kv_bytes_per_sequence},
+    "kv_bytes_per_sequence_measured": {measured_kv_bytes}
   }}
 }}"#,
         prefill_wall.as_secs_f64() * 1000.0,
