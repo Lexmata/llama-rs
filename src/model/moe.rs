@@ -63,6 +63,113 @@ pub(crate) fn check_fused_expert_count(
 /// Shared diagnostic suffix appended when `legacy_axis_first_hint` fires.
 pub(crate) const LEGACY_AXIS_FIRST_HINT: &str = "; tensor appears to be expert-axis-first ([n_experts, ...]); expected ne-order ([in, out, n_experts])";
 
+/// Slice one layer's owned experts for a contiguous global range straight
+/// from the GGUF's memory-mapped bytes — the SINGLE range-loading path for
+/// V41 expert-parallel (Plan 3), shared by the expert worker
+/// (`distributed::expert_shard::load_expert_range`, which owns its range
+/// and serves it over gRPC) and the coordinator's local range
+/// (`deepseek_v41::build_deepseek_v41_model_for_expert_parallel`).
+///
+/// The fused `blk.{layer}.ffn_{gate,up,down}_exps` tensors are never
+/// materialized — not even transiently: each owned expert is an owned copy
+/// of its own mmap byte range via `TensorSpec::expert_slice_major` (the
+/// same equal-chunk math as `deepseek::split_experts`, mixed quant block
+/// sizes included — only the stamped per-expert `[in, out]` shape differs,
+/// cross-checked against the byte length). GGUF flat bytes are never
+/// reordered.
+///
+/// Returns the owned [`MoeExpert`]s for global ids `start..end`, in order.
+/// Missing/misshapen fused tensors and undecodable ranges fail as `Err`
+/// naming the layer, tensor, and expert; callers map into their own error
+/// type. Range validity (`end > start`, `end <= n_experts`) is
+/// caller-checked so each side keeps its own CLI/config-facing wording.
+//
+// `too_many_arguments` allowed: one call-site bundle (GGUF + layer +
+/// range + geometry + expert flags), mirroring the `v41_split_one_expert`
+/// bundle; folding would just move the same params down.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "distributed")]
+pub(crate) fn load_owned_expert_range(
+    gguf: &crate::gguf::GgufFile,
+    layer_idx: usize,
+    start: u32,
+    end: u32,
+    n_experts: u32,
+    hidden: usize,
+    inter: usize,
+    use_gelu: bool,
+    swiglu_limit: f32,
+) -> Result<Vec<MoeExpert>, String> {
+    let p = format!("blk.{layer_idx}");
+    // Per-projection owned experts for the range, copied straight from
+    // each fused tensor's mmap byte ranges.
+    let mut proj_experts: Vec<Vec<Tensor>> = Vec::with_capacity(3);
+    for proj in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+        let name = format!("{p}.{proj}");
+        let spec = gguf
+            .tensor_spec(&name)
+            .ok_or_else(|| format!("blk.{layer_idx}: fused tensor '{name}' is missing"))?;
+        // Confirm the fused tensor really encodes `n_experts` before
+        // slicing: `expert_slice_major` accepts EITHER axis, and a file
+        // whose NEITHER axis matches must fail named, not mis-slice.
+        let shape = spec.shape.clone();
+        if shape.len() != 3 || (shape[0] as u32 != n_experts && shape[2] as u32 != n_experts) {
+            return Err(format!(
+                "blk.{layer_idx}: fused tensor '{name}' shape {shape:?} encodes neither expert-major nor GGUF order for {n_experts} experts"
+            ));
+        }
+        let mut owned = Vec::with_capacity(end.saturating_sub(start) as usize);
+        for id in start..end {
+            let sub = spec
+                .expert_slice_major(id as usize, n_experts as usize)
+                .map_err(|e| {
+                    format!("blk.{layer_idx}: cannot slice expert {id} of '{name}': {e}")
+                })?;
+            let bytes = gguf
+                .tensor_slice(sub.shard, sub.offset, sub.len)
+                .ok_or_else(|| {
+                    format!("blk.{layer_idx}: expert {id} byte range of '{name}' is out of bounds")
+                })?;
+            let mut t = Tensor::new(bytes.to_vec(), sub.shape.clone(), sub.dtype).map_err(|e| {
+                format!("blk.{layer_idx}: expert {id} tensor of '{name}' is undecodable: {e}")
+            })?;
+            t.set_name(sub.name.clone());
+            owned.push(t);
+        }
+        proj_experts.push(owned);
+    }
+    let [gate, up, down]: [Vec<Tensor>; 3] = proj_experts
+        .try_into()
+        .map_err(|_| format!("blk.{layer_idx}: internal error building expert projections"))?;
+    // The stamped shapes are the contract with `MoeExpert::forward`:
+    // gate/up `[hidden, inter]`, down `[inter, hidden]`.
+    let mut out = Vec::with_capacity(end.saturating_sub(start) as usize);
+    for (i, ((g, u), d)) in gate.into_iter().zip(up).zip(down).enumerate() {
+        let id = start + i as u32;
+        if g.shape() != [hidden, inter] || u.shape() != [hidden, inter] {
+            return Err(format!(
+                "blk.{layer_idx}: expert {id} gate/up shape {:?}/{:?} is not [{hidden}, {inter}]",
+                g.shape(),
+                u.shape()
+            ));
+        }
+        if d.shape() != [inter, hidden] {
+            return Err(format!(
+                "blk.{layer_idx}: expert {id} down shape {:?} is not [{inter}, {hidden}]",
+                d.shape()
+            ));
+        }
+        out.push(MoeExpert {
+            gate_proj: g,
+            up_proj: u,
+            down_proj: d,
+            use_gelu,
+            swiglu_limit,
+        });
+    }
+    Ok(out)
+}
+
 /// A3: DeepSeek's fused expert tensors may be either expert-major
 /// (`shape[0] == n_experts`) or ne-order (`shape[2] == n_experts`) — see
 /// `TensorSpec::expert_slice_major`'s auto-detection, which the streaming
@@ -450,6 +557,25 @@ impl MoeExpert {
 
         Ok(output)
     }
+}
+
+/// Object-safe expert-execution boundary (DeepSeek V4.1 Task 4).
+///
+/// The layer wiring routes tokens first and then calls `run_experts` with
+/// the already-selected indices + weights; HOW the experts run (local and
+/// resident in Plan 2, remote in Plan 3) stays behind this trait so the
+/// callers never change. `x` is one token's hidden state; the returned
+/// vector is the routed weighted sum PLUS the shared-expert contribution.
+///
+/// The signature is frozen for Plan 3's `RemoteExpertExecutor`: do not add
+/// parameters (not even a backend — each impl carries its own).
+pub trait ExpertExecutor {
+    fn run_experts(
+        &self,
+        x: &[f32],
+        idx: &[usize],
+        weights: &[f32],
+    ) -> crate::model::error::ModelResult<Vec<f32>>;
 }
 
 /// Routed experts: fully resident (default) or streamed from disk on
@@ -2052,6 +2178,29 @@ mod tests {
             heats.get(&(0, 1)).copied(),
             None,
             "an expert touched only by resolve_speculative() must record no heat"
+        );
+    }
+
+    /// Task 4 (V41 MoE): `ExpertExecutor` is object-safe — Plan 3's remote
+    /// impl slots behind `&dyn ExpertExecutor` without touching callers.
+    #[test]
+    fn test_expert_executor_dyn_dispatch() {
+        struct ScaleByTwo;
+        impl ExpertExecutor for ScaleByTwo {
+            fn run_experts(
+                &self,
+                x: &[f32],
+                idx: &[usize],
+                weights: &[f32],
+            ) -> crate::model::error::ModelResult<Vec<f32>> {
+                assert_eq!(idx.len(), weights.len());
+                Ok(x.iter().map(|v| 2.0 * v).collect())
+            }
+        }
+        let exec: &dyn ExpertExecutor = &ScaleByTwo;
+        assert_eq!(
+            exec.run_experts(&[1.0, 2.0], &[0], &[1.0]).unwrap(),
+            vec![2.0, 4.0]
         );
     }
 }

@@ -1,0 +1,42 @@
+# Example cluster TOML for DeepSeek-V4.1-Flash expert-parallel inference (Plan 3).
+#
+# Star shape: the coordinator runs the full non-expert path plus its own
+# expert range locally (`local_experts`) and fans the remaining ranges out
+# to one `[[expert_workers]]` per remote range. The union of `local_experts`
+# and all workers must tile 0..384 exactly (half-open `expert_start..expert_end`).
+#
+# Validated 2026-09-12 on three hosts (coordinator local 0-127, workers
+# 128-255 / 256-383): 5-token output byte-exact vs single-node, coordinator
+# peak ~65 GiB RSS with no temp swap. Addresses below are the 10.99.0.0/24
+# interconnect IPs used there — short hostnames did not resolve from the
+# coordinator and the 192.168 path was firewalled. Use whatever
+# `host:port` is reachable from YOUR coordinator.
+#
+# Workers (run one per remote host BEFORE the coordinator):
+#   llama-rs expert-shard \
+#     --model ~/models/DeepSeek-V4.1-Flash-GGUF/DSV41-mixedq2-00001-of-00005.gguf \
+#     --experts 128-255 --port 50052 --name spark2
+#   llama-rs expert-shard \
+#     --model ~/models/DeepSeek-V4.1-Flash-GGUF/DSV41-mixedq2-00001-of-00005.gguf \
+#     --experts 256-383 --port 50053 --name spark3
+#
+# Coordinator (note: NO --streaming — it is refused with expert-parallel,
+# since both own the coordinator's expert weights):
+#   llama-rs run <shard-1.gguf> --tokenizer <tokenizer.json> \
+#     --distributed examples/cluster-v41-experts.toml \
+#     -p "The capital of France is" -n 5 -t 0.0
+
+model_path = "/home/joseph/models/DeepSeek-V4.1-Flash-GGUF/DSV41-mixedq2-00001-of-00005.gguf"
+local_experts = [0, 128]
+
+[[expert_workers]]
+name = "spark2"
+address = "10.99.0.2:50052"
+expert_start = 128
+expert_end = 256
+
+[[expert_workers]]
+name = "spark3"
+address = "10.99.0.6:50053"
+expert_start = 256
+expert_end = 384

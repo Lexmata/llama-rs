@@ -12,9 +12,11 @@ mod architecture;
 pub mod bert;
 pub mod cache;
 mod config;
+pub mod csa2;
 pub mod deepseek;
 pub mod deepseek_moe;
 pub mod deepseek_v4;
+pub mod deepseek_v41;
 pub mod deltanet;
 pub mod dsa;
 pub mod embeddings;
@@ -51,8 +53,17 @@ pub use config::{
     RopeScalingType, RopeType, ScoringFunc, SwigluClampConfig, TokenMixer, TopkMethod,
     V4AttnConfig, V41AttnConfig,
 };
+pub use csa2::{
+    Csa2Compressor, Csa2CompressorState, Csa2Indexer, Csa2IndexerConfig, Csa2WindowCache,
+    SharedAttentionRuntime, csa2_attend, csa2_grouped_o, csa2_rope_in_place,
+    select_candidate_blocks,
+};
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use deepseek::{DSA_SELECTION_REUSE_COUNT, MTP_INDEXER_INVOCATION_COUNT};
+pub use deepseek_v41::{
+    DeepSeekV41Cache, DeepSeekV41Layer, DeepSeekV41LayerCache, DeepSeekV41Model,
+    build_deepseek_v41_model,
+};
 pub use deltanet::{
     DeltaNetConfig, DeltaNetLayer, DeltaNetState, RecurrentConfig, RecurrentLayerState,
     RecurrentState,
@@ -75,10 +86,12 @@ pub use loader::{
     HeadAndTail, LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model,
     load_head_and_tail, load_layers_in, load_llama_model,
 };
+#[cfg(feature = "distributed")]
+pub(crate) use loader::{detect_v41, load_v41_sidecar, resolve_v41_expert_ffn};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};
 pub use mamba2::{Mamba2Config, Mamba2Layer, Mamba2State};
-pub use moe::{MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
+pub use moe::{ExpertExecutor, MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
 pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
 };
@@ -348,6 +361,10 @@ pub struct InferenceContext {
     /// V4 attention state (window rings + compressed regions + compressor
     /// states, one per layer). `None` for non-V4 models.
     pub mla_v4_cache: Option<deepseek_v4::DeepSeekV4Cache>,
+    /// V4.1 attention state (window rings + compressor states + per-source
+    /// compressed buffers + shared runtime, one entry per layer).
+    /// `None` for non-V4.1 models.
+    pub v41_cache: Option<deepseek_v41::DeepSeekV41Cache>,
     /// Identity of this sequence for state held elsewhere: distributed
     /// shards keep one KV cache per id. Random and never 0, so two
     /// coordinator processes reaching one shard do not collide, and the id
@@ -393,6 +410,7 @@ impl InferenceContext {
             tq_cache: None,
             mla_cache: None,
             mla_v4_cache: None,
+            v41_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -421,6 +439,7 @@ impl InferenceContext {
             tq_cache,
             mla_cache: None,
             mla_v4_cache: None,
+            v41_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -441,6 +460,7 @@ impl InferenceContext {
             tq_cache: None,
             mla_cache: None,
             mla_v4_cache: None,
+            v41_cache: None,
             sequence_id: next_sequence_id(),
         }
     }
@@ -460,6 +480,9 @@ impl InferenceContext {
         }
         if let Some(ref mut v4) = self.mla_v4_cache {
             v4.reset();
+        }
+        if let Some(ref mut v41) = self.v41_cache {
+            v41.reset();
         }
     }
 

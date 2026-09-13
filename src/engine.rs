@@ -649,33 +649,6 @@ fn deepseek4_schedule_reads_as_v4(data: &crate::gguf::GgufData, arch_str: &str) 
 /// stay under clippy's `type_complexity` threshold).
 type SelectedModel = (Arc<dyn Backend>, Box<dyn Model>);
 
-/// DeepSeek-V4.1 placeholder: Plan 1 wires config + dispatch; the forward
-/// path lands in Plan 2. Any forward attempt fails loudly rather than
-/// running another architecture's math.
-struct DeepSeekV41Stub {
-    config: ModelConfig,
-}
-
-impl Model for DeepSeekV41Stub {
-    fn forward(
-        &self,
-        _tokens: &[u32],
-        _ctx: &mut InferenceContext,
-    ) -> crate::model::ModelResult<crate::tensor::Tensor> {
-        Err(crate::model::ModelError::UnsupportedArchitecture(
-            "DeepSeek-V4.1 forward lands in Plan 2".into(),
-        ))
-    }
-
-    fn config(&self) -> &ModelConfig {
-        &self.config
-    }
-
-    fn architecture(&self) -> Architecture {
-        Architecture::DeepSeekV41
-    }
-}
-
 impl Engine {
     /// Load a model and create an inference engine.
     ///
@@ -765,6 +738,27 @@ impl Engine {
                 cluster.model_path,
                 config.model_path
             );
+        }
+        if cluster.shards.is_empty() {
+            // Only an expert-parallel cluster validates without pipeline
+            // stages, and those are V41-only (V41 never reaches this
+            // pipeline entry). Anything else arriving here named expert
+            // workers for a model that has no expert-parallel path.
+            debug_assert!(
+                !cluster.expert_workers.is_empty(),
+                "validate() guarantees a shard-less cluster is an expert-mode one"
+            );
+            let arch_note = gguf
+                .data
+                .get_string("general.architecture")
+                .map_or("this checkpoint".to_string(), |a| {
+                    format!("architecture '{a}'")
+                });
+            return Err(EngineError::Other(format!(
+                "cluster config {cluster_path}: no [[shards]] pipeline stages, but \
+                 {arch_note} has no expert-parallel path (expert_workers are \
+                 DeepSeek-V4.1 only); add pipeline stages or drop the expert workers"
+            )));
         }
         // `use_gpu` in the TOML governs the SHARDS and is left alone: the
         // coordinator's --gpu says nothing about what the worker nodes have.
@@ -912,6 +906,164 @@ impl Engine {
         )))
     }
 
+    /// The Plan-1 V41 distributed refusal, worded once so the pipeline arm
+    /// and the expert-parallel fallback cannot drift apart.
+    fn v41_distributed_refusal() -> EngineError {
+        EngineError::Model(crate::model::ModelError::UnsupportedArchitecture(
+            crate::model::V41_DISTRIBUTED_UNSUPPORTED.to_string(),
+        ))
+    }
+
+    /// V41 + `--distributed`: expert-parallel iff the cluster names expert
+    /// workers, otherwise the Plan-1 refusal (pipeline layer sharding stays
+    /// refused; a cluster with neither mode has no V41 path either).
+    #[cfg(feature = "distributed")]
+    fn load_v41_distributed_or_refuse(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::ClusterConfig;
+
+        let cluster = ClusterConfig::from_file(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        if cluster.expert_workers.is_empty() {
+            return Err(Self::v41_distributed_refusal());
+        }
+        Self::load_v41_expert_parallel(config, gguf, tokenizer, cluster, cluster_path)
+    }
+
+    /// V41 + `--distributed` without the feature: the refusal stands —
+    /// there is no expert-parallel branch to take.
+    #[cfg(not(feature = "distributed"))]
+    fn load_v41_distributed_or_refuse(
+        _config: EngineConfig,
+        _gguf: GgufFile,
+        _tokenizer: Tokenizer,
+        _cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        Err(Self::v41_distributed_refusal())
+    }
+
+    /// Load a V41 model with Plan-3 expert-parallel MoE: the coordinator
+    /// runs the full non-expert path plus its own expert range locally and
+    /// fans the remaining ranges out to the cluster's expert workers.
+    ///
+    /// Fail-fast order (all loud at load, before any forward): partition
+    /// math against the checkpoint's expert count, wiring constraints
+    /// (`--gpu`, streaming, nonzero local start), worker handshake, then
+    /// the local model build. A worker that never answers, reports the
+    /// wrong range/version, or holds a different checkpoint aborts the
+    /// load — never a partial cluster.
+    ///
+    /// Requires a multi-thread tokio runtime on the calling thread: worker
+    /// connects and every sharded forward bridge into async with
+    /// `block_in_place`, exactly like the pipeline path.
+    #[cfg(feature = "distributed")]
+    fn load_v41_expert_parallel(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster: crate::distributed::ClusterConfig,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::expert::{connect_expert_workers, expert_dispatch_timeout};
+
+        // Expert count from the loaded checkpoint, not a constant: the
+        // partition must tile THIS file's experts (384 on the released
+        // V41). Read before the (expensive) weight load so a mis-tiled
+        // cluster fails without opening the weights.
+        let arch_key = gguf
+            .data
+            .get_string("general.architecture")
+            .unwrap_or("deepseek4");
+        let expert_count_key = format!("{arch_key}.expert_count");
+        let n_experts = gguf.data.get_u32(&expert_count_key).unwrap_or(0) as usize;
+        if n_experts == 0 {
+            return Err(EngineError::Other(format!(
+                "cluster config {cluster_path}: V41 expert-parallel needs a nonzero \
+                 {expert_count_key} in {}; the coordinator cannot validate the \
+                 expert partition without it",
+                config.model_path
+            )));
+        }
+        cluster
+            .validate_expert_partition(n_experts)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+
+        let (local_start, local_end) = cluster.local_experts;
+        if local_start != 0 {
+            return Err(EngineError::Other(format!(
+                "cluster config {cluster_path}: local_experts {local_start}..{local_end} \
+                 must start at 0 in Plan 3 (the sharded executor indexes local \
+                 experts by global id); tile the workers above the low range"
+            )));
+        }
+        if config.use_gpu {
+            return Err(EngineError::Other(
+                "--gpu has no expert-parallel path in Plan 3: V41 distributed \
+                 inference is CPU-only (attention, router and both expert legs \
+                 run on CPU); drop --gpu for this run"
+                    .into(),
+            ));
+        }
+        if config.streaming.as_ref().is_some_and(|s| s.enabled) {
+            return Err(EngineError::Other(format!(
+                "cluster config {cluster_path}: --streaming and expert-parallel both \
+                 own the coordinator's expert weights; Plan 3 needs the local \
+                 range resident, so drop --streaming for this run"
+            )));
+        }
+
+        let handle = crate::distributed::multi_thread_runtime().ok_or_else(|| {
+            EngineError::Other("distributed inference requires a multi-thread tokio runtime".into())
+        })?;
+        let remotes =
+            tokio::task::block_in_place(|| handle.block_on(connect_expert_workers(&cluster)))
+                .map_err(|e| EngineError::Other(format!("expert worker connect failed: {e}")))?;
+
+        tracing::info!(
+            "Loading V41 model weights (coordinator holds all non-expert weights + local experts {local_start}..{local_end}; fused tensors never resident)..."
+        );
+        let loader = ModelLoader::load(&config.model_path)?;
+        let model_config = loader.config().clone();
+        for remote in &remotes {
+            if remote.num_layers() as usize != model_config.num_layers {
+                return Err(EngineError::Other(format!(
+                    "expert worker '{}' serves {} layers but the coordinator's model \
+                     has {}; the worker loaded a different checkpoint",
+                    remote.name(),
+                    remote.num_layers(),
+                    model_config.num_layers
+                )));
+            }
+        }
+        let (backend, model) = Self::build_v41_coordinator_cpu_model(
+            &loader,
+            &model_config,
+            local_start..local_end,
+            remotes,
+            expert_dispatch_timeout(&cluster),
+        )?;
+
+        let tail = Self::gguf_tail(&gguf, &tokenizer, &config);
+        tracing::info!("Engine ready (V41 expert-parallel)");
+        Ok(Self {
+            gguf: Some(gguf),
+            model: Box::new(model),
+            tokenizer,
+            config: model_config,
+            backend,
+            sampler_config: tail.sampler_config,
+            chat_template: tail.chat_template,
+            add_bos: tail.add_bos,
+            engine_config: config,
+            expert_store: None,
+            cluster_max_sequences: None,
+        })
+    }
+
     /// Load from a GGUF model file (existing path).
     fn load_gguf(mut config: EngineConfig) -> Result<Self, EngineError> {
         tracing::info!("Loading GGUF model from: {}", config.model_path);
@@ -959,11 +1111,15 @@ impl Engine {
                 // `general.architecture` is lowercase by convention.
                 match crate::model::resolve_deepseek4_arch(&gguf.data, arch_str) {
                     Architecture::DeepSeekV41 => {
-                        return Err(EngineError::Model(
-                            crate::model::ModelError::UnsupportedArchitecture(
-                                crate::model::V41_DISTRIBUTED_UNSUPPORTED.to_string(),
-                            ),
-                        ));
+                        // Plan 3: a cluster naming expert workers takes the
+                        // expert-parallel branch; anything else (pipeline
+                        // shards, or neither) keeps the Plan-1 refusal.
+                        return Self::load_v41_distributed_or_refuse(
+                            config,
+                            gguf,
+                            tokenizer,
+                            &cluster_path,
+                        );
                     }
                     Architecture::DeepSeekV4 => {
                         // Three states: no schedule key at all, or a
@@ -1035,12 +1191,11 @@ impl Engine {
 
         let arch = loader.architecture();
         // M5: a `deepseek4` file promotes to V4.1 in the loader when its
-        // schedule contains 1/2 — an existing `deepseek4` checkpoint that
-        // used to load as V4 now loads as V4.1 (stub forward until Plan
-        // 2). Say so at promotion time, naming the file and the rule.
+        // schedule contains 1/2. Say so at promotion time, naming the
+        // file and the rule.
         if arch == Architecture::DeepSeekV41 {
             tracing::warn!(
-                "{}: schedule contains 1/2 → loading as DeepSeek-V4.1; forward errors until Plan 2",
+                "{}: schedule contains 1/2 → loading as DeepSeek-V4.1 (CPU forward, engram stubbed)",
                 config.model_path
             );
         }
@@ -1059,7 +1214,7 @@ impl Engine {
             let ds_model = crate::model::glm::build_glm_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
         } else if arch == Architecture::DeepSeekV41 {
-            Self::select_v41_model(&model_config, &config)?
+            Self::select_v41_model(&loader, &model_config, &config)?
         } else if arch == Architecture::DeepSeekV4 {
             let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
             Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
@@ -1245,7 +1400,7 @@ impl Engine {
                 let ds_model = crate::model::glm::build_glm_model(&loader)?;
                 Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
             } else if architecture == Architecture::DeepSeekV41 {
-                Self::select_v41_model(&model_config, &config)?
+                Self::select_v41_model(&loader, &model_config, &config)?
             } else if architecture == Architecture::DeepSeekV4 {
                 // GGUF-only for now (the SafeTensors side carries no V4
                 // fields); the builder says exactly what is missing.
@@ -2026,20 +2181,65 @@ impl Engine {
         )
     }
 
-    /// V41 model selection (Plan 1): the config parses, but there is no
-    /// forward path yet, so every load yields a CPU-backed stub whose
-    /// forward names Plan 2. `--gpu` degrades to CPU with a warning —
-    /// the same posture as the V4 non-CUDA fallback.
+    /// V41 model selection (Plan 2): builds the real CPU model. `--gpu`
+    /// degrades to CPU with a warning — Plan 2 has no GPU forward (same
+    /// posture as the V4 non-CUDA fallback).
     ///
-    /// Fallible: the loader validates `v41_attn` before dispatch, but the
-    /// stub is the last gate before a load succeeds, and a config reaching
-    /// here without a parsed schedule (or with degenerate grouped-O
-    /// geometry, or a short schedule) must fail `Engine::load` rather than
-    /// serve a stub for a model whose geometry was never validated.
+    /// Fallible: the loader validates `v41_attn` before dispatch, but this
+    /// is the last gate before a load succeeds, and a config reaching here
+    /// without a parsed schedule (or with degenerate grouped-O geometry,
+    /// or a short schedule) must fail `Engine::load` rather than serve a
+    /// model whose geometry was never validated.
+    ///
+    /// Engram is stubbed by default (the GGUF carries no engram tables, so
+    /// the builder always sets `engram_stubbed` when ids are present and
+    /// those layers run as identity): the loud refusal the brief reserves
+    /// for "required-but-absent AND not stubbed" has no reachable state on
+    /// this path, and is a warning instead of an error.
     fn select_v41_model(
+        source: &dyn crate::model::ModelSource,
         model_config: &ModelConfig,
         engine_config: &EngineConfig,
     ) -> Result<SelectedModel, EngineError> {
+        let (backend, model) = Self::build_v41_cpu_model(source, model_config, engine_config)?;
+        Ok((backend, Box::new(model)))
+    }
+
+    /// The concrete V41 CPU model behind [`Self::select_v41_model`],
+    /// exposed so the expert-parallel loader can enable sharding on it
+    /// before it is boxed as a trait object.
+    fn build_v41_cpu_model(
+        source: &dyn crate::model::ModelSource,
+        model_config: &ModelConfig,
+        engine_config: &EngineConfig,
+    ) -> Result<
+        (
+            Arc<dyn Backend>,
+            crate::model::deepseek_v41::DeepSeekV41Model,
+        ),
+        EngineError,
+    > {
+        Self::check_v41_attn_config(model_config)?;
+        if engine_config.use_gpu {
+            tracing::warn!(
+                "GPU requested but DeepSeek-V4.1 has no GPU forward yet (Plan 2); using CPU"
+            );
+        }
+        let model = crate::model::deepseek_v41::build_deepseek_v41_model(source)
+            .map_err(EngineError::Model)?;
+        if model.engram_stubbed {
+            tracing::warn!("DeepSeek-V4.1 engram layers run as identity (stubbed until Plan 4)");
+        }
+        Ok((Arc::new(crate::backend::cpu::CpuBackend::new()), model))
+    }
+
+    /// V41 attention-geometry gate shared by the single-node and
+    /// expert-parallel CPU builders: a config reaching either without a
+    /// parsed schedule (or with degenerate grouped-O geometry, or a short
+    /// schedule) fails `Engine::load` rather than serving a model whose
+    /// geometry was never validated. Worded once so the two builders
+    /// cannot drift apart.
+    fn check_v41_attn_config(model_config: &ModelConfig) -> Result<(), EngineError> {
         let attn = model_config.v41_attn.as_ref().ok_or_else(|| {
             EngineError::Model(crate::model::ModelError::MissingMetadata(
                 "deepseek4.attention.compress_ratios".to_string(),
@@ -2068,17 +2268,45 @@ impl Engine {
                 },
             ));
         }
-        if engine_config.use_gpu {
-            tracing::warn!(
-                "GPU requested but DeepSeek-V4.1 has no GPU forward yet (Plan 2); using CPU stub"
-            );
+        Ok(())
+    }
+
+    /// The expert-parallel twin of [`Self::build_v41_cpu_model`]: the
+    /// coordinator's local expert range is sliced from GGUF bytes without
+    /// ever materializing the fused tensors (the full fused set peaked the
+    /// live run). Gated strictly on expert-parallel mode — the single-node
+    /// builder above is untouched.
+    #[cfg(feature = "distributed")]
+    fn build_v41_coordinator_cpu_model(
+        loader: &ModelLoader,
+        model_config: &ModelConfig,
+        local_range: std::ops::Range<u32>,
+        remotes: Vec<crate::distributed::expert::RemoteExpert>,
+        timeout: std::time::Duration,
+    ) -> Result<
+        (
+            Arc<dyn Backend>,
+            crate::model::deepseek_v41::DeepSeekV41Model,
+        ),
+        EngineError,
+    > {
+        Self::check_v41_attn_config(model_config)?;
+        // `--gpu` and `--streaming` are refused in
+        // `load_v41_expert_parallel` before this runs (and the model
+        // builder refuses a streamed bank again at enable time), so there
+        // is no engine-config gate left here.
+        let model = crate::model::deepseek_v41::build_deepseek_v41_model_for_expert_parallel(
+            loader,
+            loader.gguf_file(),
+            local_range,
+            remotes,
+            timeout,
+        )
+        .map_err(EngineError::Model)?;
+        if model.engram_stubbed {
+            tracing::warn!("DeepSeek-V4.1 engram layers run as identity (stubbed until Plan 4)");
         }
-        Ok((
-            Arc::new(crate::backend::cpu::CpuBackend::new()),
-            Box::new(DeepSeekV41Stub {
-                config: model_config.clone(),
-            }),
-        ))
+        Ok((Arc::new(crate::backend::cpu::CpuBackend::new()), model))
     }
 
     /// Returns the generated text (not including the prompt).
@@ -3333,12 +3561,13 @@ mod tests {
         );
     }
 
-    /// Minimal 2-layer V41 GGUF: the V4 engine fixture above with a
-    /// `[0, 2]` schedule (so `detect_v41` promotes it to `DeepSeekV41`)
-    /// plus every `parse_v41_attn`-required key. Weights mirror the V4
-    /// fixture but are never read — Plan 1 dispatches to a stub before
-    /// any tensor is materialized.
-    fn write_tiny_v41_gguf_for_engine_test() -> (tempfile::TempDir, std::path::PathBuf) {
+    /// Minimal 2-layer V41 GGUF with the bare `deepseek4` tensor names the
+    /// Task 2 builder reads (ratios `[0, 2]`, kv/index source `[1]`,
+    /// candidate source `1` so `uses_candidates` always reads a published
+    /// mask, engram `[1]`, empty DSpark list). Weights mirror the
+    /// `deepseek_v41` fixture but are actually read — Plan 2 dispatches to
+    /// the real model.
+    fn write_v41_forward_gguf_for_engine_test() -> (tempfile::TempDir, std::path::PathBuf) {
         use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
 
         fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -3349,61 +3578,78 @@ mod tests {
                 .map(|i| (((i * 2654435761 + seed as usize) % 2000) as f32) / 1000.0 - 1.0)
                 .collect()
         }
+        fn u32s(vals: &[u32]) -> MetadataValue {
+            MetadataValue::Array(MetadataArray {
+                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+            })
+        }
+
+        const H: usize = 8;
+        const E: usize = 8;
+        const NH: usize = 2;
+        const HD: usize = 4;
+        const QL: usize = 4;
+        const NE: usize = 4;
+        const V: usize = 32;
+        const MULT: usize = 2;
+        const GROUPS: usize = 1;
+        const OLORA: usize = 2;
+        const IH: usize = 2;
+        const ID: usize = 2;
 
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("tiny_v41.gguf");
-        let arch = "deepseek4";
+        let hc_rows = MULT * H;
+        let hc_mix = (2 + MULT) * MULT;
 
         let b = GgufBuilder::new()
             .version(3)
-            .architecture(arch)
-            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(32))
-            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(8))
+            .architecture("deepseek4")
+            .metadata(
+                "v41.source_repo",
+                MetadataValue::String("deepseek-ai/DeepSeek-V4.1-Flash".into()),
+            )
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(V as u32))
+            .metadata(
+                "deepseek4.embedding_length",
+                MetadataValue::Uint32(H as u32),
+            )
             .metadata("deepseek4.block_count", MetadataValue::Uint32(2))
             .metadata("deepseek4.context_length", MetadataValue::Uint32(64))
             .metadata(
                 "deepseek4.attention.layer_norm_rms_epsilon",
                 MetadataValue::Float32(1e-6),
             )
-            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(2))
-            .metadata("deepseek4.attention.key_length", MetadataValue::Uint32(4))
-            .metadata("deepseek4.attention.value_length", MetadataValue::Uint32(4))
-            .metadata("deepseek4.attention.q_lora_rank", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.attention.head_count",
+                MetadataValue::Uint32(NH as u32),
+            )
+            .metadata(
+                "deepseek4.attention.key_length",
+                MetadataValue::Uint32(HD as u32),
+            )
+            .metadata(
+                "deepseek4.attention.value_length",
+                MetadataValue::Uint32(HD as u32),
+            )
+            .metadata("deepseek4.rope.dimension_count", MetadataValue::Uint32(2))
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(NE as u32))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(E as u32),
+            )
+            .metadata("deepseek4.expert_shared_count", MetadataValue::Uint32(1))
             .metadata(
                 "deepseek4.attention.sliding_window",
                 MetadataValue::Uint32(4),
             )
-            .metadata("deepseek4.rope.dimension_count", MetadataValue::Uint32(2))
-            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
-            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
-            .metadata("deepseek4.expert_gating_func", MetadataValue::Uint32(4))
-            .metadata(
-                "deepseek4.expert_feed_forward_length",
-                MetadataValue::Uint32(8),
-            )
-            .metadata("deepseek4.expert_shared_count", MetadataValue::Uint32(1))
-            .metadata("deepseek4.expert_weights_norm", MetadataValue::Bool(true))
-            .metadata(
-                "deepseek4.attention.compress_ratios",
-                MetadataValue::Array(MetadataArray {
-                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(2)],
-                }),
-            )
-            .metadata(
-                "deepseek4.attention.kv_source_layer_ids",
-                MetadataValue::Array(MetadataArray {
-                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(0)],
-                }),
-            )
-            .metadata(
-                "deepseek4.attention.index_source_layer_ids",
-                MetadataValue::Array(MetadataArray {
-                    values: vec![MetadataValue::Uint32(0), MetadataValue::Uint32(0)],
-                }),
-            )
+            .metadata("deepseek4.attention.compress_ratios", u32s(&[0, 2]))
+            .metadata("deepseek4.attention.kv_source_layer_ids", u32s(&[1]))
+            .metadata("deepseek4.attention.index_source_layer_ids", u32s(&[1]))
             .metadata(
                 "deepseek4.attention.candidate_source_layer_id",
-                MetadataValue::Uint32(0),
+                MetadataValue::Uint32(1),
             )
             .metadata(
                 "deepseek4.attention.candidate_topk_blocks",
@@ -3411,53 +3657,34 @@ mod tests {
             )
             .metadata(
                 "deepseek4.attention.candidate_block_size",
-                MetadataValue::Uint32(16),
+                MetadataValue::Uint32(2),
             )
             .metadata(
                 "deepseek4.attention.indexer.head_count",
-                MetadataValue::Uint32(2),
+                MetadataValue::Uint32(IH as u32),
             )
             .metadata(
                 "deepseek4.attention.indexer.key_length",
-                MetadataValue::Uint32(4),
+                MetadataValue::Uint32(ID as u32),
             )
             .metadata(
                 "deepseek4.attention.indexer.top_k",
-                MetadataValue::Uint32(8),
-            )
-            .metadata(
-                "deepseek4.attention.compress_rope_freq_base",
-                MetadataValue::Float32(160000.0),
-            )
-            .metadata(
-                "deepseek4.attention.output_group_count",
-                MetadataValue::Uint32(1),
-            )
-            .metadata(
-                "deepseek4.attention.output_lora_rank",
                 MetadataValue::Uint32(2),
             )
             .metadata(
-                "deepseek4.attention.engram_layer_ids",
-                MetadataValue::Array(MetadataArray {
-                    values: vec![MetadataValue::Uint32(1)],
-                }),
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(10000.0),
             )
             .metadata(
-                "deepseek4.attention.dspark_target_layer_ids",
-                MetadataValue::Array(MetadataArray {
-                    values: vec![MetadataValue::Uint32(1)],
-                }),
-            )
-            .metadata("deepseek4.hyper_connection.count", MetadataValue::Uint32(2))
-            .metadata(
-                "deepseek4.hyper_connection.sinkhorn_iterations",
-                MetadataValue::Uint32(20),
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(GROUPS as u32),
             )
             .metadata(
-                "deepseek4.hyper_connection.epsilon",
-                MetadataValue::Float32(1e-6),
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(OLORA as u32),
             )
+            .metadata("deepseek4.attention.engram_layer_ids", u32s(&[1]))
+            .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[]))
             .metadata(
                 "tokenizer.ggml.tokens",
                 MetadataValue::Array(MetadataArray {
@@ -3467,87 +3694,144 @@ mod tests {
                 }),
             );
 
-        let mut b = b;
-        let put = |b: GgufBuilder, name: String, dims: Vec<u64>, vals: Vec<f32>| {
-            let bytes = f32_bytes(&vals);
-            b.tensor(TensorToWrite::new(&name, dims, GgmlType::F32, bytes))
-        };
-        b = put(
-            b,
-            "token_embd.weight".into(),
-            vec![8, 32],
-            varied(8 * 32, 1),
-        );
-        b = put(b, "output_norm.weight".into(), vec![8], varied(8, 2));
-        b = put(b, "output.weight".into(), vec![8, 32], varied(8 * 32, 3));
-        b = put(b, "output_hc_fn.weight".into(), vec![16, 2], varied(32, 4));
-        b = put(b, "output_hc_base.weight".into(), vec![2], varied(2, 5));
-        b = put(b, "output_hc_scale.weight".into(), vec![1], vec![1.0]);
+        let mut owned: Vec<(String, Vec<u64>, Vec<f32>)> = vec![
+            (
+                "token_embd".to_string(),
+                vec![H as u64, V as u64],
+                varied(H * V, 1),
+            ),
+            ("output_norm".to_string(), vec![H as u64], varied(H, 2)),
+            (
+                "output".to_string(),
+                vec![H as u64, V as u64],
+                varied(H * V, 3),
+            ),
+        ];
         for layer in 0..2 {
             let p = format!("blk.{layer}");
             let t = |n: &str| format!("{p}.{n}");
-            let s = 100 * (layer as u32 + 1);
-            b = put(b, t("attn_norm.weight"), vec![8], varied(8, s));
-            b = put(b, t("attn_q_a.weight"), vec![8, 4], varied(32, s + 1));
-            b = put(b, t("attn_q_a_norm.weight"), vec![4], varied(4, s + 2));
-            b = put(b, t("attn_q_b.weight"), vec![4, 8], varied(32, s + 3));
-            b = put(b, t("attn_kv.weight"), vec![8, 4], varied(32, s + 4));
-            b = put(b, t("attn_kv_a_norm.weight"), vec![4], varied(4, s + 5));
-            b = put(b, t("attn_sinks.weight"), vec![2], varied(2, s + 6));
-            b = put(b, t("attn_output_a.weight"), vec![8, 2], varied(16, s + 7));
-            b = put(b, t("attn_output_b.weight"), vec![2, 8], varied(16, s + 8));
-            b = put(b, t("ffn_norm.weight"), vec![8], varied(8, s + 9));
-            b = put(b, t("ffn_gate_inp.weight"), vec![8, 4], varied(32, s + 10));
-            b = put(b, t("exp_probs_b.bias"), vec![4], varied(4, s + 11));
-            b = put(
-                b,
-                t("ffn_gate_exps.weight"),
-                vec![8, 8, 4],
-                varied(256, s + 12),
-            );
-            b = put(
-                b,
-                t("ffn_up_exps.weight"),
-                vec![8, 8, 4],
-                varied(256, s + 13),
-            );
-            b = put(
-                b,
-                t("ffn_down_exps.weight"),
-                vec![8, 8, 4],
-                varied(256, s + 14),
-            );
-            b = put(
-                b,
-                t("ffn_gate_shexp.weight"),
-                vec![8, 8],
-                varied(64, s + 15),
-            );
-            b = put(b, t("ffn_up_shexp.weight"), vec![8, 8], varied(64, s + 16));
-            b = put(
-                b,
-                t("ffn_down_shexp.weight"),
-                vec![8, 8],
-                varied(64, s + 17),
-            );
-            b = put(b, t("hc_attn_fn.weight"), vec![16, 8], varied(128, s + 18));
-            b = put(b, t("hc_attn_base.weight"), vec![8], varied(8, s + 19));
-            b = put(b, t("hc_attn_scale.weight"), vec![3], varied(3, s + 20));
-            b = put(b, t("hc_ffn_fn.weight"), vec![16, 8], varied(128, s + 21));
-            b = put(b, t("hc_ffn_base.weight"), vec![8], varied(8, s + 22));
-            b = put(b, t("hc_ffn_scale.weight"), vec![3], varied(3, s + 23));
+            owned.extend([
+                (t("attn_norm"), vec![H as u64], varied(H, 10)),
+                (t("attn_q_a"), vec![H as u64, QL as u64], varied(H * QL, 11)),
+                (t("attn_q_a_norm"), vec![QL as u64], varied(QL, 12)),
+                (
+                    t("attn_q_b"),
+                    vec![QL as u64, (NH * HD) as u64],
+                    varied(QL * NH * HD, 13),
+                ),
+                (t("attn_kv"), vec![H as u64, HD as u64], varied(H * HD, 14)),
+                (t("attn_kv_a_norm"), vec![HD as u64], varied(HD, 15)),
+                (t("attn_sinks"), vec![NH as u64], varied(NH, 16)),
+                (
+                    t("attn_output_a"),
+                    vec![(NH * HD / GROUPS) as u64, (GROUPS * OLORA) as u64],
+                    varied(NH * HD * OLORA, 17),
+                ),
+                (
+                    t("attn_output_b"),
+                    vec![(GROUPS * OLORA) as u64, H as u64],
+                    varied(GROUPS * OLORA * H, 18),
+                ),
+                (t("ffn_norm"), vec![H as u64], varied(H, 19)),
+                (
+                    t("ffn_gate_inp"),
+                    vec![H as u64, NE as u64],
+                    varied(H * NE, 20),
+                ),
+                (t("exp_probs_b"), vec![NE as u64], varied(NE, 21)),
+                (t("exp_probs_b_vl"), vec![NE as u64], varied(NE, 22)),
+                (
+                    t("ffn_gate_exps"),
+                    vec![H as u64, E as u64, NE as u64],
+                    varied(H * E * NE, 23),
+                ),
+                (
+                    t("ffn_up_exps"),
+                    vec![H as u64, E as u64, NE as u64],
+                    varied(H * E * NE, 24),
+                ),
+                (
+                    t("ffn_down_exps"),
+                    vec![E as u64, H as u64, NE as u64],
+                    varied(E * H * NE, 25),
+                ),
+                (
+                    t("ffn_gate_shexp"),
+                    vec![H as u64, E as u64],
+                    varied(H * E, 26),
+                ),
+                (
+                    t("ffn_up_shexp"),
+                    vec![H as u64, E as u64],
+                    varied(H * E, 27),
+                ),
+                (
+                    t("ffn_down_shexp"),
+                    vec![E as u64, H as u64],
+                    varied(E * H, 28),
+                ),
+                (
+                    t("hc_attn_fn"),
+                    vec![hc_rows as u64, hc_mix as u64],
+                    varied(hc_rows * hc_mix, 29),
+                ),
+                (t("hc_attn_base"), vec![hc_mix as u64], varied(hc_mix, 30)),
+                (t("hc_attn_scale"), vec![3], varied(3, 31)),
+                (
+                    t("hc_ffn_fn"),
+                    vec![hc_rows as u64, hc_mix as u64],
+                    varied(hc_rows * hc_mix, 32),
+                ),
+                (t("hc_ffn_base"), vec![hc_mix as u64], varied(hc_mix, 33)),
+                (t("hc_ffn_scale"), vec![3], varied(3, 34)),
+            ]);
+            if layer == 1 {
+                owned.extend([
+                    (
+                        t("attn_compressor_kv"),
+                        vec![H as u64, HD as u64],
+                        varied(H * HD, 35),
+                    ),
+                    (
+                        t("attn_compressor_gate"),
+                        vec![H as u64, HD as u64],
+                        varied(H * HD, 36),
+                    ),
+                    (t("attn_compressor_norm"), vec![HD as u64], varied(HD, 37)),
+                    (
+                        t("indexer.attn_q_b"),
+                        vec![QL as u64, (IH * ID) as u64],
+                        varied(QL * IH * ID, 38),
+                    ),
+                    (
+                        t("indexer.proj"),
+                        vec![H as u64, IH as u64],
+                        varied(H * IH, 39),
+                    ),
+                    (
+                        t("indexer.attn_k"),
+                        vec![HD as u64, ID as u64],
+                        varied(HD * ID, 40),
+                    ),
+                    (t("indexer.k_norm"), vec![ID as u64], varied(ID, 41)),
+                ]);
+            }
         }
-
+        let mut b = b;
+        for (name, dims, values) in &owned {
+            let bytes = f32_bytes(values);
+            b = b.tensor(TensorToWrite::new(name, dims.clone(), GgmlType::F32, bytes));
+        }
         b.write_to_file(&path).expect("write tiny V41 gguf");
         (dir, path)
     }
 
-    /// The V41 dispatch arm loads a real fixture through `Engine::load` on
-    /// the CPU backend; forward must fail loudly naming Plan 2 rather than
-    /// running another architecture's math.
+    /// The V41 dispatch arm loads the fixture through `Engine::load` on
+    /// the CPU backend and runs a real forward: `[1, 2, 3]` yields finite,
+    /// non-zero vocab logits (Task 5 e2e).
     #[test]
-    fn v41_dispatch_selects_cpu_stub_and_refuses_distributed() {
-        let (_dir, path) = write_tiny_v41_gguf_for_engine_test();
+    fn v41_dispatch_runs_real_forward_on_cpu() {
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
         let engine = Engine::load(EngineConfig {
             model_path: path.to_string_lossy().into_owned(),
             use_gpu: false,
@@ -3564,24 +3848,28 @@ mod tests {
             engine.model_config().v41_attn.is_some(),
             "a dispatched V41 engine must carry the parsed CSA2 config"
         );
-        let err = engine
+        let logits = engine
             .model()
             .forward(&[1, 2, 3], &mut engine.create_inference_context())
-            .unwrap_err();
-        match err {
-            crate::model::ModelError::UnsupportedArchitecture(msg) => {
-                assert!(msg.contains("Plan 2"), "got: {msg}");
-            }
-            other => panic!("expected UnsupportedArchitecture, got: {other:?}"),
-        }
+            .expect("V41 forward must run, not refuse");
+        assert_eq!(logits.shape(), &[32]);
+        let data = logits.as_f32().unwrap();
+        assert!(
+            data.iter().all(|v| v.is_finite()),
+            "V41 engine logits must be finite"
+        );
+        assert!(
+            data.iter().any(|&v| v != 0.0),
+            "V41 engine logits must be non-zero"
+        );
     }
 
-    /// `--gpu` on a V41 model degrades to the CPU stub — the same posture
-    /// as the V4 non-CUDA fallback: load succeeds, the backend is CPU, the
-    /// architecture is V41, and forward still names Plan 2.
+    /// `--gpu` on a V41 model degrades to CPU — the same posture as the
+    /// V4 non-CUDA fallback: load succeeds, the backend is CPU, the
+    /// architecture is V41, and forward runs the real CPU path.
     #[test]
-    fn v41_with_gpu_requested_degrades_to_cpu_stub() {
-        let (_dir, path) = write_tiny_v41_gguf_for_engine_test();
+    fn v41_with_gpu_requested_degrades_to_cpu_and_runs_forward() {
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
         let engine = Engine::load(EngineConfig {
             model_path: path.to_string_lossy().into_owned(),
             use_gpu: true,
@@ -3594,27 +3882,56 @@ mod tests {
             Architecture::DeepSeekV41,
             "a degraded V41 engine must still report the V41 identity"
         );
-        let err = engine
+        let logits = engine
             .model()
             .forward(&[1, 2, 3], &mut engine.create_inference_context())
-            .unwrap_err();
-        assert!(err.to_string().contains("Plan 2"), "got: {err}");
+            .expect("V41 forward must run on the degraded CPU path");
+        assert_eq!(logits.shape(), &[32]);
+        assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
     }
 
     /// `select_v41_model` validates the parsed CSA2 config at both dispatch
     /// sites: a missing schedule, zeroed grouped-O geometry, or a schedule
     /// shorter than the layer count fails `Engine::load` instead of serving
-    /// a stub for a model whose geometry was never validated.
+    /// a model whose geometry was never validated. The source is never
+    /// touched on these paths (validation precedes the build), so a dummy
+    /// source suffices.
     #[test]
     fn select_v41_model_rejects_unvalidated_configs() {
-        use crate::model::{ModelError, V41AttnConfig};
+        use crate::model::{ModelError, ModelResult, ModelSource, V41AttnConfig};
+        use crate::tensor::Tensor;
 
-        fn config_with(attn: Option<V41AttnConfig>) -> ModelConfig {
-            ModelConfig {
+        struct DummySource {
+            config: ModelConfig,
+        }
+        impl ModelSource for DummySource {
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn config_mut(&mut self) -> &mut ModelConfig {
+                &mut self.config
+            }
+            fn architecture(&self) -> Architecture {
+                Architecture::DeepSeekV41
+            }
+            fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+                Err(crate::model::ModelError::MissingTensor(name.into()))
+            }
+            fn try_load_tensor(&self, _name: &str) -> ModelResult<Option<Tensor>> {
+                Ok(None)
+            }
+        }
+
+        fn config_with(attn: Option<V41AttnConfig>) -> (DummySource, ModelConfig) {
+            let config = ModelConfig {
                 num_layers: 2,
                 v41_attn: attn,
                 ..Default::default()
-            }
+            };
+            let source = DummySource {
+                config: config.clone(),
+            };
+            (source, config)
         }
         fn valid_attn() -> V41AttnConfig {
             V41AttnConfig {
@@ -3626,15 +3943,9 @@ mod tests {
         }
         let engine_config = EngineConfig::default();
 
-        // Ok-path unchanged: a validated config selects the CPU stub.
-        let (backend, model) =
-            Engine::select_v41_model(&config_with(Some(valid_attn())), &engine_config)
-                .expect("a validated V41 config must select the CPU stub");
-        assert_eq!(backend.name(), "cpu");
-        assert_eq!(model.architecture(), Architecture::DeepSeekV41);
-
         // Missing schedule.
-        let err = Engine::select_v41_model(&config_with(None), &engine_config)
+        let (source, config) = config_with(None);
+        let err = Engine::select_v41_model(&source, &config, &engine_config)
             .err()
             .expect("a V41 config without v41_attn must fail");
         match err {
@@ -3647,7 +3958,8 @@ mod tests {
         // Zeroed grouped-O geometry.
         let mut zeroed = valid_attn();
         zeroed.o_groups = 0;
-        let err = Engine::select_v41_model(&config_with(Some(zeroed)), &engine_config)
+        let (source, config) = config_with(Some(zeroed));
+        let err = Engine::select_v41_model(&source, &config, &engine_config)
             .err()
             .expect("zeroed grouped-O geometry must fail");
         match err {
@@ -3660,7 +3972,8 @@ mod tests {
         // Schedule shorter than the layer count.
         let mut short = valid_attn();
         short.compress_ratios = vec![2];
-        let err = Engine::select_v41_model(&config_with(Some(short)), &engine_config)
+        let (source, config) = config_with(Some(short));
+        let err = Engine::select_v41_model(&source, &config, &engine_config)
             .err()
             .expect("a short schedule must fail");
         match err {
@@ -3759,12 +4072,33 @@ mod tests {
     /// cluster setup runs (mirrors the V4 refusal; the `deepseek4` arch
     /// string promotes to V41 via the schedule discriminator, so the
     /// refusal must name V4.1/Plan 3, not V4).
+    ///
+    /// The cluster names pipeline shards but no expert workers, so Plan 3
+    /// has no expert-parallel branch to take: the Plan-1 refusal stands.
+    /// (Task 4: the file must now exist — the coordinator reads the TOML
+    /// to decide pipeline vs expert-parallel before refusing.)
     #[test]
     fn v41_with_distributed_cluster_is_refused_before_setup() {
-        let (_dir, path) = write_tiny_v41_gguf_for_engine_test();
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-pipeline.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+
+[[shards]]
+name = "a"
+address = "127.0.0.1:50051"
+
+[[shards]]
+name = "b"
+address = "127.0.0.1:50052"
+"#,
+        )
+        .unwrap();
         let config = EngineConfig {
             model_path: path.to_string_lossy().into_owned(),
-            distributed_cluster: Some("/nonexistent/cluster.toml".into()),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
             ..Default::default()
         };
         let err = Engine::load(config)
@@ -3774,6 +4108,261 @@ mod tests {
         assert!(
             msg.contains("DeepSeek-V4.1") && msg.contains("Plan 3"),
             "the refusal must name the model and the plan, got: {msg}"
+        );
+    }
+
+    /// V41 pipeline (layer-range) sharding stays refused under Plan 3:
+    /// only expert-parallel is allowed, and a cluster pinning layers to
+    /// stages takes the same refusal as before.
+    #[test]
+    fn v41_pipeline_layers_still_refused() {
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-layers.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+
+[[shards]]
+name = "a"
+address = "127.0.0.1:50051"
+layer_start = 0
+layer_end = 1
+
+[[shards]]
+name = "b"
+address = "127.0.0.1:50052"
+layer_start = 1
+layer_end = 2
+"#,
+        )
+        .unwrap();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let err = Engine::load(config)
+            .err()
+            .expect("V41 + pipeline layer ranges must stay refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DeepSeek-V4.1") && msg.contains("Plan 3"),
+            "the pipeline refusal must be unchanged, got: {msg}"
+        );
+    }
+
+    /// Expert-parallel V41 over two real loopback workers is bit-identical
+    /// to the single-node run: same file, same tokens, same bytes. The
+    /// local range holds a single expert (0..1) with top-k 2, so EVERY
+    /// selection is forced onto a remote leg — an all-local routing would
+    /// still pass an equality check without ever touching the wire.
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn v41_expert_parallel_matches_single_node() {
+        use crate::distributed::ExpertShardServer;
+
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let gguf_str = path.to_string_lossy().into_owned();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p1 = l1.local_addr().unwrap().port();
+            let p2 = l2.local_addr().unwrap().port();
+            let s1 = ExpertShardServer::load("w1", &path, 1, 2).expect("worker 1..2 must load");
+            let s2 = ExpertShardServer::load("w2", &path, 2, 4).expect("worker 2..4 must load");
+            tokio::spawn(async move {
+                s1.serve_on(l1).await.unwrap();
+            });
+            tokio::spawn(async move {
+                s2.serve_on(l2).await.unwrap();
+            });
+
+            let cluster = _dir.path().join("cluster-experts.toml");
+            std::fs::write(
+                &cluster,
+                format!(
+                    r#"
+model_path = "{gguf_str}"
+local_experts = [0, 1]
+
+[[expert_workers]]
+name = "w1"
+address = "127.0.0.1:{p1}"
+expert_start = 1
+expert_end = 2
+
+[[expert_workers]]
+name = "w2"
+address = "127.0.0.1:{p2}"
+expert_start = 2
+expert_end = 4
+"#
+                ),
+            )
+            .unwrap();
+
+            let sharded = Engine::load(EngineConfig {
+                model_path: gguf_str.clone(),
+                distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .expect("expert-parallel load must succeed");
+            let single = Engine::load(EngineConfig {
+                model_path: gguf_str,
+                ..Default::default()
+            })
+            .expect("single-node load must succeed");
+
+            let tokens = [1u32, 2, 3];
+            let got = sharded
+                .model()
+                .forward(&tokens, &mut sharded.create_inference_context())
+                .expect("sharded forward must run");
+            let want = single
+                .model()
+                .forward(&tokens, &mut single.create_inference_context())
+                .expect("single-node forward must run");
+            assert_eq!(
+                got.as_f32().unwrap(),
+                want.as_f32().unwrap(),
+                "expert-parallel forward must be bit-identical to single-node"
+            );
+        });
+    }
+
+    /// `--gpu` has no expert-parallel path in Plan 3 (V41 distributed is
+    /// CPU-only): the combination is a loud error, not a silent fallback.
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn v41_expert_parallel_refuses_gpu() {
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-gpu.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+local_experts = [0, 2]
+
+[[expert_workers]]
+name = "w1"
+address = "127.0.0.1:50052"
+expert_start = 2
+expert_end = 3
+
+[[expert_workers]]
+name = "w2"
+address = "127.0.0.1:50053"
+expert_start = 3
+expert_end = 4
+"#,
+        )
+        .unwrap();
+        let err = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            use_gpu: true,
+            ..Default::default()
+        })
+        .err()
+        .expect("--gpu + distributed V41 must be refused");
+        assert!(
+            err.to_string().contains("--gpu"),
+            "the refusal must name the flag, got: {err}"
+        );
+    }
+
+    /// Streaming (disk-backed experts) and expert-parallel (dense local
+    /// experts) both own the coordinator's expert weights: the combination
+    /// is refused at load rather than resolved silently either way.
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn v41_expert_parallel_refuses_streaming() {
+        use crate::model::streaming::StreamingConfig;
+
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-streaming.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+local_experts = [0, 2]
+
+[[expert_workers]]
+name = "w1"
+address = "127.0.0.1:50052"
+expert_start = 2
+expert_end = 3
+
+[[expert_workers]]
+name = "w2"
+address = "127.0.0.1:50053"
+expert_start = 3
+expert_end = 4
+"#,
+        )
+        .unwrap();
+        let err = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            streaming: Some(StreamingConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .err()
+        .expect("streaming + distributed V41 must be refused");
+        assert!(
+            err.to_string().contains("streaming"),
+            "the refusal must name streaming, got: {err}"
+        );
+    }
+
+    /// The coordinator's local experts are densely indexed from global 0
+    /// (the sharded executor's contract): a tiling whose local range does
+    /// not start at 0 validates as partition math but is refused at wiring,
+    /// loudly, before any worker is dialed.
+    #[test]
+    #[cfg(feature = "distributed")]
+    fn v41_expert_parallel_requires_local_range_from_zero() {
+        let (_dir, path) = write_v41_forward_gguf_for_engine_test();
+        let cluster = _dir.path().join("cluster-nonzero.toml");
+        std::fs::write(
+            &cluster,
+            r#"
+model_path = "model.gguf"
+local_experts = [2, 4]
+
+[[expert_workers]]
+name = "w1"
+address = "127.0.0.1:50052"
+expert_start = 0
+expert_end = 1
+
+[[expert_workers]]
+name = "w2"
+address = "127.0.0.1:50053"
+expert_start = 1
+expert_end = 2
+"#,
+        )
+        .unwrap();
+        let err = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .err()
+        .expect("nonzero local start must be refused");
+        assert!(
+            err.to_string().contains("2..4"),
+            "the refusal must name the local range, got: {err}"
         );
     }
 }

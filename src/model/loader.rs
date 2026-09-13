@@ -236,7 +236,7 @@ pub(crate) struct V41Sidecar {
 /// `MissingMetadata` errors. A present-but-unparsable file warns loudly
 /// and is treated as absent (never a silent misload, never a hard load
 /// error for a file the GGUF alone might not need).
-fn load_v41_sidecar(gguf_path: &Path) -> Option<V41Sidecar> {
+pub(crate) fn load_v41_sidecar(gguf_path: &Path) -> Option<V41Sidecar> {
     let dir = if gguf_path.is_dir() {
         gguf_path.to_path_buf()
     } else {
@@ -320,6 +320,66 @@ fn sc_u32(arch: &str, suffix: &str, value: Option<usize>) -> ModelResult<Option<
             })
         })
         .transpose()
+}
+
+/// V41 expert-FFN length fallback.
+///
+/// The staged V41 GGUF carries `{arch}.feed_forward_length` (= 2304,
+/// SHA-verified in shard-1 metadata) and no
+/// `{arch}.expert_feed_forward_length`, so the shared MoE read below yields
+/// 0 and `build_deepseek_v41_model` refuses the load before any token.
+/// Controller ruling (binding): V41 is always MoE with no dense FFN, so
+/// resolve `expert_intermediate_size` as GGUF `expert_feed_forward_length`
+/// (nonzero wins) → GGUF `feed_forward_length` → sidecar
+/// `moe_intermediate_size` → loud error, never a silent 0.
+///
+/// The GGUF `expert_feed_forward_length` value wins when nonzero (it was
+/// already read by the shared line); this fallback only fires on 0, so
+/// files that load today resolve byte-identically.
+///
+/// Present-but-unparseable GGUF keys are `InvalidMetadata` (the same
+/// present-vs-absent rule as `req_u32`): falling back past corruption
+/// would mask a damaged file. Absent-everywhere is `MissingMetadata`
+/// naming all three keys.
+pub(crate) fn resolve_v41_expert_ffn(
+    data: &GgufData,
+    arch: &str,
+    expert_ffn: usize,
+    sidecar: Option<&V41Sidecar>,
+) -> ModelResult<usize> {
+    if expert_ffn != 0 {
+        return Ok(expert_ffn);
+    }
+    let ffn_key = format!("{arch}.feed_forward_length");
+    if let Some(v) = data.get_u32(&ffn_key) {
+        if v != 0 {
+            tracing::warn!(
+                "{arch}.expert_feed_forward_length absent; using {ffn_key} ({v}) as the V41 expert FFN length"
+            );
+            return Ok(v as usize);
+        }
+        // Present-but-zero: not a usable width; fall through to the
+        // sidecar (absent-everywhere still errors loudly below).
+    } else if data.metadata.contains_key(&ffn_key) {
+        return Err(ModelError::InvalidMetadata {
+            key: ffn_key,
+            message: "expected a Uint32 value".into(),
+        });
+    }
+    if let Some(m) = sidecar.and_then(|s| s.hf.moe_intermediate_size)
+        && m != 0
+    {
+        tracing::warn!(
+            "{arch}.expert_feed_forward_length and {ffn_key} absent; using sidecar {} moe_intermediate_size ({m}) as the V41 expert FFN length",
+            sidecar
+                .map(|s| s.path.display().to_string())
+                .unwrap_or_default(),
+        );
+        return Ok(m);
+    }
+    Err(ModelError::MissingMetadata(format!(
+        "{arch}.expert_feed_forward_length (V41 expert FFN length: {ffn_key} absent and sidecar moe_intermediate_size absent)"
+    )))
 }
 
 /// Required layer-id-list reader for V41 metadata (H2b): strict element
@@ -451,7 +511,9 @@ fn parse_v41_schedule(
 /// Validate a sidecar-sourced V41 schedule with the same strictness as
 /// the GGUF path: absurdly overlong is rejected before use (M2), the
 /// first `num_layers` entries must be in `{0, 1, 2}`, mildly overlong
-/// warns (naming the sidecar file) and truncates.
+/// warns (naming the sidecar file) and truncates — and the dropped
+/// trailing entries must be all-zero padding, else `InvalidMetadata`
+/// naming the first bad index/value (same rule as the GGUF path).
 fn check_v41_sidecar_schedule(
     ratios_key: &str,
     sched: Vec<u32>,
@@ -485,12 +547,26 @@ fn check_v41_sidecar_schedule(
         }
     }
     if sched.len() > num_layers {
+        if let Some((j, &v)) = sched
+            .iter()
+            .enumerate()
+            .skip(num_layers)
+            .find(|(_, v)| **v != 0)
+        {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key.to_owned(),
+                message: format!(
+                    "compress_ratios[{j}] = {v} (trailing entry past num_layers {num_layers} must be 0)"
+                ),
+            });
+        }
         tracing::warn!(
-            "sidecar {} compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored",
+            "sidecar {} compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored: {:?}",
             sidecar
                 .map(|s| s.path.display().to_string())
                 .unwrap_or_default(),
-            sched.len()
+            sched.len(),
+            &sched[num_layers..]
         );
     }
     Ok(sched.into_iter().take(num_layers).collect())
@@ -812,10 +888,28 @@ pub(crate) fn parse_v41_attn_with_sidecar(
     if ratios.len() > num_layers {
         // Overlong schedules are accepted with a warning, mirroring V4:
         // the real checkpoint may carry spare trailing entries past its
-        // layer count.
+        // layer count. Those spares must be all-zero padding: a nonzero
+        // trailing entry is a file bug the truncation would silently
+        // amputate, so it refuses the load naming the first bad
+        // index/value.
+        let ratios_key = format!("{arch}.attention.compress_ratios");
+        if let Some((j, &v)) = ratios
+            .iter()
+            .enumerate()
+            .skip(num_layers)
+            .find(|(_, v)| **v != 0)
+        {
+            return Err(ModelError::InvalidMetadata {
+                key: ratios_key,
+                message: format!(
+                    "compress_ratios[{j}] = {v} (trailing entry past num_layers {num_layers} must be 0)"
+                ),
+            });
+        }
         tracing::warn!(
-            "compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored",
-            ratios.len()
+            "compress_ratios len {} > num_layers {num_layers}; extra trailing entries ignored: {:?}",
+            ratios.len(),
+            &ratios[num_layers..]
         );
     }
     if let Some(sc) = sidecar {
@@ -1016,6 +1110,17 @@ impl ModelLoader {
             shared_bytes,
             shared_tensors,
         }
+    }
+
+    /// Borrow the retained memory-mapped GGUF.
+    ///
+    /// The expert-parallel coordinator slices its local expert range
+    /// straight from these bytes (never materializing the fused tensors),
+    /// reusing the same mapping the dense weights load from rather than
+    /// opening the file twice.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn gguf_file(&self) -> &GgufFile {
+        &self.gguf
     }
 
     /// Build only the layers in `range`, as a pipeline shard does.
@@ -1446,7 +1551,7 @@ impl ModelLoader {
 
         // Get core configuration
         // Try multiple methods to determine vocab size
-        let vocab_size = get_u32(&format!("{}.vocab_size", arch))
+        let mut vocab_size = get_u32(&format!("{}.vocab_size", arch))
             .or_else(|_| get_u32("tokenizer.ggml.vocab_size"))
             .map(|v| v as usize)
             .unwrap_or_else(|_| {
@@ -1466,6 +1571,36 @@ impl ModelLoader {
                 // Default
                 32000
             });
+        // V41 only: the staged file carries no tokenizer block at all, so
+        // the shared chain above bottoms out at the 32000 default while the
+        // sibling `config.json` carries the real vocab (129280). When none
+        // of the three GGUF vocab sources exist AND the
+        // `token_embd.weight`-shape probe misses, prefer the sidecar value.
+        // The probe is a vocab source too: a file whose embedding shape
+        // already fixed the vocab must keep it even with a sidecar on disk.
+        // GGUF-present keys always win; other families keep the shared
+        // chain untouched.
+        if matches!(architecture, Architecture::DeepSeekV41)
+            && !gguf
+                .data
+                .metadata
+                .contains_key(&format!("{arch}.vocab_size"))
+            && !gguf.data.metadata.contains_key("tokenizer.ggml.vocab_size")
+            && !gguf.data.metadata.contains_key("tokenizer.ggml.tokens")
+            && gguf
+                .data
+                .get_tensor("token_embd.weight")
+                .is_none_or(|t| t.dims.len() != 2)
+            && let Some(v) = sidecar.and_then(|s| s.hf.vocab_size)
+        {
+            tracing::warn!(
+                "{arch}.vocab_size, tokenizer.ggml.vocab_size and tokenizer.ggml.tokens all absent; using sidecar {} vocab_size ({v})",
+                sidecar
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default(),
+            );
+            vocab_size = v;
+        }
 
         let hidden_size = get_u32(&format!("{}.embedding_length", arch))? as usize;
 
@@ -1620,6 +1755,18 @@ impl ModelLoader {
             get_u32(&format!("{}.expert_used_count", arch)).unwrap_or(0) as usize;
         let expert_intermediate_size =
             get_u32(&format!("{}.expert_feed_forward_length", arch)).unwrap_or(0) as usize;
+        // V41 only: the staged GGUFs carry the expert width under the
+        // dense `{arch}.feed_forward_length` key (no `expert_*` variant),
+        // so the shared read above yields 0 and the builder would refuse
+        // the load. Resolve the controller-ruled chain here — this is the
+        // only V41 load path with both the raw GGUF keys and the sidecar
+        // in scope (`build_deepseek_v41_model` sees only the parsed
+        // config). Every other architecture keeps the shared value.
+        let expert_intermediate_size = if matches!(architecture, Architecture::DeepSeekV41) {
+            resolve_v41_expert_ffn(&gguf.data, arch, expert_intermediate_size, sidecar)?
+        } else {
+            expert_intermediate_size
+        };
 
         // Attention head dimensions (may differ from hidden_size / num_heads)
         let key_length =
@@ -1627,8 +1774,26 @@ impl ModelLoader {
         let value_length = get_u32(&format!("{}.attention.value_length", arch))
             .unwrap_or(head_dim as u32) as usize;
 
-        let rope_n_dims =
-            get_u32(&format!("{}.rope.dimension_count", arch)).unwrap_or(head_dim as u32) as usize;
+        let rope_key = format!("{}.rope.dimension_count", arch);
+        let mut rope_n_dims = get_u32(&rope_key).unwrap_or(head_dim as u32) as usize;
+        // V41 only: the staged file carries no `rope.dimension_count` key,
+        // so the shared read above bottoms out at `head_dim` (512) while
+        // the sibling `config.json` carries the real rotated width
+        // (`qk_rope_head_dim = 64`). When the GGUF key is absent, prefer
+        // the sidecar value. GGUF-present keys always win; other families
+        // keep the shared fallback untouched.
+        if matches!(architecture, Architecture::DeepSeekV41)
+            && !gguf.data.metadata.contains_key(&rope_key)
+            && let Some(v) = sidecar.and_then(|s| s.hf.qk_rope_head_dim)
+        {
+            tracing::warn!(
+                "{rope_key} absent; using sidecar {} qk_rope_head_dim ({v})",
+                sidecar
+                    .map(|s| s.path.display().to_string())
+                    .unwrap_or_default(),
+            );
+            rope_n_dims = v;
+        }
 
         // MRoPE dimension sections (Qwen 3.6: [11, 11, 10, 0])
         let mrope_sections = if let Some(MetadataValue::Array(arr)) = gguf
@@ -5524,6 +5689,11 @@ mod tests {
             .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
             .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
             .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            // The staged V41 file carries the expert width here (no
+            // `expert_*` variant); the bare fixture mirrors it so these
+            // tests exercise their attn-fallback paths instead of the
+            // expert-FFN fallback (pinned separately below).
+            .metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(2304))
             .metadata(
                 "deepseek4.attention.compress_ratios",
                 MetadataValue::Array(crate::gguf::MetadataArray {
@@ -5658,6 +5828,460 @@ mod tests {
             .expect("V41 config must parse");
         assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
         assert_eq!(attn.kv_source, vec![2]);
+    }
+
+    /// V41 vocab fallback fixture: full attn geometry lives in the GGUF
+    /// (so no sidecar is needed for the CSA2 keys), while the three GGUF
+    /// vocab sources are all absent — no `{arch}.vocab_size`, no
+    /// `tokenizer.ggml.*` keys — and the embedding tensor uses the bare
+    /// `token_embd` name the staged file carries by default
+    /// (`embed_name`), so the shared `token_embd.weight` shape probe
+    /// misses too. Caller-chosen GGUF vocab (`None` omits the key).
+    fn write_v41_vocab_gguf(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        vocab: Option<u32>,
+        embed_name: &str,
+    ) -> std::path::PathBuf {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let u32s = |vals: &[u32]| {
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+            })
+        };
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(2304))
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                u32s(&[0, 0, 2, 2, 1, 1]),
+            )
+            .metadata("deepseek4.attention.kv_source_layer_ids", u32s(&[2]))
+            .metadata("deepseek4.attention.index_source_layer_ids", u32s(&[4]))
+            .metadata(
+                "deepseek4.attention.candidate_source_layer_id",
+                MetadataValue::Uint32(3),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_topk_blocks",
+                MetadataValue::Uint32(2048),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_block_size",
+                MetadataValue::Uint32(64),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.head_count",
+                MetadataValue::Uint32(32),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.top_k",
+                MetadataValue::Uint32(512),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata(
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(8),
+            )
+            .metadata(
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(1024),
+            )
+            .metadata("deepseek4.attention.engram_layer_ids", u32s(&[1]))
+            .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[4, 5]))
+            .tensor(TensorToWrite::new(
+                embed_name,
+                vec![64, 64],
+                GgmlType::F32,
+                vec![0u8; 64 * 64 * 4],
+            ));
+        if let Some(v) = vocab {
+            b = b.metadata("deepseek4.vocab_size", MetadataValue::Uint32(v));
+        }
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        path
+    }
+
+    /// Minimal sibling `config.json` carrying only a caller-chosen
+    /// `vocab_size` (`None` omits the key). No `text_config` wrapper, so
+    /// the value parses at the top level like the real sidecar's.
+    fn write_v41_vocab_sidecar(dir: &tempfile::TempDir, vocab: Option<u32>) -> std::path::PathBuf {
+        let vocab_line = vocab
+            .map(|v| format!("\"vocab_size\": {v},"))
+            .unwrap_or_default();
+        let json = format!(
+            r#"{{
+            "model_type": "deepseek_v41",
+            {vocab_line}
+            "hidden_size": 5120
+        }}"#
+        );
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// (a) All GGUF vocab sources absent + sidecar `vocab_size: 129280`
+    /// → the sidecar value wins over the 32000 default.
+    #[test]
+    fn v41_vocab_size_falls_back_to_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None, "token_embd");
+        write_v41_vocab_sidecar(&dir, Some(129280));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().vocab_size, 129280);
+    }
+
+    /// (b) Same fixture minus the sidecar → the shared 32000 default is
+    /// preserved (never a silent 0 or an error).
+    #[test]
+    fn v41_vocab_size_defaults_without_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None, "token_embd");
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().vocab_size, 32000);
+    }
+
+    /// (c) GGUF `{arch}.vocab_size` present + sidecar present → the GGUF
+    /// value wins (sidecar ignored).
+    #[test]
+    fn v41_vocab_size_gguf_beats_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", Some(64), "token_embd");
+        write_v41_vocab_sidecar(&dir, Some(129280));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().vocab_size, 64);
+    }
+
+    /// (d) The `token_embd.weight`-shape probe is a vocab source too: the
+    /// embedding tensor here carries the probe's name (`dims [64, 64]` →
+    /// vocab 64) with all three metadata keys absent and a sidecar on
+    /// disk → the GGUF-derived vocab wins over the sidecar (129280).
+    #[test]
+    fn v41_vocab_size_probe_beats_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_vocab_gguf(&dir, "model.gguf", None, "token_embd.weight");
+        write_v41_vocab_sidecar(&dir, Some(129280));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().vocab_size, 64);
+    }
+
+    /// V41 rope fallback fixture: same full-geometry `deepseek4` GGUF as
+    /// [`write_v41_vocab_gguf`] (so no sidecar is needed for the CSA2
+    /// keys) with a caller-chosen `rope.dimension_count` (`None` omits
+    /// the key, reproducing the staged file). The fixture's head_dim is
+    /// 16 (`embedding_length` 64 / `head_count` 4), so the shared
+    /// fallback is distinguishable from the sidecar (64) and GGUF (32)
+    /// values below.
+    fn write_v41_rope_gguf(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        rope_dims: Option<u32>,
+    ) -> std::path::PathBuf {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let u32s = |vals: &[u32]| {
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+            })
+        };
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(2304))
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                u32s(&[0, 0, 2, 2, 1, 1]),
+            )
+            .metadata("deepseek4.attention.kv_source_layer_ids", u32s(&[2]))
+            .metadata("deepseek4.attention.index_source_layer_ids", u32s(&[4]))
+            .metadata(
+                "deepseek4.attention.candidate_source_layer_id",
+                MetadataValue::Uint32(3),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_topk_blocks",
+                MetadataValue::Uint32(2048),
+            )
+            .metadata(
+                "deepseek4.attention.candidate_block_size",
+                MetadataValue::Uint32(64),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.head_count",
+                MetadataValue::Uint32(32),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            )
+            .metadata(
+                "deepseek4.attention.indexer.top_k",
+                MetadataValue::Uint32(512),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata(
+                "deepseek4.attention.output_group_count",
+                MetadataValue::Uint32(8),
+            )
+            .metadata(
+                "deepseek4.attention.output_lora_rank",
+                MetadataValue::Uint32(1024),
+            )
+            .metadata("deepseek4.attention.engram_layer_ids", u32s(&[1]))
+            .metadata("deepseek4.attention.dspark_target_layer_ids", u32s(&[4, 5]))
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![64, 64],
+                GgmlType::F32,
+                vec![0u8; 64 * 64 * 4],
+            ));
+        if let Some(v) = rope_dims {
+            b = b.metadata("deepseek4.rope.dimension_count", MetadataValue::Uint32(v));
+        }
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        path
+    }
+
+    /// Minimal sibling `config.json` carrying only a caller-chosen
+    /// `qk_rope_head_dim` (`None` omits the key). Top-level, like the
+    /// real sidecar's placement of this key.
+    fn write_v41_rope_sidecar(dir: &tempfile::TempDir, qk_rope: Option<u32>) -> std::path::PathBuf {
+        let rope_line = qk_rope
+            .map(|v| format!("\"qk_rope_head_dim\": {v},"))
+            .unwrap_or_default();
+        let json = format!(
+            r#"{{
+            "model_type": "deepseek_v41",
+            {rope_line}
+            "hidden_size": 5120
+        }}"#
+        );
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// (a) GGUF `rope.dimension_count` absent + sidecar
+    /// `qk_rope_head_dim: 64` → the sidecar value wins over the
+    /// `head_dim` (16) fallback.
+    #[test]
+    fn v41_rope_n_dims_falls_back_to_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_rope_gguf(&dir, "model.gguf", None);
+        write_v41_rope_sidecar(&dir, Some(64));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().rope_config.n_dims, 64);
+    }
+
+    /// (b) Same fixture minus the sidecar → the existing `head_dim`
+    /// fallback (16) is preserved.
+    #[test]
+    fn v41_rope_n_dims_defaults_without_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_rope_gguf(&dir, "model.gguf", None);
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().rope_config.n_dims, 16);
+    }
+
+    /// (c) GGUF `rope.dimension_count` (= 32) present + sidecar present
+    /// → the GGUF value wins (sidecar ignored).
+    #[test]
+    fn v41_rope_n_dims_gguf_beats_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_rope_gguf(&dir, "model.gguf", Some(32));
+        write_v41_rope_sidecar(&dir, Some(64));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().rope_config.n_dims, 32);
+    }
+
+    /// V41 expert-FFN fallback fixtures: minimal `deepseek4` GGUF (the
+    /// schedule promotes to V41; attn geometry comes from the sidecar)
+    /// with caller-chosen FFN keys, so each arm of the controller-ruled
+    /// chain (`feed_forward_length` → `expert_feed_forward_length` →
+    /// sidecar `moe_intermediate_size` → loud error) is pinned in
+    /// isolation. `expert_count`/`expert_used_count` ride along so the
+    /// resulting config is builder-plausible.
+    fn write_v41_ffn_gguf(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        feed_forward_length: Option<u32>,
+        expert_feed_forward_length: Option<u32>,
+    ) -> std::path::PathBuf {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
+            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
+            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
+            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
+            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: [0, 0, 2, 2, 1, 1]
+                        .iter()
+                        .map(|&r| MetadataValue::Uint32(r))
+                        .collect(),
+                }),
+            )
+            .metadata(
+                "deepseek4.attention.compress_rope_freq_base",
+                MetadataValue::Float32(160000.0),
+            )
+            .metadata("deepseek4.expert_count", MetadataValue::Uint32(4))
+            .metadata("deepseek4.expert_used_count", MetadataValue::Uint32(2));
+        if let Some(v) = feed_forward_length {
+            b = b.metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(v));
+        }
+        if let Some(v) = expert_feed_forward_length {
+            b = b.metadata(
+                "deepseek4.expert_feed_forward_length",
+                MetadataValue::Uint32(v),
+            );
+        }
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![64, 64],
+            GgmlType::F32,
+            vec![0u8; 64 * 64 * 4],
+        ));
+        let path = dir.path().join(file_name);
+        b.write_to_file(&path).unwrap();
+        path
+    }
+
+    /// Sibling `config.json` mirroring [`write_v41_sidecar`] (same
+    /// `text_config` flattening exercise) plus a caller-chosen
+    /// `moe_intermediate_size` (`None` omits the key).
+    fn write_v41_ffn_sidecar(
+        dir: &tempfile::TempDir,
+        moe_intermediate_size: Option<u32>,
+    ) -> std::path::PathBuf {
+        let moe_line = moe_intermediate_size
+            .map(|v| format!("\"moe_intermediate_size\": {v},"))
+            .unwrap_or_default();
+        let json = format!(
+            r#"{{
+            "model_type": "deepseek_v41",
+            "text_config": {{
+                {moe_line}
+                "compress_ratios": [0, 0, 2, 2, 1, 1],
+                "kv_source_layer_ids": [2],
+                "index_source_layer_ids": [4],
+                "candidate_source_layer_id": 3,
+                "candidate_topk_blocks": 2048,
+                "candidate_block_size": 64,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 512,
+                "compress_rope_theta": 160000.0,
+                "o_groups": 8,
+                "o_lora_rank": 1024,
+                "engram_layer_ids": [1],
+                "dspark_target_layer_ids": [4, 5]
+            }}
+        }}"#
+        );
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// (a) GGUF carries ONLY `feed_forward_length` (= 2304, the staged
+    /// file's SHA-verified value) while the sidecar carries a decoy
+    /// `moe_intermediate_size` → GGUF wins (chain arm 1 pinned).
+    #[test]
+    fn v41_expert_ffn_falls_back_to_feed_forward_length() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_ffn_gguf(&dir, "model.gguf", Some(2304), None);
+        write_v41_ffn_sidecar(&dir, Some(9999));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().expert_intermediate_size, 2304);
+    }
+
+    /// (b) GGUF carries ONLY `expert_feed_forward_length` → resolves via
+    /// the shared read (chain arm 2 pinned; the fallback must not fire).
+    #[test]
+    fn v41_expert_ffn_prefers_expert_key_when_present() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_ffn_gguf(&dir, "model.gguf", None, Some(16));
+        write_v41_ffn_sidecar(&dir, None);
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().expert_intermediate_size, 16);
+    }
+
+    /// (c) Neither GGUF key + sidecar `moe_intermediate_size` → resolves
+    /// via the sidecar (chain arm 3 pinned).
+    #[test]
+    fn v41_expert_ffn_falls_back_to_sidecar_moe_intermediate_size() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_ffn_gguf(&dir, "model.gguf", None, None);
+        write_v41_ffn_sidecar(&dir, Some(48));
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        assert_eq!(loader.config().expert_intermediate_size, 48);
+    }
+
+    /// (d) Neither GGUF key nor sidecar value → loud `MissingMetadata`
+    /// naming every missing key (never a silent 0).
+    #[test]
+    fn v41_expert_ffn_absent_everywhere_is_loud() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = write_v41_ffn_gguf(&dir, "model.gguf", None, None);
+        write_v41_ffn_sidecar(&dir, None);
+        match ModelLoader::load(&gguf_path).err() {
+            Some(ModelError::MissingMetadata(msg)) => {
+                assert!(
+                    msg.contains("expert_feed_forward_length"),
+                    "missing expert key name, got: {msg}"
+                );
+                assert!(
+                    msg.contains("feed_forward_length"),
+                    "missing fallback key name, got: {msg}"
+                );
+                assert!(
+                    msg.contains("moe_intermediate_size"),
+                    "missing sidecar key name, got: {msg}"
+                );
+            }
+            other => panic!("expected MissingMetadata, got: {other:?}"),
+        }
     }
 
     #[test]
@@ -5966,6 +6590,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cfg.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
+    }
+
+    /// Dropped trailing entries must be all-zero padding: a nonzero spare
+    /// is a file bug the truncation would silently amputate, so the load
+    /// fails naming the first bad index/value.
+    #[test]
+    fn parse_v41_attn_rejects_nonzero_trailing_schedule_entry() {
+        let (_dir, g) =
+            write_tiny_deepseek4_gguf("deepseek41-badspare.gguf", 6, vec![0, 0, 2, 2, 1, 1, 0, 1]);
+        match parse_v41_attn(&g.data, "deepseek4", &Architecture::DeepSeekV41, 6) {
+            Err(ModelError::InvalidMetadata { key, message }) => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}");
+                assert!(
+                    message.contains("[7]") && message.contains('1'),
+                    "message must name index 7 and value 1: {message}"
+                );
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
     }
 
     /// Candidate-pool geometry must be nonzero and bounded (M1): zero,

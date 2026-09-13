@@ -23,6 +23,7 @@ pub struct ClusterConfig {
     pub model_path: String,
 
     /// Ordered list of shard nodes
+    #[serde(default)]
     pub shards: Vec<ShardSpec>,
 
     /// Timeout for initial connection to shards (seconds)
@@ -110,6 +111,30 @@ pub struct ClusterConfig {
     /// the loader defaults beyond `streaming`/`streaming_budget_bytes`.
     #[serde(skip)]
     pub streaming_config: Option<crate::model::streaming::StreamingConfig>,
+
+    /// Expert workers for V41 expert-parallel (Plan 3 star). Empty means
+    /// pipeline mode (`shards`); non-empty means expert mode and `shards`
+    /// must be empty — the two parallelism modes never mix.
+    ///
+    /// Example TOML:
+    /// ```toml
+    /// local_experts = [0, 128]
+    /// [[expert_workers]]
+    /// name = "spark2"
+    /// address = "spark2:50052"
+    /// expert_start = 128
+    /// expert_end = 256
+    /// ```
+    #[serde(default)]
+    pub expert_workers: Vec<ExpertWorkerSpec>,
+
+    /// The coordinator's own expert range (half-open, global ids). Default
+    /// `(0, 128)`: spark1 serves experts 0..127 locally while spark2/spark3
+    /// serve 128..255/256..383. Together with `expert_workers` the union
+    /// must tile `0..n_experts` exactly (see
+    /// [`ClusterConfig::validate_expert_partition`]).
+    #[serde(default = "default_local_experts")]
+    pub local_experts: (u32, u32),
 }
 
 fn default_connect_timeout() -> u64 {
@@ -134,6 +159,10 @@ fn default_load_timeout() -> u64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_local_experts() -> (u32, u32) {
+    (0, 128)
 }
 
 /// Specification for a single shard node in the cluster.
@@ -165,6 +194,35 @@ impl ShardSpec {
     }
 }
 
+/// One expert worker's owned range in a V41 expert-parallel cluster.
+///
+/// `expert_start..expert_end` is half-open over global expert ids and must
+/// match the range the worker was started with (`--experts 128-255` serves
+/// `128..256`); the coordinator verifies the handshake report against this
+/// spec at connect and refuses mismatches before any dispatch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpertWorkerSpec {
+    /// Human-readable name for this worker (used in every error).
+    pub name: String,
+
+    /// Network address in "host:port" format.
+    pub address: String,
+
+    /// First owned expert id (inclusive).
+    pub expert_start: u32,
+
+    /// End of owned expert range (exclusive).
+    pub expert_end: u32,
+}
+
+impl ExpertWorkerSpec {
+    /// The owned expert range, half-open, matching `GetCapabilities`
+    /// semantics and [`super::expert::RemoteExpert::range`].
+    pub fn expert_range(&self) -> Range<u32> {
+        self.expert_start..self.expert_end
+    }
+}
+
 impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
@@ -186,6 +244,8 @@ impl Default for ClusterConfig {
             dsa_top_k: 0,
             load_timeout_secs: default_load_timeout(),
             streaming_config: None,
+            expert_workers: Vec::new(),
+            local_experts: default_local_experts(),
         }
     }
 }
@@ -222,7 +282,17 @@ impl ClusterConfig {
     }
 
     /// Validate the configuration.
+    ///
+    /// Structural checks only: pipeline mode keeps the existing shard
+    /// rules, expert mode (any `expert_workers`) requires shard-less
+    /// config plus non-empty, pairwise-disjoint expert ranges. Full
+    /// coverage against the model's expert count needs the checkpoint and
+    /// lives in [`ClusterConfig::validate_expert_partition`].
     pub fn validate(&self) -> Result<(), DistributedError> {
+        if !self.expert_workers.is_empty() {
+            return self.validate_expert_mode();
+        }
+
         if self.shards.is_empty() {
             return Err(DistributedError::Config(
                 "cluster must have at least one shard".into(),
@@ -255,6 +325,154 @@ impl ClusterConfig {
             }
         }
 
+        Ok(())
+    }
+
+    /// Structural validation for expert-parallel mode: no pipeline shards,
+    /// non-empty ranges everywhere, and pairwise-disjoint ownership (local
+    /// vs every worker, workers vs each other). Coverage (`union ==
+    /// 0..n_experts`) is [`ClusterConfig::validate_expert_partition`]'s
+    /// job — it needs the expert count, which this does not have.
+    fn validate_expert_mode(&self) -> Result<(), DistributedError> {
+        if !self.shards.is_empty() {
+            return Err(DistributedError::Config(format!(
+                "expert-parallel mode ({} expert worker(s)) takes no pipeline \
+                 [[shards]] ({} listed); remove the shards — layer pipelining \
+                 and expert-parallel are mutually exclusive",
+                self.expert_workers.len(),
+                self.shards.len()
+            )));
+        }
+        let (local_start, local_end) = self.local_experts;
+        if local_start >= local_end {
+            return Err(DistributedError::Config(format!(
+                "local_experts {local_start}..{local_end} is empty; the coordinator \
+                 must own at least one expert (default 0..128)"
+            )));
+        }
+        for worker in &self.expert_workers {
+            if worker.address.is_empty() {
+                return Err(DistributedError::Config(format!(
+                    "expert worker '{}' has empty address",
+                    worker.name
+                )));
+            }
+            if worker.expert_start >= worker.expert_end {
+                return Err(DistributedError::Config(format!(
+                    "expert worker '{}': expert range {}..{} is empty; a worker \
+                     with no experts is a network hop that computes nothing",
+                    worker.name, worker.expert_start, worker.expert_end
+                )));
+            }
+        }
+        // Pairwise disjoint ownership: sorted by start, no range may reach
+        // into the next. The sum of lengths is not enough — two workers
+        // both claiming 128..256 would sum correctly while expert 256..
+        // went unserved and 128..256 ran twice.
+        let mut owned: Vec<(String, u32, u32)> = Vec::with_capacity(self.expert_workers.len() + 1);
+        owned.push((
+            format!("local_experts {local_start}..{local_end}"),
+            local_start,
+            local_end,
+        ));
+        for worker in &self.expert_workers {
+            owned.push((
+                format!(
+                    "expert worker '{}' {}..{}",
+                    worker.name, worker.expert_start, worker.expert_end
+                ),
+                worker.expert_start,
+                worker.expert_end,
+            ));
+        }
+        owned.sort_by_key(|(_, start, _)| *start);
+        for w in owned.windows(2) {
+            if w[1].1 < w[0].2 {
+                return Err(DistributedError::Config(format!(
+                    "expert ranges overlap ({} vs {}); every expert must have \
+                     exactly one owner",
+                    w[0].0, w[1].0
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate that the expert ranges tile exactly `0..n_experts`: the
+    /// coordinator's `local_experts` plus every worker, sorted by start,
+    /// must cover every expert id once and only once.
+    ///
+    /// `n_experts` comes from the loaded checkpoint (`{arch}.expert_count`
+    /// — 384 on the released V41), never a constant: a file with a
+    /// different count must fail here, not misroute. Every failure names
+    /// the offending range. Runs [`ClusterConfig::validate`] first, so
+    /// empty ranges and overlaps are caught with their own messages before
+    /// the tiling walk.
+    pub fn validate_expert_partition(&self, n_experts: usize) -> Result<(), DistributedError> {
+        if self.expert_workers.is_empty() {
+            return Err(DistributedError::Config(
+                "no expert workers configured; expert-parallel dispatch needs \
+                 at least one [[expert_workers]]"
+                    .into(),
+            ));
+        }
+        self.validate()?;
+        let n = n_experts as u64;
+        let (local_start, local_end) = self.local_experts;
+        let mut owned: Vec<(String, u64, u64)> = Vec::with_capacity(self.expert_workers.len() + 1);
+        owned.push((
+            format!("local_experts {local_start}..{local_end}"),
+            u64::from(local_start),
+            u64::from(local_end),
+        ));
+        for worker in &self.expert_workers {
+            owned.push((
+                format!(
+                    "expert worker '{}' {}..{}",
+                    worker.name, worker.expert_start, worker.expert_end
+                ),
+                u64::from(worker.expert_start),
+                u64::from(worker.expert_end),
+            ));
+        }
+        owned.sort_by_key(|(_, start, _)| *start);
+        let mut expected: u64 = 0;
+        let mut prev = String::new();
+        for (label, start, end) in &owned {
+            if *start >= n {
+                return Err(DistributedError::Config(format!(
+                    "{label}: expert range {start}..{end} starts at or past the \
+                     model's {n_experts} experts"
+                )));
+            }
+            if *end > n {
+                return Err(DistributedError::Config(format!(
+                    "{label}: expert range {start}..{end} runs past the model's \
+                     {n_experts} experts"
+                )));
+            }
+            if *start < expected {
+                return Err(DistributedError::Config(format!(
+                    "expert ranges overlap ({prev} vs {label} {start}..{end}); \
+                     every expert must have exactly one owner"
+                )));
+            }
+            if *start > expected {
+                return Err(DistributedError::Config(format!(
+                    "expert ranges leave a gap: expected a range starting at \
+                     {expected}, found {label} {start}..{end}; every expert \
+                     must be owned exactly once"
+                )));
+            }
+            expected = *end;
+            prev = format!("{label} {start}..{end}");
+        }
+        if expected != n {
+            return Err(DistributedError::Config(format!(
+                "expert ranges cover 0..{expected} but the model has {n_experts} \
+                 experts; every expert must be owned exactly once"
+            )));
+        }
         Ok(())
     }
 
@@ -548,6 +766,195 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    // --- V41 expert-parallel (Plan 3) validation ---
+
+    use super::ExpertWorkerSpec;
+
+    fn expert_worker(name: &str, start: u32, end: u32) -> ExpertWorkerSpec {
+        ExpertWorkerSpec {
+            name: name.into(),
+            address: format!("{name}:50052"),
+            expert_start: start,
+            expert_end: end,
+        }
+    }
+
+    /// Expert mode needs no pipeline shards: the coordinator runs the full
+    /// non-expert path locally and only experts fan out.
+    fn expert_config(local: (u32, u32), remotes: Vec<ExpertWorkerSpec>) -> ClusterConfig {
+        ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: Vec::new(),
+            expert_workers: remotes,
+            local_experts: local,
+            ..Default::default()
+        }
+    }
+
+    /// The star partition tiles all 384 V41 experts: coordinator 0..128,
+    /// spark2 128..256, spark3 256..384.
+    #[test]
+    fn expert_partition_covering_384_is_accepted() {
+        let config = expert_config(
+            (0, 128),
+            vec![
+                expert_worker("spark2", 128, 256),
+                expert_worker("spark3", 256, 384),
+            ],
+        );
+        config.validate().expect("star partition must validate");
+        config
+            .validate_expert_partition(384)
+            .expect("star partition must tile 0..384");
+    }
+
+    /// Overlap, gap, out-of-range and empty ranges all fail, and every
+    /// error names the offending range (an operator mis-wiring two workers
+    /// must see WHICH range is wrong, not just "invalid").
+    #[test]
+    fn expert_ranges_must_partition_384() {
+        // Overlap: spark3 starts inside spark2's range.
+        let err = expert_config(
+            (0, 128),
+            vec![
+                expert_worker("spark2", 128, 256),
+                expert_worker("spark3", 200, 384),
+            ],
+        )
+        .validate_expert_partition(384)
+        .expect_err("overlapping worker ranges must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("200..384") || msg.contains("200, 384") || msg.contains("200-384"),
+            "overlap error must name the offending range, got: {msg}"
+        );
+
+        // Gap: experts 200..256 belong to nobody.
+        let err = expert_config(
+            (0, 128),
+            vec![
+                expert_worker("spark2", 128, 200),
+                expert_worker("spark3", 256, 384),
+            ],
+        )
+        .validate_expert_partition(384)
+        .expect_err("a gap between ranges must be refused");
+        assert!(
+            err.to_string().contains("256..384") || err.to_string().contains("128..200"),
+            "gap error must name a range next to the gap, got: {err}"
+        );
+
+        // Out-of-range: spark3 runs past the model's 384 experts.
+        let err = expert_config(
+            (0, 128),
+            vec![
+                expert_worker("spark2", 128, 256),
+                expert_worker("spark3", 256, 400),
+            ],
+        )
+        .validate_expert_partition(384)
+        .expect_err("a range past the expert count must be refused");
+        assert!(
+            err.to_string().contains("256..400"),
+            "out-of-range error must name the offending range, got: {err}"
+        );
+
+        // Empty: a worker owning no experts.
+        let err = expert_config(
+            (0, 128),
+            vec![
+                expert_worker("spark2", 128, 128),
+                expert_worker("spark3", 128, 384),
+            ],
+        )
+        .validate_expert_partition(384)
+        .expect_err("an empty worker range must be refused");
+        assert!(
+            err.to_string().contains("128..128"),
+            "empty-range error must name the offending range, got: {err}"
+        );
+
+        // Short coverage: union stops at 256 of 384.
+        let err = expert_config((0, 128), vec![expert_worker("spark2", 128, 256)])
+            .validate_expert_partition(384)
+            .expect_err("partial coverage must be refused");
+        assert!(
+            err.to_string().contains("384"),
+            "coverage error must name the expert count, got: {err}"
+        );
+    }
+
+    /// The default coordinator range is 0..128 (the plan's spark1 share).
+    #[test]
+    fn default_local_experts_cover_low_128() {
+        let config = ClusterConfig::default();
+        assert_eq!(config.local_experts, (0, 128));
+        assert!(config.expert_workers.is_empty());
+    }
+
+    /// Pipeline shards and expert workers are mutually exclusive
+    /// parallelism modes: a config naming both is refused loudly.
+    #[test]
+    fn expert_mode_rejects_pipeline_shards() {
+        let config = ClusterConfig {
+            model_path: "model.gguf".into(),
+            shards: vec![manual("a", 0, 16)],
+            expert_workers: vec![expert_worker("spark2", 128, 256)],
+            local_experts: (0, 128),
+            ..Default::default()
+        };
+        let err = config
+            .validate()
+            .expect_err("shards + expert_workers must be refused");
+        assert!(
+            err.to_string().contains("spark2") || err.to_string().contains("shard"),
+            "mode-exclusion error must say what collides, got: {err}"
+        );
+    }
+
+    /// Expert mode with no pipeline shards validates structurally.
+    #[test]
+    fn expert_mode_needs_no_pipeline_shards() {
+        let config = expert_config((0, 128), vec![expert_worker("spark2", 128, 384)]);
+        config
+            .validate()
+            .expect("shard-less expert config must validate");
+    }
+
+    /// The cluster TOML carries the star shape: `local_experts` plus one
+    /// `[[expert_workers]]` per remote range.
+    #[test]
+    fn test_toml_parse_expert_workers() {
+        let toml_str = r#"
+model_path = "model.gguf"
+local_experts = [0, 128]
+
+[[expert_workers]]
+name = "spark2"
+address = "spark2:50052"
+expert_start = 128
+expert_end = 256
+
+[[expert_workers]]
+name = "spark3"
+address = "spark3:50053"
+expert_start = 256
+expert_end = 384
+"#;
+        let config: ClusterConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.local_experts, (0, 128));
+        assert_eq!(config.expert_workers.len(), 2);
+        assert_eq!(
+            config.expert_workers[0].expert_range(),
+            128..256,
+            "the spec must expose its owned range for the dispatch check"
+        );
+        config.validate().expect("star TOML must validate");
+        config
+            .validate_expert_partition(384)
+            .expect("star TOML must tile 0..384");
     }
 
     #[test]

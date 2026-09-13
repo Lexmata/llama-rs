@@ -5,10 +5,11 @@
 
 use crate::backend::{BackendError, BackendResult};
 use crate::tensor::quant::{
-    BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K,
-    BlockQ6K, BlockQ8_0, BlockQ8_1, BlockQ8K, dequantize_mxfp4, dequantize_q2_k, dequantize_q3_k,
-    dequantize_q4_0, dequantize_q4_1, dequantize_q4_k, dequantize_q5_0, dequantize_q5_1,
-    dequantize_q5_k, dequantize_q6_k, dequantize_q8_0, dequantize_q8_1, dequantize_q8_k,
+    BlockIQ2XXS, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0,
+    BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, BlockQ8_1, BlockQ8K, dequantize_iq2_xxs,
+    dequantize_mxfp4, dequantize_q2_k, dequantize_q3_k, dequantize_q4_0, dequantize_q4_1,
+    dequantize_q4_k, dequantize_q5_0, dequantize_q5_1, dequantize_q5_k, dequantize_q6_k,
+    dequantize_q8_0, dequantize_q8_1, dequantize_q8_k,
 };
 use crate::tensor::{DType, Tensor};
 use rayon::prelude::*;
@@ -818,6 +819,32 @@ pub fn dequantize(src: &Tensor, out: &mut Tensor) -> BackendResult<()> {
             blocks.par_iter().enumerate().for_each(|(i, block)| {
                 let mut tmp = [0.0f32; 256];
                 dequantize_q8_k(block, &mut tmp);
+                let start = i * 256;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tmp.as_ptr(),
+                        out_data.as_ptr().add(start) as *mut f32,
+                        256,
+                    );
+                }
+            });
+
+            Ok(())
+        }
+        DType::IQ2XXS => {
+            let blocks: &[BlockIQ2XXS] = bytemuck::cast_slice(src.data());
+            let out_data = out.as_f32_mut()?;
+
+            if out_data.len() != blocks.len() * 256 {
+                return Err(BackendError::ShapeMismatch {
+                    expected: vec![blocks.len() * 256],
+                    got: vec![out_data.len()],
+                });
+            }
+
+            blocks.par_iter().enumerate().for_each(|(i, block)| {
+                let mut tmp = [0.0f32; 256];
+                dequantize_iq2_xxs(block, &mut tmp);
                 let start = i * 256;
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -2067,6 +2094,48 @@ mod tests {
                 assert_eq!(got, vec![31]);
             }
             other => panic!("expected ShapeMismatch, got {other:?}"),
+        }
+    }
+
+    /// IQ2_XXS through the shared `dequantize()` dispatch (not just the
+    /// scalar decoder): block cast, output length, and finiteness. One
+    /// zeroed block decodes to 256 elements.
+    #[test]
+    fn dequantize_iq2xxs_dispatch_roundtrip() {
+        // One BlockIQ2XXS = 256 elements; byte count from BlockIQ2XXS::TYPE_SIZE.
+        let nbytes = std::mem::size_of::<BlockIQ2XXS>();
+        assert_eq!(nbytes, BlockIQ2XXS::TYPE_SIZE);
+        let src = Tensor::new(vec![0u8; nbytes], vec![256], DType::IQ2XXS).unwrap();
+        let mut out = Tensor::zeros(vec![256], DType::F32);
+        dequantize(&src, &mut out).unwrap();
+        let o = out.as_f32().unwrap();
+        assert_eq!(o.len(), 256);
+        assert!(o.iter().all(|v| v.is_finite()));
+    }
+
+    /// IQ2_XXS shape mismatch: one block decoded into a 255-element
+    /// output must fail, and a trailing partial block must fail at
+    /// construction (`Tensor::new` rejects the over-long buffer), not
+    /// dequantize short.
+    #[test]
+    fn dequantize_iq2xxs_shape_and_trailing_byte_errors() {
+        let src = Tensor::new(vec![0u8; BlockIQ2XXS::TYPE_SIZE], vec![256], DType::IQ2XXS).unwrap();
+        let mut bad_out = Tensor::zeros(vec![255], DType::F32);
+        match dequantize(&src, &mut bad_out) {
+            Err(BackendError::ShapeMismatch { expected, got }) => {
+                assert_eq!(expected, vec![256]);
+                assert_eq!(got, vec![255]);
+            }
+            other => panic!("expected ShapeMismatch, got {other:?}"),
+        }
+
+        let oversized = vec![0u8; 2 * BlockIQ2XXS::TYPE_SIZE + 1];
+        match Tensor::new(oversized, vec![512], DType::IQ2XXS) {
+            Err(crate::tensor::TensorError::SizeMismatch { expected, got }) => {
+                assert_eq!(expected, 2 * BlockIQ2XXS::TYPE_SIZE);
+                assert_eq!(got, 2 * BlockIQ2XXS::TYPE_SIZE + 1);
+            }
+            other => panic!("expected SizeMismatch, got {other:?}"),
         }
     }
 }

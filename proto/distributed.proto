@@ -303,3 +303,34 @@ message AllReduceResponse {
     bool success = 2;
     string error = 3;
 }
+
+// ---------------------------------------------------------------------------
+// Expert-parallel dispatch (V41 MoE, Plan 3)
+// ---------------------------------------------------------------------------
+
+// Expert service runs on each expert worker node. The coordinator fans MoE
+// expert execution out to workers owning remote expert ranges and runs its
+// own local range directly. Field names/numbers are frozen: wire compat is
+// forever.
+service ExpertService {
+    rpc DispatchExperts(DispatchExpertsRequest) returns (DispatchExpertsResponse);
+    rpc GetCapabilities(ExpertCapabilitiesRequest) returns (ExpertCapabilitiesResponse);
+}
+message DispatchExpertsRequest {
+    uint32 layer_idx = 1;
+    repeated uint32 expert_ids = 2;
+    TensorData hidden = 3;
+}
+message DispatchExpertsResponse {
+    // Field number 4 is deliberate, not a typo: the shape was copied from
+    // `AllReduceResponse`, and field numbers are frozen wire compat — never
+    // renumber to close the gap.
+    repeated TensorData outputs = 4;
+}
+message ExpertCapabilitiesRequest {}
+message ExpertCapabilitiesResponse {
+    uint32 expert_protocol_version = 1;
+    uint32 expert_start = 2;
+    uint32 expert_end = 3;
+    uint32 num_layers = 4;
+}
