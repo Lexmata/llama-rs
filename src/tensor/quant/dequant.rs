@@ -125,12 +125,16 @@ pub fn dequantize_q8_1(block: &BlockQ8_1, output: &mut [f32; 32]) {
 
 /// Dequantize Q2_K block to f32 (256 elements)
 ///
-/// Q2_K stores 256 2-bit values in groups of 32, with 4-bit scales and mins.
+/// Q2_K stores 256 2-bit values as two 128-element halves; each half holds
+/// 8 scale groups of 16 values stored as 2-bit planes across 32 bytes
+/// (llama.cpp `dequantize_row_q2_K` layout). Scale byte `i` carries a 4-bit
+/// scale (low nibble) and 4-bit min (high nibble) for group `i`.
 pub fn dequantize_q2_k(block: &BlockQ2K, output: &mut [f32; 256]) {
     let d = block.d.to_f32();
     let dmin = block.dmin.to_f32();
 
-    // Process 16 groups of 16 values (2 sub-blocks of 128 each)
+    // 16 groups of 16 values. Group i covers half i/8, bit-plane
+    // (i%8)/2, bytes [(i%2)*16 .. (i%2)*16+16] of that half.
     for i in 0..16 {
         // Each scale byte encodes two 4-bit values: scale and min
         let sc_m = block.scales[i];
@@ -140,61 +144,55 @@ pub fn dequantize_q2_k(block: &BlockQ2K, output: &mut [f32; 256]) {
         let d_scale = d * scale;
         let d_min = dmin * min;
 
-        // Each group of 16 values uses 4 bytes (16 * 2 bits = 32 bits = 4 bytes)
-        let offset = i * 16;
-        let qs_offset = i * 4;
+        let half = i / 8;
+        let shift = (((i % 8) / 2) * 2) as u8;
+        let base = half * 32 + (i % 2) * 16;
 
-        for j in 0..4 {
-            let byte = block.qs[qs_offset + j];
-            // Unpack 4 2-bit values from each byte
-            for k in 0..4 {
-                let q = ((byte >> (k * 2)) & 0x03) as f32;
-                output[offset + j * 4 + k] = d_scale * q - d_min;
-            }
+        for j in 0..16 {
+            let q = ((block.qs[base + j] >> shift) & 0x03) as f32;
+            output[i * 16 + j] = d_scale * q - d_min;
         }
     }
 }
 
 /// Dequantize Q3_K block to f32 (256 elements)
 ///
-/// Q3_K stores 256 3-bit values. Low 2 bits in qs, high bit in hmask.
+/// Q3_K stores 256 3-bit values as two 128-element halves with the same
+/// 2-bit-plane qs layout as Q2_K. The high bit of each value lives in the
+/// hmask bit-plane `i >> 1` of hmask bytes `[(i & 1) * 16 .. (i & 1) * 16 +
+/// 16]` (llama.cpp `dequantize_row_q3_K` layout). A set hmask bit keeps the
+/// low 2 bits as-is, a clear bit subtracts 4.
 pub fn dequantize_q3_k(block: &BlockQ3K, output: &mut [f32; 256]) {
     let d = block.d.to_f32();
 
-    // Decode the 12-byte scales (16 6-bit scales encoded)
-    let mut scales = [0i8; 16];
-    for i in 0..4 {
-        let b0 = block.scales[i * 3] as i32;
-        let b1 = block.scales[i * 3 + 1] as i32;
-        let b2 = block.scales[i * 3 + 2] as i32;
-
-        scales[i * 4] = ((b0 & 0x3F) as i8).wrapping_sub(32);
-        scales[i * 4 + 1] = (((b0 >> 6) | ((b1 & 0x0F) << 2)) as i8).wrapping_sub(32);
-        scales[i * 4 + 2] = (((b1 >> 4) | ((b2 & 0x03) << 4)) as i8).wrapping_sub(32);
-        scales[i * 4 + 3] = ((b2 >> 2) as i8).wrapping_sub(32);
+    // Decode the 12-byte scales (16 6-bit scales, low nibbles in bytes
+    // 0..8 alternating with the shift, high 2-bit fields in bytes 8..12).
+    let mut scales = [0i32; 16];
+    for (k, slot) in scales.iter_mut().enumerate() {
+        let lo4 = (block.scales[k % 8] >> ((k / 8) * 4)) & 0x0F;
+        let hi2 = (block.scales[8 + k % 4] >> ((k / 4) * 2)) & 0x03;
+        *slot = ((lo4 | (hi2 << 4)) as i32) - 32;
     }
 
-    // Process 16 groups of 16 values
-    for (i, &sc) in scales.iter().enumerate() {
-        let scale = d * sc as f32;
-        let offset = i * 16;
+    // 16 groups of 16 values with the Q2_K halves/planes qs layout.
+    for i in 0..16 {
+        let scale = d * scales[i] as f32;
+
+        let half = i / 8;
+        let shift = (((i % 8) / 2) * 2) as u8;
+        let base = half * 32 + (i % 2) * 16;
+        let bit = (i >> 1) as u8;
 
         for j in 0..16 {
-            let qs_idx = offset + j;
-            let qs_byte_idx = qs_idx / 4;
-            let qs_shift = (qs_idx % 4) * 2;
+            // Low 2 bits from the qs bit-plane
+            let lo2 = ((block.qs[base + j] >> shift) & 0x03) as i32;
 
-            // Low 2 bits from qs
-            let lo2 = ((block.qs[qs_byte_idx] >> qs_shift) & 0x03) as i32;
+            // High bit from the hmask bit-plane
+            let raw = ((block.hmask[(i % 2) * 16 + j] >> bit) & 0x01) as i32;
 
-            // High bit from hmask
-            let hmask_idx = qs_idx / 8;
-            let hmask_shift = qs_idx % 8;
-            let hi1 = ((block.hmask[hmask_idx] >> hmask_shift) & 0x01) as i32;
-
-            // Combine to 3-bit value and convert to signed
-            let q = (lo2 | (hi1 << 2)) - 4;
-            output[offset + j] = scale * q as f32;
+            // A set bit keeps the low bits, a clear bit subtracts 4
+            let q = lo2 - if raw == 1 { 0 } else { 4 };
+            output[i * 16 + j] = scale * q as f32;
         }
     }
 }
@@ -615,15 +613,16 @@ pub fn quantize_q2_k(input: &[f32; 256]) -> BlockQ2K {
 
         scales[i] = scale | (min_val << 4);
 
-        let qs_offset = i * 4;
-        for j in 0..4 {
-            let mut byte = 0u8;
-            for k in 0..4 {
-                let v = group[j * 4 + k];
-                let q = ((v + d_min) * id_scale).round().clamp(0.0, 3.0) as u8;
-                byte |= (q & 0x03) << (k * 2);
-            }
-            qs[qs_offset + j] = byte;
+        // Pack this group's 16 2-bit values into its bit-plane of the
+        // halves layout (see `dequantize_q2_k`): half i/8, plane (i%8)/2,
+        // bytes [(i%2)*16 .. (i%2)*16+16] of that half. Each byte collects
+        // four planes from four groups, hence OR into zeroed storage.
+        let half = i / 8;
+        let shift = (((i % 8) / 2) * 2) as u8;
+        let base = half * 32 + (i % 2) * 16;
+        for (j, &v) in group.iter().enumerate() {
+            let q = ((v + d_min) * id_scale).round().clamp(0.0, 3.0) as u8;
+            qs[base + j] |= (q & 0x03) << shift;
         }
     }
 
@@ -694,8 +693,6 @@ pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
     let mut hmask = [0u8; 32];
 
     for (i, group) in input.as_chunks::<16>().0.iter().take(16).enumerate() {
-        let offset = i * 16;
-
         let mut gmax = 0.0f32;
         for &v in group {
             gmax = gmax.max(v.abs());
@@ -716,6 +713,14 @@ pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
         let scale = d * sc_signed as f32;
         let id_scale = if scale != 0.0 { 1.0 / scale } else { 0.0 };
 
+        // Pack into the halves/planes layout (see `dequantize_q3_k`): low
+        // 2 bits into the group's bit-plane, high bit into hmask plane
+        // i>>1. Each byte/bit collects four groups, hence OR into zeroed
+        // storage.
+        let half = i / 8;
+        let shift = (((i % 8) / 2) * 2) as u8;
+        let base = half * 32 + (i % 2) * 16;
+        let bit = (i >> 1) as u8;
         for (j, &v) in group.iter().enumerate() {
             let q = (v * id_scale).round().clamp(-4.0, 3.0) as i32 + 4;
             let q = q.clamp(0, 7) as u8;
@@ -723,29 +728,18 @@ pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
             let lo2 = q & 0x03;
             let hi1 = (q >> 2) & 1;
 
-            let qs_idx = offset + j;
-            let qs_byte_idx = qs_idx / 4;
-            let qs_shift = (qs_idx % 4) * 2;
-
-            qs[qs_byte_idx] = (qs[qs_byte_idx] & !(0x03u8 << qs_shift)) | (lo2 << qs_shift);
-
-            let hmask_idx = qs_idx / 8;
-            let hmask_shift = qs_idx % 8;
-            hmask[hmask_idx] = (hmask[hmask_idx] & !(1u8 << hmask_shift)) | (hi1 << hmask_shift);
+            qs[base + j] |= lo2 << shift;
+            hmask[(i % 2) * 16 + j] |= hi1 << bit;
         }
     }
 
-    // Encode 16 6-bit signed scales into 12 bytes
+    // Encode 16 6-bit scales into 12 bytes: low nibbles alternate in
+    // bytes 0..8, high 2-bit fields pack four per byte in bytes 8..12.
     let mut scales = [0u8; 12];
-    for i in 0..4 {
-        let sc0 = ((scales_signed[i * 4] as i32 + 32) & 0x3F) as u8;
-        let sc1 = ((scales_signed[i * 4 + 1] as i32 + 32) & 0x3F) as u8;
-        let sc2 = ((scales_signed[i * 4 + 2] as i32 + 32) & 0x3F) as u8;
-        let sc3 = ((scales_signed[i * 4 + 3] as i32 + 32) & 0x3F) as u8;
-
-        scales[i * 3] = (sc0 & 0x3F) | ((sc1 & 0x03) << 6);
-        scales[i * 3 + 1] = ((sc1 >> 2) & 0x0F) | ((sc2 & 0x0F) << 4);
-        scales[i * 3 + 2] = ((sc2 >> 4) & 0x03) | ((sc3 & 0x3F) << 2);
+    for k in 0..16 {
+        let v6 = ((scales_signed[k] as i32 + 32) & 0x3F) as u8;
+        scales[k % 8] |= (v6 & 0x0F) << ((k / 8) * 4);
+        scales[8 + k % 4] |= ((v6 >> 4) & 0x03) << ((k / 4) * 2);
     }
 
     BlockQ3K {
@@ -1255,6 +1249,125 @@ mod tests {
             / 256.0;
         let rmse = mse.sqrt();
         assert!(rmse < 6.0, "Q2_K roundtrip RMSE too large: {}", rmse);
+    }
+
+    /// Oracle test against llama.cpp-compatible vectors (gguf-py
+    /// `dequantize`, rng seed 42): the old sequential-group Q2_K decoder
+    /// passed its roundtrip test while producing garbage on real files,
+    /// because `quantize_q2_k` and `dequantize_q2_k` shared the same wrong
+    /// layout. Fixed vectors pin the K-quant 128-half / 2-bit-plane layout
+    /// instead.
+    #[test]
+    fn test_q2_k_llamacpp_oracle() {
+        let bytes: [u8; 84] = [
+            0x88, 0x26, 0xd9, 0x16, 0xcd, 0xfb, 0x21, 0xc6, 0xc1, 0xff, 0x91, 0xa7, 0x61, 0x56,
+            0x5a, 0x70, 0x24, 0x16, 0xda, 0x6e, 0xc2, 0x12, 0xcd, 0xdb, 0x8d, 0x88, 0x00, 0x16,
+            0x0e, 0xb6, 0x86, 0xb2, 0xeb, 0x81, 0x93, 0x33, 0xb5, 0x01, 0x1c, 0x18, 0x8c, 0x53,
+            0xc7, 0x86, 0xed, 0x62, 0xc2, 0xf9, 0x71, 0x44, 0x5a, 0xbc, 0x2f, 0x0d, 0xda, 0xc2,
+            0x40, 0x97, 0xac, 0xb7, 0xa3, 0x82, 0x3b, 0xc9, 0x13, 0xd1, 0x62, 0x83, 0x16, 0x0e,
+            0xcc, 0x20, 0x6e, 0xbd, 0xf9, 0xd6, 0x29, 0x7e, 0x4c, 0x73, 0x29, 0x10, 0x17, 0x80,
+        ];
+        let block = BlockQ2K {
+            scales: bytes[0..16].try_into().unwrap(),
+            qs: bytes[16..80].try_into().unwrap(),
+            d: f16::from_bits(u16::from_le_bytes([bytes[80], bytes[81]])),
+            dmin: f16::from_bits(u16::from_le_bytes([bytes[82], bytes[83]])),
+        };
+        let mut decoded = [0.0f32; 256];
+        dequantize_q2_k(&block, &mut decoded);
+        let expected_first16: [f32; 16] = [
+            1.096725e-05,
+            8.136272e-03,
+            8.136272e-03,
+            8.136272e-03,
+            8.136272e-03,
+            8.136272e-03,
+            4.073619e-03,
+            1.219892e-02,
+            4.073619e-03,
+            1.096725e-05,
+            1.096725e-05,
+            8.136272e-03,
+            8.136272e-03,
+            8.136272e-03,
+            8.136272e-03,
+            8.136272e-03,
+        ];
+        for (i, (&got, &want)) in decoded.iter().zip(expected_first16.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "Q2_K[{i}]: got {got}, want {want}"
+            );
+        }
+        let sum: f32 = decoded.iter().sum();
+        assert!(
+            (sum - 1.1541934).abs() < 1e-3,
+            "Q2_K sum: got {sum}, want 1.1541934"
+        );
+        let absmax = decoded.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            (absmax - 2.287298e-02).abs() < 1e-7,
+            "Q2_K absmax: got {absmax}, want 2.287298e-02"
+        );
+    }
+
+    /// Oracle test for the Q3_K halves/planes layout and 6-bit scale
+    /// unpacking (same roundtrip-test blind spot as Q2_K above; vectors
+    /// from gguf-py `dequantize`, rng seed 42).
+    #[test]
+    fn test_q3_k_llamacpp_oracle() {
+        let bytes: [u8; 110] = [
+            0x8b, 0x9e, 0xec, 0x5e, 0xaf, 0x92, 0xbb, 0x2e, 0x66, 0x78, 0x40, 0xed, 0x06, 0xce,
+            0x14, 0xc8, 0x31, 0x58, 0xd4, 0xa4, 0xb6, 0xa0, 0x04, 0x67, 0x4d, 0x81, 0xa0, 0xd2,
+            0x23, 0x3e, 0xa1, 0x8b, 0xca, 0x97, 0x83, 0x71, 0x3a, 0x51, 0x51, 0x73, 0x1e, 0x51,
+            0x2c, 0x3a, 0x22, 0x38, 0x96, 0x17, 0xc3, 0x44, 0xf9, 0x8d, 0xaf, 0xbf, 0x4c, 0xe3,
+            0xe3, 0x53, 0x56, 0x10, 0x6e, 0xfa, 0xb8, 0xdb, 0xf0, 0xa2, 0xdf, 0xd3, 0x2c, 0xb9,
+            0xd9, 0x46, 0x10, 0xc2, 0xb4, 0xa1, 0xf5, 0x73, 0x4c, 0x2a, 0xc3, 0x09, 0x12, 0xc2,
+            0x1f, 0x79, 0x55, 0xb3, 0xbe, 0x36, 0xc2, 0x5a, 0x89, 0x34, 0x63, 0x11, 0x6d, 0xaa,
+            0x7f, 0xf8, 0x3c, 0x93, 0x18, 0x72, 0xf7, 0x95, 0xa3, 0xe4, 0xb0, 0x19,
+        ];
+        let block = BlockQ3K {
+            hmask: bytes[0..32].try_into().unwrap(),
+            qs: bytes[32..96].try_into().unwrap(),
+            scales: bytes[96..108].try_into().unwrap(),
+            d: f16::from_bits(u16::from_le_bytes([bytes[108], bytes[109]])),
+        };
+        let mut decoded = [0.0f32; 256];
+        dequantize_q3_k(&block, &mut decoded);
+        let expected_first16: [f32; 16] = [
+            1.610717e-01,
+            -8.053588e-02,
+            -8.053588e-02,
+            -2.416076e-01,
+            1.610717e-01,
+            -2.416076e-01,
+            8.053588e-02,
+            -8.053588e-02,
+            -1.610717e-01,
+            -2.416076e-01,
+            -3.221435e-01,
+            1.610717e-01,
+            -1.610717e-01,
+            -3.221435e-01,
+            -1.610717e-01,
+            -8.053588e-02,
+        ];
+        for (i, (&got, &want)) in decoded.iter().zip(expected_first16.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "Q3_K[{i}]: got {got}, want {want}"
+            );
+        }
+        let sum: f32 = decoded.iter().sum();
+        assert!(
+            (sum - -2.7965393).abs() < 1e-3,
+            "Q3_K sum: got {sum}, want -2.7965393"
+        );
+        let absmax = decoded.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            (absmax - 3.443603e-01).abs() < 1e-7,
+            "Q3_K absmax: got {absmax}, want 3.443603e-01"
+        );
     }
 
     #[test]
