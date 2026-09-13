@@ -32,6 +32,10 @@ required-features = ["cli", "server"]
 name = "cluster_concurrency"
 required-features = ["distributed"]
 
+[[example]]
+name = "distributed_baseline"
+required-features = ["distributed"]
+
 [[test]]
 name = "server_bin"
 path = "tests/server_bin.rs"
