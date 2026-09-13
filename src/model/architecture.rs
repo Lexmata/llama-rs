@@ -263,7 +263,10 @@ impl Architecture {
             "deepseek" => Self::DeepSeek,
             "deepseek2" | "deepseekv2" | "deepseek_v2" => Self::DeepSeekV2,
             "deepseek3" | "deepseekv3" | "deepseek_v3" => Self::DeepSeekV3,
-            "deepseek4" | "deepseekv4" | "deepseek_v4" | "deepseekv4forcausallm" => {
+            // `deepseek41` is the arch string llama.cpp's V4.1 GGUFs use;
+            // it maps to the same base as V4 here and is promoted to
+            // `DeepSeekV41` by `resolve_deepseek4_arch`'s schedule check.
+            "deepseek4" | "deepseek41" | "deepseekv4" | "deepseek_v4" | "deepseekv4forcausallm" => {
                 Self::DeepSeekV4
             }
             "kimi_k2" | "kimi-k2" | "kimi_k25" | "kimi-k25" | "kimi_k26" | "kimi-k26"

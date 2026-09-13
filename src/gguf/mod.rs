@@ -342,14 +342,14 @@ impl GgufFile {
 
     /// Build a lazy handle for a tensor without copying its data.
     pub fn tensor_spec(&self, name: &str) -> Option<crate::model::streaming::TensorSpec> {
-        let info = self.data.get_tensor(name)?;
+        let (resolved, info) = self.data.get_tensor_resolved(name)?;
         Some(crate::model::streaming::TensorSpec {
             shard: info.shard as usize,
             offset: info.offset,
             len: info.data_size(),
             dtype: crate::tensor::DType::from(info.dtype),
             shape: info.dims.iter().map(|&d| d as usize).collect(),
-            name: name.to_string(),
+            name: resolved.to_string(),
             nvfp4: None,
         })
     }

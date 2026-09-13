@@ -4869,7 +4869,29 @@ fn load_v41_weight(
     prefix: &str,
     name: &str,
 ) -> ModelResult<Tensor> {
-    source.load_tensor(&format!("{prefix}.{name}"))
+    for cand in v41_tensor_name_variants(name) {
+        if let Some(t) = source.try_load_tensor(&format!("{prefix}.{cand}"))? {
+            return Ok(t);
+        }
+    }
+    Err(ModelError::MissingTensor(format!("{prefix}.{name}")))
+}
+
+/// Storage-name variants for one canonical V4.1 tensor. The bare name and
+/// the `.weight` suffix (llama.cpp) are handled by the source's name
+/// resolution; this lists the genuine renames the official `deepseek41`
+/// GGUFs use:
+/// - the router bias is `exp_probs_b.bias` (not `.weight`),
+/// - the indexer's key projection/norm are `indexer_compressor_{kv,norm}`.
+fn v41_tensor_name_variants(name: &str) -> Vec<String> {
+    let mut variants = vec![name.to_string()];
+    match name {
+        "exp_probs_b" | "exp_probs_b_vl" => variants.push(format!("{name}.bias")),
+        "indexer.attn_k" => variants.push("indexer_compressor_kv".to_string()),
+        "indexer.k_norm" => variants.push("indexer_compressor_norm".to_string()),
+        _ => {}
+    }
+    variants
 }
 
 /// Load a norm scale as F32. Dense GGUF checkpoints store norm weights in
@@ -5315,9 +5337,15 @@ fn build_v41_layer(
         &format!("{p}.ffn_gate_inp"),
         &[hidden, n_exp],
     )?;
-    let exp_probs_b = source.load_tensor(&format!("{p}.exp_probs_b"))?;
+    let exp_probs_b = load_v41_weight(source, &p, "exp_probs_b")?;
     expect_shape(&exp_probs_b, &format!("{p}.exp_probs_b"), &[n_exp])?;
-    let exp_probs_b_vl = source.try_load_tensor(&format!("{p}.exp_probs_b_vl"))?;
+    let mut exp_probs_b_vl = None;
+    for cand in v41_tensor_name_variants("exp_probs_b_vl") {
+        if let Some(t) = source.try_load_tensor(&format!("{p}.{cand}"))? {
+            exp_probs_b_vl = Some(t);
+            break;
+        }
+    }
     if let Some(ref vl) = exp_probs_b_vl {
         expect_shape(vl, &format!("{p}.exp_probs_b_vl"), &[n_exp])?;
     }
@@ -7648,6 +7676,27 @@ mod tests {
             bias.as_f32().unwrap(),
             &[1.0, 2.0],
             "text bias, not bias_vl"
+        );
+    }
+
+    /// The V4.1 tensor-name variants add only the genuine renames the
+    /// official `deepseek41` GGUFs use: the router bias `.bias` suffix and
+    /// the indexer `indexer_compressor_*` spellings. Everything else
+    /// resolves through the source's bare/`.weight` handling.
+    #[test]
+    fn v41_tensor_name_variants_cover_deepseek41_renames() {
+        assert_eq!(v41_tensor_name_variants("attn_q_a"), vec!["attn_q_a"]);
+        assert_eq!(
+            v41_tensor_name_variants("exp_probs_b"),
+            vec!["exp_probs_b", "exp_probs_b.bias"]
+        );
+        assert_eq!(
+            v41_tensor_name_variants("indexer.attn_k"),
+            vec!["indexer.attn_k", "indexer_compressor_kv"]
+        );
+        assert_eq!(
+            v41_tensor_name_variants("indexer.k_norm"),
+            vec!["indexer.k_norm", "indexer_compressor_norm"]
         );
     }
 

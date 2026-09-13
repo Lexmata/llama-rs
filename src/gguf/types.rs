@@ -117,6 +117,42 @@ impl GgufData {
         self.tensors.iter().find(|t| t.name == name)
     }
 
+    /// Resolve a tensor by canonical (bare) name, also accepting the
+    /// llama.cpp `.weight` suffix. The V4.1 reader's canonical names are
+    /// bare (`blk.0.attn_q_a`) against the apetersson pack, while
+    /// llama.cpp-written V4.1 GGUFs store `blk.0.attn_q_a.weight`; both
+    /// must load. Returns the resolved name and its info.
+    pub fn get_tensor_resolved(&self, name: &str) -> Option<(&str, &TensorInfo)> {
+        if let Some(t) = self.get_tensor(name) {
+            return Some((t.name.as_str(), t));
+        }
+        let suffixed = format!("{name}.weight");
+        self.get_tensor(&suffixed).map(|t| (t.name.as_str(), t))
+    }
+
+    /// Duplicate every `<from>.<suffix>` metadata key under
+    /// `<to>.<suffix>`, so a packer using the V4.1 key namespace
+    /// (`deepseek41.*`) is readable by the V4 reader (`deepseek4.*`).
+    /// Existing `<to>` keys win; returns the number of keys added.
+    pub fn alias_key_prefix(&mut self, from: &str, to: &str) -> usize {
+        let from_dot = format!("{from}.");
+        let to_dot = format!("{to}.");
+        let additions: Vec<(String, MetadataValue)> = self
+            .metadata
+            .iter()
+            .filter_map(|(k, v)| {
+                let suffix = k.strip_prefix(&from_dot)?;
+                let new_key = format!("{to_dot}{suffix}");
+                (!self.metadata.contains_key(&new_key)).then(|| (new_key, v.clone()))
+            })
+            .collect();
+        let n = additions.len();
+        for (k, v) in additions {
+            self.metadata.insert(k, v);
+        }
+        n
+    }
+
     /// Shared scalar-or-array skeleton for the `*_array` getters: a scalar
     /// that `f` accepts wraps to a single-element vector, an array maps
     /// element-wise (bailing to `None` on the first rejection), and
@@ -214,6 +250,63 @@ mod tests {
             tensors: vec![],
             data_offset: 0,
         }
+    }
+
+    fn data_with_tensor(name: &str) -> GgufData {
+        let mut d = data_with("x", MetadataValue::Uint32(0));
+        d.tensors.push(TensorInfo {
+            name: name.to_string(),
+            n_dims: 1,
+            dims: vec![4],
+            dtype: GgmlType::F32,
+            offset: 0,
+            shard: 0,
+        });
+        d
+    }
+
+    /// The V4.1 reader's canonical names are bare, while llama.cpp-written
+    /// GGUFs store `*.weight`; resolution must find both.
+    #[test]
+    fn get_tensor_resolved_accepts_bare_and_weight_suffix() {
+        let bare = data_with_tensor("blk.0.attn_q_a");
+        assert_eq!(
+            bare.get_tensor_resolved("blk.0.attn_q_a").map(|(n, _)| n),
+            Some("blk.0.attn_q_a")
+        );
+
+        let suffixed = data_with_tensor("blk.0.attn_q_a.weight");
+        assert_eq!(
+            suffixed
+                .get_tensor_resolved("blk.0.attn_q_a")
+                .map(|(n, _)| n),
+            Some("blk.0.attn_q_a.weight")
+        );
+        assert!(suffixed.get_tensor_resolved("blk.0.attn_kv").is_none());
+    }
+
+    /// The `deepseek41` namespace must be mirrored under `deepseek4` so
+    /// the V4 parsers read llama.cpp V4.1 GGUFs; existing target keys win.
+    #[test]
+    fn alias_key_prefix_mirrors_only_absent_keys() {
+        let mut d = data_with("deepseek41.block_count", MetadataValue::Uint32(40));
+        d.metadata.insert(
+            "deepseek4.embedding_length".to_string(),
+            MetadataValue::Uint32(1),
+        );
+        d.metadata.insert(
+            "deepseek41.embedding_length".to_string(),
+            MetadataValue::Uint32(5120),
+        );
+        let n = d.alias_key_prefix("deepseek41", "deepseek4");
+
+        assert_eq!(n, 1, "only the absent key is added");
+        assert_eq!(d.get_u32("deepseek4.block_count"), Some(40));
+        assert_eq!(
+            d.get_u32("deepseek4.embedding_length"),
+            Some(1),
+            "existing target key is not overwritten"
+        );
     }
 
     #[test]

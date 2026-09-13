@@ -1017,18 +1017,27 @@ impl ModelLoader {
     /// Load a model from a GGUF file path
     pub fn load<P: AsRef<Path>>(path: P) -> ModelResult<Self> {
         let path = path.as_ref();
-        let gguf = GgufFile::open(path)?;
+        let mut gguf = GgufFile::open(path)?;
 
         // Detect architecture
         let arch_str = gguf
             .data
             .get_string("general.architecture")
-            .ok_or_else(|| ModelError::MissingMetadata("general.architecture".into()))?;
+            .ok_or_else(|| ModelError::MissingMetadata("general.architecture".into()))?
+            .to_string();
+
+        // llama.cpp writes V4.1 GGUFs under the `deepseek41` arch with a
+        // `deepseek41.*` metadata namespace; the reader's keys are
+        // `deepseek4.*`. Mirror the namespace so the V4/V4.1 parsers read
+        // these files unchanged (the schedule key also promotes to V4.1).
+        if arch_str.eq_ignore_ascii_case("deepseek41") {
+            gguf.data.alias_key_prefix("deepseek41", "deepseek4");
+        }
 
         // V4.1 reuses the `deepseek4` GGUF arch string: promotion goes
         // through `resolve_deepseek4_arch`, the same discriminator the
         // engine's refusal site uses, so the two cannot drift (R5).
-        let architecture = resolve_deepseek4_arch(&gguf.data, arch_str);
+        let architecture = resolve_deepseek4_arch(&gguf.data, &arch_str);
 
         if matches!(architecture, Architecture::Unknown) {
             return Err(ModelError::UnsupportedArchitecture(arch_str.to_string()));
@@ -2710,10 +2719,12 @@ impl ModelLoader {
     /// Try to load a tensor from the GGUF file, returning None if not found.
     /// This is the GGUF-specific implementation used by the [`ModelSource`] trait.
     fn gguf_try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
-        let Some(tensor_info) = self.gguf.data.get_tensor(name) else {
+        // Resolve the bare canonical name against both the bare and the
+        // `.weight`-suffixed storage (llama.cpp writes the latter).
+        let Some((resolved, tensor_info)) = self.gguf.data.get_tensor_resolved(name) else {
             return Ok(None);
         };
-        let Some(tensor_data) = self.gguf.tensor_data(name) else {
+        let Some(tensor_data) = self.gguf.tensor_data(resolved) else {
             return Ok(None);
         };
 
@@ -2726,7 +2737,7 @@ impl ModelLoader {
         // back to bias routing). Size/shape mismatches name the tensor.
         Tensor::new(tensor_data.to_vec(), shape, dtype)
             .map(|mut t| {
-                t.set_name(name);
+                t.set_name(resolved);
                 Some(t)
             })
             .map_err(|e| ModelError::ConfigError(format!("tensor {name}: {e}")))
@@ -2735,15 +2746,15 @@ impl ModelLoader {
     /// Load a tensor from the GGUF file.
     /// This is the GGUF-specific implementation used by the [`ModelSource`] trait.
     fn gguf_load_tensor(&self, name: &str) -> ModelResult<Tensor> {
-        let tensor_info = self
+        let (resolved, tensor_info) = self
             .gguf
             .data
-            .get_tensor(name)
+            .get_tensor_resolved(name)
             .ok_or_else(|| ModelError::MissingTensor(name.into()))?;
 
         let tensor_data = self
             .gguf
-            .tensor_data(name)
+            .tensor_data(resolved)
             .ok_or_else(|| ModelError::MissingTensor(name.into()))?;
 
         let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
@@ -2754,8 +2765,8 @@ impl ModelLoader {
         // and the memory-mapped data would become invalid
         let mut tensor = Tensor::new(tensor_data.to_vec(), shape, dtype)?;
 
-        // Store the GGUF tensor name for GPU weight lookup
-        tensor.set_name(name);
+        // Store the resolved GGUF tensor name for GPU weight lookup
+        tensor.set_name(resolved);
 
         Ok(tensor)
     }
