@@ -17,7 +17,9 @@ use llama_rs::distributed::proto::{
     ConfigureRequest, ForwardRequest, HealthRequest, LayerData, LoadLocalRequest, NamedTensor,
     ResetRequest,
 };
-use llama_rs::distributed::tensor_transfer::{tensor_from_proto, tensor_to_proto};
+use llama_rs::distributed::tensor_transfer::{
+    WireDtype, hidden_from_proto, tensor_from_proto, tensor_to_proto, tensor_to_proto_as,
+};
 use llama_rs::distributed::{PROTOCOL_VERSION, ShardServer};
 use llama_rs::tensor::{DType, Tensor};
 
@@ -315,6 +317,110 @@ async fn test_shard_load_and_forward() {
     assert_ne!(
         output_data, input_data,
         "forward pass should transform the hidden state"
+    );
+}
+
+/// A shard configured for BF16 wire precision must accept a BF16-encoded
+/// hidden state, compute in F32, and re-encode its response as BF16
+/// (symmetry). The decoded result must match an F32 run within BF16 tolerance.
+#[tokio::test]
+async fn test_shard_forward_bf16_wire_is_symmetric_and_close_to_f32() {
+    let f32_port = find_free_port();
+    let bf16_port = find_free_port();
+    let _h1 = start_shard("wire-f32", f32_port).await;
+    let _h2 = start_shard("wire-bf16", bf16_port).await;
+
+    let mut f32_client =
+        wait_for_shard(&format!("127.0.0.1:{}", f32_port), Duration::from_secs(5)).await;
+    let mut bf16_client =
+        wait_for_shard(&format!("127.0.0.1:{}", bf16_port), Duration::from_secs(5)).await;
+
+    let base = ConfigureRequest {
+        max_sequences: 0,
+        protocol_version: PROTOCOL_VERSION,
+        hidden_size: HIDDEN_SIZE as u32,
+        intermediate_size: INTERMEDIATE_SIZE as u32,
+        num_layers: 1,
+        num_heads: NUM_HEADS as u32,
+        num_kv_heads: NUM_KV_HEADS as u32,
+        head_dim: HEAD_DIM as u32,
+        max_seq_len: MAX_SEQ_LEN as u32,
+        norm_eps: 1e-5,
+        rope_freq_base: 10000.0,
+        rope_freq_scale: 1.0,
+        use_neox_rope: false,
+        layer_start: 0,
+        layer_end: 1,
+        use_gpu: false,
+        wire_dtype: 0, // F32
+    };
+    f32_client.configure(base).await.unwrap();
+    bf16_client
+        .configure(ConfigureRequest {
+            wire_dtype: WireDtype::Bf16.to_u32(),
+            ..base
+        })
+        .await
+        .unwrap();
+
+    // Same layer weights on both shards.
+    for c in [&mut f32_client, &mut bf16_client] {
+        c.load_layers(futures::stream::iter(vec![make_layer_data(0)]))
+            .await
+            .unwrap();
+    }
+
+    let hidden = Tensor::from_f32(&[0.1f32; HIDDEN_SIZE], vec![HIDDEN_SIZE]).unwrap();
+
+    // F32 shard: plain F32 wire.
+    let f32_out = f32_client
+        .forward(ForwardRequest {
+            sequence_id: 0,
+            hidden_state: Some(tensor_to_proto(&hidden)),
+            position: 0,
+            seq_len: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(f32_out.success);
+    let f32_proto = f32_out.hidden_state.unwrap();
+    assert_eq!(f32_proto.dtype, WireDtype::F32.to_u32());
+    let f32_hidden = hidden_from_proto(&f32_proto).unwrap();
+
+    // BF16 shard: send BF16-encoded input.
+    let bf16_in = tensor_to_proto_as(&hidden, WireDtype::Bf16).unwrap();
+    assert_eq!(bf16_in.dtype, WireDtype::Bf16.to_u32());
+    let bf16_out = bf16_client
+        .forward(ForwardRequest {
+            sequence_id: 0,
+            hidden_state: Some(bf16_in),
+            position: 0,
+            seq_len: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(bf16_out.success);
+    let bf16_proto = bf16_out.hidden_state.unwrap();
+    // Symmetry: the shard re-encoded its response as BF16, not F32.
+    assert_eq!(
+        bf16_proto.dtype,
+        WireDtype::Bf16.to_u32(),
+        "shard must echo the negotiated wire precision on its response"
+    );
+    let bf16_hidden = hidden_from_proto(&bf16_proto).unwrap();
+
+    // Same shape, and close to the F32 result within BF16 tolerance.
+    assert_eq!(bf16_hidden.shape(), f32_hidden.shape());
+    let a = f32_hidden.as_f32().unwrap();
+    let b = bf16_hidden.as_f32().unwrap();
+    let mae: f32 = a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32;
+    assert!(
+        mae < 0.05,
+        "BF16-wire forward diverged from F32 by MAE {mae} (expected < 0.05)"
     );
 }
 

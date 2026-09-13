@@ -269,12 +269,39 @@ pub fn hidden_from_proto(proto: &TensorData) -> Result<Tensor, DistributedError>
             return Ok(t);
         }
         DType::F16 => {
-            let src: &[half::f16] = bytemuck::cast_slice(&proto.data);
-            src.iter().map(|&h| h.to_f32()).collect()
+            // Decode via `chunks_exact` + `from_le_bytes` rather than
+            // `bytemuck::cast_slice`: the proto `data` is a `Vec<u8>` (align 1)
+            // while `f16` is align 2, and it may be any length. `cast_slice`
+            // *panics* on a misaligned buffer or a byte length that is not a
+            // multiple of 2 -- a truncated or hostile peer message would abort
+            // the receiving process instead of surfacing a loud error, which
+            // is exactly what this path must not do. `from_le_bytes` also
+            // pins little-endian explicitly (the documented wire format).
+            let bytes = &proto.data;
+            if !bytes.len().is_multiple_of(2) {
+                return Err(DistributedError::TensorTransfer(format!(
+                    "F16 hidden state has {} bytes, not a multiple of 2",
+                    bytes.len()
+                )));
+            }
+            bytes
+                .chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()
         }
         DType::BF16 => {
-            let src: &[half::bf16] = bytemuck::cast_slice(&proto.data);
-            src.iter().map(|&b| b.to_f32()).collect()
+            // Same alignment/length hazard as F16 above; decode the same way.
+            let bytes = &proto.data;
+            if !bytes.len().is_multiple_of(2) {
+                return Err(DistributedError::TensorTransfer(format!(
+                    "BF16 hidden state has {} bytes, not a multiple of 2",
+                    bytes.len()
+                )));
+            }
+            bytes
+                .chunks_exact(2)
+                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()
         }
         other => {
             return Err(DistributedError::TensorTransfer(format!(
@@ -582,6 +609,53 @@ mod tests {
             let back = hidden_from_proto(&proto).unwrap();
             assert_eq!(back.shape(), &[6, 8], "shape lost for {wire:?}");
             assert_eq!(back.dtype(), DType::F32);
+        }
+    }
+
+    #[test]
+    fn hidden_from_proto_rejects_odd_length_reduced_precision_payload() {
+        // A truncated / malformed / hostile peer can send a byte length that
+        // is not a multiple of 2. This must be a loud DistributedError, never
+        // a panic in the gRPC handler thread (which would abort the process).
+        for tag in [dtype_to_u32(DType::F16), dtype_to_u32(DType::BF16)] {
+            let proto = TensorData {
+                shape: vec![4],
+                dtype: tag,
+                data: vec![0u8; 7], // odd length: 7 bytes cannot be f16/bf16 pairs
+                name: String::new(),
+            };
+            let err = hidden_from_proto(&proto)
+                .expect_err("odd-length reduced-precision payload must be refused");
+            assert!(
+                err.to_string().contains("multiple of 2"),
+                "error should explain the length problem, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_from_proto_decodes_unaligned_reduced_precision_payload() {
+        // prost `Vec<u8>` is align-1 while f16/bf16 are align-2; the decoder
+        // must not assume alignment. Force a deliberately offset buffer and
+        // confirm it decodes rather than aborting.
+        let values: Vec<half::bf16> = (0..8).map(|i| half::bf16::from_f32(i as f32)).collect();
+        // Build a byte buffer with a 1-byte prefix, then drop the prefix so
+        // the payload's start is very likely at an odd address.
+        let mut buf = vec![0xABu8];
+        for v in &values {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let data = buf[1..].to_vec();
+        let proto = TensorData {
+            shape: vec![8],
+            dtype: dtype_to_u32(DType::BF16),
+            data,
+            name: String::new(),
+        };
+        let back = hidden_from_proto(&proto).unwrap();
+        let back = back.as_f32().unwrap();
+        for (i, &v) in back.iter().enumerate() {
+            assert_eq!(v, i as f32, "unaligned bf16 decode mismatch at {i}");
         }
     }
 }
