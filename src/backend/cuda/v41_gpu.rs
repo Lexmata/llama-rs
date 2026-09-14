@@ -1091,6 +1091,134 @@ fn dense_attn_step_device(
     Ok(out)
 }
 
+/// Device CSA2 compressor pool + norm for one completed pool group: the GPU
+/// twin of the pooling tail of [`crate::model::csa2::Csa2Compressor::step`]
+/// (CAI-65 residency slice 4).
+///
+/// Given the `ratio` per-token projected KV rows and gate (score) rows for
+/// one completed group — each laid out `[ratio, head_dim]` row-major, so
+/// `kv_rows[j * head_dim + c]` is column `c` of the `j`-th token — plus the
+/// `compressor_norm` weight `[head_dim]` and its `eps`, this computes the
+/// pooled+normed latent on the GPU. The projections (`compressor_kv` /
+/// `compressor_gate` matmuls) stay on the host/backend by design: this slice
+/// pins the POOL + NORM device path the full device forward files into its
+/// per-layer compressed-KV history. The result is UNROPED, exactly like the
+/// host `step` return (`Csa2Compressor::step` ropes the pooled vector in the
+/// caller, not in `step` itself).
+///
+/// Runs the same two kernels the V4 fused compressor uses in its no-overlap
+/// branch (`v4_pool` then `rms_norm_fused`), which implement precisely the
+/// host reduction: per-column max-shifted softmax over the score rows,
+/// weighted sum of the kv rows (`v4_pool`), then the RMS norm over
+/// `head_dim` with the `compressor_norm` weight (`rms_norm_fused`). V4.1's
+/// ratios are all no-overlap, so this is the whole pool. Pinned bit-close to
+/// the host version by `device_compressor_pool_matches_host`.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] on a degenerate shape, a `kv_rows`/`gate_rows`
+/// length that does not match `ratio * head_dim`, a `norm_weight` whose
+/// length is not `head_dim`, a kernel launch failure, or a non-finite output
+/// (surfaced loudly, mirroring the host path, rather than flowing garbage
+/// into the compressed-KV history).
+#[allow(dead_code)] // consumed by the full device forward slice's compressor step
+#[allow(clippy::too_many_arguments)]
+fn compressor_pool_device(
+    stream: &Arc<CudaStream>,
+    kernels: &CudaKernels,
+    kv_rows: &[f32],
+    gate_rows: &[f32],
+    norm_weight: &crate::tensor::Tensor,
+    eps: f32,
+    ratio: usize,
+    head_dim: usize,
+) -> BackendResult<Vec<f32>> {
+    if ratio == 0 || head_dim == 0 {
+        return Err(BackendError::OperationFailed(format!(
+            "compressor_pool_device: degenerate shape ratio={ratio} head_dim={head_dim}"
+        )));
+    }
+    let group = ratio.checked_mul(head_dim).ok_or_else(|| {
+        BackendError::OperationFailed("compressor_pool_device: ratio * head_dim overflows".into())
+    })?;
+    if kv_rows.len() != group {
+        return Err(BackendError::OperationFailed(format!(
+            "compressor_pool_device: kv_rows len {} != ratio {ratio} * head_dim {head_dim}",
+            kv_rows.len()
+        )));
+    }
+    if gate_rows.len() != group {
+        return Err(BackendError::OperationFailed(format!(
+            "compressor_pool_device: gate_rows len {} != ratio {ratio} * head_dim {head_dim}",
+            gate_rows.len()
+        )));
+    }
+    let norm_w = norm_weight.as_f32().map_err(|e| {
+        BackendError::OperationFailed(format!("compressor_pool_device norm as_f32: {e}"))
+    })?;
+    if norm_w.len() != head_dim {
+        return Err(BackendError::OperationFailed(format!(
+            "compressor_pool_device: norm_weight len {} != head_dim {head_dim}",
+            norm_w.len()
+        )));
+    }
+
+    let d_kv = htod(stream, kv_rows, "comp pool kv")?;
+    let d_sc = htod(stream, gate_rows, "comp pool gate")?;
+    let d_norm = htod(stream, norm_w, "comp pool norm")?;
+    let mut d_pooled = alloc_f32(stream, head_dim, "comp pool pooled")?;
+    let mut d_out = alloc_f32(stream, head_dim, "comp pool out")?;
+
+    // Pool: per-column gated softmax over the `ratio` rows, weighted sum of
+    // the kv rows. Output is UNNORMED (norm runs next) and UNROPED (the
+    // caller ropes, exactly like the host `step`). One thread per column.
+    let ri = i32::try_from(ratio).map_err(|_| {
+        BackendError::OperationFailed("compressor_pool_device ratio exceeds i32".into())
+    })?;
+    let di = i32::try_from(head_dim).map_err(|_| {
+        BackendError::OperationFailed("compressor_pool_device head_dim exceeds i32".into())
+    })?;
+    crate::launch_kernel!(
+        stream,
+        kernels.v4_pool,
+        launch_config_1d(head_dim, 256),
+        &d_kv.slice(..group),
+        &d_sc.slice(..group),
+        &mut d_pooled.slice_mut(..head_dim),
+        &ri,
+        &di
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("v41 comp pool: {e}")))?;
+
+    // Norm: RMS over `head_dim` with the compressor_norm weight, matching
+    // the host `RMSNorm::forward` (single block, shared-mem reduction).
+    let block = 1024_u32.min((head_dim.next_power_of_two()).max(1) as u32);
+    let norm_cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (block, 1, 1),
+        shared_mem_bytes: block * 4,
+    };
+    crate::launch_kernel!(
+        stream,
+        kernels.rms_norm_fused,
+        norm_cfg,
+        &d_pooled.slice(..head_dim),
+        &d_norm.slice(..head_dim),
+        &mut d_out.slice_mut(..head_dim),
+        &eps,
+        &di
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("v41 comp norm: {e}")))?;
+
+    let out = dtoh(stream, &d_out.slice(..head_dim))?;
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(BackendError::OperationFailed(
+            "v41 device compressor pool produced a non-finite output".into(),
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1658,6 +1786,134 @@ mod tests {
         assert!(
             max_diff < 1e-3,
             "device dense-attn step must match CPU within 1e-3, max diff {max_diff}"
+        );
+    }
+
+    // Residency slice 4: the device CSA2 compressor POOL + NORM for one
+    // completed pool group must match the pooling tail of the host
+    // `Csa2Compressor::step`. The reference builds a real ratio-2
+    // `Csa2Compressor` (head_dim 4) with small named F32 weights and drives
+    // it through `Csa2CompressorState` over `ratio` deterministic tokens to
+    // get the CPU pooled+normed latent at the group boundary. The SAME
+    // projected kv/gate rows are recomputed with the compressor's own
+    // `wkv`/`wgate` Linears on the SAME CpuBackend and handed to
+    // `compressor_pool_device`, so the only divergence is the last-ULP GPU
+    // fma/reduction order inside `v4_pool` + `rms_norm_fused`. Skips cleanly
+    // when no CUDA device is present (spark2's GB10 runs it).
+    #[test]
+    fn device_compressor_pool_matches_host() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::csa2::{Csa2Compressor, Csa2CompressorState};
+        use crate::model::layers::{Linear, RMSNorm};
+        use crate::tensor::{DType, Tensor};
+
+        let ctx = match CudaContext::new(0) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping device compressor-pool parity (no CUDA device): {e}");
+                return;
+            }
+        };
+        let stream = ctx.new_stream().expect("stream");
+        let kernels = CudaKernels::new(std::sync::Arc::clone(&ctx)).expect("kernels");
+        let backend = CpuBackend::new();
+
+        let ratio = 2usize;
+        let head_dim = 4usize;
+        let hidden = 4usize;
+        let eps = 1e-6f32;
+
+        // Deterministic pseudo-random fill in [-1, 1].
+        let mk = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    (((i.wrapping_mul(2654435761).wrapping_add(seed)) % 1000) as f32) / 500.0 - 1.0
+                })
+                .collect()
+        };
+
+        // GGUF [rows, cols] weight from row-major values, packed into the
+        // column-major layout `vec_mat` reads (same helper as csa2.rs tests).
+        let mat = |rows: usize, cols: usize, row_major: &[f32]| -> Tensor {
+            assert_eq!(row_major.len(), rows * cols);
+            let mut col_major = vec![0.0f32; rows * cols];
+            for i in 0..rows {
+                for j in 0..cols {
+                    col_major[j * rows + i] = row_major[i * cols + j];
+                }
+            }
+            Tensor::from_f32(&col_major, vec![rows, cols]).expect("mat")
+        };
+
+        let wkv_rm = mk(hidden * head_dim, 5);
+        let wgate_rm = mk(hidden * head_dim, 9);
+        let norm_rm = mk(head_dim, 13);
+
+        let wkv = Linear::new(mat(hidden, head_dim, &wkv_rm), None).expect("wkv");
+        let wgate = Linear::new(mat(hidden, head_dim, &wgate_rm), None).expect("wgate");
+        let norm_w = Tensor::from_f32(&norm_rm, vec![head_dim]).expect("norm weight");
+        let norm = RMSNorm::new(norm_w.clone(), eps).expect("norm");
+
+        let comp =
+            Csa2Compressor::new(ratio, head_dim, wkv, Some(wgate), norm).expect("compressor");
+        let mut state = Csa2CompressorState::new(ratio, head_dim).expect("state");
+
+        // Drive `ratio` deterministic tokens; the last completes the group
+        // and returns the CPU pooled+normed latent (UNROPED).
+        let inputs: Vec<Vec<f32>> = (0..ratio).map(|t| mk(hidden, 100 + t)).collect();
+        let mut cpu_pooled: Option<Vec<f32>> = None;
+        for (pos, x) in inputs.iter().enumerate() {
+            let out = comp.step(x, pos, &mut state, &backend).expect("cpu step");
+            if pos + 1 == ratio {
+                let (slot, v) = out.expect("group completes on the last token");
+                assert_eq!(slot, 0, "first group pools to slot 0");
+                cpu_pooled = Some(v);
+            } else {
+                assert!(out.is_none(), "group is still filling before the boundary");
+            }
+        }
+        let cpu_pooled = cpu_pooled.expect("cpu pooled latent");
+
+        // Recompute the SAME projected kv/gate rows on the SAME backend, laid
+        // out [ratio, head_dim] row-major, to feed the device pool.
+        let mut kv_rows = vec![0.0f32; ratio * head_dim];
+        let mut gate_rows = vec![0.0f32; ratio * head_dim];
+        for (t, x) in inputs.iter().enumerate() {
+            let x_t = Tensor::from_f32(x, vec![hidden]).expect("x tensor");
+            let mut kv_t = Tensor::zeros(vec![head_dim], DType::F32);
+            comp.wkv
+                .forward(&x_t, &mut kv_t, &backend)
+                .expect("wkv fwd");
+            let gate = comp.wgate.as_ref().expect("ratio-2 gate");
+            let mut sc_t = Tensor::zeros(vec![head_dim], DType::F32);
+            gate.forward(&x_t, &mut sc_t, &backend).expect("wgate fwd");
+            kv_rows[t * head_dim..(t + 1) * head_dim]
+                .copy_from_slice(kv_t.as_f32().expect("kv f32"));
+            gate_rows[t * head_dim..(t + 1) * head_dim]
+                .copy_from_slice(sc_t.as_f32().expect("sc f32"));
+        }
+
+        // Device pool + norm over the identical rows and norm weight.
+        let dev_pooled = compressor_pool_device(
+            &stream, &kernels, &kv_rows, &gate_rows, &norm_w, eps, ratio, head_dim,
+        )
+        .expect("device compressor pool");
+
+        assert_eq!(dev_pooled.len(), head_dim, "device output len == head_dim");
+        assert_eq!(cpu_pooled.len(), head_dim, "cpu output len == head_dim");
+        assert!(
+            dev_pooled.iter().all(|v| v.is_finite()),
+            "device compressor pool output must be finite"
+        );
+
+        let max_diff = dev_pooled
+            .iter()
+            .zip(cpu_pooled.iter())
+            .map(|(d, c)| (d - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-3,
+            "device compressor pool must match host within 1e-3, max diff {max_diff}"
         );
     }
 }
