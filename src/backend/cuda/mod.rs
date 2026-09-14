@@ -264,6 +264,23 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Upload a DeepSeek-V4.1 model's matmul weights for the dispatched
+    /// fused engine (CAI-65): dense attention projections, the router, the
+    /// shared expert, and the head become GPU-resident, so the forward's
+    /// `vec_mat`/`vec_mat_q` calls hit the GPU kernels instead of the CPU
+    /// fallback. The model stays CPU-orchestrated (activation-sized
+    /// transfers only). Routed experts are not pre-uploaded (see
+    /// `upload_deepseek_v41_weights`).
+    #[cfg(feature = "cuda")]
+    pub fn load_v41_weights(
+        &mut self,
+        model: &crate::model::deepseek_v41::DeepSeekV41Model,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_deepseek_v41_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
     /// Check if GPU weights are loaded
     #[cfg(feature = "cuda")]
     pub fn has_gpu_weights(&self) -> bool {

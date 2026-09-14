@@ -4991,8 +4991,17 @@ fn load_v41_weight(
     prefix: &str,
     name: &str,
 ) -> ModelResult<Tensor> {
-    try_load_v41_weight(source, prefix, name)?
-        .ok_or_else(|| ModelError::MissingTensor(format!("{prefix}.{name}")))
+    let mut t = try_load_v41_weight(source, prefix, name)?
+        .ok_or_else(|| ModelError::MissingTensor(format!("{prefix}.{name}")))?;
+    // Name the tensor canonically so the CUDA backend's name-keyed weight
+    // store (see `upload_deepseek_v41_weights`) and the runtime
+    // `Linear::forward` -> `vec_mat_q` lookup agree: an unnamed weight can
+    // never be found resident and always falls back to CPU. The `.weight`
+    // suffix matches the GGUF/llama.cpp convention the store expects.
+    if t.name().is_none() {
+        t.set_name(format!("{prefix}.{name}.weight"));
+    }
+    Ok(t)
 }
 
 /// Try every storage spelling for one canonical V4.1 tensor, returning

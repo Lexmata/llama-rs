@@ -458,13 +458,25 @@ impl V41FusedEngine {
         let cache = model
             .create_cache()
             .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused cache: {e}")))?;
-        let backend = super::CudaBackend::new()?;
+        let mut backend = super::CudaBackend::new()?;
+        // Make the dense projections / router / shared expert / head
+        // GPU-resident so the forward's matmuls hit the GPU kernels instead
+        // of the CPU fallback (see load_v41_weights).
+        backend.load_v41_weights(&model)?;
         Ok(Self {
             state,
             model,
             cache,
             backend,
         })
+    }
+
+    /// `(gpu_hits, cpu_fallbacks)` of the engine's CUDA backend since
+    /// construction — lets tests confirm the forward runs on the GPU
+    /// (resident weights hit the kernels) rather than falling back to CPU.
+    #[cfg(test)]
+    pub(crate) fn backend_gpu_stats(&self) -> (usize, usize) {
+        self.backend.stats()
     }
 }
 
@@ -850,5 +862,18 @@ mod tests {
         // reset() rewinds the cache so a fresh sequence starts at position 0.
         engine.reset();
         assert_eq!(engine.position(), 0, "reset must rewind the cache");
+
+        // Slice 1 residency: weights are uploaded into the engine's CUDA
+        // backend (load_v41_weights) and the V4.1 matmul tensors are now
+        // named so the backend's name-keyed store engages. The tiny fixture
+        // is all-F32, so its matmuls take the vec_mat (F32) GPU path — which
+        // does not bump the gpu_hits counter and whose resident vs per-call
+        // upload is invisible to stats; the counter's quantized-weight win
+        // only shows on a real quantized checkpoint. This logs the split for
+        // visibility; correctness is the parity asserted above.
+        let (gpu_hits, cpu_fallbacks) = engine.backend_gpu_stats();
+        eprintln!(
+            "Slice 1 backend stats (F32 fixture): gpu_hits={gpu_hits} cpu_fallbacks={cpu_fallbacks}"
+        );
     }
 }
