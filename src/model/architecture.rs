@@ -263,7 +263,10 @@ impl Architecture {
             "deepseek" => Self::DeepSeek,
             "deepseek2" | "deepseekv2" | "deepseek_v2" => Self::DeepSeekV2,
             "deepseek3" | "deepseekv3" | "deepseek_v3" => Self::DeepSeekV3,
-            "deepseek4" | "deepseekv4" | "deepseek_v4" | "deepseekv4forcausallm" => {
+            // `deepseek41` is the arch string llama.cpp's V4.1 GGUFs use;
+            // it maps to the same base as V4 here and is promoted to
+            // `DeepSeekV41` by `resolve_deepseek4_arch`'s schedule check.
+            "deepseek4" | "deepseek41" | "deepseekv4" | "deepseek_v4" | "deepseekv4forcausallm" => {
                 Self::DeepSeekV4
             }
             "kimi_k2" | "kimi-k2" | "kimi_k25" | "kimi-k25" | "kimi_k26" | "kimi-k26"
@@ -926,6 +929,22 @@ mod tests {
             Architecture::DeepSeekV4
                 .unimplemented_forward_path_reason()
                 .is_none()
+        );
+    }
+
+    /// llama.cpp writes V4.1 GGUFs under the `deepseek41` spelling: it
+    /// maps to the V4 base here (the loader's schedule discriminator then
+    /// promotes it to `DeepSeekV41`), and matching is case-insensitive
+    /// like every other `from_gguf_str` entry.
+    #[test]
+    fn deepseek41_arch_string_maps_to_v4_base() {
+        assert_eq!(
+            Architecture::from_gguf_str("deepseek41"),
+            Architecture::DeepSeekV4
+        );
+        assert_eq!(
+            Architecture::from_gguf_str("DeepSeek41"),
+            Architecture::DeepSeekV4
         );
     }
 

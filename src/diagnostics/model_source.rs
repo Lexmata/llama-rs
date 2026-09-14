@@ -250,6 +250,9 @@ fn from_st_dtype(d: crate::safetensors::SafeTensorsDtype) -> TensorDtype {
         // dequantizes to BF16 at load). The wire tag is preserved verbatim
         // so a report still names what is actually on disk.
         S::F8E4M3 => TensorDtype::Other("F8_E4M3".into()),
+        // Same posture as F8_E4M3: UE8M0 scales are reported verbatim,
+        // never carried as tensors.
+        S::F8E8M0 => TensorDtype::Other("F8_E8M0".into()),
     }
 }
 

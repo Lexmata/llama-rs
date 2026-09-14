@@ -66,6 +66,10 @@ pub fn dtype_to_u32(dtype: DType) -> u32 {
         // sent by a peer on the old numbering.
         DType::FP8E4M3 => 32,
         DType::MXFP4 => 33,
+        // Like MXFP4, MXFP8 is self-contained (the UE8M0 scale rides
+        // inline in every 33-byte block), so it transfers like any
+        // other quant.
+        DType::MXFP8 => 34,
     }
 }
 
@@ -119,6 +123,8 @@ pub fn u32_to_dtype(val: u32) -> Result<DType, DistributedError> {
         // Unlike FP8, MXFP4 is self-contained (the E8M0 scale rides inline
         // in every 17-byte block), so it transfers like any other quant.
         33 => Ok(DType::MXFP4),
+        // Same for MXFP8 (UE8M0 scale inline in every 33-byte block).
+        34 => Ok(DType::MXFP8),
         other => Err(DistributedError::TensorTransfer(format!(
             "unknown dtype discriminant: {}",
             other
@@ -359,6 +365,7 @@ mod tests {
             DType::TQ1_0,
             DType::TQ2_0,
             DType::MXFP4,
+            DType::MXFP8,
             // FP8 is not round-trippable by design; see
             // `every_wire_tag_decodes_to_itself`.
         ];

@@ -493,6 +493,23 @@ impl Csa2WindowCache {
     pub fn reset(&mut self) {
         self.len = 0;
     }
+
+    /// Drop the last `n` written positions. Only the counter moves: the
+    /// rejected rows stay in their slots until the next sequential write
+    /// overwrites them, which is exactly what makes this sound — a write
+    /// at the restored position cannot read a stale row first (`write`
+    /// replaces the slot before anything reads it). Refuses `n > len`
+    /// loudly rather than wrapping.
+    pub fn rollback(&mut self, n: usize) -> ModelResult<()> {
+        if n > self.len {
+            return Err(ModelError::ConfigError(format!(
+                "window rollback of {n} positions exceeds len {}",
+                self.len
+            )));
+        }
+        self.len -= n;
+        Ok(())
+    }
 }
 
 // =============================================================================
@@ -503,7 +520,7 @@ impl Csa2WindowCache {
 /// run in order and every source writes before its consumers read, so one
 /// slot each is enough. Mirrors the reference `SharedAttentionRuntime`
 /// field-for-field (`compress_kv`, `index_k`, `topk_idxs`, `candidates`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SharedAttentionRuntime {
     /// Shared compressed KV: roped pooled vectors in slot order (written
     /// by kv_source layers after their compressor pools).
@@ -1320,5 +1337,26 @@ mod tests {
         let scores2 = vec![1.0, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mask2 = select_candidate_blocks(&scores2, 1, 4, 2);
         assert_eq!(mask2, vec![true, true, false, false]);
+    }
+
+    /// DSpark speculative rollback: dropping the tail restores the
+    /// sequential-write invariant, so the next write at the restored
+    /// position overwrites the rejected row (same discipline as the V3 MTP
+    /// rollback, which un-counts slots).
+    #[test]
+    fn window_rollback_restores_sequential_writes() {
+        let mut w = Csa2WindowCache::new(4, 2).unwrap();
+        w.write(vec![1.0, 1.0], 0).unwrap();
+        w.write(vec![2.0, 2.0], 1).unwrap();
+        w.write(vec![3.0, 3.0], 2).unwrap();
+        w.rollback(2).unwrap();
+        assert_eq!(w.len, 1);
+        // Rolling back past the start refuses loudly.
+        assert!(w.rollback(2).is_err());
+        // The next write lands on the restored position and overwrites the
+        // rejected row; older rows are untouched.
+        w.write(vec![9.0, 9.0], 1).unwrap();
+        let got: Vec<Vec<f32>> = w.ordered().iter().map(|r| r.to_vec()).collect();
+        assert_eq!(got, vec![vec![1.0, 1.0], vec![9.0, 9.0]]);
     }
 }

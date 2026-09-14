@@ -33,6 +33,13 @@ pub enum SafeTensorsDtype {
     /// companion — see `safetensors::fp8`. Never enters the tensor
     /// system: the eager loader dequantizes it to BF16 at load time.
     F8E4M3,
+    /// OCP UE8M0 biased-exponent scale byte, wire tag `"F8_E8M0"`
+    /// (torch `float8_e8m0fnu`). Carried by the DeepSeek-V4.1 engram
+    /// tables (`*.engram.embed.scale`, `*.engram.wkv.scale`) as the
+    /// per-block scales for MXFP8 E4M3 weights. Opaque single bytes:
+    /// read raw by the engram tables, never decoded as a tensor (hence
+    /// `to_dtype` stays `None`, like `F8E4M3`).
+    F8E8M0,
 }
 
 impl SafeTensorsDtype {
@@ -57,6 +64,7 @@ impl SafeTensorsDtype {
             // header entry), which is what made every DeepSeek-V3-class
             // checkpoint unopenable.
             "F8_E4M3" => Ok(Self::F8E4M3),
+            "F8_E8M0" => Ok(Self::F8E8M0),
             _ => Err(SafeTensorsError::UnsupportedDtype(s.to_string())),
         }
     }
@@ -67,7 +75,7 @@ impl SafeTensorsDtype {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::BF16 | Self::I16 => 2,
             Self::F64 | Self::I64 => 8,
-            Self::I8 | Self::U8 | Self::Bool | Self::F8E4M3 => 1,
+            Self::I8 | Self::U8 | Self::Bool | Self::F8E4M3 | Self::F8E8M0 => 1,
         }
     }
 
@@ -96,6 +104,10 @@ impl SafeTensorsDtype {
             // warns when this bites. Revisit only when `TensorSpec` can
             // carry the companion grid.
             Self::F8E4M3 => None,
+            // UE8M0 scales are opaque bytes, not tensors: the engram
+            // tables slice them alongside their E4M3 weights (see the
+            // variant docs), so they stay out of the streaming layer too.
+            Self::F8E8M0 => None,
             Self::F64 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::U8 | Self::Bool => {
                 None
             }
@@ -579,6 +591,7 @@ pub(crate) fn write_test_safetensors(
             SafeTensorsDtype::U8 => "U8",
             SafeTensorsDtype::Bool => "BOOL",
             SafeTensorsDtype::F8E4M3 => "F8_E4M3",
+            SafeTensorsDtype::F8E8M0 => "F8_E8M0",
         };
 
         header_obj[name] = serde_json::json!({
@@ -1113,5 +1126,27 @@ mod tests {
         let st = SafeTensorsFile::open(dir.path().join("model.safetensors")).unwrap();
         assert!(st.tensor_data("reversed").is_none());
         assert!(st.tensor_data("overflowing").is_none());
+    }
+
+    /// V41 engram scales ride the `F8_E8M0` wire tag (torch
+    /// `float8_e8m0fnu`): one opaque byte per scale, so it parses with
+    /// element size 1 and stays out of the streaming dtype map (scales
+    /// are read as raw bytes by the engram tables, never as tensors).
+    #[test]
+    fn f8_e8m0_parses_with_size_1() {
+        assert_eq!(
+            SafeTensorsDtype::from_str("F8_E8M0").unwrap(),
+            SafeTensorsDtype::F8E8M0
+        );
+        assert_eq!(SafeTensorsDtype::F8E8M0.element_size(), 1);
+        assert_eq!(SafeTensorsDtype::F8E8M0.to_dtype(), None);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        write_test_safetensors(
+            dir.path(),
+            &[("scale", vec![2], SafeTensorsDtype::F8E8M0, vec![127u8, 128])],
+        );
+        let st = SafeTensorsFile::open(dir.path().join("model.safetensors")).unwrap();
+        assert_eq!(st.tensor_data("scale"), Some([127u8, 128].as_slice()));
     }
 }

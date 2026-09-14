@@ -110,6 +110,11 @@ enum Commands {
         #[arg(long)]
         mtp: bool,
 
+        /// DSpark speculative decoding (DeepSeek V4.1 models with attached
+        /// draft weights from the ST sidecar; greedy sampling only)
+        #[arg(long)]
+        dspark: bool,
+
         /// Use Hailo AI accelerator for inference
         #[arg(long)]
         hailo: bool,
@@ -756,6 +761,7 @@ fn main() {
             repeat_penalty,
             seed,
             mtp,
+            dspark,
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
@@ -772,6 +778,7 @@ fn main() {
             config.seed = seed.or(config.seed);
             config.tokenizer_path = tokenizer;
             config.use_mtp = mtp || config.use_mtp;
+            config.use_dspark = dspark || config.use_dspark;
             let model_path = resolve_model_path(&model, &cfg);
             // `--distributed`, `--gpu`, `--ctx-len`, `--dsa[-topk]` and the
             // streaming knobs are folded in by the shared group so this and
@@ -1171,6 +1178,7 @@ fn run_inference(
     let mut engine_config = config;
     engine_config.model_path = model_path.to_string();
     let use_mtp = engine_config.use_mtp;
+    let use_dspark = engine_config.use_dspark;
     let engine = Engine::load(engine_config)?;
 
     let raw_prompt = prompt.unwrap_or("Hello");
@@ -1178,10 +1186,10 @@ fn run_inference(
     print!("{}", raw_prompt);
     io::stdout().flush()?;
 
-    // MTP speculative decoding runs through the non-streaming generate()
-    // (the speculative loop verifies tokens in pairs, so per-token streaming
-    // does not apply).
-    if use_mtp {
+    // MTP/DSpark speculative decoding runs through the non-streaming
+    // generate() (the speculative loops verify tokens in blocks, so
+    // per-token streaming does not apply).
+    if use_mtp || use_dspark {
         let text = engine.generate(raw_prompt, n_predict)?;
         println!("{}", text);
         if let Some(store) = engine.expert_store() {

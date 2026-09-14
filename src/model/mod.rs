@@ -20,6 +20,8 @@ pub mod deepseek_v41;
 pub mod deltanet;
 pub mod dsa;
 pub mod embeddings;
+pub mod engram;
+pub mod engram_consts;
 mod error;
 pub mod glm;
 pub mod hf_config;
@@ -87,7 +89,9 @@ pub use loader::{
     load_head_and_tail, load_layers_in, load_llama_model,
 };
 #[cfg(feature = "distributed")]
-pub(crate) use loader::{detect_v41, load_v41_sidecar, resolve_v41_expert_ffn};
+pub(crate) use loader::{
+    detect_v41, load_v41_sidecar, normalize_v41_arch_keys, resolve_v41_expert_ffn,
+};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};
 pub use mamba2::{Mamba2Config, Mamba2Layer, Mamba2State};
@@ -659,6 +663,31 @@ pub trait Model: Send + Sync {
         eos_token: u32,
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<ModelResult<(Vec<u32>, speculative::MtpStats)>> {
+        let _ = (prompt, ctx, max_tokens, eos_token, sampler);
+        None
+    }
+
+    /// Generate with V41 DSpark speculative decoding, or `None` when this
+    /// model/backend pair cannot: no attached DSpark draft weights, or (on
+    /// the CPU path) no V41 cache in `ctx`.
+    ///
+    /// Same "run it" hook shape as [`Model::mtp_generate`] (a driver cannot
+    /// be handed out by reference: the draft run owns per-run window state),
+    /// but a separate rule: DSpark drafts a block of tokens with markov
+    /// chaining, not one MTP token, so the draft-1/verify-2 policy in
+    /// [`speculative::mtp_generate`] does not fit. The contract is the same —
+    /// greedy token-identical to plain decode — and greedy-only for the same
+    /// sampler-RNG-order reason documented on the engine's MTP path.
+    ///
+    /// `None` is the "fall back to plain decode" signal, not an error.
+    fn dspark_generate(
+        &self,
+        prompt: &[u32],
+        ctx: &mut InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<ModelResult<(Vec<u32>, speculative::DsparkStats)>> {
         let _ = (prompt, ctx, max_tokens, eos_token, sampler);
         None
     }
