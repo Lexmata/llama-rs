@@ -604,10 +604,17 @@ impl GpuInference for V41FusedEngine {
     }
 
     fn reset(&mut self) {
-        match self.model.create_cache() {
-            Ok(fresh) => self.cache = fresh,
-            Err(e) => tracing::error!("V4.1 fused reset failed to rebuild cache: {e}"),
-        }
+        // Forget all cached positions in place. `DeepSeekV41Cache::reset`
+        // rewinds exactly the state a fresh `create_cache` would (window
+        // ring, compressor decode state, compressed / index-key history,
+        // shared cross-layer buffers, `seq_len`, engram hash, DSpark stash),
+        // so it is equivalent to a rebuild — but infallible and without
+        // reallocating every layer buffer. Rebuilding via `create_cache`
+        // would be fallible, and swallowing that failure here would leave
+        // the previous sequence's `seq_len`/KV/window state live, silently
+        // contaminating the next sequence; the trait's `reset` cannot signal
+        // failure, so the reset must not be able to fail in the first place.
+        self.cache.reset();
     }
 
     fn position(&self) -> usize {

@@ -103,13 +103,15 @@ pub(crate) struct V41MoeParts<'a> {
 /// calls; it exists so callers holding a `&DeepSeekV41Layer` need not
 /// enumerate the MoE fields themselves.
 ///
-/// `dead_code`-allowed for the same reason as the neighbouring
-/// [`super::v41_gpu::V41GpuInference`] state: the MoE block is landed and
-/// bit-parity-tested ahead of the per-layer fused `forward` that consumes
-/// it (owned by `v41_gpu.rs`, ported in the same ticket). The single call
-/// site the forward adds is shown in the module docs; until it lands
-/// `Engine::select_v41_model` degrades to the CPU forward, so nothing
-/// dispatches here yet.
+/// On `cuda` builds this is the single MoE implementation for BOTH the
+/// stock CPU forward and the dispatched fused forward: the resident-expert
+/// branch of [`DeepSeekV41Layer::moe_forward`] delegates here (see the
+/// `#[cfg(feature = "cuda")]` arm in `deepseek_v41.rs`), and the fused
+/// engine's per-layer forward reaches the same code through that
+/// `moe_forward`. Both routing and expert math therefore run through one
+/// source of truth ([`v41_route`] + [`MoeExpert::forward`]) and cannot
+/// drift. Its bit-parity against the CPU `run_experts` accumulation is
+/// pinned by the module's `fused_moe_forward_*` tests.
 ///
 /// # Errors
 ///
