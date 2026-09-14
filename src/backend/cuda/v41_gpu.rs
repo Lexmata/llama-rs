@@ -746,6 +746,143 @@ pub(crate) fn v41_resolve_selection(
     })
 }
 
+/// Device grouped low-rank O projection: the GPU twin of the host
+/// [`crate::model::csa2::csa2_grouped_o`] (CAI-65 residency slice 3a).
+///
+/// `o_heads` is `[n_groups * group_in]`; `output_a` is the GGUF
+/// `[group_in, n_groups * o_lora]` column-major low-rank matrix, split into
+/// `n_groups` contiguous column blocks (block `g` is columns
+/// `[g*o_lora, (g+1)*o_lora)`); `output_b` is the `[n_groups*o_lora, hidden]`
+/// Linear that mixes the concatenated per-group projections down to
+/// `[hidden]`.
+///
+/// The per-group low-rank projections run on the device with the F32
+/// `vec_mat_f32` kernel — the same kernel `LayerView::grouped_o` uses for
+/// F32 groups, over the column-major GGUF bytes — assembling `o_low`
+/// `[n_groups * o_lora]` on the host. `output_b` is then applied through the
+/// supplied [`Backend`] (its `forward`), which keeps this slice a verified,
+/// bit-close device path the next slice wires into the fused attention step
+/// without duplicating the wo_b matmul kernel plumbing here.
+///
+/// When `output_a` is quantized rather than F32, the whole projection falls
+/// back to the host [`crate::model::csa2::csa2_grouped_o`]: the tiny CAI-65
+/// fixture is all-F32, so the device path this slice pins is the F32 one,
+/// and the quantized column-block upload lands with the next slice's device
+/// attention wiring rather than being stubbed here.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] on a degenerate group count, an `o_heads` length
+/// that is not a multiple of `n_groups`, an `output_a`/`output_b` geometry
+/// mismatch, a kernel launch failure, or a non-finite output (surfaced
+/// loudly, mirroring the host assert, rather than flowing garbage onward).
+#[allow(dead_code)] // consumed by the next slice's device attention step; pinned by the parity test below
+fn csa2_grouped_o_device(
+    stream: &Arc<CudaStream>,
+    kernels: &CudaKernels,
+    o_heads: &[f32],
+    output_a: &crate::tensor::Tensor,
+    output_b: &crate::model::layers::Linear,
+    n_groups: usize,
+    backend: &dyn crate::backend::Backend,
+) -> BackendResult<Vec<f32>> {
+    use crate::tensor::{DType, Tensor};
+
+    if n_groups == 0 {
+        return Err(BackendError::OperationFailed(
+            "grouped-O needs a nonzero group count".into(),
+        ));
+    }
+    if !o_heads.len().is_multiple_of(n_groups) {
+        return Err(BackendError::OperationFailed(format!(
+            "grouped-O heads len {} not divisible by groups {n_groups}",
+            o_heads.len()
+        )));
+    }
+    let group_in = o_heads.len() / n_groups;
+    if !output_b.in_features.is_multiple_of(n_groups) {
+        return Err(BackendError::OperationFailed(format!(
+            "grouped-O wo_b in_features {} not divisible by groups {n_groups}",
+            output_b.in_features
+        )));
+    }
+    let o_lora = output_b.in_features / n_groups;
+    let total_low = n_groups.checked_mul(o_lora).ok_or_else(|| {
+        BackendError::OperationFailed("grouped-O groups * o_lora overflows usize".into())
+    })?;
+    if output_a.shape() != [group_in, total_low] {
+        return Err(BackendError::OperationFailed(format!(
+            "grouped-O output_a shape {:?} != [{group_in}, {total_low}]",
+            output_a.shape()
+        )));
+    }
+
+    // Quantized checkpoints keep the host block-viewed path (the fixture is
+    // F32, so the device path pinned by the parity test is the F32 one).
+    if output_a.dtype() != DType::F32 {
+        return crate::model::csa2::csa2_grouped_o(o_heads, output_a, output_b, n_groups, backend)
+            .map_err(|e| {
+                BackendError::OperationFailed(format!("grouped-O host fallback (quantized A): {e}"))
+            });
+    }
+
+    // F32 GGUF `[group_in, total_low]` column-major: column block `g` starts
+    // at element `g * o_lora * group_in` and each column is `group_in` long,
+    // exactly the layout `vec_mat_f32` reads (`mat[i + col*k]`). Upload the
+    // whole heads vector and the whole matrix once, then slice per group.
+    let a_f32 = output_a
+        .as_f32()
+        .map_err(|e| BackendError::OperationFailed(format!("grouped-O output_a as_f32: {e}")))?;
+    let d_heads = htod(stream, o_heads, "grouped-O heads")?;
+    let d_a = htod(stream, a_f32, "grouped-O A")?;
+    let mut d_low = alloc_f32(stream, total_low, "grouped-O olow")?;
+
+    let ki = i32::try_from(group_in)
+        .map_err(|_| BackendError::OperationFailed("grouped-O group_in exceeds i32".into()))?;
+    let ni = i32::try_from(o_lora)
+        .map_err(|_| BackendError::OperationFailed("grouped-O o_lora exceeds i32".into()))?;
+    for g in 0..n_groups {
+        let x_lo = g * group_in;
+        let a_lo = g * o_lora * group_in;
+        let o_lo = g * o_lora;
+        crate::launch_kernel!(
+            stream,
+            kernels.vec_mat_f32,
+            launch_config_1d(o_lora, 256),
+            &d_heads.slice(x_lo..x_lo + group_in),
+            &d_a.slice(a_lo..a_lo + o_lora * group_in),
+            &mut d_low.slice_mut(o_lo..o_lo + o_lora),
+            &ki,
+            &ni
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("grouped-O f32 group {g}: {e}")))?;
+    }
+
+    let o_low = dtoh(stream, &d_low.slice(..total_low))?;
+    if o_low.iter().any(|v| !v.is_finite()) {
+        return Err(BackendError::OperationFailed(
+            "grouped-O device o_low produced a non-finite value".into(),
+        ));
+    }
+
+    // Apply wo_b through the backend to reuse the verified Linear seam: the
+    // concatenated low-rank projection is `[total_low]`, the output `[hidden]`.
+    let o_low_t = Tensor::from_f32(&o_low, vec![total_low])
+        .map_err(|e| BackendError::OperationFailed(format!("grouped-O o_low tensor: {e}")))?;
+    let mut out_t = Tensor::zeros(vec![output_b.out_features], DType::F32);
+    output_b.forward(&o_low_t, &mut out_t, backend)?;
+    let out = out_t
+        .as_f32()
+        .map_err(|e| BackendError::OperationFailed(format!("grouped-O out as_f32: {e}")))?
+        .to_vec();
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(BackendError::OperationFailed(
+            "grouped-O device output non-finite".into(),
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,6 +1196,89 @@ mod tests {
                 max_diff < 1e-4,
                 "device attend must match host within 1e-4 at \
                  {n_heads}x{head_dim}x{n_keys}, max diff {max_diff}"
+            );
+        }
+    }
+
+    // Residency slice 3a: the device grouped-O output projection must match
+    // the host `csa2_grouped_o`. The per-group low-rank matmuls run on the
+    // device (`vec_mat_f32` over each column block of output_a), o_low is
+    // assembled on the host, and wo_b is applied through the same backend on
+    // both sides so the comparison is apples-to-apples (only the per-group
+    // projection differs from the host, in the last ULPs of the GPU fma /
+    // reduction order). Skips cleanly when no CUDA device is present.
+    #[test]
+    fn device_grouped_o_matches_host() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::csa2::csa2_grouped_o;
+        use crate::model::layers::Linear;
+        use crate::tensor::Tensor;
+
+        let ctx = match CudaContext::new(0) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping device grouped-O parity (no CUDA device): {e}");
+                return;
+            }
+        };
+        let stream = ctx.new_stream().expect("stream");
+        let kernels = CudaKernels::new(std::sync::Arc::clone(&ctx)).expect("kernels");
+        let backend = CpuBackend::new();
+
+        // Deterministic pseudo-random fill in [-1, 1].
+        let mk = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    (((i.wrapping_mul(2654435761).wrapping_add(seed)) % 1000) as f32) / 500.0 - 1.0
+                })
+                .collect()
+        };
+
+        // group_in per group, o_lora per group, hidden out. Cover n_groups=1
+        // and n_groups=2 (the fixture's block-diagonal einsum shapes).
+        let group_in = 4usize;
+        let o_lora = 3usize;
+        let hidden = 5usize;
+
+        for &n_groups in &[1usize, 2usize] {
+            let total_low = n_groups * o_lora;
+
+            let o_heads = mk(n_groups * group_in, 11);
+
+            // output_a: GGUF [group_in, total_low] column-major F32. from_f32
+            // takes a flat contiguous buffer for the given shape; both host
+            // and device read the identical byte layout, so the concrete
+            // fill is arbitrary as long as it is shared.
+            let mut output_a =
+                Tensor::from_f32(&mk(group_in * total_low, 23), vec![group_in, total_low])
+                    .expect("output_a");
+            output_a.set_name("v41.test.grouped_o.output_a");
+
+            // output_b: Linear over [total_low, hidden] GGUF F32, no bias.
+            let mut wob_w = Tensor::from_f32(&mk(total_low * hidden, 37), vec![total_low, hidden])
+                .expect("output_b weight");
+            wob_w.set_name("v41.test.grouped_o.output_b");
+            let output_b = Linear::new(wob_w, None).expect("output_b linear");
+
+            let host = csa2_grouped_o(&o_heads, &output_a, &output_b, n_groups, &backend)
+                .expect("host grouped-O");
+            let dev = csa2_grouped_o_device(
+                &stream, &kernels, &o_heads, &output_a, &output_b, n_groups, &backend,
+            )
+            .expect("device grouped-O");
+
+            assert_eq!(dev.len(), hidden, "output length must equal hidden");
+            assert_eq!(host.len(), hidden, "host output length must equal hidden");
+
+            let max_diff = dev
+                .iter()
+                .zip(host.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "device grouped-O must match host within 1e-4 at n_groups={n_groups}, \
+                 max diff {max_diff}"
             );
         }
     }
