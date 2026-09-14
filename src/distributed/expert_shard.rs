@@ -209,10 +209,10 @@ pub fn load_expert_range(
         .to_string();
     // Accept both V4.1 arch spellings; llama.cpp writes `deepseek41` with
     // a `deepseek41.*` key namespace, so mirror it onto `deepseek4.*`
-    // before the geometry reads below (identical to `ModelLoader::load`).
-    if arch.eq_ignore_ascii_case("deepseek41") {
-        gguf.data.alias_key_prefix("deepseek41", "deepseek4");
-    } else if arch != "deepseek4" {
+    // before the geometry reads below (identical to `ModelLoader::load`,
+    // which shares this helper).
+    let was_v41_arch = crate::model::normalize_v41_arch_keys(&mut gguf.data, &arch);
+    if !was_v41_arch && arch != "deepseek4" {
         return Err(DistributedError::Config(format!(
             "expert worker: GGUF architecture is '{arch}', not 'deepseek4'/'deepseek41' (V41 expert ranges)"
         )));
@@ -497,28 +497,51 @@ mod tests {
         feed_forward_length: Option<u32>,
         expert_feed_forward_length: Option<u32>,
     ) {
+        write_expert_fixture_arch(
+            path,
+            feed_forward_length,
+            expert_feed_forward_length,
+            "deepseek4",
+        );
+    }
+
+    /// Same fixture under a caller-chosen arch string and key namespace
+    /// (`deepseek41` mirrors the spelling llama.cpp writes), so acceptance
+    /// and the foreign-arch refusal can share one builder.
+    fn write_expert_fixture_arch(
+        path: &std::path::Path,
+        feed_forward_length: Option<u32>,
+        expert_feed_forward_length: Option<u32>,
+        arch: &str,
+    ) {
         let mut b = GgufBuilder::new()
             .version(3)
-            .architecture("deepseek4")
+            .architecture(arch)
             .metadata(
                 "v41.source_repo",
                 MetadataValue::String("deepseek-ai/DeepSeek-V4.1-Flash".into()),
             )
             .metadata(
-                "deepseek4.block_count",
+                format!("{arch}.block_count"),
                 MetadataValue::Uint32(LAYERS as u32),
             )
-            .metadata("deepseek4.expert_count", MetadataValue::Uint32(NE as u32))
             .metadata(
-                "deepseek4.embedding_length",
+                format!("{arch}.expert_count"),
+                MetadataValue::Uint32(NE as u32),
+            )
+            .metadata(
+                format!("{arch}.embedding_length"),
                 MetadataValue::Uint32(H as u32),
             );
         if let Some(v) = feed_forward_length {
-            b = b.metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(v));
+            b = b.metadata(
+                format!("{arch}.feed_forward_length"),
+                MetadataValue::Uint32(v),
+            );
         }
         if let Some(v) = expert_feed_forward_length {
             b = b.metadata(
-                "deepseek4.expert_feed_forward_length",
+                format!("{arch}.expert_feed_forward_length"),
                 MetadataValue::Uint32(v),
             );
         }
@@ -836,6 +859,37 @@ mod tests {
         assert!(
             msg.contains("refusing"),
             "refusal must say it refuses loudly, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn worker_accepts_deepseek41_arch() {
+        // llama.cpp's `deepseek41` spelling with a `deepseek41.*`
+        // namespace: the worker must mirror the keys, accept the arch,
+        // and own exactly the requested range.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("experts41.gguf");
+        write_expert_fixture_arch(&path, None, Some(E as u32), "deepseek41");
+        let shard = load_expert_range(&path, 0, NE as u32)
+            .expect("deepseek41-namespaced V4.1 expert GGUF must load");
+        assert_eq!(shard.num_layers(), LAYERS);
+        assert_eq!(shard.range(), 0..NE as u32);
+        for layer in 0..LAYERS {
+            assert_eq!(
+                shard.experts_for_layer(layer).len(),
+                NE,
+                "layer {layer}: exactly the owned experts resident"
+            );
+        }
+        // A foreign arch is still refused, even with the same geometry.
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let path2 = dir2.path().join("llama.gguf");
+        write_expert_fixture_arch(&path2, None, Some(E as u32), "llama");
+        let err = load_expert_range(&path2, 0, NE as u32)
+            .expect_err("foreign-arch GGUF must be refused by the V41 worker");
+        assert!(
+            err.to_string().contains("deepseek4"),
+            "refusal must name the accepted arch, got: {err}"
         );
     }
 

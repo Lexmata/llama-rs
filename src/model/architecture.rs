@@ -932,6 +932,22 @@ mod tests {
         );
     }
 
+    /// llama.cpp writes V4.1 GGUFs under the `deepseek41` spelling: it
+    /// maps to the V4 base here (the loader's schedule discriminator then
+    /// promotes it to `DeepSeekV41`), and matching is case-insensitive
+    /// like every other `from_gguf_str` entry.
+    #[test]
+    fn deepseek41_arch_string_maps_to_v4_base() {
+        assert_eq!(
+            Architecture::from_gguf_str("deepseek41"),
+            Architecture::DeepSeekV4
+        );
+        assert_eq!(
+            Architecture::from_gguf_str("DeepSeek41"),
+            Architecture::DeepSeekV4
+        );
+    }
+
     /// V41 shares V4's `"deepseek4"` key namespace but is its own
     /// architecture: MoE like V4, yet excluded from `uses_mla()` because
     /// CSA2 is not MLA (controller ruling R2 — Plan 2 flips deliberately).

@@ -911,6 +911,7 @@ fn dspark_stage_present(shards: &crate::safetensors::ShardedSafeTensors, stage: 
 /// `[1, K]`, while the draft consumes a plain dot-product vector; a
 /// genuinely 1D tensor is passed through. Any other rank refuses loudly so
 /// a differently-shaped export cannot be silently reinterpreted.
+/// Remove once every supported pack stores 1-D confidence weights directly.
 fn dspark_flatten_projection(name: &str, data: Vec<f32>, shape: &[usize]) -> ModelResult<Vec<f32>> {
     match shape {
         [_] | [1, _] => Ok(data),
@@ -935,6 +936,37 @@ fn dspark_scale_name(name: &str) -> ModelResult<String> {
         })
 }
 
+/// Resolve the `.scale` companion for a quantized DSpark tensor: its index
+/// entry plus raw bytes, rejecting a companion whose wire dtype is not a
+/// UE8M0 scale (`F8E8M0`, or bare `U8` as the engram tables also accept) —
+/// a weight mislabeled as a scale would otherwise dequantize to garbage.
+fn dspark_scale_tensor<'a>(
+    shards: &'a crate::safetensors::ShardedSafeTensors,
+    name: &str,
+) -> ModelResult<(&'a crate::safetensors::SafeTensorInfo, &'a [u8])> {
+    let scale_name = dspark_scale_name(name)?;
+    let info = shards.tensor_info(&scale_name).ok_or_else(|| {
+        ModelError::ConfigError(format!(
+            "V41 DSpark tensor {name}: quantized weight has no scale companion {scale_name}"
+        ))
+    })?;
+    match info.dtype {
+        crate::safetensors::SafeTensorsDtype::F8E8M0 | crate::safetensors::SafeTensorsDtype::U8 => {
+        }
+        got => {
+            return Err(ModelError::ConfigError(format!(
+                "V41 DSpark tensor {scale_name}: expected F8E8M0 or U8 scale, got {got:?}"
+            )));
+        }
+    }
+    let data = shards.tensor_data(&scale_name).ok_or_else(|| {
+        ModelError::ConfigError(format!(
+            "V41 DSpark tensor {scale_name}: no data behind index"
+        ))
+    })?;
+    Ok((info, data))
+}
+
 /// Decode one packed-E2M1 expert weight: `[out, in/2]` I8 bytes where
 /// byte `j` holds K element `2j` in its low nibble and `2j+1` in its high
 /// nibble, plus one UE8M0 scale per 32 K elements (`[out, in/32]`).
@@ -953,38 +985,79 @@ fn dspark_decode_packed_fp4(
     in_dim: usize,
     scale_cols: usize,
 ) -> ModelResult<(Vec<f32>, Vec<usize>)> {
+    use crate::tensor::quant::BlockMxfp4;
+    const PACKED_BYTES: usize = BlockMxfp4::BLOCK_SIZE / 2;
+    // Every shape here rides the SafeTensors header, so each product is
+    // checked before it sizes an allocation or an index.
+    let overflow = |what: &str| {
+        ModelError::ConfigError(format!(
+            "V41 DSpark tensor {name}: packed FP4 {what} overflow (out {out_dim}, in {in_dim})"
+        ))
+    };
     let packed_cols = in_dim / 2;
-    if weight.len() != out_dim * packed_cols {
+    let weight_expected = out_dim
+        .checked_mul(packed_cols)
+        .ok_or_else(|| overflow("weight dims"))?;
+    if weight.len() != weight_expected {
         return Err(ModelError::ConfigError(format!(
             "V41 DSpark tensor {name}: {} bytes != {out_dim} x {packed_cols} packed FP4",
             weight.len()
         )));
     }
-    if !in_dim.is_multiple_of(32)
-        || scale_cols != in_dim / 32
-        || scales.len() != out_dim * scale_cols
+    let blocks_per_row = in_dim / BlockMxfp4::BLOCK_SIZE;
+    let scale_expected = out_dim
+        .checked_mul(scale_cols)
+        .ok_or_else(|| overflow("scale dims"))?;
+    if !in_dim.is_multiple_of(BlockMxfp4::BLOCK_SIZE)
+        || scale_cols != blocks_per_row
+        || scales.len() != scale_expected
     {
         return Err(ModelError::ConfigError(format!(
-            "V41 DSpark tensor {name}: scale {} bytes != {out_dim} x {} (one per 32 K elements)",
-            scales.len(),
-            in_dim / 32
+            "V41 DSpark tensor {name}: scale {} bytes != {out_dim} x {blocks_per_row} (one per 32 K elements)",
+            scales.len()
         )));
     }
-    let mut out = vec![0.0f32; out_dim * in_dim];
+    let out_len = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| overflow("output dims"))?;
+    let mut out = vec![0.0f32; out_len];
     for o in 0..out_dim {
+        let row_bytes = o
+            .checked_mul(packed_cols)
+            .ok_or_else(|| overflow("weight row"))?;
+        let scale_row = o
+            .checked_mul(scale_cols)
+            .ok_or_else(|| overflow("scale row"))?;
+        let out_row = o
+            .checked_mul(in_dim)
+            .ok_or_else(|| overflow("output row"))?;
         for b in 0..scale_cols {
-            let mut block = crate::tensor::quant::BlockMxfp4 {
-                e: scales[o * scale_cols + b],
-                qs: [0u8; 16],
+            let mut block = BlockMxfp4 {
+                e: scales[scale_row + b],
+                qs: [0u8; PACKED_BYTES],
             };
-            let wrow = &weight[o * packed_cols + b * 16..o * packed_cols + (b + 1) * 16];
+            let blk_off = b
+                .checked_mul(PACKED_BYTES)
+                .ok_or_else(|| overflow("weight block"))?;
+            let blk_start = row_bytes
+                .checked_add(blk_off)
+                .ok_or_else(|| overflow("weight block"))?;
+            let blk_end = blk_start
+                .checked_add(PACKED_BYTES)
+                .ok_or_else(|| overflow("weight block"))?;
+            let wrow = &weight[blk_start..blk_end];
             block.qs.copy_from_slice(wrow);
-            let mut deq = [0.0f32; 32];
+            let mut deq = [0.0f32; BlockMxfp4::BLOCK_SIZE];
             crate::tensor::quant::dequantize_mxfp4(&block, &mut deq);
-            let base = o * in_dim + b * 32;
-            for j in 0..16 {
+            let base = out_row
+                .checked_add(
+                    b.checked_mul(BlockMxfp4::BLOCK_SIZE)
+                        .ok_or_else(|| overflow("output block"))?,
+                )
+                .ok_or_else(|| overflow("output block"))?;
+            for j in 0..PACKED_BYTES {
                 out[base + 2 * j] = deq[j];
-                out[base + 2 * j + 1] = deq[j + 16];
+                out[base + 2 * j + 1] = deq[j + PACKED_BYTES];
             }
         }
     }
@@ -1017,20 +1090,46 @@ fn dspark_decode_named(
                 )));
             }
             let (out_dim, in_dim) = (info.shape[0], info.shape[1]);
-            let scale_name = dspark_scale_name(name)?;
-            let sinfo = shards.tensor_info(&scale_name).ok_or_else(|| {
+            if out_dim == 0 || in_dim == 0 {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: MXFP8 weight has a zero dimension {:?}",
+                    info.shape
+                )));
+            }
+            let expected = out_dim.checked_mul(in_dim).ok_or_else(|| {
                 ModelError::ConfigError(format!(
-                    "V41 DSpark tensor {name}: MXFP8 weight has no scale companion {scale_name}"
+                    "V41 DSpark tensor {name}: MXFP8 weight dims overflow (out {out_dim}, in {in_dim})"
                 ))
             })?;
-            let sdata = shards.tensor_data(&scale_name).ok_or_else(|| {
-                ModelError::ConfigError(format!(
-                    "V41 DSpark tensor {scale_name}: no data behind index"
-                ))
-            })?;
+            if data.len() != expected {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: {} bytes != {out_dim} x {in_dim} MXFP8",
+                    data.len()
+                )));
+            }
+            let (sinfo, sdata) = dspark_scale_tensor(shards, name)?;
             if sinfo.shape.len() != 2 {
                 return Err(ModelError::ConfigError(format!(
-                    "V41 DSpark tensor {scale_name}: scale must be 2D, got {:?}",
+                    "V41 DSpark tensor {name}: scale companion must be 2D, got {:?}",
+                    sinfo.shape
+                )));
+            }
+            if sinfo.shape[0] == 0 || sinfo.shape[1] == 0 {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: scale companion has a zero dimension {:?}",
+                    sinfo.shape
+                )));
+            }
+            let scale_expected = sinfo.shape[0].checked_mul(sinfo.shape[1]).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: scale companion dims overflow {:?}",
+                    sinfo.shape
+                ))
+            })?;
+            if sdata.len() != scale_expected {
+                return Err(ModelError::ConfigError(format!(
+                    "V41 DSpark tensor {name}: scale companion {} bytes != {:?}",
+                    sdata.len(),
                     sinfo.shape
                 )));
             }
@@ -1054,21 +1153,15 @@ fn dspark_decode_named(
                 )));
             }
             let (out_dim, packed_cols) = (info.shape[0], info.shape[1]);
-            let in_dim = packed_cols * 2;
-            let scale_name = dspark_scale_name(name)?;
-            let sinfo = shards.tensor_info(&scale_name).ok_or_else(|| {
+            let in_dim = packed_cols.checked_mul(2).ok_or_else(|| {
                 ModelError::ConfigError(format!(
-                    "V41 DSpark tensor {name}: packed FP4 weight has no scale companion {scale_name}"
+                    "V41 DSpark tensor {name}: packed FP4 in_dim overflow (packed cols {packed_cols})"
                 ))
             })?;
-            let sdata = shards.tensor_data(&scale_name).ok_or_else(|| {
-                ModelError::ConfigError(format!(
-                    "V41 DSpark tensor {scale_name}: no data behind index"
-                ))
-            })?;
+            let (sinfo, sdata) = dspark_scale_tensor(shards, name)?;
             if sinfo.shape.len() != 2 || sinfo.shape[0] != out_dim {
                 return Err(ModelError::ConfigError(format!(
-                    "V41 DSpark tensor {scale_name}: expected [{out_dim}, {}], got {:?}",
+                    "V41 DSpark tensor {name}: expected scale [{out_dim}, {}], got {:?}",
                     in_dim / 32,
                     sinfo.shape
                 )));
@@ -1218,6 +1311,21 @@ enum DsparkNameChunk {
     Text(String),
 }
 
+/// Quant scale companion: a `*scale*` / `*inv*` sibling that carries no
+/// weight role of its own. Lowercased so either checkpoint spelling
+/// classifies the same.
+fn dspark_is_scale_companion(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("scale") || lower.contains("inv")
+}
+
+/// Vision-span companion (`bias_vl`), matched by exact name or suffix — a
+/// bare `contains("vl")` would misclassify any future name that merely
+/// embeds the letters.
+fn dspark_is_vl(name: &str) -> bool {
+    name == "bias_vl" || name.ends_with(".bias_vl") || name.ends_with("_vl")
+}
+
 /// Pick one SwiGLU role out of a decoded name group by suffix aliases,
 /// ignoring quant scale companions (`*scale*`, `*inv*`). Requires exactly
 /// one hit — zero or several refuse loudly listing the group, so a
@@ -1234,10 +1342,7 @@ fn dspark_pick_role<'a>(
         .iter()
         .copied()
         .filter(|n| {
-            let lower = n.to_lowercase();
-            !lower.contains("scale")
-                && !lower.contains("inv")
-                && aliases.iter().any(|a| lower.contains(a))
+            !dspark_is_scale_companion(n) && aliases.iter().any(|a| n.to_lowercase().contains(a))
         })
         .collect();
     if hits.len() == 1 {
@@ -1289,10 +1394,17 @@ fn dspark_gate_group(
     hidden: usize,
     n_exp: usize,
 ) -> ModelResult<(Tensor, Tensor)> {
-    let names = dspark_stem_group(shards, stage, DSPARK_GATE_STEM);
+    // A quantized router contributes a `.scale` companion of its own; drop
+    // scale companions before the count check so router + `.scale` does not
+    // read as an extra non-bias member. The scale is consumed inside
+    // `dspark_decode_named` when the router itself is decoded.
+    let names: Vec<String> = dspark_stem_group(shards, stage, DSPARK_GATE_STEM)
+        .into_iter()
+        .filter(|n| !dspark_is_scale_companion(n))
+        .collect();
     if names.len() != 3 {
         return Err(ModelError::ConfigError(format!(
-            "V41 DSpark stage {stage} mtp.{stage}.ffn.gate: need 3 tensors (router + bias + companion), found {} in [{}]",
+            "V41 DSpark stage {stage} mtp.{stage}.ffn.gate: need 3 tensors (router + bias + bias_vl), found {} in [{}]",
             names.len(),
             names.join(", ")
         )));
@@ -1328,9 +1440,7 @@ fn dspark_gate_group(
     // wrong one would silently misroute.
     let bias_hits = decoded
         .iter()
-        .filter(|(name, (_, shape))| {
-            shape.len() == 1 && shape[0] == n_exp && !name.to_lowercase().contains("vl")
-        })
+        .filter(|(name, (_, shape))| shape.len() == 1 && shape[0] == n_exp && !dspark_is_vl(name))
         .collect::<Vec<_>>();
     let bias_name = match bias_hits.as_slice() {
         [(name, _)] => name.clone(),
@@ -1359,7 +1469,7 @@ fn dspark_gate_group(
     for (name, _) in &decoded {
         // `bias_vl` is the unused companion on the text path; every other
         // member must be the router or the text bias.
-        if name != &router_name && name != &bias_name && !name.to_lowercase().contains("vl") {
+        if name != &router_name && name != &bias_name && !dspark_is_vl(name) {
             let (_, shape) = dspark_decode_named(shards, name)?;
             return Err(ModelError::ConfigError(format!(
                 "V41 DSpark stage {stage} mtp.{stage}.ffn.gate: unexpected tensor {name} with shape {shape:?} \
@@ -1528,8 +1638,7 @@ fn dspark_shared_group(
         // Each quantized weight carries its own `.scale` companion (the
         // group is 3 weights + 3 scales); the scales are consumed inside
         // `dspark_decode_named`, so step over them here.
-        let lower = name.to_lowercase();
-        if lower.contains("scale") || lower.contains("inv") {
+        if dspark_is_scale_companion(name) {
             continue;
         }
         if name != gate_name && name != up_name && name != down_name {
@@ -4869,12 +4978,25 @@ fn load_v41_weight(
     prefix: &str,
     name: &str,
 ) -> ModelResult<Tensor> {
+    try_load_v41_weight(source, prefix, name)?
+        .ok_or_else(|| ModelError::MissingTensor(format!("{prefix}.{name}")))
+}
+
+/// Try every storage spelling for one canonical V4.1 tensor, returning
+/// `Ok(None)` when none is present. Shared by [`load_v41_weight`] (which
+/// turns the miss into a `MissingTensor`) and genuinely optional tensors
+/// such as `exp_probs_b_vl`.
+fn try_load_v41_weight(
+    source: &dyn crate::model::ModelSource,
+    prefix: &str,
+    name: &str,
+) -> ModelResult<Option<Tensor>> {
     for cand in v41_tensor_name_variants(name) {
         if let Some(t) = source.try_load_tensor(&format!("{prefix}.{cand}"))? {
-            return Ok(t);
+            return Ok(Some(t));
         }
     }
-    Err(ModelError::MissingTensor(format!("{prefix}.{name}")))
+    Ok(None)
 }
 
 /// Storage-name variants for one canonical V4.1 tensor. The bare name and
@@ -4883,6 +5005,9 @@ fn load_v41_weight(
 /// GGUFs use:
 /// - the router bias is `exp_probs_b.bias` (not `.weight`),
 /// - the indexer's key projection/norm are `indexer_compressor_{kv,norm}`.
+///
+/// Remove once every supported pack writes canonical `deepseek4` names
+/// (no `exp_probs_b.bias` / `indexer_compressor_*` renames).
 fn v41_tensor_name_variants(name: &str) -> Vec<String> {
     let mut variants = vec![name.to_string()];
     match name {
@@ -5339,13 +5464,7 @@ fn build_v41_layer(
     )?;
     let exp_probs_b = load_v41_weight(source, &p, "exp_probs_b")?;
     expect_shape(&exp_probs_b, &format!("{p}.exp_probs_b"), &[n_exp])?;
-    let mut exp_probs_b_vl = None;
-    for cand in v41_tensor_name_variants("exp_probs_b_vl") {
-        if let Some(t) = source.try_load_tensor(&format!("{p}.{cand}"))? {
-            exp_probs_b_vl = Some(t);
-            break;
-        }
-    }
+    let exp_probs_b_vl = try_load_v41_weight(source, &p, "exp_probs_b_vl")?;
     if let Some(ref vl) = exp_probs_b_vl {
         expect_shape(vl, &format!("{p}.exp_probs_b_vl"), &[n_exp])?;
     }
@@ -7698,6 +7817,48 @@ mod tests {
             v41_tensor_name_variants("indexer.k_norm"),
             vec!["indexer.k_norm", "indexer_compressor_norm"]
         );
+    }
+
+    /// The `exp_probs_b` fallback is wired, not just listed: a source that
+    /// stores only the official `exp_probs_b.bias` spelling must resolve
+    /// through `load_v41_weight`, and the returned tensor must carry the
+    /// resolved name.
+    #[test]
+    fn load_v41_weight_resolves_exp_probs_b_bias_fallback() {
+        use crate::model::ModelSource;
+        use crate::tensor::Tensor;
+
+        /// Answers ONLY the `.bias` spelling the official V4.1 packs use.
+        struct BiasOnly;
+
+        impl ModelSource for BiasOnly {
+            fn config(&self) -> &ModelConfig {
+                unreachable!("load_v41_weight never reads config")
+            }
+            fn config_mut(&mut self) -> &mut ModelConfig {
+                unreachable!("load_v41_weight never reads config")
+            }
+            fn architecture(&self) -> Architecture {
+                Architecture::DeepSeekV41
+            }
+            fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+                self.try_load_tensor(name)?
+                    .ok_or_else(|| ModelError::MissingTensor(name.into()))
+            }
+            fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+                if name == "blk.0.exp_probs_b.bias" {
+                    Ok(Some(
+                        Tensor::from_f32(&[1.0, 2.0], vec![2])?.with_name(name),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let t = load_v41_weight(&BiasOnly, "blk.0", "exp_probs_b").unwrap();
+        assert_eq!(t.name(), Some("blk.0.exp_probs_b.bias"));
+        assert_eq!(t.as_f32().unwrap(), &[1.0, 2.0]);
     }
 
     /// `confidence_head.proj` is an `nn.Linear(input_dim, 1)` weight in the

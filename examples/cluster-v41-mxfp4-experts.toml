@@ -4,6 +4,9 @@
 # the higher-precision MXFP4 checkpoint (the mixed-Q2 pack's 2-bit experts
 # degraded factual completions into CJK-flavoured tokens).
 #
+# Transport: expert workers speak plaintext, unauthenticated gRPC, so expose
+# their ports only on a trusted link.
+#
 # Workers (run one per remote host BEFORE the coordinator):
 #   llama-rs expert-shard \
 #     --model ~/models/DeepSeek-V4.1-Flash-MXFP4/DeepSeek-V4.1-Flash-MXFP4-00001-of-00012.gguf \
@@ -18,17 +21,17 @@
 #     --distributed examples/cluster-v41-mxfp4-experts.toml \
 #     -p "The capital of France is" -n 8 -t 0.0
 
-model_path = "/home/joseph/models/DeepSeek-V4.1-Flash-MXFP4/DeepSeek-V4.1-Flash-MXFP4-00001-of-00012.gguf"
+model_path = "~/models/DeepSeek-V4.1-Flash-MXFP4/DeepSeek-V4.1-Flash-MXFP4-00001-of-00012.gguf"
 local_experts = [0, 128]
 
 [[expert_workers]]
 name = "spark2"
-address = "10.99.0.2:50052"
+address = "<worker2-host>:50052"
 expert_start = 128
 expert_end = 256
 
 [[expert_workers]]
 name = "spark3"
-address = "10.99.0.6:50053"
+address = "<worker3-host>:50053"
 expert_start = 256
 expert_end = 384

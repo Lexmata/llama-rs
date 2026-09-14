@@ -126,6 +126,38 @@ pub(crate) fn resolve_deepseek4_arch(data: &GgufData, arch_str: &str) -> Archite
     }
 }
 
+/// Normalize a V4.1 GGUF's metadata namespace: llama.cpp writes the
+/// `deepseek41` arch string with a `deepseek41.*` key namespace, while
+/// the readers use `deepseek4.*`. Mirrors the namespace in place and
+/// returns true when it was a known V4.1 arch spelling. Remove this
+/// shim if/when every supported pack writes `deepseek4.*` keys.
+pub(crate) fn normalize_v41_arch_keys(data: &mut GgufData, arch: &str) -> bool {
+    if !arch.eq_ignore_ascii_case("deepseek41") {
+        return false;
+    }
+    // `alias_key_prefix` never overwrites an existing target, so a pack
+    // carrying both namespaces would silently keep the `deepseek4.*`
+    // values. Count the source keys and warn when that conflict exists
+    // rather than hiding it behind a partial mirror.
+    let ds41_keys = data
+        .metadata
+        .keys()
+        .filter(|k| k.starts_with("deepseek41."))
+        .count();
+    let ds4_present = data.metadata.keys().any(|k| k.starts_with("deepseek4."));
+    let added = data.alias_key_prefix("deepseek41", "deepseek4");
+    tracing::debug!(
+        "normalize_v41_arch_keys: mirrored {added}/{ds41_keys} `deepseek41.*` keys onto `deepseek4.*`"
+    );
+    if ds4_present {
+        tracing::warn!(
+            "normalize_v41_arch_keys: GGUF carries both `deepseek41.*` and `deepseek4.*` keys; \
+             existing `deepseek4.*` values win, so only {added} of {ds41_keys} `deepseek41.*` key(s) were mirrored"
+        );
+    }
+    true
+}
+
 /// V4.1 discriminator: V4.1 GGUFs reuse arch `deepseek4`, so the
 /// per-layer schedule decides. V4 uses only `{0,4,128}`; any `1` or `2`
 /// means V4.1 (ratios 1 = Reuse-group, 2 = compressing layer).
@@ -1030,14 +1062,20 @@ impl ModelLoader {
         // `deepseek41.*` metadata namespace; the reader's keys are
         // `deepseek4.*`. Mirror the namespace so the V4/V4.1 parsers read
         // these files unchanged (the schedule key also promotes to V4.1).
-        if arch_str.eq_ignore_ascii_case("deepseek41") {
-            gguf.data.alias_key_prefix("deepseek41", "deepseek4");
-        }
+        let was_v41_arch = normalize_v41_arch_keys(&mut gguf.data, &arch_str);
 
         // V4.1 reuses the `deepseek4` GGUF arch string: promotion goes
         // through `resolve_deepseek4_arch`, the same discriminator the
-        // engine's refusal site uses, so the two cannot drift (R5).
-        let architecture = resolve_deepseek4_arch(&gguf.data, &arch_str);
+        // engine's refusal site uses, so the two cannot drift (R5). For a
+        // `deepseek41` spelling the helper above mirrored its keys onto
+        // the canonical `deepseek4.*` namespace, so read the discriminator
+        // from there -- the exact namespace `load_expert_range` uses.
+        let arch_ns = if was_v41_arch {
+            "deepseek4"
+        } else {
+            arch_str.as_str()
+        };
+        let architecture = resolve_deepseek4_arch(&gguf.data, arch_ns);
 
         if matches!(architecture, Architecture::Unknown) {
             return Err(ModelError::UnsupportedArchitecture(arch_str.to_string()));
@@ -2725,7 +2763,9 @@ impl ModelLoader {
             return Ok(None);
         };
         let Some(tensor_data) = self.gguf.tensor_data(resolved) else {
-            return Ok(None);
+            return Err(ModelError::ConfigError(format!(
+                "tensor {resolved}: present in the index but its byte range is unreadable (missing or truncated shard?)"
+            )));
         };
 
         let shape: Vec<usize> = tensor_info.dims.iter().map(|&d| d as usize).collect();
@@ -5691,28 +5731,52 @@ mod tests {
         file_name: &str,
         ratios: Vec<u32>,
     ) -> std::path::PathBuf {
+        write_v41_bare_gguf_arch(dir, file_name, ratios, "deepseek4")
+    }
+
+    /// Same bare fixture under a caller-chosen arch string and key
+    /// namespace, so the `deepseek41` spelling llama.cpp writes can be
+    /// exercised without duplicating every key.
+    fn write_v41_bare_gguf_arch(
+        dir: &tempfile::TempDir,
+        file_name: &str,
+        ratios: Vec<u32>,
+        arch: &str,
+    ) -> std::path::PathBuf {
         use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
         let b = GgufBuilder::new()
             .version(3)
-            .architecture("deepseek4")
-            .metadata("deepseek4.vocab_size", MetadataValue::Uint32(64))
-            .metadata("deepseek4.embedding_length", MetadataValue::Uint32(64))
-            .metadata("deepseek4.block_count", MetadataValue::Uint32(6))
-            .metadata("deepseek4.context_length", MetadataValue::Uint32(4096))
-            .metadata("deepseek4.attention.head_count", MetadataValue::Uint32(4))
+            .architecture(arch)
+            .metadata(format!("{arch}.vocab_size"), MetadataValue::Uint32(64))
+            .metadata(
+                format!("{arch}.embedding_length"),
+                MetadataValue::Uint32(64),
+            )
+            .metadata(format!("{arch}.block_count"), MetadataValue::Uint32(6))
+            .metadata(
+                format!("{arch}.context_length"),
+                MetadataValue::Uint32(4096),
+            )
+            .metadata(
+                format!("{arch}.attention.head_count"),
+                MetadataValue::Uint32(4),
+            )
             // The staged V41 file carries the expert width here (no
             // `expert_*` variant); the bare fixture mirrors it so these
             // tests exercise their attn-fallback paths instead of the
             // expert-FFN fallback (pinned separately below).
-            .metadata("deepseek4.feed_forward_length", MetadataValue::Uint32(2304))
             .metadata(
-                "deepseek4.attention.compress_ratios",
+                format!("{arch}.feed_forward_length"),
+                MetadataValue::Uint32(2304),
+            )
+            .metadata(
+                format!("{arch}.attention.compress_ratios"),
                 MetadataValue::Array(crate::gguf::MetadataArray {
                     values: ratios.iter().map(|&r| MetadataValue::Uint32(r)).collect(),
                 }),
             )
             .metadata(
-                "deepseek4.attention.compress_rope_freq_base",
+                format!("{arch}.attention.compress_rope_freq_base"),
                 MetadataValue::Float32(160000.0),
             )
             .tensor(TensorToWrite::new(
@@ -5839,6 +5903,27 @@ mod tests {
             .expect("V41 config must parse");
         assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
         assert_eq!(attn.kv_source, vec![2]);
+    }
+
+    /// llama.cpp's `deepseek41` spelling with a `deepseek41.*` namespace:
+    /// the loader must mirror the keys onto `deepseek4.*`, promote to
+    /// `DeepSeekV41`, and parse the full config (the sidecar supplies the
+    /// aux keys, exactly as for the `deepseek4`-spelled fixture).
+    #[test]
+    fn v41_deepseek41_arch_and_namespace_load_as_v41() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path =
+            write_v41_bare_gguf_arch(&dir, "model.gguf", vec![0, 0, 2, 2, 1, 1], "deepseek41");
+        write_v41_sidecar(&dir, "[0, 0, 2, 2, 1, 1]");
+        let loader =
+            ModelLoader::load(&gguf_path).expect("deepseek41-namespaced V4.1 GGUF must load");
+        assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
+        let attn = loader
+            .config()
+            .v41_attn
+            .clone()
+            .expect("V41 config must parse");
+        assert_eq!(attn.compress_ratios, vec![0, 0, 2, 2, 1, 1]);
     }
 
     /// V41 vocab fallback fixture: full attn geometry lives in the GGUF

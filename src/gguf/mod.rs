@@ -795,6 +795,12 @@ mod tests {
         let spec = f.tensor_spec("blk.0.ffn_gate_exps.weight").unwrap();
         assert_eq!(spec.len, 16);
         assert_eq!(spec.shape, vec![4]);
+        // A bare-name query resolves through the `.weight` fallback and
+        // echoes the stored canonical name.
+        assert_eq!(
+            f.tensor_spec("blk.0.ffn_gate_exps").unwrap().name,
+            "blk.0.ffn_gate_exps.weight"
+        );
         // The spec-addressed slice must be the same bytes tensor_data returns.
         assert_eq!(
             f.tensor_slice(spec.shard, spec.offset, spec.len).unwrap(),

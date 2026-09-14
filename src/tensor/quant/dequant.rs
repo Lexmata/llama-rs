@@ -123,6 +123,30 @@ pub fn dequantize_q8_1(block: &BlockQ8_1, output: &mut [f32; 32]) {
 // K-Quant Dequantization (256 elements per block)
 // =============================================================================
 
+/// Byte base and left shift of `group`'s 2-bit plane in the Q2_K/Q3_K `qs`
+/// layout.
+///
+/// Q2_K and Q3_K store 16 groups of 16 values as two 128-element halves.
+/// Group `i` covers half `i/8`, bit-plane `(i%8)/2`, and bytes
+/// `[(i%2)*16 .. (i%2)*16+16]` of that half, so its byte base is
+/// `half*32 + (i%2)*16` and its 2-bit values sit at shift `((i%8)/2)*2`.
+#[inline]
+fn k_quant_pos(group: usize) -> (usize, u8) {
+    let half = group / 8;
+    let shift = (((group % 8) / 2) * 2) as u8;
+    let base = half * 32 + (group % 2) * 16;
+    (base, shift)
+}
+
+/// Byte base and bit index of `group`'s high bit in the Q3_K `hmask` layout.
+///
+/// The high bit of each value lives in bit-plane `group >> 1` of hmask bytes
+/// `[(group & 1) * 16 .. (group & 1) * 16 + 16]`.
+#[inline]
+fn k_quant_hmask_pos(group: usize) -> (usize, u8) {
+    ((group % 2) * 16, (group >> 1) as u8)
+}
+
 /// Dequantize Q2_K block to f32 (256 elements)
 ///
 /// Q2_K stores 256 2-bit values as two 128-element halves; each half holds
@@ -133,8 +157,8 @@ pub fn dequantize_q2_k(block: &BlockQ2K, output: &mut [f32; 256]) {
     let d = block.d.to_f32();
     let dmin = block.dmin.to_f32();
 
-    // 16 groups of 16 values. Group i covers half i/8, bit-plane
-    // (i%8)/2, bytes [(i%2)*16 .. (i%2)*16+16] of that half.
+    // 16 groups of 16 values with the shared K-quant halves/planes `qs`
+    // layout (see `k_quant_pos`).
     for i in 0..16 {
         // Each scale byte encodes two 4-bit values: scale and min
         let sc_m = block.scales[i];
@@ -144,9 +168,7 @@ pub fn dequantize_q2_k(block: &BlockQ2K, output: &mut [f32; 256]) {
         let d_scale = d * scale;
         let d_min = dmin * min;
 
-        let half = i / 8;
-        let shift = (((i % 8) / 2) * 2) as u8;
-        let base = half * 32 + (i % 2) * 16;
+        let (base, shift) = k_quant_pos(i);
 
         for j in 0..16 {
             let q = ((block.qs[base + j] >> shift) & 0x03) as f32;
@@ -174,21 +196,21 @@ pub fn dequantize_q3_k(block: &BlockQ3K, output: &mut [f32; 256]) {
         *slot = ((lo4 | (hi2 << 4)) as i32) - 32;
     }
 
-    // 16 groups of 16 values with the Q2_K halves/planes qs layout.
+    // 16 groups of 16 values with the shared K-quant halves/planes `qs`
+    // layout and the Q3_K high-bit `hmask` layout (see `k_quant_pos` and
+    // `k_quant_hmask_pos`).
     for i in 0..16 {
         let scale = d * scales[i] as f32;
 
-        let half = i / 8;
-        let shift = (((i % 8) / 2) * 2) as u8;
-        let base = half * 32 + (i % 2) * 16;
-        let bit = (i >> 1) as u8;
+        let (base, shift) = k_quant_pos(i);
+        let (hmask_base, bit) = k_quant_hmask_pos(i);
 
         for j in 0..16 {
             // Low 2 bits from the qs bit-plane
             let lo2 = ((block.qs[base + j] >> shift) & 0x03) as i32;
 
             // High bit from the hmask bit-plane
-            let raw = ((block.hmask[(i % 2) * 16 + j] >> bit) & 0x01) as i32;
+            let raw = ((block.hmask[hmask_base + j] >> bit) & 0x01) as i32;
 
             // A set bit keeps the low bits, a clear bit subtracts 4
             let q = lo2 - if raw == 1 { 0 } else { 4 };
@@ -614,12 +636,9 @@ pub fn quantize_q2_k(input: &[f32; 256]) -> BlockQ2K {
         scales[i] = scale | (min_val << 4);
 
         // Pack this group's 16 2-bit values into its bit-plane of the
-        // halves layout (see `dequantize_q2_k`): half i/8, plane (i%8)/2,
-        // bytes [(i%2)*16 .. (i%2)*16+16] of that half. Each byte collects
-        // four planes from four groups, hence OR into zeroed storage.
-        let half = i / 8;
-        let shift = (((i % 8) / 2) * 2) as u8;
-        let base = half * 32 + (i % 2) * 16;
+        // halves layout (see `k_quant_pos`). Each byte collects four planes
+        // from four groups, hence OR into zeroed storage.
+        let (base, shift) = k_quant_pos(i);
         for (j, &v) in group.iter().enumerate() {
             let q = ((v + d_min) * id_scale).round().clamp(0.0, 3.0) as u8;
             qs[base + j] |= (q & 0x03) << shift;
@@ -713,14 +732,12 @@ pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
         let scale = d * sc_signed as f32;
         let id_scale = if scale != 0.0 { 1.0 / scale } else { 0.0 };
 
-        // Pack into the halves/planes layout (see `dequantize_q3_k`): low
-        // 2 bits into the group's bit-plane, high bit into hmask plane
-        // i>>1. Each byte/bit collects four groups, hence OR into zeroed
-        // storage.
-        let half = i / 8;
-        let shift = (((i % 8) / 2) * 2) as u8;
-        let base = half * 32 + (i % 2) * 16;
-        let bit = (i >> 1) as u8;
+        // Pack into the halves/planes layout (see `k_quant_pos` and
+        // `k_quant_hmask_pos`): low 2 bits into the group's bit-plane, high
+        // bit into its hmask plane. Each byte/bit collects four groups,
+        // hence OR into zeroed storage.
+        let (base, shift) = k_quant_pos(i);
+        let (hmask_base, bit) = k_quant_hmask_pos(i);
         for (j, &v) in group.iter().enumerate() {
             let q = (v * id_scale).round().clamp(-4.0, 3.0) as i32 + 4;
             let q = q.clamp(0, 7) as u8;
@@ -729,7 +746,7 @@ pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
             let hi1 = (q >> 2) & 1;
 
             qs[base + j] |= lo2 << shift;
-            hmask[(i % 2) * 16 + j] |= hi1 << bit;
+            hmask[hmask_base + j] |= hi1 << bit;
         }
     }
 
@@ -1311,6 +1328,54 @@ mod tests {
         );
     }
 
+    /// Independent byte-level oracle for the Q2_K `qs` bit-plane layout.
+    ///
+    /// `quantize_q2_k` and `dequantize_q2_k` shared the same wrong
+    /// halves/planes mapping, so the round-trip and decoder-oracle tests
+    /// both passed while real files decoded to garbage. This asserts the
+    /// encoder's raw `qs` bytes against a vector built from the llama.cpp
+    /// layout definition alone -- groups 0..16, half `g/8`, plane
+    /// `(g%8)/2`, shift `plane*2`, byte base `half*32 + (g%2)*16` -- with no
+    /// decoder in the loop.
+    ///
+    /// Each `(base, shift)` slot belongs to exactly one group, so moving a
+    /// group (a dropped `half` term, a wrong `i%2` window, a swapped plane)
+    /// removes its non-zero bits from that unique slot and changes the
+    /// bytes. Group 0 vs 8 exercises the half split; groups 1 vs 2 differ in
+    /// `i%2`/plane while overlapping in bytes 0..32.
+    #[test]
+    fn q2_k_encoder_layout_matches_llamacpp() {
+        const S: f32 = 1.0;
+        const M: f32 = 0.25;
+        // Every group gets a cyclic 0,1,2,3 code vector, shifted per group
+        // so no two groups carry identical bits. Each group still spans
+        // codes 0..3, which keeps scale=15/min=15 and makes every group's
+        // code exactly predictable.
+        let mut input = [0.0f32; 256];
+        for g in 0..16 {
+            for j in 0..16 {
+                let code = ((g / 2 + g / 8 + j) % 4) as f32;
+                input[g * 16 + j] = code * S - M;
+            }
+        }
+
+        // Hand-computed from the layout formula above, NOT by calling the
+        // decoder or `k_quant_pos`.
+        let expected_qs: [u8; 64] = [
+            0xe4, 0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4, 0x39,
+            0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93,
+            0xe4, 0x39, 0x4e, 0x93, 0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e,
+            0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4,
+            0x39, 0x4e, 0x93, 0xe4, 0x39, 0x4e, 0x93, 0xe4,
+        ];
+
+        let block = quantize_q2_k(&input);
+        assert_eq!(
+            block.qs, expected_qs,
+            "Q2_K qs bit-planes do not match the llama.cpp halves/planes layout"
+        );
+    }
+
     /// Oracle test for the Q3_K halves/planes layout and 6-bit scale
     /// unpacking (same roundtrip-test blind spot as Q2_K above; vectors
     /// from gguf-py `dequantize`, rng seed 42).
@@ -1367,6 +1432,35 @@ mod tests {
         assert!(
             (absmax - 3.443603e-01).abs() < 1e-7,
             "Q3_K absmax: got {absmax}, want 3.443603e-01"
+        );
+    }
+
+    /// Independent byte-level oracle for the Q3_K 6-bit scale packing.
+    ///
+    /// The decoder oracle above pins the unpack; this pins the pack, with
+    /// no decoder in the loop. Feeding each group a constant magnitude of
+    /// `3*t` makes the super-block `d` exactly 1.0 (`amax == 93 == 3*31`),
+    /// so the 16 six-bit signed scales are exactly `t`. The expected 12
+    /// bytes are hand-computed from the llama.cpp packing:
+    ///   `scales[k%8]     |= (v6 & 0x0F) << ((k/8)*4)`
+    ///   `scales[8 + k%4] |= ((v6 >> 4) & 0x03) << ((k/4)*2)`
+    /// with `v6 = t + 32` (offset binary). Groups 4..7 are the half of the
+    /// high-2-bit split that the shipped bug inverted.
+    #[test]
+    fn q3_k_encoder_scale_packing_matches_llamacpp() {
+        // Max 31 -> amax == 3*31 == 93 -> d == 1.0. Every t >= 1, so the
+        // empty-group scale floor never perturbs a value.
+        let t: [u8; 16] = [1, 2, 3, 8, 16, 3, 31, 4, 5, 21, 6, 22, 7, 23, 15, 30];
+        let input: [f32; 256] = std::array::from_fn(|i| 3.0 * t[i / 16] as f32);
+
+        let expected_scales: [u8; 12] = [
+            0x51, 0x52, 0x63, 0x68, 0x70, 0x73, 0xff, 0xe4, 0xae, 0xfa, 0xae, 0xfa,
+        ];
+
+        let block = quantize_q3_k(&input);
+        assert_eq!(
+            block.scales, expected_scales,
+            "Q3_K scale bytes do not match the llama.cpp 6-bit packing"
         );
     }
 

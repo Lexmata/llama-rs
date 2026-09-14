@@ -4,7 +4,7 @@ use super::constants::GgmlType;
 use std::collections::HashMap;
 
 /// Metadata value variants
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MetadataValue {
     Uint8(u8),
     Int8(i8),
@@ -22,7 +22,7 @@ pub enum MetadataValue {
 }
 
 /// Array of metadata values
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MetadataArray {
     pub values: Vec<MetadataValue>,
 }
@@ -121,19 +121,36 @@ impl GgufData {
     /// llama.cpp `.weight` suffix. The V4.1 reader's canonical names are
     /// bare (`blk.0.attn_q_a`) against the apetersson pack, while
     /// llama.cpp-written V4.1 GGUFs store `blk.0.attn_q_a.weight`; both
-    /// must load. Returns the resolved name and its info.
+    /// must load. When both forms resolve to distinct tensors the bare
+    /// name takes precedence (a warning is logged). Returns the resolved
+    /// name and its info.
+    ///
+    /// Removal condition: drop the `.weight` fallback once every supported
+    /// pack stores canonical bare names.
     pub fn get_tensor_resolved(&self, name: &str) -> Option<(&str, &TensorInfo)> {
-        if let Some(t) = self.get_tensor(name) {
+        let bare = self.get_tensor(name);
+        let suffixed = self.get_tensor(&format!("{name}.weight"));
+        if let (Some(b), Some(s)) = (bare, suffixed) {
+            tracing::warn!(
+                bare = %b.name,
+                suffixed = %s.name,
+                "both bare and .weight tensors exist; preferring the bare name"
+            );
+        }
+        if let Some(t) = bare {
             return Some((t.name.as_str(), t));
         }
-        let suffixed = format!("{name}.weight");
-        self.get_tensor(&suffixed).map(|t| (t.name.as_str(), t))
+        suffixed.map(|t| (t.name.as_str(), t))
     }
 
     /// Duplicate every `<from>.<suffix>` metadata key under
     /// `<to>.<suffix>`, so a packer using the V4.1 key namespace
     /// (`deepseek41.*`) is readable by the V4 reader (`deepseek4.*`).
-    /// Existing `<to>` keys win; returns the number of keys added.
+    /// Existing `<to>` keys win; a conflicting existing value logs a
+    /// warning. Returns the number of keys added.
+    ///
+    /// Removal condition: delete once V4.1 packs emit the `deepseek4.*`
+    /// namespace natively.
     pub fn alias_key_prefix(&mut self, from: &str, to: &str) -> usize {
         let from_dot = format!("{from}.");
         let to_dot = format!("{to}.");
@@ -143,7 +160,19 @@ impl GgufData {
             .filter_map(|(k, v)| {
                 let suffix = k.strip_prefix(&from_dot)?;
                 let new_key = format!("{to_dot}{suffix}");
-                (!self.metadata.contains_key(&new_key)).then(|| (new_key, v.clone()))
+                match self.metadata.get(&new_key) {
+                    None => Some((new_key, v.clone())),
+                    Some(existing) if existing != v => {
+                        tracing::warn!(
+                            key = %new_key,
+                            from = %from,
+                            to = %to,
+                            "alias key conflict: existing target value differs; keeping existing"
+                        );
+                        None
+                    }
+                    Some(_) => None,
+                }
             })
             .collect();
         let n = additions.len();

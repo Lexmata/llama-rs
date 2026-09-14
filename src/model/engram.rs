@@ -706,24 +706,35 @@ pub(crate) fn decode_mxfp8_2d(
     scale_rows: usize,
     scale_cols: usize,
 ) -> Result<Vec<f32>, EngramError> {
-    let shape_err = |got: Vec<usize>| EngramError::ShapeMismatch {
+    let shape_err = |expected: Vec<usize>, got: Vec<usize>| EngramError::ShapeMismatch {
         name: name.to_string(),
-        expected: vec![rows * cols, scale_rows * scale_cols],
+        expected,
         got,
     };
-    if scale_rows == 0
+    if rows == 0
+        || cols == 0
+        || scale_rows == 0
         || scale_cols == 0
         || !rows.is_multiple_of(scale_rows)
         || !cols.is_multiple_of(scale_cols)
     {
-        return Err(shape_err(vec![rows, cols, scale_rows, scale_cols]));
+        return Err(shape_err(vec![rows, cols], vec![scale_rows, scale_cols]));
     }
-    if weight.len() != rows * cols || scales.len() != scale_rows * scale_cols {
-        return Err(shape_err(vec![weight.len(), scales.len()]));
+    let elems = rows
+        .checked_mul(cols)
+        .ok_or_else(|| shape_err(vec![rows, cols], Vec::new()))?;
+    let scale_elems = scale_rows
+        .checked_mul(scale_cols)
+        .ok_or_else(|| shape_err(vec![scale_rows, scale_cols], Vec::new()))?;
+    if weight.len() != elems || scales.len() != scale_elems {
+        return Err(shape_err(
+            vec![elems, scale_elems],
+            vec![weight.len(), scales.len()],
+        ));
     }
     let bh = rows / scale_rows;
     let bw = cols / scale_cols;
-    let mut out = vec![0.0f32; rows * cols];
+    let mut out = vec![0.0f32; elems];
     for r in 0..rows {
         for c in 0..cols {
             let s = scales[(r / bh) * scale_cols + c / bw];

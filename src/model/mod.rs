@@ -89,7 +89,9 @@ pub use loader::{
     load_head_and_tail, load_layers_in, load_llama_model,
 };
 #[cfg(feature = "distributed")]
-pub(crate) use loader::{detect_v41, load_v41_sidecar, resolve_v41_expert_ffn};
+pub(crate) use loader::{
+    detect_v41, load_v41_sidecar, normalize_v41_arch_keys, resolve_v41_expert_ffn,
+};
 pub use lora::{LoraAdapter, LoraAdapters, LoraConfig};
 pub use mamba::{MambaConfig, MambaLayer, MambaState};
 pub use mamba2::{Mamba2Config, Mamba2Layer, Mamba2State};
