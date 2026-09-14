@@ -545,6 +545,116 @@ fn dtoh(stream: &Arc<CudaStream>, s: &CudaView<'_, f32>) -> BackendResult<Vec<f3
         .map_err(|e| BackendError::OperationFailed(format!("dtoh: {e}")))
 }
 
+/// Device CSA2 sparse-indexer scoring: the GPU twin of the per-slot score
+/// reduction inside the host [`crate::model::csa2::Csa2Indexer::select`]
+/// (CAI-65 residency slice 5a).
+///
+/// `query` is the roped indexer query `[n_heads * index_head_dim]`,
+/// `idx_cache` is the pooled index-key cache `[n_pooled * index_head_dim]`
+/// row-major (one key per pooled compressed slot), and `weights` is the
+/// per-head score weight `[n_heads]` — **already scaled** by
+/// `index_head_dim^-0.5 * n_heads^-0.5` by the caller, exactly like the V4
+/// device path uploads `proj(x) * w_scale`. Returns the `[n_pooled]`
+/// per-slot scores.
+///
+/// Runs the same `dsa_scores` kernel the V4 fused indexer uses, which
+/// computes precisely the host reduction
+/// `score[s] = sum_h w[h] * relu(dot(q_h, k_s))` (relu per head, then the
+/// head-weighted sum — the candidate mask and host top-k live in the
+/// caller, matching how `Csa2Indexer::select` applies them after this
+/// reduction). Pinned bit-close to the host math by
+/// `device_indexer_scores_match_host`.
+///
+/// `dead_code`-allowed like the surrounding device primitives: the full
+/// device forward slice (device indexer select + top-k) consumes this;
+/// it is pinned ahead of that wiring by its parity test.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] on a degenerate or mismatched shape, a kernel
+/// launch failure, or a non-finite score (surfaced loudly like the host
+/// reference rather than letting a NaN silently win a slot in top-k).
+#[allow(dead_code)]
+// Rationale for the allow: this mirrors the host `Csa2Indexer::select`
+// scoring contract (query, keys, per-head weights, and the three geometry
+// dims); bundling into a params struct would just move the same fields down
+// and diverge from the sibling device primitives here.
+#[allow(clippy::too_many_arguments)]
+fn indexer_scores_device(
+    stream: &Arc<CudaStream>,
+    kernels: &CudaKernels,
+    query: &[f32],
+    idx_cache: &[f32],
+    weights: &[f32],
+    n_pooled: usize,
+    n_heads: usize,
+    index_head_dim: usize,
+) -> BackendResult<Vec<f32>> {
+    if n_heads == 0 || index_head_dim == 0 || n_pooled == 0 {
+        return Err(BackendError::OperationFailed(format!(
+            "indexer_scores_device: degenerate shape n_heads={n_heads} \
+             index_head_dim={index_head_dim} n_pooled={n_pooled}"
+        )));
+    }
+    if query.len() != n_heads * index_head_dim {
+        return Err(BackendError::OperationFailed(format!(
+            "indexer_scores_device: query len {} != {n_heads}*{index_head_dim}",
+            query.len()
+        )));
+    }
+    if idx_cache.len() != n_pooled * index_head_dim {
+        return Err(BackendError::OperationFailed(format!(
+            "indexer_scores_device: idx_cache len {} != {n_pooled}*{index_head_dim}",
+            idx_cache.len()
+        )));
+    }
+    if weights.len() != n_heads {
+        return Err(BackendError::OperationFailed(format!(
+            "indexer_scores_device: weights len {} != {n_heads}",
+            weights.len()
+        )));
+    }
+
+    let d_q = htod(stream, query, "idx q")?;
+    let d_keys = htod(stream, idx_cache, "idx keys")?;
+    let d_w = htod(stream, weights, "idx w")?;
+    let mut d_scores = alloc_f32(stream, n_pooled, "idx scores")?;
+
+    let nh = i32::try_from(n_heads).map_err(|_| {
+        BackendError::OperationFailed("indexer_scores_device: n_heads exceeds i32".into())
+    })?;
+    let ihd = i32::try_from(index_head_dim).map_err(|_| {
+        BackendError::OperationFailed("indexer_scores_device: index_head_dim exceeds i32".into())
+    })?;
+    let np = i32::try_from(n_pooled).map_err(|_| {
+        BackendError::OperationFailed("indexer_scores_device: n_pooled exceeds i32".into())
+    })?;
+
+    crate::launch_kernel!(
+        stream,
+        kernels.dsa_scores,
+        launch_config_1d(n_pooled, 256),
+        &d_q.slice(..n_heads * index_head_dim),
+        &d_keys.slice(..n_pooled * index_head_dim),
+        &d_w.slice(..n_heads),
+        &mut d_scores.slice_mut(..n_pooled),
+        &np,
+        &nh,
+        &ihd
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("v41 idx scores: {e}")))?;
+
+    let scores = dtoh(stream, &d_scores.slice(..n_pooled))?;
+    // A `partial_cmp(...).unwrap_or(Equal)` top-k would silently keep a
+    // wrong slot on NaN; reject non-finite scores like the host reference.
+    if scores.iter().any(|s| !s.is_finite()) {
+        return Err(BackendError::OperationFailed(format!(
+            "indexer_scores_device: non-finite score (n_pooled {n_pooled})"
+        )));
+    }
+    Ok(scores)
+}
+
 /// Device CSA2 windowed attention: the GPU twin of the host
 /// [`crate::model::csa2::csa2_attend`] (CAI-65 residency slice 2).
 ///
@@ -1914,6 +2024,113 @@ mod tests {
         assert!(
             max_diff < 1e-3,
             "device compressor pool must match host within 1e-3, max diff {max_diff}"
+        );
+    }
+
+    // Residency slice 5a: the device indexer scoring must match the host
+    // per-slot reduction inside `Csa2Indexer::select`. The device runs the
+    // `dsa_scores` kernel; the host reference here replicates the SAME math
+    // `select` applies after projection/rope —
+    //   score[s] = sum_h relu(dot(q_h, k_s)) * (w[h] * w_scale)
+    // (relu per head, then the head-weighted sum) — operating on the same
+    // already-projected query, pooled keys, and per-head weights. This is a
+    // genuine cross-implementation check: two independent reductions over
+    // identical inputs, compared on both the raw scores AND the argsorted
+    // top-k order.
+    #[test]
+    fn device_indexer_scores_match_host() {
+        let ctx = match CudaContext::new(0) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping device indexer scores parity (no CUDA device): {e}");
+                return;
+            }
+        };
+        let stream = ctx.new_stream().expect("stream");
+        let kernels = CudaKernels::new(std::sync::Arc::clone(&ctx)).expect("kernels");
+
+        // Small deterministic case: n_heads=2, index_head_dim=2, n_pooled=4.
+        let n_heads = 2usize;
+        let index_head_dim = 2usize;
+        let n_pooled = 4usize;
+
+        // Query [n_heads * index_head_dim], laid out per head.
+        let query: Vec<f32> = vec![
+            0.5, -0.25, // head 0
+            0.75, 0.10, // head 1
+        ];
+        // Pooled index-key cache [n_pooled * index_head_dim], one key/slot.
+        let idx_cache: Vec<f32> = vec![
+            0.20, 0.80, // slot 0
+            -0.60, 0.30, // slot 1
+            0.90, -0.10, // slot 2
+            0.05, 0.05, // slot 3
+        ];
+        // Per-head score weights, already scaled by w_scale (as the caller
+        // does). Use the real scale to keep the reference honest.
+        let w_scale = (index_head_dim as f32).powf(-0.5) * (n_heads as f32).powf(-0.5);
+        let weights: Vec<f32> = vec![0.7 * w_scale, 1.3 * w_scale];
+
+        // Host reference: replicate the exact `Csa2Indexer::select` reduction
+        // (relu per head before the head weighting), independently of the
+        // device path.
+        let mut host_scores = vec![0.0f32; n_pooled];
+        for h in 0..n_heads {
+            let qh = &query[h * index_head_dim..(h + 1) * index_head_dim];
+            let wh = weights[h];
+            for s in 0..n_pooled {
+                let ks = &idx_cache[s * index_head_dim..(s + 1) * index_head_dim];
+                let dot: f32 = qh.iter().zip(ks.iter()).map(|(&a, &b)| a * b).sum();
+                if dot > 0.0 {
+                    host_scores[s] += dot * wh;
+                }
+            }
+        }
+
+        let dev_scores = indexer_scores_device(
+            &stream,
+            &kernels,
+            &query,
+            &idx_cache,
+            &weights,
+            n_pooled,
+            n_heads,
+            index_head_dim,
+        )
+        .expect("device indexer scores");
+
+        assert_eq!(dev_scores.len(), n_pooled, "device score count == n_pooled");
+        assert!(
+            dev_scores.iter().all(|v| v.is_finite()),
+            "device indexer scores must be finite"
+        );
+
+        let max_diff = dev_scores
+            .iter()
+            .zip(host_scores.iter())
+            .map(|(d, c)| (d - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-3,
+            "device indexer scores must match host within 1e-3, max diff {max_diff}"
+        );
+
+        // Argsorted top-k order (descending score) must be identical — the
+        // same ordering `select` truncates to top_k. Sort by the SAME rule
+        // the host/device top-k uses.
+        let argsort = |scores: &[f32]| -> Vec<u32> {
+            let mut ids: Vec<u32> = (0..scores.len() as u32).collect();
+            ids.sort_by(|&a, &b| {
+                scores[b as usize]
+                    .partial_cmp(&scores[a as usize])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            ids
+        };
+        assert_eq!(
+            argsort(&dev_scores),
+            argsort(&host_scores),
+            "device and host must agree on the full top-k ordering"
         );
     }
 }
