@@ -161,20 +161,41 @@ impl CudaBackend {
         format!("CUDA Device {}", self.config.device_index)
     }
 
-    /// Total device memory in bytes, or 0 if the driver refuses to say.
-    pub fn total_memory(&self) -> usize {
-        self.ctx
-            .mem_get_info()
-            .map(|(_free, total)| total)
-            .unwrap_or(0)
+    /// Free and total device memory in bytes, from a single driver query.
+    ///
+    /// Returns `(0, 0)` if the driver cannot report it — any `mem_get_info`
+    /// error, not just an outright refusal — and logs why. The distributed
+    /// shard's capability probe reports these values verbatim to the
+    /// coordinator, where a silently-zeroed device is indistinguishable from a
+    /// genuinely empty one and skews layer partitioning.
+    ///
+    /// Prefer this over calling [`Self::free_memory`] and
+    /// [`Self::total_memory`] in sequence: those issue independent queries, so
+    /// the pair can be torn and yield a `free` larger than `total`.
+    pub fn mem_info(&self) -> (usize, usize) {
+        match self.ctx.mem_get_info() {
+            Ok((free, total)) => (free, total),
+            Err(e) => {
+                tracing::warn!(
+                    device_index = self.config.device_index,
+                    error = %e,
+                    "cuMemGetInfo failed; reporting 0 VRAM for this device"
+                );
+                (0, 0)
+            }
+        }
     }
 
-    /// Currently free device memory in bytes, or 0 if the driver refuses to say.
+    /// Total device memory in bytes, or 0 if the driver cannot report it (any
+    /// `mem_get_info` error, logged by [`Self::mem_info`]).
+    pub fn total_memory(&self) -> usize {
+        self.mem_info().1
+    }
+
+    /// Currently free device memory in bytes, or 0 if the driver cannot report
+    /// it (any `mem_get_info` error, logged by [`Self::mem_info`]).
     pub fn free_memory(&self) -> usize {
-        self.ctx
-            .mem_get_info()
-            .map(|(free, _total)| free)
-            .unwrap_or(0)
+        self.mem_info().0
     }
 
     #[cfg(not(feature = "cuda"))]
