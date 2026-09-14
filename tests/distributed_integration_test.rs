@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
 use llama_rs::distributed::proto::{
-    ConfigureRequest, ForwardRequest, HealthRequest, LayerData, LoadLocalRequest, NamedTensor,
-    ResetRequest,
+    CapabilitiesRequest, ConfigureRequest, ForwardRequest, HealthRequest, LayerData,
+    LoadLocalRequest, NamedTensor, ResetRequest,
 };
 use llama_rs::distributed::tensor_transfer::{
     WireDtype, hidden_from_proto, tensor_from_proto, tensor_to_proto, tensor_to_proto_as,
@@ -211,6 +211,52 @@ async fn test_shard_health_check() {
     assert!(resp.healthy);
     assert_eq!(resp.shard_name, "test-health");
     assert_eq!(resp.layers_loaded, 0);
+}
+
+/// `get_capabilities` is the sole input to `auto_shard`'s layer partitioning,
+/// so its fields have to be populated for real rather than merely compile.
+/// Guards the CPU-backend path: `start_shard` builds a CPU-backed shard, so the
+/// `cfg(feature = "cuda")` probe must not run and every GPU field must stay
+/// zeroed while host RAM is still reported.
+///
+/// Without this test the entire handler body can be replaced by
+/// `CapabilitiesResponse::default()` and the suite stays green (LR-5).
+#[tokio::test]
+async fn test_shard_get_capabilities_reports_cpu_backend() {
+    let port = find_free_port();
+    let _handle = start_shard("test-caps", port).await;
+
+    let mut client = wait_for_shard(&format!("127.0.0.1:{}", port), Duration::from_secs(5)).await;
+
+    let resp = client
+        .get_capabilities(CapabilitiesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(resp.backend_name, "cpu", "shard runs the CPU backend");
+    assert_eq!(
+        resp.num_gpu_devices, 0,
+        "the CUDA probe must not report a device on the CPU backend"
+    );
+    assert_eq!(resp.total_vram_bytes, 0, "no GPU means no VRAM reported");
+    assert_eq!(
+        resp.free_vram_bytes, 0,
+        "no GPU means no free VRAM reported"
+    );
+    assert!(
+        resp.gpu_name.is_empty(),
+        "gpu_name must stay empty without a GPU, got {:?}",
+        resp.gpu_name
+    );
+
+    // `auto_shard` falls back to RAM weighting only when every shard reports
+    // zero VRAM, so this field has to be real or that fallback splits on
+    // 1-byte placeholders instead of actual capacity.
+    assert!(
+        resp.total_ram_bytes > 0,
+        "total_ram_bytes must be populated for the RAM-weighted auto-shard fallback"
+    );
 }
 
 #[tokio::test]

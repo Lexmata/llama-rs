@@ -1664,8 +1664,12 @@ impl ShardService for ShardServer {
 
         #[cfg(feature = "cuda")]
         if gpu_available && let Ok(cuda) = crate::backend::cuda::CudaBackend::new() {
-            total_vram = cuda.total_memory() as u64;
-            free_vram = cuda.free_memory() as u64;
+            // One snapshot: independent `total_memory()`/`free_memory()` calls
+            // are separate driver queries and can tear, reporting a free above
+            // total, which underflows any `used = total - free` downstream.
+            let (free, total) = cuda.mem_info();
+            total_vram = total as u64;
+            free_vram = free as u64;
             gpu_name = cuda.device_name().to_string();
             num_devices = 1;
         }
