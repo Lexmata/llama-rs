@@ -57,17 +57,17 @@ pub struct MambaLayer {
     pub ssm_in: Linear,
     /// 1D convolution kernel [conv_kernel, d_inner]
     pub ssm_conv1d_weight: Tensor,
-    /// Optional conv bias [d_inner]
+    /// Optional conv bias `[d_inner]`
     pub ssm_conv1d_bias: Option<Tensor>,
     /// x_db projection [d_inner, dt_rank + 2*d_state]
     pub ssm_x: Linear,
     /// dt projection [dt_rank, d_inner]
     pub ssm_dt: Linear,
-    /// dt bias [d_inner]
+    /// dt bias `[d_inner]`
     pub ssm_dt_bias: Tensor,
     /// A parameter [d_inner, d_state], stored as [d_state, d_inner] in GGUF
     pub ssm_a: Tensor,
-    /// D skip connection [d_inner]
+    /// D skip connection `[d_inner]`
     pub ssm_d: Option<Tensor>,
     /// Optional output norm (Mamba typically doesn't use this)
     pub ssm_norm: Option<RMSNorm>,
@@ -97,9 +97,9 @@ fn softplus(x: f32) -> f32 {
 impl MambaLayer {
     /// Forward pass for a single token (autoregressive decode).
     ///
-    /// x: [hidden_size]
+    /// x: `[hidden_size]`
     /// state: mutable MambaState for this layer
-    /// Returns: [hidden_size]
+    /// Returns: `[hidden_size]`
     pub fn forward(
         &self,
         x: &Tensor,

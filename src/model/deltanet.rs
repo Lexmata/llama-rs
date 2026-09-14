@@ -51,11 +51,11 @@ pub struct DeltaNetLayer {
     pub ssm_ba: BetaAlphaProjection,
     /// 1D convolution kernel [conv_kernel, qkv_dim]
     pub ssm_conv1d_weight: Tensor,
-    /// Decay multiplier per value head [num_v_heads] (negative values → state decays)
+    /// Decay multiplier per value head `[num_v_heads]` (negative values → state decays)
     pub ssm_a: Tensor,
-    /// Decay bias per value head [num_v_heads]
+    /// Decay bias per value head `[num_v_heads]`
     pub ssm_dt_bias: Tensor,
-    /// Per-head output RMS normalization [head_v_dim]
+    /// Per-head output RMS normalization `[head_v_dim]`
     pub ssm_norm: RMSNorm,
     /// Output projection [d_inner, hidden_size]
     pub ssm_out: Linear,
@@ -152,9 +152,9 @@ impl RecurrentState {
 impl DeltaNetLayer {
     /// Forward pass for a single token (autoregressive decode).
     ///
-    /// x: [hidden_size]
+    /// x: `[hidden_size]`
     /// state: mutable DeltaNetState for this layer
-    /// Returns: [hidden_size]
+    /// Returns: `[hidden_size]`
     pub fn forward(
         &self,
         x: &Tensor,

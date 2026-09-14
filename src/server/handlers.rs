@@ -57,7 +57,7 @@ pub struct AppState {
     /// fly: the shards each hold a range of a checkpoint they loaded from
     /// their own disk, and swapping it means re-running `LoadLocal`
     /// everywhere with a new topology. So hot-reload is refused rather than
-    /// half-done -- see [`reload_model_from_path`].
+    /// half-done -- see `reload_model_from_path`.
     pub distributed_cluster: Option<String>,
     /// Semaphore for concurrency control (replaces inference_lock)
     pub inference_semaphore: Arc<Semaphore>,

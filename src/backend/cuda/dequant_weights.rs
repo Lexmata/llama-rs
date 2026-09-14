@@ -276,7 +276,7 @@ pub(crate) fn transpose_quantized_bytes(
 }
 
 /// Upload a single expert weight via the async staging ring when eligible;
-/// otherwise fall back to the synchronous [`upload_weight`] path (spec §3:
+/// otherwise fall back to the synchronous `upload_weight` path (spec §3:
 /// the ring is an optimization, never a correctness requirement).
 ///
 /// Ring-eligible: a 2D quantized tensor with a GPU matmul kernel (the common

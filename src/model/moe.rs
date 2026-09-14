@@ -336,7 +336,7 @@ impl MoeRouter {
     /// Route tokens to experts
     ///
     /// # Arguments
-    /// * `hidden_states` - Input tensor [batch_size, hidden_dim] or [hidden_dim]
+    /// * `hidden_states` - Input tensor `[batch_size, hidden_dim]` or `[hidden_dim]`
     ///
     /// # Returns
     /// Expert selection with indices and weights
@@ -846,7 +846,7 @@ pub struct MoeLayer {
     pub experts: ExpertBank,
     /// Shared experts (if any)
     pub shared_experts: Vec<MoeExpert>,
-    /// Optional shared expert gate weight [hidden_dim] for sigmoid gating
+    /// Optional shared expert gate weight `[hidden_dim]` for sigmoid gating
     pub shared_expert_gate: Option<Tensor>,
 }
 
@@ -881,7 +881,7 @@ impl MoeLayer {
     /// Forward pass through MoE layer
     ///
     /// # Arguments
-    /// * `hidden_states` - Input tensor [batch_size, hidden_dim] or [hidden_dim]
+    /// * `hidden_states` - Input tensor `[batch_size, hidden_dim]` or `[hidden_dim]`
     /// * `backend` - Backend for computation
     ///
     /// # Returns

@@ -1379,7 +1379,7 @@ pub(crate) fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
     Ok(Tensor::from_f32(&f32_data, shape)?)
 }
 
-/// Assemble a [`DeepSeekModel`] from any [`ModelSource`] — the SafeTensors
+/// Assemble a [`DeepSeekModel`] from any `ModelSource` — the SafeTensors
 /// path (HF names via `TensorNameMapper`) and the GGUF path (native names)
 /// resolve to the same internal tensor names.
 pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResult<DeepSeekModel> {

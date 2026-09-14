@@ -567,7 +567,7 @@ fn matmul_tiled(a: &[f32], b: &[f32], c: &mut [f32], _m: usize, k: usize, n: usi
 
 /// Matrix-vector multiplication: out = a @ b where b is 1D (SIMD-optimized)
 ///
-/// Computes y = A @ x where A is [m, k] and x is [k], giving y [m]
+/// Computes y = A @ x where A is `[m, k]` and x is `[k]`, giving y `[m]`
 ///
 /// Uses row-major storage (standard Rust/C convention).
 /// For shape [m, k], element (i, j) is at index i * k + j.
@@ -887,7 +887,7 @@ pub fn dequantize(src: &Tensor, out: &mut Tensor) -> BackendResult<()> {
 
 /// Quantized matrix-vector multiply: out = A @ x
 ///
-/// A is [m, k] quantized (row-major), x is [k] f32, out is [m] f32.
+/// A is `[m, k]` quantized (row-major), x is `[k]` f32, out is `[m]` f32.
 /// Each row of A is a contiguous sequence of quantized blocks.
 pub fn matvec_q(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
     check_dtype(b, DType::F32)?;
@@ -922,10 +922,10 @@ pub fn matvec_q(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
 
 /// Vector-matrix multiplication: out = a @ b where a is 1D, b is 2D
 ///
-/// Computes y = x @ W where x is [k] and W is [k, n], giving y [n]
+/// Computes y = x @ W where x is `[k]` and W is `[k, n]`, giving y `[n]`
 ///
-/// GGUF stores matrices in column-major order (ne[0] is contiguous).
-/// For shape [k, n], element (i, j) is at index i + j * k.
+/// GGUF stores matrices in column-major order (`ne[0]` is contiguous).
+/// For shape `[k, n]`, element (i, j) is at index i + j * k.
 pub fn vec_mat(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
     check_dtype(a, DType::F32)?;
     check_dtype(b, DType::F32)?;
@@ -973,7 +973,7 @@ pub fn vec_mat(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
 
 /// Fused quantized vector-matrix multiply: out = x @ W
 ///
-/// x is [k] f32, W is [k, n] quantized (GGUF column-major), out is [n] f32.
+/// x is `[k]` f32, W is `[k, n]` quantized (GGUF column-major), out is `[n]` f32.
 /// Each column of W is a contiguous sequence of quantized blocks.
 pub fn vec_mat_q(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
     check_dtype(a, DType::F32)?;

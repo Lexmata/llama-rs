@@ -101,7 +101,7 @@ pub trait Backend: Send + Sync {
     fn matvec(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()>;
 
     /// Vector-matrix multiplication: out = a @ b where a is 1D, b is 2D
-    /// This computes y = x @ W where x is [k] and W is [k, n], giving y [n]
+    /// This computes y = x @ W where x is `[k]` and W is `[k, n]`, giving y `[n]`
     fn vec_mat(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()>;
 
     // =========================================================================
@@ -259,7 +259,7 @@ pub trait Backend: Send + Sync {
     /// * `num_heads` - Number of attention heads
     /// * `scale` - Attention scale factor
     ///
-    /// Returns a Vec<f32> of shape [num_heads * value_length].
+    /// Returns a `Vec<f32>` of shape `[num_heads * value_length]`.
     fn attention_turboquant(
         &self,
         queries: &[f32],
@@ -287,7 +287,7 @@ pub fn default_backend() -> Box<dyn Backend> {
 /// same contract: consume a `LlamaModel`, upload all weights to VRAM, and
 /// provide token-level forward/prefill methods that return CPU-side logits.
 ///
-/// Use [`GpuModelWrapper`] to adapt any `GpuInference` into a [`Model`].
+/// Use [`GpuModelWrapper`] to adapt any `GpuInference` into a `Model`.
 pub trait GpuInference: Send {
     /// Run a single token through all layers, returning logit vector on CPU.
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>>;
@@ -340,7 +340,7 @@ pub trait GpuInference: Send {
     }
 }
 
-/// Generic wrapper that adapts any [`GpuInference`] engine into a [`Model`].
+/// Generic wrapper that adapts any [`GpuInference`] engine into a `Model`.
 ///
 /// This eliminates the duplicated `*GpuModelWrapper` structs that previously
 /// existed in each backend module with identical logic.

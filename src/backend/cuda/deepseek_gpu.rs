@@ -20,7 +20,7 @@
 //! [`crate::model::speculative::mtp_generate`] — shared with the CPU path
 //! so there is exactly one acceptance rule.
 //!
-//! GLM-5.2's DSA sparse attention (see [`DsaGpu`]) rides on the same fused
+//! GLM-5.2's DSA sparse attention (see `DsaGpu`) rides on the same fused
 //! path: per DSA layer per token the indexer key is projected/normed/roped
 //! into a per-layer MQA key cache, every cached position is scored on-device,
 //! and top-k selection runs on the *host* through the same
@@ -42,7 +42,7 @@
 //! not densely, and not recomputed. The `Shared` layers after one attend
 //! over the selection it produced, exactly as the CPU path does
 //! (`model::deepseek::forward_deepseek_layer`). See
-//! [`DeepSeekGpuInference::dsa_layer_role`].
+//! `DeepSeekGpuInference::dsa_layer_role`.
 
 use std::sync::Arc;
 

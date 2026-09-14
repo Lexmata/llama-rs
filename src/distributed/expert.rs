@@ -234,10 +234,10 @@ impl RemoteExpert {
 /// fans the remote ranges out to [`RemoteExpert`] workers concurrently.
 ///
 /// Combining gathers UNWEIGHTED per-position terms — local ones via
-/// [`LocalExpertExecutor::run_routed_raw`], remote ones via
+/// `LocalExpertExecutor::run_routed_raw`, remote ones via
 /// `DispatchExpertsResponse.outputs` (already per-expert in request order)
 /// — then accumulates from zero strictly in SELECTION order with the shared
-/// expert ([`LocalExpertExecutor::run_shared`], always on the coordinator by
+/// expert (`LocalExpertExecutor::run_shared`, always on the coordinator by
 /// star design) added last. This is exactly the local path's association
 /// order (routed in selection order, then shared), hence bit-identical to
 /// an all-local run — not merely equal up to floating-point associativity.

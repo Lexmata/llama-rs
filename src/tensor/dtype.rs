@@ -72,7 +72,7 @@ pub enum DType {
     /// tensor. `block_size` is therefore 1 -- the block structure lives in
     /// the companion, not in the element stream -- and any consumer that
     /// wants real values needs the companion too. See
-    /// [`crate::safetensors::fp8`].
+    /// `crate::safetensors::fp8`.
     ///
     /// There is no GGML type for FP8, so `From<GgmlType>` never yields this
     /// variant; it only arrives from a SafeTensors header.
