@@ -108,7 +108,7 @@ pub const MIN_AUTO_CONTEXT_LEN: usize = 512;
 /// attention caches windowed slots that are cheaper than dense. V4 is therefore
 /// under-granted context rather than over-granted — the safe direction, but not
 /// exact. Making it exact means teaching this function the V4 cache shape.
-pub fn kv_bytes_per_position(cfg: &ModelConfig) -> u64 {
+pub(crate) fn kv_bytes_per_position(cfg: &ModelConfig) -> u64 {
     const F32: u64 = 4;
     /// K and V, each allocated at the same shape.
     const KV: u64 = 2;
@@ -120,6 +120,13 @@ pub fn kv_bytes_per_position(cfg: &ModelConfig) -> u64 {
     }
 
     if let Some(layer_configs) = &cfg.attention_layer_configs {
+        // Mirror of `KVCache::new_heterogeneous` (`crate::model`), which indexes
+        // `kv_source_layer[i]` UNCHECKED for `i in 0..layer_configs.len()`. The
+        // two are only truly equivalent when
+        // `attention_layer_configs.len() == num_layers == kv_source_layer.len()`
+        // (the loader guarantees this); this estimate degrades gracefully via
+        // `.get()` where the allocator would panic, so a length mismatch surfaces
+        // there, not as a silently wrong budget here.
         let owners = cfg
             .kv_source_layer
             .clone()
@@ -149,7 +156,7 @@ pub fn kv_bytes_per_position(cfg: &ModelConfig) -> u64 {
 /// to be useful on the first is far too large for the second.
 ///
 /// `Some(0)` opts out entirely and takes `model_max` however large.
-pub fn effective_context_len(
+pub(crate) fn effective_context_len(
     requested: Option<usize>,
     model_max: usize,
     kv_bytes_per_position: u64,
@@ -289,7 +296,7 @@ pub struct EngineConfig {
     /// generated.
     ///
     /// - `None` (default): sized from available memory — see
-    ///   [`effective_context_len`] — never exceeding the model's own maximum. A
+    ///   `effective_context_len` — never exceeding the model's own maximum. A
     ///   model whose cache is cheap per position gets its full advertised
     ///   context; an expensive MLA cache is bounded to a
     ///   [`KV_MEMORY_BUDGET_PERCENT`] share of memory, with
