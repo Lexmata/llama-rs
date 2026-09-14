@@ -17,7 +17,10 @@ fn mem_info_reports_a_consistent_free_and_total_snapshot() {
 
     let (free, total) = backend.mem_info();
 
-    assert!(total > 0, "a present device must report non-zero total VRAM");
+    assert!(
+        total > 0,
+        "a present device must report non-zero total VRAM"
+    );
     assert!(
         free <= total,
         "free ({free}) must never exceed total ({total}) inside a single snapshot"
