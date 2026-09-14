@@ -883,6 +883,214 @@ fn csa2_grouped_o_device(
     Ok(out)
 }
 
+/// Device DENSE-layer CSA2 attention step: the GPU twin of the dense
+/// branch of [`DeepSeekV41Model::attn_step`] (CAI-65 residency slice 3b).
+///
+/// A dense layer (`compress_ratio == 0`, neither kv- nor index-source)
+/// attends the sliding window alone — no compressor, no indexer, no
+/// compressed slots — so the whole step is the six moves the reference
+/// makes for that branch:
+///
+/// 1. `q = wq_b(q_norm(wq_a(a)))`, roped per head at `position`.
+/// 2. `kv = kv_norm(wkv(a))`, roped at `position`, filed into the window.
+/// 3. `window_keys = window.ordered()` (just `[kv]` at position 0).
+/// 4. `o = csa2_attend(q, window_keys, sinks, head_dim^-0.5)` — **on device**.
+/// 5. inverse-rope each head of `o` at `position`.
+/// 6. `output = csa2_grouped_o(o, attn_output_a, wo_b, o_groups)` — **on device**.
+///
+/// Steps 4 and 6 run on the GPU through [`csa2_attend_device`] and
+/// [`csa2_grouped_o_device`]; the projections and rope stay on the host
+/// via the layer's own [`Linear`]/[`RMSNorm`] and [`csa2_rope_in_place`],
+/// exactly the reference math, so the only backend-visible divergence from
+/// the CPU `attn_step` is the last-ULP GPU fma/reduction order inside the
+/// two device kernels. `window` is threaded in so the caller owns the ring
+/// (the next slice files past positions before calling); at `position 0`
+/// with a fresh window it holds the single just-written key.
+///
+/// [`Linear`]: crate::model::layers::Linear
+/// [`RMSNorm`]: crate::model::layers::RMSNorm
+/// [`csa2_rope_in_place`]: crate::model::csa2::csa2_rope_in_place
+///
+/// # Errors
+///
+/// Returns [`BackendError`] on a projection/rope failure, a window write
+/// (non-sequential `position`), a device attend/grouped-O failure, or a
+/// non-finite output (surfaced loudly rather than flowed onward).
+#[allow(dead_code)] // consumed by the next slice that assembles the full device forward
+#[allow(clippy::too_many_arguments)]
+fn dense_attn_step_device(
+    stream: &Arc<CudaStream>,
+    kernels: &CudaKernels,
+    backend: &dyn crate::backend::Backend,
+    model: &DeepSeekV41Model,
+    layer: &crate::model::deepseek_v41::DeepSeekV41Layer,
+    a: &[f32],
+    position: usize,
+    window: &mut crate::model::csa2::Csa2WindowCache,
+) -> BackendResult<Vec<f32>> {
+    use crate::model::Model;
+    use crate::model::csa2::csa2_rope_in_place;
+    use crate::model::layers::{Linear, RMSNorm};
+    use crate::tensor::{DType, Tensor};
+
+    if layer.compress_ratio != 0 || layer.is_kv_source || layer.is_index_source {
+        return Err(BackendError::OperationFailed(format!(
+            "dense_attn_step_device on a non-dense layer (ratio {}, kv_source {}, index_source {})",
+            layer.compress_ratio, layer.is_kv_source, layer.is_index_source
+        )));
+    }
+
+    let config = model.config();
+    let hidden = config.hidden_size;
+    let n_heads = config.num_heads;
+    let head_dim = model.head_dim;
+    let q_lora_rank = model.q_lora_rank;
+    let eps = config.norm_eps;
+    let o_groups = config.v41_attn.as_ref().map_or(0, |v| v.o_groups);
+
+    if a.len() != hidden {
+        return Err(BackendError::OperationFailed(format!(
+            "dense_attn_step_device: input len {} != hidden {hidden}",
+            a.len()
+        )));
+    }
+
+    // Dense layers rope with the plain-base table (`ratio == 0` picks
+    // `dense_rope` in the reference's per-layer selection).
+    let (rope_dim, dense_rope, _compress_rope) =
+        crate::model::deepseek_v41::v41_rope_tables(config, head_dim)
+            .map_err(|e| BackendError::OperationFailed(format!("v41 rope tables: {e}")))?;
+
+    // Rebuild the layer's attention wrappers from its own tensors (the
+    // per-forward `V41LayerWork` builder does the identical `Linear::new`
+    // / `RMSNorm::new` from these fields; a dense layer touches only these
+    // six and never the compressor/indexer).
+    let mk_lin = |t: &Tensor, what: &str| {
+        Linear::new(t.clone(), None)
+            .map_err(|e| BackendError::OperationFailed(format!("dense {what} linear: {e}")))
+    };
+    let mk_norm = |t: &Tensor, what: &str| {
+        let f32t = crate::model::deepseek::tensor_to_f32(t.clone())
+            .map_err(|e| BackendError::OperationFailed(format!("dense {what} dequant: {e}")))?;
+        RMSNorm::new(f32t, eps)
+            .map_err(|e| BackendError::OperationFailed(format!("dense {what} norm: {e}")))
+    };
+    let q_a = mk_lin(&layer.attn_q_a, "attn_q_a")?;
+    let q_norm = mk_norm(&layer.attn_q_a_norm, "attn_q_a_norm")?;
+    let q_b = mk_lin(&layer.attn_q_b, "attn_q_b")?;
+    let wkv = mk_lin(&layer.attn_kv, "attn_kv")?;
+    let kv_norm = mk_norm(&layer.attn_kv_a_norm, "attn_kv_a_norm")?;
+    let wo_b = mk_lin(&layer.attn_output_b, "attn_output_b")?;
+
+    let map_model = |e: &dyn std::fmt::Display, what: &str| {
+        BackendError::OperationFailed(format!("dense {what}: {e}"))
+    };
+    let a_t = Tensor::from_f32(a, vec![hidden]).map_err(|e| map_model(&e, "input tensor"))?;
+
+    // Step 1: q = wq_b(q_norm(wq_a(a))), roped per head at `position`.
+    let mut qr_t = Tensor::zeros(vec![q_lora_rank], DType::F32);
+    q_a.forward(&a_t, &mut qr_t, backend)?;
+    let mut qr_n = Tensor::zeros(vec![q_lora_rank], DType::F32);
+    q_norm.forward(&qr_t, &mut qr_n, backend)?;
+    let mut q_t = Tensor::zeros(vec![n_heads * head_dim], DType::F32);
+    q_b.forward(&qr_n, &mut q_t, backend)?;
+    let mut q = q_t
+        .as_f32()
+        .map_err(|e| map_model(&e, "q as_f32"))?
+        .to_vec();
+    for h in 0..n_heads {
+        csa2_rope_in_place(
+            &mut q[h * head_dim..(h + 1) * head_dim],
+            head_dim,
+            rope_dim,
+            position,
+            &dense_rope,
+            false,
+        )
+        .map_err(|e| map_model(&e, "q rope"))?;
+    }
+
+    // Step 2: kv = kv_norm(wkv(a)), roped at `position`, filed into the ring.
+    let mut kv_t = Tensor::zeros(vec![head_dim], DType::F32);
+    wkv.forward(&a_t, &mut kv_t, backend)?;
+    let mut kv_n = Tensor::zeros(vec![head_dim], DType::F32);
+    kv_norm.forward(&kv_t, &mut kv_n, backend)?;
+    let mut kv = kv_n
+        .as_f32()
+        .map_err(|e| map_model(&e, "kv as_f32"))?
+        .to_vec();
+    csa2_rope_in_place(&mut kv, head_dim, rope_dim, position, &dense_rope, false)
+        .map_err(|e| map_model(&e, "kv rope"))?;
+    window
+        .write(kv, position)
+        .map_err(|e| map_model(&e, "window write"))?;
+
+    // Step 3: the ordered window — the dense layer's entire key set.
+    let window_keys = window.ordered();
+    if window_keys.is_empty() {
+        return Err(BackendError::OperationFailed(
+            "dense_attn_step_device: empty window after write".into(),
+        ));
+    }
+    let keys_flat: Vec<f32> = window_keys.iter().flat_map(|k| k.iter().copied()).collect();
+
+    let sinks = crate::model::deepseek::tensor_to_f32(layer.attn_sinks.clone())
+        .map_err(|e| map_model(&e, "sinks dequant"))?;
+    let sinks = sinks
+        .as_f32()
+        .map_err(|e| map_model(&e, "sinks as_f32"))?
+        .to_vec();
+    if sinks.len() != n_heads {
+        return Err(BackendError::OperationFailed(format!(
+            "dense_attn_step_device: {} sinks != {n_heads} heads",
+            sinks.len()
+        )));
+    }
+
+    // Step 4 (DEVICE): attend the window with sinks.
+    #[allow(clippy::cast_precision_loss)]
+    let scale = (head_dim as f32).powf(-0.5);
+    let mut o = csa2_attend_device(
+        stream, kernels, &q, &keys_flat, &sinks, scale, n_heads, head_dim,
+    )?;
+
+    // Step 5: strip the query rotation the output carries (inverse rope).
+    for h in 0..n_heads {
+        csa2_rope_in_place(
+            &mut o[h * head_dim..(h + 1) * head_dim],
+            head_dim,
+            rope_dim,
+            position,
+            &dense_rope,
+            true,
+        )
+        .map_err(|e| map_model(&e, "o inverse rope"))?;
+    }
+
+    // Step 6 (DEVICE): grouped low-rank O projection down to hidden.
+    let out = csa2_grouped_o_device(
+        stream,
+        kernels,
+        &o,
+        &layer.attn_output_a,
+        &wo_b,
+        o_groups,
+        backend,
+    )?;
+    if out.len() != hidden {
+        return Err(BackendError::OperationFailed(format!(
+            "dense_attn_step_device: output len {} != hidden {hidden}",
+            out.len()
+        )));
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(BackendError::OperationFailed(
+            "dense_attn_step_device: non-finite output".into(),
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,5 +1489,175 @@ mod tests {
                  max diff {max_diff}"
             );
         }
+    }
+
+    // Residency slice 3b: a full DENSE-layer attention step run through the
+    // device primitives (`csa2_attend_device` + `csa2_grouped_o_device`, with
+    // host Q/KV projections and rope) must match the CPU dense branch of
+    // `DeepSeekV41Model::attn_step`. The CPU reference here replicates that
+    // branch with the pub `csa2_attend` / `csa2_grouped_o` / `csa2_rope_in_place`
+    // helpers and a fresh `Csa2WindowCache` (so no private `attn_step` is
+    // needed), driving its host matmuls on the SAME CpuBackend the device path
+    // uses for its host projections — so the only divergence is the last-ULP
+    // GPU fma/reduction order inside the two device kernels. Skips cleanly when
+    // no CUDA device is present (spark2's GB10 runs it).
+    #[test]
+    fn device_dense_attn_matches_cpu() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::Model;
+        use crate::model::csa2::{
+            Csa2WindowCache, csa2_attend, csa2_grouped_o, csa2_rope_in_place,
+        };
+        use crate::model::deepseek_v41::{v41_rope_tables, v41_test_fixture::tiny_v41_model};
+        use crate::model::layers::{Linear, RMSNorm};
+        use crate::tensor::{DType, Tensor};
+
+        let ctx = match CudaContext::new(0) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping device dense-attn parity (no CUDA device): {e}");
+                return;
+            }
+        };
+        let stream = ctx.new_stream().expect("stream");
+        let kernels = CudaKernels::new(std::sync::Arc::clone(&ctx)).expect("kernels");
+        let backend = CpuBackend::new();
+
+        // Layer 0 of the tiny fixture is the DENSE (ratio 0) layer.
+        let model = tiny_v41_model(1);
+        let layer = &model.layers[0];
+        assert_eq!(layer.compress_ratio, 0, "fixture layer 0 must be dense");
+        assert!(!layer.is_kv_source && !layer.is_index_source);
+
+        let config = model.config();
+        let hidden = config.hidden_size;
+        let n_heads = config.num_heads;
+        let head_dim = model.head_dim;
+        let q_lora_rank = model.q_lora_rank;
+        let eps = config.norm_eps;
+        let o_groups = config.v41_attn.as_ref().map_or(0, |v| v.o_groups);
+        let position = 0usize;
+
+        // Deterministic input vector of length hidden.
+        let a: Vec<f32> = (0..hidden)
+            .map(|i| ((i.wrapping_mul(2654435761) % 1000) as f32) / 500.0 - 1.0)
+            .collect();
+
+        let (rope_dim, dense_rope, _compress_rope) =
+            v41_rope_tables(config, head_dim).expect("rope tables");
+
+        // ---- CPU reference: replicate the 6 dense-branch steps by hand ----
+        let lin = |t: &Tensor| Linear::new(t.clone(), None).expect("linear");
+        let norm = |t: &Tensor| {
+            let f32t = crate::model::deepseek::tensor_to_f32(t.clone()).expect("dequant");
+            RMSNorm::new(f32t, eps).expect("norm")
+        };
+        let q_a = lin(&layer.attn_q_a);
+        let q_norm = norm(&layer.attn_q_a_norm);
+        let q_b = lin(&layer.attn_q_b);
+        let wkv = lin(&layer.attn_kv);
+        let kv_norm = norm(&layer.attn_kv_a_norm);
+        let wo_b = lin(&layer.attn_output_b);
+
+        let a_t = Tensor::from_f32(&a, vec![hidden]).expect("a tensor");
+
+        // Step 1: q.
+        let mut qr_t = Tensor::zeros(vec![q_lora_rank], DType::F32);
+        q_a.forward(&a_t, &mut qr_t, &backend).expect("q_a");
+        let mut qr_n = Tensor::zeros(vec![q_lora_rank], DType::F32);
+        q_norm.forward(&qr_t, &mut qr_n, &backend).expect("q_norm");
+        let mut q_t = Tensor::zeros(vec![n_heads * head_dim], DType::F32);
+        q_b.forward(&qr_n, &mut q_t, &backend).expect("q_b");
+        let mut q = q_t.as_f32().expect("q f32").to_vec();
+        for h in 0..n_heads {
+            csa2_rope_in_place(
+                &mut q[h * head_dim..(h + 1) * head_dim],
+                head_dim,
+                rope_dim,
+                position,
+                &dense_rope,
+                false,
+            )
+            .expect("q rope");
+        }
+
+        // Step 2: kv + window write.
+        let mut kv_t = Tensor::zeros(vec![head_dim], DType::F32);
+        wkv.forward(&a_t, &mut kv_t, &backend).expect("wkv");
+        let mut kv_n = Tensor::zeros(vec![head_dim], DType::F32);
+        kv_norm
+            .forward(&kv_t, &mut kv_n, &backend)
+            .expect("kv_norm");
+        let mut kv = kv_n.as_f32().expect("kv f32").to_vec();
+        csa2_rope_in_place(&mut kv, head_dim, rope_dim, position, &dense_rope, false)
+            .expect("kv rope");
+        let mut cpu_window =
+            Csa2WindowCache::new(config.sliding_window.max(1), head_dim).expect("cpu window");
+        cpu_window.write(kv, position).expect("cpu window write");
+
+        // Step 3 + 4: window keys -> host attend.
+        let window_keys = cpu_window.ordered();
+        let sinks =
+            crate::model::deepseek::tensor_to_f32(layer.attn_sinks.clone()).expect("sinks dequant");
+        let sinks = sinks.as_f32().expect("sinks f32").to_vec();
+        let scale = (head_dim as f32).powf(-0.5);
+        let mut o = csa2_attend(&q, &window_keys, &sinks, scale);
+
+        // Step 5: inverse rope.
+        for h in 0..n_heads {
+            csa2_rope_in_place(
+                &mut o[h * head_dim..(h + 1) * head_dim],
+                head_dim,
+                rope_dim,
+                position,
+                &dense_rope,
+                true,
+            )
+            .expect("o inverse rope");
+        }
+
+        // Step 6: host grouped-O.
+        let cpu_out = csa2_grouped_o(&o, &layer.attn_output_a, &wo_b, o_groups, &backend)
+            .expect("cpu grouped-O");
+
+        // ---- Device path under test ----
+        let mut dev_window =
+            Csa2WindowCache::new(config.sliding_window.max(1), head_dim).expect("dev window");
+        let dev_out = dense_attn_step_device(
+            &stream,
+            &kernels,
+            &backend,
+            &model,
+            layer,
+            &a,
+            position,
+            &mut dev_window,
+        )
+        .expect("device dense attn step");
+
+        assert_eq!(
+            dev_out.len(),
+            hidden,
+            "device output length must equal hidden"
+        );
+        assert_eq!(
+            cpu_out.len(),
+            hidden,
+            "cpu reference length must equal hidden"
+        );
+        assert!(
+            dev_out.iter().all(|v| v.is_finite()),
+            "device dense-attn output must be finite"
+        );
+
+        let max_diff = dev_out
+            .iter()
+            .zip(cpu_out.iter())
+            .map(|(d, c)| (d - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-3,
+            "device dense-attn step must match CPU within 1e-3, max diff {max_diff}"
+        );
     }
 }
