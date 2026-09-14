@@ -330,8 +330,8 @@ mod tests {
     /// shard, the log says WHY it reported zero (a `mem_get_info` failure
     /// versus a genuinely empty device). Locking the refusal in matters
     /// because the tempting "fix" — dropping the minimum-layer guard — would
-    /// convert this loud failure into exactly the silent lopsided cluster it
-    /// currently prevents.
+    /// convert this loud failure into a silently idle shard: it receives an
+    /// empty `30..30` range while its peers carry the entire model.
     #[test]
     fn a_single_zero_vram_shard_is_refused_not_silently_starved() {
         let estimate = ModelMemoryEstimate {
