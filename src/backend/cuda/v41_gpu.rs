@@ -1,0 +1,530 @@
+//! Fused DeepSeek-V4.1-Flash GPU inference (single sequence).
+//!
+//! Separate from [`super::v4_gpu`] on purpose. The V4 engine's per-layer
+//! state layout is keyed to V4's ratio vocabulary `{0, 4, 128}` (dense /
+//! CSA / HCA) in nine places — the compressor-state `coff` (`ratio == 4`
+//! carries an overlap row), the indexer-state allocation (`ratio != 4`
+//! allocates *nothing*), the indexer ape table, `idx_dim`, the compressor
+//! `overlap` flag, and the compressed-slot geometry (`ratio == 4` vs
+//! `ratio == 128`). V4.1's ratios are `{0, 1, 2}` (dense / Reuse-group /
+//! compressing), so every one of those tests reads false and a V4.1 model
+//! driven through the V4 engine would silently get no indexer state, the
+//! wrong compressor sizing and the wrong slot geometry.
+//!
+//! Rather than generalise nine sites inside a validated, live-tested,
+//! byte-identical-to-CPU engine, this module owns V4.1's state layout and
+//! borrows V4's *kernels* — which genuinely coincide, because V4.1 is a
+//! forward variant, not a new arch:
+//!
+//! - rope: `v4_rope` (trailing interleaved pairs + inverse) == `csa2_rope_in_place`
+//! - compressor pooling: `v4_pool` (per-column gated softmax) == `Csa2Compressor::step`
+//!   for the no-overlap case, which is every V4.1 ratio
+//! - attention: `v4_scores` + `v4_attn_weighted` (sink in the denominator
+//!   only, keys doubling as values) == `csa2_attend`
+//! - indexer scoring: `dsa_scores` + host top-k == `Csa2Indexer::select`
+//! - MoE: `v4_swiglu_clamp_mul` + `GpuWeightStore` == V4.1's clamped SwiGLU
+//!
+//! What differs and therefore lives here: the CSA2 static mode per layer
+//! (Full / Reindex / Reuse), the per-layer *owned* compressed-KV and
+//! index-key buffers (the CPU path keeps one `Vec<Vec<f32>>` per layer,
+//! mirroring the reference's per-layer `compress_kv_cache` / `k_cache`),
+//! the cross-layer selection publish/reuse, and V4.1's bias-scored routing.
+//!
+//! Single-sequence only, matching the V4 engine: no batch rows, no
+//! pipeline-shard caches. Fused-init failure degrades to the CPU forward
+//! (see `Engine::select_v41_model`) rather than failing the load.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+
+use crate::backend::{BackendError, BackendResult};
+use crate::model::Model;
+
+use super::kernels::CudaKernels;
+
+/// One layer's CSA2 static mode, derived from the V4.1 schedule.
+///
+/// The CPU path encodes this across three fields on `DeepSeekV41Layer`
+/// (`compress_ratio`, `is_kv_source`, `is_index_source`); naming the
+/// combination once here keeps the device dispatch from re-deriving it per
+/// token and makes an unrepresentable combination impossible to construct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Csa2Mode {
+    /// Dense sliding-window only (`compress_ratio == 0`): no compressor,
+    /// no indexer, no compressed slots. Attends the window ring alone.
+    Dense,
+    /// Owns a compressor and an indexer: pools its own compressed KV,
+    /// projects its own index keys, and publishes the top-k selection that
+    /// downstream Reuse layers consume. The reference's "Full" mode.
+    Full,
+    /// Owns a compressor but reuses a published selection (recomputing no
+    /// indices of its own). The reference's "Reindex" mode: main KV is this
+    /// layer's, the selection is inherited.
+    Reindex,
+    /// Owns neither: reuses both the resolved source's compressed KV and
+    /// the published selection. The reference's "Reuse" mode.
+    Reuse,
+}
+
+impl Csa2Mode {
+    /// Classify from the three CPU-side schedule fields.
+    ///
+    /// `ratio == 0` is dense regardless of the source flags (a dense layer
+    /// owns no compressor, so it can be neither kv nor index source; the
+    /// builder guarantees this and we assert it rather than silently
+    /// preferring one interpretation).
+    pub(crate) fn classify(
+        ratio: usize,
+        is_kv_source: bool,
+        is_index_source: bool,
+    ) -> BackendResult<Self> {
+        match (ratio, is_kv_source, is_index_source) {
+            (0, false, false) => Ok(Self::Dense),
+            (0, _, _) => Err(BackendError::OperationFailed(
+                "V4.1 dense layer (ratio 0) cannot be a kv/index source".into(),
+            )),
+            (_, true, true) => Ok(Self::Full),
+            (_, true, false) => Ok(Self::Reindex),
+            (_, false, false) => Ok(Self::Reuse),
+            (_, false, true) => Err(BackendError::OperationFailed(
+                "V4.1 index source without its own compressor is not a \
+                 representable CSA2 mode"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Whether this layer pools its own compressed KV this token.
+    pub(crate) fn owns_compressor(self) -> bool {
+        matches!(self, Self::Full | Self::Reindex)
+    }
+
+    /// Whether this layer runs the indexer and publishes a selection.
+    pub(crate) fn owns_indexer(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// Whether this layer attends over compressed slots at all.
+    pub(crate) fn uses_compressed(self) -> bool {
+        !matches!(self, Self::Dense)
+    }
+}
+
+/// Compressed-slot count for a V4.1 layer at `max_seq`.
+///
+/// Mirrors the CPU cache sizing (`max_seq_len / ratio + 1`, dense layers
+/// none) rather than V4's `ratio == 4 / == 128` geometry. Kept as a free
+/// function so the constructor and the per-sequence reset share one
+/// definition — the V4 engine's equivalent drift is exactly the class of
+/// bug this module exists to avoid.
+pub(crate) fn v41_comp_slots(ratio: usize, max_seq: usize) -> BackendResult<usize> {
+    if ratio == 0 {
+        return Ok(0);
+    }
+    if ratio != 1 && ratio != 2 {
+        return Err(BackendError::OperationFailed(format!(
+            "V4.1 compress ratio {ratio} (expected 0, 1 or 2)"
+        )));
+    }
+    max_seq
+        .checked_div(ratio)
+        .and_then(|q| q.checked_add(1))
+        .ok_or_else(|| BackendError::OperationFailed("V4.1 comp slots overflow".into()))
+}
+
+/// Compressor decode-state length for a V4.1 layer (`ratio * head_dim`).
+///
+/// V4.1 never carries V4's overlap row: `Csa2CompressorState::new` sizes
+/// `[ratio, head_dim]` and ratio-1 layers keep no state at all (they pool
+/// nothing — one latent per token, straight through the norm).
+pub(crate) fn v41_comp_state_len(ratio: usize, head_dim: usize) -> BackendResult<usize> {
+    match ratio {
+        0 | 1 => Ok(0),
+        2 => ratio
+            .checked_mul(head_dim)
+            .ok_or_else(|| BackendError::OperationFailed("V4.1 comp state overflow".into())),
+        other => Err(BackendError::OperationFailed(format!(
+            "V4.1 compress ratio {other} (expected 0, 1 or 2)"
+        ))),
+    }
+}
+
+/// Index-key cache length for a V4.1 layer: `comp_slots * index_head_dim`
+/// on layers that own an indexer, zero elsewhere.
+///
+/// Unlike V4 — where `idx_state_lens` returns `(0, 0)` for any ratio that
+/// is not 4 — this is keyed on indexer *ownership*, so V4.1's ratio-1 and
+/// ratio-2 index sources are allocated instead of silently skipped.
+pub(crate) fn v41_index_cache_len(
+    mode: Csa2Mode,
+    comp_slots: usize,
+    index_head_dim: usize,
+) -> BackendResult<usize> {
+    if !mode.owns_indexer() {
+        return Ok(0);
+    }
+    comp_slots
+        .checked_mul(index_head_dim.max(1))
+        .ok_or_else(|| BackendError::OperationFailed("V4.1 index cache overflow".into()))
+}
+
+/// Per-layer device state for the V4.1 fused engine.
+///
+/// Every buffer a layer *owns* is allocated here; layers that reuse a
+/// source read that source's buffers through the engine's layer vector
+/// (the CPU path's `work.kv_src` / `work.idx_owner` resolution).
+///
+/// `dead_code`-allowed: the allocator below writes every field (and the
+/// unit tests assert the geometry), while the readers land with the
+/// per-layer forward in this same ticket. The fields are the contract the
+/// forward is written against, so they are landed and tested first.
+#[allow(dead_code)]
+pub(crate) struct V41LayerGpu {
+    /// This layer's CSA2 static mode.
+    pub(crate) mode: Csa2Mode,
+    /// Compression ratio (0 dense, 1 Reuse-group, 2 compressing).
+    pub(crate) ratio: usize,
+    pub(crate) heads: usize,
+    pub(crate) head_dim: usize,
+    /// Sliding-window ring capacity in slots.
+    pub(crate) window: usize,
+    /// Window ring `[window, head_dim]`, oldest-first reads.
+    pub(crate) ring: CudaSlice<f32>,
+    /// Tokens written into the ring so far (saturating at `window`).
+    pub(crate) len: usize,
+    /// This layer's OWN compressed-KV history `[comp_slots, head_dim]`
+    /// (the reference's per-layer `compress_kv_cache`). Empty on Dense and
+    /// Reuse layers, which own no compressor.
+    pub(crate) compressed: CudaSlice<f32>,
+    pub(crate) comp_slots: usize,
+    /// Pools published into `compressed` so far.
+    pub(crate) comp_len: usize,
+    /// Compressor decode state `[ratio, head_dim]`; `None` unless the mode
+    /// owns a compressor at ratio 2 (ratio 1 pools nothing).
+    pub(crate) kv_state: Option<CudaSlice<f32>>,
+    pub(crate) sc_state: Option<CudaSlice<f32>>,
+    /// This layer's OWN index-key history (the reference's per-layer
+    /// `k_cache`); `None` unless the mode owns an indexer.
+    pub(crate) index_keys: Option<CudaSlice<f32>>,
+    pub(crate) index_head_dim: usize,
+    pub(crate) index_n_heads: usize,
+    pub(crate) index_top_k: usize,
+    pub(crate) q_lora_rank: usize,
+    pub(crate) rope_dim: usize,
+    /// Main rope table; compress-path table on layers that pool.
+    pub(crate) rope: CudaSlice<f32>,
+    pub(crate) compress_rope: Option<CudaSlice<f32>>,
+    /// Per-head attention sinks `[heads]`.
+    pub(crate) sinks: CudaSlice<f32>,
+}
+
+/// Resolved cross-layer sources for one V4.1 layer, computed once at
+/// construction from the schedule (the CPU path recomputes the equivalent
+/// per token in `V41LayerWork`).
+///
+/// `kv_src` is the nearest layer at or below this one that owns a
+/// compressor; `idx_owner` the nearest that owns an indexer. A compressed
+/// layer with no `kv_src` below it is a malformed schedule, refused at
+/// construction rather than per token.
+/// `dead_code`-allowed for the same reason as [`V41LayerGpu`]: resolution
+/// is landed and unit-tested ahead of the forward that consumes it.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct V41Sources {
+    pub(crate) kv_src: Option<usize>,
+    pub(crate) idx_owner: Option<usize>,
+}
+
+/// Resolve each layer's compressed-KV and index-key owner from the modes.
+///
+/// Walks the schedule once: a layer that owns a compressor is its own
+/// `kv_src`; otherwise it inherits the most recent one below it. Same rule
+/// for the indexer. Refuses a compressed layer with no source below it,
+/// which on the CPU path surfaces as a per-token `ConfigError`.
+pub(crate) fn v41_resolve_sources(modes: &[Csa2Mode]) -> BackendResult<Vec<V41Sources>> {
+    let mut out = Vec::with_capacity(modes.len());
+    let mut last_kv: Option<usize> = None;
+    let mut last_idx: Option<usize> = None;
+    for (li, &mode) in modes.iter().enumerate() {
+        if mode.owns_compressor() {
+            last_kv = Some(li);
+        }
+        if mode.owns_indexer() {
+            last_idx = Some(li);
+        }
+        if mode.uses_compressed() && last_kv.is_none() {
+            return Err(BackendError::OperationFailed(format!(
+                "V4.1 layer {li} attends compressed slots but no kv_source \
+                 exists at or below it"
+            )));
+        }
+        out.push(V41Sources {
+            kv_src: last_kv,
+            idx_owner: last_idx,
+        });
+    }
+    Ok(out)
+}
+
+/// Fused V4.1 inference engine (single sequence).
+///
+/// Holds the driver context, the shared kernel set, and per-layer V4.1
+/// state. Weights live in the shared [`super::dequant_weights::GpuWeightStore`]
+/// exactly as on the V4 path.
+///
+/// `dead_code`-allowed while the per-layer forward is ported: the state
+/// layout above is landed and unit-tested first (it is what V4's engine
+/// gets wrong for V4.1 ratios), and the constructor plus `forward_layer`
+/// follow in the same ticket. `Engine::select_v41_model` still degrades to
+/// the CPU forward until then, so nothing dispatches here yet.
+#[allow(dead_code)]
+pub(crate) struct V41GpuInference {
+    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    kernels: CudaKernels,
+    pub(crate) layers: Vec<V41LayerGpu>,
+    pub(crate) sources: Vec<V41Sources>,
+    hidden: usize,
+    max_seq: usize,
+}
+
+impl V41GpuInference {
+    /// Allocate V4.1-native per-layer state for `model` at `max_seq`.
+    ///
+    /// This is the half of the fused engine that V4's cannot express: each
+    /// layer's CSA2 mode is classified from the schedule, cross-layer
+    /// compressed-KV / index-key owners are resolved once, and every buffer
+    /// a layer *owns* is allocated with V4.1 geometry (`max_seq / ratio + 1`
+    /// compressed slots, `[ratio, head_dim]` compressor state with no
+    /// overlap row, an index-key cache on every indexer owner regardless of
+    /// ratio).
+    ///
+    /// Weight upload and the per-layer forward follow; this establishes the
+    /// state the forward will run against, and refuses a malformed schedule
+    /// here rather than per token.
+    pub(crate) fn allocate(
+        model: &crate::model::deepseek_v41::DeepSeekV41Model,
+        max_seq: usize,
+    ) -> BackendResult<Self> {
+        let config = model.config();
+        let v41 = config.v41_attn.as_ref().ok_or_else(|| {
+            BackendError::OperationFailed("V4.1 fused engine needs a parsed v41_attn".into())
+        })?;
+        let hidden = config.hidden_size;
+        let heads = config.num_heads;
+        let head_dim = config.mla.qk_nope_head_dim + config.mla.qk_rope_head_dim;
+
+        let modes: Vec<Csa2Mode> = model
+            .layers
+            .iter()
+            .map(|l| {
+                Csa2Mode::classify(l.compress_ratio as usize, l.is_kv_source, l.is_index_source)
+            })
+            .collect::<BackendResult<_>>()?;
+        let sources = v41_resolve_sources(&modes)?;
+
+        let ctx = CudaContext::new(0)
+            .map_err(|e| BackendError::InitializationFailed(format!("V4.1 ctx: {e}")))?;
+        let stream = ctx
+            .new_stream()
+            .map_err(|e| BackendError::InitializationFailed(format!("V4.1 stream: {e}")))?;
+        let kernels = CudaKernels::new(Arc::clone(&ctx))?;
+
+        let window = config.sliding_window.max(1);
+        let mut layers = Vec::with_capacity(model.layers.len());
+        for (li, (layer, &mode)) in model.layers.iter().zip(modes.iter()).enumerate() {
+            let ratio = layer.compress_ratio as usize;
+            let comp_slots = v41_comp_slots(ratio, max_seq)?;
+            let state_len = if mode.owns_compressor() {
+                v41_comp_state_len(ratio, head_dim)?
+            } else {
+                0
+            };
+            let idx_len = v41_index_cache_len(mode, comp_slots, v41.index_head_dim)?;
+
+            let ring = alloc_f32(&stream, window * head_dim, "v41 ring")?;
+            let compressed = alloc_f32(
+                &stream,
+                if mode.owns_compressor() {
+                    comp_slots * head_dim
+                } else {
+                    0
+                },
+                "v41 compressed",
+            )?;
+            let (kv_state, sc_state) = if state_len > 0 {
+                (
+                    Some(alloc_f32(&stream, state_len, "v41 comp kv")?),
+                    Some(alloc_f32(&stream, state_len, "v41 comp sc")?),
+                )
+            } else {
+                (None, None)
+            };
+            let index_keys = if idx_len > 0 {
+                Some(alloc_f32(&stream, idx_len, "v41 index keys")?)
+            } else {
+                None
+            };
+            // Rope tables come from the model's prepared per-layer tables on
+            // the CPU path; the compress-path table exists only where a
+            // layer pools. Upload is deferred with the rest of the weights,
+            // so allocate the slots here and keep the geometry honest.
+            let rope = alloc_f32(&stream, head_dim, "v41 rope")?;
+            let compress_rope = if mode.owns_compressor() {
+                Some(alloc_f32(&stream, head_dim, "v41 compress rope")?)
+            } else {
+                None
+            };
+            let sinks = alloc_f32(&stream, heads, "v41 sinks")?;
+            debug_assert_eq!(li, layers.len(), "layer vector must stay index-aligned");
+
+            layers.push(V41LayerGpu {
+                mode,
+                ratio,
+                heads,
+                head_dim,
+                window,
+                ring,
+                len: 0,
+                compressed,
+                comp_slots,
+                comp_len: 0,
+                kv_state,
+                sc_state,
+                index_keys,
+                index_head_dim: v41.index_head_dim,
+                index_n_heads: v41.index_n_heads,
+                index_top_k: v41.index_top_k,
+                q_lora_rank: config.mla.q_lora_rank.unwrap_or(0),
+                rope_dim: config.mla.qk_rope_head_dim,
+                rope,
+                compress_rope,
+                sinks,
+            });
+        }
+
+        Ok(Self {
+            ctx,
+            stream,
+            kernels,
+            layers,
+            sources,
+            hidden,
+            max_seq,
+        })
+    }
+}
+
+/// Zeroed device buffer, or a 1-element placeholder for an empty request
+/// (cudarc refuses zero-length allocations).
+fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<CudaSlice<f32>> {
+    stream
+        .alloc_zeros::<f32>(n.max(1))
+        .map_err(|e| BackendError::AllocationFailed(format!("{what}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_classification_covers_the_v41_schedule() {
+        // Dense.
+        assert_eq!(
+            Csa2Mode::classify(0, false, false).unwrap(),
+            Csa2Mode::Dense
+        );
+        // Full: owns both.
+        assert_eq!(Csa2Mode::classify(2, true, true).unwrap(), Csa2Mode::Full);
+        assert_eq!(Csa2Mode::classify(1, true, true).unwrap(), Csa2Mode::Full);
+        // Reindex: own compressor, inherited selection.
+        assert_eq!(
+            Csa2Mode::classify(2, true, false).unwrap(),
+            Csa2Mode::Reindex
+        );
+        // Reuse: owns neither.
+        assert_eq!(
+            Csa2Mode::classify(2, false, false).unwrap(),
+            Csa2Mode::Reuse
+        );
+    }
+
+    #[test]
+    fn unrepresentable_mode_combinations_are_refused() {
+        // A dense layer cannot source anything.
+        assert!(Csa2Mode::classify(0, true, false).is_err());
+        assert!(Csa2Mode::classify(0, false, true).is_err());
+        // An indexer with no compressor of its own has no CSA2 meaning.
+        assert!(Csa2Mode::classify(2, false, true).is_err());
+    }
+
+    #[test]
+    fn comp_slots_mirror_the_cpu_cache_sizing() {
+        // Dense layers hold none.
+        assert_eq!(v41_comp_slots(0, 64).unwrap(), 0);
+        // ratio 1: one slot per token, plus the reference's +1.
+        assert_eq!(v41_comp_slots(1, 64).unwrap(), 65);
+        // ratio 2: one slot per group.
+        assert_eq!(v41_comp_slots(2, 64).unwrap(), 33);
+        // V4's ratios are not V4.1's and must not be silently accepted.
+        assert!(v41_comp_slots(4, 64).is_err());
+        assert!(v41_comp_slots(128, 64).is_err());
+    }
+
+    #[test]
+    fn compressor_state_has_no_overlap_row_and_skips_ratio_one() {
+        // ratio 1 pools nothing: no decode state at all.
+        assert_eq!(v41_comp_state_len(1, 8).unwrap(), 0);
+        // ratio 2 keeps exactly [ratio, head_dim] -- no V4 overlap carry
+        // (which would be 2 * ratio * head_dim = 32 here).
+        assert_eq!(v41_comp_state_len(2, 8).unwrap(), 16);
+        assert_eq!(v41_comp_state_len(0, 8).unwrap(), 0);
+        assert!(v41_comp_state_len(4, 8).is_err());
+    }
+
+    #[test]
+    fn index_cache_is_keyed_on_ownership_not_on_ratio_four() {
+        // The V4 engine allocates nothing unless ratio == 4; V4.1 keys on
+        // indexer ownership, so a ratio-2 Full layer IS allocated.
+        assert_eq!(
+            v41_index_cache_len(Csa2Mode::Full, 33, 2).unwrap(),
+            66,
+            "a ratio-2 Full layer must get an index-key cache"
+        );
+        // Non-owners get none.
+        assert_eq!(v41_index_cache_len(Csa2Mode::Reindex, 33, 2).unwrap(), 0);
+        assert_eq!(v41_index_cache_len(Csa2Mode::Reuse, 33, 2).unwrap(), 0);
+        assert_eq!(v41_index_cache_len(Csa2Mode::Dense, 0, 2).unwrap(), 0);
+    }
+
+    #[test]
+    fn sources_resolve_to_the_nearest_owner_below() {
+        // The tiny fixture's shape: layer 0 dense, layer 1 Full.
+        let modes = [Csa2Mode::Dense, Csa2Mode::Full];
+        let src = v41_resolve_sources(&modes).unwrap();
+        assert_eq!(src[0].kv_src, None, "dense layer needs no source");
+        assert_eq!(src[1].kv_src, Some(1), "a Full layer sources itself");
+        assert_eq!(src[1].idx_owner, Some(1));
+
+        // A Reuse layer above a Full layer inherits both.
+        let modes = [Csa2Mode::Dense, Csa2Mode::Full, Csa2Mode::Reuse];
+        let src = v41_resolve_sources(&modes).unwrap();
+        assert_eq!(src[2].kv_src, Some(1));
+        assert_eq!(src[2].idx_owner, Some(1));
+
+        // A Reindex layer becomes the kv source for layers above it while
+        // the indexer owner stays the earlier Full layer.
+        let modes = [Csa2Mode::Full, Csa2Mode::Reindex, Csa2Mode::Reuse];
+        let src = v41_resolve_sources(&modes).unwrap();
+        assert_eq!(src[2].kv_src, Some(1), "nearest compressor below");
+        assert_eq!(src[2].idx_owner, Some(0), "nearest indexer below");
+    }
+
+    #[test]
+    fn a_compressed_layer_with_no_source_below_is_refused() {
+        // Reuse with nothing beneath it cannot resolve a kv source.
+        assert!(v41_resolve_sources(&[Csa2Mode::Reuse]).is_err());
+        assert!(v41_resolve_sources(&[Csa2Mode::Dense, Csa2Mode::Reuse]).is_err());
+    }
+}

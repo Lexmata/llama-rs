@@ -461,16 +461,22 @@ impl V4GpuInference {
                 "V4.1 fused engine needs a parsed v41_attn schedule".into(),
             ));
         }
-        let _ = (max_seq, expert_store);
-        // Slice 1 boundary: the CSA2 attention forward (Slice 2), V41 MoE
-        // (Slice 3), engram (Slice 4) and DSpark (Slice 5) are not yet wired
-        // onto the fused path. Refuse so the caller falls back to CPU.
-        Err(BackendError::OperationFailed(
-            "V4.1 fused CUDA forward is not yet complete (CAI-65 Slices 2-6): \
-             CSA2 modes, hierarchical indexer, V41 MoE, engram and DSpark are \
-             still being ported; falling back to the CPU forward"
-                .into(),
-        ))
+        // V4.1-native per-layer state: CSA2 modes classified, cross-layer
+        // compressed-KV / index-key owners resolved, buffers allocated with
+        // V4.1 geometry. This is what the V4 engine's `{0, 4, 128}`-keyed
+        // layout cannot express, so it lives in `v41_gpu` and is validated
+        // here — a malformed schedule fails now, not per token.
+        let v41_state = super::v41_gpu::V41GpuInference::allocate(model, max_seq)?;
+        let _ = (&v41_state, expert_store);
+        // Boundary: the per-layer forward (CSA2 attention, V41 MoE, engram,
+        // DSpark) is not yet ported onto the fused path. Refuse so the
+        // caller falls back to CPU rather than serving a partial forward.
+        Err(BackendError::OperationFailed(format!(
+            "V4.1 fused CUDA state allocated for {} layers, but the fused \
+             forward is not yet complete (CSA2 attention, V41 MoE, engram, \
+             DSpark still being ported); falling back to the CPU forward",
+            v41_state.layers.len()
+        )))
     }
 
     /// Upload per-layer tables + allocate caches (see struct docs).

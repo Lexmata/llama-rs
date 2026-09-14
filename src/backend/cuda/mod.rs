@@ -63,6 +63,11 @@ pub mod gpu_only;
 pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
+/// Fused DeepSeek-V4.1-Flash engine. Separate from [`v4_gpu`] because the
+/// V4 engine's per-layer state layout is keyed to V4's ratio vocabulary
+/// `{0, 4, 128}`; V4.1's is `{0, 1, 2}` (see the module docs).
+#[cfg(feature = "cuda")]
+pub(crate) mod v41_gpu;
 #[cfg(feature = "cuda")]
 pub mod v4_gpu;
 #[cfg(feature = "cuda")]
