@@ -511,6 +511,58 @@ impl crate::model::deepseek_v41::V41DenseAttnHook for V41DenseAttnDevice<'_> {
         )?;
         Ok(out)
     }
+
+    fn compressed_attend(
+        &self,
+        q: &[f32],
+        keys: &[&[f32]],
+        sinks: &[f32],
+        scale: f32,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> crate::model::ModelResult<Vec<f32>> {
+        // The host `attn_step` has already run the compressor pool, the
+        // indexer selection, and every cross-layer bookkeeping write for
+        // this compressed layer; `keys` is the committed window ++ selected
+        // compressed rows. Flatten and attend on the device with the same
+        // primitive the dense seam and the parity test use.
+        let keys_flat: Vec<f32> = keys.iter().flat_map(|k| k.iter().copied()).collect();
+        csa2_attend_device(
+            self.stream,
+            self.kernels,
+            q,
+            &keys_flat,
+            sinks,
+            scale,
+            n_heads,
+            head_dim,
+        )
+        .map_err(|e| {
+            crate::model::ModelError::ConfigError(format!("v41 compressed device attend: {e}"))
+        })
+    }
+
+    fn compressed_grouped_o(
+        &self,
+        o_heads: &[f32],
+        output_a: &crate::tensor::Tensor,
+        output_b: &crate::model::layers::Linear,
+        n_groups: usize,
+        backend: &dyn crate::backend::Backend,
+    ) -> crate::model::ModelResult<Vec<f32>> {
+        csa2_grouped_o_device(
+            self.stream,
+            self.kernels,
+            o_heads,
+            output_a,
+            output_b,
+            n_groups,
+            backend,
+        )
+        .map_err(|e| {
+            crate::model::ModelError::ConfigError(format!("v41 compressed device grouped-O: {e}"))
+        })
+    }
 }
 
 impl GpuInference for V41FusedEngine {

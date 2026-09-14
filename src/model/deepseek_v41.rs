@@ -2817,6 +2817,69 @@ pub trait V41DenseAttnHook {
         window: &mut Csa2WindowCache,
         backend: &dyn Backend,
     ) -> ModelResult<Vec<f32>>;
+
+    /// Device twin of [`csa2_attend`] for a COMPRESSED layer's assembled
+    /// key set (window ++ selected compressed rows).
+    ///
+    /// The host `attn_step` keeps every bookkeeping-entangled sub-op on the
+    /// host for compressed layers — the compressor pool inside
+    /// [`Csa2Compressor::step`] (which files `caches[li].compressed` and the
+    /// shared last-writer mirror) and the indexer scoring/selection inside
+    /// [`Csa2Indexer::select`] (which publishes `shared.index_k`,
+    /// `shared.candidates`, and `shared.topk_idxs`). Those live in `csa2`
+    /// and cannot be spliced to the device without a scorer/pool seam there,
+    /// so they stay byte-identical to the CPU reference. Only this attend
+    /// over the already-assembled, already-committed key set — which touches
+    /// no shared state — is routed to the device.
+    ///
+    /// The default runs the host [`csa2_attend`], so a hook that only wants
+    /// the dense seam (or a non-CUDA build) is unaffected.
+    ///
+    /// `keys` are borrowed rows exactly as [`csa2_attend`] takes them; the
+    /// implementor flattens them for the kernel. Returns the
+    /// `[n_heads * head_dim]` attended output (pre-inverse-rope), matching
+    /// [`csa2_attend`]'s contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] if the device attend fails (bad shape, kernel
+    /// launch, non-finite output).
+    fn compressed_attend(
+        &self,
+        q: &[f32],
+        keys: &[&[f32]],
+        sinks: &[f32],
+        scale: f32,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> ModelResult<Vec<f32>> {
+        let _ = (n_heads, head_dim);
+        Ok(csa2_attend(q, keys, sinks, scale))
+    }
+
+    /// Device twin of [`csa2_grouped_o`] for a COMPRESSED layer's grouped
+    /// low-rank output projection.
+    ///
+    /// The inverse-RoPE that precedes it and the source selection that
+    /// precedes the attend stay on the host; this is the pure grouped
+    /// matmul + `wo_b` mix, touching no shared state. The default runs the
+    /// host [`csa2_grouped_o`], so a hook that does not override it (or a
+    /// non-CUDA build) is unaffected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] if the device grouped-O fails (bad geometry,
+    /// kernel launch, non-finite output).
+    fn compressed_grouped_o(
+        &self,
+        o_heads: &[f32],
+        output_a: &Tensor,
+        output_b: &Linear,
+        n_groups: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<f32>> {
+        csa2_grouped_o(o_heads, output_a, output_b, n_groups, backend)
+    }
 }
 
 impl DeepSeekV41Model {
@@ -3717,7 +3780,15 @@ impl DeepSeekV41Model {
             )));
         }
         let scale = (head_dim as f32).powf(-0.5);
-        let mut o = csa2_attend(&q, &keys, sinks, scale);
+        // Compressed layers keep the compressor pool + indexer selection +
+        // cross-layer bookkeeping on the host (done above), but route the
+        // pure attend over the already-assembled key set to the device when
+        // a hook is present — the hook's default is the host `csa2_attend`,
+        // so the stock CPU forward is unchanged.
+        let mut o = match dense_hook {
+            Some(hook) => hook.compressed_attend(&q, &keys, sinks, scale, n_heads, head_dim)?,
+            None => csa2_attend(&q, &keys, sinks, scale),
+        };
         // The output carries the query's rotation; remove it (reference:
         // `apply_rotary_emb(o[..., -rd:], freqs, inverse=True)`).
         for h in 0..n_heads {
@@ -3730,17 +3801,18 @@ impl DeepSeekV41Model {
                 true,
             )?;
         }
-        csa2_grouped_o(
-            &o,
-            &layer.attn_output_a,
-            &work.wo_b,
-            self.config
-                .v41_attn
-                .as_ref()
-                .map(|v| v.o_groups)
-                .unwrap_or(0),
-            backend,
-        )
+        let o_groups = self
+            .config
+            .v41_attn
+            .as_ref()
+            .map(|v| v.o_groups)
+            .unwrap_or(0);
+        match dense_hook {
+            Some(hook) => {
+                hook.compressed_grouped_o(&o, &layer.attn_output_a, &work.wo_b, o_groups, backend)
+            }
+            None => csa2_grouped_o(&o, &layer.attn_output_a, &work.wo_b, o_groups, backend),
+        }
     }
 
     /// One layer's MoE over the post-norm vector `f`: route with the
@@ -6109,6 +6181,11 @@ pub(crate) mod v41_test_fixture {
 
     /// Build the tiny 2-layer V4.1 model directly (candidate-source layer
     /// id `candidate`). The reachable vehicle the fused-path tests drive.
+    ///
+    /// Consumed only by the CUDA fused-engine tests (all in the cuda-gated
+    /// `v41_gpu` module), so a host build sees it as dead — the lint is
+    /// silenced there rather than under `--features cuda`, where it is live.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) fn tiny_v41_model(candidate: u32) -> DeepSeekV41Model {
         let (_dir, loader) = load_fixture_with_candidate(false, candidate);
         build_deepseek_v41_model(&loader).unwrap()
