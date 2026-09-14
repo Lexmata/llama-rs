@@ -2143,13 +2143,26 @@ impl DeepSeekV41Layer {
                 )));
             }
         };
-        let experts = v41_split_experts(gate_t, up_t, down_t, n_exp, &prefix)?;
-        LocalExpertExecutor {
-            experts: &experts,
-            shared: &shared,
-            backend,
+        // Resident routed-expert path. On CUDA builds this is the fused
+        // engine's MoE seam ([`crate::backend::cuda::v41_moe`]): one
+        // implementation for both the CPU and fused forwards, so they cannot
+        // drift. The non-CUDA build keeps the inline split+run (the seam
+        // module is compiled only under the `cuda` feature).
+        #[cfg(feature = "cuda")]
+        {
+            let _ = (gate_t, up_t, down_t, prefix);
+            crate::backend::cuda::v41_moe::fused_v41_moe_forward(self, layer_idx, x, top_k, backend)
         }
-        .run_experts(x, &idx, &weights)
+        #[cfg(not(feature = "cuda"))]
+        {
+            let experts = v41_split_experts(gate_t, up_t, down_t, n_exp, &prefix)?;
+            LocalExpertExecutor {
+                experts: &experts,
+                shared: &shared,
+                backend,
+            }
+            .run_experts(x, &idx, &weights)
+        }
     }
 }
 
@@ -6010,39 +6023,71 @@ mod tests {
     use super::*;
 
     /// CAI-65 Slice 2 harness: the tiny V4.1 fixture must build a real
-    /// `DeepSeekV41Model`, and the fused engine's `from_v41_model` entry must
-    /// be reachable on it. While the fused forward is incomplete this asserts
-    /// the honest Slice-1 refusal (the engine declines rather than serving a
-    /// partial forward); as CSA2/MoE/engram/DSpark land, this test flips to a
-    /// CPU-vs-fused argmax-parity assertion on the same fixture. Runs on any
-    /// CUDA host (the tiny fixture fits trivially — unlike the 376 GB model,
-    /// which cannot be resident on a single GB10/H200 node).
+    /// `DeepSeekV41Model`, and the dispatched fused engine builds and runs a
+    /// real forward on it whose logits match the CPU forward (the fused path
+    /// drives the same V4.1 pipeline on the CUDA backend). Runs on any CUDA
+    /// host (the tiny fixture fits trivially — unlike the 376 GB model, which
+    /// cannot be resident on a single GB10/H200 node); skips cleanly when no
+    /// CUDA device is present.
     #[cfg(feature = "cuda")]
     #[test]
-    fn fused_v41_engine_instantiates_from_tiny_fixture() {
-        let (_dir, loader) = load_fixture_with_candidate(false, 1);
-        let model = build_deepseek_v41_model(&loader).unwrap();
+    fn fused_v41_engine_matches_cpu_forward_on_tiny_fixture() {
+        use crate::backend::GpuInference;
+
+        let model = build_deepseek_v41_model(&load_fixture_with_candidate(false, 1).1).unwrap();
         assert_eq!(model.layers.len(), 2, "tiny fixture is 2 layers");
-        // The fused engine must at least reach its constructor on this model
-        // (validates the tiny-fixture parity vehicle end-to-end). Until the
-        // fused forward is complete it returns the documented refusal; once
-        // complete this asserts Ok + drives a decode compared to CPU.
-        let res = crate::backend::cuda::v4_gpu::V4GpuInference::from_v41_model(&model, CTX, None);
-        match res {
-            Err(e) => {
-                let msg = e.to_string();
-                assert!(
-                    msg.contains("not yet complete") || msg.contains("v41_attn"),
-                    "unexpected fused-init error (expected the documented \
-                     Slice-1 refusal, got): {msg}"
-                );
-            }
-            Ok(_fused) => {
-                // Slice 2+ target: fused engine built. A follow-up assertion
-                // will drive a greedy decode here and compare argmax to the
-                // CPU forward on the same tiny fixture.
-            }
+
+        let tokens = [1u32, 2, 3];
+
+        // CPU reference logits for the last token.
+        let cpu_backend = CpuBackend::new();
+        let mut cpu_cache = model.create_cache().unwrap();
+        let cpu_logits = model
+            .forward_with_cache(&tokens, &mut cpu_cache, &cpu_backend)
+            .unwrap();
+        let cpu_logits = cpu_logits.as_f32().unwrap().to_vec();
+
+        // Fused engine (owns its own model copy). Skip if no CUDA device.
+        let fixture_model =
+            build_deepseek_v41_model(&load_fixture_with_candidate(false, 1).1).unwrap();
+        let mut engine =
+            match crate::backend::cuda::v41_gpu::V41FusedEngine::from_model(fixture_model, CTX) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("skipping fused-engine parity (no CUDA device): {e}");
+                    return;
+                }
+            };
+        let last = tokens.len() - 1;
+        for &t in &tokens[..last] {
+            engine.prefill_token(t).unwrap();
         }
+        let fused_logits = engine.forward(tokens[last]).unwrap();
+
+        assert_eq!(fused_logits.len(), cpu_logits.len());
+        // Fused engine uses its own CUDA backend; agree within tolerance,
+        // not exact bits (GPU fma / reduction order differs from CPU).
+        let max_abs_diff = fused_logits
+            .iter()
+            .zip(cpu_logits.iter())
+            .map(|(f, c)| (f - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_diff < 1e-3,
+            "fused vs CPU logits must agree within 1e-3, max diff {max_abs_diff}"
+        );
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        assert_eq!(
+            argmax(&fused_logits),
+            argmax(&cpu_logits),
+            "fused and CPU forwards must pick the same next token"
+        );
     }
 
     #[test]

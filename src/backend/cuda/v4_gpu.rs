@@ -432,53 +432,6 @@ impl V4GpuInference {
         })
     }
 
-    /// Build the fused engine from a DeepSeek-V4.1-Flash model (CAI-65).
-    ///
-    /// V4.1 is a forward *variant* of V4: it reuses this engine's kernels
-    /// (`v4_rope`, `v4_pool`, `v4_scores`/`v4_attn_weighted`, `dsa_scores`,
-    /// `grouped_o`, `v4_swiglu_clamp_mul`, `route_host`) and diverges only in
-    /// CSA2 static modes (Full/Reindex/Reuse), the hierarchical sparse
-    /// indexer's candidate pool, bias-scored V41 MoE routing, engram
-    /// conditional memory, and the DSpark draft. Those deltas are ported
-    /// slice by slice; until the CSA2 attention delta lands (Slice 2) this
-    /// entry validates the shared preconditions and then refuses loudly, so
-    /// `select_v41_model` degrades to the CPU/per-op path rather than
-    /// serving an incomplete fused forward. The refusal is the explicit
-    /// Slice-1 contract, not a silent stub: it names exactly what is not yet
-    /// wired.
-    #[allow(clippy::missing_errors_doc)]
-    pub fn from_v41_model(
-        model: &crate::model::deepseek_v41::DeepSeekV41Model,
-        max_seq: usize,
-        expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
-    ) -> BackendResult<Self> {
-        // Shared preconditions with the V4 engine: single-node fused only,
-        // and the V4.1 attention schedule must be present (the loader
-        // validates it before dispatch, but a fused build must not proceed
-        // on a config whose CSA2 geometry was never parsed).
-        if model.config().v41_attn.is_none() {
-            return Err(BackendError::OperationFailed(
-                "V4.1 fused engine needs a parsed v41_attn schedule".into(),
-            ));
-        }
-        // V4.1-native per-layer state: CSA2 modes classified, cross-layer
-        // compressed-KV / index-key owners resolved, buffers allocated with
-        // V4.1 geometry. This is what the V4 engine's `{0, 4, 128}`-keyed
-        // layout cannot express, so it lives in `v41_gpu` and is validated
-        // here — a malformed schedule fails now, not per token.
-        let v41_state = super::v41_gpu::V41GpuInference::allocate(model, max_seq)?;
-        let _ = (&v41_state, expert_store);
-        // Boundary: the per-layer forward (CSA2 attention, V41 MoE, engram,
-        // DSpark) is not yet ported onto the fused path. Refuse so the
-        // caller falls back to CPU rather than serving a partial forward.
-        Err(BackendError::OperationFailed(format!(
-            "V4.1 fused CUDA state allocated for {} layers, but the fused \
-             forward is not yet complete (CSA2 attention, V41 MoE, engram, \
-             DSpark still being ported); falling back to the CPU forward",
-            v41_state.layers.len()
-        )))
-    }
-
     /// Upload per-layer tables + allocate caches (see struct docs).
     fn upload_layer(
         stream: &Arc<CudaStream>,

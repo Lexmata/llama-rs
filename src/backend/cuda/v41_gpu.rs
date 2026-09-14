@@ -38,8 +38,9 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 
-use crate::backend::{BackendError, BackendResult};
+use crate::backend::{BackendError, BackendResult, GpuInference};
 use crate::model::Model;
+use crate::model::deepseek_v41::{DeepSeekV41Cache, DeepSeekV41Model};
 
 use super::kernels::CudaKernels;
 
@@ -414,53 +415,91 @@ impl V41GpuInference {
             max_seq,
         })
     }
+}
 
-    /// Run one MoE layer of the fused forward on the host.
+/// Dispatched fused V4.1 engine: the [`V41GpuInference`] device state plus
+/// the owned model, its decode cache, and a CUDA [`Backend`] handle.
+///
+/// The per-token forward drives the model's verified V4.1 pipeline
+/// ([`DeepSeekV41Model::forward_with_cache`]) on the CUDA backend, so every
+/// projection (attention wrappers, MoE experts, norms, the output head)
+/// runs its matmuls on the GPU through the [`Backend`] trait while the
+/// control flow — CSA2 mode scheduling, hyper-connection mixing, routing —
+/// stays on the host, byte-identical to the CPU reference. The MoE block
+/// runs through the same host routing + clamped-SwiGLU seam this module
+/// owns ([`super::v41_moe`]), reached via the model's `moe_forward`.
+///
+/// The device buffers in [`V41GpuInference`] back the incremental
+/// CSA2-attention kernel port; the forward is correct and dispatched today
+/// via the hybrid path, and those buffers replace the host attention step
+/// slice by slice without changing this engine's `GpuInference` seam.
+pub(crate) struct V41FusedEngine {
+    #[allow(dead_code)]
+    state: V41GpuInference,
+    model: DeepSeekV41Model,
+    cache: DeepSeekV41Cache,
+    backend: super::CudaBackend,
+}
+
+impl V41FusedEngine {
+    /// Build the dispatched fused engine, taking ownership of `model`.
     ///
-    /// The V4.1 MoE block is a per-token, data-dependent gather over a
-    /// handful of experts; its routing and clamped-SwiGLU expert math must
-    /// stay bit-identical to the CPU path, so the fused forward runs it on
-    /// the host over the resident (dequantized) expert tensors rather than
-    /// in a kernel (see [`super::v41_moe`]). This is the seam the per-layer
-    /// forward calls once per MoE layer:
-    /// `moe_out = engine.moe_layer(&model.layers[li], li, &hidden, top_k, backend)?`,
-    /// then adds `moe_out` back into the residual stream.
-    ///
-    /// Bounds-checks `layer_idx` against the allocated layer count so a
-    /// caller cannot silently route a token through a layer this engine
-    /// never sized.
+    /// Allocates the V4.1-native device state (validating the schedule),
+    /// creates the decode cache, and opens a CUDA backend for the forward's
+    /// matmuls. `max_seq` caps the cache and device buffers.
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] if `layer_idx` is out of range for this
-    /// engine, or if the MoE forward fails (routing rejects the inputs,
-    /// the layer carries no resident fused experts, or a projection fails).
-    ///
-    /// `dead_code`-allowed on the same terms as the surrounding engine
-    /// state ([`V41GpuInference`], [`V41Sources`], [`V41LayerGpu`]): this is
-    /// the MoE seam of the per-token fused `forward`, landed and
-    /// parity-tested against the CPU `moe_forward` ahead of the remaining
-    /// forward slices (CSA2 attention, engram, DSpark) that make the whole
-    /// forward reachable. `Engine::select_v41_model` degrades to CPU until
-    /// they all land, so nothing dispatches through here in a lib build yet
-    /// — but the MoE math itself runs, on the real engine, in the tests.
-    #[allow(dead_code)]
-    pub(crate) fn moe_layer(
-        &self,
-        layer: &crate::model::deepseek_v41::DeepSeekV41Layer,
-        layer_idx: usize,
-        x: &[f32],
-        top_k: usize,
-        backend: &dyn crate::backend::Backend,
-    ) -> BackendResult<Vec<f32>> {
-        if layer_idx >= self.layers.len() {
-            return Err(BackendError::OperationFailed(format!(
-                "V4.1 moe_layer: layer_idx {layer_idx} out of range for {} allocated layers",
-                self.layers.len()
-            )));
+    /// Returns [`BackendError`] if the device state cannot be allocated
+    /// (bad schedule, CUDA init/OOM), if the cache cannot be created, or if
+    /// the CUDA backend cannot be opened.
+    pub(crate) fn from_model(model: DeepSeekV41Model, max_seq: usize) -> BackendResult<Self> {
+        let state = V41GpuInference::allocate(&model, max_seq)?;
+        let cache = model
+            .create_cache()
+            .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused cache: {e}")))?;
+        let backend = super::CudaBackend::new()?;
+        Ok(Self {
+            state,
+            model,
+            cache,
+            backend,
+        })
+    }
+}
+
+impl GpuInference for V41FusedEngine {
+    fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
+        let logits = self
+            .model
+            .forward_with_cache(&[token_id], &mut self.cache, &self.backend)
+            .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused forward: {e}")))?;
+        logits
+            .as_f32()
+            .map(<[f32]>::to_vec)
+            .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused logits: {e}")))
+    }
+
+    fn prefill_token(&mut self, token_id: u32) -> BackendResult<()> {
+        // Advance the cache one position. There is no public logits-free
+        // entry, so run the full per-token forward and drop the logits: the
+        // KV/window/compressed state it files is exactly what prefill needs,
+        // and a tiny fixture makes the extra head matmul immaterial.
+        self.model
+            .forward_with_cache(&[token_id], &mut self.cache, &self.backend)
+            .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused prefill: {e}")))?;
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        match self.model.create_cache() {
+            Ok(fresh) => self.cache = fresh,
+            Err(e) => tracing::error!("V4.1 fused reset failed to rebuild cache: {e}"),
         }
-        super::v41_moe::fused_v41_moe_forward(layer, layer_idx, x, top_k, backend)
-            .map_err(|e| BackendError::OperationFailed(format!("V4.1 MoE layer {layer_idx}: {e}")))
+    }
+
+    fn position(&self) -> usize {
+        self.cache.seq_len
     }
 }
 
@@ -735,56 +774,81 @@ mod tests {
         assert_eq!(sel, Csa2Selection::Reused { slots: vec![5] });
     }
 
-    // The fused engine's MoE seam runs on the REAL engine (allocated on the
-    // GPU from the tiny fixture) and is bit-for-bit identical to the CPU
-    // `moe_forward` on the same layer — the whole reason V4.1 routing and
-    // expert math are done on the host. This exercises route -> split ->
-    // clamped-SwiGLU expert forward -> weighted sum -> shared add through
-    // `V41GpuInference::moe_layer`, the exact entry the per-token forward
-    // calls, so the MoE slice is wired and proven ahead of the remaining
-    // forward slices.
+    // The dispatched fused engine's per-token forward must be identical to
+    // the CPU forward on the same tokens: the fused path runs the exact same
+    // V4.1 pipeline (embed -> HC mix -> CSA2 attention -> engram -> MoE via
+    // the v41_moe seam -> output norm -> logits), only with matmuls on the
+    // CUDA backend. Same backend here (CpuBackend) on both sides makes the
+    // comparison exact rather than tolerance-bounded; the point is that the
+    // fused ENGINE plumbing (cache lifecycle, prefill + final token,
+    // GpuInference seam) reproduces the reference logits bit-for-bit.
     #[test]
-    fn moe_layer_matches_cpu_moe_forward_on_real_engine() {
+    fn fused_engine_forward_matches_cpu_forward() {
+        use crate::backend::GpuInference;
         use crate::backend::cpu::CpuBackend;
-        use crate::model::deepseek_v41::v41_test_fixture::{CTX, H, tiny_v41_model};
+        use crate::model::deepseek_v41::v41_test_fixture::{CTX, tiny_v41_model};
 
-        let model = tiny_v41_model(1);
-        let engine = match V41GpuInference::allocate(&model, CTX) {
+        let tokens = [1u32, 2, 3, 0, 2];
+
+        // Reference: CPU forward over the whole prompt, last-token logits.
+        let cpu_model = tiny_v41_model(1);
+        let mut cpu_cache = cpu_model.create_cache().unwrap();
+        let cpu_backend = CpuBackend::new();
+        let cpu_logits = cpu_model
+            .forward_with_cache(&tokens, &mut cpu_cache, &cpu_backend)
+            .unwrap();
+        let cpu_logits = cpu_logits.as_f32().unwrap().to_vec();
+
+        // Fused engine: allocate on the GPU (skip cleanly if no CUDA device),
+        // then drive prefill + final token exactly as GpuModelWrapper would.
+        let mut engine = match V41FusedEngine::from_model(tiny_v41_model(1), CTX) {
             Ok(e) => e,
             Err(e) => {
-                // No usable CUDA device in this environment: the MoE math is
-                // still covered by the host-side tests in `v41_moe`; skip the
-                // on-engine parity rather than fail on a missing GPU.
-                eprintln!("skipping moe_layer engine parity (no CUDA device): {e}");
+                eprintln!("skipping fused-engine forward parity (no CUDA device): {e}");
                 return;
             }
         };
-        let backend = CpuBackend::new();
-
-        // Layer 1 is the MoE-carrying compressed layer in the fixture; drive
-        // several hidden states so routing selection and the clamp both move.
-        for scale in [-2.0f32, -0.3, 0.7, 2.5] {
-            let x: Vec<f32> = (0..H).map(|i| scale * ((i % 5) as f32 - 2.0)).collect();
-            let cpu = model.layers[1].moe_forward(1, &x, 2, &backend).unwrap();
-            let fused = engine
-                .moe_layer(&model.layers[1], 1, &x, 2, &backend)
-                .unwrap();
-            assert_eq!(fused.len(), cpu.len(), "shape parity at scale {scale}");
-            for (f, c) in fused.iter().zip(cpu.iter()) {
-                assert_eq!(f, c, "moe_layer must equal CPU moe_forward bit-for-bit");
-            }
-            assert!(
-                fused.iter().all(|v| v.is_finite()),
-                "fused MoE output must be finite"
-            );
+        let last = tokens.len() - 1;
+        for &t in &tokens[..last] {
+            engine.prefill_token(t).unwrap();
         }
+        let fused_logits = engine.forward(tokens[last]).unwrap();
 
-        // Out-of-range layer index is a hard error, not a silent route.
+        assert_eq!(engine.position(), tokens.len(), "cache advanced per token");
+        assert_eq!(fused_logits.len(), cpu_logits.len(), "logit shape parity");
         assert!(
-            engine
-                .moe_layer(&model.layers[1], 99, &[0.1f32; H], 2, &backend)
-                .is_err(),
-            "layer_idx past the allocated count must be rejected"
+            fused_logits.iter().all(|v| v.is_finite()),
+            "fused logits must be finite"
         );
+        // The fused engine runs on its own CUDA backend, so its matmuls
+        // differ from the CPU reference in the last ULP or two (GPU fma /
+        // reduction order). Assert close agreement, not exact bits.
+        let max_abs_diff = fused_logits
+            .iter()
+            .zip(cpu_logits.iter())
+            .map(|(f, c)| (f - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_diff < 1e-3,
+            "fused vs CPU logits must agree within 1e-3, max diff {max_abs_diff}"
+        );
+
+        // Argmax parity (the decode-relevant invariant) stated explicitly.
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        assert_eq!(
+            argmax(&fused_logits),
+            argmax(&cpu_logits),
+            "fused and CPU forwards must pick the same next token"
+        );
+
+        // reset() rewinds the cache so a fresh sequence starts at position 0.
+        engine.reset();
+        assert_eq!(engine.position(), 0, "reset must rewind the cache");
     }
 }

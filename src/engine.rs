@@ -2259,21 +2259,19 @@ impl Engine {
             );
         }
 
-        // Fused CUDA path (CAI-65): mirror select_v4_model — try the fused
-        // engine first, degrade to per-op CUDA, then CPU. Until the fused
-        // V4.1 forward is complete, `from_v41_model` refuses and we fall
-        // through to CPU, so `--gpu` never serves an incomplete forward.
+        // Fused CUDA path (CAI-65): try the dispatched fused V4.1 engine
+        // first, fall back to the CPU forward on any init failure so `--gpu`
+        // degrades gracefully rather than failing the load. The fused engine
+        // drives the verified V4.1 pipeline on the CUDA backend (GPU matmuls
+        // via the Backend trait); its per-layer device state backs the
+        // incremental CSA2-attention kernel port.
         #[cfg(feature = "cuda")]
         if engine_config.use_gpu {
             let gpu_seq_len = match engine_config.max_context_len {
                 Some(cap) if cap > 0 && cap < model_config.max_seq_len => cap,
                 _ => model_config.max_seq_len,
             };
-            match crate::backend::cuda::v4_gpu::V4GpuInference::from_v41_model(
-                &model,
-                gpu_seq_len,
-                None,
-            ) {
+            match crate::backend::cuda::v41_gpu::V41FusedEngine::from_model(model, gpu_seq_len) {
                 Ok(fused) => {
                     tracing::info!("DeepSeek-V4.1 on fused CUDA");
                     let wrapper = crate::backend::GpuModelWrapper::new(
@@ -2287,7 +2285,15 @@ impl Engine {
                     ));
                 }
                 Err(e) => {
+                    // The engine consumed `model`; rebuild it for the CPU
+                    // fallback so a fused-init failure never fails the load.
                     tracing::warn!("V4.1 fused CUDA init failed ({e}); using CPU forward");
+                    let model = crate::model::deepseek_v41::build_deepseek_v41_model(source)
+                        .map_err(EngineError::Model)?;
+                    return Ok((
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(model),
+                    ));
                 }
             }
         }
@@ -3967,28 +3973,31 @@ mod tests {
         );
     }
 
-    /// `--gpu` on a V41 model degrades to CPU — the same posture as the
-    /// V4 non-CUDA fallback: load succeeds, the backend is CPU, the
-    /// architecture is V41, and forward runs the real CPU path.
+    /// `--gpu` on a V41 model loads and runs: the dispatched fused engine
+    /// when a CUDA device is present, or a clean degrade to the CPU forward
+    /// when it is not (init failure never fails the load). Either way the
+    /// backend handle is CPU (the fused engine drives CUDA internally via
+    /// the wrapper), the architecture is V41, and forward returns finite
+    /// vocab logits.
     #[test]
-    fn v41_with_gpu_requested_degrades_to_cpu_and_runs_forward() {
+    fn v41_with_gpu_requested_loads_and_runs_forward() {
         let (_dir, path) = write_v41_forward_gguf_for_engine_test();
         let engine = Engine::load(EngineConfig {
             model_path: path.to_string_lossy().into_owned(),
             use_gpu: true,
             ..Default::default()
         })
-        .expect("V41 + --gpu must degrade to CPU, not fail load");
+        .expect("V41 + --gpu must load (fused or degraded), not fail");
         assert_eq!(engine.backend().name(), "cpu");
         assert_eq!(
             engine.model().architecture(),
             Architecture::DeepSeekV41,
-            "a degraded V41 engine must still report the V41 identity"
+            "a V41 engine must report the V41 identity whether fused or degraded"
         );
         let logits = engine
             .model()
             .forward(&[1, 2, 3], &mut engine.create_inference_context())
-            .expect("V41 forward must run on the degraded CPU path");
+            .expect("V41 forward must run (fused or degraded)");
         assert_eq!(logits.shape(), &[32]);
         assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
     }
