@@ -2453,36 +2453,64 @@ impl Engine {
         model_config: &ModelConfig,
         engine_config: &EngineConfig,
     ) -> Result<SelectedModel, EngineError> {
-        let (backend, model) = Self::build_v41_cpu_model(source, model_config, engine_config)?;
-        Ok((backend, Box::new(model)))
-    }
-
-    /// The concrete V41 CPU model behind [`Self::select_v41_model`],
-    /// exposed so the expert-parallel loader can enable sharding on it
-    /// before it is boxed as a trait object.
-    fn build_v41_cpu_model(
-        source: &dyn crate::model::ModelSource,
-        model_config: &ModelConfig,
-        engine_config: &EngineConfig,
-    ) -> Result<
-        (
-            Arc<dyn Backend>,
-            crate::model::deepseek_v41::DeepSeekV41Model,
-        ),
-        EngineError,
-    > {
         Self::check_v41_attn_config(model_config)?;
-        if engine_config.use_gpu {
-            tracing::warn!(
-                "GPU requested but DeepSeek-V4.1 has no GPU forward yet (Plan 2); using CPU"
-            );
-        }
         let model = crate::model::deepseek_v41::build_deepseek_v41_model(source)
             .map_err(EngineError::Model)?;
         if model.engram_stubbed {
-            tracing::warn!("DeepSeek-V4.1 engram layers run as identity (stubbed until Plan 4)");
+            tracing::warn!(
+                "DeepSeek-V4.1 engram layers run as identity (stubbed until engram tables attach)"
+            );
         }
-        Ok((Arc::new(crate::backend::cpu::CpuBackend::new()), model))
+
+        // Fused CUDA path (CAI-65): try the dispatched fused V4.1 engine
+        // first, fall back to the CPU forward on any init failure so `--gpu`
+        // degrades gracefully rather than failing the load. The fused engine
+        // drives the verified V4.1 pipeline on the CUDA backend (GPU matmuls
+        // via the Backend trait); its per-layer device state backs the
+        // incremental CSA2-attention kernel port.
+        #[cfg(feature = "cuda")]
+        if engine_config.use_gpu {
+            let gpu_seq_len = match engine_config.max_context_len {
+                Some(cap) if cap > 0 && cap < model_config.max_seq_len => cap,
+                _ => model_config.max_seq_len,
+            };
+            match crate::backend::cuda::v41_gpu::V41FusedEngine::from_model(model, gpu_seq_len) {
+                Ok(fused) => {
+                    tracing::info!("DeepSeek-V4.1 on fused CUDA");
+                    let wrapper = crate::backend::GpuModelWrapper::new(
+                        fused,
+                        model_config.clone(),
+                        Architecture::DeepSeekV41,
+                    );
+                    return Ok((
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(wrapper),
+                    ));
+                }
+                Err(e) => {
+                    // The engine consumed `model`; rebuild it for the CPU
+                    // fallback so a fused-init failure never fails the load.
+                    tracing::warn!("V4.1 fused CUDA init failed ({e}); using CPU forward");
+                    let model = crate::model::deepseek_v41::build_deepseek_v41_model(source)
+                        .map_err(EngineError::Model)?;
+                    return Ok((
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(model),
+                    ));
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        if engine_config.use_gpu {
+            tracing::warn!(
+                "GPU requested but the cuda feature is not enabled; using CPU for DeepSeek-V4.1"
+            );
+        }
+
+        Ok((
+            Arc::new(crate::backend::cpu::CpuBackend::new()),
+            Box::new(model),
+        ))
     }
 
     /// V41 attention-geometry gate shared by the single-node and
@@ -2523,7 +2551,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The expert-parallel twin of [`Self::build_v41_cpu_model`]: the
+    /// The expert-parallel twin of the single-node V41 CPU build in
+    /// [`Self::select_v41_model`]: the
     /// coordinator's local expert range is sliced from GGUF bytes without
     /// ever materializing the fused tensors (the full fused set peaked the
     /// live run). Gated strictly on expert-parallel mode — the single-node
@@ -4366,28 +4395,31 @@ mod tests {
         );
     }
 
-    /// `--gpu` on a V41 model degrades to CPU — the same posture as the
-    /// V4 non-CUDA fallback: load succeeds, the backend is CPU, the
-    /// architecture is V41, and forward runs the real CPU path.
+    /// `--gpu` on a V41 model loads and runs: the dispatched fused engine
+    /// when a CUDA device is present, or a clean degrade to the CPU forward
+    /// when it is not (init failure never fails the load). Either way the
+    /// backend handle is CPU (the fused engine drives CUDA internally via
+    /// the wrapper), the architecture is V41, and forward returns finite
+    /// vocab logits.
     #[test]
-    fn v41_with_gpu_requested_degrades_to_cpu_and_runs_forward() {
+    fn v41_with_gpu_requested_loads_and_runs_forward() {
         let (_dir, path) = write_v41_forward_gguf_for_engine_test();
         let engine = Engine::load(EngineConfig {
             model_path: path.to_string_lossy().into_owned(),
             use_gpu: true,
             ..Default::default()
         })
-        .expect("V41 + --gpu must degrade to CPU, not fail load");
+        .expect("V41 + --gpu must load (fused or degraded), not fail");
         assert_eq!(engine.backend().name(), "cpu");
         assert_eq!(
             engine.model().architecture(),
             Architecture::DeepSeekV41,
-            "a degraded V41 engine must still report the V41 identity"
+            "a V41 engine must report the V41 identity whether fused or degraded"
         );
         let logits = engine
             .model()
             .forward(&[1, 2, 3], &mut engine.create_inference_context())
-            .expect("V41 forward must run on the degraded CPU path");
+            .expect("V41 forward must run (fused or degraded)");
         assert_eq!(logits.shape(), &[32]);
         assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
     }

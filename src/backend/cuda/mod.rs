@@ -63,6 +63,16 @@ pub mod gpu_only;
 pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
+/// Fused DeepSeek-V4.1-Flash engine. Separate from [`v4_gpu`] because the
+/// V4 engine's per-layer state layout is keyed to V4's ratio vocabulary
+/// `{0, 4, 128}`; V4.1's is `{0, 1, 2}` (see the module docs).
+#[cfg(feature = "cuda")]
+pub(crate) mod v41_gpu;
+/// Host-side V4.1 MoE routing helpers for the fused CUDA forward path
+/// (CAI-65). Kept separate from [`v41_gpu`] so the routing contract is
+/// pinned next to the GPU code without touching the fused engine module.
+#[cfg(feature = "cuda")]
+pub(crate) mod v41_moe;
 #[cfg(feature = "cuda")]
 pub mod v4_gpu;
 #[cfg(feature = "cuda")]
@@ -250,6 +260,23 @@ impl CudaBackend {
         model: &crate::model::deepseek_v4::DeepSeekV4Model,
     ) -> Result<(), BackendError> {
         let store = dequant_weights::upload_deepseek_v4_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
+    /// Upload a DeepSeek-V4.1 model's matmul weights for the dispatched
+    /// fused engine (CAI-65): dense attention projections, the router, the
+    /// shared expert, and the head become GPU-resident, so the forward's
+    /// `vec_mat`/`vec_mat_q` calls hit the GPU kernels instead of the CPU
+    /// fallback. The model stays CPU-orchestrated (activation-sized
+    /// transfers only). Routed experts are not pre-uploaded (see
+    /// `upload_deepseek_v41_weights`).
+    #[cfg(feature = "cuda")]
+    pub fn load_v41_weights(
+        &mut self,
+        model: &crate::model::deepseek_v41::DeepSeekV41Model,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_deepseek_v41_weights(Arc::clone(&self.stream), model)?;
         self.gpu_weights = Some(store);
         Ok(())
     }

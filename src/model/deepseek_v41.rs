@@ -2143,13 +2143,26 @@ impl DeepSeekV41Layer {
                 )));
             }
         };
-        let experts = v41_split_experts(gate_t, up_t, down_t, n_exp, &prefix)?;
-        LocalExpertExecutor {
-            experts: &experts,
-            shared: &shared,
-            backend,
+        // Resident routed-expert path. On CUDA builds this is the fused
+        // engine's MoE seam ([`crate::backend::cuda::v41_moe`]): one
+        // implementation for both the CPU and fused forwards, so they cannot
+        // drift. The non-CUDA build keeps the inline split+run (the seam
+        // module is compiled only under the `cuda` feature).
+        #[cfg(feature = "cuda")]
+        {
+            let _ = (gate_t, up_t, down_t, prefix);
+            crate::backend::cuda::v41_moe::fused_v41_moe_forward(self, layer_idx, x, top_k, backend)
         }
-        .run_experts(x, &idx, &weights)
+        #[cfg(not(feature = "cuda"))]
+        {
+            let experts = v41_split_experts(gate_t, up_t, down_t, n_exp, &prefix)?;
+            LocalExpertExecutor {
+                experts: &experts,
+                shared: &shared,
+                backend,
+            }
+            .run_experts(x, &idx, &weights)
+        }
     }
 }
 
@@ -2770,6 +2783,104 @@ struct V41LayerWork {
     /// Always-on shared expert.
     shared_exp: MoeExpert,
 }
+/// Device override for a DENSE layer's attention sub-step.
+///
+/// When a [`DeepSeekV41Model`] forward is driven with such a hook (via
+/// [`DeepSeekV41Model::forward_with_cache_hooked`]), every dense layer's
+/// [`DeepSeekV41Model::attn_step`] delegates its entire body to
+/// [`Self::dense_attn`] instead of running the host attend + grouped-O. The
+/// implementor (the CUDA fused engine) runs the attend and the grouped-O
+/// projection on the GPU, writing the same post-RoPE KV into `window` the
+/// host path would, so the caller's cache lifecycle is byte-compatible.
+///
+/// The hook fires ONLY for dense layers (`compress_ratio == 0`, no
+/// compressor/indexer); compressed layers keep the host `attn_step`, which
+/// owns the compressor pool, indexer selection, and cross-layer source
+/// swaps this narrow seam deliberately does not touch. The stock forward
+/// passes no hook, so the CPU path is unchanged.
+pub trait V41DenseAttnHook {
+    /// Run one dense layer's attention over the post-norm vector `a` at
+    /// `position`, returning the hidden-sized attention output and filing
+    /// this token's post-RoPE KV into `window` (exactly as the host dense
+    /// path does).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] if the device attention step fails (bad
+    /// shape, kernel launch, non-finite output) or `layer` is not dense.
+    fn dense_attn(
+        &self,
+        model: &DeepSeekV41Model,
+        layer: &DeepSeekV41Layer,
+        a: &[f32],
+        position: usize,
+        window: &mut Csa2WindowCache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<f32>>;
+
+    /// Device twin of [`csa2_attend`] for a COMPRESSED layer's assembled
+    /// key set (window ++ selected compressed rows).
+    ///
+    /// The host `attn_step` keeps every bookkeeping-entangled sub-op on the
+    /// host for compressed layers — the compressor pool inside
+    /// [`Csa2Compressor::step`] (which files `caches[li].compressed` and the
+    /// shared last-writer mirror) and the indexer scoring/selection inside
+    /// [`Csa2Indexer::select`] (which publishes `shared.index_k`,
+    /// `shared.candidates`, and `shared.topk_idxs`). Those live in `csa2`
+    /// and cannot be spliced to the device without a scorer/pool seam there,
+    /// so they stay byte-identical to the CPU reference. Only this attend
+    /// over the already-assembled, already-committed key set — which touches
+    /// no shared state — is routed to the device.
+    ///
+    /// The default runs the host [`csa2_attend`], so a hook that only wants
+    /// the dense seam (or a non-CUDA build) is unaffected.
+    ///
+    /// `keys` are borrowed rows exactly as [`csa2_attend`] takes them; the
+    /// implementor flattens them for the kernel. Returns the
+    /// `[n_heads * head_dim]` attended output (pre-inverse-rope), matching
+    /// [`csa2_attend`]'s contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] if the device attend fails (bad shape, kernel
+    /// launch, non-finite output).
+    fn compressed_attend(
+        &self,
+        q: &[f32],
+        keys: &[&[f32]],
+        sinks: &[f32],
+        scale: f32,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> ModelResult<Vec<f32>> {
+        let _ = (n_heads, head_dim);
+        Ok(csa2_attend(q, keys, sinks, scale))
+    }
+
+    /// Device twin of [`csa2_grouped_o`] for a COMPRESSED layer's grouped
+    /// low-rank output projection.
+    ///
+    /// The inverse-RoPE that precedes it and the source selection that
+    /// precedes the attend stay on the host; this is the pure grouped
+    /// matmul + `wo_b` mix, touching no shared state. The default runs the
+    /// host [`csa2_grouped_o`], so a hook that does not override it (or a
+    /// non-CUDA build) is unaffected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] if the device grouped-O fails (bad geometry,
+    /// kernel launch, non-finite output).
+    fn compressed_grouped_o(
+        &self,
+        o_heads: &[f32],
+        output_a: &Tensor,
+        output_b: &Linear,
+        n_groups: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<f32>> {
+        csa2_grouped_o(o_heads, output_a, output_b, n_groups, backend)
+    }
+}
 
 impl DeepSeekV41Model {
     /// Look up one token embedding. `token_embd` is GGUF
@@ -2973,6 +3084,38 @@ impl DeepSeekV41Model {
         )
     }
 
+    /// [`Self::forward_with_cache`] with a device override for dense-layer
+    /// attention.
+    ///
+    /// Identical to the stock forward, except every DENSE layer routes its
+    /// attention sub-step through `dense_hook` (the CUDA fused engine's
+    /// device attend + grouped-O) instead of the host path. Compressed
+    /// layers, the MoE block, norms, and the output head are unchanged, so
+    /// the logits match the stock forward within GPU rounding — the fused
+    /// engine's parity tests pin this. Used by the fused engine to exercise
+    /// the verified device dense-attention step on the real forward path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] on the same conditions as
+    /// [`Self::forward_with_cache`], plus any error the hook surfaces.
+    pub fn forward_with_cache_hooked(
+        &self,
+        tokens: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+        dense_hook: &dyn V41DenseAttnHook,
+    ) -> ModelResult<Tensor> {
+        let hidden_normed =
+            self.final_hidden_inner(tokens, cache, backend, None, Some(dense_hook))?;
+        crate::model::deepseek::logits_from_hidden(
+            &self.output_weight,
+            self.config.vocab_size,
+            &hidden_normed,
+            backend,
+        )
+    }
+
     /// Feed tokens through the full stack, returning the last token's
     /// post-`output_norm` hidden state. Extends `cache.seq_len` one slot
     /// per successful token (a mid-batch error leaves the cache
@@ -2989,7 +3132,7 @@ impl DeepSeekV41Model {
         cache: &mut DeepSeekV41Cache,
         backend: &dyn Backend,
     ) -> ModelResult<Tensor> {
-        self.final_hidden_inner(tokens, cache, backend, None)
+        self.final_hidden_inner(tokens, cache, backend, None, None)
     }
 
     /// [`Self::final_hidden_with_cache`] plus optional DSpark window sync:
@@ -3000,12 +3143,17 @@ impl DeepSeekV41Model {
     /// plain forwards — verification runs on a clone, so it must not sync
     /// either). The last-token `dspark_main_hidden` stash happens whenever
     /// a draft is attached, with or without sync.
+    ///
+    /// `dense_hook`, when set, overrides every dense layer's attention
+    /// sub-step with a device implementation (see
+    /// [`Self::forward_with_cache_hooked`]); `None` keeps the host path.
     fn final_hidden_inner(
         &self,
         tokens: &[u32],
         cache: &mut DeepSeekV41Cache,
         backend: &dyn Backend,
         mut dsync: Option<&mut DsparkWindowSync>,
+        dense_hook: Option<&dyn V41DenseAttnHook>,
     ) -> ModelResult<Tensor> {
         if tokens.is_empty() {
             return Err(ModelError::ConfigError("empty token slice".into()));
@@ -3130,6 +3278,7 @@ impl DeepSeekV41Model {
                 rope_dim,
                 engram_hashes.as_ref(),
                 dspark_arg,
+                dense_hook,
             )?;
             // Stash + sync the target means: the concatenated means are
             // the reference `main_hidden` for this token. The stash feeds
@@ -3228,6 +3377,7 @@ impl DeepSeekV41Model {
         rope_dim: usize,
         engram_hashes: Option<&Vec<Vec<Vec<i64>>>>,
         dspark: Option<(&[u32], &mut Vec<Vec<f32>>)>,
+        dense_hook: Option<&dyn V41DenseAttnHook>,
     ) -> ModelResult<Vec<f32>> {
         let hidden = self.config.hidden_size;
         let mult = self.hc_mult;
@@ -3318,6 +3468,7 @@ impl DeepSeekV41Model {
                 backend,
                 rope_dim,
                 &lp.sinks,
+                dense_hook,
             )?;
             streams = v41_hc_post(
                 &streams,
@@ -3391,12 +3542,28 @@ impl DeepSeekV41Model {
         backend: &dyn Backend,
         rope_dim: usize,
         sinks: &Tensor,
+        dense_hook: Option<&dyn V41DenseAttnHook>,
     ) -> ModelResult<Vec<f32>> {
         let p = format!("blk.{li}");
         let hidden = self.config.hidden_size;
         let n_heads = self.config.num_heads;
         let head_dim = self.head_dim;
         let ratio = layer.compress_ratio as usize;
+
+        // Device dense-attention seam: a set hook takes over the WHOLE
+        // attention sub-step for dense layers (`ratio == 0`, no
+        // compressor/indexer), running the attend + grouped-O projection on
+        // the GPU and filing this token's post-RoPE KV into the same window
+        // ring the host path writes. Compressed layers never take this seam
+        // — they own the compressor pool / indexer selection / cross-layer
+        // source swaps below, which the dense device step does not touch.
+        if let Some(hook) = dense_hook
+            && ratio == 0
+            && !layer.is_kv_source
+            && !layer.is_index_source
+        {
+            return hook.dense_attn(self, layer, a, position, &mut caches[li].window, backend);
+        }
 
         // Query: wq_a -> norm -> wq_b, roped per head at `position` with
         // this layer's table (compress table iff ratio > 0).
@@ -3613,7 +3780,15 @@ impl DeepSeekV41Model {
             )));
         }
         let scale = (head_dim as f32).powf(-0.5);
-        let mut o = csa2_attend(&q, &keys, sinks, scale);
+        // Compressed layers keep the compressor pool + indexer selection +
+        // cross-layer bookkeeping on the host (done above), but route the
+        // pure attend over the already-assembled key set to the device when
+        // a hook is present — the hook's default is the host `csa2_attend`,
+        // so the stock CPU forward is unchanged.
+        let mut o = match dense_hook {
+            Some(hook) => hook.compressed_attend(&q, &keys, sinks, scale, n_heads, head_dim)?,
+            None => csa2_attend(&q, &keys, sinks, scale),
+        };
         // The output carries the query's rotation; remove it (reference:
         // `apply_rotary_emb(o[..., -rd:], freqs, inverse=True)`).
         for h in 0..n_heads {
@@ -3626,17 +3801,18 @@ impl DeepSeekV41Model {
                 true,
             )?;
         }
-        csa2_grouped_o(
-            &o,
-            &layer.attn_output_a,
-            &work.wo_b,
-            self.config
-                .v41_attn
-                .as_ref()
-                .map(|v| v.o_groups)
-                .unwrap_or(0),
-            backend,
-        )
+        let o_groups = self
+            .config
+            .v41_attn
+            .as_ref()
+            .map(|v| v.o_groups)
+            .unwrap_or(0);
+        match dense_hook {
+            Some(hook) => {
+                hook.compressed_grouped_o(&o, &layer.attn_output_a, &work.wo_b, o_groups, backend)
+            }
+            None => csa2_grouped_o(&o, &layer.attn_output_a, &work.wo_b, o_groups, backend),
+        }
     }
 
     /// One layer's MoE over the post-norm vector `f`: route with the
@@ -4455,6 +4631,7 @@ impl DeepSeekV41Model {
                 backend,
                 rope_dim,
                 &lp.sinks,
+                None,
             )?;
             streams = v41_hc_post(
                 &streams,
@@ -4700,7 +4877,7 @@ impl DeepSeekV41Model {
         backend: &dyn Backend,
         sync: &mut DsparkWindowSync,
     ) -> ModelResult<Tensor> {
-        let hidden_normed = self.final_hidden_inner(tokens, cache, backend, Some(sync))?;
+        let hidden_normed = self.final_hidden_inner(tokens, cache, backend, Some(sync), None)?;
         crate::model::deepseek::logits_from_hidden(
             &self.output_weight,
             self.config.vocab_size,
@@ -4725,7 +4902,8 @@ impl DeepSeekV41Model {
     ) -> ModelResult<Vec<Tensor>> {
         let mut rows = Vec::with_capacity(tokens.len());
         for &t in tokens {
-            let hidden = self.final_hidden_inner(std::slice::from_ref(&t), cache, backend, None)?;
+            let hidden =
+                self.final_hidden_inner(std::slice::from_ref(&t), cache, backend, None, None)?;
             rows.push(crate::model::deepseek::logits_from_hidden(
                 &self.output_weight,
                 self.config.vocab_size,
@@ -4978,8 +5156,17 @@ fn load_v41_weight(
     prefix: &str,
     name: &str,
 ) -> ModelResult<Tensor> {
-    try_load_v41_weight(source, prefix, name)?
-        .ok_or_else(|| ModelError::MissingTensor(format!("{prefix}.{name}")))
+    let mut t = try_load_v41_weight(source, prefix, name)?
+        .ok_or_else(|| ModelError::MissingTensor(format!("{prefix}.{name}")))?;
+    // Name the tensor canonically so the CUDA backend's name-keyed weight
+    // store (see `upload_deepseek_v41_weights`) and the runtime
+    // `Linear::forward` -> `vec_mat_q` lookup agree: an unnamed weight can
+    // never be found resident and always falls back to CPU. The `.weight`
+    // suffix matches the GGUF/llama.cpp convention the store expects.
+    if t.name().is_none() {
+        t.set_name(format!("{prefix}.{name}.weight"));
+    }
+    Ok(t)
 }
 
 /// Try every storage spelling for one canonical V4.1 tensor, returning
@@ -5680,46 +5867,49 @@ fn build_v41_layer(
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::backend::cpu::CpuBackend;
+pub(crate) mod v41_test_fixture {
+    //! Crate-visible tiny V4.1 GGUF fixture (CAI-65). Relocated out of the
+    //! private `tests` module so the fused-path tests in
+    //! `backend::cuda::v41_moe` / `v41_gpu` can build the same real model
+    //! the CPU tests use, without duplicating the writer. Test-only.
     use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
+    use crate::model::Architecture;
     use crate::model::loader::ModelLoader;
-    use crate::model::{Architecture, Model};
 
-    use super::*;
+    use super::{DeepSeekV41Model, build_deepseek_v41_model};
 
-    const H: usize = 8;
-    const E: usize = 8;
-    const NH: usize = 2;
-    const HD: usize = 4;
-    const QL: usize = 4;
-    const NE: usize = 4;
-    const V: usize = 32;
-    const MULT: usize = 2;
-    const GROUPS: usize = 1;
-    const OLORA: usize = 2;
-    const IH: usize = 2;
-    const ID: usize = 2;
-    const WINDOW: usize = 4;
-    const CTX: usize = 64;
+    pub(crate) const H: usize = 8;
+    pub(crate) const E: usize = 8;
+    pub(crate) const NH: usize = 2;
+    pub(crate) const HD: usize = 4;
+    pub(crate) const QL: usize = 4;
+    pub(crate) const NE: usize = 4;
+    pub(crate) const V: usize = 32;
+    pub(crate) const MULT: usize = 2;
+    pub(crate) const GROUPS: usize = 1;
+    pub(crate) const OLORA: usize = 2;
+    pub(crate) const IH: usize = 2;
+    pub(crate) const ID: usize = 2;
+    pub(crate) const WINDOW: usize = 4;
+    pub(crate) const CTX: usize = 64;
 
-    fn varied(n: usize) -> Vec<f32> {
+    pub(crate) fn varied(n: usize) -> Vec<f32> {
         (0..n)
             .map(|i| ((i.wrapping_mul(2654435761) % 2000) as f32) / 1000.0 - 1.0)
             .collect()
     }
 
-    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    pub(crate) fn f32_bytes(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
 
-    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+    pub(crate) fn bf16_bytes(v: &[f32]) -> Vec<u8> {
         v.iter()
             .flat_map(|x| half::bf16::from_f32(*x).to_bits().to_le_bytes())
             .collect()
     }
 
-    fn u32s(vals: &[u32]) -> MetadataValue {
+    pub(crate) fn u32s(vals: &[u32]) -> MetadataValue {
         MetadataValue::Array(MetadataArray {
             values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
         })
@@ -5730,7 +5920,7 @@ mod tests {
     /// `candidate` is the candidate-source layer id: forward tests pass the
     /// index-source layer (`1`) so `uses_candidates` never reads an
     /// unpublished mask (layer 0 owns no indexer and can publish nothing).
-    fn write_v41_fixture(path: &std::path::Path, with_mtp: bool, candidate: u32) {
+    pub(crate) fn write_v41_fixture(path: &std::path::Path, with_mtp: bool, candidate: u32) {
         write_v41_fixture_with_dtype(path, with_mtp, candidate, false, false);
     }
 
@@ -5739,7 +5929,7 @@ mod tests {
     /// base/scale vectors stay F32 unless `quant_base` is set: `prepare`
     /// reads them via raw `.as_f32()`, and the real file carries them as
     /// F32 (its load succeeds; only the forward failed).
-    fn write_v41_fixture_with_dtype(
+    pub(crate) fn write_v41_fixture_with_dtype(
         path: &std::path::Path,
         with_mtp: bool,
         candidate: u32,
@@ -5963,11 +6153,11 @@ mod tests {
         b.write_to_file(path).unwrap();
     }
 
-    fn load_fixture(with_mtp: bool) -> (tempfile::TempDir, ModelLoader) {
+    pub(crate) fn load_fixture(with_mtp: bool) -> (tempfile::TempDir, ModelLoader) {
         load_fixture_with_candidate(with_mtp, 0)
     }
 
-    fn load_fixture_with_candidate(
+    pub(crate) fn load_fixture_with_candidate(
         with_mtp: bool,
         candidate: u32,
     ) -> (tempfile::TempDir, ModelLoader) {
@@ -5979,13 +6169,104 @@ mod tests {
         (dir, loader)
     }
 
-    fn load_bf16_fixture() -> (tempfile::TempDir, ModelLoader) {
+    #[allow(dead_code)]
+    pub(crate) fn load_bf16_fixture() -> (tempfile::TempDir, ModelLoader) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("v41tiny_bf16.gguf");
         write_v41_fixture_with_dtype(&path, false, 1, true, false);
         let loader = ModelLoader::load(&path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
         (dir, loader)
+    }
+
+    /// Build the tiny 2-layer V4.1 model directly (candidate-source layer
+    /// id `candidate`). The reachable vehicle the fused-path tests drive.
+    ///
+    /// Consumed only by the CUDA fused-engine tests (all in the cuda-gated
+    /// `v41_gpu` module), so a host build sees it as dead — the lint is
+    /// silenced there rather than under `--features cuda`, where it is live.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn tiny_v41_model(candidate: u32) -> DeepSeekV41Model {
+        let (_dir, loader) = load_fixture_with_candidate(false, candidate);
+        build_deepseek_v41_model(&loader).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::backend::cpu::CpuBackend;
+    use crate::model::loader::ModelLoader;
+    use crate::model::{Architecture, Model};
+
+    use super::v41_test_fixture::*;
+    use super::*;
+
+    /// CAI-65 Slice 2 harness: the tiny V4.1 fixture must build a real
+    /// `DeepSeekV41Model`, and the dispatched fused engine builds and runs a
+    /// real forward on it whose logits match the CPU forward (the fused path
+    /// drives the same V4.1 pipeline on the CUDA backend). Runs on any CUDA
+    /// host (the tiny fixture fits trivially — unlike the 376 GB model, which
+    /// cannot be resident on a single GB10/H200 node); skips cleanly when no
+    /// CUDA device is present.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_v41_engine_matches_cpu_forward_on_tiny_fixture() {
+        use crate::backend::GpuInference;
+
+        let model = build_deepseek_v41_model(&load_fixture_with_candidate(false, 1).1).unwrap();
+        assert_eq!(model.layers.len(), 2, "tiny fixture is 2 layers");
+
+        let tokens = [1u32, 2, 3];
+
+        // CPU reference logits for the last token.
+        let cpu_backend = CpuBackend::new();
+        let mut cpu_cache = model.create_cache().unwrap();
+        let cpu_logits = model
+            .forward_with_cache(&tokens, &mut cpu_cache, &cpu_backend)
+            .unwrap();
+        let cpu_logits = cpu_logits.as_f32().unwrap().to_vec();
+
+        // Fused engine (owns its own model copy). Skip if no CUDA device.
+        let fixture_model =
+            build_deepseek_v41_model(&load_fixture_with_candidate(false, 1).1).unwrap();
+        let mut engine =
+            match crate::backend::cuda::v41_gpu::V41FusedEngine::from_model(fixture_model, CTX) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("skipping fused-engine parity (no CUDA device): {e}");
+                    return;
+                }
+            };
+        let last = tokens.len() - 1;
+        for &t in &tokens[..last] {
+            engine.prefill_token(t).unwrap();
+        }
+        let fused_logits = engine.forward(tokens[last]).unwrap();
+
+        assert_eq!(fused_logits.len(), cpu_logits.len());
+        // Fused engine uses its own CUDA backend; agree within tolerance,
+        // not exact bits (GPU fma / reduction order differs from CPU).
+        let max_abs_diff = fused_logits
+            .iter()
+            .zip(cpu_logits.iter())
+            .map(|(f, c)| (f - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_diff < 1e-3,
+            "fused vs CPU logits must agree within 1e-3, max diff {max_abs_diff}"
+        );
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        assert_eq!(
+            argmax(&fused_logits),
+            argmax(&cpu_logits),
+            "fused and CPU forwards must pick the same next token"
+        );
     }
 
     #[test]

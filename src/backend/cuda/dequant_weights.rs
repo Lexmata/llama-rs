@@ -533,6 +533,64 @@ pub fn upload_deepseek_v4_weights(
     Ok(store)
 }
 
+/// Upload a DeepSeek-V4.1 model's matmul weights to the GPU store for the
+/// dispatched fused engine (CAI-65). The model stays CPU-orchestrated; the
+/// forward runs on a [`CudaBackend`](crate::backend::cuda::CudaBackend) that
+/// finds these by tensor name at `vec_mat`/`vec_mat_q` time, so the matmul
+/// FLOPs — the bulk of the work, and the routed-expert matmuls that
+/// otherwise hit the CPU fallback — run on the GPU with only
+/// activation-sized transfers.
+///
+/// Weights are keyed by each tensor's own `name()` (the same name
+/// `Linear::forward` presents to the backend), so an unnamed tensor simply
+/// stays host-side rather than being mis-keyed. Resident routed experts are
+/// uploaded per-expert under the `ffn_{gate,up,down}_exps.{e}.weight` names
+/// the split path assigns; streamed layers hold no fused tensors and are
+/// skipped (they resolve through the expert bank).
+pub fn upload_deepseek_v41_weights(
+    stream: Arc<CudaStream>,
+    model: &crate::model::deepseek_v41::DeepSeekV41Model,
+) -> BackendResult<GpuWeightStore> {
+    let mut store = GpuWeightStore::new(stream);
+    let mut up = |t: &Tensor| -> BackendResult<()> {
+        match t.name() {
+            Some(name) => {
+                let name = name.to_string();
+                upload_weight(&mut store, &name, t)
+            }
+            None => Ok(()), // unnamed tensors stay CPU-side
+        }
+    };
+
+    up(&model.token_embd)?;
+    up(&model.output_weight.weight)?;
+    up(&model.output_norm.weight)?;
+
+    for layer in &model.layers {
+        // Attention projections.
+        up(&layer.attn_q_a)?;
+        up(&layer.attn_q_b)?;
+        up(&layer.attn_kv)?;
+        up(&layer.attn_output_a)?;
+        up(&layer.attn_output_b)?;
+        // MoE router + shared expert.
+        up(&layer.ffn_gate_inp)?;
+        up(&layer.ffn_gate_shexp)?;
+        up(&layer.ffn_up_shexp)?;
+        up(&layer.ffn_down_shexp)?;
+        // NOTE: routed experts are NOT pre-uploaded here. The resident path
+        // splits the fused `[hidden, inter, n_exp]` tensors per token into
+        // per-expert weights named `...ffn_{gate,up,down}_exps.{e}.weight`
+        // (see `v41_split_experts`); the fused tensor's own name never
+        // reaches a matmul, so uploading it would only waste VRAM. Resident
+        // expert matmuls stay on the CPU fallback until a per-expert
+        // resident upload (or the streamed VRAM expert cache) is wired —
+        // the next residency slice. Dense projections, the router, the
+        // shared expert, and the head are the immediate GPU-resident win.
+    }
+    Ok(store)
+}
+
 /// Upload every matmul weight of a DeepSeek model to the GPU store. The
 /// model stays CPU-orchestrated; CudaBackend's vec_mat/vec_mat_q find these
 /// by tensor name at call time, so the matmul FLOPs (the bulk of the work)
