@@ -241,7 +241,12 @@ impl CudaBackend {
             .unwrap_or(0)
     }
 
-    /// Get GPU hit/miss statistics
+    /// Get GPU hit/miss statistics.
+    ///
+    /// Each counter is incremented once per dispatched op: `gpu_hits` for ops
+    /// that executed on the GPU, `cpu_fallbacks` for ops delegated to the CPU
+    /// backend. This is an op-level GPU-vs-CPU dispatch split, not a
+    /// weight-level count.
     #[cfg(feature = "cuda")]
     pub fn stats(&self) -> (usize, usize) {
         (
@@ -249,6 +254,25 @@ impl CudaBackend {
             self.cpu_fallbacks
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// Record that an op executed on the GPU. Called once per GPU-executed op
+    /// so `gpu_stats()` reflects the real GPU-vs-CPU split (Step 1.6).
+    #[cfg(feature = "cuda")]
+    #[inline]
+    fn record_gpu_hit(&self) {
+        self.gpu_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record that an op fell back to the CPU backend. Called once per CPU
+    /// fallback so `gpu_stats()` surfaces how often the GPU path was missed
+    /// (the Tier 2 targets to drive to zero).
+    #[cfg(feature = "cuda")]
+    #[inline]
+    fn record_cpu_fallback(&self) {
+        self.cpu_fallbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Allocate GPU memory and copy data
@@ -628,9 +652,6 @@ impl Backend for CudaBackend {
         {
             // Try quantized GPU weight first (most MoE expert weights)
             if let Some(qw) = gpu_weights.get_quantized(weight_name) {
-                self.gpu_hits
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
                 let a_data = a.as_f32()?;
                 let out_data = out.as_f32_mut()?;
 
@@ -711,8 +732,7 @@ impl Backend for CudaBackend {
                         &(n_out as i32)
                     ),
                     _ => {
-                        self.cpu_fallbacks
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.record_cpu_fallback();
                         return self.cpu_backend.vec_mat_q(a, b, out);
                     }
                 }
@@ -720,14 +740,12 @@ impl Backend for CudaBackend {
 
                 let result = self.device_to_host(&out_gpu)?;
                 out_data.copy_from_slice(&result);
+                self.record_gpu_hit();
                 return Ok(());
             }
 
             // Try f32 (dequantized) GPU weight
             if let Some(gpu_weight) = gpu_weights.get(weight_name) {
-                self.gpu_hits
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
                 let a_data = a.as_f32()?;
                 let out_data = out.as_f32_mut()?;
 
@@ -760,6 +778,7 @@ impl Backend for CudaBackend {
 
                 let result = self.device_to_host(&out_gpu)?;
                 out_data.copy_from_slice(&result);
+                self.record_gpu_hit();
                 return Ok(());
             }
         }
@@ -771,8 +790,7 @@ impl Backend for CudaBackend {
                 b.dtype()
             );
         }
-        self.cpu_fallbacks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.record_cpu_fallback();
         self.cpu_backend.vec_mat_q(a, b, out)
     }
 
@@ -798,6 +816,7 @@ impl Backend for CudaBackend {
             (q_shape[0], q_shape[2])
         } else {
             // Fall back to CPU for complex shapes
+            self.record_cpu_fallback();
             return self
                 .cpu_backend
                 .rope(q, k, pos, freq_base, freq_scale, use_neox);
@@ -845,6 +864,7 @@ impl Backend for CudaBackend {
         let k_result = self.device_to_host(&k_gpu)?;
         q_data.copy_from_slice(&q_result);
         k_data.copy_from_slice(&k_result);
+        self.record_gpu_hit();
 
         Ok(())
     }
@@ -905,6 +925,7 @@ impl Backend for CudaBackend {
 
         let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
+        self.record_gpu_hit();
 
         Ok(())
     }
@@ -967,6 +988,7 @@ impl Backend for CudaBackend {
         // Download result
         let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
+        self.record_gpu_hit();
 
         Ok(())
     }

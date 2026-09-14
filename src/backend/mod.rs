@@ -30,8 +30,10 @@ pub trait Backend: Send + Sync {
     /// Get the name of this backend
     fn name(&self) -> &str;
 
-    /// GPU dispatch counters (hits, cpu_fallbacks) for backends that track
-    /// them. None for pure-CPU backends.
+    /// Op-level GPU dispatch counters `(hits, cpu_fallbacks)` for backends that
+    /// track them: each dispatched op records exactly one hit (it executed on
+    /// the GPU) or one fallback (it was delegated to the CPU backend). None for
+    /// pure-CPU backends.
     fn gpu_stats(&self) -> Option<(usize, usize)> {
         None
     }
