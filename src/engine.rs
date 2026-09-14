@@ -59,6 +59,59 @@ pub enum EngineError {
 // Configuration
 // ============================================================================
 
+/// Default ceiling for the context length when none is requested.
+///
+/// Models advertise a `context_length` in their metadata that reflects what the
+/// architecture supports, not what a host can allocate. GLM-5.x advertises
+/// 1,048,576 tokens; sizing a KV cache (and DSA indexer buffers) from that
+/// figure exhausts memory on any consumer machine before a token is produced,
+/// so the documented out-of-the-box command failed with a raw allocation error.
+///
+/// Bounding the default keeps `llama-rs run model.gguf -p "..."` working on any
+/// model. It is only a default: pass a larger `--ctx-len` to use more, or
+/// `--ctx-len 0` to opt out entirely and take the model's advertised maximum.
+///
+/// Note the `run` path reaches this only via `--ctx-len`: the
+/// `[generation].max_context_len` TOML key is dropped when a [`Config`] is
+/// converted to an [`EngineConfig`], and is read only by `llama-rs-server`.
+pub const DEFAULT_MAX_CONTEXT_LEN: usize = 8192;
+
+/// Resolve the context length to actually allocate for.
+///
+/// `requested` is [`EngineConfig::max_context_len`]; `model_max` is the model's
+/// advertised `max_seq_len`. The result never exceeds `model_max`, because the
+/// KV cache cannot address positions the model has no RoPE table for.
+///
+/// See [`DEFAULT_MAX_CONTEXT_LEN`] for the unset case and the `0` opt-out.
+pub fn effective_context_len(requested: Option<usize>, model_max: usize) -> usize {
+    match requested {
+        // Explicit opt-out: whatever the model claims, however large.
+        Some(0) => model_max,
+        Some(n) => n.min(model_max),
+        None => DEFAULT_MAX_CONTEXT_LEN.min(model_max),
+    }
+}
+
+/// Apply the resolved context bound to a freshly-loaded model config.
+///
+/// Called by every load path, because the bound has to reach the CPU KV cache
+/// and the DSA indexer buffers, not just the GPU sequence length. Mutating the
+/// loader's config before it is cloned is what makes one call cover all of
+/// them.
+fn clamp_context_len(cfg: &mut ModelConfig, requested: Option<usize>) {
+    let model_max = cfg.max_seq_len;
+    let effective = effective_context_len(requested, model_max);
+    if effective < model_max {
+        tracing::info!(
+            "Capping context length from {} to {}; pass --ctx-len to override \
+             (--ctx-len 0 for the model's full context)",
+            model_max,
+            effective
+        );
+        cfg.max_seq_len = effective;
+    }
+}
+
 /// Configuration for creating an [`Engine`].
 ///
 /// Can be constructed manually, from a [`Config`](crate::config::Config) TOML file,
@@ -98,11 +151,21 @@ pub struct EngineConfig {
 
     /// Maximum context length override.
     ///
-    /// If set, caps the model's context length (and thus KV cache size).
-    /// The model's native `max_seq_len` from GGUF metadata can be very large
-    /// (e.g. 32768) which may exhaust GPU memory for the KV cache alone.
-    /// Set this to a smaller value (e.g. 2048) to reduce VRAM usage.
-    /// If `None` or `0`, uses the model's native `max_seq_len`.
+    /// Caps the model's context length, and thus the KV cache (plus, on DSA
+    /// models, the indexer buffers). A model's native `max_seq_len` from GGUF
+    /// metadata can be enormous — GLM-5.x advertises 1,048,576 — and sizing
+    /// allocations from that figure exhausts memory before a single token is
+    /// generated.
+    ///
+    /// - `None` (default): bounded to [`DEFAULT_MAX_CONTEXT_LEN`], or the
+    ///   model's own maximum when that is smaller.
+    /// - `Some(n)` with `n > 0`: use `n`, clamped to the model's maximum. This
+    ///   may be larger than [`DEFAULT_MAX_CONTEXT_LEN`]; the default is a
+    ///   default, not a ceiling.
+    /// - `Some(0)`: explicit opt-out — use the model's native `max_seq_len`
+    ///   however large, which is the pre-default behaviour.
+    ///
+    /// See [`effective_context_len`].
     pub max_context_len: Option<usize>,
 
     /// Optional Hailo accelerator configuration.
@@ -1194,6 +1257,14 @@ impl Engine {
             }
             config.streaming = Some(effective);
         }
+        // Bound the context length before the config is cloned, so the bound
+        // reaches the CPU KV cache and the DSA indexer buffers and not only
+        // `select_gpu_model`'s sequence length. The GGUF path had NO clamp at
+        // all: a model advertising 1,048,576 tokens sized its allocations from
+        // that figure and died with a raw OOM before generating a token, which
+        // is the bug this fixes. `--ctx-len` previously reached only the GPU
+        // sequence length, never the KV cache itself.
+        clamp_context_len(loader.config_mut(), config.max_context_len);
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
         tracing::info!(
@@ -1374,18 +1445,12 @@ impl Engine {
             config.streaming = Some(effective);
         }
 
-        // Clamp context length if configured
-        if let Some(cap) = config.max_context_len
-            && cap > 0
-            && cap < loader.config().max_seq_len
-        {
-            tracing::info!(
-                "Capping context length from {} to {}",
-                loader.config().max_seq_len,
-                cap
-            );
-            loader.config_mut().max_seq_len = cap;
-        }
+        // Bound the context length. An unset `max_context_len` means
+        // DEFAULT_MAX_CONTEXT_LEN, NOT the model's advertised maximum: models
+        // advertise what the architecture supports (GLM-5.x claims 1,048,576),
+        // not what a host can allocate, and sizing the KV cache from that
+        // figure exhausted memory before generating anything.
+        clamp_context_len(loader.config_mut(), config.max_context_len);
 
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
@@ -3135,6 +3200,54 @@ impl<'a> Iterator for ChatStream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model advertising a million-token context sizes its KV cache (and, on
+    /// DSA models, the indexer buffers) from that figure. No consumer host can
+    /// allocate it, so the documented out-of-the-box command died with a raw
+    /// CUDA OOM before emitting a token. The default must be bounded.
+    #[test]
+    fn an_unset_context_length_is_bounded_to_the_default_not_the_model_maximum() {
+        // GLM-5.x advertises 1_048_576.
+        assert_eq!(
+            effective_context_len(None, 1_048_576),
+            DEFAULT_MAX_CONTEXT_LEN
+        );
+    }
+
+    /// The bound is a default, not a ceiling: an operator who asks for more
+    /// than it must get what they asked for, up to what the model supports.
+    #[test]
+    fn an_explicit_context_length_wins_over_the_default() {
+        assert_eq!(effective_context_len(Some(65_536), 1_048_576), 65_536);
+        assert_eq!(
+            effective_context_len(Some(1_024), 1_048_576),
+            1_024,
+            "a request below the default must also be honoured"
+        );
+    }
+
+    /// A request above what the model supports is clamped to the model, not
+    /// silently accepted -- the KV cache cannot address positions the model
+    /// has no RoPE table for.
+    #[test]
+    fn an_explicit_request_above_the_model_maximum_is_clamped_to_the_model() {
+        assert_eq!(effective_context_len(Some(200_000), 32_768), 32_768);
+    }
+
+    /// `0` is the explicit opt-out, preserving the pre-default behaviour of
+    /// "use whatever the model advertises" for anyone who wants it.
+    #[test]
+    fn an_explicit_zero_opts_out_of_the_default_bound() {
+        assert_eq!(effective_context_len(Some(0), 1_048_576), 1_048_576);
+    }
+
+    /// Models that already advertise a sane context are untouched, so this
+    /// change cannot reduce a context that previously worked.
+    #[test]
+    fn a_model_advertising_less_than_the_default_keeps_its_own_maximum() {
+        assert_eq!(effective_context_len(None, 2_048), 2_048);
+        assert_eq!(effective_context_len(None, 4_096), 4_096);
+    }
 
     /// GPU streaming requires the `cuda` feature (phase 5). On non-CUDA
     /// builds, `--streaming --gpu` previously panicked deep in the load path
