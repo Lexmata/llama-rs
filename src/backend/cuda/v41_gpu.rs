@@ -414,6 +414,54 @@ impl V41GpuInference {
             max_seq,
         })
     }
+
+    /// Run one MoE layer of the fused forward on the host.
+    ///
+    /// The V4.1 MoE block is a per-token, data-dependent gather over a
+    /// handful of experts; its routing and clamped-SwiGLU expert math must
+    /// stay bit-identical to the CPU path, so the fused forward runs it on
+    /// the host over the resident (dequantized) expert tensors rather than
+    /// in a kernel (see [`super::v41_moe`]). This is the seam the per-layer
+    /// forward calls once per MoE layer:
+    /// `moe_out = engine.moe_layer(&model.layers[li], li, &hidden, top_k, backend)?`,
+    /// then adds `moe_out` back into the residual stream.
+    ///
+    /// Bounds-checks `layer_idx` against the allocated layer count so a
+    /// caller cannot silently route a token through a layer this engine
+    /// never sized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if `layer_idx` is out of range for this
+    /// engine, or if the MoE forward fails (routing rejects the inputs,
+    /// the layer carries no resident fused experts, or a projection fails).
+    ///
+    /// `dead_code`-allowed on the same terms as the surrounding engine
+    /// state ([`V41GpuInference`], [`V41Sources`], [`V41LayerGpu`]): this is
+    /// the MoE seam of the per-token fused `forward`, landed and
+    /// parity-tested against the CPU `moe_forward` ahead of the remaining
+    /// forward slices (CSA2 attention, engram, DSpark) that make the whole
+    /// forward reachable. `Engine::select_v41_model` degrades to CPU until
+    /// they all land, so nothing dispatches through here in a lib build yet
+    /// — but the MoE math itself runs, on the real engine, in the tests.
+    #[allow(dead_code)]
+    pub(crate) fn moe_layer(
+        &self,
+        layer: &crate::model::deepseek_v41::DeepSeekV41Layer,
+        layer_idx: usize,
+        x: &[f32],
+        top_k: usize,
+        backend: &dyn crate::backend::Backend,
+    ) -> BackendResult<Vec<f32>> {
+        if layer_idx >= self.layers.len() {
+            return Err(BackendError::OperationFailed(format!(
+                "V4.1 moe_layer: layer_idx {layer_idx} out of range for {} allocated layers",
+                self.layers.len()
+            )));
+        }
+        super::v41_moe::fused_v41_moe_forward(layer, layer_idx, x, top_k, backend)
+            .map_err(|e| BackendError::OperationFailed(format!("V4.1 MoE layer {layer_idx}: {e}")))
+    }
 }
 
 /// Zeroed device buffer, or a 1-element placeholder for an empty request
@@ -685,5 +733,58 @@ mod tests {
         // treated as an index owner.
         let sel = v41_resolve_selection(Csa2Mode::Reindex, 2, 7, 4, Some(&[5]), None).unwrap();
         assert_eq!(sel, Csa2Selection::Reused { slots: vec![5] });
+    }
+
+    // The fused engine's MoE seam runs on the REAL engine (allocated on the
+    // GPU from the tiny fixture) and is bit-for-bit identical to the CPU
+    // `moe_forward` on the same layer — the whole reason V4.1 routing and
+    // expert math are done on the host. This exercises route -> split ->
+    // clamped-SwiGLU expert forward -> weighted sum -> shared add through
+    // `V41GpuInference::moe_layer`, the exact entry the per-token forward
+    // calls, so the MoE slice is wired and proven ahead of the remaining
+    // forward slices.
+    #[test]
+    fn moe_layer_matches_cpu_moe_forward_on_real_engine() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::deepseek_v41::v41_test_fixture::{CTX, H, tiny_v41_model};
+
+        let model = tiny_v41_model(1);
+        let engine = match V41GpuInference::allocate(&model, CTX) {
+            Ok(e) => e,
+            Err(e) => {
+                // No usable CUDA device in this environment: the MoE math is
+                // still covered by the host-side tests in `v41_moe`; skip the
+                // on-engine parity rather than fail on a missing GPU.
+                eprintln!("skipping moe_layer engine parity (no CUDA device): {e}");
+                return;
+            }
+        };
+        let backend = CpuBackend::new();
+
+        // Layer 1 is the MoE-carrying compressed layer in the fixture; drive
+        // several hidden states so routing selection and the clamp both move.
+        for scale in [-2.0f32, -0.3, 0.7, 2.5] {
+            let x: Vec<f32> = (0..H).map(|i| scale * ((i % 5) as f32 - 2.0)).collect();
+            let cpu = model.layers[1].moe_forward(1, &x, 2, &backend).unwrap();
+            let fused = engine
+                .moe_layer(&model.layers[1], 1, &x, 2, &backend)
+                .unwrap();
+            assert_eq!(fused.len(), cpu.len(), "shape parity at scale {scale}");
+            for (f, c) in fused.iter().zip(cpu.iter()) {
+                assert_eq!(f, c, "moe_layer must equal CPU moe_forward bit-for-bit");
+            }
+            assert!(
+                fused.iter().all(|v| v.is_finite()),
+                "fused MoE output must be finite"
+            );
+        }
+
+        // Out-of-range layer index is a hard error, not a silent route.
+        assert!(
+            engine
+                .moe_layer(&model.layers[1], 99, &[0.1f32; H], 2, &backend)
+                .is_err(),
+            "layer_idx past the allocated count must be rejected"
+        );
     }
 }

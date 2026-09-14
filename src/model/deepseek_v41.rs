@@ -5680,82 +5680,49 @@ fn build_v41_layer(
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::backend::cpu::CpuBackend;
+pub(crate) mod v41_test_fixture {
+    //! Crate-visible tiny V4.1 GGUF fixture (CAI-65). Relocated out of the
+    //! private `tests` module so the fused-path tests in
+    //! `backend::cuda::v41_moe` / `v41_gpu` can build the same real model
+    //! the CPU tests use, without duplicating the writer. Test-only.
     use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
+    use crate::model::Architecture;
     use crate::model::loader::ModelLoader;
-    use crate::model::{Architecture, Model};
 
-    use super::*;
+    use super::{DeepSeekV41Model, build_deepseek_v41_model};
 
-    const H: usize = 8;
-    const E: usize = 8;
-    const NH: usize = 2;
-    const HD: usize = 4;
-    const QL: usize = 4;
-    const NE: usize = 4;
-    const V: usize = 32;
-    const MULT: usize = 2;
-    const GROUPS: usize = 1;
-    const OLORA: usize = 2;
-    const IH: usize = 2;
-    const ID: usize = 2;
-    const WINDOW: usize = 4;
-    const CTX: usize = 64;
+    pub(crate) const H: usize = 8;
+    pub(crate) const E: usize = 8;
+    pub(crate) const NH: usize = 2;
+    pub(crate) const HD: usize = 4;
+    pub(crate) const QL: usize = 4;
+    pub(crate) const NE: usize = 4;
+    pub(crate) const V: usize = 32;
+    pub(crate) const MULT: usize = 2;
+    pub(crate) const GROUPS: usize = 1;
+    pub(crate) const OLORA: usize = 2;
+    pub(crate) const IH: usize = 2;
+    pub(crate) const ID: usize = 2;
+    pub(crate) const WINDOW: usize = 4;
+    pub(crate) const CTX: usize = 64;
 
-    /// CAI-65 Slice 2 harness: the tiny V4.1 fixture must build a real
-    /// `DeepSeekV41Model`, and the fused engine's `from_v41_model` entry must
-    /// be reachable on it. While the fused forward is incomplete this asserts
-    /// the honest Slice-1 refusal (the engine declines rather than serving a
-    /// partial forward); as CSA2/MoE/engram/DSpark land, this test flips to a
-    /// CPU-vs-fused argmax-parity assertion on the same fixture. Runs on any
-    /// CUDA host (the tiny fixture fits trivially — unlike the 376 GB model,
-    /// which cannot be resident on a single GB10/H200 node).
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn fused_v41_engine_instantiates_from_tiny_fixture() {
-        let (_dir, loader) = load_fixture_with_candidate(false, 1);
-        let model = build_deepseek_v41_model(&loader).unwrap();
-        assert_eq!(model.layers.len(), 2, "tiny fixture is 2 layers");
-        // The fused engine must at least reach its constructor on this model
-        // (validates the tiny-fixture parity vehicle end-to-end). Until the
-        // fused forward is complete it returns the documented refusal; once
-        // complete this asserts Ok + drives a decode compared to CPU.
-        let res = crate::backend::cuda::v4_gpu::V4GpuInference::from_v41_model(&model, CTX, None);
-        match res {
-            Err(e) => {
-                let msg = e.to_string();
-                assert!(
-                    msg.contains("not yet complete") || msg.contains("v41_attn"),
-                    "unexpected fused-init error (expected the documented \
-                     Slice-1 refusal, got): {msg}"
-                );
-            }
-            Ok(_fused) => {
-                // Slice 2+ target: fused engine built. A follow-up assertion
-                // will drive a greedy decode here and compare argmax to the
-                // CPU forward on the same tiny fixture.
-            }
-        }
-    }
-
-    fn varied(n: usize) -> Vec<f32> {
+    pub(crate) fn varied(n: usize) -> Vec<f32> {
         (0..n)
             .map(|i| ((i.wrapping_mul(2654435761) % 2000) as f32) / 1000.0 - 1.0)
             .collect()
     }
 
-    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    pub(crate) fn f32_bytes(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
 
-    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+    pub(crate) fn bf16_bytes(v: &[f32]) -> Vec<u8> {
         v.iter()
             .flat_map(|x| half::bf16::from_f32(*x).to_bits().to_le_bytes())
             .collect()
     }
 
-    fn u32s(vals: &[u32]) -> MetadataValue {
+    pub(crate) fn u32s(vals: &[u32]) -> MetadataValue {
         MetadataValue::Array(MetadataArray {
             values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
         })
@@ -5766,7 +5733,7 @@ mod tests {
     /// `candidate` is the candidate-source layer id: forward tests pass the
     /// index-source layer (`1`) so `uses_candidates` never reads an
     /// unpublished mask (layer 0 owns no indexer and can publish nothing).
-    fn write_v41_fixture(path: &std::path::Path, with_mtp: bool, candidate: u32) {
+    pub(crate) fn write_v41_fixture(path: &std::path::Path, with_mtp: bool, candidate: u32) {
         write_v41_fixture_with_dtype(path, with_mtp, candidate, false, false);
     }
 
@@ -5775,7 +5742,7 @@ mod tests {
     /// base/scale vectors stay F32 unless `quant_base` is set: `prepare`
     /// reads them via raw `.as_f32()`, and the real file carries them as
     /// F32 (its load succeeds; only the forward failed).
-    fn write_v41_fixture_with_dtype(
+    pub(crate) fn write_v41_fixture_with_dtype(
         path: &std::path::Path,
         with_mtp: bool,
         candidate: u32,
@@ -5999,11 +5966,11 @@ mod tests {
         b.write_to_file(path).unwrap();
     }
 
-    fn load_fixture(with_mtp: bool) -> (tempfile::TempDir, ModelLoader) {
+    pub(crate) fn load_fixture(with_mtp: bool) -> (tempfile::TempDir, ModelLoader) {
         load_fixture_with_candidate(with_mtp, 0)
     }
 
-    fn load_fixture_with_candidate(
+    pub(crate) fn load_fixture_with_candidate(
         with_mtp: bool,
         candidate: u32,
     ) -> (tempfile::TempDir, ModelLoader) {
@@ -6015,13 +5982,67 @@ mod tests {
         (dir, loader)
     }
 
-    fn load_bf16_fixture() -> (tempfile::TempDir, ModelLoader) {
+    #[allow(dead_code)]
+    pub(crate) fn load_bf16_fixture() -> (tempfile::TempDir, ModelLoader) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("v41tiny_bf16.gguf");
         write_v41_fixture_with_dtype(&path, false, 1, true, false);
         let loader = ModelLoader::load(&path).unwrap();
         assert_eq!(loader.architecture(), Architecture::DeepSeekV41);
         (dir, loader)
+    }
+
+    /// Build the tiny 2-layer V4.1 model directly (candidate-source layer
+    /// id `candidate`). The reachable vehicle the fused-path tests drive.
+    pub(crate) fn tiny_v41_model(candidate: u32) -> DeepSeekV41Model {
+        let (_dir, loader) = load_fixture_with_candidate(false, candidate);
+        build_deepseek_v41_model(&loader).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::backend::cpu::CpuBackend;
+    use crate::model::loader::ModelLoader;
+    use crate::model::{Architecture, Model};
+
+    use super::v41_test_fixture::*;
+    use super::*;
+
+    /// CAI-65 Slice 2 harness: the tiny V4.1 fixture must build a real
+    /// `DeepSeekV41Model`, and the fused engine's `from_v41_model` entry must
+    /// be reachable on it. While the fused forward is incomplete this asserts
+    /// the honest Slice-1 refusal (the engine declines rather than serving a
+    /// partial forward); as CSA2/MoE/engram/DSpark land, this test flips to a
+    /// CPU-vs-fused argmax-parity assertion on the same fixture. Runs on any
+    /// CUDA host (the tiny fixture fits trivially — unlike the 376 GB model,
+    /// which cannot be resident on a single GB10/H200 node).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_v41_engine_instantiates_from_tiny_fixture() {
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        assert_eq!(model.layers.len(), 2, "tiny fixture is 2 layers");
+        // The fused engine must at least reach its constructor on this model
+        // (validates the tiny-fixture parity vehicle end-to-end). Until the
+        // fused forward is complete it returns the documented refusal; once
+        // complete this asserts Ok + drives a decode compared to CPU.
+        let res = crate::backend::cuda::v4_gpu::V4GpuInference::from_v41_model(&model, CTX, None);
+        match res {
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("not yet complete") || msg.contains("v41_attn"),
+                    "unexpected fused-init error (expected the documented \
+                     Slice-1 refusal, got): {msg}"
+                );
+            }
+            Ok(_fused) => {
+                // Slice 2+ target: fused engine built. A follow-up assertion
+                // will drive a greedy decode here and compare argmax to the
+                // CPU forward on the same tiny fixture.
+            }
+        }
     }
 
     #[test]

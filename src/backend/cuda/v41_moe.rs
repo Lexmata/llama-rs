@@ -60,7 +60,6 @@ use crate::tensor::Tensor;
 /// `router` length that is not a multiple of `hidden`, a `bias` length
 /// that disagrees with the derived expert count, or a `top_k` outside
 /// `[1, n_experts]`.
-#[allow(dead_code)]
 pub(crate) fn route_experts_host(
     x: &[f32],
     router: &[f32],
@@ -78,7 +77,6 @@ pub(crate) fn route_experts_host(
 /// which evolves concurrently). Fused routed tensors are `Option` because
 /// streamed / expert-parallel layers hold none — those never reach the
 /// fused path, so their absence is a hard error, not a fallback.
-#[allow(dead_code)]
 pub(crate) struct V41MoeParts<'a> {
     /// Dequantized router (`ffn_gate_inp`), GGUF `[hidden, n_experts]`.
     pub router: &'a Tensor,
@@ -116,7 +114,6 @@ pub(crate) struct V41MoeParts<'a> {
 /// # Errors
 ///
 /// See [`fused_v41_moe_from_parts`].
-#[allow(dead_code)]
 pub(crate) fn fused_v41_moe_forward(
     layer: &DeepSeekV41Layer,
     layer_idx: usize,
@@ -154,7 +151,6 @@ pub(crate) fn fused_v41_moe_forward(
 /// [`route_experts_host`]), if the fused routed tensors are absent
 /// (streamed / expert-parallel layers must use the CPU path), if a
 /// selected expert index is out of bounds, or if any projection fails.
-#[allow(dead_code)]
 pub(crate) fn fused_v41_moe_from_parts(
     parts: &V41MoeParts<'_>,
     layer_idx: usize,
