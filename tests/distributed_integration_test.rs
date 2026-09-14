@@ -501,7 +501,9 @@ async fn test_shard_forward_turboquant_kv_reduces_memory() {
     let tq_out = tensor_from_proto(&tq_resp.hidden_state.unwrap()).unwrap();
     assert_eq!(
         tq_out.shape(),
-        tensor_from_proto(&f32_resp.hidden_state.unwrap()).unwrap().shape()
+        tensor_from_proto(&f32_resp.hidden_state.unwrap())
+            .unwrap()
+            .shape()
     );
     // Output must be finite (quantized attention did not blow up).
     assert!(
@@ -534,8 +536,7 @@ async fn test_shard_forward_turboquant_kv_reduces_memory() {
 async fn test_shard_configure_rejects_bad_kv_cache_bits() {
     let port = find_free_port();
     let _h = start_shard("kv-bad-bits", port).await;
-    let mut client =
-        wait_for_shard(&format!("127.0.0.1:{}", port), Duration::from_secs(5)).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{}", port), Duration::from_secs(5)).await;
 
     let err = client
         .configure(ConfigureRequest {

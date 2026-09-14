@@ -372,7 +372,9 @@ impl KVCacheType {
                     Self::TurboQuantProd { bits }
                 })
             }
-            other => Err(format!("unknown kv_cache_type tag {other} (expected 0, 1, or 2)")),
+            other => Err(format!(
+                "unknown kv_cache_type tag {other} (expected 0, 1, or 2)"
+            )),
         }
     }
 

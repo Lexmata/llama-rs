@@ -18,7 +18,9 @@ use crate::model::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, Linear, NormLayer, RMSNorm, TransformerLayer,
 };
 use crate::model::streaming::StreamingConfig;
-use crate::model::{KVCache, KVCacheType, ModelConfig, ModelLoader, RopeConfig, RopeScalingType, RopeType};
+use crate::model::{
+    KVCache, KVCacheType, ModelConfig, ModelLoader, RopeConfig, RopeScalingType, RopeType,
+};
 use crate::tensor::Tensor;
 
 use super::proto::shard_service_server::{ShardService, ShardServiceServer};

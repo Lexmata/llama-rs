@@ -291,8 +291,10 @@ pub fn hidden_from_proto(proto: &TensorData) -> Result<Tensor, DistributedError>
                 )));
             }
             bytes
-                .chunks_exact(2)
-                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::f16::from_le_bytes(*c).to_f32())
                 .collect()
         }
         DType::BF16 => {
@@ -305,8 +307,10 @@ pub fn hidden_from_proto(proto: &TensorData) -> Result<Tensor, DistributedError>
                 )));
             }
             bytes
-                .chunks_exact(2)
-                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::bf16::from_le_bytes(*c).to_f32())
                 .collect()
         }
         other => {
@@ -557,8 +561,12 @@ mod tests {
         let back = hidden_from_proto(&bf16_wire).unwrap();
         assert_eq!(back.shape(), &[256]);
         let back = back.as_f32().unwrap();
-        let mae: f32 =
-            data.iter().zip(back).map(|(a, b)| (a - b).abs()).sum::<f32>() / data.len() as f32;
+        let mae: f32 = data
+            .iter()
+            .zip(back)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / data.len() as f32;
         // Values span roughly [-2.2, 2.2]; BF16 relative step is ~1/256, so
         // MAE stays well under 0.02 in absolute terms.
         assert!(mae < 0.02, "BF16 wire MAE {mae} exceeded tolerance");
@@ -582,8 +590,12 @@ mod tests {
 
         let back = hidden_from_proto(&f16_wire).unwrap();
         let back = back.as_f32().unwrap();
-        let mae: f32 =
-            data.iter().zip(back).map(|(a, b)| (a - b).abs()).sum::<f32>() / data.len() as f32;
+        let mae: f32 = data
+            .iter()
+            .zip(back)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / data.len() as f32;
         // F16 has 10 mantissa bits -> tighter than BF16.
         assert!(mae < 0.002, "F16 wire MAE {mae} exceeded tolerance");
     }
