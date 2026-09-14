@@ -2783,6 +2783,41 @@ struct V41LayerWork {
     /// Always-on shared expert.
     shared_exp: MoeExpert,
 }
+/// Device override for a DENSE layer's attention sub-step.
+///
+/// When a [`DeepSeekV41Model`] forward is driven with such a hook (via
+/// [`DeepSeekV41Model::forward_with_cache_hooked`]), every dense layer's
+/// [`DeepSeekV41Model::attn_step`] delegates its entire body to
+/// [`Self::dense_attn`] instead of running the host attend + grouped-O. The
+/// implementor (the CUDA fused engine) runs the attend and the grouped-O
+/// projection on the GPU, writing the same post-RoPE KV into `window` the
+/// host path would, so the caller's cache lifecycle is byte-compatible.
+///
+/// The hook fires ONLY for dense layers (`compress_ratio == 0`, no
+/// compressor/indexer); compressed layers keep the host `attn_step`, which
+/// owns the compressor pool, indexer selection, and cross-layer source
+/// swaps this narrow seam deliberately does not touch. The stock forward
+/// passes no hook, so the CPU path is unchanged.
+pub trait V41DenseAttnHook {
+    /// Run one dense layer's attention over the post-norm vector `a` at
+    /// `position`, returning the hidden-sized attention output and filing
+    /// this token's post-RoPE KV into `window` (exactly as the host dense
+    /// path does).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] if the device attention step fails (bad
+    /// shape, kernel launch, non-finite output) or `layer` is not dense.
+    fn dense_attn(
+        &self,
+        model: &DeepSeekV41Model,
+        layer: &DeepSeekV41Layer,
+        a: &[f32],
+        position: usize,
+        window: &mut Csa2WindowCache,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<f32>>;
+}
 
 impl DeepSeekV41Model {
     /// Look up one token embedding. `token_embd` is GGUF
@@ -2986,6 +3021,38 @@ impl DeepSeekV41Model {
         )
     }
 
+    /// [`Self::forward_with_cache`] with a device override for dense-layer
+    /// attention.
+    ///
+    /// Identical to the stock forward, except every DENSE layer routes its
+    /// attention sub-step through `dense_hook` (the CUDA fused engine's
+    /// device attend + grouped-O) instead of the host path. Compressed
+    /// layers, the MoE block, norms, and the output head are unchanged, so
+    /// the logits match the stock forward within GPU rounding — the fused
+    /// engine's parity tests pin this. Used by the fused engine to exercise
+    /// the verified device dense-attention step on the real forward path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] on the same conditions as
+    /// [`Self::forward_with_cache`], plus any error the hook surfaces.
+    pub fn forward_with_cache_hooked(
+        &self,
+        tokens: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+        dense_hook: &dyn V41DenseAttnHook,
+    ) -> ModelResult<Tensor> {
+        let hidden_normed =
+            self.final_hidden_inner(tokens, cache, backend, None, Some(dense_hook))?;
+        crate::model::deepseek::logits_from_hidden(
+            &self.output_weight,
+            self.config.vocab_size,
+            &hidden_normed,
+            backend,
+        )
+    }
+
     /// Feed tokens through the full stack, returning the last token's
     /// post-`output_norm` hidden state. Extends `cache.seq_len` one slot
     /// per successful token (a mid-batch error leaves the cache
@@ -3002,7 +3069,7 @@ impl DeepSeekV41Model {
         cache: &mut DeepSeekV41Cache,
         backend: &dyn Backend,
     ) -> ModelResult<Tensor> {
-        self.final_hidden_inner(tokens, cache, backend, None)
+        self.final_hidden_inner(tokens, cache, backend, None, None)
     }
 
     /// [`Self::final_hidden_with_cache`] plus optional DSpark window sync:
@@ -3013,12 +3080,17 @@ impl DeepSeekV41Model {
     /// plain forwards — verification runs on a clone, so it must not sync
     /// either). The last-token `dspark_main_hidden` stash happens whenever
     /// a draft is attached, with or without sync.
+    ///
+    /// `dense_hook`, when set, overrides every dense layer's attention
+    /// sub-step with a device implementation (see
+    /// [`Self::forward_with_cache_hooked`]); `None` keeps the host path.
     fn final_hidden_inner(
         &self,
         tokens: &[u32],
         cache: &mut DeepSeekV41Cache,
         backend: &dyn Backend,
         mut dsync: Option<&mut DsparkWindowSync>,
+        dense_hook: Option<&dyn V41DenseAttnHook>,
     ) -> ModelResult<Tensor> {
         if tokens.is_empty() {
             return Err(ModelError::ConfigError("empty token slice".into()));
@@ -3143,6 +3215,7 @@ impl DeepSeekV41Model {
                 rope_dim,
                 engram_hashes.as_ref(),
                 dspark_arg,
+                dense_hook,
             )?;
             // Stash + sync the target means: the concatenated means are
             // the reference `main_hidden` for this token. The stash feeds
@@ -3241,6 +3314,7 @@ impl DeepSeekV41Model {
         rope_dim: usize,
         engram_hashes: Option<&Vec<Vec<Vec<i64>>>>,
         dspark: Option<(&[u32], &mut Vec<Vec<f32>>)>,
+        dense_hook: Option<&dyn V41DenseAttnHook>,
     ) -> ModelResult<Vec<f32>> {
         let hidden = self.config.hidden_size;
         let mult = self.hc_mult;
@@ -3331,6 +3405,7 @@ impl DeepSeekV41Model {
                 backend,
                 rope_dim,
                 &lp.sinks,
+                dense_hook,
             )?;
             streams = v41_hc_post(
                 &streams,
@@ -3404,12 +3479,28 @@ impl DeepSeekV41Model {
         backend: &dyn Backend,
         rope_dim: usize,
         sinks: &Tensor,
+        dense_hook: Option<&dyn V41DenseAttnHook>,
     ) -> ModelResult<Vec<f32>> {
         let p = format!("blk.{li}");
         let hidden = self.config.hidden_size;
         let n_heads = self.config.num_heads;
         let head_dim = self.head_dim;
         let ratio = layer.compress_ratio as usize;
+
+        // Device dense-attention seam: a set hook takes over the WHOLE
+        // attention sub-step for dense layers (`ratio == 0`, no
+        // compressor/indexer), running the attend + grouped-O projection on
+        // the GPU and filing this token's post-RoPE KV into the same window
+        // ring the host path writes. Compressed layers never take this seam
+        // — they own the compressor pool / indexer selection / cross-layer
+        // source swaps below, which the dense device step does not touch.
+        if let Some(hook) = dense_hook
+            && ratio == 0
+            && !layer.is_kv_source
+            && !layer.is_index_source
+        {
+            return hook.dense_attn(self, layer, a, position, &mut caches[li].window, backend);
+        }
 
         // Query: wq_a -> norm -> wq_b, roped per head at `position` with
         // this layer's table (compress table iff ratio > 0).
@@ -4468,6 +4559,7 @@ impl DeepSeekV41Model {
                 backend,
                 rope_dim,
                 &lp.sinks,
+                None,
             )?;
             streams = v41_hc_post(
                 &streams,
@@ -4713,7 +4805,7 @@ impl DeepSeekV41Model {
         backend: &dyn Backend,
         sync: &mut DsparkWindowSync,
     ) -> ModelResult<Tensor> {
-        let hidden_normed = self.final_hidden_inner(tokens, cache, backend, Some(sync))?;
+        let hidden_normed = self.final_hidden_inner(tokens, cache, backend, Some(sync), None)?;
         crate::model::deepseek::logits_from_hidden(
             &self.output_weight,
             self.config.vocab_size,
@@ -4738,7 +4830,8 @@ impl DeepSeekV41Model {
     ) -> ModelResult<Vec<Tensor>> {
         let mut rows = Vec::with_capacity(tokens.len());
         for &t in tokens {
-            let hidden = self.final_hidden_inner(std::slice::from_ref(&t), cache, backend, None)?;
+            let hidden =
+                self.final_hidden_inner(std::slice::from_ref(&t), cache, backend, None, None)?;
             rows.push(crate::model::deepseek::logits_from_hidden(
                 &self.output_weight,
                 self.config.vocab_size,

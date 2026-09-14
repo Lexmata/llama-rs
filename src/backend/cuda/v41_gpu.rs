@@ -435,7 +435,6 @@ impl V41GpuInference {
 /// via the hybrid path, and those buffers replace the host attention step
 /// slice by slice without changing this engine's `GpuInference` seam.
 pub(crate) struct V41FusedEngine {
-    #[allow(dead_code)]
     state: V41GpuInference,
     model: DeepSeekV41Model,
     cache: DeepSeekV41Cache,
@@ -481,11 +480,53 @@ impl V41FusedEngine {
     }
 }
 
+/// [`V41DenseAttnHook`] implementor backing the fused engine: routes a
+/// dense layer's attention through the verified [`dense_attn_step_device`]
+/// (device attend + grouped-O), borrowing the engine's CUDA stream and
+/// kernels for the call.
+struct V41DenseAttnDevice<'a> {
+    stream: &'a Arc<CudaStream>,
+    kernels: &'a CudaKernels,
+}
+
+impl crate::model::deepseek_v41::V41DenseAttnHook for V41DenseAttnDevice<'_> {
+    fn dense_attn(
+        &self,
+        model: &DeepSeekV41Model,
+        layer: &crate::model::deepseek_v41::DeepSeekV41Layer,
+        a: &[f32],
+        position: usize,
+        window: &mut crate::model::csa2::Csa2WindowCache,
+        backend: &dyn crate::backend::Backend,
+    ) -> crate::model::ModelResult<Vec<f32>> {
+        let out = dense_attn_step_device(
+            self.stream,
+            self.kernels,
+            backend,
+            model,
+            layer,
+            a,
+            position,
+            window,
+        )?;
+        Ok(out)
+    }
+}
+
 impl GpuInference for V41FusedEngine {
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
+        // Route dense-layer attention through the verified device step
+        // (`dense_attn_step_device`) while the model owns the rest of the
+        // pipeline. The hook borrows the engine's device state; the model,
+        // cache, and backend are disjoint fields, so the split borrow is
+        // sound.
+        let hook = V41DenseAttnDevice {
+            stream: &self.state.stream,
+            kernels: &self.state.kernels,
+        };
         let logits = self
             .model
-            .forward_with_cache(&[token_id], &mut self.cache, &self.backend)
+            .forward_with_cache_hooked(&[token_id], &mut self.cache, &self.backend, &hook)
             .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused forward: {e}")))?;
         logits
             .as_f32()
@@ -497,9 +538,15 @@ impl GpuInference for V41FusedEngine {
         // Advance the cache one position. There is no public logits-free
         // entry, so run the full per-token forward and drop the logits: the
         // KV/window/compressed state it files is exactly what prefill needs,
-        // and a tiny fixture makes the extra head matmul immaterial.
+        // and a tiny fixture makes the extra head matmul immaterial. Prefill
+        // takes the same device dense-attention seam as `forward` so the
+        // window it files matches the decode path exactly.
+        let hook = V41DenseAttnDevice {
+            stream: &self.state.stream,
+            kernels: &self.state.kernels,
+        };
         self.model
-            .forward_with_cache(&[token_id], &mut self.cache, &self.backend)
+            .forward_with_cache_hooked(&[token_id], &mut self.cache, &self.backend, &hook)
             .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused prefill: {e}")))?;
         Ok(())
     }
@@ -526,11 +573,10 @@ fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<Cu
 
 /// Upload a host f32 slice to the device.
 ///
-/// `dead_code`-allowed like the surrounding device state: this and
-/// [`csa2_attend_device`] are the verified device-attention primitives the
-/// next residency slice (device dense-attention step) consumes; they are
-/// pinned by `device_csa2_attend_matches_host` ahead of that wiring.
-#[allow(dead_code)]
+/// A device-attention primitive consumed by [`csa2_attend_device`] and
+/// [`csa2_grouped_o_device`], now live on the fused engine's dense-layer
+/// forward seam (via [`dense_attn_step_device`]); pinned by
+/// `device_csa2_attend_matches_host`.
 fn htod(stream: &Arc<CudaStream>, v: &[f32], what: &str) -> BackendResult<CudaSlice<f32>> {
     stream
         .clone_htod(v)
@@ -538,7 +584,6 @@ fn htod(stream: &Arc<CudaStream>, v: &[f32], what: &str) -> BackendResult<CudaSl
 }
 
 /// Download a device f32 view to a host vec.
-#[allow(dead_code)]
 fn dtoh(stream: &Arc<CudaStream>, s: &CudaView<'_, f32>) -> BackendResult<Vec<f32>> {
     stream
         .clone_dtoh(s)
@@ -675,7 +720,6 @@ fn indexer_scores_device(
 /// Returns [`BackendError`] on dimension mismatch, a kernel launch
 /// failure, or a non-finite output (surfaced loudly like the host assert
 /// rather than flowing garbage into the O projection).
-#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn csa2_attend_device(
     stream: &Arc<CudaStream>,
@@ -886,7 +930,7 @@ pub(crate) fn v41_resolve_selection(
 /// that is not a multiple of `n_groups`, an `output_a`/`output_b` geometry
 /// mismatch, a kernel launch failure, or a non-finite output (surfaced
 /// loudly, mirroring the host assert, rather than flowing garbage onward).
-#[allow(dead_code)] // consumed by the next slice's device attention step; pinned by the parity test below
+#[allow(clippy::too_many_arguments)]
 fn csa2_grouped_o_device(
     stream: &Arc<CudaStream>,
     kernels: &CudaKernels,
@@ -1026,7 +1070,6 @@ fn csa2_grouped_o_device(
 /// Returns [`BackendError`] on a projection/rope failure, a window write
 /// (non-sequential `position`), a device attend/grouped-O failure, or a
 /// non-finite output (surfaced loudly rather than flowed onward).
-#[allow(dead_code)] // consumed by the next slice that assembles the full device forward
 #[allow(clippy::too_many_arguments)]
 fn dense_attn_step_device(
     stream: &Arc<CudaStream>,
