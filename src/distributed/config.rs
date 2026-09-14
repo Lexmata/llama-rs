@@ -296,7 +296,8 @@ impl ClusterConfig {
     /// unrecognized value (never a silent F32 — a quantized run the operator
     /// asked for must not become unquantized).
     pub fn kv_cache_type(&self) -> Result<crate::model::KVCacheType, DistributedError> {
-        crate::model::KVCacheType::parse_strict(&self.kv_cache_type).map_err(DistributedError::Config)
+        crate::model::KVCacheType::parse_strict(&self.kv_cache_type)
+            .map_err(DistributedError::Config)
     }
 
     /// Parse the configured wire precision for hidden-state activations.
@@ -305,9 +306,7 @@ impl ClusterConfig {
     /// An unrecognized value is a loud configuration error rather than a
     /// silent fall back to F32 — the whole point of the setting is to change
     /// numerics deliberately.
-    pub fn wire_dtype(
-        &self,
-    ) -> Result<super::tensor_transfer::WireDtype, DistributedError> {
+    pub fn wire_dtype(&self) -> Result<super::tensor_transfer::WireDtype, DistributedError> {
         use super::tensor_transfer::WireDtype;
         match self.wire_dtype.trim().to_ascii_lowercase().as_str() {
             "" | "f32" => Ok(WireDtype::F32),

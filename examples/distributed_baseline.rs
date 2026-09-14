@@ -82,7 +82,10 @@ fn make_layer_data(layer_idx: u32) -> LayerData {
                 "attn_output.weight",
                 make_weight(vec![q_dim, HIDDEN_SIZE], seed + 0.4),
             ),
-            named("ffn_norm.weight", make_weight(vec![HIDDEN_SIZE], seed + 0.5)),
+            named(
+                "ffn_norm.weight",
+                make_weight(vec![HIDDEN_SIZE], seed + 0.5),
+            ),
             named(
                 "ffn_gate.weight",
                 make_weight(vec![HIDDEN_SIZE, INTERMEDIATE_SIZE], seed + 0.6),
@@ -207,7 +210,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "tq2-qjl" => (2, 2, "tq2-qjl".into()),
             "tq3-qjl" => (2, 3, "tq3-qjl".into()),
             other => {
-                return Err(format!("unknown kv_cache_type {other:?} (f32|tq2|tq3|tq2-qjl|tq3-qjl)").into());
+                return Err(format!(
+                    "unknown kv_cache_type {other:?} (f32|tq2|tq3|tq2-qjl|tq3-qjl)"
+                )
+                .into());
             }
         };
 
@@ -257,9 +263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .await?;
 
         let layers: Vec<LayerData> = (start..end).map(|l| make_layer_data(l as u32)).collect();
-        client
-            .load_layers(futures::stream::iter(layers))
-            .await?;
+        client.load_layers(futures::stream::iter(layers)).await?;
 
         // Keep a health client to read the shard's actual KV memory after
         // the run (the analytic figure below is the F32 upper bound).
