@@ -161,41 +161,48 @@ impl CudaBackend {
         format!("CUDA Device {}", self.config.device_index)
     }
 
-    /// Free and total device memory in bytes, from a single driver query.
+    /// Free and total device memory in bytes, from a single driver query, or
+    /// `None` if the driver could not report it (any `mem_get_info` error).
     ///
-    /// Returns `(0, 0)` if the driver cannot report it — any `mem_get_info`
-    /// error, not just an outright refusal — and logs why. The distributed
-    /// shard's capability probe reports these values verbatim to the
-    /// coordinator, where a silently-zeroed device is indistinguishable from a
-    /// genuinely empty one and skews layer partitioning.
+    /// `None` rather than `(0, 0)` on purpose: a failed probe and a genuinely
+    /// empty device are different facts, and callers that conflate them
+    /// mis-report hardware. [`Self::total_memory`] and [`Self::free_memory`]
+    /// keep flattening to 0 for convenience, so reach for those only where the
+    /// distinction genuinely does not matter.
     ///
     /// Prefer this over calling [`Self::free_memory`] and
     /// [`Self::total_memory`] in sequence: those issue independent queries, so
     /// the pair can be torn and yield a `free` larger than `total`.
-    pub fn mem_info(&self) -> (usize, usize) {
+    pub fn mem_info(&self) -> Option<(usize, usize)> {
         match self.ctx.mem_get_info() {
-            Ok((free, total)) => (free, total),
+            Ok((free, total)) => Some((free, total)),
             Err(e) => {
                 tracing::warn!(
                     device_index = self.config.device_index,
                     error = %e,
-                    "cuMemGetInfo failed; reporting 0 VRAM for this device"
+                    "cuMemGetInfo failed; VRAM for this device is unknown"
                 );
-                (0, 0)
+                None
             }
         }
     }
 
     /// Total device memory in bytes, or 0 if the driver cannot report it (any
     /// `mem_get_info` error, logged by [`Self::mem_info`]).
+    ///
+    /// Cannot distinguish an unreadable device from an empty one; use
+    /// [`Self::mem_info`] when that matters.
     pub fn total_memory(&self) -> usize {
-        self.mem_info().1
+        self.mem_info().map_or(0, |(_free, total)| total)
     }
 
     /// Currently free device memory in bytes, or 0 if the driver cannot report
     /// it (any `mem_get_info` error, logged by [`Self::mem_info`]).
+    ///
+    /// Cannot distinguish an unreadable device from an empty one; use
+    /// [`Self::mem_info`] when that matters.
     pub fn free_memory(&self) -> usize {
-        self.mem_info().0
+        self.mem_info().map_or(0, |(free, _total)| free)
     }
 
     #[cfg(not(feature = "cuda"))]
