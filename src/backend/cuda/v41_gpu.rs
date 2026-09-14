@@ -36,13 +36,14 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, CudaView, LaunchConfig};
 
 use crate::backend::{BackendError, BackendResult, GpuInference};
 use crate::model::Model;
 use crate::model::deepseek_v41::{DeepSeekV41Cache, DeepSeekV41Model};
 
 use super::kernels::CudaKernels;
+use super::launch_config_1d;
 
 /// One layer's CSA2 static mode, derived from the V4.1 schedule.
 ///
@@ -523,6 +524,132 @@ fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<Cu
         .map_err(|e| BackendError::AllocationFailed(format!("{what}: {e}")))
 }
 
+/// Upload a host f32 slice to the device.
+///
+/// `dead_code`-allowed like the surrounding device state: this and
+/// [`csa2_attend_device`] are the verified device-attention primitives the
+/// next residency slice (device dense-attention step) consumes; they are
+/// pinned by `device_csa2_attend_matches_host` ahead of that wiring.
+#[allow(dead_code)]
+fn htod(stream: &Arc<CudaStream>, v: &[f32], what: &str) -> BackendResult<CudaSlice<f32>> {
+    stream
+        .clone_htod(v)
+        .map_err(|e| BackendError::AllocationFailed(format!("{what} htod: {e}")))
+}
+
+/// Download a device f32 view to a host vec.
+#[allow(dead_code)]
+fn dtoh(stream: &Arc<CudaStream>, s: &CudaView<'_, f32>) -> BackendResult<Vec<f32>> {
+    stream
+        .clone_dtoh(s)
+        .map_err(|e| BackendError::OperationFailed(format!("dtoh: {e}")))
+}
+
+/// Device CSA2 windowed attention: the GPU twin of the host
+/// [`crate::model::csa2::csa2_attend`] (CAI-65 residency slice 2).
+///
+/// `q` is `[n_heads * head_dim]`, `keys` is `[n_keys * head_dim]`
+/// row-major (each key doubles as its own value — CSA2 has no separate V),
+/// `sinks` is `[n_heads]` (absorbed in the softmax denominator only, no
+/// value vector), `scale` is the score scale (`head_dim^-0.5`). Returns the
+/// `[n_heads * head_dim]` attended output.
+///
+/// Runs the same two kernels the V4 fused engine uses (`v4_scores` then
+/// `v4_attn_weighted`), which implement precisely the host reduction
+/// (per-head max-shifted softmax, sink in the denominator, key-weighted
+/// sum). Pinned bit-close to the host version by
+/// `device_csa2_attend_matches_host`.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] on dimension mismatch, a kernel launch
+/// failure, or a non-finite output (surfaced loudly like the host assert
+/// rather than flowing garbage into the O projection).
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn csa2_attend_device(
+    stream: &Arc<CudaStream>,
+    kernels: &CudaKernels,
+    q: &[f32],
+    keys: &[f32],
+    sinks: &[f32],
+    scale: f32,
+    n_heads: usize,
+    head_dim: usize,
+) -> BackendResult<Vec<f32>> {
+    let n_keys = keys.len().checked_div(head_dim).unwrap_or(0);
+    if n_heads == 0 || head_dim == 0 || n_keys == 0 {
+        return Err(BackendError::OperationFailed(format!(
+            "csa2_attend_device: degenerate shape n_heads={n_heads} head_dim={head_dim} n_keys={n_keys}"
+        )));
+    }
+    if q.len() != n_heads * head_dim {
+        return Err(BackendError::OperationFailed(format!(
+            "csa2_attend_device: q len {} != {n_heads}*{head_dim}",
+            q.len()
+        )));
+    }
+    if keys.len() != n_keys * head_dim {
+        return Err(BackendError::OperationFailed(format!(
+            "csa2_attend_device: keys len {} != {n_keys}*{head_dim}",
+            keys.len()
+        )));
+    }
+    if sinks.len() != n_heads {
+        return Err(BackendError::OperationFailed(format!(
+            "csa2_attend_device: sinks len {} != {n_heads}",
+            sinks.len()
+        )));
+    }
+
+    let d_q = htod(stream, q, "attn q")?;
+    let d_keys = htod(stream, keys, "attn keys")?;
+    let d_sinks = htod(stream, sinks, "attn sinks")?;
+    let mut d_scores = alloc_f32(stream, n_heads * n_keys, "attn scores")?;
+    let mut d_o = alloc_f32(stream, n_heads * head_dim, "attn o")?;
+
+    crate::launch_kernel!(
+        stream,
+        kernels.v4_scores,
+        launch_config_1d(n_heads * n_keys, 256),
+        &d_q.slice(..n_heads * head_dim),
+        &d_keys.slice(..n_keys * head_dim),
+        &mut d_scores.slice_mut(..n_heads * n_keys),
+        &scale,
+        &(n_heads as i32),
+        &(head_dim as i32),
+        &(n_keys as i32)
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("v41 attn scores: {e}")))?;
+
+    let attn_cfg = LaunchConfig {
+        grid_dim: (n_heads as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 256 * 4,
+    };
+    crate::launch_kernel!(
+        stream,
+        kernels.v4_attn_weighted,
+        attn_cfg,
+        &d_scores.slice(..n_heads * n_keys),
+        &d_keys.slice(..n_keys * head_dim),
+        &d_sinks.slice(..n_heads),
+        &mut d_o.slice_mut(..n_heads * head_dim),
+        &(n_heads as i32),
+        &(head_dim as i32),
+        &(n_keys as i32)
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("v41 attn weighted: {e}")))?;
+
+    let o = dtoh(stream, &d_o.slice(..n_heads * head_dim))?;
+    if o.iter().any(|v| !v.is_finite()) {
+        return Err(BackendError::OperationFailed(
+            "v41 device attend produced a non-finite output (check sinks/scale)".into(),
+        ));
+    }
+    Ok(o)
+}
+
 /// Which compressed slots a layer attends this token, and where they come
 /// from — the CPU `attn_step`'s three-way selection, resolved on the host.
 ///
@@ -875,5 +1002,64 @@ mod tests {
         eprintln!(
             "Slice 1 backend stats (F32 fixture): gpu_hits={gpu_hits} cpu_fallbacks={cpu_fallbacks}"
         );
+    }
+
+    // Residency slice 2: the device CSA2 windowed attention must match the
+    // host `csa2_attend` (which currently runs on the CPU inside the fused
+    // forward). Same two kernels the V4 engine uses; drive several head /
+    // key / scale shapes with sinks and assert close agreement (GPU fma /
+    // reduction order differs from the host in the last ULPs). Skips cleanly
+    // when no CUDA device is present.
+    #[test]
+    fn device_csa2_attend_matches_host() {
+        use crate::model::csa2::csa2_attend;
+
+        let ctx = match CudaContext::new(0) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping device attend parity (no CUDA device): {e}");
+                return;
+            }
+        };
+        let stream = ctx.new_stream().expect("stream");
+        let kernels = CudaKernels::new(std::sync::Arc::clone(&ctx)).expect("kernels");
+
+        let mk = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    (((i.wrapping_mul(2654435761).wrapping_add(seed)) % 1000) as f32) / 500.0 - 1.0
+                })
+                .collect()
+        };
+
+        for &(n_heads, head_dim, n_keys) in
+            &[(1usize, 4usize, 1usize), (2, 4, 3), (2, 8, 5), (4, 4, 7)]
+        {
+            let q = mk(n_heads * head_dim, 1);
+            let keys_flat = mk(n_keys * head_dim, 2);
+            let sinks = mk(n_heads, 3);
+            let scale = (head_dim as f32).powf(-0.5);
+
+            let keys_refs: Vec<&[f32]> = (0..n_keys)
+                .map(|k| &keys_flat[k * head_dim..(k + 1) * head_dim])
+                .collect();
+            let host = csa2_attend(&q, &keys_refs, &sinks, scale);
+            let dev = csa2_attend_device(
+                &stream, &kernels, &q, &keys_flat, &sinks, scale, n_heads, head_dim,
+            )
+            .unwrap();
+
+            assert_eq!(dev.len(), host.len(), "shape {n_heads}x{head_dim}x{n_keys}");
+            let max_diff = dev
+                .iter()
+                .zip(host.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "device attend must match host within 1e-4 at \
+                 {n_heads}x{head_dim}x{n_keys}, max diff {max_diff}"
+            );
+        }
     }
 }
