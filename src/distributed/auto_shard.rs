@@ -319,6 +319,55 @@ mod tests {
         assert_eq!(assignments[0].len() + assignments[1].len(), 30);
     }
 
+    /// A shard reporting 0 free VRAM among healthy peers is REFUSED, not
+    /// silently starved. `all_zero_vram` requires every shard to report zero,
+    /// so a single zero leaves VRAM weighting active and that shard's weight
+    /// becomes `max(1)` = 1 byte against peers holding gigabytes — which
+    /// rounds to 0 layers and trips the minimum-one-layer guard.
+    ///
+    /// This is the partitioner's half of the contract that
+    /// `CudaBackend::mem_info`'s warning completes: the error names WHICH
+    /// shard, the log says WHY it reported zero (a `mem_get_info` failure
+    /// versus a genuinely empty device). Locking the refusal in matters
+    /// because the tempting "fix" — dropping the minimum-layer guard — would
+    /// convert this loud failure into exactly the silent lopsided cluster it
+    /// currently prevents.
+    #[test]
+    fn a_single_zero_vram_shard_is_refused_not_silently_starved() {
+        let estimate = ModelMemoryEstimate {
+            bytes_per_layer: 100_000_000,
+            embedding_bytes: 256_000_000,
+            output_bytes: 256_000_000,
+            num_layers: 30,
+        };
+        let mk = |name: &str, free_gb: u64| ShardCapabilities {
+            shard_name: name.into(),
+            address: format!("{name}:50051"),
+            total_vram_bytes: 24 * 1024 * 1024 * 1024,
+            free_vram_bytes: free_gb * 1024 * 1024 * 1024,
+            gpu_name: "RTX 4090".into(),
+            backend_name: "cuda".into(),
+            num_gpu_devices: 1,
+            total_ram_bytes: 64 * 1024 * 1024 * 1024,
+            free_ram_bytes: 32 * 1024 * 1024 * 1024,
+        };
+        // gpu3's `mem_get_info` failed, so its capability response carries 0.
+        let capabilities = vec![mk("gpu1", 16), mk("gpu2", 16), mk("gpu3", 0)];
+
+        let err = compute_vram_assignments(&capabilities, &estimate)
+            .expect_err("a zero-VRAM shard among healthy peers must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("gpu3"),
+            "the error must name the offending shard so an operator knows where \
+             to look, got: {msg}"
+        );
+        assert!(
+            msg.contains("0 layers"),
+            "the error must say the shard would get no layers, got: {msg}"
+        );
+    }
+
     #[test]
     fn test_vram_even_fallback() {
         let estimate = ModelMemoryEstimate {
