@@ -292,6 +292,15 @@ message CapabilitiesResponse {
     uint64 total_ram_bytes = 6;
     // Free system RAM in bytes
     uint64 free_ram_bytes = 7;
+    // True when the backend could not read its VRAM at all (e.g. a CUDA
+    // `cuMemGetInfo` failure), meaning the *_vram_bytes fields above are
+    // UNKNOWN rather than genuinely zero.
+    //
+    // The polarity is deliberate: proto3 defaults this to false, and false is
+    // exactly what every shard predating this field meant -- it only ever sent
+    // real readings or a true zero. A newer coordinator therefore reads an
+    // older shard correctly instead of treating all of them as broken.
+    bool vram_probe_failed = 8;
 }
 
 // ---------------------------------------------------------------------------

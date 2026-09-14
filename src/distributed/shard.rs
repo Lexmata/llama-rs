@@ -1661,17 +1661,25 @@ impl ShardService for ShardServer {
         let mut gpu_name = String::new();
         #[allow(unused_mut)]
         let mut num_devices: u32 = 0;
+        #[allow(unused_mut)]
+        let mut vram_probe_failed = false;
 
         #[cfg(feature = "cuda")]
         if gpu_available && let Ok(cuda) = crate::backend::cuda::CudaBackend::new() {
+            gpu_name = cuda.device_name().to_string();
+            num_devices = 1;
             // One snapshot: independent `total_memory()`/`free_memory()` calls
             // are separate driver queries and can tear, reporting a free above
             // total, which underflows any `used = total - free` downstream.
-            let (free, total) = cuda.mem_info();
-            total_vram = total as u64;
-            free_vram = free as u64;
-            gpu_name = cuda.device_name().to_string();
-            num_devices = 1;
+            match cuda.mem_info() {
+                Some((free, total)) => {
+                    total_vram = total as u64;
+                    free_vram = free as u64;
+                }
+                // Byte counts stay 0, but say the reading FAILED: otherwise the
+                // coordinator cannot tell a broken driver from an empty device.
+                None => vram_probe_failed = true,
+            }
         }
 
         let sys_info = sys_memory_info();
@@ -1684,6 +1692,7 @@ impl ShardService for ShardServer {
             num_gpu_devices: num_devices,
             total_ram_bytes: sys_info.0,
             free_ram_bytes: sys_info.1,
+            vram_probe_failed,
         }))
     }
 

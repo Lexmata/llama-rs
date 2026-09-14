@@ -249,6 +249,13 @@ async fn test_shard_get_capabilities_reports_cpu_backend() {
         "gpu_name must stay empty without a GPU, got {:?}",
         resp.gpu_name
     );
+    // A CPU shard has no VRAM to read, which is NOT the same as failing to read
+    // it. Reporting a failure here would make the coordinator refuse a
+    // perfectly healthy CPU-only cluster.
+    assert!(
+        !resp.vram_probe_failed,
+        "a CPU backend must not claim its VRAM probe failed; it never probed"
+    );
 
     // `auto_shard` falls back to RAM weighting only when every shard reports
     // zero VRAM, so this field has to be real or that fallback splits on
