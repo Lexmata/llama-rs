@@ -76,28 +76,63 @@ pub const MIN_AUTO_CONTEXT_LEN: usize = 512;
 
 /// Bytes the KV cache consumes per cached position, across all layers.
 ///
-/// Mirrors what the caches actually allocate, because the two shapes differ by
-/// an order of magnitude and guessing wrong in either direction is harmful:
+/// Mirrors what the caches actually allocate, because the shapes differ by an
+/// order of magnitude and guessing wrong in either direction is harmful:
 ///
-/// - **MLA** ([`MlaKvCache::new`](crate::model::MlaKvCache)) eagerly allocates
-///   `[num_heads, max_seq, qk_head_dim]` plus `[num_heads, max_seq, v_head_dim]`
-///   per layer, in f32. For a 78-layer model this runs to megabytes per
+/// - **MLA** (`MlaKvCache::new` in [`crate::model::deepseek`]) eagerly
+///   allocates `[num_heads, max_seq, qk_head_dim]` plus `[num_heads, max_seq,
+///   v_head_dim]` per layer. For a 78-layer model this runs to megabytes per
 ///   position, which is why DeepSeek-V2/V3 and GLM-5.x exhaust memory at large
 ///   contexts.
-/// - **Dense (MHA/GQA)** caches `2 * num_kv_heads * head_dim` per layer in f32,
-///   which is far cheaper per position.
+/// - **Heterogeneous dense** (`KVCache::new_heterogeneous`) allocates only for
+///   layers owning their slot (`kv_source_layer[i] == i`); sharing layers index
+///   into another layer's tensors, so counting every layer over-counts.
+/// - **Uniform dense** (`KVCache::new`, via `build_kv_cache`) allocates
+///   `[num_kv_heads, max_seq, key_length]` for K and again for V. Note
+///   `key_length`, NOT `head_dim`: it is read independently from GGUF metadata
+///   (`{arch}.attention.key_length`) and the two differ on real models. Sizing
+///   on `head_dim` under-counts, which over-grants context and allocates a
+///   cache too large for memory — the exact failure this module prevents.
 ///
-/// Slight under-counting (the DSA indexer's per-layer
-/// `[max_seq_len, index_head_dim]` buffer is not included) is absorbed by
+/// f32 is exact here rather than merely conservative: `build_kv_cache`
+/// allocates `DType::F32` unconditionally and never consults `kv_cache_type`.
+/// The quantized cache types live on paths that do not route through
+/// `clamp_context_len_with`.
+///
+/// One known omission: the DSA indexer's per-layer `[max_seq_len,
+/// index_head_dim]` buffer is not counted, absorbed by
 /// [`KV_MEMORY_BUDGET_PERCENT`] taking only a minority share.
+///
+/// One known over-count: DeepSeek-V4 (`deepseek4`) reports `mla.is_active() ==
+/// false` and so takes the uniform-dense branch, but its hybrid compressed
+/// attention caches windowed slots that are cheaper than dense. V4 is therefore
+/// under-granted context rather than over-granted — the safe direction, but not
+/// exact. Making it exact means teaching this function the V4 cache shape.
 pub fn kv_bytes_per_position(cfg: &ModelConfig) -> u64 {
     const F32: u64 = 4;
-    let per_layer = if cfg.mla.is_active() {
-        cfg.num_heads as u64 * (cfg.mla.qk_head_dim() + cfg.mla.v_head_dim) as u64 * F32
-    } else {
-        2 * cfg.num_kv_heads as u64 * cfg.head_dim as u64 * F32
-    };
-    per_layer * cfg.num_layers as u64
+    /// K and V, each allocated at the same shape.
+    const KV: u64 = 2;
+
+    if cfg.mla.is_active() {
+        let per_layer =
+            cfg.num_heads as u64 * (cfg.mla.qk_head_dim() + cfg.mla.v_head_dim) as u64 * F32;
+        return per_layer * cfg.num_layers as u64;
+    }
+
+    if let Some(layer_configs) = &cfg.attention_layer_configs {
+        let owners = cfg
+            .kv_source_layer
+            .clone()
+            .unwrap_or_else(|| (0..cfg.num_layers).collect());
+        return layer_configs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| owners.get(*i).copied() == Some(*i))
+            .map(|(_, c)| KV * c.num_kv_heads as u64 * c.head_dim as u64 * F32)
+            .sum();
+    }
+
+    KV * cfg.num_kv_heads as u64 * cfg.key_length as u64 * F32 * cfg.num_layers as u64
 }
 
 /// Resolve the context length to actually allocate for.
@@ -145,11 +180,25 @@ pub fn effective_context_len(
 /// this is correct there too without special-casing.
 fn available_memory_for_kv(use_gpu: bool) -> u64 {
     #[cfg(feature = "cuda")]
-    if use_gpu
-        && let Ok(cuda) = crate::backend::cuda::CudaBackend::new()
-        && let Some((free, _total)) = cuda.mem_info()
-    {
-        return free as u64;
+    if use_gpu {
+        match crate::backend::cuda::CudaBackend::new() {
+            // `mem_info` already logs its own failure; say that the budget is
+            // now being measured against the wrong pool either way.
+            Ok(cuda) => match cuda.mem_info() {
+                Some((free, _total)) => return free as u64,
+                None => tracing::warn!(
+                    "could not read free VRAM; sizing the KV cache against host RAM \
+                     instead. On a discrete GPU that over-estimates the budget — \
+                     pass --ctx-len if the context does not fit VRAM"
+                ),
+            },
+            Err(e) => tracing::warn!(
+                error = %e,
+                "CUDA unavailable while sizing the KV cache; measuring host RAM \
+                 instead. On a discrete GPU that over-estimates the budget — pass \
+                 --ctx-len if the context does not fit VRAM"
+            ),
+        }
     }
     #[cfg(not(feature = "cuda"))]
     let _ = use_gpu;
@@ -158,14 +207,27 @@ fn available_memory_for_kv(use_gpu: bool) -> u64 {
 
 /// Apply the resolved context bound to a freshly-loaded model config.
 ///
-/// Called by every load path, because the bound has to reach the CPU KV cache
-/// and the DSA indexer buffers, not just the GPU sequence length. Mutating the
-/// loader's config before it is cloned is what makes one call cover all of
-/// them.
+/// Applied on the single-node GGUF, SafeTensors and V4.1 expert-parallel load
+/// paths, before the loader config is cloned, so the bound reaches the CPU KV
+/// cache and the DSA indexer buffers and not only `select_gpu_model`'s sequence
+/// length.
+///
+/// `load_distributed` and `load_onnx` do NOT route through here.
+/// `load_distributed` honours an explicit `max_context_len` but applies no
+/// memory-derived bound, because the shards' memory is not this node's to
+/// measure.
 fn clamp_context_len(cfg: &mut ModelConfig, requested: Option<usize>, use_gpu: bool) {
+    clamp_context_len_with(cfg, requested, available_memory_for_kv(use_gpu));
+}
+
+/// [`clamp_context_len`] with the memory figure supplied.
+///
+/// Split out so the write-back is testable: the bound is only useful if it
+/// actually lands in `cfg.max_seq_len`, and probing real host memory or a CUDA
+/// device inside a unit test is neither deterministic nor available on CI.
+fn clamp_context_len_with(cfg: &mut ModelConfig, requested: Option<usize>, available: u64) {
     let model_max = cfg.max_seq_len;
     let per_position = kv_bytes_per_position(cfg);
-    let available = available_memory_for_kv(use_gpu);
     let effective = effective_context_len(requested, model_max, per_position, available);
     if effective < model_max {
         tracing::info!(
@@ -226,15 +288,21 @@ pub struct EngineConfig {
     /// allocations from that figure exhausts memory before a single token is
     /// generated.
     ///
-    /// - `None` (default): bounded to [`DEFAULT_MAX_CONTEXT_LEN`], or the
-    ///   model's own maximum when that is smaller.
+    /// - `None` (default): sized from available memory — see
+    ///   [`effective_context_len`] — never exceeding the model's own maximum. A
+    ///   model whose cache is cheap per position gets its full advertised
+    ///   context; an expensive MLA cache is bounded to a
+    ///   [`KV_MEMORY_BUDGET_PERCENT`] share of memory, with
+    ///   [`MIN_AUTO_CONTEXT_LEN`] as the floor.
     /// - `Some(n)` with `n > 0`: use `n`, clamped to the model's maximum. This
-    ///   may be larger than [`DEFAULT_MAX_CONTEXT_LEN`]; the default is a
-    ///   default, not a ceiling.
+    ///   may exceed what the memory-derived size would have picked; the
+    ///   automatic size is a default, not a ceiling.
     /// - `Some(0)`: explicit opt-out — use the model's native `max_seq_len`
-    ///   however large, which is the pre-default behaviour.
+    ///   however large.
     ///
-    /// See [`effective_context_len`].
+    /// Applies to the single-node load paths. `load_distributed` honours an
+    /// explicit value but applies no memory-derived bound, since the shards'
+    /// memory is not this node's to measure.
     pub max_context_len: Option<usize>,
 
     /// Optional Hailo accelerator configuration.
@@ -285,7 +353,7 @@ pub struct EngineConfig {
     /// value from the model's own metadata (`DsaConfig::index_topk`); `Some`
     /// overrides it (the `--dsa-topk` CLI flag). Ignored when `dsa_enabled`
     /// is `false`. `Some(0)` is rejected by [`Engine::load`] — see
-    /// [`validate_dsa_top_k`].
+    /// `validate_dsa_top_k`.
     pub dsa_top_k: Option<usize>,
 }
 
@@ -1173,7 +1241,11 @@ impl Engine {
         tracing::info!(
             "Loading V41 model weights (coordinator holds all non-expert weights + local experts {local_start}..{local_end}; fused tensors never resident)..."
         );
-        let loader = ModelLoader::load(&config.model_path)?;
+        let mut loader = ModelLoader::load(&config.model_path)?;
+        // This path builds a RESIDENT local CPU model whose MLA cache is sized
+        // from `max_seq_len`, so it needs the same bound as the single-node
+        // paths. `--gpu` is rejected above, hence `use_gpu: false`.
+        clamp_context_len(loader.config_mut(), config.max_context_len, false);
         let model_config = loader.config().clone();
         for remote in &remotes {
             if remote.num_layers() as usize != model_config.num_layers {
@@ -1326,13 +1398,7 @@ impl Engine {
             }
             config.streaming = Some(effective);
         }
-        // Bound the context length before the config is cloned, so the bound
-        // reaches the CPU KV cache and the DSA indexer buffers and not only
-        // `select_gpu_model`'s sequence length. The GGUF path had NO clamp at
-        // all: a model advertising 1,048,576 tokens sized its allocations from
-        // that figure and died with a raw OOM before generating a token, which
-        // is the bug this fixes. `--ctx-len` previously reached only the GPU
-        // sequence length, never the KV cache itself.
+        // Bound the context before the config is cloned; see clamp_context_len.
         clamp_context_len(loader.config_mut(), config.max_context_len, config.use_gpu);
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
@@ -1514,11 +1580,7 @@ impl Engine {
             config.streaming = Some(effective);
         }
 
-        // Bound the context length. An unset `max_context_len` means
-        // DEFAULT_MAX_CONTEXT_LEN, NOT the model's advertised maximum: models
-        // advertise what the architecture supports (GLM-5.x claims 1,048,576),
-        // not what a host can allocate, and sizing the KV cache from that
-        // figure exhausted memory before generating anything.
+        // Bound the context before the config is cloned; see clamp_context_len.
         clamp_context_len(loader.config_mut(), config.max_context_len, config.use_gpu);
 
         let expert_store = loader.expert_store();
@@ -3349,6 +3411,106 @@ mod tests {
         );
     }
 
+    /// The dense estimate must use the dimension the cache ACTUALLY allocates.
+    /// `build_kv_cache` passes `config.key_length` to `KVCache::new`, and
+    /// `key_length` is read independently from GGUF metadata
+    /// (`{arch}.attention.key_length`) rather than derived from `head_dim`.
+    /// Using `head_dim` under-counts whenever `key_length` is larger, which
+    /// over-grants context and allocates a cache too big for memory — the very
+    /// OOM this module exists to prevent.
+    #[test]
+    fn the_dense_estimate_uses_the_dimension_the_cache_actually_allocates() {
+        let cfg = ModelConfig {
+            num_layers: 32,
+            num_kv_heads: 8,
+            head_dim: 64,
+            key_length: 128,
+            ..Default::default()
+        };
+        assert_eq!(
+            kv_bytes_per_position(&cfg),
+            32 * 2 * 8 * 128 * 4,
+            "must size on key_length (128), not head_dim (64)"
+        );
+    }
+
+    /// A heterogeneous cache allocates only for layers that OWN their slot
+    /// (`kv_source_layer[i] == i`); sharing layers index into another layer's
+    /// tensors. Counting every layer would over-count and needlessly shrink
+    /// the context.
+    #[test]
+    fn a_heterogeneous_cache_counts_only_layers_owning_their_slot() {
+        let layer = |kv_heads: usize, head_dim: usize| crate::model::AttentionLayerConfig {
+            layer_type: crate::model::AttentionLayerType::Global,
+            head_dim,
+            num_kv_heads: kv_heads,
+            rope_freq_base: 10_000.0,
+            rope_dims: head_dim,
+            sliding_window: 0,
+        };
+        let cfg = ModelConfig {
+            num_layers: 3,
+            attention_layer_configs: Some(vec![layer(8, 128), layer(8, 128), layer(4, 64)]),
+            // Layer 1 shares layer 0's slot, so only 0 and 2 allocate.
+            kv_source_layer: Some(vec![0, 0, 2]),
+            ..Default::default()
+        };
+        let expect = 2 * 8 * 128 * 4 + 2 * 4 * 64 * 4;
+        assert_eq!(kv_bytes_per_position(&cfg), expect);
+    }
+
+    /// A degenerate config (no layers, or no KV dims) yields a zero
+    /// per-position cost. The guard must return the model maximum rather than
+    /// dividing by zero, which panics.
+    #[test]
+    fn a_zero_cost_cache_returns_the_model_maximum_without_dividing_by_zero() {
+        assert_eq!(
+            effective_context_len(None, MILLION_CTX, 0, 128 * GIB),
+            MILLION_CTX
+        );
+    }
+
+    /// Zero available memory truncates the budget to zero; the floor still
+    /// applies rather than yielding a zero-length context.
+    #[test]
+    fn zero_available_memory_still_yields_the_floor() {
+        assert_eq!(
+            effective_context_len(None, MILLION_CTX, 1024, 0),
+            MIN_AUTO_CONTEXT_LEN
+        );
+    }
+
+    /// The resolver is pure, but the fix is the WRITE-BACK: nothing else in the
+    /// engine bounds the KV cache. Without this test the whole body of
+    /// `clamp_context_len_with` can be emptied and every other test stays
+    /// green -- which is exactly how the first attempt at this fix landed in
+    /// the wrong loader and still passed.
+    #[test]
+    fn clamp_context_len_writes_the_bound_back_into_the_config() {
+        let mut cfg = ModelConfig {
+            max_seq_len: MILLION_CTX,
+            num_layers: 32,
+            num_kv_heads: 8,
+            key_length: 128,
+            ..Default::default()
+        };
+        clamp_context_len_with(&mut cfg, Some(4096), 128 * GIB);
+        assert_eq!(
+            cfg.max_seq_len, 4096,
+            "an explicit request must be written back"
+        );
+
+        let mut opted_out = ModelConfig {
+            max_seq_len: MILLION_CTX,
+            ..Default::default()
+        };
+        clamp_context_len_with(&mut opted_out, Some(0), GIB / 4);
+        assert_eq!(
+            opted_out.max_seq_len, MILLION_CTX,
+            "--ctx-len 0 must leave the model maximum untouched"
+        );
+    }
+
     /// MLA and dense caches differ by orders of magnitude per position, which
     /// is the whole reason sizing has to be architecture-aware.
     #[test]
@@ -3356,7 +3518,7 @@ mod tests {
         let dense = ModelConfig {
             num_layers: 32,
             num_kv_heads: 8,
-            head_dim: 128,
+            key_length: 128,
             ..Default::default()
         };
         let mla = ModelConfig {
@@ -3371,6 +3533,12 @@ mod tests {
             },
             ..Default::default()
         };
+        assert!(
+            mla.mla.is_active(),
+            "fixture must take the MLA branch or this test silently compares two \
+             dense costs"
+        );
+        assert!(!dense.mla.is_active(), "dense fixture must not be MLA");
 
         let dense_cost = kv_bytes_per_position(&dense);
         let mla_cost = kv_bytes_per_position(&mla);
