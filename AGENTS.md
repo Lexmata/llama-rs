@@ -201,6 +201,8 @@ TEST_DATABASE_URL="postgresql://postgres:testpass@localhost:5434/llama_rag_test"
 4. Handle any architecture-specific config (biases, GQA, etc.)
 5. Test with `cargo run --release -- info <model.gguf>` then inference
 
+**A new model support branch is never complete with CPU inference alone.** Both CPU and GPU (CUDA) inference must work before the branch is considered done. CPU-only model support is a work-in-progress, not a deliverable.
+
 ### RoPE Configuration
 
 Two RoPE styles are supported:
@@ -279,6 +281,7 @@ When a model produces incorrect output:
 ## Do Not
 
 - Break GGUF compatibility with llama.cpp
+- Complete a new model support branch with CPU inference only - both CPU and GPU (CUDA) inference must work
 - Add external tokenizer dependencies (load from GGUF only)
 - Use unsafe without clear justification and safety comments
 - Commit large model files (*.gguf, *.bin) to the repo
