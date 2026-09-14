@@ -68,6 +68,11 @@ mod memory;
 /// `{0, 4, 128}`; V4.1's is `{0, 1, 2}` (see the module docs).
 #[cfg(feature = "cuda")]
 pub(crate) mod v41_gpu;
+/// Host-side V4.1 MoE routing helpers for the fused CUDA forward path
+/// (CAI-65). Kept separate from [`v41_gpu`] so the routing contract is
+/// pinned next to the GPU code without touching the fused engine module.
+#[cfg(feature = "cuda")]
+pub(crate) mod v41_moe;
 #[cfg(feature = "cuda")]
 pub mod v4_gpu;
 #[cfg(feature = "cuda")]
