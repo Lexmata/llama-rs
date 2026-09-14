@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Memory-derived context sizing in `engine`: `effective_context_len`, `kv_bytes_per_position`, `KV_MEMORY_BUDGET_PERCENT` and `MIN_AUTO_CONTEXT_LEN`. `kv_bytes_per_position` mirrors what each cache actually allocates (MLA's eager per-head tensors, heterogeneous dense counting only slot-owning layers, uniform dense on `key_length` rather than `head_dim`).
 - DeepSeek-V4.1-Flash (`deepseek4.1` GGUF) arch + config (Plan 1): `Architecture::DeepSeekV41` detection (V4 schedule discriminator), `V41AttnConfig` with strict `parse_v41_attn` (CSA2 full/reindex/reuse, `k_c`, indexer), engine dispatch refusal plus a loud distributed refusal. The real CPU forward landed in Plan 2 (next bullet).
 - DeepSeek-V4.1 promotion rule: any `deepseek4` file whose schedule contains 1/2 loads as V4.1; its forward errored until Plan 2 and runs on CPU since.
 - DeepSeek-V4.1 was GGUF-only in Plan 1; the sidecar `config.json` fallback landed in Plan 2, and the full SafeTensors weight mapping lands in a later plan.
@@ -21,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The default context length is derived from available memory instead of the model's advertised maximum. A model whose KV cache is cheap per position keeps its full advertised context (Qwen2.5 keeps all 32768, where a fixed default would have cut it); an MLA model costing megabytes per position is bounded to what the host holds. `--ctx-len N` still wins and may exceed the derived size; `--ctx-len 0` opts out and takes the model's maximum. Free VRAM is measured on the GPU path, host RAM otherwise, and a failure to read VRAM now warns rather than silently measuring the wrong pool.
 - `ModelConfig` is now `#[non_exhaustive]` (it grows a field per model family, most recently `v41_attn`): external exhaustive `ModelConfig` literals must add `..Default::default()`.
 
 ### Changed (Breaking)
@@ -29,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `llama-rs run` no longer dies with a raw `CUDA_ERROR_OUT_OF_MEMORY` before emitting a token on a model advertising a very large context (GLM-5.x claims 1,048,576). `load_gguf` had **no** context clamp at all — one existed only in `load_safetensors` — so nothing bounded the KV cache, and `--ctx-len` appeared to work only because `select_gpu_model` separately consulted it for the GPU sequence length. The bound is now applied on the GGUF, SafeTensors and V4.1 expert-parallel paths before the loader config is cloned, so it reaches the CPU KV cache and the DSA indexer buffers rather than only the GPU sequence length.
 - Q2_K/Q3_K **dequantization** read the wrong block layout: the decoders walked 16 sequential groups where llama.cpp interleaves two 128-element halves in bit-planes, so on real llama.cpp blocks they produced output uncorrelated with the source (cosine ~0.05) — and the round-trip tests passed anyway, because the encoders shared the same wrong layout. Both directions are corrected, and the result is now pinned by oracle vectors derived from `gguf-py` rather than by a round-trip.
 
 ## [0.22.0] - 2026-09-11
