@@ -15,7 +15,7 @@ use super::error::{ModelError, ModelResult};
 pub struct Linear {
     /// Weight matrix [in_features, out_features] (GGUF convention)
     pub weight: Tensor,
-    /// Optional bias [out_features]
+    /// Optional bias `[out_features]`
     pub bias: Option<Tensor>,
     /// Input dimension
     pub in_features: usize,
@@ -109,7 +109,7 @@ impl Linear {
 /// RMS Normalization layer
 #[derive(Debug)]
 pub struct RMSNorm {
-    /// Learned scale parameter [hidden_size]
+    /// Learned scale parameter `[hidden_size]`
     pub weight: Tensor,
     /// Epsilon for numerical stability
     pub eps: f32,
@@ -147,9 +147,9 @@ impl RMSNorm {
 /// Layer Normalization (used by GPT-2, BLOOM, Falcon, etc.)
 #[derive(Debug)]
 pub struct LayerNorm {
-    /// Learned scale parameter [hidden_size]
+    /// Learned scale parameter `[hidden_size]`
     pub weight: Tensor,
-    /// Learned bias parameter [hidden_size]
+    /// Learned bias parameter `[hidden_size]`
     pub bias: Tensor,
     /// Epsilon for numerical stability
     pub eps: f32,

@@ -771,7 +771,7 @@ pub fn quantize_q3_k(input: &[f32; 256]) -> BlockQ3K {
 ///
 /// 4-bit K-quant. Process 8 groups of 32 values.
 /// Each group: find min/max, compute 6-bit scale and min.
-/// Layout: 4 groups of 64, each 64 has 32 low nibbles (scale[is]) + 32 high nibbles (scale[is+1]).
+/// Layout: 4 groups of 64, each 64 has 32 low nibbles (`scale[is]`) + 32 high nibbles (`scale[is+1]`).
 pub fn quantize_q4_k(input: &[f32; 256]) -> BlockQ4K {
     // First pass: compute per-group ranges and mins
     let mut group_ranges = [0.0f32; 8];
@@ -884,7 +884,7 @@ pub fn quantize_q4_k(input: &[f32; 256]) -> BlockQ4K {
 ///
 /// 5-bit K-quant. Like Q4_K but with extra high bit in qh[].
 /// Process 8 groups of 32 values.
-/// Layout: qh[l] has bits 0-7 for values at l, 32+l, 64+l, 96+l, 128+l, 160+l, 192+l, 224+l.
+/// Layout: `qh[l]` has bits 0-7 for values at l, 32+l, 64+l, 96+l, 128+l, 160+l, 192+l, 224+l.
 pub fn quantize_q5_k(input: &[f32; 256]) -> BlockQ5K {
     let mut group_ranges = [0.0f32; 8];
     let mut group_mins = [0.0f32; 8];

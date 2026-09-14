@@ -183,7 +183,7 @@ impl BertModel {
     }
 
     /// Encode tokens and return hidden states for all positions.
-    /// Returns the hidden state of the [CLS] token (first position) by default.
+    /// Returns the hidden state of the `[CLS]` token (first position) by default.
     pub fn encode(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Vec<Tensor>> {
         let hidden_size = self.config.hidden_size;
         let vocab_size = self.config.vocab_size;

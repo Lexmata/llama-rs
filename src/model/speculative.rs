@@ -6,7 +6,7 @@
 //!   (only the first N layers) for faster proposal.
 //!
 //! Reference: "Fast Inference from Transformers via Speculative Decoding"
-//! https://arxiv.org/abs/2211.17192
+//! <https://arxiv.org/abs/2211.17192>
 
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::{InferenceContext, Model};

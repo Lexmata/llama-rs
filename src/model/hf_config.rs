@@ -467,7 +467,7 @@ pub struct QuantizationConfig {
     pub scale_fmt: Option<String>,
 
     /// NVIDIA ModelOpt's algorithm selector: `"NVFP4"` for the packed-FP4
-    /// scheme in [`crate::safetensors::nvfp4`]. Paired with
+    /// scheme in `crate::safetensors::nvfp4`. Paired with
     /// `quant_method: "modelopt"` — ModelOpt reuses the same
     /// `quant_method` for every algorithm it emits, so the algorithm name
     /// is the only thing that distinguishes NVFP4 from FP8 or INT4_AWQ in
@@ -481,7 +481,7 @@ pub struct QuantizationConfig {
     /// "type": "float", "group_size": 16, ...}}}`.
     ///
     /// Only the `weights` block is read, and only to CHECK it against what
-    /// [`crate::safetensors::nvfp4`] implements — the per-tensor header
+    /// `crate::safetensors::nvfp4` implements — the per-tensor header
     /// dtype and companion presence remain authoritative for whether a
     /// given tensor is quantized. `targets`/`ignore` are deliberately not
     /// used for that decision; see [`QuantizationConfig`]'s note on
@@ -560,10 +560,10 @@ impl QuantizationConfig {
 
     /// The NVFP4 group size to decode with, after checking every other
     /// field of the `config_groups` weight spec against what
-    /// [`crate::safetensors::nvfp4`] implements.
+    /// `crate::safetensors::nvfp4` implements.
     ///
     /// An absent `config_groups` defaults to
-    /// [`crate::safetensors::nvfp4::NVFP4_GROUP_SIZE`]: the group size is
+    /// `crate::safetensors::nvfp4::NVFP4_GROUP_SIZE`: the group size is
     /// fixed at 16 by the NVFP4 definition itself, so a config that names
     /// the algorithm but omits the redundant restatement is still
     /// unambiguous. Anything that CONTRADICTS the definition is refused by

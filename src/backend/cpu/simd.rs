@@ -394,7 +394,7 @@ unsafe fn scale_f32_neon(a: &[f32], scalar: f32, out: &mut [f32]) {
     }
 }
 
-/// Fused multiply-add accumulate: y[i] += alpha * x[i] (SIMD accelerated)
+/// Fused multiply-add accumulate: `y[i]` += alpha * `x[i]` (SIMD accelerated)
 ///
 /// This is the BLAS-like AXPY operation, critical for attention weighted V accumulation.
 pub fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
@@ -649,7 +649,7 @@ unsafe fn max_f32_neon(a: &[f32]) -> f32 {
 // Fused SiLU * Multiply
 // =============================================================================
 
-/// Fused SiLU activation and element-wise multiply: gate[i] = silu(gate[i]) * up[i]
+/// Fused SiLU activation and element-wise multiply: `gate[i]` = silu(`gate[i]`) * `up[i]`
 ///
 /// Computes `gate[i] = gate[i] * sigmoid(gate[i]) * up[i]` in a single pass.
 /// This eliminates two intermediate tensor allocations in the FFN hot path.

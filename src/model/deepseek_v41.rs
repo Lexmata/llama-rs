@@ -253,7 +253,7 @@ impl DeepSeekV41Cache {
 /// current attention's mix (chained `pre_mix`, exactly like the reference
 /// `Block.forward`). Engram layers run their block with the engram
 /// transform once tables attach ([`Self::attach_engram_tables`]); until
-/// then the transform is identity (see [`ENGRAM_FWD_WARNED`]).
+/// then the transform is identity (see `ENGRAM_FWD_WARNED`).
 #[derive(Debug)]
 pub struct DeepSeekV41Model {
     config: ModelConfig,
@@ -3840,7 +3840,7 @@ type DsparkDraftOutput = (Vec<u32>, Vec<Vec<f32>>, Vec<f32>);
 /// A draft stage is a [`DeepSeekV41Layer`] with the dense geometry (ratio
 /// 0, no compressor/indexer/engram) and resident fused experts — the
 /// reference `DSparkBlock` minus its attention class, which the driver
-/// handles by key assembly (see [`DeepSeekV41Model::dspark_slot`]). Draft
+/// handles by key assembly (see `DeepSeekV41Model::dspark_slot`). Draft
 /// experts stay resident by design (Task 5): the ST attach decodes them to
 /// F32 once, and streaming draft experts are follow-up work.
 #[derive(Debug)]
@@ -4763,7 +4763,7 @@ impl DeepSeekV41Model {
     /// on a full cache clone (the compressor/indexer/hash states have no
     /// un-step, so the real cache only ever sees committed tokens), and
     /// the commit recomputes the accepted prefix the clone already ran.
-    /// The clone copies the hoisted [`V41SeqPrep`] weights per step —
+    /// The clone copies the hoisted `V41SeqPrep` weights per step —
     /// sharing them behind `Arc` is the first optimization if Task 6
     /// shows the clone dominating step time.
     pub fn dspark_generate(

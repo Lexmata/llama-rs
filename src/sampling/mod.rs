@@ -180,7 +180,7 @@ impl Sampler {
     /// Sample next token from logits
     ///
     /// # Arguments
-    /// * `logits` - Logits tensor [vocab_size]
+    /// * `logits` - Logits tensor `[vocab_size]`
     /// * `recent_tokens` - Recently generated tokens for repetition penalty
     ///
     /// # Returns

@@ -8,14 +8,14 @@
 //! Flow per token:
 //! 1. in_proj: hidden -> [z (d_inner), x (d_inner), B (g*d_state), C (g*d_state), dt (n_heads)]
 //! 2. Causal 1D convolution + SiLU over the x‖B‖C channels
-//! 3. dt[h] = softplus(dt_raw[h] + dt_bias[h])
+//! 3. `dt[h]` = softplus(`dt_raw[h]` + `dt_bias[h]`)
 //! 4. Per-head scan: state = exp(dt*A)*state + dt*x*B; y = C·state + D*x
 //! 5. Gated norm: y = rmsnorm(y * silu(z))
 //! 6. out_proj: d_inner -> hidden
 //!
 //! Tensor conventions (pinned by GGUF inspection of mamba2-2.7b and whiff-mamba2-50M,
 //! see docs/superpowers/specs/2026-07-02-mamba2-support-design.md appendix):
-//! `ssm_a` and `ssm_d` are per-head scalars [n_heads]; `ssm_a` is stored negative
+//! `ssm_a` and `ssm_d` are per-head scalars `[n_heads]`; `ssm_a` is stored negative
 //! (ready to use: decay = exp(dt * A)). `ssm.time_step_rank` metadata = n_heads.
 
 use crate::backend::Backend;
@@ -72,13 +72,13 @@ pub struct Mamba2Layer {
     pub ssm_in: Linear,
     /// 1D convolution kernel [conv_kernel, conv_channels]
     pub ssm_conv1d_weight: Tensor,
-    /// Optional conv bias [conv_channels]
+    /// Optional conv bias `[conv_channels]`
     pub ssm_conv1d_bias: Option<Tensor>,
-    /// dt bias [n_heads]
+    /// dt bias `[n_heads]`
     pub ssm_dt_bias: Tensor,
-    /// Per-head decay [n_heads], stored negative (decay = exp(dt * A))
+    /// Per-head decay `[n_heads]`, stored negative (decay = exp(dt * A))
     pub ssm_a: Tensor,
-    /// Per-head skip connection [n_heads]
+    /// Per-head skip connection `[n_heads]`
     pub ssm_d: Option<Tensor>,
     /// Gated output norm over d_inner
     pub ssm_norm: RMSNorm,
@@ -108,9 +108,9 @@ fn softplus(x: f32) -> f32 {
 impl Mamba2Layer {
     /// Forward pass for a single token (autoregressive decode).
     ///
-    /// x: [hidden_size]
+    /// x: `[hidden_size]`
     /// state: mutable Mamba2State for this layer
-    /// Returns: [hidden_size]
+    /// Returns: `[hidden_size]`
     pub fn forward(
         &self,
         x: &Tensor,

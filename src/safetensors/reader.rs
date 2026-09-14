@@ -500,7 +500,7 @@ impl ShardedSafeTensors {
     }
 
     /// Lazy handle for a named tensor. Stamps the SAME transposed shape
-    /// the eager loader produces (2D [out,in] -> [in,out]; bytes unmoved).
+    /// the eager loader produces (2D `[out,in]` -> `[in,out]`; bytes unmoved).
     pub fn tensor_spec(&self, name: &str) -> Option<crate::model::streaming::TensorSpec> {
         let shard = self.shard_of(name)?;
         let info = self.shards.get(shard)?.tensor_info(name)?;

@@ -341,7 +341,7 @@ fn resolve_use_gpu(flag: bool, cfg_gpu: bool) -> bool {
     flag || cfg_gpu
 }
 
-/// Build the [`EngineConfig`] a cluster setup runs under, from the shared
+/// Build the [`EngineConfig`](llama_rs::engine::EngineConfig) a cluster setup runs under, from the shared
 /// `run`-style flags. `--ctx-len` wins over `[generation].max_context_len`
 /// so the two ways of asking for a context length cannot disagree silently.
 fn distributed_engine_config(

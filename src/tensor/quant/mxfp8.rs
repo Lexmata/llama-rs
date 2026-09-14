@@ -50,7 +50,7 @@ pub(crate) fn ue8m0_scale(e: u8) -> Option<f32> {
 /// Dequantize one MXFP8 block (32 E4M3 values, one UE8M0 scale) to f32.
 ///
 /// `out[i] = E4M3(values[i]) * 2^(scale_e8m0 - 127)`. E4M3 bytes decode
-/// through the shared [`FP8_E4M3_LUT`] -- the single-copy E4M3 decoder
+/// through the shared `FP8_E4M3_LUT` -- the single-copy E4M3 decoder
 /// both the KV cache and the block-scaled FP8 path use -- so this
 /// cannot drift from them.
 ///

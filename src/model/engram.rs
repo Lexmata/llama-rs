@@ -149,7 +149,7 @@ impl NgramHashState {
 
 /// Source of engram embedding rows: one `head_dim`-f32 row per requested
 /// hash id. Task 4 provides the streaming safetensors-backed source; tests
-/// use [`StubTables`].
+/// use `StubTables`.
 pub trait EngramTables {
     /// Rows for `ids` at engram layer `layer`, concatenated row-major
     /// (`ids.len() * head_dim` floats).

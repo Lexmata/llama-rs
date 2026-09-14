@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 /// RoPE implementation type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RopeType {
-    /// Normal/LLaMA style: consecutive pairs (x[2i], x[2i+1])
+    /// Normal/LLaMA style: consecutive pairs (`x[2i]`, `x[2i+1]`)
     #[default]
     Normal,
-    /// NeoX/Qwen2 style: first half paired with second half (x[i], x[i+d/2])
+    /// NeoX/Qwen2 style: first half paired with second half (`x[i]`, `x[i+d/2]`)
     NeoX,
 }
 

@@ -9,8 +9,8 @@
 //!
 //! Reference: ~/.cache/llama-rs-v41ref/inference_engram.py (generated 2026-09-12).
 //! Tokenizer: ~/models/DeepSeek-V4.1-Flash-GGUF/tokenizer.json (spark1).
-//! Config: layers [1,14], max_ngram 4, vocab 16M, heads 8, head_dim 256,
-//! pad 2, compressed 99092, tables [384006168, 384016682].
+//! Config: layers `[1,14]`, max_ngram 4, vocab 16M, heads 8, head_dim 256,
+//! pad 2, compressed 99092, tables `[384006168, 384016682]`.
 //!
 //! Integer widths: token_map values are < 99092 so `u32` is the
 //! smallest always-fitting width (`u16` maxes at 65535 — too small);
