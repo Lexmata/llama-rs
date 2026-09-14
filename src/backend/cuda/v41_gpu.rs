@@ -424,6 +424,102 @@ fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<Cu
         .map_err(|e| BackendError::AllocationFailed(format!("{what}: {e}")))
 }
 
+/// Which compressed slots a layer attends this token, and where they come
+/// from — the CPU `attn_step`'s three-way selection, resolved on the host.
+///
+/// The selection itself is host-side on both backends: the CPU path builds
+/// a `Vec<u32>` and the V4 fused path downloads indexer scores and picks
+/// top-k on the host through the *same* selector, precisely so GPU and CPU
+/// agree whenever the score ordering is stable. V4.1 keeps that property.
+///
+/// `dead_code`-allowed alongside the state structs: the selection rules are
+/// landed and unit-tested against the CPU semantics before the forward that
+/// calls them, so a divergence is caught by tests rather than by a wrong
+/// decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Csa2Selection {
+    /// Dense layer: window only, no compressed slots.
+    WindowOnly,
+    /// This layer ran the indexer and published `slots`.
+    Published { slots: Vec<u32> },
+    /// This layer reused the last published selection.
+    Reused { slots: Vec<u32> },
+}
+
+#[allow(dead_code)]
+impl Csa2Selection {
+    pub(crate) fn slots(&self) -> &[u32] {
+        match self {
+            Self::WindowOnly => &[],
+            Self::Published { slots } | Self::Reused { slots } => slots,
+        }
+    }
+}
+
+/// Resolve one layer's compressed selection for a token at `pos`.
+///
+/// Mirrors `DeepSeekV41Model::attn_step` exactly:
+/// - Dense (`ratio == 0`) attends the window alone.
+/// - An indexer owner publishes its own top-k (computed by the caller from
+///   device scores, so this takes the already-picked slots).
+/// - Everything else reuses `published`, and the reuse is bounds-checked
+///   against the visible compressed prefix `(pos + 1) / ratio` offset by
+///   the window length — the CPU path errors on an out-of-range reused
+///   index rather than clamping, and so does this.
+/// - Before any pool exists (`compress_len == 0`) even a compressed layer
+///   attends the window alone, which is why an empty published selection
+///   is not an error at low positions.
+#[allow(dead_code)]
+pub(crate) fn v41_resolve_selection(
+    mode: Csa2Mode,
+    ratio: usize,
+    pos: usize,
+    window_len: usize,
+    published: Option<&[u32]>,
+    own_topk: Option<Vec<u32>>,
+) -> BackendResult<Csa2Selection> {
+    if !mode.uses_compressed() {
+        return Ok(Csa2Selection::WindowOnly);
+    }
+    if ratio == 0 {
+        return Err(BackendError::OperationFailed(
+            "V4.1 compressed layer with ratio 0".into(),
+        ));
+    }
+    let compress_len = (pos + 1) / ratio;
+    if compress_len == 0 {
+        // Nothing pooled yet: window-only, exactly like the CPU path.
+        return Ok(Csa2Selection::WindowOnly);
+    }
+    if mode.owns_indexer() {
+        let slots = own_topk.ok_or_else(|| {
+            BackendError::OperationFailed(
+                "V4.1 index source reached selection without indexer output".into(),
+            )
+        })?;
+        return Ok(Csa2Selection::Published { slots });
+    }
+    let slots = published.ok_or_else(|| {
+        BackendError::OperationFailed(format!(
+            "V4.1: {compress_len} compressed positions but no index source has \
+             published a selection yet"
+        ))
+    })?;
+    for &s in slots {
+        let s = s as usize;
+        if s < window_len || s >= window_len + compress_len {
+            return Err(BackendError::OperationFailed(format!(
+                "V4.1: reused topk idx {s} outside window {window_len} + \
+                 {compress_len} compressed slots"
+            )));
+        }
+    }
+    Ok(Csa2Selection::Reused {
+        slots: slots.to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +622,68 @@ mod tests {
         // Reuse with nothing beneath it cannot resolve a kv source.
         assert!(v41_resolve_sources(&[Csa2Mode::Reuse]).is_err());
         assert!(v41_resolve_sources(&[Csa2Mode::Dense, Csa2Mode::Reuse]).is_err());
+    }
+
+    // ---- CSA2 selection: mirrors DeepSeekV41Model::attn_step ----
+
+    #[test]
+    fn a_dense_layer_attends_the_window_alone() {
+        let sel = v41_resolve_selection(Csa2Mode::Dense, 0, 10, 4, None, None).unwrap();
+        assert_eq!(sel, Csa2Selection::WindowOnly);
+        assert!(sel.slots().is_empty());
+    }
+
+    #[test]
+    fn before_the_first_pool_even_a_compressed_layer_is_window_only() {
+        // ratio 2 at pos 0: (0 + 1) / 2 == 0 compressed positions visible.
+        // The CPU path returns an empty selection here rather than erroring
+        // on the absent publication, and so must this.
+        let sel = v41_resolve_selection(Csa2Mode::Reuse, 2, 0, 1, None, None).unwrap();
+        assert_eq!(sel, Csa2Selection::WindowOnly);
+    }
+
+    #[test]
+    fn an_index_owner_publishes_its_own_topk() {
+        let sel = v41_resolve_selection(Csa2Mode::Full, 2, 7, 4, None, Some(vec![4, 5])).unwrap();
+        assert_eq!(sel, Csa2Selection::Published { slots: vec![4, 5] });
+    }
+
+    #[test]
+    fn an_index_owner_without_indexer_output_is_a_bug_not_a_fallback() {
+        // Reaching selection as a Full layer with no computed top-k means
+        // the caller skipped the indexer: refuse rather than silently
+        // attending window-only (which would change the math).
+        assert!(v41_resolve_selection(Csa2Mode::Full, 2, 7, 4, None, None).is_err());
+    }
+
+    #[test]
+    fn a_reuse_layer_inherits_the_published_selection() {
+        // pos 7, ratio 2 -> 4 compressed positions visible, window len 4,
+        // so valid reused indices live in [4, 8).
+        let sel = v41_resolve_selection(Csa2Mode::Reuse, 2, 7, 4, Some(&[4, 6]), None).unwrap();
+        assert_eq!(sel, Csa2Selection::Reused { slots: vec![4, 6] });
+    }
+
+    #[test]
+    fn a_reused_index_outside_the_visible_prefix_is_refused() {
+        // 8 is one past the visible compressed range [4, 8).
+        assert!(v41_resolve_selection(Csa2Mode::Reuse, 2, 7, 4, Some(&[8]), None).is_err());
+        // Below the window offset is equally wrong.
+        assert!(v41_resolve_selection(Csa2Mode::Reuse, 2, 7, 4, Some(&[3]), None).is_err());
+    }
+
+    #[test]
+    fn a_compressed_layer_with_nothing_published_is_refused() {
+        // 4 compressed positions visible but no index source has published:
+        // the CPU path raises here, so must the GPU path.
+        assert!(v41_resolve_selection(Csa2Mode::Reuse, 2, 7, 4, None, None).is_err());
+    }
+
+    #[test]
+    fn reindex_layers_reuse_the_selection_despite_owning_a_compressor() {
+        // Reindex owns main KV but inherits the selection -- it must NOT be
+        // treated as an index owner.
+        let sel = v41_resolve_selection(Csa2Mode::Reindex, 2, 7, 4, Some(&[5]), None).unwrap();
+        assert_eq!(sel, Csa2Selection::Reused { slots: vec![5] });
     }
 }
