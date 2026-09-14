@@ -432,6 +432,47 @@ impl V4GpuInference {
         })
     }
 
+    /// Build the fused engine from a DeepSeek-V4.1-Flash model (CAI-65).
+    ///
+    /// V4.1 is a forward *variant* of V4: it reuses this engine's kernels
+    /// (`v4_rope`, `v4_pool`, `v4_scores`/`v4_attn_weighted`, `dsa_scores`,
+    /// `grouped_o`, `v4_swiglu_clamp_mul`, `route_host`) and diverges only in
+    /// CSA2 static modes (Full/Reindex/Reuse), the hierarchical sparse
+    /// indexer's candidate pool, bias-scored V41 MoE routing, engram
+    /// conditional memory, and the DSpark draft. Those deltas are ported
+    /// slice by slice; until the CSA2 attention delta lands (Slice 2) this
+    /// entry validates the shared preconditions and then refuses loudly, so
+    /// `select_v41_model` degrades to the CPU/per-op path rather than
+    /// serving an incomplete fused forward. The refusal is the explicit
+    /// Slice-1 contract, not a silent stub: it names exactly what is not yet
+    /// wired.
+    #[allow(clippy::missing_errors_doc)]
+    pub fn from_v41_model(
+        model: &crate::model::deepseek_v41::DeepSeekV41Model,
+        max_seq: usize,
+        expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+    ) -> BackendResult<Self> {
+        // Shared preconditions with the V4 engine: single-node fused only,
+        // and the V4.1 attention schedule must be present (the loader
+        // validates it before dispatch, but a fused build must not proceed
+        // on a config whose CSA2 geometry was never parsed).
+        if model.config().v41_attn.is_none() {
+            return Err(BackendError::OperationFailed(
+                "V4.1 fused engine needs a parsed v41_attn schedule".into(),
+            ));
+        }
+        let _ = (max_seq, expert_store);
+        // Slice 1 boundary: the CSA2 attention forward (Slice 2), V41 MoE
+        // (Slice 3), engram (Slice 4) and DSpark (Slice 5) are not yet wired
+        // onto the fused path. Refuse so the caller falls back to CPU.
+        Err(BackendError::OperationFailed(
+            "V4.1 fused CUDA forward is not yet complete (CAI-65 Slices 2-6): \
+             CSA2 modes, hierarchical indexer, V41 MoE, engram and DSpark are \
+             still being ported; falling back to the CPU forward"
+                .into(),
+        ))
+    }
+
     /// Upload per-layer tables + allocate caches (see struct docs).
     fn upload_layer(
         stream: &Arc<CudaStream>,

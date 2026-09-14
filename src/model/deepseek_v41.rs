@@ -5703,6 +5703,42 @@ mod tests {
     const WINDOW: usize = 4;
     const CTX: usize = 64;
 
+    /// CAI-65 Slice 2 harness: the tiny V4.1 fixture must build a real
+    /// `DeepSeekV41Model`, and the fused engine's `from_v41_model` entry must
+    /// be reachable on it. While the fused forward is incomplete this asserts
+    /// the honest Slice-1 refusal (the engine declines rather than serving a
+    /// partial forward); as CSA2/MoE/engram/DSpark land, this test flips to a
+    /// CPU-vs-fused argmax-parity assertion on the same fixture. Runs on any
+    /// CUDA host (the tiny fixture fits trivially — unlike the 376 GB model,
+    /// which cannot be resident on a single GB10/H200 node).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_v41_engine_instantiates_from_tiny_fixture() {
+        let (_dir, loader) = load_fixture_with_candidate(false, 1);
+        let model = build_deepseek_v41_model(&loader).unwrap();
+        assert_eq!(model.layers.len(), 2, "tiny fixture is 2 layers");
+        // The fused engine must at least reach its constructor on this model
+        // (validates the tiny-fixture parity vehicle end-to-end). Until the
+        // fused forward is complete it returns the documented refusal; once
+        // complete this asserts Ok + drives a decode compared to CPU.
+        let res = crate::backend::cuda::v4_gpu::V4GpuInference::from_v41_model(&model, CTX, None);
+        match res {
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("not yet complete") || msg.contains("v41_attn"),
+                    "unexpected fused-init error (expected the documented \
+                     Slice-1 refusal, got): {msg}"
+                );
+            }
+            Ok(_fused) => {
+                // Slice 2+ target: fused engine built. A follow-up assertion
+                // will drive a greedy decode here and compare argmax to the
+                // CPU forward on the same tiny fixture.
+            }
+        }
+    }
+
     fn varied(n: usize) -> Vec<f32> {
         (0..n)
             .map(|i| ((i.wrapping_mul(2654435761) % 2000) as f32) / 1000.0 - 1.0)

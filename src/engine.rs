@@ -2250,36 +2250,58 @@ impl Engine {
         model_config: &ModelConfig,
         engine_config: &EngineConfig,
     ) -> Result<SelectedModel, EngineError> {
-        let (backend, model) = Self::build_v41_cpu_model(source, model_config, engine_config)?;
-        Ok((backend, Box::new(model)))
-    }
-
-    /// The concrete V41 CPU model behind [`Self::select_v41_model`],
-    /// exposed so the expert-parallel loader can enable sharding on it
-    /// before it is boxed as a trait object.
-    fn build_v41_cpu_model(
-        source: &dyn crate::model::ModelSource,
-        model_config: &ModelConfig,
-        engine_config: &EngineConfig,
-    ) -> Result<
-        (
-            Arc<dyn Backend>,
-            crate::model::deepseek_v41::DeepSeekV41Model,
-        ),
-        EngineError,
-    > {
         Self::check_v41_attn_config(model_config)?;
-        if engine_config.use_gpu {
-            tracing::warn!(
-                "GPU requested but DeepSeek-V4.1 has no GPU forward yet (Plan 2); using CPU"
-            );
-        }
         let model = crate::model::deepseek_v41::build_deepseek_v41_model(source)
             .map_err(EngineError::Model)?;
         if model.engram_stubbed {
-            tracing::warn!("DeepSeek-V4.1 engram layers run as identity (stubbed until Plan 4)");
+            tracing::warn!(
+                "DeepSeek-V4.1 engram layers run as identity (stubbed until engram tables attach)"
+            );
         }
-        Ok((Arc::new(crate::backend::cpu::CpuBackend::new()), model))
+
+        // Fused CUDA path (CAI-65): mirror select_v4_model — try the fused
+        // engine first, degrade to per-op CUDA, then CPU. Until the fused
+        // V4.1 forward is complete, `from_v41_model` refuses and we fall
+        // through to CPU, so `--gpu` never serves an incomplete forward.
+        #[cfg(feature = "cuda")]
+        if engine_config.use_gpu {
+            let gpu_seq_len = match engine_config.max_context_len {
+                Some(cap) if cap > 0 && cap < model_config.max_seq_len => cap,
+                _ => model_config.max_seq_len,
+            };
+            match crate::backend::cuda::v4_gpu::V4GpuInference::from_v41_model(
+                &model,
+                gpu_seq_len,
+                None,
+            ) {
+                Ok(fused) => {
+                    tracing::info!("DeepSeek-V4.1 on fused CUDA");
+                    let wrapper = crate::backend::GpuModelWrapper::new(
+                        fused,
+                        model_config.clone(),
+                        Architecture::DeepSeekV41,
+                    );
+                    return Ok((
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(wrapper),
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!("V4.1 fused CUDA init failed ({e}); using CPU forward");
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        if engine_config.use_gpu {
+            tracing::warn!(
+                "GPU requested but the cuda feature is not enabled; using CPU for DeepSeek-V4.1"
+            );
+        }
+
+        Ok((
+            Arc::new(crate::backend::cpu::CpuBackend::new()),
+            Box::new(model),
+        ))
     }
 
     /// V41 attention-geometry gate shared by the single-node and
@@ -2320,7 +2342,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The expert-parallel twin of [`Self::build_v41_cpu_model`]: the
+    /// The expert-parallel twin of the single-node V41 CPU build in
+    /// [`Self::select_v41_model`]: the
     /// coordinator's local expert range is sliced from GGUF bytes without
     /// ever materializing the fused tensors (the full fused set peaked the
     /// live run). Gated strictly on expert-parallel mode — the single-node
