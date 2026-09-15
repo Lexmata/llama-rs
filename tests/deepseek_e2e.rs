@@ -597,6 +597,29 @@ fn vram_eviction_under_tight_budget() {
 #[test]
 fn test_deepseek_v41_gguf_cpu_gpu_parity() {
     let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    // OPT-IN ONLY. The validated V4.1 pack is the 12-shard MXFP4 GGUF at
+    // ~376 GB, and both arms of this test load it RESIDENT. A Spark GB10 node
+    // has ~121 GB, so on any single node this load is OOM-killed by the
+    // kernel (SIGKILL), which takes the whole integration binary down with it
+    // — every other test in this file included. Per MODEL_COMPATIBILITY the
+    // full model only runs expert-parallel across three nodes or with
+    // `--streaming`; that is the DISTRIBUTED forward, not the single-node
+    // fused engine.
+    //
+    // Single-node fused-vs-CPU parity is therefore covered where it can
+    // actually run: the cuda-gated tests in `backend::cuda::v41_gpu` drive the
+    // tiny synthetic V4.1 fixture (same discipline as the V4 kernel parity
+    // tests). This test stays for the host that genuinely has the memory or a
+    // small `deepseek41` pack, and must be asked for explicitly:
+    //
+    //   LLAMA_RS_V41_E2E=1 cargo test --features cuda --test deepseek_e2e
+    if std::env::var("LLAMA_RS_V41_E2E").ok().as_deref() != Some("1") {
+        eprintln!(
+            "Skipping V4.1 full-model parity: set LLAMA_RS_V41_E2E=1 to opt in \
+             (a resident 376 GB load OOM-kills a single 121 GB node)"
+        );
+        return;
+    }
     let Some(home) = std::env::var("HOME").ok() else {
         return;
     };

@@ -478,6 +478,22 @@ impl V41FusedEngine {
     pub(crate) fn backend_gpu_stats(&self) -> (usize, usize) {
         self.backend.stats()
     }
+
+    /// Whether the owned model still carries attached engram tables.
+    ///
+    /// Engram layers run as identity when stubbed, so losing the attachment
+    /// while taking ownership of the model would silently drop the
+    /// architecture's conditional memory on the GPU path only.
+    #[cfg(test)]
+    pub(crate) fn model_has_engram_tables(&self) -> bool {
+        self.model.has_engram_tables()
+    }
+
+    /// Whether the owned model reports engram as stubbed (identity layers).
+    #[cfg(test)]
+    pub(crate) fn model_engram_stubbed(&self) -> bool {
+        self.model.engram_stubbed
+    }
 }
 
 /// [`V41DenseAttnHook`] implementor backing the fused engine: routes a
@@ -1788,6 +1804,64 @@ mod tests {
             crate::backend::GpuInference::dspark_generate(&mut b, &[1], 2, 0, &mut sampler)
                 .is_none(),
             "the default must be None so callers fall back to plain decode"
+        );
+    }
+
+    // CAI-67: engram on the fused path. Engram is NOT a separate GPU kernel --
+    // it is a real block in the V4.1 forward that the fused engine inherits,
+    // with its matmuls on the CUDA backend, attached at BUILD time by
+    // `maybe_attach_engram_sidecar` (LLAMA_RS_ENGRAM_DIR) before the engine
+    // takes ownership of the model. The gap worth closing is therefore not
+    // "write engram kernels" but "prove the fused engine does not quietly
+    // lose the attached tables" -- `engram_stubbed` layers run as identity,
+    // so a fused path that dropped engram would look perfectly healthy on any
+    // fixture built without a sidecar.
+    //
+    // What this test does NOT do, deliberately: drive a forward with engram
+    // live. The tiny sidecar's embed table has 16 rows while the fixture's
+    // n-gram hash produces ids in the millions, and `decode_row` panics on an
+    // out-of-range id by design ("never wrapped or clamped"). A
+    // forward-capable engram fixture needs either a real checkpoint or a
+    // config-bounded hash, so engram FORWARD parity stays open work rather
+    // than something faked with a fixture that cannot express it.
+    //
+    // Noted while proving this: attach-time validation accepts a table too
+    // small for the hash space, so an undersized sidecar fails only at the
+    // first forward, not at attach.
+    #[test]
+    fn the_fused_engine_preserves_attached_engram_tables() {
+        use crate::model::deepseek_v41::v41_test_fixture::{
+            CTX, tiny_v41_model, write_tiny_engram_sidecar,
+        };
+
+        let sidecar = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_sidecar(sidecar.path());
+
+        let mut model = tiny_v41_model(1);
+        assert!(model.engram_stubbed, "fixture starts stubbed (no tables)");
+        model.attach_engram_tables(sidecar.path()).unwrap();
+        assert!(
+            !model.engram_stubbed && model.has_engram_tables(),
+            "tables must be attached for this test to mean anything"
+        );
+
+        let engine = match V41FusedEngine::from_model(model, CTX) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping: no CUDA device / fused init failed: {e}");
+                return;
+            }
+        };
+        // The engine owns the model; the attachment must survive construction,
+        // otherwise every engram layer silently degrades to identity on GPU
+        // while the CPU path keeps its memory.
+        assert!(
+            engine.model_has_engram_tables(),
+            "the fused engine must keep the model's attached engram tables"
+        );
+        assert!(
+            !engine.model_engram_stubbed(),
+            "the fused engine must not report engram as stubbed once attached"
         );
     }
 

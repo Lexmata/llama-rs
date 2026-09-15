@@ -6218,10 +6218,73 @@ pub(crate) mod v41_test_fixture {
         let (_dir, loader) = load_fixture_with_candidate(false, candidate);
         build_deepseek_v41_model(&loader).unwrap()
     }
+
+    /// Minimal well-formed engram ST sidecar for layer 1 of the fixture.
+    ///
+    /// Relocated here from the private `tests` module for the same reason
+    /// `tiny_v41_model` was: the fused-path tests need to build a model with
+    /// engram tables ATTACHED (not stubbed) to prove the fused engine runs
+    /// the engram block, and duplicating the writer would let the two copies
+    /// drift.
+    ///
+    /// Weights are zeroed with unit gate projections, so the attached block
+    /// is well-formed but contributes nothing yet — this pins
+    /// attach/validation and the fused path's use of it, not gate math.
+    pub(crate) fn write_tiny_engram_sidecar(dir: &std::path::Path) {
+        use crate::safetensors::SafeTensorsDtype;
+        let n_embed = "layers.1.engram.embed.weight".to_string();
+        let n_embed_scale = "layers.1.engram.embed.scale".to_string();
+        let n_wkv = "layers.1.engram.wkv.weight".to_string();
+        let n_wkv_scale = "layers.1.engram.wkv.scale".to_string();
+        let n_q = "layers.1.engram.q_weight".to_string();
+        let n_k = "layers.1.engram.k_weight".to_string();
+        crate::safetensors::reader::write_test_safetensors(
+            dir,
+            &[
+                (
+                    n_embed.as_str(),
+                    vec![16, 2],
+                    SafeTensorsDtype::F8E4M3,
+                    vec![0u8; 16 * 2],
+                ),
+                (
+                    n_embed_scale.as_str(),
+                    vec![16, 2],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![127u8; 16 * 2],
+                ),
+                (
+                    n_wkv.as_str(),
+                    vec![24, 48],
+                    SafeTensorsDtype::F8E4M3,
+                    vec![0u8; 24 * 48],
+                ),
+                (
+                    n_wkv_scale.as_str(),
+                    vec![24, 48],
+                    SafeTensorsDtype::F8E8M0,
+                    vec![127u8; 24 * 48],
+                ),
+                (
+                    n_q.as_str(),
+                    vec![2, 8],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes(&[1.0; 16]),
+                ),
+                (
+                    n_k.as_str(),
+                    vec![2, 8],
+                    SafeTensorsDtype::BF16,
+                    bf16_bytes(&[1.0; 16]),
+                ),
+            ],
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::v41_test_fixture::write_tiny_engram_sidecar;
     use crate::backend::cpu::CpuBackend;
     use crate::model::loader::ModelLoader;
     use crate::model::{Architecture, Model};
@@ -6337,56 +6400,6 @@ mod tests {
     /// `[2, 8]` BF16. All zeros (E4M3 `0x00`, UE8M0 `e = 127`, BF16
     /// `1.0`), so the attached block is well-formed but contributes
     /// nothing yet — this pins attach/validation, not gate math.
-    fn write_tiny_engram_sidecar(dir: &std::path::Path) {
-        use crate::safetensors::SafeTensorsDtype;
-        let n_embed = "layers.1.engram.embed.weight".to_string();
-        let n_embed_scale = "layers.1.engram.embed.scale".to_string();
-        let n_wkv = "layers.1.engram.wkv.weight".to_string();
-        let n_wkv_scale = "layers.1.engram.wkv.scale".to_string();
-        let n_q = "layers.1.engram.q_weight".to_string();
-        let n_k = "layers.1.engram.k_weight".to_string();
-        crate::safetensors::reader::write_test_safetensors(
-            dir,
-            &[
-                (
-                    n_embed.as_str(),
-                    vec![16, 2],
-                    SafeTensorsDtype::F8E4M3,
-                    vec![0u8; 16 * 2],
-                ),
-                (
-                    n_embed_scale.as_str(),
-                    vec![16, 2],
-                    SafeTensorsDtype::F8E8M0,
-                    vec![127u8; 16 * 2],
-                ),
-                (
-                    n_wkv.as_str(),
-                    vec![24, 48],
-                    SafeTensorsDtype::F8E4M3,
-                    vec![0u8; 24 * 48],
-                ),
-                (
-                    n_wkv_scale.as_str(),
-                    vec![24, 48],
-                    SafeTensorsDtype::F8E8M0,
-                    vec![127u8; 24 * 48],
-                ),
-                (
-                    n_q.as_str(),
-                    vec![2, 8],
-                    SafeTensorsDtype::BF16,
-                    bf16_bytes(&[1.0; 16]),
-                ),
-                (
-                    n_k.as_str(),
-                    vec![2, 8],
-                    SafeTensorsDtype::BF16,
-                    bf16_bytes(&[1.0; 16]),
-                ),
-            ],
-        );
-    }
 
     // Task 4 (TDD RED): attaching a fabricated ST sidecar flips the stub
     // flag and builds one block for layer 1; a missing sidecar errors and
