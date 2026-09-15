@@ -603,6 +603,41 @@ impl GpuInference for V41FusedEngine {
         Ok(())
     }
 
+    fn supports_dspark(&self) -> bool {
+        // Only when draft weights are actually attached: without them the
+        // model cannot draft and the caller must run plain decode.
+        self.model.has_dspark()
+    }
+
+    fn dspark_generate(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<BackendResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
+        if !self.model.has_dspark() {
+            return None;
+        }
+        // Drive the model's own DSpark loop against this engine's cache and
+        // CUDA backend: the draft/verify acceptance policy stays shared with
+        // the CPU path (one rule, so the documented "drafts token-identically
+        // to plain greedy" property holds on both backends) while every
+        // matmul underneath runs on the GPU.
+        Some(
+            DeepSeekV41Model::dspark_generate(
+                &self.model,
+                prompt,
+                &mut self.cache,
+                &self.backend,
+                max_tokens,
+                eos_token,
+                sampler,
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused DSpark: {e}"))),
+        )
+    }
+
     fn supports_hidden_states(&self) -> bool {
         true
     }
@@ -1689,6 +1724,71 @@ mod tests {
                 "hidden state diverged at {i}: gpu {g} vs cpu {c}"
             );
         }
+    }
+
+    // CAI-67: DSpark must be reachable through the fused engine. Before this,
+    // `Model::dspark_generate` defaulted to None and GpuModelWrapper never
+    // overrode it, so `--dspark` silently degraded to plain greedy on GPU
+    // while working on CPU -- a capability lost with no diagnostic.
+    #[test]
+    fn fused_engine_reports_dspark_support_from_attached_draft_weights() {
+        use crate::backend::GpuInference;
+        use crate::model::deepseek_v41::v41_test_fixture::{CTX, tiny_v41_model};
+
+        let mut engine = match V41FusedEngine::from_model(tiny_v41_model(1), CTX) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping: no CUDA device / fused init failed: {e}");
+                return;
+            }
+        };
+        // The tiny fixture carries no DSpark sidecar, so the engine must
+        // report "cannot draft" and hand the caller back to plain decode --
+        // NOT claim support and then fail mid-generation.
+        assert!(
+            !engine.supports_dspark(),
+            "no draft weights attached: the engine must not advertise DSpark"
+        );
+        let mut sampler = crate::sampling::Sampler::new(
+            crate::sampling::SamplerConfig {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            32,
+        );
+        assert!(
+            engine
+                .dspark_generate(&[1, 2], 4, 0, &mut sampler)
+                .is_none(),
+            "an engine without draft weights must return None (run plain \
+             decode), not an error and not a fabricated draft"
+        );
+    }
+
+    #[test]
+    fn dspark_seam_defaults_to_unsupported() {
+        struct Blind;
+        impl crate::backend::GpuInference for Blind {
+            fn forward(&mut self, _t: u32) -> BackendResult<Vec<f32>> {
+                Ok(vec![0.0])
+            }
+            fn prefill_token(&mut self, _t: u32) -> BackendResult<()> {
+                Ok(())
+            }
+            fn reset(&mut self) {}
+            fn position(&self) -> usize {
+                0
+            }
+        }
+        let mut b = Blind;
+        assert!(!b.supports_dspark());
+        let mut sampler =
+            crate::sampling::Sampler::new(crate::sampling::SamplerConfig::default(), 8);
+        assert!(
+            crate::backend::GpuInference::dspark_generate(&mut b, &[1], 2, 0, &mut sampler)
+                .is_none(),
+            "the default must be None so callers fall back to plain decode"
+        );
     }
 
     #[test]

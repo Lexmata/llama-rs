@@ -349,6 +349,38 @@ pub trait GpuInference: Send {
         None
     }
 
+    /// Whether this backend can drive V4.1 DSpark speculative decoding.
+    ///
+    /// Pure query, separate from [`Self::dspark_generate`] for the same
+    /// reason `supports_hidden_states` is separate: the driver consumes the
+    /// sequence, so it cannot double as a probe.
+    fn supports_dspark(&self) -> bool {
+        false
+    }
+
+    /// Drive V4.1 DSpark speculative decoding on this backend.
+    ///
+    /// `None` means "this backend cannot draft, run plain decode instead" —
+    /// the same contract `Model::dspark_generate` has, so
+    /// [`GpuModelWrapper`] can forward it unchanged. Backends that override
+    /// this must also override [`Self::supports_dspark`].
+    ///
+    /// The acceptance policy deliberately stays inside the model's
+    /// `dspark_generate` (shared with the CPU path) rather than being
+    /// reimplemented here: one draft/verify rule for both backends is the
+    /// whole point, and DSpark's contract is that it drafts
+    /// token-identically to plain greedy.
+    fn dspark_generate(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<BackendResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
+        let _ = (prompt, max_tokens, eos_token, sampler);
+        None
+    }
+
     /// This engine as an MTP [`crate::model::speculative::SpeculativeBackend`],
     /// if it can draft.
     ///
@@ -474,6 +506,46 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         ctx.kv_cache.seq_len = ctx.position;
 
         crate::tensor::Tensor::from_f32(&hidden, vec![hidden.len()]).map_err(Into::into)
+    }
+
+    /// V4.1 DSpark speculative decoding driven by the wrapped engine's own
+    /// [`GpuInference::dspark_generate`]. `None` means the engine cannot
+    /// draft, and `Engine` runs plain decode — the same contract the CPU
+    /// model's `dspark_generate` has.
+    ///
+    /// Without this override a fused V4.1 engine silently lost DSpark: the
+    /// `Model` default returns `None`, so `--dspark` degraded to plain greedy
+    /// on GPU while working on CPU.
+    ///
+    /// Probe first, mutate after: `supports_dspark` is the pure question, so
+    /// a backend that cannot speculate is left untouched (identical
+    /// discipline to `Self::mtp_generate`). The engine is reset before
+    /// drafting because DSpark prefills the prompt itself from position 0,
+    /// and a leftover position would attend over another sequence's KV.
+    fn dspark_generate(
+        &self,
+        prompt: &[u32],
+        _ctx: &mut crate::model::InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<crate::model::ModelResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
+        let mut gpu = match self.gpu.lock() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                return Some(Err(crate::model::ModelError::ConfigError(format!(
+                    "GPU inference lock poisoned: {e}"
+                ))));
+            }
+        };
+        if !gpu.supports_dspark() {
+            return None;
+        }
+        gpu.reset();
+        Some(
+            gpu.dspark_generate(prompt, max_tokens, eos_token, sampler)?
+                .map_err(|e| crate::model::ModelError::ConfigError(e.to_string())),
+        )
     }
 
     fn config(&self) -> &crate::model::ModelConfig {
