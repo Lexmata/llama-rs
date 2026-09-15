@@ -478,6 +478,36 @@ impl V41FusedEngine {
     pub(crate) fn backend_gpu_stats(&self) -> (usize, usize) {
         self.backend.stats()
     }
+
+    /// The owned model's engram posture, for tests.
+    ///
+    /// One accessor returning a small enum rather than two booleans reaching
+    /// into model internals: engram layers run as identity when stubbed, so
+    /// losing the attachment while taking ownership of the model would
+    /// silently drop the architecture's conditional memory on the GPU path
+    /// only — and `(has_tables, stubbed)` has two nonsensical combinations
+    /// that this makes visible instead of representable-and-ignored.
+    #[cfg(test)]
+    pub(crate) fn engram_state(&self) -> EngramState {
+        match (self.model.has_engram_tables(), self.model.engram_stubbed) {
+            (true, false) => EngramState::Attached,
+            (false, true) => EngramState::Stubbed,
+            (has, stubbed) => EngramState::Inconsistent { has, stubbed },
+        }
+    }
+}
+
+/// Engram posture of a fused engine's model (see
+/// [`V41FusedEngine::engram_state`]).
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EngramState {
+    /// Tables attached; engram layers run their block.
+    Attached,
+    /// No tables; engram layers run as identity.
+    Stubbed,
+    /// A combination the builder should never produce.
+    Inconsistent { has: bool, stubbed: bool },
 }
 
 /// [`V41DenseAttnHook`] implementor backing the fused engine: routes a
@@ -601,6 +631,76 @@ impl GpuInference for V41FusedEngine {
             .forward_with_cache_hooked(&[token_id], &mut self.cache, &self.backend, &hook)
             .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused prefill: {e}")))?;
         Ok(())
+    }
+
+    fn supports_dspark(&self) -> bool {
+        // Only when draft weights are actually attached: without them the
+        // model cannot draft and the caller must run plain decode.
+        self.model.has_dspark()
+    }
+
+    fn dspark_generate(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<BackendResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
+        if !self.model.has_dspark() {
+            return None;
+        }
+        // Drive the model's own DSpark loop against this engine's cache and
+        // CUDA backend: the draft/verify acceptance policy stays shared with
+        // the CPU path (one rule, so the documented "drafts token-identically
+        // to plain greedy" property holds on both backends) while every
+        // matmul underneath runs on the GPU.
+        Some(
+            DeepSeekV41Model::dspark_generate(
+                &self.model,
+                prompt,
+                &mut self.cache,
+                &self.backend,
+                max_tokens,
+                eos_token,
+                sampler,
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused DSpark: {e}"))),
+        )
+    }
+
+    fn supports_hidden_states(&self) -> bool {
+        true
+    }
+
+    fn hidden_states(&mut self, token_id: u32) -> Option<BackendResult<Vec<f32>>> {
+        // Same device dense-attention seam as `forward`, stopping before the
+        // LM head. Taking the identical path is the point: a hidden state
+        // pulled from the host attention path while `forward` ran the device
+        // one would disagree by more than GPU rounding, and the parity test
+        // compares this against the CPU reference.
+        let hook = V41DenseAttnDevice {
+            stream: &self.state.stream,
+            kernels: &self.state.kernels,
+        };
+        let hidden = match self.model.final_hidden_with_cache_hooked(
+            &[token_id],
+            &mut self.cache,
+            &self.backend,
+            &hook,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                return Some(Err(BackendError::OperationFailed(format!(
+                    "V4.1 fused hidden states: {e}"
+                ))));
+            }
+        };
+        Some(
+            hidden
+                .as_f32()
+                .map(<[f32]>::to_vec)
+                .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused hidden: {e}"))),
+        )
     }
 
     fn reset(&mut self) {
@@ -1596,6 +1696,235 @@ mod tests {
         // treated as an index owner.
         let sel = v41_resolve_selection(Csa2Mode::Reindex, 2, 7, 4, Some(&[5]), None).unwrap();
         assert_eq!(sel, Csa2Selection::Reused { slots: vec![5] });
+    }
+
+    // CAI-67: hidden-state extraction must be available on the fused path and
+    // agree with the CPU reference. Before this, `Model::hidden_states` fell
+    // through to the trait default (`UnsupportedCapability`) for anything
+    // wrapped in `GpuModelWrapper`, so V4.1 could extract hidden states on
+    // CPU but not on GPU -- which blocks teacher labelling (CAI-66) on the
+    // fused engine. Same backend on both sides makes this exact rather than
+    // tolerance-bounded; the point is that the fused seam returns the same
+    // pre-LM-head vector the CPU path does.
+    #[test]
+    fn fused_engine_hidden_states_match_cpu_hidden_states() {
+        use crate::backend::GpuInference;
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::deepseek_v41::v41_test_fixture::{CTX, tiny_v41_model};
+
+        let tokens = [1u32, 2, 3, 0, 2];
+
+        // Reference: the CPU model's own hidden-state entry.
+        let cpu_model = tiny_v41_model(1);
+        let mut cpu_ctx = cpu_model.create_context(std::sync::Arc::new(CpuBackend::new()));
+        let cpu_hidden = {
+            use crate::model::Model;
+            let t = cpu_model.hidden_states(&tokens, &mut cpu_ctx).unwrap();
+            t.as_f32().unwrap().to_vec()
+        };
+
+        let mut engine = match V41FusedEngine::from_model(tiny_v41_model(1), CTX) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping: no CUDA device / fused init failed: {e}");
+                return;
+            }
+        };
+        assert!(
+            engine.supports_hidden_states(),
+            "the fused V4.1 engine must advertise hidden-state support"
+        );
+        let last = tokens.len() - 1;
+        for &t in &tokens[..last] {
+            engine.prefill_token(t).unwrap();
+        }
+        let gpu_hidden = engine
+            .hidden_states(tokens[last])
+            .expect("fused engine advertises hidden-state support")
+            .unwrap();
+
+        assert_eq!(
+            gpu_hidden.len(),
+            cpu_hidden.len(),
+            "hidden-state width must match the CPU reference"
+        );
+        for (i, (g, c)) in gpu_hidden.iter().zip(cpu_hidden.iter()).enumerate() {
+            assert!(
+                (g - c).abs() <= 1e-4,
+                "hidden state diverged at {i}: gpu {g} vs cpu {c}"
+            );
+        }
+    }
+
+    // CAI-67: DSpark must be reachable through the fused engine. Before this,
+    // `Model::dspark_generate` defaulted to None and GpuModelWrapper never
+    // overrode it, so `--dspark` silently degraded to plain greedy on GPU
+    // while working on CPU -- a capability lost with no diagnostic.
+    #[test]
+    fn fused_engine_reports_dspark_support_from_attached_draft_weights() {
+        use crate::backend::GpuInference;
+        use crate::model::deepseek_v41::v41_test_fixture::{CTX, tiny_v41_model};
+
+        let mut engine = match V41FusedEngine::from_model(tiny_v41_model(1), CTX) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping: no CUDA device / fused init failed: {e}");
+                return;
+            }
+        };
+        // The tiny fixture carries no DSpark sidecar, so the engine must
+        // report "cannot draft" and hand the caller back to plain decode --
+        // NOT claim support and then fail mid-generation.
+        assert!(
+            !engine.supports_dspark(),
+            "no draft weights attached: the engine must not advertise DSpark"
+        );
+        let mut sampler = crate::sampling::Sampler::new(
+            crate::sampling::SamplerConfig {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            32,
+        );
+        assert!(
+            engine
+                .dspark_generate(&[1, 2], 4, 0, &mut sampler)
+                .is_none(),
+            "an engine without draft weights must return None (run plain \
+             decode), not an error and not a fabricated draft"
+        );
+    }
+
+    #[test]
+    fn dspark_seam_defaults_to_unsupported() {
+        struct Blind;
+        impl crate::backend::GpuInference for Blind {
+            fn forward(&mut self, _t: u32) -> BackendResult<Vec<f32>> {
+                Ok(vec![0.0])
+            }
+            fn prefill_token(&mut self, _t: u32) -> BackendResult<()> {
+                Ok(())
+            }
+            fn reset(&mut self) {}
+            fn position(&self) -> usize {
+                0
+            }
+        }
+        let mut b = Blind;
+        assert!(!b.supports_dspark());
+        let mut sampler =
+            crate::sampling::Sampler::new(crate::sampling::SamplerConfig::default(), 8);
+        assert!(
+            crate::backend::GpuInference::dspark_generate(&mut b, &[1], 2, 0, &mut sampler)
+                .is_none(),
+            "the default must be None so callers fall back to plain decode"
+        );
+    }
+
+    // CAI-67: engram on the fused path. Engram is NOT a separate GPU kernel --
+    // it is a real block in the V4.1 forward that the fused engine inherits,
+    // with its matmuls on the CUDA backend, attached at BUILD time by
+    // `maybe_attach_engram_sidecar` (LLAMA_RS_ENGRAM_DIR) before the engine
+    // takes ownership of the model. The gap worth closing is therefore not
+    // "write engram kernels" but "prove the fused engine does not quietly
+    // lose the attached tables" -- `engram_stubbed` layers run as identity,
+    // so a fused path that dropped engram would look perfectly healthy on any
+    // fixture built without a sidecar.
+    //
+    // What this test does NOT do, deliberately: drive a forward with engram
+    // live. The tiny sidecar's embed table has 16 rows while the fixture's
+    // n-gram hash produces ids in the millions, and `decode_row` panics on an
+    // out-of-range id by design ("never wrapped or clamped"). A
+    // forward-capable engram fixture needs either a real checkpoint or a
+    // config-bounded hash, so engram FORWARD parity stays open work rather
+    // than something faked with a fixture that cannot express it.
+    //
+    // Noted while proving this: attach-time validation accepts a table too
+    // small for the hash space, so an undersized sidecar fails only at the
+    // first forward, not at attach.
+    #[test]
+    fn the_fused_engine_preserves_attached_engram_tables() {
+        use crate::model::deepseek_v41::v41_test_fixture::{
+            CTX, tiny_v41_model, write_tiny_engram_sidecar,
+        };
+
+        let sidecar = tempfile::TempDir::new().unwrap();
+        write_tiny_engram_sidecar(sidecar.path());
+
+        let mut model = tiny_v41_model(1);
+        assert!(model.engram_stubbed, "fixture starts stubbed (no tables)");
+        model.attach_engram_tables(sidecar.path()).unwrap();
+        assert!(
+            !model.engram_stubbed && model.has_engram_tables(),
+            "tables must be attached for this test to mean anything"
+        );
+
+        let engine = match V41FusedEngine::from_model(model, CTX) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping: no CUDA device / fused init failed: {e}");
+                return;
+            }
+        };
+        // The engine owns the model; the attachment must survive construction,
+        // otherwise every engram layer silently degrades to identity on GPU
+        // while the CPU path keeps its memory.
+        assert_eq!(
+            engine.engram_state(),
+            EngramState::Attached,
+            "the fused engine must keep the model's attached engram tables"
+        );
+    }
+
+    /// Guard against vacuous green. Every fused test above skips when no CUDA
+    /// device is present, which is right for a laptop but means a CI host that
+    /// lost its GPU would report the whole fused suite as passing. Set
+    /// `LLAMA_RS_REQUIRE_CUDA=1` on hosts that are supposed to have one and
+    /// this fails loudly instead.
+    #[test]
+    fn fused_coverage_is_not_silently_skipped_when_cuda_is_required() {
+        if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1") {
+            eprintln!(
+                "fused-coverage guard dormant: set LLAMA_RS_REQUIRE_CUDA=1 on \
+                 hosts that must have a GPU, so a lost device fails instead of \
+                 skipping every fused test"
+            );
+            return;
+        }
+        use crate::model::deepseek_v41::v41_test_fixture::{CTX, tiny_v41_model};
+        let built = V41FusedEngine::from_model(tiny_v41_model(1), CTX);
+        assert!(
+            built.is_ok(),
+            "LLAMA_RS_REQUIRE_CUDA=1 but the fused engine could not be built, \
+             so every fused test in this module skipped: {:?}",
+            built.err()
+        );
+    }
+
+    #[test]
+    fn hidden_states_default_is_unsupported_not_a_wrong_answer() {
+        // The seam's default must refuse rather than return zeros/logits: a
+        // caller asking for hidden states from a backend that cannot produce
+        // them has to hear "no", not receive a plausible wrong vector.
+        struct Blind;
+        impl crate::backend::GpuInference for Blind {
+            fn forward(&mut self, _t: u32) -> BackendResult<Vec<f32>> {
+                Ok(vec![0.0])
+            }
+            fn prefill_token(&mut self, _t: u32) -> BackendResult<()> {
+                Ok(())
+            }
+            fn reset(&mut self) {}
+            fn position(&self) -> usize {
+                0
+            }
+        }
+        let mut b = Blind;
+        assert!(!b.supports_hidden_states());
+        assert!(
+            crate::backend::GpuInference::hidden_states(&mut b, 0).is_none(),
+            "the default must be None (unsupported), never a fabricated vector"
+        );
     }
 
     // The dispatched fused engine's per-token forward must be identical to

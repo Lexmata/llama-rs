@@ -323,6 +323,64 @@ pub trait GpuInference: Send {
         None
     }
 
+    /// Whether this backend can serve [`Self::hidden_states`].
+    ///
+    /// Pure query, deliberately separate from `hidden_states` itself: that
+    /// method *computes* (it advances the KV cache), so it cannot double as
+    /// a capability probe the way `as_speculative` can. `GpuModelWrapper`
+    /// checks this before touching engine state.
+    fn supports_hidden_states(&self) -> bool {
+        false
+    }
+
+    /// Last token's post-final-norm hidden state, for backends that can
+    /// serve hidden-state extraction off the same path as [`Self::forward`].
+    ///
+    /// Default `None` — "this backend cannot extract hidden states", which
+    /// [`GpuModelWrapper`] turns into the `Model` trait's
+    /// `UnsupportedCapability` error rather than a wrong answer. Only
+    /// backends whose forward can stop before the LM head override it, and
+    /// they must also override [`Self::supports_hidden_states`].
+    ///
+    /// Returning the vector (not a tensor) keeps this seam consistent with
+    /// [`Self::forward`], which also hands back a plain `Vec<f32>`.
+    fn hidden_states(&mut self, token_id: u32) -> Option<BackendResult<Vec<f32>>> {
+        let _ = token_id;
+        None
+    }
+
+    /// Whether this backend can drive V4.1 DSpark speculative decoding.
+    ///
+    /// Pure query, separate from [`Self::dspark_generate`] for the same
+    /// reason `supports_hidden_states` is separate: the driver consumes the
+    /// sequence, so it cannot double as a probe.
+    fn supports_dspark(&self) -> bool {
+        false
+    }
+
+    /// Drive V4.1 DSpark speculative decoding on this backend.
+    ///
+    /// `None` means "this backend cannot draft, run plain decode instead" —
+    /// the same contract `Model::dspark_generate` has, so
+    /// [`GpuModelWrapper`] can forward it unchanged. Backends that override
+    /// this must also override [`Self::supports_dspark`].
+    ///
+    /// The acceptance policy deliberately stays inside the model's
+    /// `dspark_generate` (shared with the CPU path) rather than being
+    /// reimplemented here: one draft/verify rule for both backends is the
+    /// whole point, and DSpark's contract is that it drafts
+    /// token-identically to plain greedy.
+    fn dspark_generate(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<BackendResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
+        let _ = (prompt, max_tokens, eos_token, sampler);
+        None
+    }
+
     /// This engine as an MTP [`crate::model::speculative::SpeculativeBackend`],
     /// if it can draft.
     ///
@@ -394,6 +452,127 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         crate::tensor::Tensor::from_f32(&logits_vec, vec![logits_vec.len()]).map_err(|e| e.into())
     }
 
+    /// Hidden-state extraction served by the wrapped engine's own
+    /// [`GpuInference::hidden_states`], mirroring what `Self::forward` does
+    /// for logits: prefill everything but the last token, then take the last
+    /// token's post-final-norm vector.
+    ///
+    /// When the engine cannot extract hidden states the wrapper falls
+    /// through to the `Model` trait's `UnsupportedCapability` error instead
+    /// of inventing an answer — a caller asking for hidden states must not
+    /// silently receive logits or zeros.
+    ///
+    /// The engine's position is reset on a fresh sequence for the same
+    /// reason `Self::forward` resets: a leftover position would make the
+    /// prompt attend over another sequence's KV.
+    fn hidden_states(
+        &self,
+        tokens: &[u32],
+        ctx: &mut crate::model::InferenceContext,
+    ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+        let mut gpu = self.gpu.lock().map_err(|e| {
+            crate::model::ModelError::ConfigError(format!("GPU inference lock poisoned: {e}"))
+        })?;
+
+        if tokens.is_empty() {
+            return Err(crate::model::ModelError::ConfigError(
+                "No tokens to process".into(),
+            ));
+        }
+
+        // Ask before mutating: an unsupported engine must leave state
+        // untouched (same discipline as `mtp_generate`), and the probe has
+        // to be the pure query — `hidden_states` itself computes.
+        if !gpu.supports_hidden_states() {
+            return Err(crate::model::ModelError::UnsupportedCapability(
+                "hidden-state extraction not supported by this GPU engine".into(),
+            ));
+        }
+
+        let last_idx = tokens.len() - 1;
+        if ctx.position == 0 && gpu.position() > 0 {
+            gpu.reset();
+        }
+        gpu.prefill_tokens(&tokens[..last_idx])?;
+        // Defensive, not redundant: `supports_hidden_states` answered yes a
+        // moment ago, so a `None` here means the engine contradicts its own
+        // probe. `ConfigError`, NOT `UnsupportedCapability`: the latter means
+        // "this backend cannot, fall back" and callers are entitled to absorb
+        // it silently, which would bury an engine bug. Matches the DSpark
+        // contradiction branch below so one failure class has one variant.
+        let Some(hidden) = gpu.hidden_states(tokens[last_idx]) else {
+            return Err(crate::model::ModelError::ConfigError(
+                "GPU engine advertised hidden-state support then declined to \
+                 produce a hidden state"
+                    .into(),
+            ));
+        };
+        // `?` on purpose: ModelError::Backend(#[from] BackendError) preserves
+        // the variant and source chain, which stringifying into ConfigError
+        // would throw away (callers match on Backend to tell OOM from config).
+        let hidden = hidden?;
+        ctx.position += tokens.len();
+        ctx.kv_cache.seq_len = ctx.position;
+
+        crate::tensor::Tensor::from_f32(&hidden, vec![hidden.len()]).map_err(Into::into)
+    }
+
+    /// V4.1 DSpark speculative decoding driven by the wrapped engine's own
+    /// [`GpuInference::dspark_generate`]. `None` means the engine cannot
+    /// draft, and `Engine` runs plain decode — the same contract the CPU
+    /// model's `dspark_generate` has.
+    ///
+    /// Without this override a fused V4.1 engine silently lost DSpark: the
+    /// `Model` default returns `None`, so `--dspark` degraded to plain greedy
+    /// on GPU while working on CPU.
+    ///
+    /// Probe first, mutate after: `supports_dspark` is the pure question, so
+    /// a backend that cannot speculate is left untouched (identical
+    /// discipline to `Self::mtp_generate`). The engine is reset only when it
+    /// holds a previous sequence's position, because DSpark prefills the
+    /// prompt itself from 0 and a leftover position would attend over that
+    /// sequence's KV.
+    fn dspark_generate(
+        &self,
+        prompt: &[u32],
+        _ctx: &mut crate::model::InferenceContext,
+        max_tokens: usize,
+        eos_token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Option<crate::model::ModelResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
+        let mut gpu = match self.gpu.lock() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                return Some(Err(crate::model::ModelError::ConfigError(format!(
+                    "GPU inference lock poisoned: {e}"
+                ))));
+            }
+        };
+        if !gpu.supports_dspark() {
+            return None;
+        }
+        // Conditional, matching `Self::mtp_generate` exactly: DSpark prefills
+        // the prompt from position 0, so a leftover position would attend over
+        // the previous sequence's KV — but a fresh engine needs no reset, and
+        // this path advertises itself as leaving unsupported engines alone.
+        if gpu.position() > 0 {
+            gpu.reset();
+        }
+        // Past the probe and past the reset, a `None` is the engine
+        // contradicting `supports_dspark`. Returning `None` here would mean
+        // "run plain decode" *after* having discarded the engine's state, which
+        // is precisely what the probe-before-mutate contract promises cannot
+        // happen — so surface it instead (same posture as `hidden_states`).
+        let Some(drafted) = gpu.dspark_generate(prompt, max_tokens, eos_token, sampler) else {
+            return Some(Err(crate::model::ModelError::ConfigError(
+                "GPU engine advertised DSpark support then declined to draft".into(),
+            )));
+        };
+        // From<BackendError>, so the Backend variant and its source survive
+        // instead of being flattened into a ConfigError string.
+        Some(drafted.map_err(crate::model::ModelError::from))
+    }
+
     fn config(&self) -> &crate::model::ModelConfig {
         &self.config
     }
@@ -452,5 +631,121 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         Some(crate::model::speculative::mtp_generate(
             driver, prompt, max_tokens, eos_token, sampler,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GpuInference, GpuModelWrapper};
+    use crate::backend::BackendResult;
+    use crate::model::Model;
+
+    /// Engine that supports neither optional capability and records every
+    /// state-mutating call, so a test can assert the wrapper really left it
+    /// alone rather than merely returning the right error afterwards.
+    #[derive(Default)]
+    struct SpyEngine {
+        resets: usize,
+        prefills: usize,
+    }
+
+    impl GpuInference for SpyEngine {
+        fn forward(&mut self, _token_id: u32) -> BackendResult<Vec<f32>> {
+            Ok(vec![0.0])
+        }
+        fn prefill_token(&mut self, _token_id: u32) -> BackendResult<()> {
+            self.prefills += 1;
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.resets += 1;
+        }
+        /// Nonzero on purpose. Both reset sites are gated on
+        /// `gpu.position() > 0`, so a spy reporting 0 could never observe a
+        /// reset and the `resets == 0` assertions below would hold even if the
+        /// capability probes were deleted — the guard would not guard. With a
+        /// nonzero position, bypassing a probe fires `reset()` and fails the
+        /// test, which is the whole point of these cases.
+        fn position(&self) -> usize {
+            7
+        }
+    }
+
+    fn wrapper() -> GpuModelWrapper<SpyEngine> {
+        GpuModelWrapper::new(
+            SpyEngine::default(),
+            crate::model::ModelConfig::default(),
+            crate::model::Architecture::Llama,
+        )
+    }
+
+    /// The probe/driver split exists so an unsupported engine is untouched.
+    /// Returning the error is half the contract; not having prefilled or reset
+    /// on the way to it is the other half, and only this asserts it.
+    #[test]
+    fn hidden_states_on_an_unsupported_engine_errors_without_touching_it() {
+        let w = wrapper();
+        let mut ctx = crate::model::InferenceContext::new(
+            &crate::model::ModelConfig::default(),
+            std::sync::Arc::new(crate::backend::cpu::CpuBackend::new()),
+        );
+        let err = w
+            .hidden_states(&[1, 2, 3], &mut ctx)
+            .expect_err("an engine without hidden-state support must not answer");
+        assert!(
+            matches!(err, crate::model::ModelError::UnsupportedCapability(_)),
+            "expected UnsupportedCapability, got {err:?}"
+        );
+        let spy = w.gpu.lock().expect("spy lock");
+        assert_eq!(spy.prefills, 0, "must not prefill before the probe passes");
+        assert_eq!(spy.resets, 0, "must not reset an engine it cannot use");
+        assert_eq!(
+            ctx.position, 0,
+            "ctx must not advance on an unsupported path"
+        );
+    }
+
+    #[test]
+    fn dspark_on_an_unsupported_engine_declines_without_touching_it() {
+        let w = wrapper();
+        let mut ctx = crate::model::InferenceContext::new(
+            &crate::model::ModelConfig::default(),
+            std::sync::Arc::new(crate::backend::cpu::CpuBackend::new()),
+        );
+        let mut sampler =
+            crate::sampling::Sampler::new(crate::sampling::SamplerConfig::default(), 8);
+        assert!(
+            w.dspark_generate(&[1, 2], &mut ctx, 4, 0, &mut sampler)
+                .is_none(),
+            "None means 'run plain decode', which is what an engine without \
+             draft weights must produce"
+        );
+        let spy = w.gpu.lock().expect("spy lock");
+        // `reset` is the ONLY observable side effect on this path — the
+        // wrapper's DSpark branch never prefills — so asserting on prefills
+        // here would be decorative. This assertion carries the guard, and a
+        // deleted probe trips it (verified by mutation).
+        assert_eq!(
+            spy.resets, 0,
+            "must not reset an engine it cannot draft with"
+        );
+    }
+
+    /// An empty token slice is a caller bug, and it must be caught before the
+    /// capability probe so the diagnostic names the real problem.
+    #[test]
+    fn hidden_states_rejects_an_empty_prompt() {
+        let w = wrapper();
+        let mut ctx = crate::model::InferenceContext::new(
+            &crate::model::ModelConfig::default(),
+            std::sync::Arc::new(crate::backend::cpu::CpuBackend::new()),
+        );
+        let err = w
+            .hidden_states(&[], &mut ctx)
+            .expect_err("empty is invalid");
+        assert!(
+            matches!(err, crate::model::ModelError::ConfigError(_)),
+            "expected ConfigError for an empty prompt, got {err:?}"
+        );
     }
 }
