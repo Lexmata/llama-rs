@@ -3116,6 +3116,34 @@ impl DeepSeekV41Model {
         )
     }
 
+    /// [`Self::final_hidden_with_cache`] with the same device override for
+    /// dense-layer attention that [`Self::forward_with_cache_hooked`] uses.
+    ///
+    /// Exists so the fused CUDA engine can serve `hidden_states` off the
+    /// *same* path its `forward` runs: without this, hidden-state extraction
+    /// on the fused engine would either be unavailable (the `Model` trait
+    /// default errors with `UnsupportedCapability`) or silently take the host
+    /// attention path while `forward` took the device one, so the two would
+    /// disagree by more than GPU rounding.
+    ///
+    /// Returns the last token's post-`output_norm` hidden state — the vector
+    /// the LM head consumes — which is what teacher-labelling and embedding
+    /// extraction want.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError`] on the same conditions as
+    /// [`Self::final_hidden_with_cache`], plus any error the hook surfaces.
+    pub fn final_hidden_with_cache_hooked(
+        &self,
+        tokens: &[u32],
+        cache: &mut DeepSeekV41Cache,
+        backend: &dyn Backend,
+        dense_hook: &dyn V41DenseAttnHook,
+    ) -> ModelResult<Tensor> {
+        self.final_hidden_inner(tokens, cache, backend, None, Some(dense_hook))
+    }
+
     /// Feed tokens through the full stack, returning the last token's
     /// post-`output_norm` hidden state. Extends `cache.seq_len` one slot
     /// per successful token (a mid-batch error leaves the cache

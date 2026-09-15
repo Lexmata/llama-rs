@@ -323,6 +323,32 @@ pub trait GpuInference: Send {
         None
     }
 
+    /// Whether this backend can serve [`Self::hidden_states`].
+    ///
+    /// Pure query, deliberately separate from `hidden_states` itself: that
+    /// method *computes* (it advances the KV cache), so it cannot double as
+    /// a capability probe the way `as_speculative` can. `GpuModelWrapper`
+    /// checks this before touching engine state.
+    fn supports_hidden_states(&self) -> bool {
+        false
+    }
+
+    /// Last token's post-final-norm hidden state, for backends that can
+    /// serve hidden-state extraction off the same path as [`Self::forward`].
+    ///
+    /// Default `None` — "this backend cannot extract hidden states", which
+    /// [`GpuModelWrapper`] turns into the `Model` trait's
+    /// `UnsupportedCapability` error rather than a wrong answer. Only
+    /// backends whose forward can stop before the LM head override it, and
+    /// they must also override [`Self::supports_hidden_states`].
+    ///
+    /// Returning the vector (not a tensor) keeps this seam consistent with
+    /// [`Self::forward`], which also hands back a plain `Vec<f32>`.
+    fn hidden_states(&mut self, token_id: u32) -> Option<BackendResult<Vec<f32>>> {
+        let _ = token_id;
+        None
+    }
+
     /// This engine as an MTP [`crate::model::speculative::SpeculativeBackend`],
     /// if it can draft.
     ///
@@ -392,6 +418,62 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         ctx.kv_cache.seq_len = ctx.position;
 
         crate::tensor::Tensor::from_f32(&logits_vec, vec![logits_vec.len()]).map_err(|e| e.into())
+    }
+
+    /// Hidden-state extraction served by the wrapped engine's own
+    /// [`GpuInference::hidden_states`], mirroring what `Self::forward` does
+    /// for logits: prefill everything but the last token, then take the last
+    /// token's post-final-norm vector.
+    ///
+    /// When the engine cannot extract hidden states the wrapper falls
+    /// through to the `Model` trait's `UnsupportedCapability` error instead
+    /// of inventing an answer — a caller asking for hidden states must not
+    /// silently receive logits or zeros.
+    ///
+    /// The engine's position is reset on a fresh sequence for the same
+    /// reason `Self::forward` resets: a leftover position would make the
+    /// prompt attend over another sequence's KV.
+    fn hidden_states(
+        &self,
+        tokens: &[u32],
+        ctx: &mut crate::model::InferenceContext,
+    ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+        let mut gpu = self.gpu.lock().map_err(|e| {
+            crate::model::ModelError::ConfigError(format!("GPU inference lock poisoned: {e}"))
+        })?;
+
+        if tokens.is_empty() {
+            return Err(crate::model::ModelError::ConfigError(
+                "No tokens to process".into(),
+            ));
+        }
+
+        // Ask before mutating: an unsupported engine must leave state
+        // untouched (same discipline as `mtp_generate`), and the probe has
+        // to be the pure query — `hidden_states` itself computes.
+        if !gpu.supports_hidden_states() {
+            return Err(crate::model::ModelError::UnsupportedCapability(
+                "hidden-state extraction not supported by this GPU engine".into(),
+            ));
+        }
+
+        let last_idx = tokens.len() - 1;
+        if ctx.position == 0 && gpu.position() > 0 {
+            gpu.reset();
+        }
+        gpu.prefill_tokens(&tokens[..last_idx])?;
+        let hidden = gpu
+            .hidden_states(tokens[last_idx])
+            .ok_or_else(|| {
+                crate::model::ModelError::UnsupportedCapability(
+                    "hidden-state extraction not supported by this GPU engine".into(),
+                )
+            })?
+            .map_err(|e| crate::model::ModelError::ConfigError(e.to_string()))?;
+        ctx.position += tokens.len();
+        ctx.kv_cache.seq_len = ctx.position;
+
+        crate::tensor::Tensor::from_f32(&hidden, vec![hidden.len()]).map_err(Into::into)
     }
 
     fn config(&self) -> &crate::model::ModelConfig {

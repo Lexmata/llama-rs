@@ -603,6 +603,41 @@ impl GpuInference for V41FusedEngine {
         Ok(())
     }
 
+    fn supports_hidden_states(&self) -> bool {
+        true
+    }
+
+    fn hidden_states(&mut self, token_id: u32) -> Option<BackendResult<Vec<f32>>> {
+        // Same device dense-attention seam as `forward`, stopping before the
+        // LM head. Taking the identical path is the point: a hidden state
+        // pulled from the host attention path while `forward` ran the device
+        // one would disagree by more than GPU rounding, and the parity test
+        // compares this against the CPU reference.
+        let hook = V41DenseAttnDevice {
+            stream: &self.state.stream,
+            kernels: &self.state.kernels,
+        };
+        let hidden = match self.model.final_hidden_with_cache_hooked(
+            &[token_id],
+            &mut self.cache,
+            &self.backend,
+            &hook,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                return Some(Err(BackendError::OperationFailed(format!(
+                    "V4.1 fused hidden states: {e}"
+                ))));
+            }
+        };
+        Some(
+            hidden
+                .as_f32()
+                .map(<[f32]>::to_vec)
+                .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused hidden: {e}"))),
+        )
+    }
+
     fn reset(&mut self) {
         // Forget all cached positions in place. `DeepSeekV41Cache::reset`
         // rewinds exactly the state a fresh `create_cache` would (window
@@ -1596,6 +1631,90 @@ mod tests {
         // treated as an index owner.
         let sel = v41_resolve_selection(Csa2Mode::Reindex, 2, 7, 4, Some(&[5]), None).unwrap();
         assert_eq!(sel, Csa2Selection::Reused { slots: vec![5] });
+    }
+
+    // CAI-67: hidden-state extraction must be available on the fused path and
+    // agree with the CPU reference. Before this, `Model::hidden_states` fell
+    // through to the trait default (`UnsupportedCapability`) for anything
+    // wrapped in `GpuModelWrapper`, so V4.1 could extract hidden states on
+    // CPU but not on GPU -- which blocks teacher labelling (CAI-66) on the
+    // fused engine. Same backend on both sides makes this exact rather than
+    // tolerance-bounded; the point is that the fused seam returns the same
+    // pre-LM-head vector the CPU path does.
+    #[test]
+    fn fused_engine_hidden_states_match_cpu_hidden_states() {
+        use crate::backend::GpuInference;
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::deepseek_v41::v41_test_fixture::{CTX, tiny_v41_model};
+
+        let tokens = [1u32, 2, 3, 0, 2];
+
+        // Reference: the CPU model's own hidden-state entry.
+        let cpu_model = tiny_v41_model(1);
+        let mut cpu_ctx = cpu_model.create_context(std::sync::Arc::new(CpuBackend::new()));
+        let cpu_hidden = {
+            use crate::model::Model;
+            let t = cpu_model.hidden_states(&tokens, &mut cpu_ctx).unwrap();
+            t.as_f32().unwrap().to_vec()
+        };
+
+        let mut engine = match V41FusedEngine::from_model(tiny_v41_model(1), CTX) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping: no CUDA device / fused init failed: {e}");
+                return;
+            }
+        };
+        assert!(
+            engine.supports_hidden_states(),
+            "the fused V4.1 engine must advertise hidden-state support"
+        );
+        let last = tokens.len() - 1;
+        for &t in &tokens[..last] {
+            engine.prefill_token(t).unwrap();
+        }
+        let gpu_hidden = engine
+            .hidden_states(tokens[last])
+            .expect("fused engine advertises hidden-state support")
+            .unwrap();
+
+        assert_eq!(
+            gpu_hidden.len(),
+            cpu_hidden.len(),
+            "hidden-state width must match the CPU reference"
+        );
+        for (i, (g, c)) in gpu_hidden.iter().zip(cpu_hidden.iter()).enumerate() {
+            assert!(
+                (g - c).abs() <= 1e-4,
+                "hidden state diverged at {i}: gpu {g} vs cpu {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_states_default_is_unsupported_not_a_wrong_answer() {
+        // The seam's default must refuse rather than return zeros/logits: a
+        // caller asking for hidden states from a backend that cannot produce
+        // them has to hear "no", not receive a plausible wrong vector.
+        struct Blind;
+        impl crate::backend::GpuInference for Blind {
+            fn forward(&mut self, _t: u32) -> BackendResult<Vec<f32>> {
+                Ok(vec![0.0])
+            }
+            fn prefill_token(&mut self, _t: u32) -> BackendResult<()> {
+                Ok(())
+            }
+            fn reset(&mut self) {}
+            fn position(&self) -> usize {
+                0
+            }
+        }
+        let mut b = Blind;
+        assert!(!b.supports_hidden_states());
+        assert!(
+            crate::backend::GpuInference::hidden_states(&mut b, 0).is_none(),
+            "the default must be None (unsupported), never a fabricated vector"
+        );
     }
 
     // The dispatched fused engine's per-token forward must be identical to
