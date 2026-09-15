@@ -494,14 +494,23 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
             gpu.reset();
         }
         gpu.prefill_tokens(&tokens[..last_idx])?;
-        let hidden = gpu
-            .hidden_states(tokens[last_idx])
-            .ok_or_else(|| {
-                crate::model::ModelError::UnsupportedCapability(
-                    "hidden-state extraction not supported by this GPU engine".into(),
-                )
-            })?
-            .map_err(|e| crate::model::ModelError::ConfigError(e.to_string()))?;
+        // Defensive, not redundant: `supports_hidden_states` answered yes a
+        // moment ago, so a `None` here means the engine contradicts its own
+        // probe. `ConfigError`, NOT `UnsupportedCapability`: the latter means
+        // "this backend cannot, fall back" and callers are entitled to absorb
+        // it silently, which would bury an engine bug. Matches the DSpark
+        // contradiction branch below so one failure class has one variant.
+        let Some(hidden) = gpu.hidden_states(tokens[last_idx]) else {
+            return Err(crate::model::ModelError::ConfigError(
+                "GPU engine advertised hidden-state support then declined to \
+                 produce a hidden state"
+                    .into(),
+            ));
+        };
+        // `?` on purpose: ModelError::Backend(#[from] BackendError) preserves
+        // the variant and source chain, which stringifying into ConfigError
+        // would throw away (callers match on Backend to tell OOM from config).
+        let hidden = hidden?;
         ctx.position += tokens.len();
         ctx.kv_cache.seq_len = ctx.position;
 
@@ -519,9 +528,10 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     ///
     /// Probe first, mutate after: `supports_dspark` is the pure question, so
     /// a backend that cannot speculate is left untouched (identical
-    /// discipline to `Self::mtp_generate`). The engine is reset before
-    /// drafting because DSpark prefills the prompt itself from position 0,
-    /// and a leftover position would attend over another sequence's KV.
+    /// discipline to `Self::mtp_generate`). The engine is reset only when it
+    /// holds a previous sequence's position, because DSpark prefills the
+    /// prompt itself from 0 and a leftover position would attend over that
+    /// sequence's KV.
     fn dspark_generate(
         &self,
         prompt: &[u32],
@@ -541,11 +551,26 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         if !gpu.supports_dspark() {
             return None;
         }
-        gpu.reset();
-        Some(
-            gpu.dspark_generate(prompt, max_tokens, eos_token, sampler)?
-                .map_err(|e| crate::model::ModelError::ConfigError(e.to_string())),
-        )
+        // Conditional, matching `Self::mtp_generate` exactly: DSpark prefills
+        // the prompt from position 0, so a leftover position would attend over
+        // the previous sequence's KV — but a fresh engine needs no reset, and
+        // this path advertises itself as leaving unsupported engines alone.
+        if gpu.position() > 0 {
+            gpu.reset();
+        }
+        // Past the probe and past the reset, a `None` is the engine
+        // contradicting `supports_dspark`. Returning `None` here would mean
+        // "run plain decode" *after* having discarded the engine's state, which
+        // is precisely what the probe-before-mutate contract promises cannot
+        // happen — so surface it instead (same posture as `hidden_states`).
+        let Some(drafted) = gpu.dspark_generate(prompt, max_tokens, eos_token, sampler) else {
+            return Some(Err(crate::model::ModelError::ConfigError(
+                "GPU engine advertised DSpark support then declined to draft".into(),
+            )));
+        };
+        // From<BackendError>, so the Backend variant and its source survive
+        // instead of being flattened into a ConfigError string.
+        Some(drafted.map_err(crate::model::ModelError::from))
     }
 
     fn config(&self) -> &crate::model::ModelConfig {
@@ -606,5 +631,121 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         Some(crate::model::speculative::mtp_generate(
             driver, prompt, max_tokens, eos_token, sampler,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GpuInference, GpuModelWrapper};
+    use crate::backend::BackendResult;
+    use crate::model::Model;
+
+    /// Engine that supports neither optional capability and records every
+    /// state-mutating call, so a test can assert the wrapper really left it
+    /// alone rather than merely returning the right error afterwards.
+    #[derive(Default)]
+    struct SpyEngine {
+        resets: usize,
+        prefills: usize,
+    }
+
+    impl GpuInference for SpyEngine {
+        fn forward(&mut self, _token_id: u32) -> BackendResult<Vec<f32>> {
+            Ok(vec![0.0])
+        }
+        fn prefill_token(&mut self, _token_id: u32) -> BackendResult<()> {
+            self.prefills += 1;
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.resets += 1;
+        }
+        /// Nonzero on purpose. Both reset sites are gated on
+        /// `gpu.position() > 0`, so a spy reporting 0 could never observe a
+        /// reset and the `resets == 0` assertions below would hold even if the
+        /// capability probes were deleted — the guard would not guard. With a
+        /// nonzero position, bypassing a probe fires `reset()` and fails the
+        /// test, which is the whole point of these cases.
+        fn position(&self) -> usize {
+            7
+        }
+    }
+
+    fn wrapper() -> GpuModelWrapper<SpyEngine> {
+        GpuModelWrapper::new(
+            SpyEngine::default(),
+            crate::model::ModelConfig::default(),
+            crate::model::Architecture::Llama,
+        )
+    }
+
+    /// The probe/driver split exists so an unsupported engine is untouched.
+    /// Returning the error is half the contract; not having prefilled or reset
+    /// on the way to it is the other half, and only this asserts it.
+    #[test]
+    fn hidden_states_on_an_unsupported_engine_errors_without_touching_it() {
+        let w = wrapper();
+        let mut ctx = crate::model::InferenceContext::new(
+            &crate::model::ModelConfig::default(),
+            std::sync::Arc::new(crate::backend::cpu::CpuBackend::new()),
+        );
+        let err = w
+            .hidden_states(&[1, 2, 3], &mut ctx)
+            .expect_err("an engine without hidden-state support must not answer");
+        assert!(
+            matches!(err, crate::model::ModelError::UnsupportedCapability(_)),
+            "expected UnsupportedCapability, got {err:?}"
+        );
+        let spy = w.gpu.lock().expect("spy lock");
+        assert_eq!(spy.prefills, 0, "must not prefill before the probe passes");
+        assert_eq!(spy.resets, 0, "must not reset an engine it cannot use");
+        assert_eq!(
+            ctx.position, 0,
+            "ctx must not advance on an unsupported path"
+        );
+    }
+
+    #[test]
+    fn dspark_on_an_unsupported_engine_declines_without_touching_it() {
+        let w = wrapper();
+        let mut ctx = crate::model::InferenceContext::new(
+            &crate::model::ModelConfig::default(),
+            std::sync::Arc::new(crate::backend::cpu::CpuBackend::new()),
+        );
+        let mut sampler =
+            crate::sampling::Sampler::new(crate::sampling::SamplerConfig::default(), 8);
+        assert!(
+            w.dspark_generate(&[1, 2], &mut ctx, 4, 0, &mut sampler)
+                .is_none(),
+            "None means 'run plain decode', which is what an engine without \
+             draft weights must produce"
+        );
+        let spy = w.gpu.lock().expect("spy lock");
+        // `reset` is the ONLY observable side effect on this path — the
+        // wrapper's DSpark branch never prefills — so asserting on prefills
+        // here would be decorative. This assertion carries the guard, and a
+        // deleted probe trips it (verified by mutation).
+        assert_eq!(
+            spy.resets, 0,
+            "must not reset an engine it cannot draft with"
+        );
+    }
+
+    /// An empty token slice is a caller bug, and it must be caught before the
+    /// capability probe so the diagnostic names the real problem.
+    #[test]
+    fn hidden_states_rejects_an_empty_prompt() {
+        let w = wrapper();
+        let mut ctx = crate::model::InferenceContext::new(
+            &crate::model::ModelConfig::default(),
+            std::sync::Arc::new(crate::backend::cpu::CpuBackend::new()),
+        );
+        let err = w
+            .hidden_states(&[], &mut ctx)
+            .expect_err("empty is invalid");
+        assert!(
+            matches!(err, crate::model::ModelError::ConfigError(_)),
+            "expected ConfigError for an empty prompt, got {err:?}"
+        );
     }
 }

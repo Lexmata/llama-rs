@@ -479,21 +479,35 @@ impl V41FusedEngine {
         self.backend.stats()
     }
 
-    /// Whether the owned model still carries attached engram tables.
+    /// The owned model's engram posture, for tests.
     ///
-    /// Engram layers run as identity when stubbed, so losing the attachment
-    /// while taking ownership of the model would silently drop the
-    /// architecture's conditional memory on the GPU path only.
+    /// One accessor returning a small enum rather than two booleans reaching
+    /// into model internals: engram layers run as identity when stubbed, so
+    /// losing the attachment while taking ownership of the model would
+    /// silently drop the architecture's conditional memory on the GPU path
+    /// only — and `(has_tables, stubbed)` has two nonsensical combinations
+    /// that this makes visible instead of representable-and-ignored.
     #[cfg(test)]
-    pub(crate) fn model_has_engram_tables(&self) -> bool {
-        self.model.has_engram_tables()
+    pub(crate) fn engram_state(&self) -> EngramState {
+        match (self.model.has_engram_tables(), self.model.engram_stubbed) {
+            (true, false) => EngramState::Attached,
+            (false, true) => EngramState::Stubbed,
+            (has, stubbed) => EngramState::Inconsistent { has, stubbed },
+        }
     }
+}
 
-    /// Whether the owned model reports engram as stubbed (identity layers).
-    #[cfg(test)]
-    pub(crate) fn model_engram_stubbed(&self) -> bool {
-        self.model.engram_stubbed
-    }
+/// Engram posture of a fused engine's model (see
+/// [`V41FusedEngine::engram_state`]).
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EngramState {
+    /// Tables attached; engram layers run their block.
+    Attached,
+    /// No tables; engram layers run as identity.
+    Stubbed,
+    /// A combination the builder should never produce.
+    Inconsistent { has: bool, stubbed: bool },
 }
 
 /// [`V41DenseAttnHook`] implementor backing the fused engine: routes a
@@ -1855,13 +1869,35 @@ mod tests {
         // The engine owns the model; the attachment must survive construction,
         // otherwise every engram layer silently degrades to identity on GPU
         // while the CPU path keeps its memory.
-        assert!(
-            engine.model_has_engram_tables(),
+        assert_eq!(
+            engine.engram_state(),
+            EngramState::Attached,
             "the fused engine must keep the model's attached engram tables"
         );
+    }
+
+    /// Guard against vacuous green. Every fused test above skips when no CUDA
+    /// device is present, which is right for a laptop but means a CI host that
+    /// lost its GPU would report the whole fused suite as passing. Set
+    /// `LLAMA_RS_REQUIRE_CUDA=1` on hosts that are supposed to have one and
+    /// this fails loudly instead.
+    #[test]
+    fn fused_coverage_is_not_silently_skipped_when_cuda_is_required() {
+        if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1") {
+            eprintln!(
+                "fused-coverage guard dormant: set LLAMA_RS_REQUIRE_CUDA=1 on \
+                 hosts that must have a GPU, so a lost device fails instead of \
+                 skipping every fused test"
+            );
+            return;
+        }
+        use crate::model::deepseek_v41::v41_test_fixture::{CTX, tiny_v41_model};
+        let built = V41FusedEngine::from_model(tiny_v41_model(1), CTX);
         assert!(
-            !engine.model_engram_stubbed(),
-            "the fused engine must not report engram as stubbed once attached"
+            built.is_ok(),
+            "LLAMA_RS_REQUIRE_CUDA=1 but the fused engine could not be built, \
+             so every fused test in this module skipped: {:?}",
+            built.err()
         );
     }
 

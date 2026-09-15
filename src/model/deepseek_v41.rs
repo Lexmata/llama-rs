@@ -6394,13 +6394,6 @@ mod tests {
         assert_eq!(cache.max_seq_len, CTX);
     }
 
-    /// Fabricated engram ST sidecar sized to the tiny fixture geometry
-    /// (`H = 8`, `MULT = 2`, engram layer 1): embed `[16, 2]`, wkv
-    /// `[24, 48]` (`dim*(hc+1)` rows, `24 hash cols * head_dim 2`), q/k
-    /// `[2, 8]` BF16. All zeros (E4M3 `0x00`, UE8M0 `e = 127`, BF16
-    /// `1.0`), so the attached block is well-formed but contributes
-    /// nothing yet — this pins attach/validation, not gate math.
-
     // Task 4 (TDD RED): attaching a fabricated ST sidecar flips the stub
     // flag and builds one block for layer 1; a missing sidecar errors and
     // the model stays stubbed.
