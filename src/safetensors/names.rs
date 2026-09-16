@@ -72,6 +72,16 @@ impl TensorNameMapper {
             if is_v41 {
                 if let Some(internal) = Self::map_v41_tensor(hf_name) {
                     hf_to_internal.insert(hf_name.clone(), internal.clone());
+                    // Register BOTH spellings. The V4.1 builder asks for bare
+                    // names (`token_embd`, `blk.2.attn_q_a`) while the mapping
+                    // produces the `.weight`-suffixed form, exactly the
+                    // mismatch GGUF absorbs in `get_tensor_resolved`
+                    // ("llama.cpp writes blk.0.attn_q.weight, the reader asks
+                    // for blk.0.attn_q"). Without the bare alias every single
+                    // lookup misses with "no HuggingFace mapping found".
+                    if let Some(bare) = internal.strip_suffix(".weight") {
+                        internal_to_hf.insert(bare.to_string(), hf_name.clone());
+                    }
                     internal_to_hf.insert(internal, hf_name.clone());
                 }
                 // Unmapped V4.1 names (vision tower, mtp draft stages, scale

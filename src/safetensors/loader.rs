@@ -594,6 +594,64 @@ impl ModelSource for SafeTensorsLoader {
             .tensor_data(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
 
+        // DeepSeek-V4.1 MXFP8, before the V3 block-FP8 arm below. V4.1 does
+        // NOT use V3's block-FP8 convention: its companion is `<stem>.scale`
+        // (the `.weight` suffix replaced, not `_scale_inv` appended), the
+        // scales are UE8M0 rather than F32, and the tiling is 32x32 rather
+        // than the declared 128x128 block. Measured on the real release:
+        //
+        //   layers.0.attn.wq_a.weight  [1280, 5120] F8_E4M3
+        //   layers.0.attn.wq_a.scale   [40, 160]    F8_E8M0   (1280/40 = 32, 5120/160 = 32)
+        //
+        // Sent through the same `decode_mxfp8_2d` the engram tables and the
+        // DSpark sidecar already use, so there is one MXFP8 decoder in the
+        // crate rather than a second implementation to keep in step. Result is
+        // narrowed to BF16 for the same reason the V3 arm does it: keeping a
+        // 510 GB checkpoint's projections in F32 doubles resident memory.
+        if self.architecture == Architecture::DeepSeekV41 && info.dtype == SafeTensorsDtype::F8E4M3
+        {
+            let stem = hf_name.strip_suffix(".weight").unwrap_or(hf_name);
+            let scale_name = format!("{stem}.scale");
+            let scale_info = self.files.tensor_info(&scale_name).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "{hf_name} is stored F8_E4M3 but its MXFP8 scale companion \
+                     {scale_name} is not present in this checkpoint"
+                ))
+            })?;
+            let scales = self
+                .files
+                .tensor_data(&scale_name)
+                .ok_or_else(|| ModelError::MissingTensor(scale_name.clone()))?;
+            if info.shape.len() != 2 || scale_info.shape.len() != 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "{hf_name}: MXFP8 expects 2-D weight and scale, got {:?} and {:?}",
+                    info.shape, scale_info.shape
+                )));
+            }
+            // Grid built from the STORED [out, in] header shape, before the
+            // metadata swap below — applying the swap first would transpose
+            // the scale grid and silently corrupt every weight (the same trap
+            // the V3 arm documents).
+            let f32s = crate::model::engram::decode_mxfp8_2d(
+                hf_name,
+                data,
+                scales,
+                info.shape[0],
+                info.shape[1],
+                scale_info.shape[0],
+                scale_info.shape[1],
+            )
+            .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+            let mut bytes = Vec::with_capacity(f32s.len() * 2);
+            for v in &f32s {
+                bytes.extend_from_slice(&half::bf16::from_f32(*v).to_bits().to_le_bytes());
+            }
+            let shape = vec![info.shape[1], info.shape[0]];
+            let mut tensor = Tensor::new(bytes, shape, crate::tensor::DType::BF16)?;
+            tensor.set_name(name);
+            return Ok(tensor);
+        }
+
         // Block-scaled FP8: dequantize to BF16 here, before anything
         // touches `info.shape`. The grid must be built from the STORED
         // PyTorch [out, in] header shape; the [in, out] swap below is
