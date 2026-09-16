@@ -63,7 +63,34 @@ impl TensorNameMapper {
         // disambiguate the rest).
         let is_hunyuan_moe = matches!(architecture, Architecture::HunyuanMoe | Architecture::Hy3);
 
+        let is_v41 = matches!(architecture, Architecture::DeepSeekV41);
+
         for hf_name in hf_names {
+            // V4.1 first: its `layers.N.*` scheme overlaps nothing else, and
+            // its component names (wq_a/wkv/wo_a, compressor.*, indexer.*)
+            // would be misread by the generic patterns below.
+            if is_v41 {
+                if let Some(internal) = Self::map_v41_tensor(hf_name) {
+                    hf_to_internal.insert(hf_name.clone(), internal.clone());
+                    // Register BOTH spellings. The V4.1 builder asks for bare
+                    // names (`token_embd`, `blk.2.attn_q_a`) while the mapping
+                    // produces the `.weight`-suffixed form, exactly the
+                    // mismatch GGUF absorbs in `get_tensor_resolved`
+                    // ("llama.cpp writes blk.0.attn_q.weight, the reader asks
+                    // for blk.0.attn_q"). Without the bare alias every single
+                    // lookup misses with "no HuggingFace mapping found".
+                    if let Some(bare) = internal.strip_suffix(".weight") {
+                        internal_to_hf.insert(bare.to_string(), hf_name.clone());
+                    }
+                    internal_to_hf.insert(internal, hf_name.clone());
+                }
+                // Unmapped V4.1 names (vision tower, mtp draft stages, scale
+                // companions, batched experts) are intentionally skipped
+                // rather than falling through to the generic matcher, which
+                // could map them onto an unrelated internal slot.
+                continue;
+            }
+
             // Try DeepSeek-shaped expert/router patterns first (also covers
             // non-MLA MoE families with the same per-expert tensor layout).
             if uses_deepseek_naming && let Some(internal) = Self::map_deepseek_expert(hf_name) {
@@ -117,6 +144,104 @@ impl TensorNameMapper {
 
     pub fn is_empty(&self) -> bool {
         self.hf_to_internal.is_empty()
+    }
+
+    /// Map a DeepSeek-V4.1-Flash SafeTensors name onto the internal
+    /// (GGUF-style) name the V4.1 builder requests.
+    ///
+    /// The release uses a flat `layers.N.*` scheme with its own component
+    /// names; the builder asks for `blk.N.*` with the GGUF spellings (see
+    /// `build_v41_layer` / `v41_tensor_name_variants`). Both sides are
+    /// enumerated here rather than pattern-guessed, because a near-miss maps a
+    /// real tensor onto the wrong slot and produces silently wrong numerics
+    /// instead of a missing-tensor error.
+    ///
+    /// Not mapped on purpose:
+    /// - `vision.*`, `aligner.*`, `image_*` — the ViT tower and projector.
+    ///   Text-only inference ignores them (same posture as Kimi-VL).
+    /// - `mtp.*` — the DSpark draft stages. Those load through the dedicated
+    ///   DSpark sidecar path (`dspark_decode_named`), which has its own
+    ///   MXFP8/FP4 handling; mapping them here would route them into the main
+    ///   stack's loader.
+    /// - `*.scale` companions — resolved alongside their weight by the FP8
+    ///   reader, not addressed independently.
+    fn map_v41_tensor(hf_name: &str) -> Option<String> {
+        // Top-level tensors.
+        match hf_name {
+            "embed.weight" => return Some("token_embd.weight".to_string()),
+            "head.weight" => return Some("output.weight".to_string()),
+            "norm.weight" => return Some("output_norm.weight".to_string()),
+            _ => {}
+        }
+
+        let rest = hf_name.strip_prefix("layers.")?;
+        let (layer, tail) = rest.split_once('.')?;
+        layer.parse::<u32>().ok()?;
+        let blk = format!("blk.{layer}");
+
+        // Per-layer leaf tensors, longest/most-specific patterns first so
+        // `attn.compressor.*` and `attn.indexer.*` are not shadowed by the
+        // plain `attn.*` arm below.
+        let internal_suffix = match tail {
+            // Hyper-connection residual mixers (no `.weight` in either scheme).
+            "hc_attn_base" | "hc_attn_fn" | "hc_attn_scale" | "hc_ffn_base" | "hc_ffn_fn"
+            | "hc_ffn_scale" => return Some(format!("{blk}.{tail}")),
+            // Attention sinks: one scalar per head, no `.weight` suffix.
+            "attn.attn_sink" => return Some(format!("{blk}.attn_sinks")),
+
+            // Norms.
+            "attn_norm.weight" => "attn_norm.weight",
+            "ffn_norm.weight" => "ffn_norm.weight",
+            "attn.q_norm.weight" => "attn_q_a_norm.weight",
+            "attn.kv_norm.weight" => "attn_kv_a_norm.weight",
+
+            // Main attention projections (query LoRA, shared KV, grouped-O).
+            "attn.wq_a.weight" => "attn_q_a.weight",
+            "attn.wq_b.weight" => "attn_q_b.weight",
+            "attn.wkv.weight" => "attn_kv.weight",
+            "attn.wo_a.weight" => "attn_output_a.weight",
+            "attn.wo_b.weight" => "attn_output_b.weight",
+
+            // CSA2 compressor (kv_source layers only).
+            "attn.compressor.wkv.weight" => "attn_compressor_kv.weight",
+            "attn.compressor.wgate.weight" => "attn_compressor_gate.weight",
+            "attn.compressor.norm.weight" => "attn_compressor_norm.weight",
+
+            // CSA2 indexer (index_source layers only). The builder asks for
+            // the dotted `indexer.*` spellings; `v41_tensor_name_variants`
+            // also accepts the `indexer_compressor_*` renames, but the
+            // canonical request is what we map to.
+            "attn.indexer.wq_b.weight" => "indexer.attn_q_b.weight",
+            "attn.indexer.wk.weight" => "indexer.attn_k.weight",
+            "attn.indexer.k_norm.weight" => "indexer.k_norm.weight",
+            "attn.indexer.weights_proj.weight" => "indexer.proj.weight",
+
+            // MoE router. `gate.bias` is the routing correction bias that
+            // SELECTS experts without scaling their weights; `bias_vl` is the
+            // image-span variant, stored but unused by text-only inference.
+            "ffn.gate.weight" => "ffn_gate_inp.weight",
+            "ffn.gate.bias" => "exp_probs_b.bias",
+            "ffn.gate.bias_vl" => "exp_probs_b_vl.bias",
+
+            // Always-on shared expert.
+            "ffn.shared_experts.w1.weight" => "ffn_gate_shexp.weight",
+            "ffn.shared_experts.w3.weight" => "ffn_up_shexp.weight",
+            "ffn.shared_experts.w2.weight" => "ffn_down_shexp.weight",
+
+            // Engram conditional memory (engram_layer_ids only). Kept in the
+            // release's own spelling: the engram loader addresses these by
+            // `layers.N.engram.*` directly (see `attach_engram_tables`), so
+            // they are deliberately NOT rewritten to a `blk.N.*` form.
+            _ if tail.starts_with("engram.") => return None,
+
+            // Routed experts: `ffn.experts.E.wK.weight`. These collapse to one
+            // batched internal tensor per layer, so they are handled by the
+            // batched-expert path, not a 1:1 name mapping.
+            _ if tail.starts_with("ffn.experts.") => return None,
+
+            _ => return None,
+        };
+        Some(format!("{blk}.{internal_suffix}"))
     }
 
     fn map_hf_to_internal(hf_name: &str, is_gemma: bool) -> Option<String> {
@@ -423,6 +548,140 @@ impl TensorNameMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CAI-69: the V4.1 mapping, pinned to names taken from the REAL
+    /// DeepSeek-V4.1-Flash `model.safetensors.index.json`.
+    #[test]
+    fn v41_safetensors_names_map_to_the_builder_spellings() {
+        let names: Vec<String> = [
+            "embed.weight",
+            "head.weight",
+            "norm.weight",
+            "layers.2.attn_norm.weight",
+            "layers.2.ffn_norm.weight",
+            "layers.2.attn.attn_sink",
+            "layers.2.attn.q_norm.weight",
+            "layers.2.attn.kv_norm.weight",
+            "layers.2.attn.wq_a.weight",
+            "layers.2.attn.wq_b.weight",
+            "layers.2.attn.wkv.weight",
+            "layers.2.attn.wo_a.weight",
+            "layers.2.attn.wo_b.weight",
+            "layers.2.attn.compressor.wkv.weight",
+            "layers.2.attn.compressor.wgate.weight",
+            "layers.2.attn.compressor.norm.weight",
+            "layers.2.attn.indexer.wq_b.weight",
+            "layers.2.attn.indexer.wk.weight",
+            "layers.2.attn.indexer.k_norm.weight",
+            "layers.2.attn.indexer.weights_proj.weight",
+            "layers.2.ffn.gate.weight",
+            "layers.2.ffn.gate.bias",
+            "layers.2.ffn.gate.bias_vl",
+            "layers.2.ffn.shared_experts.w1.weight",
+            "layers.2.ffn.shared_experts.w2.weight",
+            "layers.2.ffn.shared_experts.w3.weight",
+            "layers.2.hc_attn_fn",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        let m = TensorNameMapper::from_tensor_names(&names, Architecture::DeepSeekV41);
+
+        assert_eq!(m.to_internal("embed.weight"), Some("token_embd.weight"));
+        assert_eq!(m.to_internal("head.weight"), Some("output.weight"));
+        assert_eq!(m.to_internal("norm.weight"), Some("output_norm.weight"));
+        assert_eq!(
+            m.to_internal("layers.2.attn.wq_a.weight"),
+            Some("blk.2.attn_q_a.weight")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.attn.wkv.weight"),
+            Some("blk.2.attn_kv.weight")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.attn.wo_b.weight"),
+            Some("blk.2.attn_output_b.weight")
+        );
+        // q_norm is the query-LoRA norm, not a per-head QK norm.
+        assert_eq!(
+            m.to_internal("layers.2.attn.q_norm.weight"),
+            Some("blk.2.attn_q_a_norm.weight")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.attn.kv_norm.weight"),
+            Some("blk.2.attn_kv_a_norm.weight")
+        );
+        // Sinks carry no `.weight` in either scheme.
+        assert_eq!(
+            m.to_internal("layers.2.attn.attn_sink"),
+            Some("blk.2.attn_sinks")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.attn.compressor.wgate.weight"),
+            Some("blk.2.attn_compressor_gate.weight")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.attn.indexer.wk.weight"),
+            Some("blk.2.indexer.attn_k.weight")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.attn.indexer.weights_proj.weight"),
+            Some("blk.2.indexer.proj.weight")
+        );
+        // Router bias selects experts, never scales them.
+        assert_eq!(
+            m.to_internal("layers.2.ffn.gate.bias"),
+            Some("blk.2.exp_probs_b.bias")
+        );
+        // Shared expert: w1 gate, w3 up, w2 down -- NOT positional.
+        assert_eq!(
+            m.to_internal("layers.2.ffn.shared_experts.w1.weight"),
+            Some("blk.2.ffn_gate_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.ffn.shared_experts.w3.weight"),
+            Some("blk.2.ffn_up_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.ffn.shared_experts.w2.weight"),
+            Some("blk.2.ffn_down_shexp.weight")
+        );
+        assert_eq!(
+            m.to_internal("layers.2.hc_attn_fn"),
+            Some("blk.2.hc_attn_fn")
+        );
+        // Reverse direction for the 1:1 entries the loader resolves.
+        assert_eq!(
+            m.to_hf("blk.2.attn_compressor_kv.weight"),
+            Some("layers.2.attn.compressor.wkv.weight")
+        );
+    }
+
+    /// Names the V4.1 mapping deliberately leaves alone.
+    #[test]
+    fn v41_mapping_skips_vision_mtp_and_batched_experts() {
+        let names: Vec<String> = [
+            "vision.blocks.0.attn.wqkv.weight",
+            "aligner.w1.weight",
+            "image_start",
+            "mtp.0.attn.wq_a.weight",
+            "mtp.0.markov_head.head.weight",
+            "layers.2.ffn.experts.5.w1.weight",
+            "layers.1.engram.embed.weight",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        let m = TensorNameMapper::from_tensor_names(&names, Architecture::DeepSeekV41);
+        assert!(
+            m.is_empty(),
+            "vision tower, DSpark mtp stages, batched experts and engram tables \
+             must not enter the main stack namespace; got {} entries",
+            m.len()
+        );
+    }
 
     fn make_mapper(names: &[&str], arch: Architecture) -> TensorNameMapper {
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();

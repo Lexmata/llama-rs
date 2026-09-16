@@ -851,11 +851,18 @@ impl HfConfig {
             // DeepSeek V3 / R1 (MLA + sigmoid noaux_tc MoE + shared-expert gate)
             Some("deepseek_v3") | Some("deepseekv3") => Architecture::DeepSeekV3,
             // DeepSeek V4-Flash (hybrid compressed attention + indexer, HC
-            // residuals, sqrtsoftplus MoE, MXFP4 experts). GGUF path only;
-            // the SafeTensors side carries no V4 fields yet. V41 is
-            // deliberately unmapped here too (GGUF-only in Plan 1; the
-            // config.json mapping lands with Plan 2+).
+            // residuals, sqrtsoftplus MoE, MXFP4 experts).
             Some("deepseek_v4") | Some("deepseekv4") => Architecture::DeepSeekV4,
+            // DeepSeek V4.1-Flash. The release reports `deepseek_v41` at the
+            // wrapper level and `deepseek_v41_text` on the inner text_config
+            // (`from_json` descends but preserves the outer model_type, so
+            // either can reach here). Unlike the GGUF path — where
+            // `deepseek41` maps to the V4 base and is promoted to V4.1 by
+            // `resolve_deepseek4_arch`'s schedule check — the config states
+            // the architecture outright, so map it directly.
+            Some("deepseek_v41") | Some("deepseekv41") | Some("deepseek_v41_text") => {
+                Architecture::DeepSeekV41
+            }
             // Moonshot Kimi K2 family — text backbone is DeepSeekV3, but detect
             // separately so we can branch on tokenizer / EOS / vision wrapper.
             // K2.5 / K2.6 use the outer wrapper "kimi_k25"; from_json descends
@@ -1102,7 +1109,14 @@ impl HfConfig {
             kda: None,
             mhc: None,
             v4_attn: None,
-            v41_attn: None,
+            v41_attn: if matches!(self.architecture(), Architecture::DeepSeekV41) {
+                // Reuses the GGUF path's validation wholesale (empty GgufData
+                // + this config as the authoritative sidecar), so SafeTensors
+                // and GGUF cannot disagree about what a valid V4.1 schedule is.
+                crate::model::loader::v41_attn_from_hf(self, num_layers)?
+            } else {
+                None
+            },
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
             num_nextn_predict_layers: 0,
         };
@@ -3375,6 +3389,85 @@ mod tests {
         assert_eq!(hf.o_lora_rank, Some(1024));
         assert_eq!(hf.engram_layer_ids, Some(vec![1, 14]));
         assert_eq!(hf.dspark_target_layer_ids, Some(vec![37, 38, 39]));
+    }
+
+    /// CAI-69: a `config.json` shaped like the REAL DeepSeek-V4.1-Flash release
+    /// must (a) detect as `DeepSeekV41` and (b) yield a validated `v41_attn`,
+    /// so the SafeTensors path can build the model without any GGUF metadata.
+    ///
+    /// Values are the real release's (`index_source_layer_ids` is a strict
+    /// superset of `kv_source_layer_ids` — layers 24/28/32/36 own an indexer
+    /// and no compressor, which is the schedule shape that CAI-68 had to teach
+    /// the fused engine to represent).
+    #[test]
+    fn real_v41_config_detects_arch_and_builds_v41_attn() {
+        let json = r#"{
+            "model_type": "deepseek_v41",
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "text_config": {
+                "model_type": "deepseek_v41_text",
+                "num_hidden_layers": 6,
+                "hidden_size": 512,
+                "num_attention_heads": 8,
+                "vocab_size": 1024,
+                "sliding_window": 128,
+                "q_lora_rank": 1280,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "compress_ratios": [0, 0, 2, 1, 1, 1],
+                "kv_source_layer_ids": [2],
+                "index_source_layer_ids": [2, 4],
+                "candidate_source_layer_id": 2,
+                "candidate_topk_blocks": 2048,
+                "candidate_block_size": 8,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 512,
+                "compress_rope_theta": 160000,
+                "o_groups": 8,
+                "o_lora_rank": 1024,
+                "engram_layer_ids": [1, 4],
+                "dspark_target_layer_ids": [5]
+            }
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(
+            hf.architecture(),
+            Architecture::DeepSeekV41,
+            "the release states deepseek_v41 outright; no schedule promotion needed"
+        );
+
+        let cfg = hf.to_model_config().unwrap();
+        let v41 = cfg
+            .v41_attn
+            .as_ref()
+            .expect("SafeTensors path must get a v41_attn from config.json alone");
+        assert_eq!(v41.compress_ratios, vec![0, 0, 2, 1, 1, 1]);
+        assert_eq!(v41.kv_source, vec![2]);
+        assert_eq!(
+            v41.index_source,
+            vec![2, 4],
+            "an index source that owns no compressor is legal (CAI-68)"
+        );
+        assert_eq!(v41.candidate_source, 2);
+        assert_eq!(v41.index_n_heads, 32);
+        assert_eq!(v41.index_head_dim, 128);
+        assert_eq!(v41.index_top_k, 512);
+        assert_eq!(v41.o_groups, 8);
+        assert_eq!(v41.o_lora_rank, 1024);
+        assert_eq!(v41.engram_layer_ids, vec![1, 4]);
+        assert_eq!(v41.dspark_target_layers, vec![5]);
+    }
+
+    /// A non-V4.1 config must not sprout a `v41_attn` just because the shared
+    /// parser exists.
+    #[test]
+    fn non_v41_configs_get_no_v41_attn() {
+        let hf = HfConfig::from_json(&deepseek_v3_moe_json("")).unwrap();
+        assert_ne!(hf.architecture(), Architecture::DeepSeekV41);
+        assert!(hf.to_model_config().unwrap().v41_attn.is_none());
     }
 
     /// Absent V41 sidecar fields stay `None` (a non-V41 `config.json`
