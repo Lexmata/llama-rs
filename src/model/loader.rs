@@ -888,6 +888,57 @@ pub(crate) fn parse_v41_attn(
     parse_v41_attn_with_sidecar(data, arch, architecture, num_layers, None)
 }
 
+/// Build a [`crate::model::V41AttnConfig`] from an [`HfConfig`] alone, for the
+/// SafeTensors path where there is no GGUF metadata at all.
+///
+/// Deliberately reuses [`parse_v41_attn_with_sidecar`] against an EMPTY
+/// `GgufData` rather than re-reading the fields here. Every V41 key already has
+/// a sidecar fallback (see `parse_v41_schedule`, `parse_v41_indexer`,
+/// `parse_v41_grouped_o`), so an empty GGUF makes the sidecar authoritative for
+/// all of them — and the schedule/candidate/indexer/grouped-O validation stays
+/// in exactly one place. Duplicating it would give the SafeTensors path its own
+/// subtly different notion of a valid V4.1 config, which is how the two paths
+/// would drift.
+///
+/// `arch` is the metadata namespace the (absent) GGUF keys would have used; it
+/// only appears in error messages and fallback warnings.
+///
+/// # Errors
+///
+/// Returns the same `MissingMetadata` / `InvalidMetadata` errors the GGUF path
+/// produces when a required field is absent from the config or fails
+/// validation (bad ratios, short schedule, zero/oversize indexer or grouped-O
+/// geometry, nonpositive rope base).
+pub(crate) fn v41_attn_from_hf(
+    hf: &HfConfig,
+    num_layers: usize,
+) -> ModelResult<Option<crate::model::V41AttnConfig>> {
+    // An empty GGUF: no metadata, so every V41 key resolves through the
+    // sidecar below. Constructed explicitly because `GgufData` has no
+    // `Default` (it normally comes from a parsed file).
+    let empty = GgufData {
+        header: crate::gguf::GgufHeader {
+            version: 3,
+            tensor_count: 0,
+            metadata_kv_count: 0,
+        },
+        metadata: std::collections::HashMap::new(),
+        tensors: Vec::new(),
+        data_offset: 0,
+    };
+    let sidecar = V41Sidecar {
+        path: PathBuf::from("<config.json>"),
+        hf: hf.clone(),
+    };
+    parse_v41_attn_with_sidecar(
+        &empty,
+        "deepseek41",
+        &Architecture::DeepSeekV41,
+        num_layers,
+        Some(&sidecar),
+    )
+}
+
 /// `parse_v41_attn` with an optional V41 sidecar (see [`V41Sidecar`]).
 /// `ModelLoader::load` supplies the sibling `config.json` when one sits
 /// next to the GGUF; pass `None` to keep strict GGUF-only semantics.
