@@ -12,8 +12,8 @@ use crate::tensor::{DType, Tensor};
 use super::Architecture;
 use super::bert::{BertLayer, BertModel};
 use super::config::{
-    ActivationType, DeepSeekMoeConfig, DsaConfig, ModelConfig, RopeConfig, RopeScalingType,
-    RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
+    ActivationType, DeepSeekMoeConfig, DsaConfig, ModelConfig, QsaConfig, Qwen4ExpConfig,
+    RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
 };
 use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
@@ -1585,6 +1585,113 @@ impl ModelLoader {
         }))
     }
 
+    /// Parse the `qwen4exp` per-layer schedule, hyper-connection geometry,
+    /// indexer geometry and PLE layer list. Mirrors upstream `qwen4exp.cpp`
+    /// `load_arch_hparams`: the schedule comes from
+    /// `attention.recurrent_layers` when present, else from
+    /// `attention.full_attention_interval` as `(i + 1) % interval != 0`; every
+    /// indexer key and the hyper-connection geometry is required on this arch.
+    fn parse_qwen4exp_config(
+        data: &GgufData,
+        arch: &str,
+    ) -> ModelResult<(Qwen4ExpConfig, QsaConfig)> {
+        let req_u32 = |suffix: &str| -> ModelResult<u32> {
+            data.get_u32(&format!("{arch}.{suffix}"))
+                .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.{suffix}")))
+        };
+        let n_layers = data
+            .get_u32(&format!("{arch}.block_count"))
+            .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.block_count")))?
+            as usize;
+
+        // ---- layer schedule ----
+        let recurrent_layers: Vec<bool> =
+            match data.get_u32_array(&format!("{arch}.attention.recurrent_layers")) {
+                Some(arr) => {
+                    if arr.len() != n_layers {
+                        return Err(ModelError::InvalidMetadata {
+                            key: format!("{arch}.attention.recurrent_layers"),
+                            message: format!("has {} entries, expected {n_layers}", arr.len()),
+                        });
+                    }
+                    arr.iter().map(|v| *v != 0).collect()
+                }
+                None => {
+                    let interval = req_u32("attention.full_attention_interval")? as usize;
+                    if interval == 0 {
+                        return Err(ModelError::InvalidMetadata {
+                            key: format!("{arch}.attention.full_attention_interval"),
+                            message: "must be nonzero".into(),
+                        });
+                    }
+                    (0..n_layers).map(|i| (i + 1) % interval != 0).collect()
+                }
+            };
+
+        // ---- hyper-connection ----
+        let hc_count = req_u32("hyper_connection.count")? as usize;
+        let hc_low_rank = req_u32("hyper_connection.low_rank")? as usize;
+        if hc_count == 0 || hc_low_rank == 0 {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.hyper_connection"),
+                message: "count and low_rank must both be nonzero".into(),
+            });
+        }
+
+        // ---- PLE ----
+        let ple_layers: Vec<bool> = {
+            let mut v = vec![false; n_layers];
+            if let Some(arr) = data.get_u32_array(&format!("{arch}.ple.layers")) {
+                for l in arr {
+                    let l = l as usize;
+                    if l >= n_layers {
+                        return Err(ModelError::InvalidMetadata {
+                            key: format!("{arch}.ple.layers"),
+                            message: format!("layer {l} out of range for {n_layers} layers"),
+                        });
+                    }
+                    v[l] = true;
+                }
+            }
+            v
+        };
+        if ple_layers
+            .iter()
+            .zip(&recurrent_layers)
+            .any(|(p, r)| *p && !*r)
+        {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.ple.layers"),
+                message: "a PLE layer must also be a recurrent (GDN) layer".into(),
+            });
+        }
+
+        // ---- indexer ----
+        let index_n_heads = req_u32("attention.indexer.head_count")? as usize;
+        let index_head_dim = req_u32("attention.indexer.key_length")? as usize;
+        let index_top_k = req_u32("attention.indexer.top_k")? as usize;
+        if index_n_heads == 0 || index_head_dim == 0 || index_top_k == 0 {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.attention.indexer"),
+                message: "head_count, key_length and top_k must all be nonzero".into(),
+            });
+        }
+
+        Ok((
+            Qwen4ExpConfig {
+                recurrent_layers,
+                ple_layers,
+                hc_count,
+                hc_low_rank,
+            },
+            QsaConfig {
+                index_n_heads,
+                index_head_dim,
+                index_top_k,
+            },
+        ))
+    }
+
     /// Strict GGUF-only entry point for the unit tests (including the GGUF
     /// emitter round-trip in `crate::convert`): `ModelLoader::load` goes
     /// through `parse_config_with_sidecar`, so this `None` wrapper is
@@ -1830,6 +1937,7 @@ impl ModelLoader {
             | Architecture::Qwen35Moe
             | Architecture::Qwen3Moe
             | Architecture::Qwen3Next
+            | Architecture::Qwen4Exp
             | Architecture::GPTNeoX
             | Architecture::Falcon
             | Architecture::Phi
@@ -2148,6 +2256,17 @@ impl ModelLoader {
             ActivationType::SiLU
         };
 
+        // `qwen4exp` schedule, hyper-connection, indexer and PLE metadata.
+        // Strict by design: every listed key is required and bad values are
+        // named errors (see `parse_qwen4exp_config`). `None` for every other
+        // family.
+        let (qwen4exp_cfg, qsa_cfg) = if matches!(architecture, Architecture::Qwen4Exp) {
+            let (q, s) = Self::parse_qwen4exp_config(&gguf.data, arch)?;
+            (Some(q), Some(s))
+        } else {
+            (None, None)
+        };
+
         let mut config = ModelConfig {
             vocab_size,
             hidden_size,
@@ -2240,8 +2359,8 @@ impl ModelLoader {
             // A present-but-malformed key is a loud error, never a silent
             // unclamp: clamping changes outputs ~300x in the extreme, so
             // "parse what you can" would corrupt inference quietly.
-            qsa: None,
-            qwen4exp: None,
+            qsa: qsa_cfg,
+            qwen4exp: qwen4exp_cfg,
             swiglu_clamp: Self::parse_swiglu_clamp(&gguf.data, arch, architecture, num_layers)?,
             // Evaluated after v4_attn/swiglu_clamp (struct fields run
             // top-to-bottom): schedule/clamp errors, pinned by tests,
@@ -8061,5 +8180,208 @@ mod plan_tests {
         assert_eq!(mhc.mult, 4);
         assert_eq!(mhc.sinkhorn_iters, 20);
         assert!((mhc.eps - 1e-6).abs() < 1e-12);
+    }
+
+    /// Minimal `qwen4exp` GGUF for `parse_qwen4exp_config`. The schedule is
+    /// either an explicit `attention.recurrent_layers` array (`Some`) or an
+    /// `attention.full_attention_interval` scalar (`Some`); pass `None` to
+    /// omit a key. The remaining knobs pin the hostile-value variants (zero
+    /// hyper-connection count, zero indexer top-k) without duplicating every
+    /// key. Returns the temp dir alongside the opened file because
+    /// `GgufFile` is mmap-backed — the dir must outlive the mapping.
+    fn write_tiny_qwen4exp_gguf_raw(
+        block_count: u32,
+        full_attention_interval: Option<u32>,
+        recurrent_layers: Option<&[u32]>,
+        hc_count: u32,
+        index_top_k: u32,
+        ple_layers: &[u32],
+    ) -> (tempfile::TempDir, GgufFile) {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let u32s = |vals: &[u32]| {
+            MetadataValue::Array(crate::gguf::MetadataArray {
+                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+            })
+        };
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen4exp")
+            .metadata("qwen4exp.vocab_size", MetadataValue::Uint32(64))
+            .metadata("qwen4exp.embedding_length", MetadataValue::Uint32(64))
+            .metadata("qwen4exp.block_count", MetadataValue::Uint32(block_count))
+            .metadata("qwen4exp.context_length", MetadataValue::Uint32(4096))
+            .metadata("qwen4exp.attention.head_count", MetadataValue::Uint32(4))
+            .metadata(
+                "qwen4exp.hyper_connection.count",
+                MetadataValue::Uint32(hc_count),
+            )
+            .metadata(
+                "qwen4exp.hyper_connection.low_rank",
+                MetadataValue::Uint32(320),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.head_count",
+                MetadataValue::Uint32(4),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.key_length",
+                MetadataValue::Uint32(128),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.top_k",
+                MetadataValue::Uint32(index_top_k),
+            )
+            .metadata("qwen4exp.ple.layers", u32s(ple_layers));
+        if let Some(interval) = full_attention_interval {
+            b = b.metadata(
+                "qwen4exp.attention.full_attention_interval",
+                MetadataValue::Uint32(interval),
+            );
+        }
+        if let Some(layers) = recurrent_layers {
+            b = b.metadata("qwen4exp.attention.recurrent_layers", u32s(layers));
+        }
+        let b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![64, 64],
+            GgmlType::F32,
+            vec![0u8; 64 * 64 * 4],
+        ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp.gguf");
+        b.write_to_file(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        (dir, gguf)
+    }
+
+    /// The 4-layer / one-in-four baseline the schedule tests build on:
+    /// `full_attention_interval = 4`, hyper-connection 4 / 320, indexer
+    /// 4 / 128 / 512, PLE on recurrent layer 2.
+    fn write_tiny_qwen4exp_gguf(
+        block_count: u32,
+        full_attention_interval: u32,
+    ) -> (tempfile::TempDir, GgufFile) {
+        write_tiny_qwen4exp_gguf_raw(
+            block_count,
+            Some(full_attention_interval),
+            None,
+            4,
+            512,
+            &[2],
+        )
+    }
+
+    /// Baseline with PLE naming `ple_layer` — callers pass an attention
+    /// layer to trigger the recurrent-only check.
+    fn write_tiny_qwen4exp_gguf_ple_layer(
+        block_count: u32,
+        full_attention_interval: u32,
+        ple_layer: u32,
+    ) -> (tempfile::TempDir, GgufFile) {
+        write_tiny_qwen4exp_gguf_raw(
+            block_count,
+            Some(full_attention_interval),
+            None,
+            4,
+            512,
+            &[ple_layer],
+        )
+    }
+
+    /// Baseline with a zero indexer top-k.
+    fn write_tiny_qwen4exp_gguf_zero_topk(
+        block_count: u32,
+        full_attention_interval: u32,
+    ) -> (tempfile::TempDir, GgufFile) {
+        write_tiny_qwen4exp_gguf_raw(block_count, Some(full_attention_interval), None, 4, 0, &[2])
+    }
+
+    #[test]
+    fn qwen4exp_schedule_derives_one_in_four_attention_layers() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.recurrent_layers, vec![true, true, true, false]);
+        assert_eq!(q.ple_layers, vec![false, false, true, false]);
+        assert_eq!(q.hc_count, 4);
+        assert_eq!(q.hc_low_rank, 320);
+    }
+
+    #[test]
+    fn qwen4exp_indexer_geometry_is_read() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qsa.expect("qsa config");
+        assert_eq!(q.index_n_heads, 4);
+        assert_eq!(q.index_head_dim, 128);
+        assert_eq!(q.index_top_k, 512);
+    }
+
+    #[test]
+    fn qwen4exp_rejects_ple_on_attention_layer() {
+        // ple.layers naming a QSA layer is malformed (upstream throws).
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_ple_layer(4, 4, 3);
+        let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn qwen4exp_rejects_zero_indexer_top_k() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_zero_topk(4, 4);
+        let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// An explicit schedule wins over `full_attention_interval` even when
+    /// the interval would derive a different one (interval 2 here).
+    #[test]
+    fn qwen4exp_explicit_recurrent_layers_array_wins_over_interval() {
+        let (_dir, gguf) =
+            write_tiny_qwen4exp_gguf_raw(4, Some(2), Some(&[1, 1, 1, 0]), 4, 512, &[2]);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.recurrent_layers, vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn qwen4exp_rejects_recurrent_layers_wrong_length() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, Some(&[1, 0, 1]), 4, 512, &[2]);
+        let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn qwen4exp_rejects_zero_hyper_connection_count() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 0, 512, &[2]);
+        let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// A required schedule key absent from the file is `MissingMetadata`,
+    /// not a silent default.
+    #[test]
+    fn qwen4exp_missing_schedule_is_missing_metadata() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, None, 4, 512, &[2]);
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::MissingMetadata(key) => {
+                assert!(
+                    key.ends_with("attention.full_attention_interval"),
+                    "got key: {key}"
+                );
+            }
+            other => panic!("expected MissingMetadata, got: {other:?}"),
+        }
     }
 }
