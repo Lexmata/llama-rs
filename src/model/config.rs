@@ -431,7 +431,7 @@ pub struct Qwen4ExpConfig {
     /// Token id that resets the n-gram window
     /// (`{arch}.ple.eos_token_id`).
     pub ple_eos_token_id: u32,
-    /// PLE table row width (`{arch}.embedding_length_per_layer`); the
+    /// PLE table row width (`{arch}.embedding_length_per_layer_input`); the
     /// product with the head count is `n_embd`.
     pub ple_head_dim: usize,
 }

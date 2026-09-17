@@ -510,7 +510,7 @@ impl PleTable {
         self.rows
     }
 
-    /// Elements per row (`embedding_length_per_layer`).
+    /// Elements per row (`embedding_length_per_layer_input`).
     pub fn row_width(&self) -> usize {
         self.row_width
     }
@@ -647,12 +647,14 @@ impl PleHashGeometry {
                 self.layer_multipliers.len()
             )));
         }
-        if self.head_offsets.len() != n_heads || self.head_vocab_sizes.len() != n_heads {
+        // Only the first `n_heads` entries are read; upstream accepts an
+        // array longer than the head count and ignores the tail.
+        if self.head_offsets.len() < n_heads || self.head_vocab_sizes.len() < n_heads {
             return Err(ModelError::ConfigError(format!(
-                "PLE head arrays must have {n_heads} entries"
+                "PLE head arrays must have at least {n_heads} entries"
             )));
         }
-        if self.head_vocab_sizes.contains(&0) {
+        if self.head_vocab_sizes[..n_heads].contains(&0) {
             return Err(ModelError::ConfigError(
                 "PLE head vocab size must be nonzero".into(),
             ));
@@ -1375,6 +1377,31 @@ mod tests {
         assert_eq!(g.n_heads(), 2);
         // Same window as `ple_hash_uses_each_heads_own_row_count`.
         assert_eq!(g.row_indices(&[1, 2]).unwrap(), vec![1, 10]);
+    }
+
+    #[test]
+    fn ple_hash_drops_spare_trailing_entries() {
+        // Arrays longer than the hash reads still work: only the first
+        // `ngram_size` multipliers and `n_heads` head entries participate.
+        let g = PleHashGeometry {
+            ngram_size: 2,
+            heads_per_ngram: 2,
+            layer_multipliers: vec![1, 1, 123],
+            head_offsets: vec![0, 10, 77],
+            head_vocab_sizes: vec![2, 3, 55],
+            eos_token_id: 99,
+        };
+        assert_eq!(g.row_indices(&[1, 2]).unwrap(), vec![1, 10]);
+
+        // A zero in the ignored tail is fine; a zero in the used prefix is
+        // still refused.
+        let mut tail_zero = g.clone();
+        tail_zero.head_vocab_sizes = vec![2, 3, 0];
+        assert!(tail_zero.row_indices(&[1, 2]).is_ok());
+
+        let mut prefix_zero = g;
+        prefix_zero.head_vocab_sizes = vec![2, 0, 55];
+        assert!(prefix_zero.row_indices(&[1, 2]).is_err());
     }
 
     // ------------------------------------------------------------------

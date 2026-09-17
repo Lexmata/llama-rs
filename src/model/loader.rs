@@ -1767,7 +1767,7 @@ impl ModelLoader {
             let heads_per_ngram = req_u32("ple.heads_per_ngram")? as usize;
             let conv_kernel = req_u32("ple.conv_kernel")? as usize;
             let eos_token_id = req_u32("ple.eos_token_id")?;
-            let head_dim = req_u32("embedding_length_per_layer")? as usize;
+            let head_dim = req_u32("embedding_length_per_layer_input")? as usize;
 
             if conv_kernel == 0 {
                 return Err(ModelError::InvalidMetadata {
@@ -1777,7 +1777,7 @@ impl ModelLoader {
             }
             if head_dim == 0 {
                 return Err(ModelError::InvalidMetadata {
-                    key: format!("{arch}.embedding_length_per_layer"),
+                    key: format!("{arch}.embedding_length_per_layer_input"),
                     message: "must be nonzero".into(),
                 });
             }
@@ -1800,16 +1800,21 @@ impl ModelLoader {
                 });
             }
 
-            let multipliers = req_u64_arr("ple.layer_multipliers")?;
-            if multipliers.len() != ngram_size {
+            // `qwen4exp_require_arr_len` only rejects a *short* array
+            // (`qwen4exp.cpp:17-24`): the hash reads the first `ngram_size`
+            // multipliers and the first `n_heads` head entries, so any
+            // trailing spare entries are dropped.
+            let mut multipliers = req_u64_arr("ple.layer_multipliers")?;
+            if multipliers.len() < ngram_size {
                 return Err(ModelError::InvalidMetadata {
                     key: format!("{arch}.ple.layer_multipliers"),
                     message: format!(
-                        "has {} entries, expected ngram_size {ngram_size}",
+                        "has {} entries, expected at least ngram_size {ngram_size}",
                         multipliers.len()
                     ),
                 });
             }
+            multipliers.truncate(ngram_size);
 
             let offsets = req_u64_arr("ple.head_offsets")?;
             let vocab_sizes = req_u64_arr("ple.head_vocab_sizes")?;
@@ -1817,10 +1822,13 @@ impl ModelLoader {
                 ("ple.head_offsets", &offsets),
                 ("ple.head_vocab_sizes", &vocab_sizes),
             ] {
-                if arr.len() != n_heads {
+                if arr.len() < n_heads {
                     return Err(ModelError::InvalidMetadata {
                         key: format!("{arch}.{name}"),
-                        message: format!("has {} entries, expected {n_heads} heads", arr.len()),
+                        message: format!(
+                            "has {} entries, expected at least {n_heads} heads",
+                            arr.len()
+                        ),
                     });
                 }
             }
@@ -8521,7 +8529,7 @@ mod plan_tests {
                 .metadata("qwen4exp.ple.conv_kernel", MetadataValue::Uint32(2))
                 .metadata("qwen4exp.ple.eos_token_id", MetadataValue::Uint32(2))
                 .metadata(
-                    "qwen4exp.embedding_length_per_layer",
+                    "qwen4exp.embedding_length_per_layer_input",
                     MetadataValue::Uint32(32),
                 )
                 .metadata("qwen4exp.ple.layer_multipliers", u32_array(&[1, 2, 3]))
@@ -8911,7 +8919,7 @@ mod plan_tests {
             "qwen4exp.ple.heads_per_ngram",
             "qwen4exp.ple.conv_kernel",
             "qwen4exp.ple.eos_token_id",
-            "qwen4exp.embedding_length_per_layer",
+            "qwen4exp.embedding_length_per_layer_input",
             "qwen4exp.ple.layer_multipliers",
             "qwen4exp.ple.head_offsets",
             "qwen4exp.ple.head_vocab_sizes",
@@ -8927,13 +8935,14 @@ mod plan_tests {
 
     /// `layer_multipliers` must span the n-gram, and `head_offsets` /
     /// `head_vocab_sizes` must have one entry per head
-    /// (`qwen4exp.cpp:104-106`).
+    /// (`qwen4exp.cpp:104-106`). A *short* array is refused
+    /// (`qwen4exp_require_arr_len`, `qwen4exp.cpp:17-24`).
     #[test]
     fn qwen4exp_ple_rejects_wrong_array_lengths() {
         for (key, value) in [
             ("qwen4exp.ple.layer_multipliers", u32_array(&[1, 2])),
             ("qwen4exp.ple.head_offsets", u64_array(&[0])),
-            ("qwen4exp.ple.head_vocab_sizes", u64_array(&[4, 4, 4])),
+            ("qwen4exp.ple.head_vocab_sizes", u64_array(&[4])),
         ] {
             let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
             gguf.data.metadata.insert(key.to_string(), value);
@@ -8946,13 +8955,39 @@ mod plan_tests {
         }
     }
 
+    /// Upstream's `qwen4exp_require_arr_len` only rejects short arrays: the
+    /// hash drops trailing spare entries, so an over-long array still loads
+    /// and is truncated to the values the hash reads.
+    #[test]
+    fn qwen4exp_ple_accepts_over_long_arrays() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.layer_multipliers".to_string(),
+            u32_array(&[1, 2, 3, 99]),
+        );
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.head_offsets".to_string(),
+            u64_array(&[0, 4, 99]),
+        );
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.head_vocab_sizes".to_string(),
+            u64_array(&[4, 4, 99]),
+        );
+
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.ple_layer_multipliers, vec![1, 2, 3]);
+        assert_eq!(q.ple_head_offsets, vec![0, 4]);
+        assert_eq!(q.ple_head_vocab_sizes, vec![4, 4]);
+    }
+
     /// A zero conv kernel or row width cannot size an allocation; a zero
     /// head vocab cannot take a modulus (`qwen4exp.cpp:92-93,116-121`).
     #[test]
     fn qwen4exp_ple_rejects_zero_geometry() {
         for key in [
             "qwen4exp.ple.conv_kernel",
-            "qwen4exp.embedding_length_per_layer",
+            "qwen4exp.embedding_length_per_layer_input",
             "qwen4exp.ple.head_vocab_sizes",
         ] {
             let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
