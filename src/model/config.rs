@@ -394,6 +394,12 @@ pub struct QsaConfig {
 /// not DeepSeek-V4's Sinkhorn [`MhcConfig`] — see the design doc §6.2.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Qwen4ExpConfig {
+    /// Per-layer QSA block size (`{arch}.attention.compress_ratios`), length
+    /// `num_layers`. `0` = that layer attends densely; `1..=64` = QSA with
+    /// blocks of that many tokens. The oracle reads the key with
+    /// `required = false` (`qwen4exp.cpp:62`), so an absent key leaves every
+    /// layer dense.
+    pub compress_ratios: Vec<u32>,
     /// `true` = Gated DeltaNet layer, `false` = QSA layer. Same length as
     /// `num_layers`. From `{arch}.attention.recurrent_layers`, else derived
     /// from `{arch}.full_attention_interval` (optional upstream, default 4).

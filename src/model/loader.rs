@@ -106,6 +106,11 @@ const MAX_INDEX_N_HEADS: usize = 4096;
 /// Qwen4Exp paths (the GLM path checks only `top_k != 0`, so this stays out
 /// of the pair above).
 const MAX_INDEX_TOP_K: usize = 65536;
+/// Ceiling for a Qwen4Exp QSA `attention.compress_ratios` entry (block size
+/// in tokens). The oracle asserts `ratio <= 64` because the pooled-block
+/// membership is a 64-bit slot mask (`llama-memory-hybrid-idx.cpp:302`);
+/// a value above it is not a usable block size.
+const MAX_QSA_COMPRESS_RATIO: u32 = 64;
 /// Anti-absurdity ceiling for `hyper_connection.count` (real checkpoints: 4
 /// for DeepSeek-V4 and 4 for Qwen4Exp). The count multiplies the residual
 /// width of every layer (`count * n_embd`), so an unbounded value lets a
@@ -1868,6 +1873,50 @@ impl ModelLoader {
             };
         }
 
+        // ---- QSA compress schedule ----
+        // Optional upstream (`qwen4exp.cpp:62`, `required = false`): an absent
+        // key leaves every layer dense (all-zero ratios). A present key must
+        // cover every layer; each entry is a block size in `0..=64` (`0` =
+        // dense, and the oracle's pooled-block slot mask is 64 bits wide —
+        // `llama-memory-hybrid-idx.cpp:302`).
+        let compress_ratios: Vec<u32> = {
+            let key = format!("{arch}.attention.compress_ratios");
+            match data.metadata.get(&key) {
+                None => vec![0u32; n_layers],
+                Some(raw) => {
+                    let ratios = validate_u32_entries(&key, raw)?;
+                    if ratios.len() < n_layers {
+                        return Err(ModelError::InvalidMetadata {
+                            key,
+                            message: format!(
+                                "compress_ratios len {} < num_layers {n_layers}",
+                                ratios.len()
+                            ),
+                        });
+                    }
+                    for (i, &r) in ratios.iter().enumerate().take(n_layers) {
+                        if r > MAX_QSA_COMPRESS_RATIO {
+                            return Err(ModelError::InvalidMetadata {
+                                key: key.clone(),
+                                message: format!(
+                                    "compress_ratios[{i}] = {r} (expected \
+                                     0..={MAX_QSA_COMPRESS_RATIO})"
+                                ),
+                            });
+                        }
+                    }
+                    if ratios.len() > n_layers {
+                        tracing::warn!(
+                            "compress_ratios len {} > num_layers {n_layers}; extra trailing \
+                             entries ignored",
+                            ratios.len()
+                        );
+                    }
+                    ratios.into_iter().take(n_layers).collect()
+                }
+            }
+        };
+
         // ---- indexer ----
         // These are the same `attention.indexer.*` keys the DeepSeek DSA
         // paths bound, and they size the Phase 2 selection buffer, so reuse
@@ -1899,6 +1948,7 @@ impl ModelLoader {
 
         Ok((
             Qwen4ExpConfig {
+                compress_ratios,
                 recurrent_layers,
                 ple_layers,
                 hc_count,
@@ -8668,6 +8718,83 @@ mod plan_tests {
         assert_eq!(q.index_n_heads, 4);
         assert_eq!(q.index_head_dim, 128);
         assert_eq!(q.index_top_k, 512);
+    }
+
+    /// `compress_ratios` is the per-layer QSA block schedule
+    /// (`{arch}.attention.compress_ratios`, `qwen4exp.cpp:62`): `0` = dense
+    /// attention for that layer, `1..=64` = QSA with that block size. The
+    /// oracle reads it with `required = false`, so an absent key leaves every
+    /// layer dense.
+    #[test]
+    fn qwen4exp_reads_compress_ratios() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.attention.compress_ratios".to_string(),
+            u32_array(&[0, 0, 0, 4]),
+        );
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.compress_ratios, vec![0, 0, 0, 4]);
+    }
+
+    #[test]
+    fn qwen4exp_absent_compress_ratios_is_all_dense() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.compress_ratios, vec![0, 0, 0, 0]);
+    }
+
+    /// A present schedule must cover every layer; a short one names a block
+    /// size for only some layers, which the oracle's `get_key_or_arr` would
+    /// silently zero-fill (`qwen4exp.cpp:62`).
+    #[test]
+    fn qwen4exp_rejects_short_compress_ratios() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.attention.compress_ratios".to_string(),
+            u32_array(&[0, 4]),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// The oracle pools block members into a 64-bit slot mask (`r <= 64`,
+    /// `llama-memory-hybrid-idx.cpp:302`), so a ratio above 64 is not a
+    /// usable block size.
+    #[test]
+    fn qwen4exp_rejects_out_of_range_compress_ratio() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.attention.compress_ratios".to_string(),
+            u32_array(&[0, 0, 0, 65]),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// The oracle's `get_key_or_arr` accepts a schedule longer than the layer
+    /// count and reads the first `n_layer` entries, so a trailing spare entry
+    /// is dropped rather than rejected (mirrors the V4 parser's over-long
+    /// handling).
+    #[test]
+    fn qwen4exp_over_long_compress_ratios_is_truncated() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.attention.compress_ratios".to_string(),
+            u32_array(&[0, 0, 4, 0, 99]),
+        );
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.compress_ratios, vec![0, 0, 4, 0]);
     }
 
     #[test]
