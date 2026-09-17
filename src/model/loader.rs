@@ -1667,13 +1667,31 @@ impl ModelLoader {
         }
 
         // ---- indexer ----
+        // These are the same `attention.indexer.*` keys the DeepSeek DSA
+        // paths bound, and they size the Phase 2 selection buffer, so reuse
+        // the shared ceilings: an unbounded value (CWE-789) would let a
+        // crafted file request an arbitrarily large selection.
         let index_n_heads = req_u32("attention.indexer.head_count")? as usize;
         let index_head_dim = req_u32("attention.indexer.key_length")? as usize;
         let index_top_k = req_u32("attention.indexer.top_k")? as usize;
-        if index_n_heads == 0 || index_head_dim == 0 || index_top_k == 0 {
+        if index_n_heads == 0 || index_n_heads > MAX_INDEX_N_HEADS {
             return Err(ModelError::InvalidMetadata {
-                key: format!("{arch}.attention.indexer"),
-                message: "head_count, key_length and top_k must all be nonzero".into(),
+                key: format!("{arch}.attention.indexer.head_count"),
+                message: format!("index_n_heads {index_n_heads} outside (0, {MAX_INDEX_N_HEADS}]"),
+            });
+        }
+        if index_head_dim == 0 || index_head_dim > MAX_INDEX_HEAD_DIM {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.attention.indexer.key_length"),
+                message: format!(
+                    "index_head_dim {index_head_dim} outside (0, {MAX_INDEX_HEAD_DIM}]"
+                ),
+            });
+        }
+        if index_top_k == 0 || index_top_k > MAX_INDEX_TOP_K {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.attention.indexer.top_k"),
+                message: format!("index_top_k {index_top_k} outside (0, {MAX_INDEX_TOP_K}]"),
             });
         }
 
@@ -8185,19 +8203,20 @@ mod plan_tests {
     /// Minimal `qwen4exp` GGUF for `parse_qwen4exp_config`. The schedule is
     /// either an explicit `attention.recurrent_layers` array (`Some`) or an
     /// `attention.full_attention_interval` scalar (`Some`); pass `None` to
-    /// omit a key. The remaining knobs pin the hostile-value variants (zero
-    /// hyper-connection count, zero indexer top-k) without duplicating every
-    /// key. Returns the temp dir alongside the opened file because
-    /// `GgufFile` is mmap-backed — the dir must outlive the mapping.
+    /// omit a key. The remaining knobs pin the hostile-value variants
+    /// (zero/over-ceiling hyper-connection and indexer geometry) without
+    /// duplicating every key. Returns the temp dir alongside the opened file
+    /// because `GgufFile` is mmap-backed — the dir must outlive the mapping.
     fn write_tiny_qwen4exp_gguf_raw(
         block_count: u32,
         full_attention_interval: Option<u32>,
         recurrent_layers: Option<&[u32]>,
         hc_count: u32,
-        index_top_k: u32,
+        indexer: (u32, u32, u32),
         ple_layers: &[u32],
     ) -> (tempfile::TempDir, GgufFile) {
         use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let (index_n_heads, index_head_dim, index_top_k) = indexer;
         let u32s = |vals: &[u32]| {
             MetadataValue::Array(crate::gguf::MetadataArray {
                 values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
@@ -8221,11 +8240,11 @@ mod plan_tests {
             )
             .metadata(
                 "qwen4exp.attention.indexer.head_count",
-                MetadataValue::Uint32(4),
+                MetadataValue::Uint32(index_n_heads),
             )
             .metadata(
                 "qwen4exp.attention.indexer.key_length",
-                MetadataValue::Uint32(128),
+                MetadataValue::Uint32(index_head_dim),
             )
             .metadata(
                 "qwen4exp.attention.indexer.top_k",
@@ -8266,7 +8285,7 @@ mod plan_tests {
             Some(full_attention_interval),
             None,
             4,
-            512,
+            (4, 128, 512),
             &[2],
         )
     }
@@ -8283,7 +8302,7 @@ mod plan_tests {
             Some(full_attention_interval),
             None,
             4,
-            512,
+            (4, 128, 512),
             &[ple_layer],
         )
     }
@@ -8293,7 +8312,14 @@ mod plan_tests {
         block_count: u32,
         full_attention_interval: u32,
     ) -> (tempfile::TempDir, GgufFile) {
-        write_tiny_qwen4exp_gguf_raw(block_count, Some(full_attention_interval), None, 4, 0, &[2])
+        write_tiny_qwen4exp_gguf_raw(
+            block_count,
+            Some(full_attention_interval),
+            None,
+            4,
+            (4, 128, 0),
+            &[2],
+        )
     }
 
     #[test]
@@ -8338,12 +8364,35 @@ mod plan_tests {
         );
     }
 
+    /// Each `attention.indexer.*` key reuses the DeepSeek DSA ceiling, so an
+    /// over-bound value is `InvalidMetadata` rather than a Phase 2-sized
+    /// selection.
+    #[test]
+    fn qwen4exp_rejects_over_bound_indexer_geometry() {
+        let over_n_heads = MAX_INDEX_N_HEADS as u32 + 1;
+        let over_head_dim = MAX_INDEX_HEAD_DIM as u32 + 1;
+        let over_top_k = MAX_INDEX_TOP_K as u32 + 1;
+        for (indexer, key) in [
+            ((over_n_heads, 128, 512), "attention.indexer.head_count"),
+            ((4, over_head_dim, 512), "attention.indexer.key_length"),
+            ((4, 128, over_top_k), "attention.indexer.top_k"),
+        ] {
+            let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 4, indexer, &[2]);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::InvalidMetadata { key: k, .. } => {
+                    assert!(k.ends_with(key), "expected key ending {key}, got {k}");
+                }
+                other => panic!("expected InvalidMetadata for {key}, got: {other:?}"),
+            }
+        }
+    }
+
     /// An explicit schedule wins over `full_attention_interval` even when
     /// the interval would derive a different one (interval 2 here).
     #[test]
     fn qwen4exp_explicit_recurrent_layers_array_wins_over_interval() {
         let (_dir, gguf) =
-            write_tiny_qwen4exp_gguf_raw(4, Some(2), Some(&[1, 1, 1, 0]), 4, 512, &[2]);
+            write_tiny_qwen4exp_gguf_raw(4, Some(2), Some(&[1, 1, 1, 0]), 4, (4, 128, 512), &[2]);
         let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
         let q = cfg.qwen4exp.expect("qwen4exp config");
         assert_eq!(q.recurrent_layers, vec![true, true, true, false]);
@@ -8351,7 +8400,8 @@ mod plan_tests {
 
     #[test]
     fn qwen4exp_rejects_recurrent_layers_wrong_length() {
-        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, Some(&[1, 0, 1]), 4, 512, &[2]);
+        let (_dir, gguf) =
+            write_tiny_qwen4exp_gguf_raw(4, None, Some(&[1, 0, 1]), 4, (4, 128, 512), &[2]);
         let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
         assert!(
             matches!(err, ModelError::InvalidMetadata { .. }),
@@ -8361,7 +8411,7 @@ mod plan_tests {
 
     #[test]
     fn qwen4exp_rejects_zero_hyper_connection_count() {
-        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 0, 512, &[2]);
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 0, (4, 128, 512), &[2]);
         let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
         assert!(
             matches!(err, ModelError::InvalidMetadata { .. }),
@@ -8373,7 +8423,7 @@ mod plan_tests {
     /// not a silent default.
     #[test]
     fn qwen4exp_missing_schedule_is_missing_metadata() {
-        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, None, 4, 512, &[2]);
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, None, 4, (4, 128, 512), &[2]);
         match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
             ModelError::MissingMetadata(key) => {
                 assert!(
