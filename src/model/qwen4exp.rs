@@ -1561,11 +1561,11 @@ impl Qwen4ExpAttn {
 ///
 /// `q` is this token's query `[num_heads, key_length]`, already projected,
 /// per-head normed and RoPE-rotated; `cache` holds every written key/value cell
-/// and `cells` is [`Qwen4ExpAttn::select`]'s ascending cell list, which may
-/// include future cells by design. Every cell past `position` is masked to
-/// `-inf` here, so a selected future cell cannot contribute — exactly the
-/// `kq_mask` the oracle adds back after un-masking the top-k cells
-/// (`qwen4exp.cpp:757-758`).
+/// and `cells` is [`Qwen4ExpAttn::select`]'s **strictly ascending, unique**
+/// cell list, which may include future cells by design. Every cell past
+/// `position` is masked to `-inf` here, so a selected future cell cannot
+/// contribute — exactly the `kq_mask` the oracle adds back after un-masking the
+/// top-k cells (`qwen4exp.cpp:757-758`).
 ///
 /// The return value is the concatenated per-head attention output
 /// `[num_heads * value_length]`: oracle `build_attn_qsa`'s `cur` before the
@@ -1637,6 +1637,17 @@ pub fn attend(
         return Err(ModelError::ConfigError(
             "qwen4exp QSA attention needs at least one selected cell".into(),
         ));
+    }
+    // `select` returns ascending, unique cells; a duplicated or out-of-order
+    // list would double-count a cell or silently diverge from the oracle. This
+    // is a `pub` entry point, so the precondition is a hard contract.
+    for pair in cells.windows(2) {
+        if pair[1] <= pair[0] {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp QSA cells must be strictly ascending, got {} after {}",
+                pair[1], pair[0]
+            )));
+        }
     }
     for &cell in cells {
         if cell as usize >= cache.n_kv {
@@ -2874,15 +2885,17 @@ mod tests {
         );
     }
 
-    /// `select` may return a future cell (`-inf`, not dropped). `attend` must
-    /// re-apply the causal mask: the output is unchanged by that cell even
-    /// though the cell's value is catastrophic if it leaks in.
+    /// `select` may return a future cell (`-inf`, not dropped), and `attend`
+    /// must re-apply the causal mask. The mask is tested **structurally**: two
+    /// caches that agree on every visible cell but hold *different finite* data
+    /// at the future cell 5 must produce exactly the same output. Any path that
+    /// lets future content reach the output — directly, or through a
+    /// post-softmax scale that depends on the future cell — changes the output
+    /// and fails, without relying on the leaked value being huge.
     #[test]
     fn qsa_attend_reapplies_the_causal_mask() {
         let backend = default_backend();
         let idx = unit_indexer(4, 1, 4, 3);
-        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
-        let mut scratch = QsaScratch::new(1, 4, 0);
         let rows: Vec<[f32; 4]> = (0..8)
             .map(|cell| {
                 if cell < 4 {
@@ -2892,25 +2905,36 @@ mod tests {
                 }
             })
             .collect();
-        write_keys(&idx, &mut cache, &mut scratch, &rows);
-        // Cell 5 is future at position 4; make it dominate if it ever leaks.
-        seed_kv(
-            &mut cache,
-            |_h, c, d| {
-                if c == 5 {
-                    50.0 + d as f32
-                } else {
-                    1.0 - 0.02 * d as f32
-                }
-            },
-            |_h, c, d| {
-                if c == 5 {
-                    1.0e6 + d as f32
-                } else {
-                    0.5 + 0.03 * c as f32
-                }
-            },
-        );
+        let mut a = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut b = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut sa = QsaScratch::new(1, 4, 0);
+        let mut sb = QsaScratch::new(1, 4, 0);
+        write_keys(&idx, &mut a, &mut sa, &rows);
+        write_keys(&idx, &mut b, &mut sb, &rows);
+        // Visible cells 0..=4 are identical in both caches; only the future
+        // cell 5 differs, by a modest finite amount (no saturation).
+        let seed = |cache: &mut Qwen4ExpCache, fk: f32, fv: f32| {
+            seed_kv(
+                cache,
+                move |_h, c, d| {
+                    if c == 5 {
+                        fk + 0.1 * d as f32
+                    } else {
+                        1.0 - 0.02 * d as f32
+                    }
+                },
+                move |_h, c, d| {
+                    if c == 5 {
+                        fv - 0.2 * d as f32
+                    } else {
+                        0.5 + 0.03 * c as f32
+                    }
+                },
+            );
+        };
+        seed(&mut a, 1.0, 2.0);
+        seed(&mut b, -2.0, -1.5);
+
         let q_data: Vec<f32> = (0..16).map(|i| 0.25 + 0.03 * i as f32).collect();
         let q = t(&q_data, &[4, 4]);
 
@@ -2918,8 +2942,8 @@ mod tests {
             .select(
                 &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
                 4,
-                &cache,
-                &mut scratch,
+                &a,
+                &mut sa,
                 backend.as_ref(),
             )
             .unwrap();
@@ -2929,17 +2953,43 @@ mod tests {
             "the fixture must actually return a future cell"
         );
 
-        let masked = attend(&q, &sel, 4, &cache, 0.5).unwrap();
-        let visible_only = attend(&q, &[0, 1, 2, 3, 4], 4, &cache, 0.5).unwrap();
-        let want = dense_reference(q.as_f32().unwrap(), &cache, 4, 2, 4, 0.5);
+        let masked_a = attend(&q, &sel, 4, &a, 0.5).unwrap();
+        let masked_b = attend(&q, &sel, 4, &b, 0.5).unwrap();
+        let visible_only = attend(&q, &[0, 1, 2, 3, 4], 4, &a, 0.5).unwrap();
+        let want = dense_reference(q.as_f32().unwrap(), &a, 4, 2, 4, 0.5);
 
-        assert_eq!(masked.as_f32().unwrap(), want.as_slice());
-        assert_eq!(masked.as_f32().unwrap(), visible_only.as_f32().unwrap());
+        // Structural: the future cell's content cannot reach the output.
+        assert_eq!(masked_a.as_f32().unwrap(), masked_b.as_f32().unwrap());
+        // Nor can its presence in the selection.
+        assert_eq!(masked_a.as_f32().unwrap(), visible_only.as_f32().unwrap());
+        assert_eq!(masked_a.as_f32().unwrap(), want.as_slice());
 
-        // At position 5 cell 5 is visible and the output does change, so the
-        // equality above holds only because the mask was re-applied here.
-        let leaked = attend(&q, &sel, 5, &cache, 0.5).unwrap();
-        assert_ne!(masked.as_f32().unwrap(), leaked.as_f32().unwrap());
+        // Non-vacuous: at position 5 cell 5 is visible and the two caches do
+        // differ, so `attend` would read it if it were allowed to.
+        let leaked_a = attend(&q, &sel, 5, &a, 0.5).unwrap();
+        let leaked_b = attend(&q, &sel, 5, &b, 0.5).unwrap();
+        assert_ne!(leaked_a.as_f32().unwrap(), leaked_b.as_f32().unwrap());
+        assert_ne!(masked_a.as_f32().unwrap(), leaked_a.as_f32().unwrap());
+    }
+
+    /// `attend` is `pub` and assumes strictly ascending, unique cells; a
+    /// duplicated or out-of-order list must be refused, not double-counted.
+    #[test]
+    fn qsa_attend_rejects_non_ascending_cells() {
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        cache.n_kv = 4;
+        seed_kv(&mut cache, |_, c, d| (c + d) as f32 + 1.0, |_, _c, _d| 2.0);
+        let q = t(&[0.5; 8], &[2, 4]);
+
+        for bad in [vec![0, 0, 1], vec![0, 2, 1], vec![1, 0]] {
+            let err = attend(&q, &bad, 2, &cache, 0.5).unwrap_err();
+            assert!(
+                matches!(err, ModelError::ConfigError(_)),
+                "cells {bad:?} must be refused, got {err:?}"
+            );
+        }
+        // The well-formed ascending list still works.
+        assert!(attend(&q, &[0, 1, 2], 2, &cache, 0.5).is_ok());
     }
 
     /// 24 query heads over 2 KV heads with head dim 256: the twelve-query
