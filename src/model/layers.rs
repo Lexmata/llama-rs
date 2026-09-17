@@ -2929,7 +2929,9 @@ mod tests {
     /// `qualifies_for_batched_prefill` only pattern-matches the variant, so no forward pass
     /// is exercised — the tensors just have to construct.
     fn tiny_deltanet() -> AttentionLayer {
-        use crate::model::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
+        use crate::model::deltanet::{
+            BetaAlphaProjection, DeltaNetConfig, DeltaNetGateActivation, DeltaNetLayer,
+        };
         let lin = || Linear::new(Tensor::zeros(vec![1, 1], DType::F32), None).unwrap();
         AttentionLayer::DeltaNet(Box::new(DeltaNetLayer {
             config: DeltaNetConfig {
@@ -2941,6 +2943,7 @@ mod tests {
                 head_k_dim: 1,
                 conv_kernel: 1,
                 qkv_dim: 1,
+                gate_activation: DeltaNetGateActivation::Silu,
             },
             attn_qkv: lin(),
             attn_gate: lin(),

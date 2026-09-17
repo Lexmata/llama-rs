@@ -14,6 +14,7 @@ use crate::tensor::{DType, Tensor};
 
 use super::config::ModelConfig;
 use super::deltanet::DeltaNetConfig;
+use super::deltanet::DeltaNetGateActivation;
 use super::deltanet::RecurrentConfig;
 use super::error::{ModelError, ModelResult};
 use super::layers::{Linear, NormLayer, TransformerLayer};
@@ -148,6 +149,11 @@ impl LlamaModel {
                     head_k_dim,
                     conv_kernel,
                     qkv_dim,
+                    gate_activation: if architecture == Architecture::Qwen4Exp {
+                        DeltaNetGateActivation::Sigmoid
+                    } else {
+                        DeltaNetGateActivation::Silu
+                    },
                 })
             })
         } else {

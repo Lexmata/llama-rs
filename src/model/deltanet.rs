@@ -27,6 +27,22 @@ pub struct DeltaNetConfig {
     pub head_k_dim: usize,
     pub conv_kernel: usize,
     pub qkv_dim: usize,
+    /// Output-gate activation. Qwen3Next/Qwen3.5 use silu; Qwen3.8
+    /// (qwen4exp) uses sigmoid — the sole numerical difference between the
+    /// two GDN implementations (llama.cpp `qwen4exp.cpp:481-483`).
+    pub gate_activation: DeltaNetGateActivation,
+}
+
+/// Output-gate activation for the gated DeltaNet.
+///
+/// [`Silu`](DeltaNetGateActivation::Silu) preserves the Qwen3Next/Qwen3.5
+/// behaviour and is the [`Default`]; [`Sigmoid`](DeltaNetGateActivation::Sigmoid)
+/// is qwen4exp-specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeltaNetGateActivation {
+    #[default]
+    Silu,
+    Sigmoid,
 }
 
 /// Beta/alpha projection: combined or separate (Qwen3.5 uses separate tensors).
@@ -318,7 +334,7 @@ impl DeltaNetLayer {
             }
         }
 
-        // 9. Gated normalization: per-head rms_norm(output) * silu(z)
+        // 9. Gated normalization: per-head rms_norm(output) * gate(z)
         //
         // The norm weight has shape [head_v_dim] and is applied identically
         // within each value head. The z gate (from attn_gate projection) has
@@ -337,7 +353,8 @@ impl DeltaNetLayer {
             let rms_inv = 1.0 / (ss + norm_eps).sqrt();
             for d in 0..cfg.head_v_dim {
                 let normed = output[offset + d] * rms_inv * norm_w[d];
-                output[offset + d] = normed * silu(z_data[offset + d]);
+                output[offset + d] =
+                    normed * gate_activation(cfg.gate_activation, z_data[offset + d]);
             }
         }
 
@@ -413,6 +430,14 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 #[inline]
+fn gate_activation(kind: DeltaNetGateActivation, x: f32) -> f32 {
+    match kind {
+        DeltaNetGateActivation::Silu => silu(x),
+        DeltaNetGateActivation::Sigmoid => sigmoid(x),
+    }
+}
+
+#[inline]
 fn softplus(x: f32) -> f32 {
     if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
@@ -426,9 +451,46 @@ fn l2_normalize_inplace(v: &mut [f32], eps: f32) {
     }
 }
 
+/// Test-only constructor: a [`DeltaNetConfig`] whose gate activation is the
+/// enum default, so the default-behaviour test does not hard-code the variant.
+#[cfg(test)]
+impl DeltaNetConfig {
+    fn default_for_test() -> Self {
+        Self {
+            d_inner: 0,
+            d_state: 0,
+            num_v_heads: 0,
+            num_k_heads: 0,
+            head_v_dim: 0,
+            head_k_dim: 0,
+            conv_kernel: 0,
+            qkv_dim: 0,
+            gate_activation: DeltaNetGateActivation::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_net_gate_activation_silu_is_the_default() {
+        assert_eq!(
+            DeltaNetConfig::default_for_test().gate_activation,
+            DeltaNetGateActivation::Silu
+        );
+    }
+
+    #[test]
+    fn sigmoid_gate_differs_from_silu() {
+        // silu(2) = 2/(1+e^-2) ≈ 1.7616; sigmoid(2) ≈ 0.8808
+        let s = gate_activation(DeltaNetGateActivation::Silu, 2.0);
+        let g = gate_activation(DeltaNetGateActivation::Sigmoid, 2.0);
+        assert!((s - 1.7616).abs() < 1e-3, "silu got {s}");
+        assert!((g - 0.8808).abs() < 1e-3, "sigmoid got {g}");
+        assert!((s - g).abs() > 0.5, "the two gates must not coincide");
+    }
 
     #[test]
     fn test_silu() {

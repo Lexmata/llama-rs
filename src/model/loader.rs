@@ -16,7 +16,7 @@ use super::config::{
     RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
 };
 use super::deepseek_moe::DeepSeekMoeLayer;
-use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
+use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetGateActivation, DeltaNetLayer};
 use super::error::{ModelError, ModelResult};
 use super::hf_config::HfConfig;
 use super::layers::{
@@ -3808,6 +3808,7 @@ fn load_combined_qkv_attention(
 fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<DeltaNetLayer> {
     let prefix = format!("blk.{}", layer_idx);
     let cfg = source.config();
+    let arch = source.architecture();
 
     let d_inner = cfg.ssm_d_inner;
     let d_state = cfg.ssm_d_state;
@@ -3829,6 +3830,11 @@ fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResul
         head_k_dim,
         conv_kernel,
         qkv_dim,
+        gate_activation: if matches!(arch, Architecture::Qwen4Exp) {
+            DeltaNetGateActivation::Sigmoid
+        } else {
+            DeltaNetGateActivation::Silu
+        },
     };
 
     let attn_qkv = Linear::new(
@@ -4484,6 +4490,11 @@ pub fn deltanet_config_from_source(source: &dyn ModelSource) -> Option<DeltaNetC
         head_k_dim,
         conv_kernel,
         qkv_dim,
+        gate_activation: if matches!(arch, Architecture::Qwen4Exp) {
+            DeltaNetGateActivation::Sigmoid
+        } else {
+            DeltaNetGateActivation::Silu
+        },
     })
 }
 
@@ -4535,6 +4546,44 @@ mod tests {
         fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
             Ok(self.tensors.get(name).cloned())
         }
+    }
+
+    /// The gated DeltaNet's output gate is silu for every Qwen3Next/Qwen3.5
+    /// model and sigmoid only for Qwen4Exp (qwen4exp.cpp:481-483).
+    #[test]
+    fn test_deltanet_gate_activation_by_architecture() {
+        let config = ModelConfig {
+            ssm_d_inner: 4,
+            ssm_d_state: 2,
+            ssm_n_group: 1,
+            ssm_dt_rank: 1,
+            ssm_conv_kernel: 4,
+            ..Default::default()
+        };
+
+        let qwen3next = MockSource {
+            tensors: HashMap::new(),
+            config: config.clone(),
+            arch: Architecture::Qwen3Next,
+        };
+        assert_eq!(
+            deltanet_config_from_source(&qwen3next)
+                .expect("Qwen3Next has SSM layers")
+                .gate_activation,
+            DeltaNetGateActivation::Silu
+        );
+
+        let qwen4exp = MockSource {
+            tensors: HashMap::new(),
+            config,
+            arch: Architecture::Qwen4Exp,
+        };
+        assert_eq!(
+            deltanet_config_from_source(&qwen4exp)
+                .expect("Qwen4Exp has SSM layers")
+                .gate_activation,
+            DeltaNetGateActivation::Sigmoid
+        );
     }
 
     /// `extract_expert_tensor` derives its own expert count from `shape[2]`
