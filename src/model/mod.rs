@@ -38,6 +38,7 @@ pub mod mla;
 pub mod mla_v4;
 pub mod moe;
 pub mod paged;
+pub mod qwen4exp;
 pub mod rope_yarn;
 pub mod speculative;
 pub mod streaming;
@@ -99,6 +100,7 @@ pub use moe::{ExpertExecutor, MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStat
 pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
 };
+pub use qwen4exp::{HcBlock, hc_combine};
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use speculative::FORWARD_BATCH_PASS_COUNT;
 pub use speculative::{
