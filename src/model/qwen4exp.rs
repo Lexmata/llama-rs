@@ -57,9 +57,15 @@
 
 use crate::backend::Backend;
 use crate::gguf::GgufFile;
+use crate::model::config::{ModelConfig, QsaConfig, Qwen4ExpConfig, RopeType};
+use crate::model::deltanet::DeltaNetLayer;
 use crate::model::error::{ModelError, ModelResult};
-use crate::model::layers::{Linear, RMSNorm};
+use crate::model::layers::{FfnLayer, Linear, RMSNorm};
+use crate::model::loader::{ModelSource, load_deltanet_layer, load_moe_layer};
 use crate::model::rope_yarn::{RopePairing, apply_yarn_rope};
+use crate::model::{
+    Architecture, InferenceContext, Model, RecurrentConfig, RecurrentLayerState, RecurrentState,
+};
 use crate::tensor::{DType, Tensor};
 use std::sync::Arc;
 
@@ -876,6 +882,24 @@ impl PleLayer {
         dilation: usize,
         backend: &dyn Backend,
     ) -> ModelResult<Tensor> {
+        Ok(self
+            .forward_with_norm(table, row_indices, res_hc, conv_history, dilation, backend)?
+            .0)
+    }
+
+    /// As [`forward`](Self::forward), but also returns the per-token
+    /// normalized signal `[n_tokens, hc * n_embd]` (token-major) that feeds
+    /// the dilated conv. A chunked forward persists the tail of this signal
+    /// as the next chunk's `conv_history`.
+    pub fn forward_with_norm(
+        &self,
+        table: &PleTable,
+        row_indices: &[u32],
+        res_hc: &Tensor,
+        conv_history: &[f32],
+        dilation: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<(Tensor, Vec<f32>)> {
         let shape = res_hc.shape();
         if shape.len() != 3 || shape[1] != self.hc || shape[0] != self.n_embd {
             return Err(ModelError::TensorShapeMismatch {
@@ -1000,7 +1024,7 @@ impl PleLayer {
                 }
             }
         }
-        Ok(out)
+        Ok((out, normalized_seq))
     }
 }
 
@@ -1803,10 +1827,1047 @@ fn build_mrope_inv_freq(
         .collect()
 }
 
+/// Standard 1-D RoPE inverse frequencies for `dims` rotated dimensions.
+///
+/// `qwen4exp`'s oracle calls `ggml_rope_multi` with `LLAMA_ROPE_TYPE_IMROPE`,
+/// but for a text-only position stream every M-RoPE axis carries the same
+/// position, and ggml's `ggml_mrope_cache_init` still multiplies each axis's
+/// theta by `theta_scale = base^(-2/n_dims)` — the sections only choose which
+/// axis's *position* is read, never the frequency schedule. The pairing is
+/// `rotate_pairs(n_dims, n_dims/2)`, i.e. NeoX. So IM-RoPE is bit-identical
+/// to plain NeoX RoPE of `n_dims` dimensions here, and the model uses that.
+fn build_standard_inv_freq(dims: usize, base: f32, freq_scale: f32) -> Vec<f32> {
+    (0..dims / 2)
+        .map(|i| 1.0 / base.powf((2 * i) as f32 / dims as f32) / freq_scale)
+        .collect()
+}
+
+/// Rotate the leading `rotated` dimensions of each of `rows` `row_len`-wide
+/// rows in `data` with NeoX-paired RoPE at `position`. A no-op when
+/// `rotated == 0`.
+fn rope_leading_neox(
+    data: &mut [f32],
+    rows: usize,
+    row_len: usize,
+    rotated: usize,
+    position: usize,
+    inv_freq: &[f32],
+) -> ModelResult<()> {
+    if rotated == 0 {
+        return Ok(());
+    }
+    if !rotated.is_multiple_of(2) || rotated > row_len {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp rope dims {rotated} must be even and <= row width {row_len}"
+        )));
+    }
+    if data.len() < rows * row_len {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "qwen4exp rope input".into(),
+            expected: vec![rows * row_len],
+            got: vec![data.len()],
+        });
+    }
+    let mut staging = Tensor::zeros(vec![rows, 1, rotated], DType::F32);
+    {
+        let s = staging.as_f32_mut()?;
+        for r in 0..rows {
+            s[r * rotated..(r + 1) * rotated]
+                .copy_from_slice(&data[r * row_len..r * row_len + rotated]);
+        }
+    }
+    apply_yarn_rope(&mut staging, position, inv_freq, 1.0, RopePairing::Neox)?;
+    {
+        let s = staging.as_f32()?;
+        for r in 0..rows {
+            data[r * row_len..r * row_len + rotated]
+                .copy_from_slice(&s[r * rotated..(r + 1) * rotated]);
+        }
+    }
+    Ok(())
+}
+
+/// Write one token's key/value into the QSA cache at `cell`, advancing
+/// `cache.n_kv`. The cache tracks the attention cell for cell with the
+/// indexer key ([`Qwen4ExpAttn::write_indexer_key`]).
+fn write_cache_kv(
+    cache: &mut Qwen4ExpCache,
+    cell: usize,
+    k: &[f32],
+    v: &[f32],
+    num_kv_heads: usize,
+    kl: usize,
+    vl: usize,
+) -> ModelResult<()> {
+    let max = cache.max_seq_len();
+    if cell >= max {
+        return Err(ModelError::ContextLengthExceeded {
+            current: cell + 1,
+            max,
+        });
+    }
+    if k.len() < num_kv_heads * kl || v.len() < num_kv_heads * vl {
+        return Err(ModelError::ConfigError(
+            "qwen4exp cache write: key/value shorter than the head layout".into(),
+        ));
+    }
+    let kd = cache.k.as_f32_mut()?;
+    let vd = cache.v.as_f32_mut()?;
+    for h in 0..num_kv_heads {
+        let kd_off = (h * max + cell) * kl;
+        kd[kd_off..kd_off + kl].copy_from_slice(&k[h * kl..(h + 1) * kl]);
+        let vd_off = (h * max + cell) * vl;
+        vd[vd_off..vd_off + vl].copy_from_slice(&v[h * vl..(h + 1) * vl]);
+    }
+    cache.n_kv = cache.n_kv.max(cell + 1);
+    Ok(())
+}
+
+/// The full-attention (QSA) token mixer of one `qwen4exp` layer.
+///
+/// `wq` projects query **and** a per-head output gate interleaved
+/// (`[q_h | gate_h]` per head, `qwen4exp.cpp:794-819`); `wo` is applied
+/// *after* `sigmoid(gate)` (`qwen4exp.cpp:852-859`), so `attend` returns the
+/// pre-gate, pre-`wo` attention output.
+#[derive(Debug)]
+pub struct Qwen4ExpAttention {
+    /// `[n_embd, 2 * n_head * head_dim]` — `[q | gate]` interleaved per head.
+    pub wq: Linear,
+    /// `[n_embd, n_kv_heads * head_dim]`.
+    pub wk: Linear,
+    /// `[n_embd, n_kv_heads * head_dim]`.
+    pub wv: Linear,
+    /// `[n_head * head_dim, n_embd]`.
+    pub wo: Linear,
+    /// Per-head RMS norm over `head_dim`.
+    pub q_norm: RMSNorm,
+    /// Per-head RMS norm over `head_dim`.
+    pub k_norm: RMSNorm,
+    /// QSA indexer; `None` when the layer attends densely (compress ratio 0).
+    pub indexer: Option<Qwen4ExpAttn>,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    /// Rotated dimensions per head (`rope.dimension_count`).
+    pub rope_dims: usize,
+}
+
+impl Qwen4ExpAttention {
+    /// Assemble a mixer, cross-checking every projection shape so a
+    /// transposed or mismatched weight fails at load, not on the first token.
+    // One weight, one head geometry field; bundling them into a struct would
+    // only move the argument list to its constructor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        wq: Linear,
+        wk: Linear,
+        wv: Linear,
+        wo: Linear,
+        q_norm: RMSNorm,
+        k_norm: RMSNorm,
+        indexer: Option<Qwen4ExpAttn>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        n_embd: usize,
+        rope_dims: usize,
+    ) -> ModelResult<Self> {
+        if num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp attention needs nonzero head counts and head dim".into(),
+            ));
+        }
+        if !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp has {num_heads} query heads over {num_kv_heads} KV heads"
+            )));
+        }
+        let check = |lin: &Linear, name: &str, in_f: usize, out_f: usize| -> ModelResult<()> {
+            if lin.in_features != in_f || lin.out_features != out_f {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: name.into(),
+                    expected: vec![in_f, out_f],
+                    got: lin.weight.shape().to_vec(),
+                });
+            }
+            Ok(())
+        };
+        check(&wq, "attn_q.weight", n_embd, 2 * num_heads * head_dim)?;
+        check(&wk, "attn_k.weight", n_embd, num_kv_heads * head_dim)?;
+        check(&wv, "attn_v.weight", n_embd, num_kv_heads * head_dim)?;
+        check(&wo, "attn_output.weight", num_heads * head_dim, n_embd)?;
+        if q_norm.hidden_size != head_dim {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "attn_q_norm.weight".into(),
+                expected: vec![head_dim],
+                got: q_norm.weight.shape().to_vec(),
+            });
+        }
+        if k_norm.hidden_size != head_dim {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "attn_k_norm.weight".into(),
+                expected: vec![head_dim],
+                got: k_norm.weight.shape().to_vec(),
+            });
+        }
+        if rope_dims == 0 || !rope_dims.is_multiple_of(2) || rope_dims > head_dim {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp rope dims {rope_dims} must be even and in 2..={head_dim}"
+            )));
+        }
+        Ok(Self {
+            wq,
+            wk,
+            wv,
+            wo,
+            q_norm,
+            k_norm,
+            indexer,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rope_dims,
+        })
+    }
+
+    /// One token's attention: project `[q | gate]`, per-head norm, NeoX RoPE,
+    /// write the KV cache, select cells, dense attention, `sigmoid(gate)`,
+    /// then `wo`. `hidden` and the return are `[n_embd]`.
+    // The per-token arguments (cache, optional indexer scratch, RoPE table)
+    // mirror the oracle's graph inputs; a scratch struct is not worth it.
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        hidden: &Tensor,
+        position: usize,
+        cache: &mut Qwen4ExpCache,
+        scratch: Option<&mut QsaScratch>,
+        inv_freq: &[f32],
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        let n_embd = self.wo.out_features;
+        let hd = self.head_dim;
+        let nh = self.num_heads;
+        let nkv = self.num_kv_heads;
+
+        let mut q_full = Tensor::zeros(vec![2 * nh * hd], DType::F32);
+        self.wq.forward_no_bias(hidden, &mut q_full, backend)?;
+        let qf = q_full.as_f32()?;
+        let mut q = vec![0.0f32; nh * hd];
+        let mut gate = vec![0.0f32; nh * hd];
+        for h in 0..nh {
+            let src = h * 2 * hd;
+            q[h * hd..(h + 1) * hd].copy_from_slice(&qf[src..src + hd]);
+            gate[h * hd..(h + 1) * hd].copy_from_slice(&qf[src + hd..src + 2 * hd]);
+        }
+        let q_w = self.q_norm.weight.as_f32()?;
+        rms_norm_rows(&mut q, nh, hd, q_w, self.q_norm.eps)?;
+        rope_leading_neox(&mut q, nh, hd, self.rope_dims, position, inv_freq)?;
+
+        let mut k = Tensor::zeros(vec![nkv * hd], DType::F32);
+        self.wk.forward_no_bias(hidden, &mut k, backend)?;
+        let mut kd = k.as_f32()?.to_vec();
+        let k_w = self.k_norm.weight.as_f32()?;
+        rms_norm_rows(&mut kd, nkv, hd, k_w, self.k_norm.eps)?;
+        rope_leading_neox(&mut kd, nkv, hd, self.rope_dims, position, inv_freq)?;
+
+        let mut v = Tensor::zeros(vec![nkv * hd], DType::F32);
+        self.wv.forward_no_bias(hidden, &mut v, backend)?;
+        let vd = v.as_f32()?.to_vec();
+        write_cache_kv(cache, position, &kd, &vd, nkv, hd, hd)?;
+
+        let cells = match &self.indexer {
+            Some(indexer) => {
+                let scratch = scratch.ok_or_else(|| {
+                    ModelError::ConfigError("qwen4exp indexer scratch is missing".into())
+                })?;
+                indexer.write_indexer_key(hidden, position, cache, scratch, backend)?;
+                indexer.select(hidden, position, cache, scratch, backend)?
+            }
+            None => (0..cache.n_kv as u32).collect(),
+        };
+
+        let scale = 1.0 / (hd as f32).sqrt();
+        let q_t = Tensor::from_f32(&q, vec![nh, hd])?;
+        let attended = attend(&q_t, &cells, position, cache, scale)?;
+        let mut out = attended.as_f32()?.to_vec();
+        for (o, &g) in out.iter_mut().zip(gate.iter()) {
+            *o /= 1.0 + (-g).exp();
+        }
+
+        let out_t = Tensor::from_f32(&out, vec![nh * hd])?;
+        let mut res = Tensor::zeros(vec![n_embd], DType::F32);
+        self.wo.forward_no_bias(&out_t, &mut res, backend)?;
+        Ok(res)
+    }
+}
+
+/// How one `qwen4exp` layer mixes tokens: a gated DeltaNet (recurrent) or the
+/// QSA full-attention path.
+#[derive(Debug)]
+pub enum Qwen4ExpMixer {
+    /// Gated DeltaNet linear attention (sigmoid output gate).
+    Gdn(Box<DeltaNetLayer>),
+    /// Full attention with a Q/K RMS norm, a per-head sigmoid output gate and
+    /// the QSA indexer (present only when the layer's compress ratio is
+    /// nonzero).
+    Attn(Box<Qwen4ExpAttention>),
+}
+
+/// One `qwen4exp` layer: two hyper-connection mix/combine modules around the
+/// token mixer and the MoE, with an optional PLE injection.
+#[derive(Debug)]
+pub struct Qwen4ExpLayer {
+    /// Hyper-connection read/write before the token mixer.
+    pub hc_attn: HcBlock,
+    /// Hyper-connection read/write before the MoE.
+    pub hc_ffn: HcBlock,
+    /// Gated DeltaNet or QSA attention.
+    pub mixer: Qwen4ExpMixer,
+    /// Routed + shared expert MoE (`FfnLayer::Moe`).
+    pub ffn: FfnLayer,
+    /// PLE n-gram injection; `Some` only on the (single) PLE layer.
+    pub ple: Option<PleLayer>,
+}
+
+/// Rolling history for the PLE dilated conv: the last `hist` tokens'
+/// normalized signals, laid out `[channels, hist]` channel-major, oldest
+/// first. The first `valid` columns are live; the rest are the zeros a fresh
+/// conv state carries.
+#[derive(Debug)]
+pub struct PleHistory {
+    buf: Vec<f32>,
+    valid: usize,
+    hist: usize,
+    channels: usize,
+}
+
+impl PleHistory {
+    pub fn new(channels: usize, hist: usize) -> Self {
+        Self {
+            buf: vec![0.0; channels * hist],
+            valid: 0,
+            hist,
+            channels,
+        }
+    }
+
+    /// The `[channels, hist]` history slice `PleLayer::forward` expects.
+    pub fn as_slice(&self) -> &[f32] {
+        &self.buf
+    }
+
+    /// Append a chunk's normalized signal (`[n_tokens, channels]`,
+    /// token-major) and keep only the last `hist` tokens.
+    pub fn push(&mut self, norm: &[f32], n_tokens: usize) {
+        if self.hist == 0 {
+            return;
+        }
+        let mut combined = Vec::with_capacity((self.valid + n_tokens) * self.channels);
+        for p in 0..self.valid {
+            for ch in 0..self.channels {
+                combined.push(self.buf[ch * self.hist + p]);
+            }
+        }
+        combined.extend_from_slice(&norm[..n_tokens * self.channels]);
+        let total = self.valid + n_tokens;
+        let keep = total.min(self.hist);
+        let start = total - keep;
+        for p in 0..keep {
+            for ch in 0..self.channels {
+                self.buf[ch * self.hist + p] = combined[(start + p) * self.channels + ch];
+            }
+        }
+        self.valid = keep;
+    }
+}
+
+/// Per-sequence state a `qwen4exp` forward needs beyond the generic KV cache:
+/// one QSA cache (and indexer scratch) per attention layer, and the PLE conv
+/// history per PLE layer.
+#[derive(Debug)]
+pub struct Qwen4ExpState {
+    /// `[layer]`; `Some` only for attention layers.
+    pub caches: Vec<Option<Qwen4ExpCache>>,
+    /// `[layer]`; `Some` only for attention layers with an indexer.
+    pub scratches: Vec<Option<QsaScratch>>,
+    /// `[layer]`; `Some` only for PLE layers.
+    pub ple_history: Vec<Option<PleHistory>>,
+    /// Every token seen by this sequence, for the PLE n-gram window.
+    pub ple_tokens: Vec<u32>,
+}
+
+/// The assembled `qwen4exp` text model.
+#[derive(Debug)]
+pub struct Qwen4ExpModel {
+    config: ModelConfig,
+    token_embedding: Tensor,
+    hc_head: HcBlock,
+    output: Linear,
+    layers: Vec<Qwen4ExpLayer>,
+    hc_count: usize,
+    ple_table: Option<PleTable>,
+    ple_geometry: PleHashGeometry,
+    ple_conv_kernel: usize,
+    recurrent_mask: Vec<bool>,
+    recurrent_config: Option<RecurrentConfig>,
+}
+
+/// Largest row any PLE head addresses: `max_h(offset[h] + vocab[h])`. The
+/// table must have at least this many rows (`qwen4exp.cpp:171-190`);
+/// [`PleTable::gather`] alone only errors at runtime on the first token that
+/// happens to hash past the end.
+fn ple_required_rows(geom: &PleHashGeometry) -> ModelResult<usize> {
+    let n_heads = geom.n_heads();
+    if geom.head_offsets.len() < n_heads || geom.head_vocab_sizes.len() < n_heads {
+        return Err(ModelError::ConfigError(format!(
+            "PLE head arrays must have at least {n_heads} entries"
+        )));
+    }
+    let mut required = 0usize;
+    for h in 0..n_heads {
+        let end = (geom.head_offsets[h] as usize)
+            .checked_add(geom.head_vocab_sizes[h] as usize)
+            .ok_or_else(|| ModelError::ConfigError("PLE head range overflows usize".into()))?;
+        required = required.max(end);
+    }
+    Ok(required)
+}
+
+/// Load one hyper-connection block from its four (or three) stored weights.
+fn load_hc_block(
+    source: &dyn ModelSource,
+    norm: &str,
+    down: &str,
+    up: &str,
+    inject: Option<&str>,
+    eps: f32,
+) -> ModelResult<HcBlock> {
+    let inject = match inject {
+        Some(name) => Some(Linear::new(source.load_tensor(name)?, None)?),
+        None => None,
+    };
+    HcBlock::new(
+        source.load_tensor(norm)?,
+        eps,
+        Linear::new(source.load_tensor(down)?, None)?,
+        Linear::new(source.load_tensor(up)?, None)?,
+        inject,
+    )
+}
+
+/// Load one PLE module from its six stored weights.
+fn load_ple_layer(source: &dyn ModelSource, layer: usize, eps: f32) -> ModelResult<PleLayer> {
+    let p = format!("blk.{layer}");
+    PleLayer::new(
+        Linear::new(source.load_tensor(&format!("{p}.ple_key.weight"))?, None)?,
+        Linear::new(source.load_tensor(&format!("{p}.ple_value.weight"))?, None)?,
+        source.load_tensor(&format!("{p}.ple_norm_key.weight"))?,
+        source.load_tensor(&format!("{p}.ple_norm_query.weight"))?,
+        source.load_tensor(&format!("{p}.ple_norm_conv.weight"))?,
+        source.load_tensor(&format!("{p}.ple_conv1d.weight"))?,
+        eps,
+    )
+}
+
+/// Load the full-attention mixer of one layer, including the QSA indexer when
+/// the layer's compress ratio is nonzero.
+fn load_qwen4exp_attention(
+    source: &dyn ModelSource,
+    layer: usize,
+    config: &ModelConfig,
+    qsa: &QsaConfig,
+    qe: &Qwen4ExpConfig,
+) -> ModelResult<Qwen4ExpAttention> {
+    let p = format!("blk.{layer}");
+    let eps = config.norm_eps;
+    let wq = Linear::new(source.load_tensor(&format!("{p}.attn_q.weight"))?, None)?;
+    let wk = Linear::new(source.load_tensor(&format!("{p}.attn_k.weight"))?, None)?;
+    let wv = Linear::new(source.load_tensor(&format!("{p}.attn_v.weight"))?, None)?;
+    let wo = Linear::new(
+        source.load_tensor(&format!("{p}.attn_output.weight"))?,
+        None,
+    )?;
+    let q_norm = RMSNorm::new(source.load_tensor(&format!("{p}.attn_q_norm.weight"))?, eps)?;
+    let k_norm = RMSNorm::new(source.load_tensor(&format!("{p}.attn_k_norm.weight"))?, eps)?;
+
+    let ratio = qe.compress_ratios.get(layer).copied().unwrap_or(0) as usize;
+    let indexer = if ratio > 0 {
+        let iq = Linear::new(
+            source.load_tensor(&format!("{p}.indexer.q_proj.weight"))?,
+            None,
+        )?;
+        let ik = Linear::new(
+            source.load_tensor(&format!("{p}.indexer.k_proj.weight"))?,
+            None,
+        )?;
+        let iqn = RMSNorm::new(
+            source.load_tensor(&format!("{p}.indexer.q_norm.weight"))?,
+            eps,
+        )?;
+        let ikn = RMSNorm::new(
+            source.load_tensor(&format!("{p}.indexer.k_norm.weight"))?,
+            eps,
+        )?;
+        let sections = config
+            .rope_config
+            .mrope_sections
+            .clone()
+            .unwrap_or_default();
+        let neox = matches!(config.rope_config.rope_type, RopeType::NeoX);
+        Some(Qwen4ExpAttn::new(
+            iq,
+            ik,
+            iqn,
+            ikn,
+            qsa.index_n_heads,
+            qsa.index_head_dim,
+            qsa.index_top_k,
+            ratio,
+            config.rope_config.n_dims,
+            &sections,
+            config.rope_config.freq_base,
+            config.rope_config.freq_scale,
+            neox,
+        )?)
+    } else {
+        None
+    };
+
+    Qwen4ExpAttention::new(
+        wq,
+        wk,
+        wv,
+        wo,
+        q_norm,
+        k_norm,
+        indexer,
+        config.num_heads,
+        config.num_kv_heads,
+        config.key_length,
+        config.hidden_size,
+        config.rope_config.n_dims,
+    )
+}
+
+/// Build a [`Qwen4ExpModel`] from any [`ModelSource`].
+///
+/// Mirrors the oracle's `load_arch_tensors` + layer loop: the head mixer
+/// (`output_hc_*`) *is* the final norm, and every layer runs
+/// `PLE? -> hc_mix -> (GDN|QSA) -> hc_combine -> hc_mix -> MoE ->
+/// hc_combine`.
+pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpModel> {
+    let arch = source.architecture();
+    if !matches!(arch, Architecture::Qwen4Exp) {
+        return Err(ModelError::UnsupportedArchitecture(format!(
+            "build_qwen4exp_model needs Qwen4Exp, got {arch:?}"
+        )));
+    }
+    let config = source.config().clone();
+    let qe = config
+        .qwen4exp
+        .clone()
+        .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
+    let num_layers = config.num_layers;
+    if qe.recurrent_layers.len() != num_layers || qe.ple_layers.len() != num_layers {
+        return Err(ModelError::InvalidMetadata {
+            key: "qwen4exp.attention.recurrent_layers".into(),
+            message: format!("schedule must have {num_layers} entries"),
+        });
+    }
+    let eps = config.norm_eps;
+
+    let token_embedding = source.load_tensor("token_embd.weight")?;
+    let output = match source.try_load_tensor("output.weight")? {
+        Some(w) => Linear::new(w, None)?,
+        None => Linear::new(token_embedding.clone(), None)?,
+    };
+    let hc_head = load_hc_block(
+        source,
+        "output_hc_norm.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        None,
+        eps,
+    )?;
+
+    let ple_geometry = PleHashGeometry::from_config(&qe);
+    let ple_table = if ple_geometry.n_heads() > 0 {
+        let gguf = source.gguf().ok_or_else(|| {
+            ModelError::ConfigError(
+                "qwen4exp PLE needs a GGUF-backed source for per_layer_token_embd.weight".into(),
+            )
+        })?;
+        let table = PleTable::from_gguf(gguf, "per_layer_token_embd.weight")?;
+        let required = ple_required_rows(&ple_geometry)?;
+        if table.rows() < required {
+            return Err(ModelError::ConfigError(format!(
+                "per_layer_token_embd.weight has {} rows, too few for the PLE head ranges \
+                 ({required})",
+                table.rows()
+            )));
+        }
+        Some(table)
+    } else {
+        None
+    };
+
+    let qsa = config
+        .qsa
+        .clone()
+        .ok_or_else(|| ModelError::MissingMetadata("qwen4exp QSA config".into()))?;
+
+    // The oracle asserts `n_embd_head_v() == n_embd_head_k()`
+    // (`qwen4exp.cpp:357`); the attention mixer uses one `head_dim` for both.
+    if config.key_length != config.value_length {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp key_length {} and value_length {} must match",
+            config.key_length, config.value_length
+        )));
+    }
+
+    let mut layers = Vec::with_capacity(num_layers);
+    for il in 0..num_layers {
+        let hc_attn = load_hc_block(
+            source,
+            &format!("blk.{il}.hc_attn_norm.weight"),
+            &format!("blk.{il}.hc_attn_down.weight"),
+            &format!("blk.{il}.hc_attn_up.weight"),
+            Some(&format!("blk.{il}.hc_attn_inject.weight")),
+            eps,
+        )?;
+        let hc_ffn = load_hc_block(
+            source,
+            &format!("blk.{il}.hc_ffn_norm.weight"),
+            &format!("blk.{il}.hc_ffn_down.weight"),
+            &format!("blk.{il}.hc_ffn_up.weight"),
+            Some(&format!("blk.{il}.hc_ffn_inject.weight")),
+            eps,
+        )?;
+        let mixer = if qe.recurrent_layers[il] {
+            Qwen4ExpMixer::Gdn(Box::new(load_deltanet_layer(source, il)?))
+        } else {
+            Qwen4ExpMixer::Attn(Box::new(load_qwen4exp_attention(
+                source, il, &config, &qsa, &qe,
+            )?))
+        };
+        let ffn = load_moe_layer(source, il)?;
+        let ple = if qe.ple_layers[il] {
+            Some(load_ple_layer(source, il, eps)?)
+        } else {
+            None
+        };
+        layers.push(Qwen4ExpLayer {
+            hc_attn,
+            hc_ffn,
+            mixer,
+            ffn,
+            ple,
+        });
+    }
+
+    let recurrent_config = layers.iter().find_map(|l| match &l.mixer {
+        Qwen4ExpMixer::Gdn(d) => Some(RecurrentConfig::DeltaNet(d.config.clone())),
+        Qwen4ExpMixer::Attn(_) => None,
+    });
+
+    Ok(Qwen4ExpModel {
+        hc_count: qe.hc_count,
+        ple_conv_kernel: qe.ple_conv_kernel,
+        recurrent_mask: qe.recurrent_layers.clone(),
+        recurrent_config,
+        config,
+        token_embedding,
+        hc_head,
+        output,
+        layers,
+        ple_table,
+        ple_geometry,
+    })
+}
+
+impl Qwen4ExpModel {
+    /// Number of hyper-connection residual streams.
+    pub fn hc_count(&self) -> usize {
+        self.hc_count
+    }
+
+    /// The per-layer modules, for tests and diagnostics.
+    pub fn layers(&self) -> &[Qwen4ExpLayer] {
+        &self.layers
+    }
+
+    /// The PLE table, when the model has a PLE layer.
+    pub fn ple_table(&self) -> Option<&PleTable> {
+        self.ple_table.as_ref()
+    }
+
+    /// Dequantize the token embedding once per call (F32 borrows).
+    fn embed_tokens<'a>(
+        &'a self,
+        tokens: &[u32],
+        backend: &dyn Backend,
+    ) -> ModelResult<std::borrow::Cow<'a, [f32]>> {
+        let vocab = self.config.vocab_size;
+        for &t in tokens {
+            if t as usize >= vocab {
+                return Err(ModelError::InvalidMetadata {
+                    key: "token".into(),
+                    message: format!("Token ID {t} exceeds vocab size {vocab}"),
+                });
+            }
+        }
+        if self.token_embedding.dtype() == DType::F32 {
+            Ok(std::borrow::Cow::Borrowed(self.token_embedding.as_f32()?))
+        } else {
+            let mut dequant = Tensor::zeros(vec![self.token_embedding.numel()], DType::F32);
+            backend.dequantize(&self.token_embedding, &mut dequant)?;
+            Ok(std::borrow::Cow::Owned(dequant.as_f32()?.to_vec()))
+        }
+    }
+
+    /// PLE row indices for `tokens`, using `history` (every token before this
+    /// chunk) to build each token's n-gram window. `row_indices` applies the
+    /// EOS cut and treats a missing predecessor as EOS.
+    fn ple_row_indices(
+        &self,
+        history: &[u32],
+        tokens: &[u32],
+        base_pos: usize,
+    ) -> ModelResult<Vec<u32>> {
+        let n_heads = self.ple_geometry.n_heads();
+        let ngram = self.ple_geometry.ngram_size;
+        let eos = self.ple_geometry.eos_token_id;
+        let mut rows = Vec::with_capacity(n_heads * tokens.len());
+        for (t, &tok) in tokens.iter().enumerate() {
+            let cur = base_pos + t;
+            let mut window = vec![eos; ngram];
+            for (s, slot) in window.iter_mut().enumerate() {
+                *slot = if s == 0 {
+                    tok
+                } else if s <= t {
+                    tokens[t - s]
+                } else if cur >= s {
+                    history.get(cur - s).copied().unwrap_or(eos)
+                } else {
+                    eos
+                };
+            }
+            rows.extend(self.ple_geometry.row_indices(&window)?);
+        }
+        Ok(rows)
+    }
+
+    /// Fresh per-sequence caches for every attention and PLE layer.
+    fn init_state(&self) -> ModelResult<Qwen4ExpState> {
+        let n_layers = self.config.num_layers;
+        let mut caches = Vec::with_capacity(n_layers);
+        let mut scratches = Vec::with_capacity(n_layers);
+        let mut ple_history = Vec::with_capacity(n_layers);
+        for layer in &self.layers {
+            match &layer.mixer {
+                Qwen4ExpMixer::Attn(a) => {
+                    let idx_dim = a.indexer.as_ref().map(|i| i.index_head_dim).unwrap_or(1);
+                    caches.push(Some(Qwen4ExpCache::new(
+                        self.config.num_kv_heads,
+                        self.config.key_length,
+                        self.config.value_length,
+                        idx_dim,
+                        self.config.max_seq_len,
+                    )?));
+                    scratches.push(a.indexer.as_ref().map(|i| {
+                        QsaScratch::new(i.index_n_heads, idx_dim, self.config.rope_config.n_dims)
+                    }));
+                }
+                Qwen4ExpMixer::Gdn(_) => {
+                    caches.push(None);
+                    scratches.push(None);
+                }
+            }
+            if layer.ple.is_some() {
+                let channels = self.hc_count * self.config.hidden_size;
+                let hist = (self.ple_conv_kernel - 1) * self.ple_geometry.ngram_size;
+                ple_history.push(Some(PleHistory::new(channels, hist)));
+            } else {
+                ple_history.push(None);
+            }
+        }
+        Ok(Qwen4ExpState {
+            caches,
+            scratches,
+            ple_history,
+            ple_tokens: Vec::new(),
+        })
+    }
+
+    /// Run the mixer for one layer over all `n` tokens of `mixed`
+    /// (`[n_embd, n]`), returning the block output `[n_embd, n]`.
+    // State, recurrent state, layer index and the RoPE table are each owned
+    // by a different caller field; grouping them would need a borrow facade.
+    #[allow(clippy::too_many_arguments)]
+    fn mixer_forward(
+        &self,
+        layer: &Qwen4ExpLayer,
+        mixed: &Tensor,
+        base_pos: usize,
+        layer_idx: usize,
+        state: &mut Qwen4ExpState,
+        recurrent: &mut Option<RecurrentState>,
+        inv_freq: &[f32],
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        let n_embd = mixed.shape()[0];
+        let n = mixed.shape()[1];
+        let md = mixed.as_f32()?;
+        let mut out = Tensor::zeros(vec![n_embd, n], DType::F32);
+
+        match &layer.mixer {
+            Qwen4ExpMixer::Gdn(delta) => {
+                let ds = recurrent
+                    .as_mut()
+                    .and_then(|rs| rs.states[layer_idx].as_mut())
+                    .and_then(|s| match s {
+                        RecurrentLayerState::DeltaNet(d) => Some(d),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        ModelError::ConfigError(format!(
+                            "qwen4exp layer {layer_idx}: missing DeltaNet recurrent state"
+                        ))
+                    })?;
+                let od = out.as_f32_mut()?;
+                for t in 0..n {
+                    let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + t]).collect();
+                    let x = Tensor::from_f32(&col, vec![n_embd])?;
+                    let y = delta.forward(&x, ds, backend)?;
+                    let yd = y.as_f32()?;
+                    for e in 0..n_embd {
+                        od[e * n + t] = yd[e];
+                    }
+                }
+            }
+            Qwen4ExpMixer::Attn(attn) => {
+                let cache = state.caches[layer_idx].as_mut().ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "qwen4exp layer {layer_idx}: missing attention cache"
+                    ))
+                })?;
+                let mut scratch = state.scratches[layer_idx].as_mut();
+                let od = out.as_f32_mut()?;
+                for t in 0..n {
+                    let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + t]).collect();
+                    let x = Tensor::from_f32(&col, vec![n_embd])?;
+                    let y = attn.forward(
+                        &x,
+                        base_pos + t,
+                        cache,
+                        scratch.as_deref_mut(),
+                        inv_freq,
+                        backend,
+                    )?;
+                    let yd = y.as_f32()?;
+                    for e in 0..n_embd {
+                        od[e * n + t] = yd[e];
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run the whole stack, returning the post-head-mixer hidden states
+    /// `[n_embd, n]`.
+    fn run(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let n = tokens.len();
+        if n == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp forward got an empty token list".into(),
+            ));
+        }
+        let new_pos = ctx
+            .position
+            .checked_add(n)
+            .ok_or_else(|| ModelError::ConfigError("qwen4exp position overflow".into()))?;
+        if new_pos > self.config.max_seq_len {
+            return Err(ModelError::ContextLengthExceeded {
+                current: new_pos,
+                max: self.config.max_seq_len,
+            });
+        }
+        let backend_arc = ctx.backend.clone();
+        let backend = backend_arc.as_ref();
+        let n_embd = self.config.hidden_size;
+        let hc = self.hc_count;
+        let base_pos = ctx.position;
+
+        let emb = self.embed_tokens(tokens, backend)?;
+        let mut res = Tensor::zeros(vec![n_embd, hc, n], DType::F32);
+        {
+            let d = res.as_f32_mut()?;
+            for t in 0..n {
+                for c in 0..hc {
+                    for e in 0..n_embd {
+                        d[(e * hc + c) * n + t] = emb[t * n_embd + e];
+                    }
+                }
+            }
+        }
+        let inv_freq = build_standard_inv_freq(
+            self.config.rope_config.n_dims,
+            self.config.rope_config.freq_base,
+            self.config.rope_config.freq_scale,
+        );
+
+        let (q4_state, recurrent_state) = (&mut ctx.qwen4exp_state, &mut ctx.recurrent_state);
+        if q4_state.is_none() {
+            *q4_state = Some(self.init_state()?);
+        }
+        let state = q4_state.as_mut().expect("initialized above");
+
+        for layer_idx in 0..self.layers.len() {
+            let layer = &self.layers[layer_idx];
+            if let Some(ple) = layer.ple.as_ref() {
+                let rows = self.ple_row_indices(&state.ple_tokens, tokens, base_pos)?;
+                let (new_res, norm) = {
+                    let table = self.ple_table.as_ref().ok_or_else(|| {
+                        ModelError::ConfigError("qwen4exp PLE layer without a table".into())
+                    })?;
+                    let hist = state.ple_history[layer_idx]
+                        .as_ref()
+                        .map(|h| h.as_slice())
+                        .unwrap_or(&[]);
+                    ple.forward_with_norm(
+                        table,
+                        &rows,
+                        &res,
+                        hist,
+                        self.ple_geometry.ngram_size,
+                        backend,
+                    )?
+                };
+                res = new_res;
+                if let Some(h) = state.ple_history[layer_idx].as_mut() {
+                    h.push(&norm, n);
+                }
+            }
+
+            let (mixed, inject) = layer.hc_attn.mix(&res, hc, backend)?;
+            let block_out = self.mixer_forward(
+                layer,
+                &mixed,
+                base_pos,
+                layer_idx,
+                state,
+                recurrent_state,
+                &inv_freq,
+                backend,
+            )?;
+            res = hc_combine(&res, &block_out, &inject, hc, backend)?;
+
+            let (mixed, inject) = layer.hc_ffn.mix(&res, hc, backend)?;
+            let ffn_out = moe_forward(&layer.ffn, &mixed, n, backend)?;
+            res = hc_combine(&res, &ffn_out, &inject, hc, backend)?;
+        }
+
+        state.ple_tokens.extend_from_slice(tokens);
+        let (hidden, _inject) = self.hc_head.mix(&res, hc, backend)?;
+        ctx.position = new_pos;
+        Ok(hidden)
+    }
+
+    /// The hidden state of the last token in `[n_embd, T]`.
+    fn last_column(hidden: &Tensor) -> ModelResult<Tensor> {
+        let shape = hidden.shape();
+        let rows = shape[0];
+        let cols = *shape.get(1).unwrap_or(&1);
+        let d = hidden.as_f32()?;
+        let mut v = vec![0.0f32; rows];
+        for (r, slot) in v.iter_mut().enumerate() {
+            *slot = d[r * cols + (cols - 1)];
+        }
+        Tensor::from_f32(&v, vec![rows]).map_err(Into::into)
+    }
+}
+
+/// The MoE FFN over a `[n_embd, n]` block. `MoeLayer::forward` is
+/// `[n_tokens, n_embd]`, so transpose in and out.
+fn moe_forward(
+    ffn: &FfnLayer,
+    mixed: &Tensor,
+    n: usize,
+    backend: &dyn Backend,
+) -> ModelResult<Tensor> {
+    let n_embd = mixed.shape()[0];
+    let moe = match ffn {
+        FfnLayer::Moe(m) => m,
+        _ => {
+            return Err(ModelError::ConfigError(
+                "qwen4exp layers require an MoE FFN".into(),
+            ));
+        }
+    };
+    let md = mixed.as_f32()?;
+    let mut input = vec![0.0f32; n * n_embd];
+    for t in 0..n {
+        for e in 0..n_embd {
+            input[t * n_embd + e] = md[e * n + t];
+        }
+    }
+    let input_t = Tensor::from_f32(&input, vec![n, n_embd])?;
+    let out_t = moe.forward(&input_t, backend)?;
+    let od = out_t.as_f32()?;
+    let mut out = vec![0.0f32; n * n_embd];
+    for t in 0..n {
+        for e in 0..n_embd {
+            out[e * n + t] = od[t * n_embd + e];
+        }
+    }
+    Tensor::from_f32(&out, vec![n_embd, n]).map_err(Into::into)
+}
+
+impl Model for Qwen4ExpModel {
+    fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let hidden = self.run(tokens, ctx)?;
+        let last = Self::last_column(&hidden)?;
+        let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
+        let backend = ctx.backend.clone();
+        self.output
+            .forward_no_bias(&last, &mut logits, backend.as_ref())?;
+        Ok(logits)
+    }
+
+    fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        let hidden = self.run(tokens, ctx)?;
+        Self::last_column(&hidden)
+    }
+
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn architecture(&self) -> Architecture {
+        Architecture::Qwen4Exp
+    }
+
+    fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
+        match &self.recurrent_config {
+            Some(rc) => InferenceContext::new_with_recurrent(
+                &self.config,
+                backend,
+                &self.recurrent_mask,
+                rc,
+            ),
+            None => InferenceContext::new(&self.config, backend),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::cpu::CpuBackend;
     use crate::backend::default_backend;
+    use std::sync::Arc;
 
     fn t(data: &[f32], shape: &[usize]) -> Tensor {
         Tensor::from_f32(data, shape.to_vec()).unwrap()
@@ -3076,5 +4137,702 @@ mod tests {
             matches!(err, ModelError::TensorShapeMismatch { .. }),
             "got {err:?}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Assembled model
+    // ------------------------------------------------------------------
+
+    use crate::gguf::{GgmlType, GgufBuilder, MetadataArray, MetadataValue, TensorToWrite};
+    use crate::model::loader::ModelLoader;
+
+    const QE_N_EMBD: usize = 16;
+    const QE_VOCAB: usize = 32;
+    const QE_HC: usize = 3;
+    const QE_HC_LR: usize = 4;
+    const QE_N_HEAD: usize = 4;
+    const QE_N_KV: usize = 2;
+    const QE_HEAD_DIM: usize = 4;
+    const QE_IDX_HEAD: usize = 4;
+    const QE_IDX_N_HEAD: usize = 2;
+    const QE_IDX_TOP_K: usize = 4;
+    const QE_SSM_STATE: usize = 4;
+    const QE_SSM_INNER: usize = 8;
+    const QE_SSM_DT: usize = 2;
+    const QE_SSM_GROUP: usize = 1;
+    const QE_CONV: usize = 2;
+    const QE_N_EXPERTS: usize = 3;
+    const QE_FF_EXP: usize = 6;
+    const QE_FF_SHEXP: usize = 5;
+    const QE_PLE_HEADS: usize = 2;
+    const QE_PLE_ROWDIM: usize = QE_N_EMBD / QE_PLE_HEADS;
+
+    fn qe_fill(n: usize, seed: u32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let x = (i as u32)
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(seed.wrapping_mul(97));
+                0.1 + 0.9 * (x as f32 / u32::MAX as f32)
+            })
+            .collect()
+    }
+
+    fn qe_add_scaled(
+        b: GgufBuilder,
+        name: &str,
+        dims: &[u64],
+        seed: u32,
+        scale: f32,
+    ) -> GgufBuilder {
+        let n: usize = dims.iter().map(|&d| d as usize).product();
+        let vals: Vec<f32> = qe_fill(n, seed).into_iter().map(|v| v * scale).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        b.tensor(TensorToWrite::new(
+            name,
+            dims.to_vec(),
+            GgmlType::F32,
+            bytes,
+        ))
+    }
+
+    fn qe_add(b: GgufBuilder, name: &str, dims: &[u64], seed: u32) -> GgufBuilder {
+        qe_add_scaled(b, name, dims, seed, 1.0)
+    }
+
+    /// A 4-layer tiny `qwen4exp` with real tensor names and dimensions that
+    /// are deliberately asymmetric (n_embd != hc, n_head != n_kv_heads), so a
+    /// transposed/HC-order/head-grouping bug cannot pass by luck.
+    /// `table_seed` varies only the PLE table. Layers 0-2 recur (PLE on 2);
+    /// layer 3 attends with a compress ratio of 2.
+    fn write_qwen4exp_model_gguf(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+    ) {
+        let u32_arr = |v: &[u32]| {
+            MetadataValue::Array(MetadataArray {
+                values: v.iter().map(|&x| MetadataValue::Uint32(x)).collect(),
+            })
+        };
+        let u64_arr = |v: &[u64]| {
+            MetadataValue::Array(MetadataArray {
+                values: v.iter().map(|&x| MetadataValue::Uint64(x)).collect(),
+            })
+        };
+        // `rope.dimension_sections` is read as an Int32 array (the loader's
+        // MRoPE parse filters on `MetadataValue::Int32`), matching the
+        // `int32_t sections[4]` upstream reads it into.
+        let i32_arr = |v: &[i32]| {
+            MetadataValue::Array(MetadataArray {
+                values: v.iter().map(|&x| MetadataValue::Int32(x)).collect(),
+            })
+        };
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen4exp")
+            .metadata(
+                "qwen4exp.vocab_size",
+                MetadataValue::Uint32(QE_VOCAB as u32),
+            )
+            .metadata(
+                "qwen4exp.embedding_length",
+                MetadataValue::Uint32(QE_N_EMBD as u32),
+            )
+            .metadata("qwen4exp.block_count", MetadataValue::Uint32(4))
+            .metadata("qwen4exp.context_length", MetadataValue::Uint32(64))
+            .metadata(
+                "qwen4exp.attention.head_count",
+                MetadataValue::Uint32(QE_N_HEAD as u32),
+            )
+            .metadata(
+                "qwen4exp.attention.head_count_kv",
+                MetadataValue::Uint32(QE_N_KV as u32),
+            )
+            .metadata(
+                "qwen4exp.attention.key_length",
+                MetadataValue::Uint32(QE_HEAD_DIM as u32),
+            )
+            .metadata(
+                "qwen4exp.attention.value_length",
+                MetadataValue::Uint32(QE_HEAD_DIM as u32),
+            )
+            .metadata(
+                "qwen4exp.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-5),
+            )
+            .metadata("qwen4exp.rope.freq_base", MetadataValue::Float32(10_000.0))
+            .metadata(
+                "qwen4exp.rope.dimension_count",
+                MetadataValue::Uint32(QE_HEAD_DIM as u32),
+            )
+            .metadata("qwen4exp.rope.dimension_sections", i32_arr(&[1, 1, 1, 1]))
+            .metadata(
+                "qwen4exp.hyper_connection.count",
+                MetadataValue::Uint32(QE_HC as u32),
+            )
+            .metadata(
+                "qwen4exp.hyper_connection.low_rank",
+                MetadataValue::Uint32(QE_HC_LR as u32),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.head_count",
+                MetadataValue::Uint32(QE_IDX_N_HEAD as u32),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.key_length",
+                MetadataValue::Uint32(QE_IDX_HEAD as u32),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.top_k",
+                MetadataValue::Uint32(QE_IDX_TOP_K as u32),
+            )
+            .metadata(
+                "qwen4exp.attention.compress_ratios",
+                u32_arr(&[0, 0, 0, ratio]),
+            )
+            .metadata("qwen4exp.full_attention_interval", MetadataValue::Uint32(4))
+            .metadata(
+                "qwen4exp.expert_count",
+                MetadataValue::Uint32(QE_N_EXPERTS as u32),
+            )
+            .metadata("qwen4exp.expert_used_count", MetadataValue::Uint32(1))
+            .metadata(
+                "qwen4exp.expert_feed_forward_length",
+                MetadataValue::Uint32(QE_FF_EXP as u32),
+            )
+            .metadata(
+                "qwen4exp.expert_shared_feed_forward_length",
+                MetadataValue::Uint32(QE_FF_SHEXP as u32),
+            )
+            .metadata(
+                "qwen4exp.ssm.conv_kernel",
+                MetadataValue::Uint32(QE_CONV as u32),
+            )
+            .metadata(
+                "qwen4exp.ssm.inner_size",
+                MetadataValue::Uint32(QE_SSM_INNER as u32),
+            )
+            .metadata(
+                "qwen4exp.ssm.state_size",
+                MetadataValue::Uint32(QE_SSM_STATE as u32),
+            )
+            .metadata(
+                "qwen4exp.ssm.time_step_rank",
+                MetadataValue::Uint32(QE_SSM_DT as u32),
+            )
+            .metadata(
+                "qwen4exp.ssm.group_count",
+                MetadataValue::Uint32(QE_SSM_GROUP as u32),
+            )
+            .metadata("qwen4exp.ple.layers", u32_arr(&[2]))
+            .metadata("qwen4exp.ple.ngram_size", MetadataValue::Uint32(3))
+            .metadata("qwen4exp.ple.heads_per_ngram", MetadataValue::Uint32(1))
+            .metadata(
+                "qwen4exp.ple.conv_kernel",
+                MetadataValue::Uint32(QE_CONV as u32),
+            )
+            .metadata("qwen4exp.ple.eos_token_id", MetadataValue::Uint32(2))
+            .metadata("qwen4exp.ple.layer_multipliers", u32_arr(&[1, 2, 3]))
+            .metadata("qwen4exp.ple.head_offsets", u64_arr(&[0, 4]))
+            .metadata("qwen4exp.ple.head_vocab_sizes", u64_arr(&[4, 4]))
+            .metadata(
+                "qwen4exp.embedding_length_per_layer_input",
+                MetadataValue::Uint32(QE_PLE_ROWDIM as u32),
+            );
+
+        let hc_dim = (QE_HC * QE_N_EMBD) as u64;
+        b = qe_add(
+            b,
+            "token_embd.weight",
+            &[QE_N_EMBD as u64, QE_VOCAB as u64],
+            1,
+        );
+        b = qe_add(
+            b,
+            "output_hc_norm.weight",
+            &[QE_N_EMBD as u64, QE_HC as u64],
+            2,
+        );
+        b = qe_add(b, "output_hc_down.weight", &[hc_dim, QE_HC_LR as u64], 3);
+        b = qe_add(b, "output_hc_up.weight", &[QE_HC_LR as u64, hc_dim], 4);
+
+        for il in 0..4u32 {
+            let s = 10 + il * 100;
+            let p = format!("blk.{il}");
+            b = qe_add(
+                b,
+                &format!("{p}.hc_attn_norm.weight"),
+                &[QE_N_EMBD as u64, QE_HC as u64],
+                s + 1,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.hc_attn_down.weight"),
+                &[hc_dim, QE_HC_LR as u64],
+                s + 2,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.hc_attn_up.weight"),
+                &[QE_HC_LR as u64, hc_dim],
+                s + 3,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.hc_attn_inject.weight"),
+                &[hc_dim, QE_HC as u64],
+                s + 4,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.hc_ffn_norm.weight"),
+                &[QE_N_EMBD as u64, QE_HC as u64],
+                s + 5,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.hc_ffn_down.weight"),
+                &[hc_dim, QE_HC_LR as u64],
+                s + 6,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.hc_ffn_up.weight"),
+                &[QE_HC_LR as u64, hc_dim],
+                s + 7,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.hc_ffn_inject.weight"),
+                &[hc_dim, QE_HC as u64],
+                s + 8,
+            );
+
+            b = qe_add(
+                b,
+                &format!("{p}.ffn_gate_inp.weight"),
+                &[QE_N_EMBD as u64, QE_N_EXPERTS as u64],
+                s + 10,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.ffn_gate_exps.weight"),
+                &[QE_N_EMBD as u64, QE_FF_EXP as u64, QE_N_EXPERTS as u64],
+                s + 11,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.ffn_up_exps.weight"),
+                &[QE_N_EMBD as u64, QE_FF_EXP as u64, QE_N_EXPERTS as u64],
+                s + 12,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.ffn_down_exps.weight"),
+                &[QE_FF_EXP as u64, QE_N_EMBD as u64, QE_N_EXPERTS as u64],
+                s + 13,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.ffn_gate_inp_shexp.weight"),
+                &[QE_N_EMBD as u64],
+                s + 14,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.ffn_gate_shexp.weight"),
+                &[QE_N_EMBD as u64, QE_FF_SHEXP as u64],
+                s + 15,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.ffn_up_shexp.weight"),
+                &[QE_N_EMBD as u64, QE_FF_SHEXP as u64],
+                s + 16,
+            );
+            b = qe_add(
+                b,
+                &format!("{p}.ffn_down_shexp.weight"),
+                &[QE_FF_SHEXP as u64, QE_N_EMBD as u64],
+                s + 17,
+            );
+
+            if il < 3 {
+                let qkv_dim = (2 * QE_SSM_GROUP * QE_SSM_STATE + QE_SSM_INNER) as u64;
+                b = qe_add(
+                    b,
+                    &format!("{p}.attn_qkv.weight"),
+                    &[QE_N_EMBD as u64, qkv_dim],
+                    s + 20,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.attn_gate.weight"),
+                    &[QE_N_EMBD as u64, QE_SSM_INNER as u64],
+                    s + 21,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.ssm_conv1d.weight"),
+                    &[QE_CONV as u64, qkv_dim],
+                    s + 22,
+                );
+                b = qe_add(b, &format!("{p}.ssm_dt.bias"), &[QE_SSM_DT as u64], s + 23);
+                b = qe_add_scaled(b, &format!("{p}.ssm_a"), &[QE_SSM_DT as u64], s + 24, -1.0);
+                b = qe_add(
+                    b,
+                    &format!("{p}.ssm_beta.weight"),
+                    &[QE_N_EMBD as u64, QE_SSM_DT as u64],
+                    s + 25,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.ssm_alpha.weight"),
+                    &[QE_N_EMBD as u64, QE_SSM_DT as u64],
+                    s + 26,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.ssm_norm.weight"),
+                    &[QE_SSM_STATE as u64],
+                    s + 27,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.ssm_out.weight"),
+                    &[QE_SSM_INNER as u64, QE_N_EMBD as u64],
+                    s + 28,
+                );
+            } else {
+                b = qe_add(
+                    b,
+                    &format!("{p}.attn_q.weight"),
+                    &[QE_N_EMBD as u64, (2 * QE_N_HEAD * QE_HEAD_DIM) as u64],
+                    s + 30,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.attn_k.weight"),
+                    &[QE_N_EMBD as u64, (QE_N_KV * QE_HEAD_DIM) as u64],
+                    s + 31,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.attn_v.weight"),
+                    &[QE_N_EMBD as u64, (QE_N_KV * QE_HEAD_DIM) as u64],
+                    s + 32,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.attn_output.weight"),
+                    &[(QE_N_HEAD * QE_HEAD_DIM) as u64, QE_N_EMBD as u64],
+                    s + 33,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.attn_q_norm.weight"),
+                    &[QE_HEAD_DIM as u64],
+                    s + 34,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.attn_k_norm.weight"),
+                    &[QE_HEAD_DIM as u64],
+                    s + 35,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.indexer.q_proj.weight"),
+                    &[QE_N_EMBD as u64, (QE_IDX_N_HEAD * QE_IDX_HEAD) as u64],
+                    s + 36,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.indexer.k_proj.weight"),
+                    &[QE_N_EMBD as u64, QE_IDX_HEAD as u64],
+                    s + 37,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.indexer.q_norm.weight"),
+                    &[QE_IDX_HEAD as u64],
+                    s + 38,
+                );
+                b = qe_add(
+                    b,
+                    &format!("{p}.indexer.k_norm.weight"),
+                    &[QE_IDX_HEAD as u64],
+                    s + 39,
+                );
+            }
+        }
+
+        b = qe_add(b, "blk.2.ple_key.weight", &[QE_N_EMBD as u64, hc_dim], 500);
+        b = qe_add(
+            b,
+            "blk.2.ple_value.weight",
+            &[QE_N_EMBD as u64, QE_N_EMBD as u64],
+            501,
+        );
+        b = qe_add(
+            b,
+            "blk.2.ple_norm_key.weight",
+            &[QE_N_EMBD as u64, QE_HC as u64],
+            502,
+        );
+        b = qe_add(
+            b,
+            "blk.2.ple_norm_query.weight",
+            &[QE_N_EMBD as u64, QE_HC as u64],
+            503,
+        );
+        b = qe_add(
+            b,
+            "blk.2.ple_norm_conv.weight",
+            &[QE_N_EMBD as u64, QE_HC as u64],
+            504,
+        );
+        b = qe_add(b, "blk.2.ple_conv1d.weight", &[QE_CONV as u64, hc_dim], 505);
+
+        b = qe_add(
+            b,
+            "per_layer_token_embd.weight",
+            &[QE_PLE_ROWDIM as u64, ple_rows],
+            table_seed,
+        );
+
+        b.write_to_file(path).unwrap();
+    }
+
+    fn load_qwen4exp_model(
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+    ) -> (tempfile::TempDir, Qwen4ExpModel) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-model.gguf");
+        write_qwen4exp_model_gguf(&path, ple_rows, table_seed, ratio);
+        let loader = ModelLoader::load(&path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::Qwen4Exp);
+        let model = build_qwen4exp_model(&loader).unwrap();
+        (dir, model)
+    }
+
+    /// The synthetic `qwen4exp` GGUF loads through the real loader and the
+    /// assembled model runs a real forward: logits of the right shape, finite
+    /// and non-vacuous, stateful across calls, and resettable.
+    #[test]
+    fn qwen4exp_model_loads_and_forwards() {
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        assert_eq!(model.layers().len(), 4);
+        assert_eq!(model.hc_count(), QE_HC);
+        assert!(model.ple_table().is_some());
+        assert!(matches!(model.layers()[2].mixer, Qwen4ExpMixer::Gdn(_)));
+        assert!(matches!(model.layers()[3].mixer, Qwen4ExpMixer::Attn(_)));
+
+        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+        assert!(ctx.recurrent_state.is_some(), "GDN layers need state");
+        assert!(
+            ctx.qwen4exp_state.is_none(),
+            "state is built on first forward"
+        );
+
+        let logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
+        assert_eq!(logits.shape(), vec![QE_VOCAB]);
+        let l = logits.as_f32().unwrap();
+        assert!(l.iter().all(|v| v.is_finite()), "logits must be finite");
+        assert!(l.iter().any(|v| *v != 0.0), "logits must not be all zero");
+        assert_eq!(ctx.position, 3);
+
+        let l2 = model.forward(&[4, 5], &mut ctx).unwrap();
+        assert!(l2.as_f32().unwrap().iter().all(|v| v.is_finite()));
+        assert_eq!(ctx.position, 5);
+
+        let h = model.hidden_states(&[6], &mut ctx).unwrap();
+        assert_eq!(h.shape(), vec![QE_N_EMBD]);
+        assert!(h.as_f32().unwrap().iter().all(|v| v.is_finite()));
+        assert_eq!(ctx.position, 6);
+
+        ctx.reset();
+        assert!(ctx.qwen4exp_state.is_none());
+        assert_eq!(ctx.position, 0);
+        let l3 = model.forward(&[1, 2, 3], &mut ctx).unwrap();
+        for (i, (&a, &b)) in l.iter().zip(l3.as_f32().unwrap().iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "dim {i}: reset must reproduce ({a} vs {b})"
+            );
+        }
+    }
+
+    /// The PLE table actually feeds the forward: changing only the table
+    /// changes the logits, so a forward that silently skipped the PLE layer
+    /// fails.
+    #[test]
+    fn qwen4exp_model_uses_the_ple_table() {
+        let (_a, m0) = load_qwen4exp_model(8, 1, 2);
+        let mut c0 = m0.create_context(Arc::new(CpuBackend::new()));
+        let l0 = m0.forward(&[1, 2, 3], &mut c0).unwrap();
+
+        let (_b, m1) = load_qwen4exp_model(8, 9999, 2);
+        let mut c1 = m1.create_context(Arc::new(CpuBackend::new()));
+        let l1 = m1.forward(&[1, 2, 3], &mut c1).unwrap();
+
+        let a = l0.as_f32().unwrap();
+        let b = l1.as_f32().unwrap();
+        assert!(
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 1e-6),
+            "a different PLE table must change the logits"
+        );
+    }
+
+    /// `PleTable::gather` only errors at runtime; the model must reject a
+    /// table with fewer rows than the head ranges address at load.
+    #[test]
+    fn qwen4exp_model_rejects_a_short_ple_table() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-short.gguf");
+        write_qwen4exp_model_gguf(&path, 4, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let err = build_qwen4exp_model(&loader).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("per_layer_token_embd"), "{msg}");
+        assert!(msg.contains("too few"), "{msg}");
+        assert!(msg.contains("8"), "must name the required rows: {msg}");
+    }
+
+    /// A compress ratio of 0 makes the attention layer dense: no indexer, no
+    /// indexer scratch. The forward must still work, so a mixer that
+    /// unconditionally required a scratch would fail here.
+    #[test]
+    fn qwen4exp_dense_attention_layer_forwards() {
+        let (_dir, model) = load_qwen4exp_model(8, 1, 0);
+        match &model.layers()[3].mixer {
+            Qwen4ExpMixer::Attn(a) => assert!(a.indexer.is_none(), "ratio 0 is dense"),
+            _ => panic!("layer 3 must be full attention"),
+        }
+        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
+        assert_eq!(logits.shape(), vec![QE_VOCAB]);
+        assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    /// `Qwen4ExpAttention::forward` is the oracle's
+    /// `attend -> sigmoid(gate) -> wo` composition. Two tokens' K/V are
+    /// written and the second token attends both; the expected output is
+    /// computed by hand, so applying the gate before attention, dropping the
+    /// gate, or dropping `wo` all fail.
+    #[test]
+    fn qwen4exp_attention_applies_sigmoid_gate_then_wo() {
+        let backend = default_backend();
+        let c = 2.0f32;
+        // n_embd = 2, 1 head, head_dim = 4, rope on the leading 2 dims which
+        // stay zero, so the rotation is a no-op and the score is exact.
+        // hidden0 = [1, 0] -> q dim2 = 1; hidden1 = [0, 1] -> q dim2 = 1,
+        // gate dim2 = c. Weights are laid out GGUF column-major (W(i, j) at
+        // i + j*in), the order `vec_mat` reads.
+        let at = |i: usize, j: usize, in_f: usize| i + j * in_f;
+        let mut wq = vec![0.0f32; 16];
+        wq[at(0, 2, 2)] = 1.0; // W(0, q dim2)
+        wq[at(1, 2, 2)] = 1.0; // W(1, q dim2)
+        wq[at(1, 6, 2)] = c; // W(1, gate dim2)
+        let wq = linear(&wq, 2, 8, None);
+        // cell0 k/v = dim2 (W(0,2)), cell1 k/v = dim3 (W(1,3)).
+        let mut wkv = vec![0.0f32; 8];
+        wkv[at(0, 2, 2)] = 1.0;
+        wkv[at(1, 3, 2)] = 1.0;
+        let wk = linear(&wkv, 2, 4, None);
+        let wv = linear(&wkv, 2, 4, None);
+        // wo reads dims 2 and 3 into the 2 outputs: W(2,0), W(3,1).
+        let mut wo_w = vec![0.0f32; 8];
+        wo_w[at(2, 0, 4)] = 1.0;
+        wo_w[at(3, 1, 4)] = 1.0;
+        let wo = linear(&wo_w, 4, 2, None);
+        let attn = Qwen4ExpAttention::new(
+            wq,
+            wk,
+            wv,
+            wo,
+            rms(&[1.0; 4], 0.0),
+            rms(&[1.0; 4], 0.0),
+            None,
+            1,
+            1,
+            4,
+            2,
+            2,
+        )
+        .unwrap();
+
+        let inv = build_standard_inv_freq(2, 10_000.0, 1.0);
+        let mut cache = Qwen4ExpCache::new(1, 4, 4, 1, 4).unwrap();
+        let mut scratch = QsaScratch::new(1, 1, 1);
+        attn.forward(
+            &t(&[1.0, 0.0], &[2]),
+            0,
+            &mut cache,
+            Some(&mut scratch),
+            &inv,
+            backend.as_ref(),
+        )
+        .unwrap();
+        let out = attn
+            .forward(
+                &t(&[0.0, 1.0], &[2]),
+                1,
+                &mut cache,
+                Some(&mut scratch),
+                &inv,
+                backend.as_ref(),
+            )
+            .unwrap();
+
+        // q = [0,0,2,0], k0 = [0,0,2,0] (dot 4), k1 = [0,0,0,2] (dot 0),
+        // scale = 1/sqrt(4) = 0.5 -> scores [2, 0]. softmax = [e^2, 1]/sum.
+        let a = 2.0f32.exp();
+        let w0 = a / (a + 1.0);
+        let w1 = 1.0 / (a + 1.0);
+        let sig = 1.0 / (1.0 + (-c).exp());
+        let expected = [w0 * sig, w1 * 0.5];
+        let got = out.as_f32().unwrap();
+        assert!(
+            (got[0] - expected[0]).abs() < 1e-5 && (got[1] - expected[1]).abs() < 1e-5,
+            "sigmoid(gate)+wo mismatch: got {got:?}, expected {expected:?}"
+        );
+    }
+
+    /// The main attention uses plain NeoX RoPE: the standard full-dim
+    /// frequency schedule with split-half pairing. ggml's `IMROPE` uses the
+    /// same `theta_scale = base^(-2/n_dims)` for every axis and only reads a
+    /// different *position* per section, so for a 1-D text position stream it
+    /// is bit-identical to NeoX; the indexer reuses the same schedule for its
+    /// first `n_dims` dims. Interleaved pairing and a per-section frequency
+    /// reset both fail here.
+    #[test]
+    fn qwen4exp_attention_rope_is_standard_neox() {
+        let inv = build_standard_inv_freq(4, 10_000.0, 1.0);
+        assert!((inv[0] - 1.0).abs() < 1e-6, "inv[0] = {}", inv[0]);
+        assert!(
+            (inv[1] - 1.0 / 100.0).abs() < 1e-6,
+            "inv[1] = {} (standard base^-2/4)",
+            inv[1]
+        );
+
+        let mut data = vec![1.0f32, 0.0, 0.0, 1.0];
+        rope_leading_neox(&mut data, 1, 4, 4, 1, &inv).unwrap();
+        let c1 = 1.0f32.cos();
+        let s1 = 1.0f32.sin();
+        let c01 = 0.01f32.cos();
+        let s01 = 0.01f32.sin();
+        // NeoX pairs (0,2) and (1,3): (1,0) by theta=1, (0,1) by theta=0.01.
+        let expected = [c1, -s01, s1, c01];
+        for (i, (got, want)) in data.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "dim {i}: got {got}, want {want} (NeoX split-half)"
+            );
+        }
     }
 }

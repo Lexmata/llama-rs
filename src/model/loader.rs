@@ -91,6 +91,13 @@ pub trait ModelSource {
     ) -> Option<TensorSpec> {
         None
     }
+
+    /// The retained GGUF mapping, for tensors that must stay mmap-backed
+    /// rather than be copied into RAM (Qwen4Exp's `per_layer_token_embd`).
+    /// Defaults to `None`; only GGUF sources can return one.
+    fn gguf(&self) -> Option<Arc<GgufFile>> {
+        None
+    }
 }
 
 /// Ceilings for DSA "lightning indexer" geometry, shared by the
@@ -3275,6 +3282,10 @@ impl ModelSource for ModelLoader {
         self.architecture
     }
 
+    fn gguf(&self) -> Option<Arc<GgufFile>> {
+        Some(self.gguf.clone())
+    }
+
     fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
         self.gguf_load_tensor(name)
     }
@@ -4008,7 +4019,10 @@ fn load_combined_qkv_attention(
 }
 
 /// Load a DeltaNet (recurrent) layer from SSM tensors.
-fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<DeltaNetLayer> {
+pub(crate) fn load_deltanet_layer(
+    source: &dyn ModelSource,
+    layer_idx: usize,
+) -> ModelResult<DeltaNetLayer> {
     let prefix = format!("blk.{}", layer_idx);
     let cfg = source.config();
     let arch = source.architecture();
@@ -4297,7 +4311,7 @@ fn load_mamba2_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<
 }
 
 /// Load MoE layer tensors for a given layer index.
-fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<FfnLayer> {
+pub(crate) fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<FfnLayer> {
     let prefix = format!("blk.{}", layer_idx);
     let config = source.config();
     let num_experts = config.num_experts;

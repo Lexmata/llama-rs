@@ -101,8 +101,9 @@ pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
 };
 pub use qwen4exp::{
-    HcBlock, PleHashGeometry, PleLayer, PleTable, QsaScratch, Qwen4ExpAttn, Qwen4ExpCache, attend,
-    hc_combine,
+    HcBlock, PleHashGeometry, PleHistory, PleLayer, PleTable, QsaScratch, Qwen4ExpAttention,
+    Qwen4ExpAttn, Qwen4ExpCache, Qwen4ExpLayer, Qwen4ExpMixer, Qwen4ExpModel, Qwen4ExpState,
+    attend, build_qwen4exp_model, hc_combine,
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use speculative::FORWARD_BATCH_PASS_COUNT;
@@ -439,6 +440,10 @@ pub struct InferenceContext {
     /// cannot be guessed by counting -- a shard has no other notion of who
     /// owns a sequence.
     pub sequence_id: u64,
+    /// Qwen4Exp per-sequence QSA caches and PLE conv history. `None` for
+    /// every other architecture, and lazily built on the first forward for
+    /// Qwen4Exp.
+    pub qwen4exp_state: Option<qwen4exp::Qwen4ExpState>,
 }
 
 fn next_sequence_id() -> u64 {
@@ -480,6 +485,7 @@ impl InferenceContext {
             mla_v4_cache: None,
             v41_cache: None,
             sequence_id: next_sequence_id(),
+            qwen4exp_state: None,
         }
     }
 
@@ -509,6 +515,7 @@ impl InferenceContext {
             mla_v4_cache: None,
             v41_cache: None,
             sequence_id: next_sequence_id(),
+            qwen4exp_state: None,
         }
     }
 
@@ -530,6 +537,7 @@ impl InferenceContext {
             mla_v4_cache: None,
             v41_cache: None,
             sequence_id: next_sequence_id(),
+            qwen4exp_state: None,
         }
     }
 
@@ -552,6 +560,7 @@ impl InferenceContext {
         if let Some(ref mut v41) = self.v41_cache {
             v41.reset();
         }
+        self.qwen4exp_state = None;
     }
 
     /// Whether TurboQuant KV cache is active.
