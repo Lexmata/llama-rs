@@ -34,6 +34,21 @@ pub enum Architecture {
     Qwen3Next,
     Qwen3VL,
     Qwen3VLMoe,
+    /// Qwen3.8-Flash-Next — the public preview of the Qwen4 architecture.
+    /// A hybrid stack: most layers are Gated DeltaNet, every fourth is Qwen
+    /// Sparse Attention (QSA) with a block-level learned indexer and its own
+    /// cache; every residual is a `hyper_connection.count`-stream gated
+    /// residual (low-rank silu gate, mean collapse — *not* DeepSeek-V4's
+    /// Sinkhorn variant); an n-gram PLE table is looked up by row on the
+    /// host at the `ple.layers` layers; MoE is 512-expert top-10 plus a
+    /// shared expert.
+    ///
+    /// `uses_mla()` is deliberately false: QSA is sparse full attention, not
+    /// MLA, and returning true would route this into the MLA config builders
+    /// at `loader.rs:1928`. `is_hybrid_linear_attention()` is true, which is
+    /// what makes `unimplemented_forward_path_reason()` refuse the load until
+    /// the forward path lands.
+    Qwen4Exp,
 
     // Phi family
     Phi,
@@ -236,6 +251,7 @@ impl Architecture {
             "qwen3next" => Self::Qwen3Next,
             "qwen3vl" => Self::Qwen3VL,
             "qwen3vlmoe" => Self::Qwen3VLMoe,
+            "qwen4exp" => Self::Qwen4Exp,
             "phi" => Self::Phi,
             "phi2" => Self::Phi2,
             "phi3" => Self::Phi3,
@@ -393,6 +409,7 @@ impl Architecture {
             Self::Qwen3Next => "qwen3next",
             Self::Qwen3VL => "qwen3vl",
             Self::Qwen3VLMoe => "qwen3vlmoe",
+            Self::Qwen4Exp => "qwen4exp",
             Self::Phi => "phi",
             Self::Phi2 => "phi2",
             Self::Phi3 => "phi3",
@@ -555,7 +572,7 @@ impl Architecture {
     /// runs. `uses_mla` stays true for these: the full-attention layers
     /// really are MLA, they are just not every layer.
     pub fn is_hybrid_linear_attention(&self) -> bool {
-        matches!(self, Self::Glm5Next)
+        matches!(self, Self::Glm5Next | Self::Qwen4Exp)
     }
 
     /// Why this architecture's forward path cannot be run yet, or `None`
@@ -612,6 +629,7 @@ impl Architecture {
                 | Self::LFM2Moe
                 | Self::LLaDAMoe
                 | Self::GroveMoe
+                | Self::Qwen4Exp
         )
     }
 
@@ -671,6 +689,7 @@ impl Architecture {
                 | Self::HunyuanDense
                 | Self::HunyuanMoe
                 | Self::Hy3
+                | Self::Qwen4Exp
         )
     }
 
@@ -905,6 +924,42 @@ mod tests {
         assert!(Architecture::Hy3.uses_qk_norm());
         assert_eq!(Architecture::from_gguf_str("hy3"), Architecture::Hy3);
         assert_eq!(Architecture::Hy3.as_str(), "hy3");
+    }
+
+    #[test]
+    fn qwen4exp_parses_from_gguf_string() {
+        assert_eq!(
+            Architecture::from_gguf_str("qwen4exp"),
+            Architecture::Qwen4Exp
+        );
+    }
+
+    #[test]
+    fn qwen4exp_arch_string_namespaces_metadata_keys() {
+        assert_eq!(Architecture::Qwen4Exp.as_str(), "qwen4exp");
+    }
+
+    /// QSA is sparse full attention, not MLA: `uses_mla()` must stay false or
+    /// the loader routes qwen4exp into the MLA config builders
+    /// (`loader.rs:1928`). Hybrid-linear-attention is what keeps the load
+    /// refused until the forward path lands.
+    #[test]
+    fn qwen4exp_is_moe_hybrid_and_not_mla() {
+        assert!(Architecture::Qwen4Exp.is_moe());
+        assert!(Architecture::Qwen4Exp.is_hybrid_linear_attention());
+        assert!(!Architecture::Qwen4Exp.uses_mla());
+        assert!(Architecture::Qwen4Exp.uses_qk_norm());
+    }
+
+    #[test]
+    fn qwen4exp_forward_path_is_refused_until_phase2() {
+        let reason = Architecture::Qwen4Exp
+            .unimplemented_forward_path_reason()
+            .expect("qwen4exp must refuse until its forward path lands");
+        assert!(
+            reason.contains("qwen4exp"),
+            "the refusal must name the arch: {reason}"
+        );
     }
 
     #[test]
