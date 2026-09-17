@@ -116,6 +116,31 @@ const MAX_MHC_MULT: usize = 64;
 /// `[count * n_embd, low_rank]` projection; the bound is deliberately far
 /// above any real checkpoint so it only rejects absurd metadata (CWE-789).
 const MAX_HC_LOW_RANK: usize = 8192;
+/// Ceiling for PLE's n-gram length, mirroring upstream's
+/// `LLAMA_MAX_PLE_NGRAM` bound (`qwen4exp.cpp:97`). It multiplies the head
+/// count, which sizes a `[n_head * n_tokens]` gather buffer, so an unbounded
+/// value would let a crafted file request an arbitrarily large allocation
+/// (CWE-789).
+const MAX_PLE_NGRAM: usize = 16;
+/// Ceiling for the derived PLE head count
+/// `(ngram_size - 1) * heads_per_ngram` (`qwen4exp.cpp:100`). Same
+/// allocation rationale as [`MAX_PLE_NGRAM`]; real checkpoints are two
+/// orders of magnitude below this.
+const MAX_PLE_HEADS: usize = 4096;
+
+/// Validated PLE hash geometry. Zeroed when no layer uses PLE, so a
+/// non-PLE `qwen4exp` file leaves the fields inert.
+#[derive(Default)]
+struct PleGeometry {
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    conv_kernel: usize,
+    layer_multipliers: Vec<u64>,
+    head_offsets: Vec<u32>,
+    head_vocab_sizes: Vec<u32>,
+    eos_token_id: u32,
+    head_dim: usize,
+}
 /// Generous slack for spare trailing schedule entries past the layer
 /// count: schedules longer than `num_layers + slack` are rejected before
 /// copying (M2), instead of being materialized twice and warned about.
@@ -1608,6 +1633,9 @@ impl ModelLoader {
     /// - Hyper-connection and indexer geometry are required
     ///   (`qwen4exp.cpp:45-61`).
     /// - PLE: `ple.layers` may name at most one layer (`qwen4exp.cpp:68-83`).
+    ///   The PLE hash geometry is required only when a layer is named, and
+    ///   its arrays are length-checked against the n-gram length and the
+    ///   derived head count (`qwen4exp.cpp:85-125`).
     fn parse_qwen4exp_config(
         data: &GgufData,
         arch: &str,
@@ -1615,6 +1643,13 @@ impl ModelLoader {
         let req_u32 = |suffix: &str| -> ModelResult<u32> {
             data.get_u32(&format!("{arch}.{suffix}"))
                 .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.{suffix}")))
+        };
+        // PLE head ranges are stored at uint64 width and validated before
+        // narrowing (`qwen4exp.cpp:110-114`), so read them wide.
+        let req_u64_arr = |suffix: &str| -> ModelResult<Vec<u64>> {
+            let key = format!("{arch}.{suffix}");
+            data.get_u64_array(&key)
+                .ok_or(ModelError::MissingMetadata(key))
         };
         let n_layers = data
             .get_u32(&format!("{arch}.block_count"))
@@ -1723,6 +1758,108 @@ impl ModelLoader {
             });
         }
 
+        // ---- PLE geometry ----
+        // Required only once `ple.layers` names a layer; upstream otherwise
+        // leaves every hash field zero (qwen4exp.cpp:64-69,85-125).
+        let mut ple = PleGeometry::default();
+        if ple_layers.iter().any(|p| *p) {
+            let ngram_size = req_u32("ple.ngram_size")? as usize;
+            let heads_per_ngram = req_u32("ple.heads_per_ngram")? as usize;
+            let conv_kernel = req_u32("ple.conv_kernel")? as usize;
+            let eos_token_id = req_u32("ple.eos_token_id")?;
+            let head_dim = req_u32("embedding_length_per_layer")? as usize;
+
+            if conv_kernel == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.conv_kernel"),
+                    message: "must be nonzero".into(),
+                });
+            }
+            if head_dim == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.embedding_length_per_layer"),
+                    message: "must be nonzero".into(),
+                });
+            }
+            if !(2..=MAX_PLE_NGRAM).contains(&ngram_size) {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.ngram_size"),
+                    message: format!("{ngram_size} outside [2, {MAX_PLE_NGRAM}]"),
+                });
+            }
+            let n_heads = (ngram_size - 1)
+                .checked_mul(heads_per_ngram)
+                .ok_or_else(|| ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.heads_per_ngram"),
+                    message: "ngram_size * heads_per_ngram overflows usize".into(),
+                })?;
+            if n_heads == 0 || n_heads > MAX_PLE_HEADS {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.heads_per_ngram"),
+                    message: format!("derived head count {n_heads} outside (0, {MAX_PLE_HEADS}]"),
+                });
+            }
+
+            let multipliers = req_u64_arr("ple.layer_multipliers")?;
+            if multipliers.len() != ngram_size {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.layer_multipliers"),
+                    message: format!(
+                        "has {} entries, expected ngram_size {ngram_size}",
+                        multipliers.len()
+                    ),
+                });
+            }
+
+            let offsets = req_u64_arr("ple.head_offsets")?;
+            let vocab_sizes = req_u64_arr("ple.head_vocab_sizes")?;
+            for (name, arr) in [
+                ("ple.head_offsets", &offsets),
+                ("ple.head_vocab_sizes", &vocab_sizes),
+            ] {
+                if arr.len() != n_heads {
+                    return Err(ModelError::InvalidMetadata {
+                        key: format!("{arch}.{name}"),
+                        message: format!("has {} entries, expected {n_heads} heads", arr.len()),
+                    });
+                }
+            }
+            // The gather indexes rows as int32, so validate the range before
+            // narrowing the uint64 file values (qwen4exp.cpp:116-121).
+            let i32_max = i32::MAX as u64;
+            let mut head_offsets = Vec::with_capacity(n_heads);
+            let mut head_vocab_sizes = Vec::with_capacity(n_heads);
+            for h in 0..n_heads {
+                let (off, voc) = (offsets[h], vocab_sizes[h]);
+                if voc == 0 || off > i32_max || voc > i32_max || off + voc > i32_max {
+                    let key = if voc == 0 {
+                        "ple.head_vocab_sizes"
+                    } else {
+                        "ple.head_offsets"
+                    };
+                    return Err(ModelError::InvalidMetadata {
+                        key: format!("{arch}.{key}"),
+                        message: format!(
+                            "head {h} range offset {off} + vocab {voc} does not fit the int32 row index"
+                        ),
+                    });
+                }
+                head_offsets.push(off as u32);
+                head_vocab_sizes.push(voc as u32);
+            }
+
+            ple = PleGeometry {
+                ngram_size,
+                heads_per_ngram,
+                conv_kernel,
+                layer_multipliers: multipliers,
+                head_offsets,
+                head_vocab_sizes,
+                eos_token_id,
+                head_dim,
+            };
+        }
+
         // ---- indexer ----
         // These are the same `attention.indexer.*` keys the DeepSeek DSA
         // paths bound, and they size the Phase 2 selection buffer, so reuse
@@ -1758,6 +1895,14 @@ impl ModelLoader {
                 ple_layers,
                 hc_count,
                 hc_low_rank,
+                ple_ngram_size: ple.ngram_size,
+                ple_heads_per_ngram: ple.heads_per_ngram,
+                ple_conv_kernel: ple.conv_kernel,
+                ple_layer_multipliers: ple.layer_multipliers,
+                ple_head_offsets: ple.head_offsets,
+                ple_head_vocab_sizes: ple.head_vocab_sizes,
+                ple_eos_token_id: ple.eos_token_id,
+                ple_head_dim: ple.head_dim,
             },
             QsaConfig {
                 index_n_heads,
@@ -8313,6 +8458,14 @@ mod plan_tests {
         })
     }
 
+    /// A GGUF `Uint64` array: the PLE head offsets/sizes are stored at that
+    /// width upstream (`qwen4exp.cpp:110-114`).
+    fn u64_array(vals: &[u64]) -> MetadataValue {
+        MetadataValue::Array(crate::gguf::MetadataArray {
+            values: vals.iter().map(|&v| MetadataValue::Uint64(v)).collect(),
+        })
+    }
+
     /// Minimal `qwen4exp` GGUF for `parse_qwen4exp_config`. The schedule is
     /// either an explicit `attention.recurrent_layers` array (`Some`) or the
     /// `full_attention_interval` scalar (`Some`); pass `None` to omit a key.
@@ -8359,6 +8512,22 @@ mod plan_tests {
                 MetadataValue::Uint32(index_top_k),
             )
             .metadata("qwen4exp.ple.layers", u32_array(ple_layers));
+        if !ple_layers.is_empty() {
+            // A valid PLE group: ngram 3 x 1 head per n-gram = 2 heads, each
+            // a 4-row slice of the table, and head_dim 32 * 2 heads = n_embd.
+            b = b
+                .metadata("qwen4exp.ple.ngram_size", MetadataValue::Uint32(3))
+                .metadata("qwen4exp.ple.heads_per_ngram", MetadataValue::Uint32(1))
+                .metadata("qwen4exp.ple.conv_kernel", MetadataValue::Uint32(2))
+                .metadata("qwen4exp.ple.eos_token_id", MetadataValue::Uint32(2))
+                .metadata(
+                    "qwen4exp.embedding_length_per_layer",
+                    MetadataValue::Uint32(32),
+                )
+                .metadata("qwen4exp.ple.layer_multipliers", u32_array(&[1, 2, 3]))
+                .metadata("qwen4exp.ple.head_offsets", u64_array(&[0, 4]))
+                .metadata("qwen4exp.ple.head_vocab_sizes", u64_array(&[4, 4]));
+        }
         if let Some(interval) = full_attention_interval {
             // Upstream key is `%s.full_attention_interval` with no `.attention.`
             // segment: llama-arch.cpp:247 `LLM_KV_FULL_ATTENTION_INTERVAL`.
@@ -8376,6 +8545,22 @@ mod plan_tests {
             GgmlType::F32,
             vec![0u8; 64 * 64 * 4],
         ));
+        // The PLE table, only present with a PLE layer: `[32, 8]` F32 with
+        // `row * 100 + e` at (e, row), so a gather is easy to pin.
+        let b = if ple_layers.is_empty() {
+            b
+        } else {
+            let ple_bytes: Vec<u8> = (0..8u32)
+                .flat_map(|row| (0..32u32).map(move |e| (row * 100 + e) as f32))
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            b.tensor(TensorToWrite::new(
+                "per_layer_token_embd.weight",
+                vec![32, 8],
+                GgmlType::F32,
+                ple_bytes,
+            ))
+        };
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("qwen4exp.gguf");
         b.write_to_file(&path).unwrap();
@@ -8655,6 +8840,180 @@ mod plan_tests {
                 }
                 other => panic!("case {key}: expected MissingMetadata, got: {other:?}"),
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // PLE geometry
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn qwen4exp_ple_geometry_is_read() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.ple_ngram_size, 3);
+        assert_eq!(q.ple_heads_per_ngram, 1);
+        assert_eq!(q.ple_conv_kernel, 2);
+        assert_eq!(q.ple_eos_token_id, 2);
+        assert_eq!(q.ple_head_dim, 32);
+        assert_eq!(q.ple_layer_multipliers, vec![1, 2, 3]);
+        // Stored at uint64 width, narrowed to the i32 row index upstream.
+        assert_eq!(q.ple_head_offsets, vec![0, 4]);
+        assert_eq!(q.ple_head_vocab_sizes, vec![4, 4]);
+    }
+
+    /// The PLE table is loaded straight from the retained GGUF mapping and
+    /// gathered by row, with no whole-table copy.
+    #[test]
+    fn qwen4exp_ple_table_loads_mmap_backed() {
+        use crate::model::qwen4exp::PleTable;
+        use std::sync::Arc;
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let table = PleTable::from_gguf(Arc::new(gguf), "per_layer_token_embd.weight").unwrap();
+
+        assert_eq!(table.rows(), 8);
+        assert_eq!(table.row_width(), 32);
+        let mut out = [0.0f32; 32];
+        // Row 3 is the `row * 100 + e` pattern: 300..332.
+        table.gather(&[3], &mut out).unwrap();
+        assert_eq!(out[0], 300.0);
+        assert_eq!(out[31], 331.0);
+        // A different row, so the range is per-row and not the whole table.
+        table.gather(&[0], &mut out).unwrap();
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[31], 31.0);
+    }
+
+    /// Without `ple.layers` the whole group is inert: no PLE key is required
+    /// and every geometry field stays zero/empty (`qwen4exp.cpp:64-69`).
+    #[test]
+    fn qwen4exp_ple_absent_leaves_geometry_inert() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 4, (4, 128, 512), &[]);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert!(!q.ple_layers.iter().any(|p| *p));
+        assert_eq!(q.ple_ngram_size, 0);
+        assert_eq!(q.ple_heads_per_ngram, 0);
+        assert_eq!(q.ple_conv_kernel, 0);
+        assert_eq!(q.ple_head_dim, 0);
+        assert!(q.ple_layer_multipliers.is_empty());
+        assert!(q.ple_head_offsets.is_empty());
+        assert!(q.ple_head_vocab_sizes.is_empty());
+    }
+
+    /// Every PLE geometry key is required once `ple.layers` names a layer;
+    /// an absent key is `MissingMetadata` naming it.
+    #[test]
+    fn qwen4exp_ple_missing_keys_is_missing_metadata() {
+        for key in [
+            "qwen4exp.ple.ngram_size",
+            "qwen4exp.ple.heads_per_ngram",
+            "qwen4exp.ple.conv_kernel",
+            "qwen4exp.ple.eos_token_id",
+            "qwen4exp.embedding_length_per_layer",
+            "qwen4exp.ple.layer_multipliers",
+            "qwen4exp.ple.head_offsets",
+            "qwen4exp.ple.head_vocab_sizes",
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            gguf.data.metadata.remove(key);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::MissingMetadata(got) => assert_eq!(got, key, "case {key}"),
+                other => panic!("case {key}: expected MissingMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// `layer_multipliers` must span the n-gram, and `head_offsets` /
+    /// `head_vocab_sizes` must have one entry per head
+    /// (`qwen4exp.cpp:104-106`).
+    #[test]
+    fn qwen4exp_ple_rejects_wrong_array_lengths() {
+        for (key, value) in [
+            ("qwen4exp.ple.layer_multipliers", u32_array(&[1, 2])),
+            ("qwen4exp.ple.head_offsets", u64_array(&[0])),
+            ("qwen4exp.ple.head_vocab_sizes", u64_array(&[4, 4, 4])),
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            gguf.data.metadata.insert(key.to_string(), value);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::InvalidMetadata { key: k, .. } => {
+                    assert_eq!(k, key, "wrong key rejected");
+                }
+                other => panic!("case {key}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// A zero conv kernel or row width cannot size an allocation; a zero
+    /// head vocab cannot take a modulus (`qwen4exp.cpp:92-93,116-121`).
+    #[test]
+    fn qwen4exp_ple_rejects_zero_geometry() {
+        for key in [
+            "qwen4exp.ple.conv_kernel",
+            "qwen4exp.embedding_length_per_layer",
+            "qwen4exp.ple.head_vocab_sizes",
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            let zero = if key == "qwen4exp.ple.head_vocab_sizes" {
+                u64_array(&[4, 0])
+            } else {
+                MetadataValue::Uint32(0)
+            };
+            gguf.data.metadata.insert(key.to_string(), zero);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::InvalidMetadata { key: k, .. } => assert_eq!(k, key),
+                other => panic!("case {key}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// The gather indexes rows as int32, so a head range that cannot fit is
+    /// refused rather than truncated (`qwen4exp.cpp:116-121`).
+    #[test]
+    fn qwen4exp_ple_rejects_head_range_past_int32() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.head_offsets".to_string(),
+            u64_array(&[0, i32::MAX as u64 + 1]),
+        );
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.head_vocab_sizes".to_string(),
+            u64_array(&[4, 4]),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert_eq!(key, "qwen4exp.ple.head_offsets");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Upstream bounds the n-gram length and the derived head count before
+    /// either sizes a buffer (`qwen4exp.cpp:97-102`).
+    #[test]
+    fn qwen4exp_ple_rejects_out_of_range_ngram_and_heads() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.ngram_size".to_string(),
+            MetadataValue::Uint32(1),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => assert_eq!(key, "qwen4exp.ple.ngram_size"),
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.heads_per_ngram".to_string(),
+            MetadataValue::Uint32(MAX_PLE_HEADS as u32),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert_eq!(key, "qwen4exp.ple.heads_per_ngram");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
         }
     }
 }

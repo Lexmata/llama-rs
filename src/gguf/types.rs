@@ -231,6 +231,34 @@ impl GgufData {
         }
     }
 
+    /// Read a metadata value as a list of `u64`.
+    ///
+    /// Like [`get_u32_array`](Self::get_u32_array) but widening instead of
+    /// truncating: a UINT32 array widens element-wise and is returned as
+    /// `u64`. PLE stores its per-head row ranges as uint64
+    /// (`qwen4exp.cpp:110-114`) and validates them against `INT32_MAX`
+    /// before narrowing, so the truncating `u32` getter cannot be used
+    /// there. Returns `None` if the key is absent or holds a non-integer
+    /// value.
+    pub fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        match self.metadata.get(key)? {
+            MetadataValue::Uint32(v) => Some(vec![u64::from(*v)]),
+            MetadataValue::Uint64(v) => Some(vec![*v]),
+            MetadataValue::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.values.len());
+                for v in &arr.values {
+                    match v {
+                        MetadataValue::Uint32(x) => out.push(u64::from(*x)),
+                        MetadataValue::Uint64(x) => out.push(*x),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     /// Read a scalar float metadata value, tolerating the string form.
     ///
     /// Unsloth's DeepSeek-V4-Flash GGUF stores several float keys
@@ -369,6 +397,46 @@ mod tests {
         // scalar Uint64 is a wrong-typed key, not a value).
         let w = data_with("k", MetadataValue::Uint64(7));
         assert_eq!(w.get_u32_array("k"), None);
+    }
+
+    /// PLE stores its head ranges as uint64 (`qwen4exp.cpp:110-114`), and
+    /// the parser validates them before narrowing. A widening getter keeps
+    /// that order possible; the u32 getter would truncate first.
+    #[test]
+    fn test_get_u64_array_widens_without_truncation() {
+        let arr = MetadataValue::Array(MetadataArray {
+            values: vec![
+                MetadataValue::Uint64(0),
+                MetadataValue::Uint64((i32::MAX as u64) + 5),
+            ],
+        });
+        let d = data_with("qwen4exp.ple.head_offsets", arr);
+        assert_eq!(
+            d.get_u64_array("qwen4exp.ple.head_offsets"),
+            Some(vec![0, (i32::MAX as u64) + 5])
+        );
+        // A uint32 array widens too, so a narrower writer still loads.
+        let u32s = data_with(
+            "k",
+            MetadataValue::Array(MetadataArray {
+                values: vec![MetadataValue::Uint32(3), MetadataValue::Uint32(4)],
+            }),
+        );
+        assert_eq!(u32s.get_u64_array("k"), Some(vec![3, 4]));
+        // A scalar Uint64 wraps; wrong types and mixed arrays fail.
+        assert_eq!(
+            data_with("k", MetadataValue::Uint64(9)).get_u64_array("k"),
+            Some(vec![9])
+        );
+        assert_eq!(
+            data_with("k", MetadataValue::String("x".into())).get_u64_array("k"),
+            None
+        );
+        let mixed = MetadataValue::Array(MetadataArray {
+            values: vec![MetadataValue::Uint64(1), MetadataValue::Float32(2.0)],
+        });
+        assert_eq!(data_with("k", mixed).get_u64_array("k"), None);
+        assert_eq!(d.get_u64_array("missing"), None);
     }
 
     #[test]

@@ -407,6 +407,33 @@ pub struct Qwen4ExpConfig {
     /// Hyper-connection bottleneck rank
     /// (`{arch}.hyper_connection.low_rank`).
     pub hc_low_rank: usize,
+
+    /// PLE n-gram length (`{arch}.ple.ngram_size`). Zero when the file has
+    /// no PLE layer, in which case every other `ple_*` field is inert.
+    pub ple_ngram_size: usize,
+    /// Heads hashed per n-gram (`{arch}.ple.heads_per_ngram`). The hash
+    /// emits `(ple_ngram_size - 1) * ple_heads_per_ngram` rows.
+    pub ple_heads_per_ngram: usize,
+    /// Depthwise causal conv kernel over the fused PLE signal
+    /// (`{arch}.ple.conv_kernel`), dilated by `ple_ngram_size`.
+    pub ple_conv_kernel: usize,
+    /// Hash multiplier per context position
+    /// (`{arch}.ple.layer_multipliers`, length `ple_ngram_size`).
+    pub ple_layer_multipliers: Vec<u64>,
+    /// Per-head row offset into the PLE table
+    /// (`{arch}.ple.head_offsets`), narrowed from the file's uint64 once it
+    /// is known to fit an int32 row index.
+    pub ple_head_offsets: Vec<u32>,
+    /// Per-head row count; the hash lands on
+    /// `mixed % ple_head_vocab_sizes[h] + ple_head_offsets[h]`
+    /// (`{arch}.ple.head_vocab_sizes`).
+    pub ple_head_vocab_sizes: Vec<u32>,
+    /// Token id that resets the n-gram window
+    /// (`{arch}.ple.eos_token_id`).
+    pub ple_eos_token_id: u32,
+    /// PLE table row width (`{arch}.embedding_length_per_layer`); the
+    /// product with the head count is `n_embd`.
+    pub ple_head_dim: usize,
 }
 
 impl Default for ModelConfig {
