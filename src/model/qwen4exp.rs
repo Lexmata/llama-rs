@@ -48,8 +48,9 @@
 //! `[n_embd, T]`, `inj` is `[hc, T]`. The projection weight shapes follow
 //! the GGUF convention `[in_features, out_features]`, so `down` is
 //! `[hc * n_embd, hc_low_rank]`, `up` is `[hc_low_rank, hc * n_embd]`, and
-//! `inject` is `[hc * n_embd, hc]`. A `[n_embd, hc]` gamma flattens to
-//! `[n_embd * hc]` in the same `e * hc + c` order the oracle broadcasts it.
+//! `inject` is `[hc * n_embd, hc]`. A `[n_embd, hc]` gamma is a loaded
+//! weight, so it keeps GGUF column-major order: gamma(e, c) is at raw index
+//! `e + c * n_embd`, the same stream-major index as `flat[c * n_embd + e]`.
 //!
 //! Transcribed from upstream llama.cpp's `llama-model-qwen4exp`
 //! `build_hc_mix` / `build_hc_combine`.
@@ -67,7 +68,8 @@ use crate::tensor::{DType, Tensor};
 #[derive(Debug)]
 pub struct HcBlock {
     /// Grouped RMS norm. `weight` is the `[n_embd, hc]` gamma flattened to
-    /// `[n_embd * hc]`; `hidden_size` is `n_embd` because the reduction is
+    /// `[n_embd * hc]` in GGUF column-major order (gamma(e, c) at
+    /// `c * n_embd + e`); `hidden_size` is `n_embd` because the reduction is
     /// per stream, not across the flattened block.
     pub norm: RMSNorm,
     /// `[hc * n_embd, hc_low_rank]`, GGUF `[in, out]`.
@@ -143,8 +145,10 @@ impl HcBlock {
         Ok(Self {
             // `RMSNorm::new` rejects a 2D weight and would set `hidden_size`
             // to the flattened length; the grouped application needs the
-            // `[n_embd, hc]` gamma flattened in `e * hc + c` order with
-            // `hidden_size = n_embd`, so the struct is built directly.
+            // `[n_embd, hc]` gamma flattened to `[hc_dim]` with
+            // `hidden_size = n_embd`. `reshape` only relabels the loaded
+            // bytes, so the gamma keeps the loader's GGUF column-major order
+            // (gamma(e, c) at `c * n_embd + e`).
             norm: RMSNorm {
                 weight: norm_weight.reshape(vec![hc_dim])?,
                 eps,
@@ -224,8 +228,10 @@ impl HcBlock {
 
             for token in 0..n_tokens {
                 // Grouped RMSNorm + gamma in the stream-major order the
-                // projections expect: flat[c * n_embd + e]. The gamma is
-                // `[n_embd, hc]` row-major, so gamma(e, c) is e * hc + c.
+                // projections expect: flat[c * n_embd + e]. The gamma is a
+                // loaded `[n_embd, hc]` weight in GGUF column-major order, so
+                // gamma(e, c) is at raw index `e + c * n_embd`, i.e. the same
+                // `c * n_embd + e` index.
                 for c in 0..hc {
                     let mut sum_sq = 0.0f32;
                     for e in 0..n_embd {
@@ -235,7 +241,7 @@ impl HcBlock {
                     let inv_rms = 1.0 / (sum_sq / n_embd as f32 + eps).sqrt();
                     for e in 0..n_embd {
                         let v = res[(e * hc + c) * n_tokens + token];
-                        xn[c * n_embd + e] = v * inv_rms * gamma[e * hc + c];
+                        xn[c * n_embd + e] = v * inv_rms * gamma[c * n_embd + e];
                     }
                 }
                 flat.as_f32_mut()?.copy_from_slice(&xn);
@@ -500,6 +506,64 @@ mod tests {
             (m[0] - 0.688_484).abs() > 1e-3,
             "gate must use silu(lo / hc), the oracle's order"
         );
+    }
+
+    #[test]
+    fn mix_gamma_uses_gguf_column_major_index() {
+        // n_embd = 3 != hc = 2. A loaded `[n_embd, hc]` weight is GGUF
+        // column-major (loader copies raw bytes, vec_mat indexes `i + j*k`),
+        // so gamma(e, c) lives at raw index e + c * n_embd. The raw bytes
+        // here are [1, 2, 3, 4, 5, 6], i.e.
+        //   gamma(:, 0) = [1, 2, 3], gamma(:, 1) = [4, 5, 6].
+        // Row-major `e * hc + c` indexing would instead pair (1, 2), (3, 4),
+        // (5, 6) and give mixed = [0.75, 1.75, 2.75], not [1.25, 1.75, 2.25].
+        let backend = default_backend();
+        let gamma = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
+        let down = linear(&[0.0; 6], 6, 1, None); // lo = 0
+        let up = linear(&[0.0; 6], 1, 6, Some(&[0.0; 6])); // gate = 0
+        let block = HcBlock::new(gamma, 0.0, down, up, None).unwrap();
+        // Both streams are [1, 1, 1]: unit RMS, so xn = gamma elementwise.
+        let residual = t(&[1.0; 6], &[3, 2, 1]);
+
+        let (mixed, _) = block.mix(&residual, 2, backend.as_ref()).unwrap();
+
+        let m = mixed.as_f32().unwrap();
+        // sigmoid(0) = 0.5; mean over two streams => 0.25 * (gamma(e,0)+gamma(e,1)).
+        assert_close(m[0], 0.25 * (1.0 + 4.0), "mixed[0]");
+        assert_close(m[1], 0.25 * (2.0 + 5.0), "mixed[1]");
+        assert_close(m[2], 0.25 * (3.0 + 6.0), "mixed[2]");
+    }
+
+    #[test]
+    fn mix_inject_projection_is_written_back_per_stream() {
+        // n_embd = 3 != hc = 2. Unit gamma and unit-RMS streams make the
+        // projection input the all-ones [hc * n_embd] vector, so the
+        // returned injection is just the column sums of the inject weight.
+        // The weight is a loaded `[hc * n_embd, hc]` tensor in GGUF
+        // column-major order: column c is contiguous, so
+        //   inject[:, 0] = [1, 2, 3, 4, 5, 6],
+        //   inject[:, 1] = [10, 20, 30, 40, 50, 60].
+        let backend = default_backend();
+        let down = linear(&[0.0; 6], 6, 1, None);
+        let up = linear(&[0.0; 6], 1, 6, Some(&[0.0; 6]));
+        let inject = linear(
+            &[
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0,
+            ],
+            6,
+            2,
+            None,
+        );
+        let block = HcBlock::new(gamma_ones(3, 2), 0.0, down, up, Some(inject)).unwrap();
+        let residual = t(&[1.0; 6], &[3, 2, 1]);
+
+        let (mixed, injection) = block.mix(&residual, 2, backend.as_ref()).unwrap();
+
+        assert_eq!(mixed.shape(), &[3, 1]);
+        assert_eq!(injection.shape(), &[2, 1]);
+        let inj = injection.as_f32().unwrap();
+        assert_close(inj[0], 21.0, "stream 0 injection");
+        assert_close(inj[1], 210.0, "stream 1 injection");
     }
 
     #[test]
