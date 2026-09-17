@@ -1444,11 +1444,17 @@ impl Qwen4ExpAttn {
     /// cache order. Below the budget every cell is selected, which is the
     /// dense-equivalence fast path.
     ///
-    /// `position` is the query token's position; cells after it are never
-    /// selected. The width is `min(n_kv, index_top_k + compress_ratio - 1)`:
-    /// whole blocks, plus the query's own block and the incomplete tail, both
-    /// always visible (`qwen4exp.cpp:682`,
-    /// `llama-memory-hybrid-idx.cpp:543-566`).
+    /// **The caller must re-apply the causal mask.** This returns cache
+    /// positions only: future cells (`> position`) are down-weighted to
+    /// `-inf`, but `qsa_select_topk` still returns them when the budget
+    /// `width` exceeds the number of visible cells, and the dense fast path
+    /// below returns *every* cell, future ones included. This mirrors the
+    /// oracle, which likewise selects masked cells and relies on `kq_mask` to
+    /// drop them (`qwen4exp.cpp:684-690`).
+    ///
+    /// The width is `min(n_kv, index_top_k + compress_ratio - 1)`: whole
+    /// blocks, plus the query's own block and the incomplete tail, both always
+    /// visible (`qwen4exp.cpp:682`, `llama-memory-hybrid-idx.cpp:543-566`).
     pub fn select(
         &self,
         query_hidden: &Tensor,
@@ -2324,6 +2330,12 @@ mod tests {
 
     /// Below the budget QSA is dense by construction, so the selection covers
     /// every cell; one cell past it, the width caps the selection.
+    ///
+    /// `top_k = 2`, `r = 4` gives `width = top_k + r - 1 = 5`, so `n_kv = 5`
+    /// satisfies `n_kv <= width` and takes the dense fast path at
+    /// `qwen4exp.rs` `select`. `n_kv = 6` is one over and takes the sparse
+    /// path, whose own-block/tail bias puts the two tail cells ahead of the
+    /// pooled block.
     #[test]
     fn qsa_dense_below_budget_selects_every_cell() {
         let backend = default_backend();
@@ -2331,9 +2343,9 @@ mod tests {
         let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
         let mut scratch = QsaScratch::new(1, 4, 0);
         let rows: Vec<[f32; 4]> = (0..6).map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
-        write_keys(&idx, &mut cache, &mut scratch, &rows);
+        write_keys(&idx, &mut cache, &mut scratch, &rows[..5]);
 
-        // n_kv = 5 == width 5: every cell.
+        // n_kv = 5 == width 5: the dense fast path returns 0..n_kv.
         let sel = idx
             .select(
                 &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
@@ -2345,7 +2357,16 @@ mod tests {
             .unwrap();
         assert_eq!(sel, vec![0, 1, 2, 3, 4]);
 
-        // n_kv = 6 > width 5: the budget caps it at five cells.
+        // n_kv = 6 > width 5: the sparse path caps it at five cells, with the
+        // two tail cells (4 and 5) outranking the pooled block.
+        idx.write_indexer_key(
+            &t(&rows[5], &[4]),
+            5,
+            &mut cache,
+            &mut scratch,
+            backend.as_ref(),
+        )
+        .unwrap();
         let sel = idx
             .select(
                 &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
@@ -2355,7 +2376,7 @@ mod tests {
                 backend.as_ref(),
             )
             .unwrap();
-        assert_eq!(sel.len(), 5);
+        assert_eq!(sel, vec![0, 1, 2, 4, 5]);
     }
 
     #[test]
@@ -2408,7 +2429,50 @@ mod tests {
         assert_eq!(sel, vec![0, 1, 2, 4]);
         assert!(
             !sel.contains(&5),
-            "cells after the query position must never be selected"
+            "with width 4 <= the 5 finite cells, the future cell loses to them"
+        );
+    }
+
+    /// The selection does **not** itself enforce causality: when the budget
+    /// exceeds the number of visible cells, `qsa_select_topk` still hands back
+    /// `-inf` future cells, exactly as the oracle does. The caller re-applies
+    /// the causal mask.
+    ///
+    /// `unit_indexer(4, 1, 4, 3)`, 8 keys, query at 4: `width =
+    /// min(8, 3 + 4 - 1) = 6`, but only cells 0-4 are visible (cell 4 via the
+    /// `1e9` own-block bias), so the sixth slot is the future cell 5.
+    #[test]
+    fn qsa_future_cells_may_be_returned_when_width_exceeds_visible() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 1, 4, 3);
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut scratch = QsaScratch::new(1, 4, 0);
+        let rows: Vec<[f32; 4]> = (0..8)
+            .map(|cell| {
+                if cell < 4 {
+                    [1.0, 0.0, 0.0, 0.0]
+                } else {
+                    [0.0, 1.0, 0.0, 0.0]
+                }
+            })
+            .collect();
+        write_keys(&idx, &mut cache, &mut scratch, &rows);
+
+        let sel = idx
+            .select(
+                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+                4,
+                &cache,
+                &mut scratch,
+                backend.as_ref(),
+            )
+            .unwrap();
+
+        assert_eq!(sel, vec![0, 1, 2, 3, 4, 5]);
+        assert!(
+            sel.contains(&5),
+            "a future cell is returned when width exceeds the visible cells; \
+             the caller must re-apply the causal mask"
         );
     }
 
@@ -2438,22 +2502,36 @@ mod tests {
         assert!((scaled[2] - inv[2] / 2.0).abs() < 1e-12);
     }
 
-    /// The pooled block key and the query are both RoPE-rotated (the cache is
-    /// not). With a single block at position 0 and the query at position 1,
-    /// only the query rotates: the score must move off the un-roped 2.0.
+    /// The pooled block key and the query are **each** RoPE-rotated, at their
+    /// own positions: the pooled key at the block's first position (`b * r`),
+    /// the query at `position`. Pinned to hand-computed `cos`/`sin` values so
+    /// rotating only one of the two fails.
+    ///
+    /// `r = 2`, `d_i = 4`, `rope_dims = 2`, sections `[1, 1, 1, 1]` (so the
+    /// one pair rotates with frequency 1), every raw key `[1, 0, 0, 0]`.
+    /// After the unit RMS norm both rows are `[2, 0, 0, 0]`; RoPE rotates the
+    /// leading pair `(x0, x1)` to `(x0 cos p - x1 sin p, x0 sin p + x1 cos p)`.
+    /// Query at 3, block 0 at 0, block 1 at 2:
+    ///   score(block 0) = relu(4 cos(3 - 0)) = relu(-3.95997) = 0
+    ///   score(block 1) = relu(4 cos(3 - 2)) = 4 cos(1) = 2.161209
+    /// If the pooled key were not rotated both scores would be 0; if only the
+    /// pooled key were rotated block 0 would be 4.0.
     #[test]
-    fn qsa_pooled_and_query_keys_are_roped() {
+    fn qsa_pooled_and_query_keys_are_individually_roped() {
         let backend = default_backend();
         let rows: Vec<[f32; 4]> = (0..4).map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
         let query = t(&[1.0, 0.0, 0.0, 0.0], &[4]);
 
-        let plain = unit_indexer(4, 1, 4, 2);
+        // RoPE off: both pooled blocks and the query collapse to [2,0,0,0],
+        // so both blocks score 4.0.
+        let plain = unit_indexer(4, 1, 2, 2);
         let mut cp = Qwen4ExpCache::new(2, 4, 4, 4, 4).unwrap();
         let mut sp = QsaScratch::new(1, 4, 0);
         write_keys(&plain, &mut cp, &mut sp, &rows);
         let s_plain = plain
-            .block_scores(&query, 1, &cp, &mut sp, backend.as_ref())
+            .block_scores(&query, 3, &cp, &mut sp, backend.as_ref())
             .unwrap();
+        assert_eq!(s_plain, vec![4.0, 4.0]);
 
         let roped = Qwen4ExpAttn::new(
             linear(&identity(4), 4, 4, None),
@@ -2463,7 +2541,7 @@ mod tests {
             1,
             4,
             8,
-            4,
+            2,
             2,
             &[1, 1, 1, 1],
             10_000.0,
@@ -2475,16 +2553,22 @@ mod tests {
         let mut sr = QsaScratch::new(1, 4, 2);
         write_keys(&roped, &mut cr, &mut sr, &rows);
         let s_roped = roped
-            .block_scores(&query, 1, &cr, &mut sr, backend.as_ref())
+            .block_scores(&query, 3, &cr, &mut sr, backend.as_ref())
             .unwrap();
 
-        assert!((s_plain[0] - 4.0).abs() < 1e-5, "un-roped = {}", s_plain[0]);
+        assert_eq!(s_roped.len(), 2);
+        assert_eq!(s_roped[0], 0.0, "4 cos(3) is negative, so the ReLU is 0");
+        let expected = 4.0 * 1.0f32.cos();
         assert!(
-            (s_roped[0] - s_plain[0]).abs() > 1e-3,
-            "rope must change the score: {} vs {}",
-            s_roped[0],
-            s_plain[0]
+            (s_roped[1] - expected).abs() < 1e-4,
+            "block 1 should be 4 cos(1) = {expected}, got {}",
+            s_roped[1]
         );
+        // Both individually-roped mutations are excluded: no pooled rotation
+        // gives [0, 0]; query-only rotation gives [0, 0]; pooled-only gives
+        // [4.0, 0].
+        assert_ne!(s_roped, vec![0.0, 0.0]);
+        assert_ne!(s_roped, vec![4.0, 0.0]);
     }
 
     #[test]
