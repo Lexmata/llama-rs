@@ -396,7 +396,7 @@ pub struct QsaConfig {
 pub struct Qwen4ExpConfig {
     /// `true` = Gated DeltaNet layer, `false` = QSA layer. Same length as
     /// `num_layers`. From `{arch}.attention.recurrent_layers`, else derived
-    /// from `{arch}.attention.full_attention_interval`.
+    /// from `{arch}.full_attention_interval` (optional upstream, default 4).
     pub recurrent_layers: Vec<bool>,
     /// `true` = the PLE n-gram table feeds this layer. Always a subset of
     /// `recurrent_layers`: upstream rejects PLE on an attention layer.

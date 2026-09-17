@@ -94,16 +94,28 @@ pub trait ModelSource {
 }
 
 /// Ceilings for DSA "lightning indexer" geometry, shared by the
-/// DeepSeek-V4 (`parse_v4_attn`) and GLM-MoE-DSA paths. These size per-layer
+/// DeepSeek-V4 (`parse_v4_attn`), GLM-MoE-DSA and Qwen4Exp
+/// (`parse_qwen4exp_config`) paths. These size per-layer
 /// `[max_seq_len, index_head_dim]` selection buffers, so unbounded
 /// metadata values let a crafted file request an arbitrarily large
 /// allocation (CWE-789). Real checkpoints ship `index_head_dim: 128` /
 /// `index_n_heads: 32`; these ceilings give an 8x/128x margin over that.
 const MAX_INDEX_HEAD_DIM: usize = 1024;
 const MAX_INDEX_N_HEADS: usize = 4096;
-/// V4-only ceiling for `attention.indexer.top_k` (the GLM path checks only
-/// `top_k != 0`, so this stays out of the shared pair above).
+/// Ceiling for `attention.indexer.top_k`, used by the DeepSeek-V4 and
+/// Qwen4Exp paths (the GLM path checks only `top_k != 0`, so this stays out
+/// of the pair above).
 const MAX_INDEX_TOP_K: usize = 65536;
+/// Anti-absurdity ceiling for `hyper_connection.count` (real checkpoints: 4
+/// for DeepSeek-V4 and 4 for Qwen4Exp). The count multiplies the residual
+/// width of every layer (`count * n_embd`), so an unbounded value lets a
+/// crafted file request an arbitrarily large allocation (CWE-789).
+const MAX_MHC_MULT: usize = 64;
+/// Anti-absurdity ceiling for Qwen4Exp's `hyper_connection.low_rank`
+/// bottleneck (the released checkpoint uses 320). It sizes a Phase 2
+/// `[count * n_embd, low_rank]` projection; the bound is deliberately far
+/// above any real checkpoint so it only rejects absurd metadata (CWE-789).
+const MAX_HC_LOW_RANK: usize = 8192;
 /// Generous slack for spare trailing schedule entries past the layer
 /// count: schedules longer than `num_layers + slack` are rejected before
 /// copying (M2), instead of being materialized twice and warned about.
@@ -1560,10 +1572,9 @@ impl ModelLoader {
                 message: "hyper_connection count must be nonzero".into(),
             });
         }
-        // Anti-absurdity ceiling (real checkpoint: 4): `mult` multiplies
-        // the residual width of every layer, so an unbounded value lets a
-        // crafted file request an arbitrarily large allocation.
-        const MAX_MHC_MULT: usize = 64;
+        // `MAX_MHC_MULT` multiplies the residual width of every layer, so an
+        // unbounded value lets a crafted file request an arbitrarily large
+        // allocation.
         if mult > MAX_MHC_MULT {
             return Err(ModelError::InvalidMetadata {
                 key: format!("{arch}.hyper_connection.count"),
@@ -1587,10 +1598,16 @@ impl ModelLoader {
 
     /// Parse the `qwen4exp` per-layer schedule, hyper-connection geometry,
     /// indexer geometry and PLE layer list. Mirrors upstream `qwen4exp.cpp`
-    /// `load_arch_hparams`: the schedule comes from
-    /// `attention.recurrent_layers` when present, else from
-    /// `attention.full_attention_interval` as `(i + 1) % interval != 0`; every
-    /// indexer key and the hyper-connection geometry is required on this arch.
+    /// `load_arch_hparams`:
+    ///
+    /// - Schedule: `attention.recurrent_layers` when present, else derived
+    ///   from `full_attention_interval` as `(i + 1) % interval != 0`. The
+    ///   interval key has no `.attention.` segment (`llama-arch.cpp:247`,
+    ///   `LLM_KV_FULL_ATTENTION_INTERVAL`) and is optional upstream,
+    ///   defaulting to 4 (`qwen4exp.cpp:126-135`).
+    /// - Hyper-connection and indexer geometry are required
+    ///   (`qwen4exp.cpp:45-61`).
+    /// - PLE: `ple.layers` may name at most one layer (`qwen4exp.cpp:68-83`).
     fn parse_qwen4exp_config(
         data: &GgufData,
         arch: &str,
@@ -1617,10 +1634,16 @@ impl ModelLoader {
                     arr.iter().map(|v| *v != 0).collect()
                 }
                 None => {
-                    let interval = req_u32("attention.full_attention_interval")? as usize;
+                    // `{arch}.full_attention_interval` — no `.attention.`
+                    // segment (llama-arch.cpp:247 `LLM_KV_FULL_ATTENTION_INTERVAL`,
+                    // read at qwen4exp.cpp:130). Optional upstream with a
+                    // default of 4 (qwen4exp.cpp:129-131).
+                    let interval = data
+                        .get_u32(&format!("{arch}.full_attention_interval"))
+                        .unwrap_or(4) as usize;
                     if interval == 0 {
                         return Err(ModelError::InvalidMetadata {
-                            key: format!("{arch}.attention.full_attention_interval"),
+                            key: format!("{arch}.full_attention_interval"),
                             message: "must be nonzero".into(),
                         });
                     }
@@ -1631,10 +1654,33 @@ impl ModelLoader {
         // ---- hyper-connection ----
         let hc_count = req_u32("hyper_connection.count")? as usize;
         let hc_low_rank = req_u32("hyper_connection.low_rank")? as usize;
-        if hc_count == 0 || hc_low_rank == 0 {
+        if hc_count == 0 {
             return Err(ModelError::InvalidMetadata {
-                key: format!("{arch}.hyper_connection"),
-                message: "count and low_rank must both be nonzero".into(),
+                key: format!("{arch}.hyper_connection.count"),
+                message: "hyper_connection count must be nonzero".into(),
+            });
+        }
+        if hc_count > MAX_MHC_MULT {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.hyper_connection.count"),
+                message: format!(
+                    "hyper_connection count {hc_count} exceeds supported maximum {MAX_MHC_MULT}"
+                ),
+            });
+        }
+        if hc_low_rank == 0 {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.hyper_connection.low_rank"),
+                message: "hyper_connection low_rank must be nonzero".into(),
+            });
+        }
+        if hc_low_rank > MAX_HC_LOW_RANK {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.hyper_connection.low_rank"),
+                message: format!(
+                    "hyper_connection low_rank {hc_low_rank} exceeds supported maximum \
+                     {MAX_HC_LOW_RANK}"
+                ),
             });
         }
 
@@ -1642,6 +1688,17 @@ impl ModelLoader {
         let ple_layers: Vec<bool> = {
             let mut v = vec![false; n_layers];
             if let Some(arr) = data.get_u32_array(&format!("{arch}.ple.layers")) {
+                // `hparams` holds one set of hash constants, so several PLE
+                // modules cannot be represented: qwen4exp.cpp:73-77.
+                if arr.len() > 1 {
+                    return Err(ModelError::InvalidMetadata {
+                        key: format!("{arch}.ple.layers"),
+                        message: format!(
+                            "lists {} layers, but only one PLE layer is supported",
+                            arr.len()
+                        ),
+                    });
+                }
                 for l in arr {
                     let l = l as usize;
                     if l >= n_layers {
@@ -8200,13 +8257,20 @@ mod plan_tests {
         assert!((mhc.eps - 1e-6).abs() < 1e-12);
     }
 
+    /// A GGUF `Uint32` array for metadata written by the `qwen4exp` fixtures.
+    fn u32_array(vals: &[u32]) -> MetadataValue {
+        MetadataValue::Array(crate::gguf::MetadataArray {
+            values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+        })
+    }
+
     /// Minimal `qwen4exp` GGUF for `parse_qwen4exp_config`. The schedule is
-    /// either an explicit `attention.recurrent_layers` array (`Some`) or an
-    /// `attention.full_attention_interval` scalar (`Some`); pass `None` to
-    /// omit a key. The remaining knobs pin the hostile-value variants
-    /// (zero/over-ceiling hyper-connection and indexer geometry) without
-    /// duplicating every key. Returns the temp dir alongside the opened file
-    /// because `GgufFile` is mmap-backed — the dir must outlive the mapping.
+    /// either an explicit `attention.recurrent_layers` array (`Some`) or the
+    /// `full_attention_interval` scalar (`Some`); pass `None` to omit a key.
+    /// The remaining knobs pin the hostile-value variants (zero/over-ceiling
+    /// hyper-connection and indexer geometry) without duplicating every key.
+    /// Returns the temp dir alongside the opened file because `GgufFile` is
+    /// mmap-backed — the dir must outlive the mapping.
     fn write_tiny_qwen4exp_gguf_raw(
         block_count: u32,
         full_attention_interval: Option<u32>,
@@ -8217,11 +8281,6 @@ mod plan_tests {
     ) -> (tempfile::TempDir, GgufFile) {
         use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
         let (index_n_heads, index_head_dim, index_top_k) = indexer;
-        let u32s = |vals: &[u32]| {
-            MetadataValue::Array(crate::gguf::MetadataArray {
-                values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
-            })
-        };
         let mut b = GgufBuilder::new()
             .version(3)
             .architecture("qwen4exp")
@@ -8250,15 +8309,17 @@ mod plan_tests {
                 "qwen4exp.attention.indexer.top_k",
                 MetadataValue::Uint32(index_top_k),
             )
-            .metadata("qwen4exp.ple.layers", u32s(ple_layers));
+            .metadata("qwen4exp.ple.layers", u32_array(ple_layers));
         if let Some(interval) = full_attention_interval {
+            // Upstream key is `%s.full_attention_interval` with no `.attention.`
+            // segment: llama-arch.cpp:247 `LLM_KV_FULL_ATTENTION_INTERVAL`.
             b = b.metadata(
-                "qwen4exp.attention.full_attention_interval",
+                "qwen4exp.full_attention_interval",
                 MetadataValue::Uint32(interval),
             );
         }
         if let Some(layers) = recurrent_layers {
-            b = b.metadata("qwen4exp.attention.recurrent_layers", u32s(layers));
+            b = b.metadata("qwen4exp.attention.recurrent_layers", u32_array(layers));
         }
         let b = b.tensor(TensorToWrite::new(
             "token_embd.weight",
@@ -8331,6 +8392,30 @@ mod plan_tests {
         assert_eq!(q.ple_layers, vec![false, false, true, false]);
         assert_eq!(q.hc_count, 4);
         assert_eq!(q.hc_low_rank, 320);
+    }
+
+    /// The scalar schedule key is `{arch}.full_attention_interval` — no
+    /// `.attention.` segment (`llama-arch.cpp:247`,
+    /// `LLM_KV_FULL_ATTENTION_INTERVAL`; read at `qwen4exp.cpp:130`). Interval
+    /// 2 is deliberately not the default 4, so this can only pass by reading
+    /// the key.
+    #[test]
+    fn qwen4exp_reads_upstream_full_attention_interval_key() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 2);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.recurrent_layers, vec![true, false, true, false]);
+    }
+
+    #[test]
+    fn qwen4exp_rejects_zero_full_attention_interval() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(0), None, 4, (4, 128, 512), &[2]);
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("full_attention_interval"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
     }
 
     #[test]
@@ -8419,19 +8504,108 @@ mod plan_tests {
         );
     }
 
-    /// A required schedule key absent from the file is `MissingMetadata`,
-    /// not a silent default.
     #[test]
-    fn qwen4exp_missing_schedule_is_missing_metadata() {
-        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, None, 4, (4, 128, 512), &[2]);
+    fn qwen4exp_rejects_zero_hyper_connection_low_rank() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.hyper_connection.low_rank".to_string(),
+            MetadataValue::Uint32(0),
+        );
         match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
-            ModelError::MissingMetadata(key) => {
-                assert!(
-                    key.ends_with("attention.full_attention_interval"),
-                    "got key: {key}"
-                );
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("hyper_connection.low_rank"), "got key: {key}");
             }
-            other => panic!("expected MissingMetadata, got: {other:?}"),
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// `hc_count` multiplies every layer's residual width and `hc_low_rank`
+    /// sizes a Phase 2 bottleneck projection, so both reuse an anti-absurdity
+    /// ceiling: an over-bound value is `InvalidMetadata` naming the key
+    /// rather than a Phase 2-sized allocation (CWE-789).
+    #[test]
+    fn qwen4exp_rejects_over_bound_hyper_connection_geometry() {
+        for (suffix, value) in [
+            ("hyper_connection.count", MAX_MHC_MULT as u32 + 1),
+            ("hyper_connection.low_rank", MAX_HC_LOW_RANK as u32 + 1),
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            gguf.data
+                .metadata
+                .insert(format!("qwen4exp.{suffix}"), MetadataValue::Uint32(value));
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::InvalidMetadata { key, .. } => {
+                    assert!(
+                        key.ends_with(suffix),
+                        "expected key ending {suffix}, got {key}"
+                    );
+                }
+                other => panic!("expected InvalidMetadata for {suffix}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4exp_rejects_out_of_range_ple_layer() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data
+            .metadata
+            .insert("qwen4exp.ple.layers".to_string(), u32_array(&[4]));
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("ple.layers"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Upstream holds one set of hash constants, so `ple.layers` may name at
+    /// most one layer (`qwen4exp.cpp:73-77`). Both entries here are recurrent
+    /// layers, so only the cardinality check can reject them.
+    #[test]
+    fn qwen4exp_rejects_multiple_ple_layers() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data
+            .metadata
+            .insert("qwen4exp.ple.layers".to_string(), u32_array(&[1, 2]));
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("ple.layers"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Upstream treats `full_attention_interval` as optional and defaults it
+    /// to 4 (`qwen4exp.cpp:129-130`), so an absent schedule derives one-in-four
+    /// rather than failing load.
+    #[test]
+    fn qwen4exp_absent_interval_defaults_to_four() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, None, 4, (4, 128, 512), &[2]);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.recurrent_layers, vec![true, true, true, false]);
+    }
+
+    /// Required hyper-connection and indexer keys absent from the file are
+    /// `MissingMetadata` naming the key, not a silent default.
+    #[test]
+    fn qwen4exp_missing_required_keys_is_missing_metadata() {
+        for key in [
+            "qwen4exp.hyper_connection.count",
+            "qwen4exp.hyper_connection.low_rank",
+            "qwen4exp.attention.indexer.head_count",
+            "qwen4exp.attention.indexer.key_length",
+            "qwen4exp.attention.indexer.top_k",
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            gguf.data.metadata.remove(key);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::MissingMetadata(got) => {
+                    assert_eq!(got, key, "case {key}");
+                }
+                other => panic!("case {key}: expected MissingMetadata, got: {other:?}"),
+            }
         }
     }
 }

@@ -569,8 +569,10 @@ impl Architecture {
 
     /// Whether this architecture interleaves linear-attention layers with
     /// full-attention ones, so a per-layer schedule decides which operator
-    /// runs. `uses_mla` stays true for these: the full-attention layers
-    /// really are MLA, they are just not every layer.
+    /// runs. [`Self::Glm5Next`]'s full-attention layers really are MLA, so
+    /// `uses_mla()` stays true for it. [`Self::Qwen4Exp`]'s full-attention
+    /// (QSA) layers are deliberately *not* MLA, so `uses_mla()` is false for
+    /// it.
     pub fn is_hybrid_linear_attention(&self) -> bool {
         matches!(self, Self::Glm5Next | Self::Qwen4Exp)
     }
