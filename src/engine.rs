@@ -5071,6 +5071,27 @@ mod unimplemented_forward_path_tests {
         );
     }
 
+    /// qwen4exp is refused in Phase 1 for the same reason as Glm5Next: its
+    /// layer schedule interleaves full-attention (QSA) with linear-attention
+    /// layers, and no dispatch path implements that mix. `uses_mla()` is false,
+    /// so the MLA route cannot load it either. The refusal must name the arch
+    /// and say why, because "unsupported architecture" alone would send a user
+    /// hunting for a config bug rather than waiting for the Phase 2 forward.
+    #[test]
+    fn qwen4exp_is_refused_until_its_forward_lands() {
+        let err = reject_unimplemented_forward_path(Architecture::Qwen4Exp)
+            .expect_err("qwen4exp has no forward path in Phase 1 and must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("qwen4exp"),
+            "the refusal must name the architecture: {msg}"
+        );
+        assert!(
+            msg.contains("linear-attention"),
+            "the refusal must say why: {msg}"
+        );
+    }
+
     #[test]
     fn architectures_with_a_forward_path_are_not_refused() {
         for arch in [

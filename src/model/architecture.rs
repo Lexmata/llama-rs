@@ -584,6 +584,10 @@ impl Architecture {
     /// runs in a different process and cannot rely on the coordinator
     /// having checked. Every one of them must refuse for the same reason
     /// and say so in the same words.
+    ///
+    /// `Qwen4Exp` is covered by the same rule: its QSA layers are sparse
+    /// *full* attention, so `uses_mla()` is false and this hybrid check is
+    /// the only thing keeping the load refused until Phase 2.
     pub fn unimplemented_forward_path_reason(&self) -> Option<String> {
         if self.is_hybrid_linear_attention() {
             return Some(format!(
