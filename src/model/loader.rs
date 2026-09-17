@@ -2240,6 +2240,8 @@ impl ModelLoader {
             // A present-but-malformed key is a loud error, never a silent
             // unclamp: clamping changes outputs ~300x in the extreme, so
             // "parse what you can" would corrupt inference quietly.
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: Self::parse_swiglu_clamp(&gguf.data, arch, architecture, num_layers)?,
             // Evaluated after v4_attn/swiglu_clamp (struct fields run
             // top-to-bottom): schedule/clamp errors, pinned by tests,

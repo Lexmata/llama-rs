@@ -226,6 +226,12 @@ pub struct ModelConfig {
     /// every other family.
     #[serde(default)]
     pub v41_attn: Option<V41AttnConfig>,
+    /// QSA (Qwen Sparse Attention) geometry, qwen4exp only.
+    #[serde(default)]
+    pub qsa: Option<QsaConfig>,
+    /// qwen4exp per-layer schedule and hyper-connection geometry.
+    #[serde(default)]
+    pub qwen4exp: Option<Qwen4ExpConfig>,
 }
 
 /// Per-layer clamped-SwiGLU limits, DeepSeek V4 (`Expert` in the
@@ -367,6 +373,42 @@ pub struct V41AttnConfig {
     pub dspark_target_layers: Vec<u32>,
 }
 
+/// QSA (Qwen Sparse Attention) geometry, shared by every attention layer of a
+/// `qwen4exp` model. The keys live in the same `{arch}.attention.indexer.*`
+/// namespace DeepSeek's DSA indexer uses, hence the `index_` field names
+/// already used by [`V4AttnConfig`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QsaConfig {
+    /// Indexer query heads (`{arch}.attention.indexer.head_count`).
+    pub index_n_heads: usize,
+    /// Indexer head dim; one shared key head
+    /// (`{arch}.attention.indexer.key_length`).
+    pub index_head_dim: usize,
+    /// Block budget (`{arch}.attention.indexer.top_k`). The selection width
+    /// is `index_top_k + compress_ratio - 1`.
+    pub index_top_k: usize,
+}
+
+/// `qwen4exp`'s per-layer schedule and residual geometry. The hyper-connection
+/// fields are the *low-rank* formulation (silu gate, mean collapse), which is
+/// not DeepSeek-V4's Sinkhorn [`MhcConfig`] — see the design doc §6.2.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Qwen4ExpConfig {
+    /// `true` = Gated DeltaNet layer, `false` = QSA layer. Same length as
+    /// `num_layers`. From `{arch}.attention.recurrent_layers`, else derived
+    /// from `{arch}.attention.full_attention_interval`.
+    pub recurrent_layers: Vec<bool>,
+    /// `true` = the PLE n-gram table feeds this layer. Always a subset of
+    /// `recurrent_layers`: upstream rejects PLE on an attention layer.
+    pub ple_layers: Vec<bool>,
+    /// Hyper-connection residual streams
+    /// (`{arch}.hyper_connection.count`).
+    pub hc_count: usize,
+    /// Hyper-connection bottleneck rank
+    /// (`{arch}.hyper_connection.low_rank`).
+    pub hc_low_rank: usize,
+}
+
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
@@ -415,6 +457,8 @@ impl Default for ModelConfig {
             mhc: None,
             v4_attn: None,
             v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: SwigluClampConfig::default(),
         }
     }
@@ -515,6 +559,8 @@ impl ModelConfig {
             mhc: None,
             v4_attn: None,
             v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
@@ -594,6 +640,8 @@ impl ModelConfig {
             mhc: None,
             v4_attn: None,
             v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
@@ -1221,6 +1269,16 @@ mod tests {
         assert_eq!(config.vocab_size, 32000);
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_layers, 32);
+    }
+
+    #[test]
+    fn qwen4exp_config_defaults_are_inert() {
+        let cfg = ModelConfig::default();
+        assert!(cfg.qsa.is_none(), "no QSA config unless the arch sets one");
+        assert!(
+            cfg.qwen4exp.is_none(),
+            "no qwen4exp schedule unless the arch sets one"
+        );
     }
 
     #[test]

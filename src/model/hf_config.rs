@@ -1117,6 +1117,8 @@ impl HfConfig {
             } else {
                 None
             },
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
             num_nextn_predict_layers: 0,
         };
