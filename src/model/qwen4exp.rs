@@ -1556,6 +1556,162 @@ impl Qwen4ExpAttn {
     }
 }
 
+/// Dense scaled-dot-product attention over the cells `select` returned for the
+/// current position, with the causal mask **re-applied**.
+///
+/// `q` is this token's query `[num_heads, key_length]`, already projected,
+/// per-head normed and RoPE-rotated; `cache` holds every written key/value cell
+/// and `cells` is [`Qwen4ExpAttn::select`]'s ascending cell list, which may
+/// include future cells by design. Every cell past `position` is masked to
+/// `-inf` here, so a selected future cell cannot contribute — exactly the
+/// `kq_mask` the oracle adds back after un-masking the top-k cells
+/// (`qwen4exp.cpp:757-758`).
+///
+/// The return value is the concatenated per-head attention output
+/// `[num_heads * value_length]`: oracle `build_attn_qsa`'s `cur` before the
+/// caller's `sigmoid(gate)` multiply and `wo` (`qwen4exp.cpp:843-859`). Those
+/// two stay with the caller because the gate is applied *between* the
+/// attention output and `wo`.
+///
+/// The arithmetic mirrors `Attention`'s manual attention loop (max-subtracted
+/// softmax, GQA head grouping, weighted-value accumulation). Below the budget
+/// QSA is dense by construction, so every cell is selected and this is
+/// bit-identical to dense attention over the same K/V. Sparse masking above the
+/// budget is a later task.
+pub fn attend(
+    q: &Tensor,
+    cells: &[u32],
+    position: usize,
+    cache: &Qwen4ExpCache,
+    scale: f32,
+) -> ModelResult<Tensor> {
+    if q.ndim() != 2 {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp QSA query must be [num_heads, key_length], got {:?}",
+            q.shape()
+        )));
+    }
+    let k_shape = cache.k.shape();
+    let v_shape = cache.v.shape();
+    if k_shape.len() != 3 || v_shape.len() != 3 {
+        return Err(ModelError::ConfigError(
+            "qwen4exp QSA cache must be [num_kv_heads, max_seq_len, dim]".into(),
+        ));
+    }
+    let num_kv_heads = k_shape[0];
+    let max_seq_len = k_shape[1];
+    let kl = k_shape[2];
+    let vl = v_shape[2];
+    if v_shape[1] != max_seq_len {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "qwen4exp QSA value cache".into(),
+            expected: vec![num_kv_heads, max_seq_len, vl],
+            got: v_shape.to_vec(),
+        });
+    }
+    let num_heads = q.shape()[0];
+    if num_heads == 0 || num_kv_heads == 0 {
+        return Err(ModelError::ConfigError(
+            "qwen4exp QSA attention needs nonzero head counts".into(),
+        ));
+    }
+    if !num_heads.is_multiple_of(num_kv_heads) {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp QSA has {num_heads} query heads over {num_kv_heads} KV heads"
+        )));
+    }
+    if q.shape()[1] != kl {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "qwen4exp QSA query".into(),
+            expected: vec![num_heads, kl],
+            got: q.shape().to_vec(),
+        });
+    }
+    if position >= cache.n_kv {
+        return Err(ModelError::ContextLengthExceeded {
+            current: position + 1,
+            max: cache.n_kv,
+        });
+    }
+    if cells.is_empty() {
+        return Err(ModelError::ConfigError(
+            "qwen4exp QSA attention needs at least one selected cell".into(),
+        ));
+    }
+    for &cell in cells {
+        if cell as usize >= cache.n_kv {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp QSA cell {cell} is outside the {}-cell cache",
+                cache.n_kv
+            )));
+        }
+    }
+    // At least one selected cell must survive the causal mask, else the
+    // softmax below would be all `-inf` and produce a NaN.
+    if !cells.iter().any(|&c| c as usize <= position) {
+        return Err(ModelError::ConfigError(
+            "qwen4exp QSA attention has no visible cell".into(),
+        ));
+    }
+
+    let group = num_heads / num_kv_heads;
+    let q_data = q.as_f32()?;
+    let k_data = cache.k.as_f32()?;
+    let v_data = cache.v.as_f32()?;
+    let mut out = vec![0.0f32; num_heads * vl];
+    let mut scores = vec![0.0f32; cells.len()];
+
+    for h in 0..num_heads {
+        let kv_head = h / group;
+        let q_row = &q_data[h * kl..(h + 1) * kl];
+        let k_base = kv_head * max_seq_len * kl;
+        let v_base = kv_head * max_seq_len * vl;
+
+        for (i, &cell) in cells.iter().enumerate() {
+            let c = cell as usize;
+            if c > position {
+                scores[i] = f32::NEG_INFINITY;
+                continue;
+            }
+            let k_off = k_base + c * kl;
+            let mut dot = 0.0f32;
+            for d in 0..kl {
+                dot += q_row[d] * k_data[k_off + d];
+            }
+            scores[i] = dot * scale;
+        }
+
+        // Max-subtracted softmax, the same order `Attention` uses. Masked
+        // cells contribute `exp(-inf) == 0`.
+        let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for s in scores.iter_mut() {
+            *s = (*s - max_score).exp();
+            sum += *s;
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp QSA attention has no visible cell".into(),
+            ));
+        }
+        let inv_sum = 1.0 / sum;
+        for s in scores.iter_mut() {
+            *s *= inv_sum;
+        }
+
+        let out_row = &mut out[h * vl..(h + 1) * vl];
+        for (i, &cell) in cells.iter().enumerate() {
+            let w = scores[i];
+            let v_off = v_base + cell as usize * vl;
+            for d in 0..vl {
+                out_row[d] += w * v_data[v_off + d];
+            }
+        }
+    }
+
+    Ok(Tensor::from_f32(&out, vec![num_heads * vl])?)
+}
+
 /// Select the `width` highest-scoring cells by `(score desc, position asc)`,
 /// returned in ascending position order.
 ///
@@ -2569,6 +2725,282 @@ mod tests {
         // [4.0, 0].
         assert_ne!(s_roped, vec![0.0, 0.0]);
         assert_ne!(s_roped, vec![4.0, 0.0]);
+    }
+
+    // ------------------------------------------------------------------
+    // QSA dense attention
+    // ------------------------------------------------------------------
+
+    /// Seed every attention cache cell with deterministic, position-dependent
+    /// values so a wrong head grouping or cell stride cannot pass by luck.
+    fn seed_kv(
+        cache: &mut Qwen4ExpCache,
+        k_fn: impl Fn(usize, usize, usize) -> f32,
+        v_fn: impl Fn(usize, usize, usize) -> f32,
+    ) {
+        let n_kv_heads = cache.k.shape()[0];
+        let max_seq_len = cache.k.shape()[1];
+        let kl = cache.k.shape()[2];
+        let vl = cache.v.shape()[2];
+        {
+            let k = cache.k.as_f32_mut().unwrap();
+            for h in 0..n_kv_heads {
+                for c in 0..max_seq_len {
+                    for d in 0..kl {
+                        k[h * max_seq_len * kl + c * kl + d] = k_fn(h, c, d);
+                    }
+                }
+            }
+        }
+        {
+            let v = cache.v.as_f32_mut().unwrap();
+            for h in 0..n_kv_heads {
+                for c in 0..max_seq_len {
+                    for d in 0..vl {
+                        v[h * max_seq_len * vl + c * vl + d] = v_fn(h, c, d);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A from-scratch dense causal GQA attention over **every** cache cell,
+    /// used as the independent reference for `attend`. It ignores the QSA
+    /// selection entirely: it walks `0..n_kv`, masks `cell > position`,
+    /// max-subtracts, softmaxes and accumulates values with its own loops.
+    /// Sharing no code with `attend` is the whole point of the comparison.
+    fn dense_reference(
+        q: &[f32],
+        cache: &Qwen4ExpCache,
+        num_heads: usize,
+        num_kv_heads: usize,
+        position: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let k = cache.k.as_f32().unwrap();
+        let v = cache.v.as_f32().unwrap();
+        let max_seq_len = cache.k.shape()[1];
+        let kl = cache.k.shape()[2];
+        let vl = cache.v.shape()[2];
+        let n_kv = cache.n_kv;
+        let group = num_heads / num_kv_heads;
+        let mut out = vec![0.0f32; num_heads * vl];
+        let mut scores = vec![0.0f32; n_kv];
+        for h in 0..num_heads {
+            let kv = h / group;
+            let k_base = kv * max_seq_len * kl;
+            let v_base = kv * max_seq_len * vl;
+            for c in 0..n_kv {
+                if c > position {
+                    scores[c] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let mut dot = 0.0f32;
+                for d in 0..kl {
+                    dot += q[h * kl + d] * k[k_base + c * kl + d];
+                }
+                scores[c] = dot * scale;
+            }
+            let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max_score).exp();
+                sum += *s;
+            }
+            let inv_sum = 1.0 / sum;
+            for s in scores.iter_mut() {
+                *s *= inv_sum;
+            }
+            for c in 0..n_kv {
+                let w = scores[c];
+                for d in 0..vl {
+                    out[h * vl + d] += w * v[v_base + c * vl + d];
+                }
+            }
+        }
+        out
+    }
+
+    /// Below the budget QSA is dense by construction, so `select` returns
+    /// every cell and `attend` must reproduce a from-scratch dense GQA
+    /// attention exactly, bit for bit. `unit_indexer(4, 1, 4, 2)` with five
+    /// cached cells takes the dense fast path (`n_kv 5 <= width 5`).
+    #[test]
+    fn qsa_attend_dense_below_budget_is_bit_identical_to_dense() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 1, 4, 2);
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut scratch = QsaScratch::new(1, 4, 0);
+        let rows: Vec<[f32; 4]> = (0..5).map(|c| [1.0, 0.25 * c as f32, 0.5, 0.0]).collect();
+        write_keys(&idx, &mut cache, &mut scratch, &rows);
+        seed_kv(
+            &mut cache,
+            |h, c, d| 1.0 + 0.1 * (h as f32 + 1.0) + 0.07 * c as f32 - 0.03 * d as f32,
+            |h, c, d| 2.0 + 0.2 * (h as f32 + 1.0) - 0.05 * c as f32 + 0.11 * d as f32,
+        );
+
+        let q_data: Vec<f32> = (0..16).map(|i| 0.3 + 0.05 * i as f32).collect();
+        let q = t(&q_data, &[4, 4]);
+
+        let cells = idx
+            .select(
+                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+                4,
+                &cache,
+                &mut scratch,
+                backend.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(
+            cells,
+            vec![0, 1, 2, 3, 4],
+            "dense fast path selects every cell"
+        );
+
+        let got = attend(&q, &cells, 4, &cache, 0.5).unwrap();
+        let want = dense_reference(q.as_f32().unwrap(), &cache, 4, 2, 4, 0.5);
+
+        assert_eq!(got.shape(), &[16]);
+        assert_eq!(
+            got.as_f32().unwrap(),
+            want.as_slice(),
+            "below the budget attend must equal dense attention bit for bit"
+        );
+        // Not a constant that could pass by construction.
+        let g = got.as_f32().unwrap();
+        assert!(
+            g.windows(2).any(|w| w[0] != w[1]),
+            "the output must vary across heads/dims"
+        );
+    }
+
+    /// `select` may return a future cell (`-inf`, not dropped). `attend` must
+    /// re-apply the causal mask: the output is unchanged by that cell even
+    /// though the cell's value is catastrophic if it leaks in.
+    #[test]
+    fn qsa_attend_reapplies_the_causal_mask() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 1, 4, 3);
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut scratch = QsaScratch::new(1, 4, 0);
+        let rows: Vec<[f32; 4]> = (0..8)
+            .map(|cell| {
+                if cell < 4 {
+                    [1.0, 0.0, 0.0, 0.0]
+                } else {
+                    [0.0, 1.0, 0.0, 0.0]
+                }
+            })
+            .collect();
+        write_keys(&idx, &mut cache, &mut scratch, &rows);
+        // Cell 5 is future at position 4; make it dominate if it ever leaks.
+        seed_kv(
+            &mut cache,
+            |_h, c, d| {
+                if c == 5 {
+                    50.0 + d as f32
+                } else {
+                    1.0 - 0.02 * d as f32
+                }
+            },
+            |_h, c, d| {
+                if c == 5 {
+                    1.0e6 + d as f32
+                } else {
+                    0.5 + 0.03 * c as f32
+                }
+            },
+        );
+        let q_data: Vec<f32> = (0..16).map(|i| 0.25 + 0.03 * i as f32).collect();
+        let q = t(&q_data, &[4, 4]);
+
+        let sel = idx
+            .select(
+                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+                4,
+                &cache,
+                &mut scratch,
+                backend.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(sel, vec![0, 1, 2, 3, 4, 5]);
+        assert!(
+            sel.contains(&5),
+            "the fixture must actually return a future cell"
+        );
+
+        let masked = attend(&q, &sel, 4, &cache, 0.5).unwrap();
+        let visible_only = attend(&q, &[0, 1, 2, 3, 4], 4, &cache, 0.5).unwrap();
+        let want = dense_reference(q.as_f32().unwrap(), &cache, 4, 2, 4, 0.5);
+
+        assert_eq!(masked.as_f32().unwrap(), want.as_slice());
+        assert_eq!(masked.as_f32().unwrap(), visible_only.as_f32().unwrap());
+
+        // At position 5 cell 5 is visible and the output does change, so the
+        // equality above holds only because the mask was re-applied here.
+        let leaked = attend(&q, &sel, 5, &cache, 0.5).unwrap();
+        assert_ne!(masked.as_f32().unwrap(), leaked.as_f32().unwrap());
+    }
+
+    /// 24 query heads over 2 KV heads with head dim 256: the twelve-query
+    /// group per KV head is exercised, so a head/kv-head mapping bug cannot
+    /// pass, and the output is still bit-identical to the dense reference.
+    #[test]
+    fn qsa_attend_maps_gqa_heads_across_kv_heads() {
+        let n_head = 24usize;
+        let n_kv_head = 2usize;
+        let dim = 256usize;
+        let mut cache = Qwen4ExpCache::new(n_kv_head, dim, dim, 4, 8).unwrap();
+        cache.n_kv = 3;
+        seed_kv(
+            &mut cache,
+            |h, c, d| 0.5 + 0.01 * (h as f32 + 1.0) + 0.02 * c as f32 - 0.003 * d as f32,
+            |h, c, d| 1.5 - 0.02 * (h as f32 + 1.0) + 0.04 * c as f32 + 0.007 * d as f32,
+        );
+        let q_data: Vec<f32> = (0..n_head * dim)
+            .map(|i| 0.2 + ((i % 7) as f32) * 0.03 - ((i % 5) as f32) * 0.01)
+            .collect();
+        let q = t(&q_data, &[n_head, dim]);
+        let scale = 1.0 / (dim as f32).sqrt();
+
+        let got = attend(&q, &[0, 1, 2], 2, &cache, scale).unwrap();
+        let want = dense_reference(q.as_f32().unwrap(), &cache, n_head, n_kv_head, 2, scale);
+
+        assert_eq!(got.shape(), &[n_head * dim]);
+        assert_eq!(got.as_f32().unwrap(), want.as_slice());
+    }
+
+    /// Malformed inputs must return a `ModelError`, not panic or hand back a
+    /// `NaN` from an all-masked softmax.
+    #[test]
+    fn qsa_attend_rejects_malformed_inputs() {
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        cache.n_kv = 4;
+        seed_kv(
+            &mut cache,
+            |_, c, d| (c + d) as f32 + 1.0,
+            |_, c, d| (c * 2 + d) as f32 + 0.5,
+        );
+        let q = t(&[1.0; 8], &[2, 4]);
+
+        // Every selected cell is future: nothing visible to normalise over.
+        let err = attend(&q, &[2, 3], 1, &cache, 0.5).unwrap_err();
+        assert!(matches!(err, ModelError::ConfigError(_)), "got {err:?}");
+
+        // The query position is past the written cells.
+        let err = attend(&q, &[0, 1], 4, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(err, ModelError::ContextLengthExceeded { .. }),
+            "got {err:?}"
+        );
+
+        // The query head dim disagrees with the key cache.
+        let bad = t(&[1.0; 6], &[2, 3]);
+        let err = attend(&bad, &[0, 1], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(err, ModelError::TensorShapeMismatch { .. }),
+            "got {err:?}"
+        );
     }
 
     #[test]

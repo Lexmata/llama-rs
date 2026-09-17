@@ -101,7 +101,7 @@ pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
 };
 pub use qwen4exp::{
-    HcBlock, PleHashGeometry, PleLayer, PleTable, QsaScratch, Qwen4ExpAttn, Qwen4ExpCache,
+    HcBlock, PleHashGeometry, PleLayer, PleTable, QsaScratch, Qwen4ExpAttn, Qwen4ExpCache, attend,
     hc_combine,
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
