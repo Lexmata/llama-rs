@@ -59,6 +59,7 @@ use crate::backend::Backend;
 use crate::gguf::GgufFile;
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{Linear, RMSNorm};
+use crate::model::rope_yarn::{RopePairing, apply_yarn_rope};
 use crate::tensor::{DType, Tensor};
 use std::sync::Arc;
 
@@ -1031,6 +1032,604 @@ fn grouped_gamma(t: &Tensor, name: &str, eps: f32) -> ModelResult<(RMSNorm, usiz
     ))
 }
 
+// ---------------------------------------------------------------------------
+// QSA (Qwen Sparse Attention) indexer and its per-sequence cache
+// ---------------------------------------------------------------------------
+
+/// The causal tail is always visible: the oracle biases every block at or past
+/// the query's own (incomplete) block — plus the spare block that holds its
+/// unpooled cells — by this finite amount, so the tail outranks any pooled
+/// block score without ever meeting a `-inf`
+/// (`llama-memory-hybrid-idx.cpp:546-566`).
+const QSA_TAIL_BIAS: f32 = 1e9;
+
+/// Reusable per-call scratch for [`Qwen4ExpAttn`]'s indexer, so the hot path
+/// does not heap-allocate its projection outputs and RoPE staging on every
+/// token of every QSA layer.
+#[derive(Debug)]
+pub struct QsaScratch {
+    /// `index_k_proj` output `[index_head_dim]`.
+    k_raw: Tensor,
+    /// `index_q_proj` output `[index_n_heads * index_head_dim]`.
+    q: Tensor,
+    /// One block's mean-pooled key `[index_head_dim]`.
+    pooled: Tensor,
+    /// RoPE staging `[1, 1, index_rope_dims]` (one row at a time).
+    rope: Tensor,
+}
+
+impl QsaScratch {
+    /// Allocate scratch for an indexer with `index_n_heads` heads of
+    /// `index_head_dim` and `rope_dims` rotated dimensions per row.
+    pub fn new(index_n_heads: usize, index_head_dim: usize, rope_dims: usize) -> Self {
+        Self {
+            k_raw: Tensor::zeros(vec![index_head_dim], DType::F32),
+            q: Tensor::zeros(vec![index_n_heads * index_head_dim], DType::F32),
+            pooled: Tensor::zeros(vec![index_head_dim], DType::F32),
+            rope: Tensor::zeros(vec![1, 1, rope_dims.max(1)], DType::F32),
+        }
+    }
+}
+
+/// One sequence's QSA caches: the ordinary attention key/value cache plus the
+/// indexer key cache. They are written at the same cell index and share
+/// [`n_kv`](Self::n_kv), so — as upstream requires — the indexer cache tracks
+/// the attention cache cell for cell (`qwen4exp.cpp:373-376`).
+///
+/// The indexer key is a single shared MQA head: `indexer_k` is
+/// `[max_seq_len, index_head_dim]`, not per-head. It holds the **raw**
+/// `index_k_proj` output; mean-pooling, norm and RoPE happen only when a
+/// block is scored, never on the stored key (`qwen4exp.cpp:598`).
+#[derive(Debug)]
+pub struct Qwen4ExpCache {
+    /// `[num_kv_heads, max_seq_len, key_length]`.
+    pub k: Tensor,
+    /// `[num_kv_heads, max_seq_len, value_length]`.
+    pub v: Tensor,
+    /// `[max_seq_len, index_head_dim]` raw indexer keys, one shared head.
+    pub indexer_k: Tensor,
+    /// Cells written so far (`0..n_kv`). One counter for all three tensors,
+    /// so a key and its indexer key always land in the same cell.
+    pub n_kv: usize,
+}
+
+impl Qwen4ExpCache {
+    /// Allocate caches for one sequence. `max_seq_len` fixes the number of
+    /// cells; `n_kv` starts at zero.
+    pub fn new(
+        num_kv_heads: usize,
+        key_length: usize,
+        value_length: usize,
+        index_head_dim: usize,
+        max_seq_len: usize,
+    ) -> ModelResult<Self> {
+        if num_kv_heads == 0 || key_length == 0 || value_length == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp cache needs nonzero kv heads and key/value sizes".into(),
+            ));
+        }
+        if index_head_dim == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp indexer cache needs a nonzero head dim".into(),
+            ));
+        }
+        if max_seq_len == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp cache needs a nonzero max_seq_len".into(),
+            ));
+        }
+        Ok(Self {
+            k: Tensor::zeros(vec![num_kv_heads, max_seq_len, key_length], DType::F32),
+            v: Tensor::zeros(vec![num_kv_heads, max_seq_len, value_length], DType::F32),
+            indexer_k: Tensor::zeros(vec![max_seq_len, index_head_dim], DType::F32),
+            n_kv: 0,
+        })
+    }
+
+    /// Number of cells the caches can hold.
+    pub fn max_seq_len(&self) -> usize {
+        self.k.shape()[1]
+    }
+}
+
+/// The QSA indexer for one attention layer: the query/key projections and
+/// norms, the block budget and the RoPE geometry used to score pooled blocks.
+///
+/// Transcribed from upstream `llama-model-qwen4exp` `build_qsa_top_k`
+/// (`qwen4exp.cpp:542-690`). The selection is block-granular: one mean-pooled
+/// indexer key scores each full block of `compress_ratio` cached tokens, every
+/// token of a block inherits that score, and the top-k budget cuts on a block
+/// boundary. The selection width is `min(n_kv, index_top_k + compress_ratio -
+/// 1)` — whole blocks plus the incomplete tail.
+///
+/// This type implements the indexer and the selection only. The sparse mask
+/// that consumes the selection, and the dense attention fallback that proves
+/// it is a no-op below the budget, are a later task: below the budget
+/// `n_kv <= index_top_k + compress_ratio - 1`, this returns every cell, which
+/// is why attending densely is bit-identical to sparse attention there.
+#[derive(Debug)]
+pub struct Qwen4ExpAttn {
+    /// `[n_embd, index_n_heads * index_head_dim]`.
+    pub index_q_proj: Linear,
+    /// `[n_embd, index_head_dim]` — one shared MQA key head.
+    pub index_k_proj: Linear,
+    /// RMS norm over `index_head_dim`, applied per query head.
+    pub index_q_norm: RMSNorm,
+    /// RMS norm over `index_head_dim`, applied to a block's pooled key.
+    pub index_k_norm: RMSNorm,
+    /// Indexer query heads (`H_I`).
+    pub index_n_heads: usize,
+    /// Per-head / per-key dimension (`d_I`).
+    pub index_head_dim: usize,
+    /// Block budget (`attention.indexer.top_k`).
+    pub index_top_k: usize,
+    /// Block size in tokens (`attention.compress_ratios[layer]`), `1..=64`.
+    pub compress_ratio: usize,
+    /// Rotated dimensions at the **start** of each `index_head_dim` vector
+    /// (`0` disables indexer RoPE; the oracle rotates `n_rot` leading dims,
+    /// `qwen4exp.cpp:630`).
+    pub index_rope_dims: usize,
+    /// Precomputed inverse frequencies (`index_rope_dims / 2` entries) with
+    /// the layer's `freq_scale` folded in.
+    index_rope_inv_freq: Vec<f32>,
+    /// NeoX half-split pairing when true, interleaved otherwise.
+    index_rope_neox: bool,
+}
+
+impl Qwen4ExpAttn {
+    /// Assemble an indexer from its stored weights and geometry, validating
+    /// every shape so a transposed projection fails at load rather than
+    /// producing a plausible-but-wrong selection.
+    ///
+    /// `index_rope_sections` is the model's `rope.dimension_sections` (four
+    /// entries upstream); it is required only when `index_rope_dims > 0`.
+    // The geometry mirrors upstream's flat `hparams` fields; a config struct
+    // would only move the argument list, not shrink it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        index_q_proj: Linear,
+        index_k_proj: Linear,
+        index_q_norm: RMSNorm,
+        index_k_norm: RMSNorm,
+        index_n_heads: usize,
+        index_head_dim: usize,
+        index_top_k: usize,
+        compress_ratio: usize,
+        index_rope_dims: usize,
+        index_rope_sections: &[usize],
+        index_rope_base: f32,
+        index_rope_freq_scale: f32,
+        index_rope_neox: bool,
+    ) -> ModelResult<Self> {
+        if index_n_heads == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp indexer needs at least one head".into(),
+            ));
+        }
+        if index_head_dim == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp indexer head dim must be nonzero".into(),
+            ));
+        }
+        if index_top_k == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp indexer top_k must be nonzero".into(),
+            ));
+        }
+        if !(1..=64).contains(&compress_ratio) {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp compress_ratio {compress_ratio} outside 1..=64"
+            )));
+        }
+        if index_q_proj.out_features != index_n_heads * index_head_dim {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer.q_proj".into(),
+                expected: vec![index_q_proj.in_features, index_n_heads * index_head_dim],
+                got: index_q_proj.weight.shape().to_vec(),
+            });
+        }
+        if index_k_proj.out_features != index_head_dim {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer.k_proj".into(),
+                expected: vec![index_k_proj.in_features, index_head_dim],
+                got: index_k_proj.weight.shape().to_vec(),
+            });
+        }
+        if index_q_norm.weight.shape() != [index_head_dim] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer.q_norm".into(),
+                expected: vec![index_head_dim],
+                got: index_q_norm.weight.shape().to_vec(),
+            });
+        }
+        if index_k_norm.weight.shape() != [index_head_dim] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer.k_norm".into(),
+                expected: vec![index_head_dim],
+                got: index_k_norm.weight.shape().to_vec(),
+            });
+        }
+        if index_rope_dims > index_head_dim || !index_rope_dims.is_multiple_of(2) {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp indexer rope dims {index_rope_dims} must be even and <= head dim \
+                 {index_head_dim}"
+            )));
+        }
+        let index_rope_inv_freq = if index_rope_dims == 0 {
+            Vec::new()
+        } else {
+            if index_rope_sections.is_empty() {
+                return Err(ModelError::ConfigError(
+                    "qwen4exp indexer RoPE needs non-empty dimension sections".into(),
+                ));
+            }
+            if !index_rope_base.is_finite() || index_rope_base <= 0.0 {
+                return Err(ModelError::ConfigError(format!(
+                    "qwen4exp indexer rope base {index_rope_base} must be finite and > 0"
+                )));
+            }
+            if !index_rope_freq_scale.is_finite() || index_rope_freq_scale <= 0.0 {
+                return Err(ModelError::ConfigError(format!(
+                    "qwen4exp indexer rope freq_scale {index_rope_freq_scale} must be finite and > 0"
+                )));
+            }
+            if index_rope_sections.contains(&0) {
+                return Err(ModelError::ConfigError(
+                    "qwen4exp indexer rope section must be nonzero".into(),
+                ));
+            }
+            build_mrope_inv_freq(
+                index_rope_dims,
+                index_rope_sections,
+                index_rope_base,
+                index_rope_freq_scale,
+            )
+        };
+        Ok(Self {
+            index_q_proj,
+            index_k_proj,
+            index_q_norm,
+            index_k_norm,
+            index_n_heads,
+            index_head_dim,
+            index_top_k,
+            compress_ratio,
+            index_rope_dims,
+            index_rope_inv_freq,
+            index_rope_neox,
+        })
+    }
+
+    /// Project this token's indexer key from `hidden` (`[n_embd]`) and store
+    /// it **raw** at `cell`: no norm, no RoPE. Upstream is explicit that
+    /// pooling precedes norm and rotation, so neither applies to the cache
+    /// (`qwen4exp.cpp:598`).
+    ///
+    /// Advances `cache.n_kv` to `cell + 1`, so callers that write the same
+    /// cell to the attention cache keep the two in lockstep.
+    pub fn write_indexer_key(
+        &self,
+        hidden: &Tensor,
+        cell: usize,
+        cache: &mut Qwen4ExpCache,
+        scratch: &mut QsaScratch,
+        backend: &dyn Backend,
+    ) -> ModelResult<()> {
+        if hidden.ndim() != 1 || hidden.shape()[0] != self.index_k_proj.in_features {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer hidden".into(),
+                expected: vec![self.index_k_proj.in_features],
+                got: hidden.shape().to_vec(),
+            });
+        }
+        let d_i = self.index_head_dim;
+        if cache.indexer_k.shape() != [cache.max_seq_len(), d_i] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer cache".into(),
+                expected: vec![cache.max_seq_len(), d_i],
+                got: cache.indexer_k.shape().to_vec(),
+            });
+        }
+        if cell >= cache.max_seq_len() {
+            return Err(ModelError::ContextLengthExceeded {
+                current: cell + 1,
+                max: cache.max_seq_len(),
+            });
+        }
+
+        self.index_k_proj
+            .forward_no_bias(hidden, &mut scratch.k_raw, backend)?;
+        let raw = scratch.k_raw.as_f32()?;
+        let cache_data = cache.indexer_k.as_f32_mut()?;
+        let off = cell * d_i;
+        cache_data[off..off + d_i].copy_from_slice(&raw[..d_i]);
+        cache.n_kv = cache.n_kv.max(cell + 1);
+        Ok(())
+    }
+
+    /// One indexer score per **full** block of `compress_ratio` cached tokens.
+    ///
+    /// Each block's key is the mean of its members' raw keys, then RMS-normed
+    /// and RoPE-rotated at the block's first position (`pb * ratio`,
+    /// `llama-memory-hybrid-idx.cpp:468`). The query is normed and rotated at
+    /// `position`. The score is the sum over heads of the rectified
+    /// (ReLU'd) dot product, as in the DeepSeek lightning indexer
+    /// (`qwen4exp.cpp:644-660`). The incomplete tail has no full block and is
+    /// scored separately by [`select`](Self::select).
+    pub fn block_scores(
+        &self,
+        query_hidden: &Tensor,
+        position: usize,
+        cache: &Qwen4ExpCache,
+        scratch: &mut QsaScratch,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<f32>> {
+        if query_hidden.ndim() != 1 || query_hidden.shape()[0] != self.index_q_proj.in_features {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer query hidden".into(),
+                expected: vec![self.index_q_proj.in_features],
+                got: query_hidden.shape().to_vec(),
+            });
+        }
+        let d_i = self.index_head_dim;
+        let n_heads = self.index_n_heads;
+        let r = self.compress_ratio;
+        let n_kv = cache.n_kv;
+        let n_full = n_kv / r;
+        if n_full == 0 {
+            return Ok(Vec::new());
+        }
+        if cache.indexer_k.shape() != [cache.max_seq_len(), d_i] {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer cache".into(),
+                expected: vec![cache.max_seq_len(), d_i],
+                got: cache.indexer_k.shape().to_vec(),
+            });
+        }
+
+        // Query: project, per-head RMS norm, then RoPE at the query position.
+        self.index_q_proj
+            .forward_no_bias(query_hidden, &mut scratch.q, backend)?;
+        {
+            let q_norm_weight = self.index_q_norm.weight.as_f32()?;
+            let q_data = scratch.q.as_f32_mut()?;
+            rms_norm_rows(q_data, n_heads, d_i, q_norm_weight, self.index_q_norm.eps)?;
+            self.indexer_rope_rows(q_data, d_i, n_heads, position, &mut scratch.rope)?;
+        }
+
+        let k_weight = self.index_k_norm.weight.as_f32()?;
+        let keys = cache.indexer_k.as_f32()?;
+        let mut scores = Vec::with_capacity(n_full);
+        for b in 0..n_full {
+            // Mean-pool the block's raw members into `pooled`.
+            {
+                let pooled = scratch.pooled.as_f32_mut()?;
+                pooled.fill(0.0);
+                for m in 0..r {
+                    let off = (b * r + m) * d_i;
+                    for (p, &k) in pooled.iter_mut().zip(&keys[off..off + d_i]) {
+                        *p += k;
+                    }
+                }
+                let inv_r = 1.0 / r as f32;
+                for p in pooled.iter_mut() {
+                    *p *= inv_r;
+                }
+            }
+            {
+                let pooled = scratch.pooled.as_f32_mut()?;
+                rms_norm_rows(pooled, 1, d_i, k_weight, self.index_k_norm.eps)?;
+                // The pooled key belongs to the block's first position.
+                self.indexer_rope_rows(pooled, d_i, 1, b * r, &mut scratch.rope)?;
+            }
+
+            // Sum of rectified per-head dot products.
+            let q_data = scratch.q.as_f32()?;
+            let pooled = scratch.pooled.as_f32()?;
+            let mut score = 0.0f32;
+            for h in 0..n_heads {
+                let q_row = &q_data[h * d_i..(h + 1) * d_i];
+                let mut dot = 0.0f32;
+                for d in 0..d_i {
+                    dot += q_row[d] * pooled[d];
+                }
+                score += dot.max(0.0);
+            }
+            scores.push(score);
+        }
+        Ok(scores)
+    }
+
+    /// Select the cached cells the layer may attend to, returned in ascending
+    /// cache order. Below the budget every cell is selected, which is the
+    /// dense-equivalence fast path.
+    ///
+    /// `position` is the query token's position; cells after it are never
+    /// selected. The width is `min(n_kv, index_top_k + compress_ratio - 1)`:
+    /// whole blocks, plus the query's own block and the incomplete tail, both
+    /// always visible (`qwen4exp.cpp:682`,
+    /// `llama-memory-hybrid-idx.cpp:543-566`).
+    pub fn select(
+        &self,
+        query_hidden: &Tensor,
+        position: usize,
+        cache: &Qwen4ExpCache,
+        scratch: &mut QsaScratch,
+        backend: &dyn Backend,
+    ) -> ModelResult<Vec<u32>> {
+        let n_kv = cache.n_kv;
+        if n_kv == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp QSA selection needs at least one cached cell".into(),
+            ));
+        }
+        if position >= n_kv {
+            return Err(ModelError::ContextLengthExceeded {
+                current: position + 1,
+                max: n_kv,
+            });
+        }
+        let r = self.compress_ratio;
+        let width = (self.index_top_k + r - 1).min(n_kv);
+        if n_kv <= width {
+            // Whole budget available: QSA is dense by construction.
+            return Ok((0..n_kv as u32).collect());
+        }
+
+        let scores = self.block_scores(query_hidden, position, cache, scratch, backend)?;
+        let n_full = n_kv / r;
+        if scores.len() != n_full {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp indexer produced {} block scores for {n_full} full blocks",
+                scores.len()
+            )));
+        }
+        // The oracle's per-block bias (`llama-memory-hybrid-idx.cpp:543-566`):
+        // a full block at or past the query's own block start is always
+        // visible (finite `1e9`), while the spare block that holds the
+        // unpooled cells — the incomplete tail — carries the same value. The
+        // causal mask then drops future cells.
+        let tail_start = (position + 1) / r * r;
+        let mut expanded = vec![0.0f32; n_kv];
+        for (cell, slot) in expanded.iter_mut().enumerate().take(n_full * r) {
+            let block_start = (cell / r) * r;
+            *slot = scores[cell / r]
+                + if block_start >= tail_start {
+                    QSA_TAIL_BIAS
+                } else {
+                    0.0
+                };
+        }
+        for slot in expanded.iter_mut().take(n_kv).skip(n_full * r) {
+            *slot = QSA_TAIL_BIAS;
+        }
+        for (cell, slot) in expanded.iter_mut().enumerate() {
+            if cell > position {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        Ok(qsa_select_topk(&expanded, width))
+    }
+}
+
+impl Qwen4ExpAttn {
+    /// Apply the indexer's partial RoPE, in place, to the leading
+    /// `index_rope_dims` of each of `rows` `row_len`-wide rows in `data`.
+    /// `rope` is the `[1, 1, index_rope_dims]` staging tensor. No-op when
+    /// `index_rope_dims == 0`.
+    fn indexer_rope_rows(
+        &self,
+        data: &mut [f32],
+        row_len: usize,
+        rows: usize,
+        position: usize,
+        rope: &mut Tensor,
+    ) -> ModelResult<()> {
+        let rd = self.index_rope_dims;
+        if rd == 0 {
+            return Ok(());
+        }
+        let pairing = if self.index_rope_neox {
+            RopePairing::Neox
+        } else {
+            RopePairing::Interleaved
+        };
+        for row in 0..rows {
+            let off = row * row_len;
+            {
+                let staging = rope.as_f32_mut()?;
+                staging[..rd].copy_from_slice(&data[off..off + rd]);
+            }
+            apply_yarn_rope(rope, position, &self.index_rope_inv_freq, 1.0, pairing)?;
+            {
+                let staging = rope.as_f32()?;
+                data[off..off + rd].copy_from_slice(&staging[..rd]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Select the `width` highest-scoring cells by `(score desc, position asc)`,
+/// returned in ascending position order.
+///
+/// The position tie-break makes the selection deterministic where the oracle's
+/// `ggml_top_k` is not specified: equal-scoring cells at the budget boundary
+/// resolve to the earliest positions, so the block-boundary cut is stable.
+fn qsa_select_topk(expanded: &[f32], width: usize) -> Vec<u32> {
+    let n = expanded.len();
+    if width >= n {
+        return (0..n as u32).collect();
+    }
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (sa, sb) = (expanded[a as usize], expanded[b as usize]);
+        // NaN sorts last; otherwise higher score first, then earlier position.
+        sb.partial_cmp(&sa)
+            .unwrap_or(std::cmp::Ordering::Greater)
+            .then_with(|| a.cmp(&b))
+    });
+    order.truncate(width);
+    order.sort_unstable();
+    order
+}
+
+/// RMS-normalize each of `rows` `dim`-wide rows in place, scaling by `weight`
+/// (the same per-element order as `Attention`'s in-place QK norm).
+fn rms_norm_rows(
+    data: &mut [f32],
+    rows: usize,
+    dim: usize,
+    weight: &[f32],
+    eps: f32,
+) -> ModelResult<()> {
+    if weight.len() != dim {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "rms norm weight".into(),
+            expected: vec![dim],
+            got: vec![weight.len()],
+        });
+    }
+    if data.len() < rows * dim {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "rms norm input".into(),
+            expected: vec![rows * dim],
+            got: vec![data.len()],
+        });
+    }
+    for row in 0..rows {
+        let off = row * dim;
+        let ss: f32 = data[off..off + dim].iter().map(|x| x * x).sum::<f32>() / dim as f32;
+        let rms = (ss + eps).sqrt();
+        for d in 0..dim {
+            data[off + d] = data[off + d] / rms * weight[d];
+        }
+    }
+    Ok(())
+}
+
+/// Build the MRoPE inverse-frequency table the oracle's `ggml_rope_multi`
+/// uses for the indexer (`sections` pairs per axis; the frequency index resets
+/// per section, `qwen4exp.cpp:630`). `freq_scale` is folded into the table so
+/// [`apply_yarn_rope`] can be called with the raw position.
+fn build_mrope_inv_freq(
+    rope_dims: usize,
+    sections: &[usize],
+    base: f32,
+    freq_scale: f32,
+) -> Vec<f32> {
+    let half = rope_dims / 2;
+    let n_axes = sections.len();
+    (0..half)
+        .map(|i| {
+            let axis = i % n_axes;
+            let local_i = i / n_axes;
+            let section_size = sections[axis] * 2;
+            1.0 / base.powf((2 * local_i) as f32 / section_size as f32) / freq_scale
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1517,5 +2116,399 @@ mod tests {
         let taps = [1.0, 1.0, 1.0, 1.0];
         let mut out = [0.0f32; 2];
         assert!(depthwise_conv_dilated(&normalized, &short, 2, 2, 2, &taps, &mut out).is_err());
+    }
+
+    // ------------------------------------------------------------------
+    // QSA indexer and cache
+    // ------------------------------------------------------------------
+
+    fn identity(n: usize) -> Vec<f32> {
+        let mut m = vec![0.0f32; n * n];
+        for i in 0..n {
+            m[i * n + i] = 1.0;
+        }
+        m
+    }
+
+    fn rms(weight: &[f32], eps: f32) -> RMSNorm {
+        RMSNorm::new(t(weight, &[weight.len()]), eps).unwrap()
+    }
+
+    /// An indexer over `d_i`-wide heads with identity projections and unit
+    /// norms — so its raw keys and queries are the inputs verbatim — and no
+    /// RoPE. `r` is the block size, `top_k` the budget.
+    fn unit_indexer(d_i: usize, n_heads: usize, r: usize, top_k: usize) -> Qwen4ExpAttn {
+        Qwen4ExpAttn::new(
+            linear(&identity(n_heads * d_i), n_heads * d_i, n_heads * d_i, None),
+            linear(&identity(d_i), d_i, d_i, None),
+            rms(&vec![1.0; d_i], 0.0),
+            rms(&vec![1.0; d_i], 0.0),
+            n_heads,
+            d_i,
+            top_k,
+            r,
+            0,
+            &[],
+            10_000.0,
+            1.0,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn write_keys(
+        idx: &Qwen4ExpAttn,
+        cache: &mut Qwen4ExpCache,
+        scratch: &mut QsaScratch,
+        rows: &[[f32; 4]],
+    ) {
+        let backend = default_backend();
+        for (cell, row) in rows.iter().enumerate() {
+            let hidden = t(row, &[4]);
+            idx.write_indexer_key(&hidden, cell, cache, scratch, backend.as_ref())
+                .unwrap();
+        }
+    }
+
+    /// The cached indexer key is the raw projection: no norm, no RoPE. The
+    /// norm weight is 10 (not 1) and RoPE is on, so a cache that stored a
+    /// normed or rotated key could not hold the raw `[1, 2, 3, 4]`.
+    #[test]
+    fn qsa_cached_indexer_keys_are_raw() {
+        let backend = default_backend();
+        let idx = Qwen4ExpAttn::new(
+            linear(&identity(4), 4, 4, None),
+            linear(&identity(4), 4, 4, None),
+            rms(&[1.0; 4], 0.0),
+            rms(&[10.0; 4], 0.0),
+            1,
+            4,
+            8,
+            4,
+            4,
+            &[1, 1, 1, 1],
+            10_000.0,
+            1.0,
+            false,
+        )
+        .unwrap();
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut scratch = QsaScratch::new(1, 4, 4);
+        let hidden = t(&[1.0, 2.0, 3.0, 4.0], &[4]);
+
+        idx.write_indexer_key(&hidden, 0, &mut cache, &mut scratch, backend.as_ref())
+            .unwrap();
+
+        let indexer = cache.indexer_k.as_f32().unwrap();
+        assert_eq!(indexer[..4], [1.0f32, 2.0, 3.0, 4.0][..]);
+        assert_eq!(cache.n_kv, 1);
+        // An indexer write must not touch the attention cache.
+        assert!(
+            cache.k.as_f32().unwrap().iter().all(|v| *v == 0.0),
+            "the attention key cache must be untouched"
+        );
+        assert!(
+            cache.v.as_f32().unwrap().iter().all(|v| *v == 0.0),
+            "the attention value cache must be untouched"
+        );
+    }
+
+    /// Hand-computed block selection, so a test that passes for any selection
+    /// (or a token-level top-k) cannot pass.
+    ///
+    /// `r = 4`, `top_k = 2`, `n_kv = 8` gives width
+    /// `min(8, 2 + 4 - 1) = 5`. With unit norms and RoPE off, a block's score
+    /// is `q_norm . pooled_norm`:
+    ///   block 0 (cells 0-3): keys `[1,0,0,0]` -> mean/norm `[2,0,0,0]` -> 4
+    ///   block 1 (cells 4-7): three `[0,1,0,0]` and one `[1,0,0,0]` ->
+    ///       mean `[0.25,0.75,0,0]`, norm `[0.63246,1.89737,0,0]` -> 1.26491
+    /// Query `[1,0,0,0]` -> `q_norm [2,0,0,0]`.
+    /// The 5 cells are block 0's four, plus one of the tied runner-up cells;
+    /// the position tie-break takes cell 4.
+    #[test]
+    fn qsa_block_selection_is_hand_computed() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 1, 4, 2);
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut scratch = QsaScratch::new(1, 4, 0);
+        let rows: Vec<[f32; 4]> = (0..8)
+            .map(|cell| match cell {
+                0..=3 => [1.0, 0.0, 0.0, 0.0],
+                4..=6 => [0.0, 1.0, 0.0, 0.0],
+                _ => [1.0, 0.0, 0.0, 0.0],
+            })
+            .collect();
+        write_keys(&idx, &mut cache, &mut scratch, &rows);
+
+        let scores = idx
+            .block_scores(
+                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+                7,
+                &cache,
+                &mut scratch,
+                backend.as_ref(),
+            )
+            .unwrap();
+        assert!((scores[0] - 4.0).abs() < 1e-5, "block 0 = {}", scores[0]);
+        assert!(
+            (scores[1] - 1.264_911).abs() < 1e-5,
+            "block 1 = {}",
+            scores[1]
+        );
+
+        let sel = idx
+            .select(
+                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+                7,
+                &cache,
+                &mut scratch,
+                backend.as_ref(),
+            )
+            .unwrap();
+
+        assert_eq!(sel, vec![0, 1, 2, 3, 4]);
+        // A token-level top-5 (raw keys, no pooling) would pick cell 7 instead
+        // of cell 4; the block-granular cut is what makes this pass.
+        assert_ne!(sel, vec![0, 1, 2, 3, 7]);
+    }
+
+    /// Two sequences have independent indexer caches: the same cell holds each
+    /// sequence's own key, and writing one never touches the other.
+    #[test]
+    fn qsa_indexer_cache_is_per_sequence() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 1, 4, 2);
+        let mut a = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut b = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut sa = QsaScratch::new(1, 4, 0);
+        let mut sb = QsaScratch::new(1, 4, 0);
+
+        idx.write_indexer_key(
+            &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+            0,
+            &mut a,
+            &mut sa,
+            backend.as_ref(),
+        )
+        .unwrap();
+        idx.write_indexer_key(
+            &t(&[0.0, 1.0, 0.0, 0.0], &[4]),
+            0,
+            &mut b,
+            &mut sb,
+            backend.as_ref(),
+        )
+        .unwrap();
+
+        let row = |c: &Qwen4ExpCache, cell: usize| {
+            c.indexer_k.as_f32().unwrap()[cell * 4..cell * 4 + 4].to_vec()
+        };
+        assert_eq!(row(&a, 0), vec![1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(row(&b, 0), vec![0.0, 1.0, 0.0, 0.0]);
+        assert_ne!(row(&a, 0), row(&b, 0));
+
+        // A later write into `a` neither leaks into `b` nor bumps its count.
+        idx.write_indexer_key(
+            &t(&[0.0, 0.0, 1.0, 0.0], &[4]),
+            3,
+            &mut a,
+            &mut sa,
+            backend.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(a.n_kv, 4);
+        assert_eq!(b.n_kv, 1);
+        assert_eq!(row(&a, 3), vec![0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(row(&b, 3), vec![0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// Below the budget QSA is dense by construction, so the selection covers
+    /// every cell; one cell past it, the width caps the selection.
+    #[test]
+    fn qsa_dense_below_budget_selects_every_cell() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 1, 4, 2);
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut scratch = QsaScratch::new(1, 4, 0);
+        let rows: Vec<[f32; 4]> = (0..6).map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
+        write_keys(&idx, &mut cache, &mut scratch, &rows);
+
+        // n_kv = 5 == width 5: every cell.
+        let sel = idx
+            .select(
+                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+                4,
+                &cache,
+                &mut scratch,
+                backend.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(sel, vec![0, 1, 2, 3, 4]);
+
+        // n_kv = 6 > width 5: the budget caps it at five cells.
+        let sel = idx
+            .select(
+                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+                5,
+                &cache,
+                &mut scratch,
+                backend.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(sel.len(), 5);
+    }
+
+    #[test]
+    fn qsa_write_indexer_key_rejects_out_of_range_cell() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 1, 4, 2);
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 3).unwrap();
+        let mut scratch = QsaScratch::new(1, 4, 0);
+        let hidden = t(&[1.0, 0.0, 0.0, 0.0], &[4]);
+        assert!(matches!(
+            idx.write_indexer_key(&hidden, 3, &mut cache, &mut scratch, backend.as_ref()),
+            Err(ModelError::ContextLengthExceeded { .. })
+        ));
+    }
+
+    /// Chunked prefill: the cache already holds the whole chunk (`n_kv = 8`)
+    /// but the query is at position 4. Its own block (cells 4-7) is a real
+    /// pooled block that scores 0, yet the oracle biases every block at or
+    /// past `tail_start = (pos + 1) / r * r = 4` by `1e9`, so cell 4 is always
+    /// selected; the future cells 5-7 are masked. Width is
+    /// `min(8, top_k 1 + r 4 - 1) = 4`, so the selection is block 0's three
+    /// best cells plus cell 4.
+    #[test]
+    fn qsa_current_block_is_always_visible() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 1, 4, 1);
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let mut scratch = QsaScratch::new(1, 4, 0);
+        let rows: Vec<[f32; 4]> = (0..8)
+            .map(|cell| {
+                if cell < 4 {
+                    [1.0, 0.0, 0.0, 0.0]
+                } else {
+                    [0.0, 1.0, 0.0, 0.0]
+                }
+            })
+            .collect();
+        write_keys(&idx, &mut cache, &mut scratch, &rows);
+
+        let sel = idx
+            .select(
+                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
+                4,
+                &cache,
+                &mut scratch,
+                backend.as_ref(),
+            )
+            .unwrap();
+
+        assert_eq!(sel, vec![0, 1, 2, 4]);
+        assert!(
+            !sel.contains(&5),
+            "cells after the query position must never be selected"
+        );
+    }
+
+    /// The indexer's MRoPE table resets the frequency index per axis
+    /// (`ggml_rope_multi`): with sections `[1, 3]` the first two pairs use
+    /// local index 0 (frequency 1), the next pair uses axis 0 / local 1
+    /// (`1/base`), and the one after uses axis 1 / local 1 (`1/base^(1/3)`).
+    /// `freq_scale` folds in as a division.
+    #[test]
+    fn qsa_mrope_inv_freq_resets_per_section() {
+        let inv = build_mrope_inv_freq(8, &[1, 3], 10_000.0, 1.0);
+        assert_eq!(inv.len(), 4);
+        assert!((inv[0] - 1.0).abs() < 1e-6, "inv[0] = {}", inv[0]);
+        assert!((inv[1] - 1.0).abs() < 1e-6, "inv[1] = {}", inv[1]);
+        assert!(
+            (inv[2] - 1.0 / 10_000.0f32.powf(1.0)).abs() < 1e-9,
+            "inv[2] = {}",
+            inv[2]
+        );
+        assert!(
+            (inv[3] - 1.0 / 10_000.0f32.powf(1.0 / 3.0)).abs() < 1e-7,
+            "inv[3] = {}",
+            inv[3]
+        );
+
+        let scaled = build_mrope_inv_freq(8, &[1, 3], 10_000.0, 2.0);
+        assert!((scaled[2] - inv[2] / 2.0).abs() < 1e-12);
+    }
+
+    /// The pooled block key and the query are both RoPE-rotated (the cache is
+    /// not). With a single block at position 0 and the query at position 1,
+    /// only the query rotates: the score must move off the un-roped 2.0.
+    #[test]
+    fn qsa_pooled_and_query_keys_are_roped() {
+        let backend = default_backend();
+        let rows: Vec<[f32; 4]> = (0..4).map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
+        let query = t(&[1.0, 0.0, 0.0, 0.0], &[4]);
+
+        let plain = unit_indexer(4, 1, 4, 2);
+        let mut cp = Qwen4ExpCache::new(2, 4, 4, 4, 4).unwrap();
+        let mut sp = QsaScratch::new(1, 4, 0);
+        write_keys(&plain, &mut cp, &mut sp, &rows);
+        let s_plain = plain
+            .block_scores(&query, 1, &cp, &mut sp, backend.as_ref())
+            .unwrap();
+
+        let roped = Qwen4ExpAttn::new(
+            linear(&identity(4), 4, 4, None),
+            linear(&identity(4), 4, 4, None),
+            rms(&[1.0; 4], 0.0),
+            rms(&[1.0; 4], 0.0),
+            1,
+            4,
+            8,
+            4,
+            2,
+            &[1, 1, 1, 1],
+            10_000.0,
+            1.0,
+            false,
+        )
+        .unwrap();
+        let mut cr = Qwen4ExpCache::new(2, 4, 4, 4, 4).unwrap();
+        let mut sr = QsaScratch::new(1, 4, 2);
+        write_keys(&roped, &mut cr, &mut sr, &rows);
+        let s_roped = roped
+            .block_scores(&query, 1, &cr, &mut sr, backend.as_ref())
+            .unwrap();
+
+        assert!((s_plain[0] - 4.0).abs() < 1e-5, "un-roped = {}", s_plain[0]);
+        assert!(
+            (s_roped[0] - s_plain[0]).abs() > 1e-3,
+            "rope must change the score: {} vs {}",
+            s_roped[0],
+            s_plain[0]
+        );
+    }
+
+    #[test]
+    fn qsa_construct_rejects_transposed_projection() {
+        // n_heads = 2, d_i = 4 -> q_proj must be out 8; give it 4.
+        let err = Qwen4ExpAttn::new(
+            linear(&identity(4), 4, 4, None),
+            linear(&identity(4), 4, 4, None),
+            rms(&[1.0; 4], 0.0),
+            rms(&[1.0; 4], 0.0),
+            2,
+            4,
+            8,
+            4,
+            0,
+            &[],
+            10_000.0,
+            1.0,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ModelError::TensorShapeMismatch { .. }),
+            "got {err:?}"
+        );
     }
 }
