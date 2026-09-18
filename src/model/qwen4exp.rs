@@ -1627,7 +1627,25 @@ impl Qwen4ExpAttn {
                 *slot = f32::NEG_INFINITY;
             }
         }
-        Ok(qsa_select_topk(&expanded, width))
+        let cells = qsa_select_topk(&expanded, width);
+        #[cfg(test)]
+        let cells = QSA_CELL_OVERRIDE
+            .with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|map| map.get(&position).cloned())
+            })
+            .unwrap_or(cells);
+        #[cfg(test)]
+        qsa_selection_capture(QsaSelectionRecord {
+            position,
+            n_kv,
+            width,
+            block_scores: scores,
+            expanded,
+            cells: cells.clone(),
+        });
+        Ok(cells)
     }
 }
 
@@ -1858,6 +1876,110 @@ fn qsa_select_topk(expanded: &[f32], width: usize) -> Vec<u32> {
     order.truncate(width);
     order.sort_unstable();
     order
+}
+
+/// One `Qwen4ExpAttn::select` call, captured for the oracle selection
+/// bisection (test-only). `block_scores` is the pre-bias per-block indexer
+/// score, `expanded` the per-cell score after the tail bias and causal mask,
+/// and `cells` the selection [`qsa_select_topk`] returned.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct QsaSelectionRecord {
+    pub position: usize,
+    pub n_kv: usize,
+    pub width: usize,
+    pub block_scores: Vec<f32>,
+    pub expanded: Vec<f32>,
+    pub cells: Vec<u32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static QSA_SELECTION_TRACE: std::cell::RefCell<Option<Vec<QsaSelectionRecord>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn qsa_selection_capture(record: QsaSelectionRecord) {
+    QSA_SELECTION_TRACE.with(|cell| {
+        if let Some(out) = cell.borrow_mut().as_mut() {
+            out.push(record);
+        }
+    });
+}
+
+/// Arm the QSA selection capture for the duration of `f` and hand back the
+/// records it produced. Test-only; a normal build does not compile this, the
+/// thread-local, or the capture call in [`Qwen4ExpAttn::select`].
+#[cfg(test)]
+pub(crate) fn with_qsa_selection_trace<R>(f: impl FnOnce() -> R) -> (R, Vec<QsaSelectionRecord>) {
+    QSA_SELECTION_TRACE.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+    let result = f();
+    let records = QSA_SELECTION_TRACE
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    (result, records)
+}
+
+// Test-only override of the QSA selection, keyed by position: when armed,
+// `Qwen4ExpAttn::select` returns `map[position]` instead of its own top-k.
+// Used to prove a selection difference is the whole cause of a divergence.
+#[cfg(test)]
+thread_local! {
+    static QSA_CELL_OVERRIDE: std::cell::RefCell<Option<std::collections::HashMap<usize, Vec<u32>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_qsa_cell_override<R>(
+    cells_by_position: std::collections::HashMap<usize, Vec<u32>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    QSA_CELL_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(cells_by_position));
+    let result = f();
+    QSA_CELL_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    result
+}
+
+/// One layer-3 attention intermediate, captured in [`Qwen4ExpAttention::forward`]
+/// for the oracle bisection (test-only). `data` is in the order the Rust
+/// forward computes it; the oracle's ggml order is recovered by the caller.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct QsaAttnRecord {
+    pub position: usize,
+    pub name: &'static str,
+    pub data: Vec<f32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static QSA_ATTN_TRACE: std::cell::RefCell<Option<Vec<QsaAttnRecord>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn qsa_attn_capture(position: usize, name: &'static str, data: Vec<f32>) {
+    QSA_ATTN_TRACE.with(|cell| {
+        if let Some(out) = cell.borrow_mut().as_mut() {
+            out.push(QsaAttnRecord {
+                position,
+                name,
+                data,
+            });
+        }
+    });
+}
+
+/// Arm the layer-3 attention-intermediate capture for the duration of `f`.
+#[cfg(test)]
+pub(crate) fn with_qsa_attn_trace<R>(f: impl FnOnce() -> R) -> (R, Vec<QsaAttnRecord>) {
+    QSA_ATTN_TRACE.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+    let result = f();
+    let records = QSA_ATTN_TRACE
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    (result, records)
 }
 
 /// RMS-normalize each of `rows` `dim`-wide rows in place, scaling by `weight`
@@ -2129,17 +2251,31 @@ impl Qwen4ExpAttention {
         let q_w = self.q_norm.weight.as_f32()?;
         rms_norm_rows(&mut q, nh, hd, q_w, self.q_norm.eps)?;
         rope_leading_neox(&mut q, nh, hd, self.rope_dims, position, inv_freq)?;
+        #[cfg(test)]
+        {
+            qsa_attn_capture(position, "Qcur", q.clone());
+            qsa_attn_capture(position, "gate", gate.clone());
+        }
 
         let mut k = Tensor::zeros(vec![nkv * hd], DType::F32);
         self.wk.forward_no_bias(hidden, &mut k, backend)?;
         let mut kd = k.as_f32()?.to_vec();
+        #[cfg(test)]
+        qsa_attn_capture(position, "Kcur_raw", kd.clone());
         let k_w = self.k_norm.weight.as_f32()?;
         rms_norm_rows(&mut kd, nkv, hd, k_w, self.k_norm.eps)?;
         rope_leading_neox(&mut kd, nkv, hd, self.rope_dims, position, inv_freq)?;
+        #[cfg(test)]
+        qsa_attn_capture(position, "Kcur", kd.clone());
 
         let mut v = Tensor::zeros(vec![nkv * hd], DType::F32);
         self.wv.forward_no_bias(hidden, &mut v, backend)?;
         let vd = v.as_f32()?.to_vec();
+        #[cfg(test)]
+        {
+            qsa_attn_capture(position, "Vcur_raw", vd.clone());
+            qsa_attn_capture(position, "Vcur", vd.clone());
+        }
         write_cache_kv(cache, position, &kd, &vd, nkv, hd, hd)?;
 
         let cells = match &self.indexer {
@@ -2157,13 +2293,19 @@ impl Qwen4ExpAttention {
         let q_t = Tensor::from_f32(&q, vec![nh, hd])?;
         let attended = attend(&q_t, &cells, position, cache, scale)?;
         let mut out = attended.as_f32()?.to_vec();
+        #[cfg(test)]
+        qsa_attn_capture(position, "attn_pregate", out.clone());
         for (o, &g) in out.iter_mut().zip(gate.iter()) {
             *o /= 1.0 + (-g).exp();
         }
+        #[cfg(test)]
+        qsa_attn_capture(position, "attn_gated", out.clone());
 
         let out_t = Tensor::from_f32(&out, vec![nh * hd])?;
         let mut res = Tensor::zeros(vec![n_embd], DType::F32);
         self.wo.forward_no_bias(&out_t, &mut res, backend)?;
+        #[cfg(test)]
+        qsa_attn_capture(position, "attn_output", res.as_f32()?.to_vec());
         Ok(res)
     }
 }
@@ -5405,6 +5547,169 @@ pub(crate) mod tests {
             std::fs::write(&name, body).expect("write the probe trace");
             eprintln!("wrote {name}");
         }
+    }
+
+    /// QSA selection oracle capture (not an assertion): dumps the layer-3
+    /// indexer block scores, the per-cell expanded scores, and the selected
+    /// cells for the `[0..11]` probe, so they can be diffed against the
+    /// llama.cpp `indexer_score` / `indexer_score_tokens` / `indexer_top_k`
+    /// tensors. Writes to `$QWEN4EXP_QSA_OUT` (default
+    /// `/tmp/opencode/qsa-diag/rust`).
+    #[test]
+    fn dump_qwen4exp_qsa_selection_for_oracle() {
+        use std::fmt::Write as _;
+        let out_dir = std::env::var("QWEN4EXP_QSA_OUT")
+            .unwrap_or_else(|_| "/tmp/opencode/qsa-diag/rust".to_string());
+        std::fs::create_dir_all(&out_dir).expect("create the qsa output dir");
+
+        let prompt: Vec<u32> = (0..12).collect();
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let (_hidden, mut records) =
+            with_qsa_selection_trace(|| model.run(&prompt, &mut ctx).expect("forward"));
+        records.sort_by_key(|r| r.position);
+        // Positions whose cache is at or below the budget take the dense
+        // fast path and are not captured; the rest do a real selection.
+        assert!(!records.is_empty(), "the QSA selection must be captured");
+        assert!(
+            records.windows(2).all(|w| w[0].position < w[1].position),
+            "one selection per position, in order"
+        );
+
+        let mut body = String::from("position,n_kv,width,kind,index,value\n");
+        for r in &records {
+            for (b, v) in r.block_scores.iter().enumerate() {
+                writeln!(
+                    body,
+                    "{},{},{},block,{},{}",
+                    r.position,
+                    r.n_kv,
+                    r.width,
+                    b,
+                    fmt_g9(*v)
+                )
+                .expect("write to a String");
+            }
+            for (i, v) in r.expanded.iter().enumerate() {
+                writeln!(
+                    body,
+                    "{},{},{},expanded,{},{}",
+                    r.position,
+                    r.n_kv,
+                    r.width,
+                    i,
+                    fmt_g9(*v)
+                )
+                .expect("write to a String");
+            }
+            for (i, c) in r.cells.iter().enumerate() {
+                writeln!(
+                    body,
+                    "{},{},{},cell,{},{}",
+                    r.position, r.n_kv, r.width, i, c
+                )
+                .expect("write to a String");
+            }
+        }
+        let name = format!("{out_dir}/qsa_selection.csv");
+        std::fs::write(&name, body).expect("write the qsa selection trace");
+        eprintln!("wrote {name}");
+    }
+
+    /// Runs the `[0..11]` probe with the **oracle's** layer-3 QSA selection
+    /// forced in (`ggml_top_k`'s tie-break on the tied boundary block) and
+    /// dumps the full trace in the oracle CSV shape. If the layer-3 divergence
+    /// collapses to f32 noise, the selection tie is the entire cause. Writes
+    /// to `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
+    #[test]
+    fn dump_qwen4exp_trace_with_oracle_qsa_selection() {
+        use std::collections::HashMap;
+        use std::fmt::Write as _;
+        let out_dir = std::env::var("QWEN4EXP_QSA_OUT")
+            .unwrap_or_else(|_| "/tmp/opencode/qsa-diag/rust".to_string());
+        std::fs::create_dir_all(&out_dir).expect("create the qsa output dir");
+
+        // The oracle's `indexer_top_k` rows from
+        // `tests/fixtures/qwen4exp/trace/probe_0_1_2_..._11.trace.csv`, sorted
+        // ascending. Positions <= the budget take the dense path, so only
+        // these need an override.
+        let oracle_cells: [(usize, &[u32]); 7] = [
+            (5, &[0, 1, 3, 4, 5]),
+            (6, &[0, 1, 4, 5, 6]),
+            (7, &[0, 1, 3, 6, 7]),
+            (8, &[0, 1, 2, 3, 8]),
+            (9, &[2, 3, 5, 8, 9]),
+            (10, &[2, 3, 4, 5, 10]),
+            (11, &[4, 5, 7, 10, 11]),
+        ];
+        let by_pos: HashMap<usize, Vec<u32>> =
+            oracle_cells.iter().map(|(p, c)| (*p, c.to_vec())).collect();
+
+        let prompt: Vec<u32> = (0..12).collect();
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let (_hidden, trace) = with_qsa_cell_override(by_pos, || {
+            model
+                .run_with_trace(&prompt, &mut ctx)
+                .expect("trace forward must run")
+        });
+
+        let mut seq = 0usize;
+        let mut body = String::from("name,layer,index,value,phase,seq\n");
+        for entry in &trace {
+            for (i, v) in entry.data.iter().enumerate() {
+                writeln!(
+                    body,
+                    "{},{},{},{},{},{}",
+                    entry.name,
+                    entry.layer,
+                    i,
+                    fmt_g9(*v),
+                    entry.phase,
+                    seq
+                )
+                .expect("write to a String");
+                seq += 1;
+            }
+        }
+        let name = format!("{out_dir}/probe_0_11_oracle_cells.csv");
+        std::fs::write(&name, body).expect("write the override trace");
+        eprintln!("wrote {name}");
+    }
+
+    /// Layer-3 attention-intermediate oracle capture (not an assertion):
+    /// dumps the `[0..11]` probe's per-token `Qcur`/`Kcur`/`Vcur`/`gate` and
+    /// the pre-gate / gated / projected attention output in the order the
+    /// Rust forward computes them, for diffing against the llama.cpp
+    /// `Qcur`/`Kcur`/`Vcur`/`attn_pregate`/`attn_gated`/`attn_output`. Writes
+    /// to `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
+    #[test]
+    fn dump_qwen4exp_attn_intermediates_for_oracle() {
+        use std::fmt::Write as _;
+        let out_dir = std::env::var("QWEN4EXP_QSA_OUT")
+            .unwrap_or_else(|_| "/tmp/opencode/qsa-diag/rust".to_string());
+        std::fs::create_dir_all(&out_dir).expect("create the qsa output dir");
+
+        let prompt: Vec<u32> = (0..12).collect();
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let (_hidden, records) =
+            with_qsa_attn_trace(|| model.run(&prompt, &mut ctx).expect("forward"));
+        assert!(
+            !records.is_empty(),
+            "attention intermediates must be captured"
+        );
+
+        let mut body = String::from("position,name,index,value\n");
+        for r in &records {
+            for (i, v) in r.data.iter().enumerate() {
+                writeln!(body, "{},{},{},{}", r.position, r.name, i, fmt_g9(*v))
+                    .expect("write to a String");
+            }
+        }
+        let name = format!("{out_dir}/attn_intermediates.csv");
+        std::fs::write(&name, body).expect("write the attention intermediates");
+        eprintln!("wrote {name}");
     }
 
     /// The capture path must not perturb the production forward: a traced run
