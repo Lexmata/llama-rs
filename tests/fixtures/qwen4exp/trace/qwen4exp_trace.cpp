@@ -13,7 +13,9 @@
 // Usage:
 //   qwen4exp_trace <model.gguf> <prompt "1,2,3"> <trace.csv> [logits.out]
 //
-// The F32 KV cache is pinned to match the Rust port (llama.cpp defaults to F16).
+// The F32 KV cache is pinned to match the Rust port (llama.cpp defaults to F16),
+// and flash attention is disabled: `ggml_flash_attn_ext` would cast the pinned
+// F32 K/V to F16 (llama-graph.cpp:2661-2667). See ../ref_probe.c.
 //
 // CSV columns:
 //   name,layer,phase,occ,ne0,ne1,ne2,ne3,index,value
@@ -196,6 +198,8 @@ int main(int argc, char ** argv) {
     cparams.n_batch = 512;
     cparams.type_k = GGML_TYPE_F32;
     cparams.type_v = GGML_TYPE_F32;
+    // F32 K/V require flash off (it casts to F16; llama-graph.cpp:2661-2667).
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.cb_eval = dump_cb;
     cparams.cb_eval_user_data = nullptr;
     struct llama_context * ctx = llama_init_from_model(model, cparams);

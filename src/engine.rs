@@ -4559,10 +4559,14 @@ mod tests {
     /// The reference files in `tests/fixtures/qwen4exp/` were produced by the
     /// pinned llama.cpp build `972d2313bc0bf0a45f634f77d95c9fb03aeab12c`
     /// (whose `src/models/qwen4exp.cpp` is byte-identical to the porting
-    /// oracle) with a **F32 KV cache** (`ref_probe.c`/`ref_oracle.c` pin
-    /// `type_k = type_v = GGML_TYPE_F32` to match this crate's cache; llama.cpp
-    /// defaults to F16). Pinning F32 gave byte-identical reference logits, so
-    /// the KV dtype is *not* a source of the residual below.
+    /// oracle) with a **F32 KV cache** and **flash attention disabled**
+    /// (`ref_probe.c`/`ref_oracle.c` pin `type_k = type_v = GGML_TYPE_F32` and
+    /// set `flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED`; llama.cpp
+    /// defaults to F16 and flash `AUTO`). Flash must be off: `ggml_flash_attn_ext`
+    /// casts the F32 K/V to F16 (`llama-graph.cpp:2661-2667`), which made an
+    /// earlier default-params oracle *less* precise than this crate's F32
+    /// softmax and produced a spurious ~3.3e-4 layer-3 QSA residual. Do not
+    /// regenerate the reference with flash on.
     ///
     /// **This is greedy parity, not bit-exact parity.** With the token
     /// embedding gathered by token id (the bug fixed by
@@ -4571,21 +4575,24 @@ mod tests {
     /// byte-identical; the raw logits agree to f32 accumulation noise. Measured
     /// on the committed fixture (the test prints every probe's `max_abs`/`rel`):
     ///
-    /// - per probe `max_abs` 2.4e-6 .. 3.8e-6, `rel` up to 6.9e-7.
+    /// - per probe `max_abs` 4.8e-7 .. 1.4e-6, `rel` up to 2.6e-7.
     /// - **differencing** (see below): worst `|(ours_p-ours_q)-(ref_p-ref_q)|`
-    ///   = 5.7e-6 absolute / 1.0e-6 relative. That is ~400x smaller than the
+    ///   = 1.9e-6 absolute / 3.5e-7 relative. That is ~1200x smaller than the
     ///   reference probes' own input dependence (2.4e-3), so the residual is a
     ///   (near-)constant offset, not a context-dependent path difference; the
     ///   context-dependent path is sound.
     ///
-    /// The per-probe relative ceiling is a **regression gate** held ~14x above
+    /// The per-probe relative ceiling is a **regression gate** held ~38x above
     /// the measured residual, not evidence of bit-exactness.
     ///
-    /// One internal divergence survives and is *not* covered by this gate: on
-    /// the `[0..11]` probe (where position == token id, so the embedding bug
-    /// never applied) the layer-3 QSA mixer output carries ~3.3e-4 relative
-    /// error, attenuating to ~6e-7 in the final logits. Locating it needs a
-    /// selected-cell/indexer trace; it is a separate, unlocated divergence.
+    /// The only remaining internal difference is the QSA selection tie-break:
+    /// on the `[0..11]` probe the layer-3 `attn_output` differs by 8.2e-6
+    /// relative (3.6e-4 absolute) where the budget cuts an exactly tied block —
+    /// `qsa_select_topk` keeps the earlier cell, `ggml_top_k`'s non-stable
+    /// `partial_sort` keeps the later. It is implementation-defined and
+    /// attenuates to ~2e-7 in the final logits (forcing the oracle's cells
+    /// leaves the logits unchanged to that precision), so it is documented and
+    /// deliberately not "fixed"; see `qsa_select_topk`.
     ///
     /// Multiple prompt lengths and token ids exercise different PLE history and
     /// cache positions, so a wrong gate/norm/PLE composition shows up as an
@@ -4667,8 +4674,8 @@ mod tests {
                 "greedy (argmax) token must match llama.cpp for prompt {prompt:?}"
             );
             // Regression ceiling, not a bit-exactness proof: the measured
-            // residual is <= 6.9e-7 relative (see the doc comment). 1e-5 is
-            // ~14x the measured value and 100x tighter than the old 1e-3 gate,
+            // residual is <= 2.6e-7 relative (see the doc comment). 1e-5 is
+            // ~38x the measured value and 100x tighter than the old 1e-3 gate,
             // so it still catches any materially larger error.
             assert!(
                 rel < 1e-5,
@@ -4728,10 +4735,10 @@ mod tests {
             "reference probes must differ by more than f32 noise; got {ref_dependence}"
         );
         // Measured on the committed fixture the differencing residual is
-        // 5.7e-6 absolute / 1.0e-6 relative — ~400x below the reference input
+        // 1.9e-6 absolute / 3.5e-7 relative — ~1200x below the reference input
         // dependence (2.4e-3), so the residual is a (near-)constant offset and
         // the context-dependent path is sound. This ceiling is a regression
-        // gate ~10x above that measured value, not a proof of correctness.
+        // gate ~29x above that measured value, not a proof of correctness.
         assert!(
             diff_rel < 1e-5,
             "context-dependent deltas must stay within the measured bound; got \

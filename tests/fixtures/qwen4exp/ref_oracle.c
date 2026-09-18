@@ -35,6 +35,9 @@ int main(int argc, char **argv) {
     cparams.n_batch = 256;
     cparams.type_k = GGML_TYPE_F32;
     cparams.type_v = GGML_TYPE_F32;
+    // Flash attention casts the pinned F32 K/V to F16 (llama-graph.cpp:2661-2667);
+    // it must be off for the logits to match the Rust F32 softmax. See ref_probe.c.
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     struct llama_context *ctx = llama_init_from_model(model, cparams);
     if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
 

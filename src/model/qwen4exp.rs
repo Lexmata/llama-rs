@@ -1860,6 +1860,16 @@ pub fn attend(
 /// The position tie-break makes the selection deterministic where the oracle's
 /// `ggml_top_k` is not specified: equal-scoring cells at the budget boundary
 /// resolve to the earliest positions, so the block-boundary cut is stable.
+///
+/// This deliberately does **not** reproduce `ggml_top_k`. When the budget cuts a
+/// block whose cells tie exactly (every cell of a block inherits the same
+/// pooled score), `ggml_top_k`'s non-stable `partial_sort` keeps the *later*
+/// cell while this keeps the earlier. That is implementation-defined upstream.
+/// On the committed fixture it fires at positions 5/7/9/11 of the `[0..11]`
+/// probe; forcing the oracle's cells lowers the layer-3 `attn_output` residual
+/// from 8.2e-6 to 2.6e-7 relative and leaves the final logits at ~2e-7 either
+/// way. The difference is known and bounded — do not reorder the selection to
+/// chase an unspecified oracle tie-break.
 fn qsa_select_topk(expanded: &[f32], width: usize) -> Vec<u32> {
     let n = expanded.len();
     if width >= n {
@@ -2757,7 +2767,18 @@ impl Qwen4ExpModel {
         let mut gathered = Vec::with_capacity(tokens.len() * n_embd);
         for &t in tokens {
             let start = t as usize * n_embd;
-            gathered.extend_from_slice(&table[start..start + n_embd]);
+            let end = start + n_embd;
+            if end > table.len() {
+                return Err(ModelError::InvalidMetadata {
+                    key: "embedding".into(),
+                    message: format!(
+                        "Embedding index out of bounds: token_idx={t}, end={end}, \
+                         embedding_len={}",
+                        table.len()
+                    ),
+                });
+            }
+            gathered.extend_from_slice(&table[start..end]);
         }
         Ok(gathered)
     }
@@ -5156,6 +5177,30 @@ pub(crate) mod tests {
             &gathered[..n_embd],
             &table[..n_embd],
             "token 5's embedding must not be table row 0"
+        );
+    }
+
+    /// `config.vocab_size` comes from `qwen4exp.vocab_size` /
+    /// `tokenizer.ggml.vocab_size` / the tokenizer-array length
+    /// (`loader.rs`) and is never cross-checked against the `token_embd.weight`
+    /// row count. A file whose metadata overstates the vocab therefore has
+    /// tokens that pass the id check but index past the table; the gather must
+    /// return an error, not panic on an out-of-bounds slice (matching
+    /// `LlamaModel::embed_tokens`).
+    #[test]
+    fn embed_tokens_rejects_tokens_past_embedding_rows() {
+        let (_dir, mut model) = load_qwen4exp_model(8, 1, 2);
+        let backend = CpuBackend::new();
+        // Inflate the metadata vocab past the table's `QE_VOCAB` rows without
+        // growing the tensor, so token `QE_VOCAB` passes the id check while its
+        // row starts exactly one row past the end.
+        model.config.vocab_size = QE_VOCAB * 2;
+        let err = model
+            .embed_tokens(&[QE_VOCAB as u32], &backend)
+            .expect_err("a token whose row is past the table must be an error, not a panic");
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "expected InvalidMetadata for an out-of-range embedding row, got {err:?}"
         );
     }
 

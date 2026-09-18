@@ -21,6 +21,16 @@ bisection; the Rust side's `Qwen4ExpModel::run_with_trace` emits the matching
 
   The patch touches only `src/llama-graph.cpp`, so an incremental rebuild is
   enough after applying it.
+- **Attention numerics:** the KV cache is **F32** and flash attention is
+  **disabled** (`cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED`, in
+  `qwen4exp_trace.cpp` and `../ref_probe.c` / `../ref_oracle.c`). This matters:
+  `llama_context_default_params()` defaults to `flash_attn_type = AUTO`, under
+  which the layer-3 QSA path runs `ggml_flash_attn_ext`, which **casts the
+  pinned F32 K/V to F16** (`src/llama-graph.cpp:2661-2667`). The earlier oracle
+  was built with the default and was therefore *less* precise than the Rust F32
+  softmax, producing a spurious ~3.3e-4 relative layer-3 `attn_output` residual.
+  With flash off, Rust and the oracle agree to ~2e-7 relative at `result_norm`.
+  Do not re-enable flash and re-litigate this.
 - **Fixture:** `/tmp/opencode/qwen4exp-fixture.gguf`,
   sha256 `eb8f84da8b0b35d4d56b178ede5c50cdd9bb88efa60643d73bed651b22e9d3fe`
   (68320 bytes). Regenerate with the `#[ignore]`d
@@ -68,7 +78,8 @@ clang++ -O2 -std=c++17 \
 
 The `n_ctx` / `n_batch` are 512 and the KV cache is pinned to **F32**
 (`type_k = type_v = GGML_TYPE_F32`) to match `ref_probe.c` and the Rust
-`Qwen4ExpCache`. Values in the traces are `float` printed with `%.9g`.
+`Qwen4ExpCache`; flash attention is disabled (see Provenance). Values in the
+traces are `float` printed with `%.9g`.
 
 ## Dump format
 
@@ -123,3 +134,12 @@ attention on recurrent layers; the Rust mixer for those layers is
   appears only as `result_norm`.
 - `result_output` for the last token equals the harness's logits exactly; it is
   a useful self-consistency check.
+- **QSA selection tie-break (known, bounded, intentional).** `qsa_select_topk`
+  keeps the *earlier* position on an exact score tie; `ggml_top_k`'s non-stable
+  `partial_sort` keeps the later. On the `[0..11]` probe this fires at
+  positions 5/7/9/11, where the budget cuts a block whose cells all share the
+  pooled block score. It moves the layer-3 `attn_output` by 8.2e-6 relative
+  (3.6e-4 absolute); forcing the oracle's cells drops that to 2.6e-7 and leaves
+  the final logits at ~2e-7 either way. The tie-break is unspecified upstream
+  and the difference is negligible in the logits, so Rust's order is kept on
+  purpose — do not change it to match the oracle.

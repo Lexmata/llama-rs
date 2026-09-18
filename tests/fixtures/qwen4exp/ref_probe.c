@@ -9,6 +9,14 @@
 // default is F16. Pinning it produced byte-identical logits, so the KV dtype is
 // not a source of the residual documented on the parity test in `engine.rs`.
 //
+// Flash attention is explicitly DISABLED. `llama_context_default_params()` uses
+// `flash_attn_type = AUTO`, under which the layer-3 QSA path runs
+// `ggml_flash_attn_ext`, which casts the pinned F32 K/V to F16
+// (`src/llama-graph.cpp:2661-2667`). That made the committed oracle less
+// precise than this crate's F32 softmax and produced the spurious ~3.3e-4
+// layer-3 `attn_output` residual; without flash the two agree to f32 noise.
+// Do not re-enable it and re-litigate this.
+//
 // Build (adjust paths):
 //   gcc -O2 -I<llama.cpp>/include -I<llama.cpp>/ggml/include \
 //       -o ref_probe ref_probe.c \
@@ -42,6 +50,9 @@ int main(int argc, char **argv) {
     cparams.n_batch = 512;
     cparams.type_k = GGML_TYPE_F32;
     cparams.type_v = GGML_TYPE_F32;
+    // F32 K/V are only meaningful if flash attention is off: `ggml_flash_attn_ext`
+    // casts them to F16 (llama-graph.cpp:2661-2667). See the header.
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     struct llama_context *ctx = llama_init_from_model(model, cparams);
     if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
 
