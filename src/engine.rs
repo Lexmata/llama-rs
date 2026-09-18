@@ -1501,7 +1501,7 @@ impl Engine {
             let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
             Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
         } else if arch == Architecture::Qwen4Exp {
-            Self::select_qwen4exp_model(&loader, &config)?
+            Self::select_qwen4exp_model(&loader, &model_config, &config)?
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -1683,7 +1683,7 @@ impl Engine {
                 let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
                 Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
             } else if architecture == Architecture::Qwen4Exp {
-                Self::select_qwen4exp_model(&loader, &config)?
+                Self::select_qwen4exp_model(&loader, &model_config, &config)?
             } else if architecture.uses_mla() {
                 let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
                 Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -2600,11 +2600,12 @@ impl Engine {
 
     /// Qwen3.8-Flash-Next (`qwen4exp`) model selection: builds the real CPU
     /// model, then, when `--gpu` was passed and the CUDA feature is compiled
-    /// in, tries the per-op CUDA backend (Task 1's weight upload). Any GPU
-    /// failure — no device, backend init, or upload — warns and degrades to
-    /// CPU; it never fails the load and never `exit`s (same posture as
-    /// `select_v4_model`). The model is only borrowed by the GPU selector, so
-    /// a failure can still hand the same model to CPU.
+    /// in, tries the fused CUDA engine first (`Qwen4ExpGpuInference`) and the
+    /// per-op CUDA backend second (`select_qwen4exp_cuda_backend`). Any GPU
+    /// failure warns and degrades to the next tier — fused → per-op → CPU — so
+    /// it never fails the load and never `exit`s (the same posture as
+    /// `select_v41_model`). The fused constructor consumes the model, so its
+    /// error arm rebuilds it from `source` before falling through.
     ///
     /// Fallible only through the builder: `build_qwen4exp_model` validates the
     /// parsed config (schedule length, key/value geometry, PLE table size) and
@@ -2613,6 +2614,7 @@ impl Engine {
     /// model that panics mid-forward.
     fn select_qwen4exp_model(
         source: &dyn crate::model::ModelSource,
+        model_config: &ModelConfig,
         engine_config: &EngineConfig,
     ) -> Result<SelectedModel, EngineError> {
         // qwen4exp has no MLA and no streamed-expert GPU path. Under
@@ -2626,11 +2628,61 @@ impl Engine {
         reject_non_mla_gpu_streaming(engine_config)?;
         let model =
             crate::model::qwen4exp::build_qwen4exp_model(source).map_err(EngineError::Model)?;
+
+        // Only the fused tier below reads `model_config`; without the cuda
+        // feature it has no reader, so keep the borrow explicitly live rather
+        // than add an unused-parameter allow.
+        #[cfg(not(feature = "cuda"))]
+        let _ = model_config;
+
+        #[cfg(feature = "cuda")]
+        if engine_config.use_gpu {
+            // Tier 1: the fused engine, which keeps the HC residuals
+            // device-resident and fuses the hyper-connection blocks. Sized to
+            // a single token: `forward`/`prefill_token`/`hidden_states` all
+            // run one token at a time, and the arena is deliberately not sized
+            // to the model context (see `Qwen4ExpGpuInference::from_model`).
+            match crate::backend::cuda::qwen4exp_gpu::Qwen4ExpGpuInference::from_model(model, 1) {
+                Ok(fused) => {
+                    tracing::info!("Qwen3.8-Flash-Next on fused CUDA");
+                    let wrapper = crate::backend::GpuModelWrapper::new(
+                        fused,
+                        model_config.clone(),
+                        Architecture::Qwen4Exp,
+                    );
+                    return Ok((
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(wrapper),
+                    ));
+                }
+                Err(e) => {
+                    // `from_model` consumed `model`; rebuild it so the per-op
+                    // and CPU tiers below can still serve the same weights.
+                    tracing::warn!(
+                        "qwen4exp fused CUDA init failed ({e}); trying the per-op CUDA path"
+                    );
+                    let model = crate::model::qwen4exp::build_qwen4exp_model(source)
+                        .map_err(EngineError::Model)?;
+                    return Ok(Self::qwen4exp_per_op_or_cpu(model, engine_config));
+                }
+            }
+        }
+
+        Ok(Self::qwen4exp_per_op_or_cpu(model, engine_config))
+    }
+
+    /// Tiers 2 and 3 of the qwen4exp GPU degrade chain: the per-op CUDA
+    /// backend when the weight upload succeeds, CPU otherwise. Never fails —
+    /// the caller's model is handed back either way so the load completes.
+    fn qwen4exp_per_op_or_cpu(
+        model: crate::model::qwen4exp::Qwen4ExpModel,
+        engine_config: &EngineConfig,
+    ) -> SelectedModel {
         if engine_config.use_gpu {
             #[cfg(feature = "cuda")]
             {
                 if let Some(backend) = Self::select_qwen4exp_cuda_backend(&model) {
-                    return Ok((backend, Box::new(model)));
+                    return (backend, Box::new(model));
                 }
                 tracing::warn!(
                     "qwen4exp per-op CUDA unavailable; running on CPU even though --gpu was passed"
@@ -2643,10 +2695,10 @@ impl Engine {
                 );
             }
         }
-        Ok((
+        (
             Arc::new(crate::backend::cpu::CpuBackend::new()),
             Box::new(model),
-        ))
+        )
     }
 
     /// V41 attention-geometry gate shared by the single-node and
@@ -4564,9 +4616,9 @@ mod tests {
     /// `Engine::load` and runs a real forward: `[1, 2, 3]` yields finite,
     /// non-zero vocab logits. `--gpu` is requested on purpose: where no CUDA
     /// device is available the load must degrade to CPU, never fail. This test
-    /// therefore asserts the *CPU fallback*; with a device the backend is
-    /// `cuda` and the CPU-selection assertion is skipped.
-    /// `qwen4exp_dispatch_selects_cuda_when_device_present` pins the CUDA
+    /// therefore asserts the *CPU fallback*; with a device the fused engine is
+    /// selected instead and the CPU-selection assertion is skipped.
+    /// `qwen4exp_dispatch_selects_fused_engine_when_device_present` pins the
     /// selection instead.
     #[test]
     fn qwen4exp_dispatch_degrades_to_cpu_without_a_device() {
@@ -4619,7 +4671,7 @@ mod tests {
     /// GPU-only build on spark1 actually runs it.
     #[test]
     #[cfg(feature = "cuda")]
-    fn qwen4exp_dispatch_selects_cuda_when_device_present() {
+    fn qwen4exp_dispatch_selects_fused_engine_when_device_present() {
         use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
 
         if crate::backend::cuda::CudaBackend::new().is_err() {
@@ -4635,20 +4687,67 @@ mod tests {
             ..Default::default()
         })
         .expect("qwen4exp must load with --gpu on a CUDA host");
+        // The fused tier hands back a `GpuModelWrapper` whose trampoline is the
+        // CPU backend (the engine owns its CUDA context internally); the per-op
+        // tier would report "cuda" here. On a CUDA host "cpu" therefore proves
+        // the fused engine won — if fused init regressed and per-op took over,
+        // this assertion would read "cuda" and fail. The forced-failure test
+        // below pins the "cuda" side of that alternative.
         assert_eq!(
             engine.backend().name(),
-            "cuda",
-            "with a CUDA device, --gpu must select the per-op CUDA backend"
+            "cpu",
+            "with a CUDA device, --gpu must select the fused engine (CPU trampoline)"
         );
         assert_eq!(engine.model().architecture(), Architecture::Qwen4Exp);
 
         let logits = engine
             .model()
             .forward(&[1, 2, 3], &mut engine.create_inference_context())
-            .expect("qwen4exp CUDA forward must run");
+            .expect("qwen4exp fused forward must run");
         assert!(
             logits.as_f32().unwrap().iter().all(|v| v.is_finite()),
-            "qwen4exp CUDA logits must be finite"
+            "qwen4exp fused logits must be finite"
+        );
+    }
+
+    /// The degrade contract: when the fused constructor fails, the dispatch
+    /// must fall through to the per-op CUDA backend (or CPU off-device) and
+    /// still serve the same weights. The failure is injected on this test's
+    /// thread so it cannot perturb the parity tests.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn qwen4exp_dispatch_falls_back_to_per_op_when_fused_init_fails() {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+
+        if crate::backend::cuda::CudaBackend::new().is_err() {
+            return; // no CUDA device: the CPU fallback is covered elsewhere
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+
+        crate::backend::cuda::qwen4exp_gpu::force_fused_init_failure_for_test(true);
+        let loaded = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: true,
+            ..Default::default()
+        });
+        crate::backend::cuda::qwen4exp_gpu::force_fused_init_failure_for_test(false);
+
+        let engine = loaded.expect("a fused-init failure must not fail the load");
+        assert_eq!(
+            engine.backend().name(),
+            "cuda",
+            "a failed fused init must degrade to the per-op CUDA backend, not fail"
+        );
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .expect("per-op forward must run after the fused fallback");
+        assert!(
+            logits.as_f32().unwrap().iter().all(|v| v.is_finite()),
+            "per-op fallback logits must be finite"
         );
     }
 
@@ -4732,7 +4831,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let err = Engine::select_qwen4exp_model(&source, &config)
+        let err = Engine::select_qwen4exp_model(&source, &ModelConfig::default(), &config)
             .err()
             .expect("qwen4exp --gpu --streaming must be refused");
         let msg = err.to_string();

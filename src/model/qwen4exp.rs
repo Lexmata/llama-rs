@@ -3718,9 +3718,7 @@ impl Qwen4ExpModel {
     /// so the fused CUDA engine can route the four per-layer HC invocations
     /// through the Task-1 kernels while this remains the single orchestrator;
     /// every other caller passes no hook and runs the host path unchanged.
-    // The only caller is the not-yet-dispatched fused engine (Task 3 wires the
-    // dispatch); until then a non-test build sees this as dead.
-    #[allow(dead_code)]
+    #[cfg(feature = "cuda")]
     pub(crate) fn run_hooked(
         &self,
         tokens: &[u32],

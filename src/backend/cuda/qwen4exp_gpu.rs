@@ -19,13 +19,6 @@
 //! `Result`, and the dispatch (Task 3) falls back to the per-op path / CPU on
 //! any error.
 
-// Task 2 delivers the engine ahead of its dispatch: `Engine::select_qwen4exp_model`
-// is wired to it in Task 3, so until then its only in-crate caller is the parity
-// test and a non-test build sees it as dead. The allow is scoped to this new,
-// non-public module (it cannot mask dead code elsewhere) and is removed by the
-// dispatch commit.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
@@ -39,6 +32,22 @@ use crate::tensor::{DType, Tensor};
 use super::CudaBackend;
 use super::dequant_weights::GpuWeightStore;
 use super::kernels::HcWeight;
+
+// Test-only injection scoped to the calling thread: the dispatch tests force
+// the fused constructor to fail so the fused -> per-op -> CPU degrade chain
+// can be exercised on a healthy GPU host. A `thread_local` (not a process
+// static) keeps it from racing with the parity tests, which build a real
+// fused engine on their own threads. Compiled out of every non-test build.
+#[cfg(test)]
+thread_local! {
+    static FORCE_FUSED_INIT_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set this thread's forced-failure flag; see [`FORCE_FUSED_INIT_FAILURE`].
+#[cfg(test)]
+pub(crate) fn force_fused_init_failure_for_test(force: bool) {
+    FORCE_FUSED_INIT_FAILURE.with(|f| f.set(force));
+}
 
 fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<CudaSlice<f32>> {
     stream
@@ -360,6 +369,12 @@ impl Qwen4ExpGpuInference {
     /// weight must stay recoverable so the dispatch (Task 3) can degrade to
     /// the per-op path or CPU rather than failing the load.
     pub(crate) fn from_model(model: Qwen4ExpModel, max_batch: usize) -> BackendResult<Self> {
+        #[cfg(test)]
+        if FORCE_FUSED_INIT_FAILURE.with(std::cell::Cell::get) {
+            return Err(BackendError::OperationFailed(
+                "qwen4exp fused: forced init failure (test)".into(),
+            ));
+        }
         let mut backend = CudaBackend::new()?;
         backend.load_qwen4exp_weights(&model)?;
         Self::from_loaded_backend(backend, model, max_batch)
@@ -636,6 +651,77 @@ mod tests {
         assert!(
             msg.contains("gamma") && msg.contains(&gamma),
             "init error should name the missing gamma, got: {msg}"
+        );
+    }
+
+    /// `max_batch == 0` would size a zero-length arena and make every hook
+    /// chunk overflow; it must be rejected at init (so Task 3 can degrade)
+    /// rather than build an engine that cannot run a single token.
+    #[test]
+    fn from_model_rejects_zero_max_batch() {
+        if !cuda_present_or_skip("qwen4exp max_batch guard") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let err = match Qwen4ExpGpuInference::from_model(model, 0) {
+            Ok(_) => panic!("max_batch == 0 must be rejected at init"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("max_batch must be nonzero"),
+            "zero-cap error should say so, got: {err}"
+        );
+    }
+
+    /// A cap above the model context is unreachable for the same reason a cap
+    /// below it is: positions past `max_seq_len` have no RoPE table. Reject it
+    /// at init.
+    #[test]
+    fn from_model_rejects_max_batch_above_context() {
+        if !cuda_present_or_skip("qwen4exp max_batch guard") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let max_seq = model.config().max_seq_len;
+        let err = match Qwen4ExpGpuInference::from_model(model, max_seq + 1) {
+            Ok(_) => panic!("a cap above the model context must be rejected at init"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("exceeds model context"),
+            "over-cap error should name the bound, got: {err}"
+        );
+    }
+
+    /// The init cap is a hard runtime guard, not documentation: a chunk wider
+    /// than `max_t` must error through the hook instead of writing past the
+    /// scratch arena.
+    #[test]
+    fn hook_rejects_a_chunk_larger_than_max_t() {
+        if !cuda_present_or_skip("qwen4exp chunk cap") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let mut engine =
+            Qwen4ExpGpuInference::from_model(model, 1).expect("engine builds with max_batch 1");
+        let err = engine
+            .run_hidden(&[1, 2])
+            .expect_err("a 2-token chunk must exceed the max_batch=1 arena");
+        assert!(
+            err.to_string().contains("outside 1..=1"),
+            "chunk-cap error should name the bound, got: {err}"
         );
     }
 }
