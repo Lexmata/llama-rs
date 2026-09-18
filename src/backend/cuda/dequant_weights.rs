@@ -605,7 +605,10 @@ pub fn upload_deepseek_v41_weights(
 /// `MoeExpert::forward` presents exactly those names to `vec_mat_q`. There is
 /// no fused/streamed expert path on this architecture, so an expert left
 /// unuploaded would silently fall back to the CPU on every token — the point
-/// of this path is to avoid that. A matmul weight that carries no name is a
+/// of this path is to avoid that. (A streamed `ExpertBank`, from the opt-in
+/// `--streaming` path, holds no resident tensors and is skipped, exactly as
+/// V4.1 skips its streamed layers; those expert matmuls stay on the CPU until
+/// a streamed VRAM upload lands.) A matmul weight that carries no name is a
 /// bug (its `vec_mat` dispatch would fall through to the CPU forever), so the
 /// `up_required` closure fails the upload rather than skipping it quietly;
 /// norms and other host-computed tensors are uploaded best-effort and never
