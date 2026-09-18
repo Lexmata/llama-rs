@@ -42,6 +42,12 @@ pub struct PipelineExecutor {
     /// encoded at this precision, and shard responses are decoded from it.
     /// The shard was told the same precision at `Configure`.
     wire_dtype: WireDtype,
+    /// Test/ops override for [`max_rows_per_message`]. `None` (production)
+    /// derives the cap from the message size and wire width; a smaller value
+    /// forces chunking so the chunked path can be exercised on a tiny fixture
+    /// whose real cap is millions of rows, and lets an operator bound messages
+    /// below the 256 MiB ceiling.
+    max_rows_per_message_override: Option<usize>,
 }
 
 /// The client-side bound for a forward request of `rows` rows: `row_timeout`
@@ -90,7 +96,19 @@ impl PipelineExecutor {
             row_timeout,
             forward_ceiling,
             wire_dtype,
+            max_rows_per_message_override: None,
         })
+    }
+
+    /// Cap the rows in a single forward message, overriding the
+    /// [`MAX_MESSAGE_BYTES`]-derived default.
+    ///
+    /// Production leaves this unset. A test sets it low to force the chunked
+    /// path on a fixture too small to reach the real cap; an operator may set
+    /// it to bound messages below the ceiling.
+    pub fn with_max_rows_per_message(mut self, rows: usize) -> Self {
+        self.max_rows_per_message_override = Some(rows.max(1));
+        self
     }
 
     /// Create a new pipeline executor from a list of connected shards, with
@@ -162,17 +180,31 @@ impl PipelineExecutor {
         }
         let width = *hidden.shape().last().unwrap();
         let element_bytes = self.wire_dtype.element_bytes().max(1);
-        let max_rows = max_rows_per_message(width, element_bytes);
+        let max_rows = self
+            .max_rows_per_message_override
+            .unwrap_or_else(|| max_rows_per_message(width, element_bytes))
+            .max(1);
         if rows <= max_rows {
             return self
                 .forward_chunk(hidden, tokens, position, sequence_id)
                 .await;
         }
 
+        // Reassemble the WHOLE chunked output, not just the last sub-chunk:
+        // the caller's shape contract is the full `[tokens.len(), width]`, and
+        // returning a single sub-chunk's `[chunk_rows, width]` failed that
+        // check with a confusing shape error (a long prompt on the real
+        // checkpoint, and -- since `run_pipeline` always passes tokens -- on
+        // any architecture whose prefill crosses the cap).
+        //
+        // Causality holds because the sub-chunks run in order at their own
+        // absolute positions: each sub-chunk's rows attend over the KV every
+        // earlier one wrote, so the reassembled per-row values equal an
+        // uncapped single pass's. The over-cap integration test asserts that.
         let data = hidden
             .as_f32()
             .map_err(|e| DistributedError::TensorTransfer(format!("hidden readback: {e}")))?;
-        let mut last = None;
+        let mut reassembled: Vec<f32> = Vec::with_capacity(data.len());
         for start in (0..rows).step_by(max_rows) {
             let end = (start + max_rows).min(rows);
             let chunk =
@@ -181,11 +213,19 @@ impl PipelineExecutor {
             let out = self
                 .forward_chunk(&chunk, &tokens[start..end], position + start, sequence_id)
                 .await?;
-            last = Some(out);
+            if out.numel() != (end - start) * width {
+                return Err(DistributedError::Shard(format!(
+                    "sub-chunk {start}..{end} returned {} values for {} rows of width {width}",
+                    out.numel(),
+                    end - start
+                )));
+            }
+            reassembled.extend_from_slice(out.as_f32().map_err(|e| {
+                DistributedError::TensorTransfer(format!("sub-chunk readback: {e}"))
+            })?);
         }
-        // `rows` is at least one row and `max_rows` at least one, so the loop
-        // ran at least once.
-        Ok(last.expect("at least one sub-chunk"))
+        Tensor::from_f32(&reassembled, vec![rows, width])
+            .map_err(|e| DistributedError::TensorTransfer(format!("reassembled hidden: {e}")))
     }
 
     /// One pipeline pass for a chunk already known to fit the message cap.

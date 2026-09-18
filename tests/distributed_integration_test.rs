@@ -1148,15 +1148,9 @@ async fn configure_from_gguf(
     range: std::ops::Range<usize>,
     hidden_override: Option<usize>,
 ) -> usize {
-    let cfg = llama_rs::model::ModelLoader::load(path)
-        .unwrap()
-        .config()
-        .clone();
-    let architecture_code = llama_rs::distributed::arch_code::of(
-        llama_rs::model::ModelLoader::load(path)
-            .unwrap()
-            .architecture(),
-    );
+    let loader = llama_rs::model::ModelLoader::load(path).unwrap();
+    let cfg = loader.config().clone();
+    let architecture_code = llama_rs::distributed::arch_code::of(loader.architecture());
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
@@ -1346,10 +1340,15 @@ fn assert_last_row_matches_exactly(distributed: &[f32], single: &[f32], vocab: u
             d[worst_at], s[worst_at]
         );
     }
-    assert!(
-        worst < 1e-4,
-        "{what}: distributed and single-node logits differ by up to {worst}; the pipeline \
-         is computing a different model"
+    // Byte-exact, not "close": the two paths run the same f32 ops in the same
+    // order, so any nonzero delta is a real accumulation-order change and must
+    // fail rather than hide under a loose tolerance. A 1e-6 regression used to
+    // pass this helper while claiming exactness in its doc comment.
+    assert_eq!(
+        worst, 0.0,
+        "{what}: distributed and single-node logits must be byte-exact; worst |delta| = \
+         {worst:e} at logit {worst_at} (distributed {} vs single {})",
+        d[worst_at], s[worst_at]
     );
 }
 
@@ -1470,6 +1469,89 @@ async fn a_local_load_pipeline_matches_single_node_inference_on_a_moe_model() {
 async fn a_streaming_local_load_pipeline_matches_single_node_inference() {
     let (_dir, path) = common::write_tiny_moe_gguf();
     assert_two_shard_local_pipeline_matches_single_node(&path, true, common::floor_budget()).await;
+}
+
+/// The Critical's end-to-end guard: a prefill whose rows exceed the message
+/// cap must be chunked AND reassembled to the full `[T, hidden]` tensor, with
+/// the same result a single uncapped pass gives.
+///
+/// The fixture is too small to reach the real 256 MiB cap, so the pipeline's
+/// row cap is set to 2 and a 5-row prompt is run: the coordinator splits it
+/// 2+2+1, each sub-chunk at its own positions, then reassembles. This reaches
+/// every architecture (`run_pipeline` always carries token ids now), so it is
+/// the MoE fixture, not just qwen4exp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_over_cap_prefill_is_chunked_and_reassembled_like_a_single_pass() {
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    use llama_rs::model::{Model, ModelLoader};
+
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let ports = [find_free_port(), find_free_port()];
+    let _a = start_shard("chunk-a", ports[0]).await;
+    let _b = start_shard("chunk-b", ports[1]).await;
+    for port in ports {
+        wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    }
+    let cluster = ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        shards: ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ShardSpec {
+                name: format!("chunk-{i}"),
+                address: format!("127.0.0.1:{p}"),
+                layer_start: None,
+                layer_end: None,
+            })
+            .collect(),
+        use_gpu: false,
+        max_seq_len: 64,
+        local_load: true,
+        streaming: false,
+        streaming_budget_bytes: 0,
+        ..Default::default()
+    };
+    // Force a 2-row message cap so a 5-row prefill chunks 2+2+1.
+    let distributed = Coordinator::new(cluster)
+        .setup_local()
+        .await
+        .expect("cluster setup")
+        .with_max_rows_per_message(2);
+
+    let single = ModelLoader::load(&path).unwrap().build_model().unwrap();
+    let backend = backend_for_probe();
+    let vocab = single.config().vocab_size;
+
+    let prompt = [1u32, 7, 3, 12, 5];
+    let mut cd = distributed.create_context(backend.clone());
+    let mut cs = single.create_context(backend.clone());
+    let d = distributed
+        .forward(&prompt, &mut cd)
+        .expect("an over-cap prefill must chunk and reassemble, not shape-error");
+    let s = single
+        .forward(&prompt, &mut cs)
+        .expect("single-node prefill");
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "over-cap chunked prefill (5 rows, 2-row cap)",
+    );
+    assert_eq!(
+        cd.position,
+        prompt.len(),
+        "the context advances by the prompt"
+    );
+
+    // The shards hold KV for all five positions; decode must continue correctly.
+    let d = distributed.forward(&[9], &mut cd).unwrap();
+    let s = single.forward(&[9], &mut cs).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "decode after an over-cap chunked prefill",
+    );
 }
 
 /// Streaming without a budget is refused before any shard is contacted.
@@ -2947,6 +3029,34 @@ async fn a_two_shard_local_pipeline_matches_single_node_on_qwen4exp() {
         "qwen4exp batched prefill (5 rows)",
     );
 
+    // `hidden_states` must obey the trait contract (LAST token only,
+    // `[n_embd]`) and match single-node in shape and value -- the distributed
+    // arm used to return the whole `[n_embd, T]` stack.
+    let mut hs_d = distributed.create_context(backend.clone());
+    let mut hs_s = single.create_context(backend.clone());
+    let hd = distributed
+        .hidden_states(&prompt, &mut hs_d)
+        .expect("distributed qwen4exp hidden_states");
+    let hs = single
+        .hidden_states(&prompt, &mut hs_s)
+        .expect("single-node qwen4exp hidden_states");
+    assert_eq!(
+        hd.shape(),
+        hs.shape(),
+        "distributed and single-node qwen4exp hidden_states must have the same shape"
+    );
+    assert_eq!(
+        hd.shape().len(),
+        1,
+        "the trait contract is the last token's [n_embd] vector"
+    );
+    assert_last_row_matches_exactly(
+        hd.as_f32().unwrap(),
+        hs.as_f32().unwrap(),
+        hd.shape()[0],
+        "qwen4exp hidden_states",
+    );
+
     // A fresh context must start a new sequence on the shards too; the PLE
     // history and recurrent state must reset, or the second sequence hashes
     // the first one's tokens.
@@ -2959,6 +3069,86 @@ async fn a_two_shard_local_pipeline_matches_single_node_on_qwen4exp() {
         s.as_f32().unwrap(),
         vocab,
         "qwen4exp fresh context after a previous sequence",
+    );
+}
+
+/// The widened-residual chunked path, end to end.
+///
+/// The byte-exact test above runs an uncapped prefill, so it never chunks. A
+/// cap of 2 splits the 5-row prompt 2+2+1 through the widened residual. The
+/// comparison is NOT byte-exact here, and the reason is structural rather than
+/// a bug: a sub-chunk of 2 rows runs a `qwen4exp_forward_range` (and its MoE)
+/// over a different row count than the single 5-row pass, so the f32 reduction
+/// order differs by a few ULP. The bar is therefore the same 1e-4 the other
+/// architectures use for chunked equivalence -- and the shape must be right,
+/// which is the Critical this covers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_over_cap_qwen4exp_prefill_chunks_through_the_widened_residual() {
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    use llama_rs::model::{Model, ModelLoader};
+
+    let (_dir, path) = common::write_tiny_qwen4exp_gguf();
+    let ports = [find_free_port(), find_free_port()];
+    let _a = start_shard("q4-chunk-a", ports[0]).await;
+    let _b = start_shard("q4-chunk-b", ports[1]).await;
+    for port in ports {
+        wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    }
+    let cluster = ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        shards: ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ShardSpec {
+                name: format!("q4-chunk-{i}"),
+                address: format!("127.0.0.1:{p}"),
+                layer_start: None,
+                layer_end: None,
+            })
+            .collect(),
+        use_gpu: false,
+        max_seq_len: 64,
+        local_load: true,
+        streaming: false,
+        streaming_budget_bytes: 0,
+        ..Default::default()
+    };
+    let distributed = Coordinator::new(cluster)
+        .setup_local()
+        .await
+        .expect("cluster setup")
+        .with_max_rows_per_message(2);
+    let single =
+        llama_rs::model::qwen4exp::build_qwen4exp_model(&ModelLoader::load(&path).unwrap())
+            .expect("single-node qwen4exp build");
+    let backend: std::sync::Arc<dyn llama_rs::Backend> =
+        std::sync::Arc::from(llama_rs::backend::default_backend());
+    let vocab = single.config().vocab_size;
+
+    let prompt = [1u32, 7, 3, 12, 5];
+    let mut cd = distributed.create_context(backend.clone());
+    let mut cs = single.create_context(backend.clone());
+    let d = distributed
+        .forward(&prompt, &mut cd)
+        .expect("a widened over-cap prefill must chunk and reassemble, not shape-error");
+    let s = single
+        .forward(&prompt, &mut cs)
+        .expect("single-node prefill");
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "over-cap chunked qwen4exp prefill (5 rows, 2-row cap)",
+    );
+
+    // The shards must hold all five positions' state; decode one more.
+    let d = distributed.forward(&[9], &mut cd).unwrap();
+    let s = single.forward(&[9], &mut cs).unwrap();
+    assert_last_row_matches(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "decode after an over-cap chunked qwen4exp prefill",
     );
 }
 

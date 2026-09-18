@@ -3640,10 +3640,19 @@ impl Qwen4ExpModel {
     }
 
     /// The hidden state of the last token in `[n_embd, T]`.
-    fn last_column(hidden: &Tensor) -> ModelResult<Tensor> {
+    ///
+    /// `pub(crate)` so a distributed coordinator's `hidden_states` returns the
+    /// same shape the single-node model does -- the last token only -- rather
+    /// than a second, drifting copy of this.
+    pub(crate) fn last_column(hidden: &Tensor) -> ModelResult<Tensor> {
         let shape = hidden.shape();
         let rows = shape[0];
         let cols = *shape.get(1).unwrap_or(&1);
+        if cols == 0 {
+            return Err(ModelError::ConfigError(
+                "last_column on a tensor with no columns".into(),
+            ));
+        }
         let d = hidden.as_f32()?;
         let mut v = vec![0.0f32; rows];
         for (r, slot) in v.iter_mut().enumerate() {

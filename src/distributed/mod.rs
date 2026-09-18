@@ -87,6 +87,22 @@ pub use tensor_parallel_distributed::{
 ///    peer reads the widened tensor as `[T, hidden_size]` and its PLE layer
 ///    hashes a token window it never received — both are wrong output rather
 ///    than an error, so the bump forces a loud refusal.
+///
+/// # `qwen4exp` token/PLE contract (v5)
+///
+/// `ForwardRequest.tokens` carries the token ids of the **current chunk only**,
+/// one per hidden row. A shard owning a PLE layer appends them to its
+/// per-sequence `Qwen4ExpState::ple_tokens`, so the accumulated n-gram window
+/// stays shard-side and is never re-sent. Consequences that are deliberate and
+/// NOT covered by this protocol:
+///
+/// * A shard that starts at a position other than 0 for a PLE layer has no
+///   history to hash with — its sequence state is admitted at position 0 or
+///   the shard answers `NotFound` (see `SequenceTable::admit`), never a
+///   plausible-but-wrong window.
+/// * The QSA indexer is not transported: QSA selection does not cross layers,
+///   so it never needed to. A layer sharded away from its attention head would
+///   be a separate design.
 pub const PROTOCOL_VERSION: u32 = 5;
 
 /// `ConfigureRequest.architecture_code` values.

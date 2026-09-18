@@ -103,6 +103,18 @@ impl DistributedModel {
         }
     }
 
+    /// Cap the rows in a single pipeline message, overriding the
+    /// [`MAX_MESSAGE_BYTES`](super::MAX_MESSAGE_BYTES)-derived default.
+    ///
+    /// Production leaves this unset: the default chunks a prefill only when it
+    /// would exceed the message cap. A test sets it low to force the chunked
+    /// path on a fixture too small to reach the real cap, and the over-cap
+    /// parity test is what proves chunked == single-pass end to end.
+    pub fn with_max_rows_per_message(mut self, rows: usize) -> Self {
+        self.pipeline = self.pipeline.with_max_rows_per_message(rows);
+        self
+    }
+
     /// The stage-boundary element width for this model: `hidden_size` for
     /// every architecture but `qwen4exp`, whose inter-layer state is the
     /// widened hyper-connection residual.
@@ -226,7 +238,7 @@ impl DistributedModel {
             }
             CoordinatorHead::Qwen4Exp { head } => {
                 let (normed, _inject) = self.hc_head_mix(hidden, backend)?;
-                let last = last_column(&normed)?;
+                let last = crate::model::qwen4exp::Qwen4ExpModel::last_column(&normed)?;
                 let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
                 head.output.forward_no_bias(&last, &mut logits, backend)?;
                 Ok(logits)
@@ -272,26 +284,6 @@ impl DistributedModel {
     }
 }
 
-/// The last column of a `[rows, T]` tensor, as a `[rows]` vector. Mirrors
-/// `Qwen4ExpModel::last_column`, which the single-node head uses before its
-/// output projection.
-fn last_column(hidden: &Tensor) -> ModelResult<Tensor> {
-    let shape = hidden.shape();
-    let rows = shape[0];
-    let cols = *shape.get(1).unwrap_or(&1);
-    if cols == 0 {
-        return Err(ModelError::ConfigError(
-            "last_column on a tensor with no columns".into(),
-        ));
-    }
-    let d = hidden.as_f32()?;
-    let mut v = vec![0.0f32; rows];
-    for (r, slot) in v.iter_mut().enumerate() {
-        *slot = d[r * cols + (cols - 1)];
-    }
-    Tensor::from_f32(&v, vec![rows]).map_err(Into::into)
-}
-
 impl Model for DistributedModel {
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
         self.empty_context(backend)
@@ -315,10 +307,12 @@ impl Model for DistributedModel {
                 Ok(normed)
             }
             // The `hc_head` is qwen4exp's final norm; its `[n_embd, T]` output
-            // is the equivalent hidden state.
+            // is the equivalent post-norm stack. The trait contract is the
+            // LAST token only, exactly as the single-node
+            // `Qwen4ExpModel::hidden_states` returns, so take that column.
             CoordinatorHead::Qwen4Exp { .. } => {
                 let (normed, _inject) = self.hc_head_mix(&hidden, backend)?;
-                Ok(normed)
+                crate::model::qwen4exp::Qwen4ExpModel::last_column(&normed)
             }
         }
     }

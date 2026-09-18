@@ -929,9 +929,13 @@ fn forward_on(
     let freq_base = config.rope_config.freq_base;
     let freq_scale = config.rope_config.freq_scale;
 
-    let mut row_tensors = split_rows(&hidden, width)?;
+    // Split lazily per arm: the qwen4exp arm builds its own rows from a
+    // reversed transpose and never reads the wire rows, so splitting up front
+    // would be T wasted allocations on every forward.
+    let mut row_tensors;
     match layers {
         ShardLayers::Dense { layers, sequences } => {
+            row_tensors = split_rows(&hidden, width)?;
             let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
                 DenseKvCache::build(kv_geometry, kv_cache_type)
             })?;
@@ -1026,6 +1030,7 @@ fn forward_on(
             }
         }
         ShardLayers::Mla { layers, sequences } => {
+            row_tensors = split_rows(&hidden, width)?;
             let cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
                 Ok(crate::model::deepseek::mla_cache_for_layers(
                     layers,
