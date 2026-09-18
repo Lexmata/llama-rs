@@ -451,3 +451,158 @@ llama-rs run "$M" --gpu --streaming -p hi -n 1
 - This is CPU-vs-CUDA parity, not parity against llama.cpp: the real-quant
   top-1 divergence is activation quantization (see above), where the port is
   deliberately more precise.
+
+---
+
+# Pipeline-parallel on the real checkpoint (Phase 4, 2026-09-18)
+
+Three-node acceptance for the `local_load` pipeline: the real 28.4 GB Q4_K_M
+checkpoint sharded across one coordinator and two layer stages must reproduce
+single-node greedy output. **Result: the 3-node output is byte-identical to
+single-node** (same 16-token stream, same 111-byte stdout, same sha256).
+
+## Hosts
+
+| node | role | interconnect | checkpoint |
+|---|---|---|---|
+| spark1 | coordinator (embedding + `hc_head` + LM head) | 10.99.0.5 / 10.99.0.1 | present |
+| spark2 | shard `0..24` | 10.99.0.2 | mirrored |
+| spark3 | shard `24..48` | 10.99.0.6 | mirrored |
+
+All aarch64 GB10 (121 GiB RAM each), 20 cores, CUDA 13, CPU-only inference
+here. Short hostnames do not resolve between the sparks; the TOML uses the
+`10.99.0.x` IPs. Port 50053 was already held on spark3 by a stale V4.1
+`expert-shard` from a prior session (PID 2734087, ~77 GiB), so this run used
+50052/50054 rather than killing another session's process.
+
+## Code + build
+
+```sh
+git archive --format=tar HEAD | tee /tmp/code-qwen4exp.tar | sha256sum   # 45f10f39…
+for h in spark1 spark2 spark3; do
+  scp /tmp/code-qwen4exp.tar $h:/tmp/code-qwen4exp.tar
+  ssh $h 'rm -rf ~/llama-rs-qwen4exp && mkdir -p ~/llama-rs-qwen4exp && \
+          tar -x -C ~/llama-rs-qwen4exp -f /tmp/code-qwen4exp.tar'
+  ssh $h 'cd ~/llama-rs-qwen4exp && ~/.cargo/bin/cargo build --release --features distributed'
+done
+```
+
+All three built clean in ~2 min each. (The archive has no `.git`, so
+`git rev-parse` reports "no-git" on the hosts; the tar sha256 matched
+`45f10f39…` on all three.)
+
+## Model transfer
+
+Direct spark-to-spark, **not** relayed through the workstation: spark1 can ssh
+to spark2/3, so each 28.4 GB copy went over its own point-to-point link
+(spark1 `enp1s0f1np1` → spark2 `.2`, spark1 `enp1s0f0np0` → spark3 `.6`):
+
+```sh
+# run on spark1
+rsync -a --info=progress2 <model> 10.99.0.2:/home/joseph/models/qwen3.8-flash-coder/ &
+rsync -a --info=progress2 <model> 10.99.0.6:/home/joseph/models/qwen3.8-flash-coder/ &
+```
+
+Both finished in ~1 min at ~450 MB/s. Size `28,394,088,256` bytes and sha256
+`9e39f4a09e9430e812d4d7f2cba1c095d54db5bc44dcb36850127884593f0cef` matched the
+source on **all three** hosts.
+
+## Cluster TOML
+
+`examples/cluster-qwen4exp-pipeline.toml` (checked in):
+
+```toml
+model_path = "/home/joseph/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf"
+local_load = true
+streaming = false
+wire_dtype = "bf16"
+use_gpu = false
+max_seq_len = 512
+
+[[shards]]
+name = "spark2"
+address = "10.99.0.2:50052"
+layer_start = 0
+layer_end = 24
+
+[[shards]]
+name = "spark3"
+address = "10.99.0.6:50054"
+layer_start = 24
+layer_end = 48
+```
+
+48 layers split 24/24; the coordinator holds no transformer layers. The real
+checkpoint has no PLE tensors and all `compress_ratios` are 0, so the fixture's
+PLE-on-layer-2 placement does not arise.
+
+## Run
+
+```sh
+# shards (background, log to files)
+ssh spark2 'cd ~/llama-rs-qwen4exp && ./target/release/llama-rs shard --port 50052 --name spark2'
+ssh spark3 'cd ~/llama-rs-qwen4exp && ./target/release/llama-rs shard --port 50054 --name spark3'
+
+# single-node baseline (spark1)
+cd ~/llama-rs-qwen4exp
+M=/home/joseph/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf
+./target/release/llama-rs run "$M" \
+  -p "The quick brown fox jumps over the lazy dog." -n 16 -t 0.0 --ctx-len 512
+
+# 3-node pipeline (spark1)
+./target/release/llama-rs run "$M" \
+  --distributed examples/cluster-qwen4exp-pipeline.toml \
+  -p "The quick brown fox jumps over the lazy dog." -n 16 -t 0.0 --ctx-len 512
+```
+
+The coordinator's setup log confirmed the split and CPU shards:
+
+```
+Setting up 2 shards (local load, 28383065600 bytes of layers)
+spark2 -> layers 0..24 (13749937920 bytes)
+spark3 -> layers 24..48 (13749937920 bytes)
+Shard 'spark3' healthy (backend: cpu)
+Shard 'spark2' healthy (backend: cpu)
+distributed model: 48 layers across 2 shards (local load)
+```
+
+## Result
+
+Both arms produced the identical stdout (the prompt is echoed, then the
+generated text):
+
+```
+The quick brown fox jumps over the lazy dog.```python
+def jump(): return "jump"  # placeholder for future work
+
+```
+
+```
+sha256  single-node  dde73857dd8e170691150bdc07961d28df7d90dff62b4d2f8d19f0798e4ec9c1  (111 bytes)
+sha256  3-node       dde73857dd8e170691150bdc07961d28df7d90dff62b4d2f8d19f0798e4ec9c1  (111 bytes)
+diff     (empty)     -> BYTE-IDENTICAL
+```
+
+Both reported `Generated 16 tokens`. The greedy token stream is therefore
+identical: the decoded output is a deterministic function of the token ids,
+and both runs use the same tokenizer and greedy argmax.
+
+## Caveats
+
+- **Logits were not dumped.** The `run` CLI exposes neither token ids nor
+  logits, and `wire_dtype = "bf16"` rounds the stage-boundary residual, so a
+  bit-identical logit comparison against the all-f32 single-node run is not
+  expected even in principle. The acceptance is the greedy token stream (via
+  byte-identical decoded output). A future harness could print token ids and an
+  f32-wire logit delta.
+- **CPU shards only.** `use_gpu = false`; a `Qwen4ExpGpu` shard is a later
+  task, and `--gpu --streaming` is refused (no MLA, no streamed-expert GPU
+  tier).
+- **PLE/QSA beyond this checkpoint.** The real checkpoint exercises neither a
+  PLE layer nor a non-trivial QSA ratio; those paths are covered only by the
+  in-process two-shard fixture paraphrase test
+  (`a_two_shard_local_pipeline_matches_single_node_on_qwen4exp`). The QSA
+  indexer selection is not transported across layers.
+- The port's real-quant divergence from llama.cpp (activation quantization,
+  above) is orthogonal: this acceptance compares the port against itself,
+  single-node vs pipeline.

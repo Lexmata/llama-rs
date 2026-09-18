@@ -1,0 +1,55 @@
+# Pipeline-parallel cluster for Qwen3.8-Flash-Next (`qwen4exp`), Q4_K_M.
+#
+# Real-checkpoint acceptance shape: the coordinator (this node) holds only the
+# token embedding, the `hc_head` mixer and the LM head; two CPU shards tile all
+# 48 transformer layers (`0..24` then `24..48`, so neither stage sits idle).
+# Each shard reads its own copy of the checkpoint from the path below
+# (`local_load = true`); the coordinator takes its path from the `run` CLI
+# argument, which is the same file here.
+#
+# No PLE placement is needed: the real checkpoint carries no `ple.*` metadata
+# and no PLE tensors (all `compress_ratios` are 0 too), so every layer runs the
+# dense path. The tiny fixture's PLE-on-layer-2 case is exercised by the
+# in-process parity test, not here.
+#
+# `wire_dtype = "bf16"` halves the per-hop residual bytes at a bounded accuracy
+# cost. It is the only stage boundary that crosses the wire: the widened
+# hyper-connection residual (`hc * n_embd` per token) plus the chunk's token ids
+# for the shard-side n-gram/PLE window.
+#
+# Addresses are the 10.99.0.x interconnect IPs: short hostnames do not resolve
+# between the sparks. `use_gpu = false` keeps both stages on the CPU (the
+# per-op CUDA shard is a later task); `streaming` is off because a `local_load`
+# qwen4exp shard owns its whole range resident.
+#
+# Shards (run one per remote host BEFORE the coordinator):
+#   llama-rs shard --port 50052 --name spark2
+#   llama-rs shard --port 50054 --name spark3
+#
+# Coordinator:
+#   llama-rs run \
+#     ~/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf \
+#     --distributed examples/cluster-qwen4exp-pipeline.toml \
+#     -p "The quick brown fox jumps over the lazy dog." -n 16 -t 0.0 --ctx-len 512
+
+model_path = "/home/joseph/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf"
+
+# Every shard opens `model_path` on its own disk instead of receiving tensors
+# from the coordinator. This is the only mode the qwen4exp shard supports.
+local_load = true
+streaming = false
+wire_dtype = "bf16"
+use_gpu = false
+max_seq_len = 512
+
+[[shards]]
+name = "spark2"
+address = "10.99.0.2:50052"
+layer_start = 0
+layer_end = 24
+
+[[shards]]
+name = "spark3"
+address = "10.99.0.6:50054"
+layer_start = 24
+layer_end = 48
