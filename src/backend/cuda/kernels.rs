@@ -3,10 +3,15 @@
 //! This module contains PTX kernels for GPU-accelerated operations.
 //! Kernels are compiled at runtime using cudarc's nvrtc support.
 
-use cudarc::driver::{CudaContext, CudaFunction};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, LaunchConfig,
+};
 use std::sync::Arc;
 
 use crate::backend::{BackendError, BackendResult};
+use crate::tensor::DType;
+
+use super::launch_config_1d;
 
 /// CUDA kernel source code
 pub const KERNEL_SOURCE: &str = r#"
@@ -3086,6 +3091,116 @@ __global__ void mla_attn_sparse_rows(
     }
 }
 
+// ============================================================================
+// Qwen3.8-Flash-Next hyper-connection blocks (plan5 Stage 1, Task 1).
+//
+// `hc_mix` is the device twin of `HcBlock::mix_inner`: a grouped RMSNorm over
+// the `[n_embd, hc, T]` residual, the low-rank `down -> silu(lo/hc) -> up`
+// gate, the per-(e,c) sigmoid mean collapse and the `inject` projection. The
+// down/up/inject matmuls reuse the existing `vec_mat_*_rows` kernels; these
+// four kernels cover everything the matmuls do not. `hc_combine` is the twin
+// of `hc_combine`.
+//
+// Residual layout is ggml column-major `[n_embd, hc, T]`: element (e, c,
+// token) is at `(e * hc + c) * T + token`. The grouped gamma is the loader's
+// GGUF column-major weight, gamma(e, c) at `c * n_embd + e` (NOT `e * hc + c`).
+// ============================================================================
+
+// Grouped RMSNorm + gamma. One block per (stream, token): reduce the
+// sum-of-squares over `n_embd`, then write the normalized, gamma-scaled
+// vector token-major so each token's flat `[hc * n_embd]` row is contiguous
+// for the matmuls: xn[token * hc * n_embd + c * n_embd + e].
+//
+// grid: (hc, T); block: power-of-two >= n_embd (<= 1024), dynamic shared.
+__global__ void hc_mix_norm(const float* res, const float* gamma, float* xn,
+                            int n_embd, int hc, int T, float eps) {
+    extern __shared__ float sdata[];
+    int c = blockIdx.x;
+    int token = blockIdx.y;
+    int tid = threadIdx.x;
+    int stride = blockDim.x;
+
+    float local_sum = 0.0f;
+    for (int e = tid; e < n_embd; e += stride) {
+        float v = res[(e * hc + c) * T + token];
+        local_sum += v * v;
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float rms = sqrtf(sdata[0] / (float)n_embd + eps);
+        sdata[0] = 1.0f / rms;
+    }
+    __syncthreads();
+    float rms_inv = sdata[0];
+    int out_base = token * hc * n_embd + c * n_embd;
+    for (int e = tid; e < n_embd; e += stride) {
+        float v = res[(e * hc + c) * T + token];
+        xn[out_base + e] = v * rms_inv * gamma[c * n_embd + e];
+    }
+}
+
+// Host gate `silu(lo / hc)` = (lo/hc) * sigmoid(lo/hc), elementwise over the
+// low-rank `[T * rank]` activation. `inv_hc` is `1/hc`.
+__global__ void hc_mix_gate(const float* lo, float* out, float inv_hc, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float s = lo[i] * inv_hc;
+        out[i] = s / (1.0f + expf(-s));
+    }
+}
+
+// Sigmoid mean collapse plus the inject scatter. grid.x covers n_embd + hc
+// lanes: the first n_embd lanes write the collapsed mix
+//   mixed[e * T + token] = (1/hc) * sum_c xn[tok, c, e] * sigmoid(gate[tok, c, e])
+// and the remaining hc lanes write the injection (or zeros) into the
+// `[hc, T]` column-major buffer
+//   inject_out[c * T + token] = has_inject ? inj[token * hc + c] : 0.
+//
+// grid: (ceil((n_embd + hc)/256), T); block: 256.
+__global__ void hc_mix_collapse(const float* xn, const float* gate,
+                                const float* inj, float* mixed,
+                                float* inject_out, int n_embd, int hc, int T,
+                                int has_inject) {
+    int token = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int hc_dim = n_embd * hc;
+    if (i < n_embd) {
+        int base = token * hc_dim + i;
+        float acc = 0.0f;
+        for (int c = 0; c < hc; c++) {
+            float g = gate[base + c * n_embd];
+            acc += xn[base + c * n_embd] * (1.0f / (1.0f + expf(-g)));
+        }
+        mixed[i * T + token] = acc / (float)hc;
+    } else if (i < n_embd + hc) {
+        int c = i - n_embd;
+        inject_out[c * T + token] = has_inject ? inj[token * hc + c] : 0.0f;
+    }
+}
+
+// Write a sub-block output back into the `[n_embd, hc, T]` residual:
+//   out[(e*hc + c)*T + token] = res[..] + block_out[e*T + token] * w
+//   w = 2 * sigmoid(inject[c*T + token] / hc)
+// broadcast over the streams; one thread per residual element.
+__global__ void hc_combine(const float* res, const float* block_out,
+                           const float* inject, float* out,
+                           int n_embd, int hc, int T) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = n_embd * hc * T;
+    if (idx >= total) return;
+    int token = idx % T;
+    int rest = idx / T;
+    int c = rest % hc;
+    int e = rest / hc;
+    float w = 2.0f / (1.0f + expf(-inject[c * T + token] / (float)hc));
+    out[idx] = res[idx] + block_out[e * T + token] * w;
+}
+
 } // extern "C"
 "#;
 
@@ -3207,6 +3322,12 @@ pub struct CudaKernels {
     pub vec_mat_q4_0_rows: CudaFunction,
     pub vec_mat_q6k_rows: CudaFunction,
     pub vec_mat_q5k_rows: CudaFunction,
+
+    // Qwen3.8-Flash-Next hyper-connection blocks (plan5 Stage 1, Task 1).
+    pub hc_mix_norm: CudaFunction,
+    pub hc_mix_gate: CudaFunction,
+    pub hc_mix_collapse: CudaFunction,
+    pub hc_combine: CudaFunction,
 }
 
 impl CudaKernels {
@@ -3322,6 +3443,761 @@ impl CudaKernels {
             vec_mat_q4_0_rows: load("vec_mat_q4_0_rows")?,
             vec_mat_q6k_rows: load("vec_mat_q6k_rows")?,
             vec_mat_q5k_rows: load("vec_mat_q5k_rows")?,
+            hc_mix_norm: load("hc_mix_norm")?,
+            hc_mix_gate: load("hc_mix_gate")?,
+            hc_mix_collapse: load("hc_mix_collapse")?,
+            hc_combine: load("hc_combine")?,
         })
+    }
+}
+
+/// A hyper-connection projection weight on the device.
+///
+/// `F32` carries the GGUF column-major `[in, out]` layout `vec_mat_f32` reads.
+/// `Quant` carries a quantized weight already in the transposed block layout
+/// the `vec_mat_q*` kernels read, plus its dtype.
+pub enum HcWeight<'a> {
+    /// Dense F32 weight, GGUF column-major `[in_features, out_features]`.
+    F32(CudaView<'a, f32>),
+    /// Quantized weight (device bytes) and its block dtype.
+    Quant(CudaView<'a, u8>, DType),
+}
+
+/// Zeroed device buffer (a 1-element placeholder for empty requests, which
+/// cudarc refuses to allocate).
+fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<CudaSlice<f32>> {
+    stream
+        .alloc_zeros::<f32>(n.max(1))
+        .map_err(|e| BackendError::AllocationFailed(format!("{what}: {e}")))
+}
+
+impl CudaKernels {
+    /// Run one hyper-connection projection `out = x @ W` on device, using the
+    /// row-batched `vec_mat_*_rows` kernels so all `rows` tokens share one
+    /// launch. `k`/`n` are the GGUF `[in, out]` dimensions.
+    //
+    // 8 args: kernels/stream/weight/x/out plus the three geometry scalars.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_matmul(
+        kernels: &CudaKernels,
+        stream: &Arc<CudaStream>,
+        weight: &HcWeight<'_>,
+        x: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+        k: usize,
+        n: usize,
+        rows: usize,
+    ) -> BackendResult<()> {
+        if rows == 0 || n == 0 {
+            return Ok(());
+        }
+        if k == 0 {
+            return Err(BackendError::OperationFailed(
+                "hc matmul: k must be nonzero".into(),
+            ));
+        }
+        let config = LaunchConfig {
+            grid_dim: (n.div_ceil(256) as u32, rows as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let result = match weight {
+            HcWeight::F32(w) => {
+                if w.len() != k * n {
+                    return Err(BackendError::OperationFailed(format!(
+                        "hc matmul: F32 weight len {} != k*n {}",
+                        w.len(),
+                        k * n
+                    )));
+                }
+                crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_f32_rows,
+                    config,
+                    x,
+                    w,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                )
+            }
+            HcWeight::Quant(w, dtype) => match dtype {
+                DType::Q4K => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q4k_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                DType::Q6K => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q6k_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                DType::Q5K => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q5k_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                DType::Q4_0 => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q4_0_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                DType::Q8_0 => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q8_0_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                other => {
+                    return Err(BackendError::OperationFailed(format!(
+                        "hc matmul: no GPU kernel for {other:?}"
+                    )));
+                }
+            },
+        };
+        result.map_err(|e| BackendError::OperationFailed(format!("hc matmul: {e}")))
+    }
+
+    /// Device twin of `HcBlock::mix_inner` (`crate::model::qwen4exp`).
+    ///
+    /// * `residual` — `[n_embd, hc, T]` ggml column-major: `(e*hc+c)*T+token`.
+    /// * `gamma` — `[n_embd*hc]` at `c*n_embd + e` (GGUF column-major, NOT
+    ///   `e*hc + c`).
+    /// * `down`/`up`/`inject` — projections `[hc_dim, rank]`, `[rank, hc_dim]`,
+    ///   `[hc_dim, hc]`; F32 layout is GGUF column-major.
+    /// * `mixed` — out `[n_embd, T]` (`e*T+token`).
+    /// * `inject_out` — out `[hc, T]` (`c*T+token`); all zeros when `inject`
+    ///   is `None`, which makes [`Self::hc_combine`] a plain residual add.
+    //
+    // 13 args: every device buffer is an independent slice of the fused
+    // engine's arena, so grouping them into a struct would only add a
+    // lifetime parameter without removing any coupling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix(
+        &self,
+        stream: &Arc<CudaStream>,
+        residual: &CudaView<'_, f32>,
+        gamma: &CudaView<'_, f32>,
+        down: &HcWeight<'_>,
+        up: &HcWeight<'_>,
+        inject: Option<&HcWeight<'_>>,
+        mixed: &mut CudaViewMut<'_, f32>,
+        inject_out: &mut CudaViewMut<'_, f32>,
+        n_embd: usize,
+        hc: usize,
+        rank: usize,
+        t: usize,
+        eps: f32,
+    ) -> BackendResult<()> {
+        if n_embd == 0 || hc == 0 || rank == 0 || t == 0 {
+            return Err(BackendError::OperationFailed(
+                "hc_mix: n_embd, hc, rank and t must all be nonzero".into(),
+            ));
+        }
+        let hc_dim = n_embd.checked_mul(hc).ok_or_else(|| {
+            BackendError::OperationFailed("hc_mix: n_embd * hc overflows usize".into())
+        })?;
+        let res_len = hc_dim.checked_mul(t).ok_or_else(|| {
+            BackendError::OperationFailed("hc_mix: n_embd * hc * t overflows usize".into())
+        })?;
+        let rank_len = t.checked_mul(rank).ok_or_else(|| {
+            BackendError::OperationFailed("hc_mix: t * rank overflows usize".into())
+        })?;
+        let inj_len = t.checked_mul(hc).ok_or_else(|| {
+            BackendError::OperationFailed("hc_mix: t * hc overflows usize".into())
+        })?;
+        if residual.len() != res_len {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: residual len {} != n_embd*hc*t {res_len}",
+                residual.len()
+            )));
+        }
+        if gamma.len() != hc_dim {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: gamma len {} != n_embd*hc {hc_dim}",
+                gamma.len()
+            )));
+        }
+        if mixed.len() != n_embd * t {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: mixed len {} != n_embd*t {}",
+                mixed.len(),
+                n_embd * t
+            )));
+        }
+        if inject_out.len() != inj_len {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: inject_out len {} != hc*t {inj_len}",
+                inject_out.len()
+            )));
+        }
+
+        let mut d_xn = alloc_f32(stream, res_len, "hc_mix xn")?;
+        let mut d_lo = alloc_f32(stream, rank_len, "hc_mix lo")?;
+        let mut d_act = alloc_f32(stream, rank_len, "hc_mix act")?;
+        let mut d_gate = alloc_f32(stream, res_len, "hc_mix gate")?;
+        let mut d_inj = alloc_f32(stream, inj_len, "hc_mix inj")?;
+
+        // 1. grouped RMSNorm + gamma -> xn [t, hc_dim].
+        let block = 1024usize.min(n_embd.next_power_of_two().max(1));
+        let norm_cfg = LaunchConfig {
+            grid_dim: (hc as u32, t as u32, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: (block * 4) as u32,
+        };
+        crate::launch_kernel!(
+            stream,
+            self.hc_mix_norm,
+            norm_cfg,
+            residual,
+            gamma,
+            &mut d_xn.slice_mut(..res_len),
+            &(n_embd as i32),
+            &(hc as i32),
+            &(t as i32),
+            &eps
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("hc_mix norm: {e}")))?;
+
+        // 2. down -> lo [t, rank].
+        Self::hc_matmul(
+            self,
+            stream,
+            down,
+            &d_xn.slice(..),
+            &mut d_lo.slice_mut(..rank_len),
+            hc_dim,
+            rank,
+            t,
+        )?;
+
+        // 3. silu(lo / hc) -> act [t, rank].
+        let inv_hc = 1.0f32 / hc as f32;
+        crate::launch_kernel!(
+            stream,
+            self.hc_mix_gate,
+            launch_config_1d(rank_len, 256),
+            &d_lo.slice(..rank_len),
+            &mut d_act.slice_mut(..rank_len),
+            &inv_hc,
+            &(rank_len as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("hc_mix gate: {e}")))?;
+
+        // 4. up -> gate [t, hc_dim].
+        Self::hc_matmul(
+            self,
+            stream,
+            up,
+            &d_act.slice(..),
+            &mut d_gate.slice_mut(..res_len),
+            rank,
+            hc_dim,
+            t,
+        )?;
+
+        // 5. inject -> inj [t, hc] (skipped when the block has no projection).
+        if let Some(w) = inject {
+            Self::hc_matmul(
+                self,
+                stream,
+                w,
+                &d_xn.slice(..),
+                &mut d_inj.slice_mut(..inj_len),
+                hc_dim,
+                hc,
+                t,
+            )?;
+        }
+
+        // 6. sigmoid mean collapse + inject scatter.
+        let collapse_cfg = LaunchConfig {
+            grid_dim: ((n_embd + hc).div_ceil(256) as u32, t as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            stream,
+            self.hc_mix_collapse,
+            collapse_cfg,
+            &d_xn.slice(..),
+            &d_gate.slice(..),
+            &d_inj.slice(..),
+            mixed,
+            inject_out,
+            &(n_embd as i32),
+            &(hc as i32),
+            &(t as i32),
+            &(if inject.is_some() { 1i32 } else { 0i32 })
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("hc_mix collapse: {e}")))?;
+
+        Ok(())
+    }
+
+    /// Device twin of [`crate::model::qwen4exp::hc_combine`]:
+    /// `out[(e*hc+c)*T+token] = residual[..] + block_out[e*T+token] *
+    /// 2*sigmoid(inject[c*T+token] / hc)`.
+    //
+    // 9 args: residual/block/inject/out are disjoint slices plus geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine(
+        &self,
+        stream: &Arc<CudaStream>,
+        residual: &CudaView<'_, f32>,
+        block_out: &CudaView<'_, f32>,
+        inject: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+        n_embd: usize,
+        hc: usize,
+        t: usize,
+    ) -> BackendResult<()> {
+        if n_embd == 0 || hc == 0 || t == 0 {
+            return Err(BackendError::OperationFailed(
+                "hc_combine: n_embd, hc and t must all be nonzero".into(),
+            ));
+        }
+        let total = n_embd
+            .checked_mul(hc)
+            .and_then(|v| v.checked_mul(t))
+            .ok_or_else(|| {
+                BackendError::OperationFailed("hc_combine: n_embd*hc*t overflows usize".into())
+            })?;
+        if residual.len() != total || out.len() != total {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_combine: residual/out len {}/{} != n_embd*hc*t {total}",
+                residual.len(),
+                out.len()
+            )));
+        }
+        if block_out.len() != n_embd * t {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_combine: block_out len {} != n_embd*t {}",
+                block_out.len(),
+                n_embd * t
+            )));
+        }
+        if inject.len() != hc * t {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_combine: inject len {} != hc*t {}",
+                inject.len(),
+                hc * t
+            )));
+        }
+        crate::launch_kernel!(
+            stream,
+            self.hc_combine,
+            launch_config_1d(total, 256),
+            residual,
+            block_out,
+            inject,
+            out,
+            &(n_embd as i32),
+            &(hc as i32),
+            &(t as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("hc_combine: {e}")))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Open the default CUDA device, or skip (returning `None`) when none is
+    /// present. `LLAMA_RS_REQUIRE_CUDA=1` turns the skip into a hard failure
+    /// so a host that is supposed to have a GPU cannot go vacuously green.
+    fn cuda_or_skip(what: &str) -> Option<(Arc<CudaContext>, Arc<CudaStream>, CudaKernels)> {
+        match CudaContext::new(0) {
+            Ok(ctx) => {
+                let stream = ctx.new_stream().expect("cuda stream");
+                let kernels = CudaKernels::new(Arc::clone(&ctx)).expect("cuda kernels");
+                Some((ctx, stream, kernels))
+            }
+            Err(e) => {
+                if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+                    panic!("LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device for {what}: {e}");
+                }
+                eprintln!("skipping {what} (no CUDA device): {e}");
+                None
+            }
+        }
+    }
+
+    fn htod(stream: &Arc<CudaStream>, v: &[f32]) -> CudaSlice<f32> {
+        stream.clone_htod(v).expect("htod")
+    }
+
+    fn dtoh(stream: &Arc<CudaStream>, v: &CudaView<'_, f32>) -> Vec<f32> {
+        stream.clone_dtoh(v).expect("dtoh")
+    }
+
+    fn alloc(stream: &Arc<CudaStream>, n: usize) -> CudaSlice<f32> {
+        stream.alloc_zeros::<f32>(n.max(1)).expect("alloc")
+    }
+
+    /// Deterministic pseudo-random fill in [-1, 1].
+    fn rnd(n: usize, seed: u64) -> Vec<f32> {
+        let mut x = seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xD1B5_4A32_D192_ED03);
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x % 2001) as f32) / 1000.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Host reference transcribing `HcBlock::mix_inner`. `down`/`up`/`inject`
+    /// are GGUF column-major `[in, out]` arrays, the gamma is at
+    /// `c*n_embd + e` and the residual at `(e*hc + c)*t + token`.
+    #[allow(clippy::too_many_arguments)]
+    fn host_mix(
+        res: &[f32],
+        gamma: &[f32],
+        down: &[f32],
+        up: &[f32],
+        inject_w: Option<&[f32]>,
+        n_embd: usize,
+        hc: usize,
+        t: usize,
+        rank: usize,
+        eps: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let hc_dim = n_embd * hc;
+        let inv_hc = 1.0f32 / hc as f32;
+        let mut mixed = vec![0.0f32; n_embd * t];
+        let mut inject_out = vec![0.0f32; hc * t];
+        let mut xn = vec![0.0f32; hc_dim];
+        for token in 0..t {
+            for c in 0..hc {
+                let mut sum_sq = 0.0f32;
+                for e in 0..n_embd {
+                    let v = res[(e * hc + c) * t + token];
+                    sum_sq += v * v;
+                }
+                let inv_rms = 1.0 / (sum_sq / n_embd as f32 + eps).sqrt();
+                for e in 0..n_embd {
+                    let v = res[(e * hc + c) * t + token];
+                    xn[c * n_embd + e] = v * inv_rms * gamma[c * n_embd + e];
+                }
+            }
+            let mut lo = vec![0.0f32; rank];
+            for o in 0..rank {
+                let mut s = 0.0f32;
+                for i in 0..hc_dim {
+                    s += xn[i] * down[i + o * hc_dim];
+                }
+                lo[o] = s;
+            }
+            for v in lo.iter_mut() {
+                let s = *v * inv_hc;
+                *v = s / (1.0 + (-s).exp());
+            }
+            let mut gate = vec![0.0f32; hc_dim];
+            for j in 0..hc_dim {
+                let mut s = 0.0f32;
+                for o in 0..rank {
+                    s += lo[o] * up[o + j * rank];
+                }
+                gate[j] = s;
+            }
+            for e in 0..n_embd {
+                let mut acc = 0.0f32;
+                for c in 0..hc {
+                    let g = gate[c * n_embd + e];
+                    acc += xn[c * n_embd + e] * (1.0 / (1.0 + (-g).exp()));
+                }
+                mixed[e * t + token] = acc * inv_hc;
+            }
+            match inject_w {
+                Some(w) => {
+                    for c in 0..hc {
+                        let mut s = 0.0f32;
+                        for i in 0..hc_dim {
+                            s += xn[i] * w[i + c * hc_dim];
+                        }
+                        inject_out[c * t + token] = s;
+                    }
+                }
+                None => {
+                    for c in 0..hc {
+                        inject_out[c * t + token] = 0.0;
+                    }
+                }
+            }
+        }
+        (mixed, inject_out)
+    }
+
+    /// Host reference transcribing `hc_combine`.
+    fn host_combine(
+        res: &[f32],
+        block: &[f32],
+        inject: &[f32],
+        n_embd: usize,
+        hc: usize,
+        t: usize,
+    ) -> Vec<f32> {
+        let inv_hc = 1.0f32 / hc as f32;
+        let mut out = vec![0.0f32; n_embd * hc * t];
+        for c in 0..hc {
+            for token in 0..t {
+                let w = 2.0 / (1.0 + (-inject[c * t + token] * inv_hc).exp());
+                for e in 0..n_embd {
+                    let idx = (e * hc + c) * t + token;
+                    out[idx] = res[idx] + block[e * t + token] * w;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn device_hc_mix_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("hc_mix parity") else {
+            return;
+        };
+        // n_embd != hc != T, and a rank colliding with none of them, so a
+        // transpose or gamma-order slip cannot hide behind a symmetric shape.
+        let (n_embd, hc, t, rank) = (6usize, 3usize, 4usize, 5usize);
+        let eps = 1e-6f32;
+        let hc_dim = n_embd * hc;
+
+        let res = rnd(hc_dim * t, 1);
+        // Non-symmetric gamma: gamma(e, c) differs across the group.
+        let gamma: Vec<f32> = (0..hc_dim).map(|i| 0.25 + i as f32 * 0.5).collect();
+        let down = rnd(hc_dim * rank, 2);
+        let up = rnd(rank * hc_dim, 3);
+        let inject_w = rnd(hc_dim * hc, 4);
+
+        let (exp_mixed, exp_inject) = host_mix(
+            &res,
+            &gamma,
+            &down,
+            &up,
+            Some(&inject_w),
+            n_embd,
+            hc,
+            t,
+            rank,
+            eps,
+        );
+
+        let d_res = htod(&stream, &res);
+        let d_gamma = htod(&stream, &gamma);
+        let d_down = htod(&stream, &down);
+        let d_up = htod(&stream, &up);
+        let d_inject = htod(&stream, &inject_w);
+        let mut d_mixed = alloc(&stream, n_embd * t);
+        let mut d_inject_out = alloc(&stream, hc * t);
+
+        kernels
+            .hc_mix(
+                &stream,
+                &d_res.slice(..),
+                &d_gamma.slice(..),
+                &HcWeight::F32(d_down.slice(..)),
+                &HcWeight::F32(d_up.slice(..)),
+                Some(&HcWeight::F32(d_inject.slice(..))),
+                &mut d_mixed.slice_mut(..),
+                &mut d_inject_out.slice_mut(..),
+                n_embd,
+                hc,
+                rank,
+                t,
+                eps,
+            )
+            .expect("device hc_mix");
+
+        let got_mixed = dtoh(&stream, &d_mixed.slice(..n_embd * t));
+        let got_inject = dtoh(&stream, &d_inject_out.slice(..hc * t));
+
+        assert!(
+            got_mixed.iter().all(|v| v.is_finite()) && got_inject.iter().all(|v| v.is_finite()),
+            "device hc_mix output must be finite"
+        );
+        let dm = max_diff(&got_mixed, &exp_mixed);
+        let di = max_diff(&got_inject, &exp_inject);
+        assert!(
+            dm < 1e-5,
+            "hc_mix mixed must match host within 1e-5, max diff {dm}"
+        );
+        assert!(
+            di < 1e-5,
+            "hc_mix inject must match host within 1e-5, max diff {di}"
+        );
+
+        // Sensitivity: if the gamma were read row-major (`e*hc+c`) instead of
+        // GGUF column-major (`c*n_embd+e`), the norm would differ. Build the
+        // array that emulates that bug and prove the device result does NOT
+        // reproduce it -- otherwise this parity test could pass vacuously.
+        let mut gamma_wrong = vec![0.0f32; hc_dim];
+        for e in 0..n_embd {
+            for c in 0..hc {
+                gamma_wrong[c * n_embd + e] = gamma[e * hc + c];
+            }
+        }
+        let (wrong_mixed, _) = host_mix(
+            &res,
+            &gamma_wrong,
+            &down,
+            &up,
+            Some(&inject_w),
+            n_embd,
+            hc,
+            t,
+            rank,
+            eps,
+        );
+        let wrong_diff = max_diff(&got_mixed, &wrong_mixed);
+        assert!(
+            wrong_diff > 1e-4,
+            "gamma-order check is not sensitive: row-major gamma differs by only {wrong_diff}; \
+             pick a more asymmetric gamma"
+        );
+    }
+
+    #[test]
+    fn device_hc_mix_without_inject_zeroes_injection() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("hc_mix no-inject parity") else {
+            return;
+        };
+        let (n_embd, hc, t, rank) = (5usize, 2usize, 3usize, 4usize);
+        let eps = 1e-6f32;
+        let hc_dim = n_embd * hc;
+        let res = rnd(hc_dim * t, 11);
+        let gamma: Vec<f32> = (0..hc_dim).map(|i| 0.3 + i as f32 * 0.7).collect();
+        let down = rnd(hc_dim * rank, 12);
+        let up = rnd(rank * hc_dim, 13);
+        let (exp_mixed, exp_inject) =
+            host_mix(&res, &gamma, &down, &up, None, n_embd, hc, t, rank, eps);
+
+        let d_res = htod(&stream, &res);
+        let d_gamma = htod(&stream, &gamma);
+        let d_down = htod(&stream, &down);
+        let d_up = htod(&stream, &up);
+        let mut d_mixed = alloc(&stream, n_embd * t);
+        let mut d_inject_out = alloc(&stream, hc * t);
+        kernels
+            .hc_mix(
+                &stream,
+                &d_res.slice(..),
+                &d_gamma.slice(..),
+                &HcWeight::F32(d_down.slice(..)),
+                &HcWeight::F32(d_up.slice(..)),
+                None,
+                &mut d_mixed.slice_mut(..),
+                &mut d_inject_out.slice_mut(..),
+                n_embd,
+                hc,
+                rank,
+                t,
+                eps,
+            )
+            .expect("device hc_mix (no inject)");
+        let got_mixed = dtoh(&stream, &d_mixed.slice(..n_embd * t));
+        let got_inject = dtoh(&stream, &d_inject_out.slice(..hc * t));
+        assert_eq!(exp_inject, vec![0.0f32; hc * t]);
+        assert!(
+            max_diff(&got_inject, &exp_inject) < 1e-6,
+            "inject_out must be zeroed when the block has no inject projection"
+        );
+        assert!(
+            max_diff(&got_mixed, &exp_mixed) < 1e-5,
+            "mixed (no inject) must match host"
+        );
+    }
+
+    #[test]
+    fn device_hc_combine_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("hc_combine parity") else {
+            return;
+        };
+        let (n_embd, hc, t) = (6usize, 3usize, 5usize);
+        let res = rnd(n_embd * hc * t, 21);
+        let block = rnd(n_embd * t, 22);
+        let inject = rnd(hc * t, 23);
+        let expected = host_combine(&res, &block, &inject, n_embd, hc, t);
+
+        let d_res = htod(&stream, &res);
+        let d_block = htod(&stream, &block);
+        let d_inject = htod(&stream, &inject);
+        let mut d_out = alloc(&stream, n_embd * hc * t);
+        kernels
+            .hc_combine(
+                &stream,
+                &d_res.slice(..),
+                &d_block.slice(..),
+                &d_inject.slice(..),
+                &mut d_out.slice_mut(..),
+                n_embd,
+                hc,
+                t,
+            )
+            .expect("device hc_combine");
+        let got = dtoh(&stream, &d_out.slice(..n_embd * hc * t));
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "hc_combine output must be finite"
+        );
+        let diff = max_diff(&got, &expected);
+        assert!(
+            diff < 1e-5,
+            "hc_combine must match host within 1e-5, max diff {diff}"
+        );
     }
 }
