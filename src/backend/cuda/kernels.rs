@@ -3451,6 +3451,49 @@ impl CudaKernels {
     }
 }
 
+/// Validate a quantized hyper-connection projection weight before its
+/// `vec_mat_q*_rows` launch.
+///
+/// `vec_mat_q4k_rows`/`q5k`/`q6k` compute `num_blocks = k / 256` and
+/// `vec_mat_q4_0_rows`/`q8_0_rows` `k / 32`, so a `k` that is not a multiple of
+/// the dtype's block size silently truncates: the kernel reads fewer blocks
+/// than the weight holds and produces a short dot product with no error. The
+/// transposed byte length is checked too, which also catches an upload that
+/// laid the tensor out for a different `k`/`n`.
+///
+/// `hc_matmul` is the only acceptor of [`HcWeight::Quant`]; rejecting the
+/// malformed case at dispatch is cheaper to reason about than teaching every
+/// kernel to clamp, and it cannot affect any other architecture because no
+/// other caller passes a quantized `HcWeight`.
+pub(crate) fn validate_hc_quant_weight(
+    dtype: DType,
+    k: usize,
+    n: usize,
+    byte_len: usize,
+) -> BackendResult<()> {
+    let block_size = dtype.block_size();
+    if block_size == 0 || k % block_size != 0 {
+        return Err(BackendError::OperationFailed(format!(
+            "hc matmul: quantized {dtype:?} weight needs k % block_size == 0 \
+             (block_size {block_size}), got k={k}"
+        )));
+    }
+    let expected = (k / block_size)
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(dtype.block_bytes()))
+        .ok_or_else(|| {
+            BackendError::OperationFailed("hc matmul: quantized weight size overflow".into())
+        })?;
+    if byte_len != expected {
+        return Err(BackendError::OperationFailed(format!(
+            "hc matmul: quantized {dtype:?} weight is {byte_len} bytes but \
+             (k/block_size)*n*block_bytes = {expected} (k={k}, n={n}); the \
+             weight was uploaded for a different geometry or truncated"
+        )));
+    }
+    Ok(())
+}
+
 /// A hyper-connection projection weight on the device.
 ///
 /// `F32` carries the GGUF column-major `[in, out]` layout `vec_mat_f32` reads.
@@ -3501,6 +3544,9 @@ impl CudaKernels {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        if let HcWeight::Quant(w, dtype) = weight {
+            validate_hc_quant_weight(*dtype, k, n, w.len())?;
+        }
         let result = match weight {
             HcWeight::F32(w) => {
                 if w.len() != k * n {
@@ -4004,6 +4050,22 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The quantized HC path's alignment/length guard, exercised without a
+    /// device: `hc_matmul` refuses a misaligned `k` or a truncated weight
+    /// before launching a kernel.
+    #[test]
+    fn hc_quant_validation_rejects_misaligned_and_truncated_weights() {
+        // Q4K: block 256, 144 bytes. k=512, n=4 => 2*4*144 = 1152 bytes.
+        assert!(validate_hc_quant_weight(DType::Q4K, 512, 4, 1152).is_ok());
+        // k=384 is not a multiple of 256: the kernel's k/256 would drop a block.
+        assert!(validate_hc_quant_weight(DType::Q4K, 384, 4, 576).is_err());
+        // Correct alignment but a byte length that does not match the geometry.
+        assert!(validate_hc_quant_weight(DType::Q4K, 512, 4, 1008).is_err());
+        // Q8_0 uses 32-element blocks: k=64 is aligned for Q8_0, not for Q4K.
+        assert!(validate_hc_quant_weight(DType::Q8_0, 64, 2, 136).is_ok());
+        assert!(validate_hc_quant_weight(DType::Q8_0, 64, 2, 68).is_err());
     }
 
     #[test]
