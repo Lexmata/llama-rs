@@ -9,6 +9,7 @@ use cudarc::driver::{
 use std::sync::Arc;
 
 use crate::backend::{BackendError, BackendResult};
+use crate::model::deltanet::DeltaNetGateActivation;
 use crate::tensor::DType;
 
 use super::launch_config_1d;
@@ -1149,7 +1150,12 @@ __global__ void deltanet_conv1d_silu(
 // output: [d_inner] - final output before output projection
 
 // config_buf: [num_v_heads, num_k_heads, head_v_dim, head_k_dim, kv_ratio, d_inner, qkv_dim]
-// norm_eps passed as separate float parameter
+// norm_eps: epsilon for the output gated RMS norm (host `ssm_norm.eps`).
+// l2_eps: epsilon for the per-head Q/K L2 normalization. Qwen3Next/Qwen3.5
+//   pass 1e-6 (the hardcoded historical value); Qwen4Exp passes the model's
+//   `layer_norm_rms_epsilon`.
+// gate_activation: output-gate activation, 0 = silu (Qwen3Next/Qwen3.5, the
+//   historical value), 1 = sigmoid (Qwen4Exp).
 __global__ void deltanet_recurrent(
     float* ssm_state,
     const float* conv_out,
@@ -1160,7 +1166,9 @@ __global__ void deltanet_recurrent(
     const float* norm_w,
     float* output,
     const int* config_buf,
-    float norm_eps
+    float norm_eps,
+    float l2_eps,
+    int gate_activation
 ) {
     int num_v_heads = config_buf[0];
     int num_k_heads = config_buf[1];
@@ -1205,7 +1213,7 @@ __global__ void deltanet_recurrent(
         float val = conv_out[q_offset + i];
         q_norm_sq += val * val;
     }
-    float q_inv_norm = rsqrtf(q_norm_sq + 1e-6f);
+    float q_inv_norm = rsqrtf(q_norm_sq + l2_eps);
     float q_scale = rsqrtf((float)head_k_dim);
 
     // L2 normalize K (per k-head)
@@ -1214,7 +1222,7 @@ __global__ void deltanet_recurrent(
         float val = conv_out[k_offset + i];
         k_norm_sq += val * val;
     }
-    float k_inv_norm = rsqrtf(k_norm_sq + 1e-6f);
+    float k_inv_norm = rsqrtf(k_norm_sq + l2_eps);
 
     // State pointer for this head
     int s_offset = vh * head_v_dim * head_k_dim;
@@ -1272,8 +1280,10 @@ __global__ void deltanet_recurrent(
     for (int d = 0; d < head_v_dim; d++) {
         float normed = output[o_offset + d] * rms_inv * norm_w[d % norm_w_len];
         float z = gate_z[o_offset + d];
-        float silu_z = z / (1.0f + expf(-z));
-        output[o_offset + d] = normed * silu_z;
+        // 0 = silu (default, Qwen3Next/Qwen3.5), 1 = sigmoid (Qwen4Exp).
+        float act_z = (gate_activation == 1) ? (1.0f / (1.0f + expf(-z)))
+                                             : (z / (1.0f + expf(-z)));
+        output[o_offset + d] = normed * act_z;
     }
 }
 
@@ -3887,6 +3897,139 @@ impl CudaKernels {
         .map_err(|e| BackendError::OperationFailed(format!("hc_combine: {e}")))?;
         Ok(())
     }
+
+    /// Device twin of the convolution step of `DeltaNetLayer::forward`
+    /// (`crate::model::deltanet`): depthwise causal 1-D conv + SiLU over the
+    /// QKV block, updating the ring-buffer state in place.
+    ///
+    /// * `conv_state` — `[(kernel_size-1), channels]` ring buffer (modified).
+    /// * `qkv_in` — `[channels]` current input.
+    /// * `conv_w` — `[channels * kernel_size]`, GGML layout (`w[ch*ks + ki]`).
+    /// * `conv_out` — `[channels]` = `silu(conv(state, qkv))`.
+    // 8 args: each is a distinct device slice of the caller's arena; grouping
+    // them into a struct would only add a lifetime without removing coupling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_conv1d_silu(
+        &self,
+        stream: &Arc<CudaStream>,
+        conv_state: &mut CudaViewMut<'_, f32>,
+        qkv_in: &CudaView<'_, f32>,
+        conv_w: &CudaView<'_, f32>,
+        conv_out: &mut CudaViewMut<'_, f32>,
+        channels: usize,
+        kernel_size: usize,
+    ) -> BackendResult<()> {
+        if channels == 0 || kernel_size == 0 {
+            return Err(BackendError::OperationFailed(
+                "deltanet_conv1d_silu: channels and kernel_size must be nonzero".into(),
+            ));
+        }
+        let state_len = (kernel_size - 1) * channels;
+        if conv_state.len() < state_len
+            || qkv_in.len() < channels
+            || conv_out.len() < channels
+            || conv_w.len() < channels * kernel_size
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "deltanet_conv1d_silu: short buffer (state {}, in {}, out {}, w {}; need {} / {} / {} / {})",
+                conv_state.len(),
+                qkv_in.len(),
+                conv_out.len(),
+                conv_w.len(),
+                state_len,
+                channels,
+                channels,
+                channels * kernel_size
+            )));
+        }
+        crate::launch_kernel!(
+            stream,
+            self.deltanet_conv1d_silu,
+            launch_config_1d(channels, 256),
+            conv_state,
+            qkv_in,
+            conv_w,
+            conv_out,
+            &(channels as i32),
+            &(kernel_size as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("deltanet_conv1d_silu: {e}")))?;
+        Ok(())
+    }
+
+    /// Device twin of the delta-rule recurrence + gated RMS norm
+    /// (`DeltaNetLayer::forward` steps 6-9).
+    ///
+    /// `norm_eps` is the output gated RMS epsilon (`ssm_norm.eps`); `l2_eps` is
+    /// the per-head Q/K L2 epsilon. `gate_activation` selects the output gate:
+    /// `Silu` is the Qwen3Next/Qwen3.5 behaviour, `Sigmoid` is Qwen4Exp. The
+    /// `ba_raw` buffer must use the group-interleaved beta/alpha layout the
+    /// kernel expects (`[kh][beta_r..][alpha_r..]`), as `gpu_only.rs` builds.
+    /// `config` is `[num_v_heads, num_k_heads, head_v_dim, head_k_dim, kv_ratio,
+    /// d_inner, qkv_dim]` on the device; `num_v_heads` is passed separately
+    /// only to size the launch grid (one thread per value head).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_recurrent(
+        &self,
+        stream: &Arc<CudaStream>,
+        ssm_state: &mut CudaViewMut<'_, f32>,
+        conv_out: &CudaView<'_, f32>,
+        gate_z: &CudaView<'_, f32>,
+        ba_raw: &CudaView<'_, f32>,
+        ssm_a: &CudaView<'_, f32>,
+        dt_bias: &CudaView<'_, f32>,
+        norm_w: &CudaView<'_, f32>,
+        output: &mut CudaViewMut<'_, f32>,
+        config: &CudaView<'_, i32>,
+        num_v_heads: usize,
+        norm_eps: f32,
+        l2_eps: f32,
+        gate_activation: DeltaNetGateActivation,
+    ) -> BackendResult<()> {
+        if num_v_heads == 0 {
+            return Err(BackendError::OperationFailed(
+                "deltanet_recurrent: num_v_heads must be nonzero".into(),
+            ));
+        }
+        if config.len() < 7 {
+            return Err(BackendError::OperationFailed(format!(
+                "deltanet_recurrent: config len {} < 7",
+                config.len()
+            )));
+        }
+        if ssm_state.is_empty() || output.is_empty() {
+            return Err(BackendError::OperationFailed(
+                "deltanet_recurrent: ssm_state/output must be non-empty".into(),
+            ));
+        }
+        let gate = match gate_activation {
+            DeltaNetGateActivation::Silu => 0i32,
+            DeltaNetGateActivation::Sigmoid => 1i32,
+        };
+        crate::launch_kernel!(
+            stream,
+            self.deltanet_recurrent,
+            LaunchConfig {
+                grid_dim: (num_v_heads as u32, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            ssm_state,
+            conv_out,
+            gate_z,
+            ba_raw,
+            ssm_a,
+            dt_bias,
+            norm_w,
+            output,
+            config,
+            &norm_eps,
+            &l2_eps,
+            &gate
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("deltanet_recurrent: {e}")))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3945,6 +4088,250 @@ mod tests {
             .zip(b.iter())
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max)
+    }
+
+    /// Host reference transcribing `deltanet_recurrent` element-for-element,
+    /// including the group-interleaved `ba_raw` layout and both output-gate
+    /// activations. Returns the output; `ssm_state` is mutated in place.
+    #[allow(clippy::too_many_arguments)]
+    fn host_deltanet_recurrent(
+        ssm_state: &mut [f32],
+        conv_out: &[f32],
+        gate_z: &[f32],
+        ba_raw: &[f32],
+        ssm_a: &[f32],
+        dt_bias: &[f32],
+        norm_w: &[f32],
+        num_v_heads: usize,
+        num_k_heads: usize,
+        head_v_dim: usize,
+        head_k_dim: usize,
+        kv_ratio: usize,
+        norm_eps: f32,
+        l2_eps: f32,
+        sigmoid_gate: bool,
+    ) -> Vec<f32> {
+        let mut output = vec![0.0f32; num_v_heads * head_v_dim];
+        let q_dim = num_k_heads * head_k_dim;
+        for vh in 0..num_v_heads {
+            let ba_kh = vh / kv_ratio;
+            let ba_r = vh % kv_ratio;
+            let group_offset = ba_kh * 2 * kv_ratio;
+            let beta_raw = ba_raw[group_offset + ba_r];
+            let alpha_raw = ba_raw[group_offset + kv_ratio + ba_r];
+            let beta = 1.0 / (1.0 + (-beta_raw).exp());
+            let gate_val = alpha_raw + dt_bias[vh];
+            let mut gate = if gate_val > 20.0 {
+                gate_val
+            } else {
+                (1.0 + gate_val.exp()).ln()
+            };
+            gate *= ssm_a[vh];
+
+            let qk_head = vh % num_k_heads;
+            let q_offset = qk_head * head_k_dim;
+            let k_offset = q_dim + qk_head * head_k_dim;
+            let v_offset = q_dim + q_dim + vh * head_v_dim;
+
+            let q_norm_sq: f32 = (0..head_k_dim)
+                .map(|i| conv_out[q_offset + i] * conv_out[q_offset + i])
+                .sum();
+            let q_inv_norm = 1.0 / (q_norm_sq + l2_eps).sqrt();
+            let q_scale = 1.0 / (head_k_dim as f32).sqrt();
+            let k_norm_sq: f32 = (0..head_k_dim)
+                .map(|i| conv_out[k_offset + i] * conv_out[k_offset + i])
+                .sum();
+            let k_inv_norm = 1.0 / (k_norm_sq + l2_eps).sqrt();
+
+            let s_off = vh * head_v_dim * head_k_dim;
+            let s = &mut ssm_state[s_off..s_off + head_v_dim * head_k_dim];
+            let decay = gate.exp().min(1e10);
+            for x in s.iter_mut() {
+                *x *= decay;
+            }
+            for vi in 0..head_v_dim {
+                let mut dot = 0.0f32;
+                for ki in 0..head_k_dim {
+                    dot += s[vi * head_k_dim + ki] * conv_out[k_offset + ki] * k_inv_norm;
+                }
+                let delta = (conv_out[v_offset + vi] - dot) * beta;
+                for ki in 0..head_k_dim {
+                    s[vi * head_k_dim + ki] += delta * conv_out[k_offset + ki] * k_inv_norm;
+                }
+            }
+            let o_offset = vh * head_v_dim;
+            for vi in 0..head_v_dim {
+                let mut dot = 0.0f32;
+                for ki in 0..head_k_dim {
+                    dot += s[vi * head_k_dim + ki] * conv_out[q_offset + ki] * q_inv_norm * q_scale;
+                }
+                output[o_offset + vi] = dot;
+            }
+            let ss: f32 = output[o_offset..o_offset + head_v_dim]
+                .iter()
+                .map(|x| x * x)
+                .sum();
+            let rms_inv = 1.0 / (ss / head_v_dim as f32 + norm_eps).sqrt();
+            for d in 0..head_v_dim {
+                let normed = output[o_offset + d] * rms_inv * norm_w[d % head_v_dim];
+                let z = gate_z[o_offset + d];
+                let act = if sigmoid_gate {
+                    1.0 / (1.0 + (-z).exp())
+                } else {
+                    z / (1.0 + (-z).exp())
+                };
+                output[o_offset + d] = normed * act;
+            }
+        }
+        output
+    }
+
+    /// Device `deltanet_recurrent` against the host reference for both gate
+    /// activations (silu and sigmoid) and a non-default eps pair, with a
+    /// non-trivial head geometry (4 v-heads : 2 k-heads, so `kv_ratio != 1`
+    /// exercises the modulo tiling and the grouped ba layout).
+    ///
+    /// The same test doubles as the regression proof for the pre-existing
+    /// callers: their `(Silu, l2_eps = 1e-6)` arm is compared to a host
+    /// reference that hardcodes the historical silu/1e-6 algorithm, and the
+    /// sigmoid / non-default-eps arms are asserted to *differ*, so a kernel
+    /// that ignored the new arguments could not pass vacuously.
+    #[test]
+    fn device_deltanet_recurrent_matches_host_for_both_gates() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("deltanet_recurrent parity") else {
+            return;
+        };
+        use crate::model::deltanet::DeltaNetGateActivation;
+
+        let (num_v_heads, num_k_heads) = (4usize, 2usize);
+        let (head_v_dim, head_k_dim) = (3usize, 5usize);
+        let kv_ratio = num_v_heads / num_k_heads;
+        let qkv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
+        let d_inner = num_v_heads * head_v_dim;
+        let ba_len = num_k_heads * 2 * kv_ratio;
+        let state_len = num_v_heads * head_v_dim * head_k_dim;
+
+        let conv_out = rnd(qkv_dim, 21);
+        let gate_z = rnd(d_inner, 22);
+        let ba_raw = rnd(ba_len, 23);
+        // Negative ssm_a makes the decay gate strictly decaying, so the state
+        // scale drifts instead of staying at 1.
+        let ssm_a: Vec<f32> = rnd(num_v_heads, 24)
+            .iter()
+            .map(|x| -0.5 - x.abs())
+            .collect();
+        let dt_bias = rnd(num_v_heads, 25);
+        let norm_w = rnd(head_k_dim.max(head_v_dim), 26);
+        let ssm0 = rnd(state_len, 27);
+
+        let config = vec![
+            num_v_heads as i32,
+            num_k_heads as i32,
+            head_v_dim as i32,
+            head_k_dim as i32,
+            kv_ratio as i32,
+            d_inner as i32,
+            qkv_dim as i32,
+        ];
+        let d_config = stream.clone_htod(&config).expect("config htod");
+        let d_conv = htod(&stream, &conv_out);
+        let d_gate = htod(&stream, &gate_z);
+        let d_ba = htod(&stream, &ba_raw);
+        let d_a = htod(&stream, &ssm_a);
+        let d_dt = htod(&stream, &dt_bias);
+        let d_norm = htod(&stream, &norm_w);
+
+        let combos = [
+            (DeltaNetGateActivation::Silu, false, 1e-6f32, 1e-6f32),
+            (DeltaNetGateActivation::Sigmoid, true, 1e-6f32, 1e-6f32),
+            (DeltaNetGateActivation::Silu, false, 1e-5f32, 1e-4f32),
+            (DeltaNetGateActivation::Sigmoid, true, 1e-5f32, 1e-4f32),
+        ];
+        // (label, output) for the sensitivity checks at the end.
+        let mut seen: Vec<(&str, Vec<f32>)> = Vec::new();
+
+        for (idx, &(act, sig, norm_eps, l2_eps)) in combos.iter().enumerate() {
+            let mut host_state = ssm0.clone();
+            let expected = host_deltanet_recurrent(
+                &mut host_state,
+                &conv_out,
+                &gate_z,
+                &ba_raw,
+                &ssm_a,
+                &dt_bias,
+                &norm_w,
+                num_v_heads,
+                num_k_heads,
+                head_v_dim,
+                head_k_dim,
+                kv_ratio,
+                norm_eps,
+                l2_eps,
+                sig,
+            );
+
+            let mut d_state = htod(&stream, &ssm0);
+            let mut d_out = alloc(&stream, d_inner);
+            kernels
+                .deltanet_recurrent(
+                    &stream,
+                    &mut d_state.slice_mut(..),
+                    &d_conv.slice(..),
+                    &d_gate.slice(..),
+                    &d_ba.slice(..),
+                    &d_a.slice(..),
+                    &d_dt.slice(..),
+                    &d_norm.slice(..),
+                    &mut d_out.slice_mut(..),
+                    &d_config.slice(..),
+                    num_v_heads,
+                    norm_eps,
+                    l2_eps,
+                    act,
+                )
+                .expect("device deltanet_recurrent");
+
+            let got_out = dtoh(&stream, &d_out.slice(..));
+            let got_state = dtoh(&stream, &d_state.slice(..));
+            assert!(
+                got_out.iter().all(|v| v.is_finite()),
+                "device output must be finite ({act:?}, l2_eps={l2_eps})"
+            );
+            let d_out_max = max_diff(&got_out, &expected);
+            let d_state_max = max_diff(&got_state, &host_state);
+            assert!(
+                d_out_max < 1e-5,
+                "deltanet_recurrent output mismatch for {act:?} norm_eps={norm_eps}                  l2_eps={l2_eps}: max diff {d_out_max}"
+            );
+            assert!(
+                d_state_max < 1e-5,
+                "deltanet_recurrent state mismatch for {act:?} norm_eps={norm_eps}                  l2_eps={l2_eps}: max diff {d_state_max}"
+            );
+            let label = match (idx, act) {
+                (0, _) => "silu/1e-6",
+                (1, _) => "sigmoid/1e-6",
+                (2, _) => "silu/1e-4",
+                _ => "sigmoid/1e-4",
+            };
+            seen.push((label, got_out));
+        }
+
+        // Sensitivity: the kernel must actually honour both new arguments, or
+        // the "existing callers unchanged" claim above would be vacuous.
+        let by = |want: &str| {
+            seen.iter()
+                .find(|(l, _)| *l == want)
+                .map(|(_, v)| v.clone())
+                .expect("combo present")
+        };
+        assert!(
+            max_diff(&by("silu/1e-6"), &by("sigmoid/1e-6")) > 1e-4,
+            "gate activation has no effect: silu and sigmoid agree"
+        );
+        assert!(
+            max_diff(&by("silu/1e-6"), &by("silu/1e-4")) > 1e-4,
+            "l2_eps has no effect: 1e-6 and 1e-4 agree"
+        );
     }
 
     /// Host reference transcribing `HcBlock::mix_inner`. `down`/`up`/`inject`
