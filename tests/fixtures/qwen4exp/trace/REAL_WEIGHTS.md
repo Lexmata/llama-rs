@@ -595,9 +595,9 @@ and both runs use the same tokenizer and greedy argmax.
   expected even in principle. The acceptance is the greedy token stream (via
   byte-identical decoded output). A future harness could print token ids and an
   f32-wire logit delta.
-- **CPU shards only.** `use_gpu = false`; a `Qwen4ExpGpu` shard is a later
-  task, and `--gpu --streaming` is refused (no MLA, no streamed-expert GPU
-  tier).
+- **CPU shards in the main run.** `use_gpu = false` there; the per-op CUDA
+  shard arm is the separate run below, and `--gpu --streaming` is refused (no
+  MLA, no streamed-expert GPU tier).
 - **PLE/QSA beyond this checkpoint.** The real checkpoint exercises neither a
   PLE layer nor a non-trivial QSA ratio; those paths are covered only by the
   in-process two-shard fixture paraphrase test
@@ -606,3 +606,52 @@ and both runs use the same tokenizer and greedy argmax.
 - The port's real-quant divergence from llama.cpp (activation quantization,
   above) is orthogonal: this acceptance compares the port against itself,
   single-node vs pipeline.
+
+---
+
+# GPU shards: per-op CUDA pipeline (Task 6, 2026-09-18)
+
+Same three-node topology as the CPU-shard run above, but each shard is started
+with `--gpu` and the cluster TOML sets `use_gpu = true`
+(`examples/cluster-qwen4exp-pipeline-gpu.toml`). There is no fused `qwen4exp`
+GPU engine, so each shard builds a per-op `CudaBackend`, uploads **only its own
+24-layer range** (not all 48), installs it as the shard backend, and drives the
+existing range forward through it. The coordinator head stays on CPU (no
+`--gpu` on `run`).
+
+**Result: byte-identical to single-node and to the CPU-shard run.**
+
+```
+sha256  single-node (CPU)   dde73857dd8e170691150bdc07961d28df7d90dff62b4d2f8d19f0798e4ec9c1  (111 bytes)
+sha256  CPU shards          dde73857dd8e170691150bdc07961d28df7d90dff62b4d2f8d19f0798e4ec9c1  (111 bytes)
+sha256  GPU shards (per-op) dde73857dd8e170691150bdc07961d28df7d90dff62b4d2f8d19f0798e4ec9c1  (111 bytes)
+```
+
+Same prompt `The quick brown fox jumps over the lazy dog.`, `-n 16 -t 0.0
+--ctx-len 512`, `wire_dtype = "bf16"`.
+
+Shard logs (with `RUST_LOG=llama_rs=info`) prove the device path, not a silent
+CPU fallback:
+
+```
+INFO Shard using CUDA backend: CUDA Device 0
+INFO Shard 'spark2' configured: layers 0..24, backend: cuda
+INFO Shard qwen4exp layers uploaded to CUDA (per-op path, 24 layers)
+```
+
+Both spark2 (`0..24`) and spark3 (`24..48`) logged the same (24 layers each).
+
+## Timing (16 tokens, wall clock, coordinator `/usr/bin/time -v`)
+
+| arm | wall | coordinator max RSS |
+|---|---|---|
+| single-node CPU | 44.0 s | 56.0 GB |
+| 3-node CPU shards | 29.0 s | 1.8 GB |
+| 3-node GPU shards (per-op) | 43.4 s / 48.9 s | 1.8 GB |
+
+**Honest:** the per-op GPU shards are slower than the CPU shards here (~43-49 s
+vs 29 s) and roughly single-node speed. There is no kernel fusion on this
+architecture; every projection is a host<->device transfer. The GPU-shard arm
+is a correctness/parity path, not an accelerator. The two GPU numbers are two
+runs (43.4 s without logging, 48.9 s with `RUST_LOG=info`); spark3's layer load
+also ran alongside an unrelated V4.1 expert-shard occupying ~77 GB on that host.
