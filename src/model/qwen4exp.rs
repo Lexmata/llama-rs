@@ -6773,7 +6773,7 @@ pub(crate) mod tests {
             model.token_embedding().name().unwrap().to_string(),
             model.output().weight.name().unwrap().to_string(),
         ];
-        let mut push_hc = |hc: &HcBlock, names: &mut Vec<String>| {
+        let push_hc = |hc: &HcBlock, names: &mut Vec<String>| {
             names.push(hc.down.weight.name().unwrap().to_string());
             names.push(hc.up.weight.name().unwrap().to_string());
             if let Some(inject) = &hc.inject {
