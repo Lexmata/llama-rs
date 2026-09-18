@@ -2731,12 +2731,96 @@ fn load_qwen4exp_attention(
     )
 }
 
+/// The 1-D RoPE inverse-frequency table a `qwen4exp` attention layer uses.
+///
+/// ggml's IMROPE for a text position stream is the standard
+/// `base^(-2i/n_dims)` schedule (see [`build_standard_inv_freq`]). Exposed so a
+/// shard/coordinator can build a [`Qwen4ExpForwardEnv`] without duplicating the
+/// schedule (and its IM-RoPE equivalence reasoning).
+pub fn qwen4exp_attention_inv_freq(config: &ModelConfig) -> Vec<f32> {
+    build_standard_inv_freq(
+        config.rope_config.n_dims,
+        config.rope_config.freq_base,
+        config.rope_config.freq_scale,
+    )
+}
+
+/// Gather `token_embd.weight` rows for `tokens` into a token-major
+/// `[tokens.len(), n_embd]` buffer, so row `t` is the embedding of `tokens[t]`
+/// (the oracle gathers by token id via `build_inp_embd`). Non-F32 weights are
+/// dequantized once per call; only the rows actually needed are read.
+///
+/// Shared by [`Qwen4ExpModel::embed_tokens`] and [`Qwen4ExpHead::embed`] so a
+/// coordinator reproduces the single-node gather exactly.
+pub fn gather_token_embeddings(
+    table: &Tensor,
+    vocab: usize,
+    n_embd: usize,
+    tokens: &[u32],
+    backend: &dyn Backend,
+) -> ModelResult<Vec<f32>> {
+    for &t in tokens {
+        if t as usize >= vocab {
+            return Err(ModelError::InvalidMetadata {
+                key: "token".into(),
+                message: format!("Token ID {t} exceeds vocab size {vocab}"),
+            });
+        }
+    }
+    let dequant;
+    let values: &[f32] = if table.dtype() == DType::F32 {
+        table.as_f32()?
+    } else {
+        let mut buf = Tensor::zeros(vec![table.numel()], DType::F32);
+        backend.dequantize(table, &mut buf)?;
+        dequant = buf;
+        dequant.as_f32()?
+    };
+    let mut gathered = Vec::with_capacity(tokens.len() * n_embd);
+    for &t in tokens {
+        let start = t as usize * n_embd;
+        let end = start + n_embd;
+        if end > values.len() {
+            return Err(ModelError::InvalidMetadata {
+                key: "embedding".into(),
+                message: format!(
+                    "Embedding index out of bounds: token_idx={t}, end={end}, \
+                     embedding_len={}",
+                    values.len()
+                ),
+            });
+        }
+        gathered.extend_from_slice(&values[start..end]);
+    }
+    Ok(gathered)
+}
+
+/// Refuse `qwen4exp.expert_weights_scale != 1.0` on every path that builds the
+/// MoE layers.
+///
+/// The oracle threads the scale into `build_moe_ffn` (`qwen4exp.cpp:1003`); the
+/// generic `MoeLayer` has no such scale, so a non-unit value would silently
+/// scale every routed expert wrong. `build_qwen4exp_model`,
+/// `load_qwen4exp_layers_in` and `build_qwen4exp_head` all route through here,
+/// so a shard cannot bypass the single-node refusal.
+fn validate_qwen4exp_moe_scale(qe: &Qwen4ExpConfig) -> ModelResult<()> {
+    if qe.expert_weights_scale != 1.0 {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp.expert_weights_scale = {} is not modeled by the CPU MoE forward \
+             (the oracle passes it to build_moe_ffn); refusing rather than computing \
+             unscaled routed experts",
+            qe.expert_weights_scale
+        )));
+    }
+    Ok(())
+}
+
 /// The head of a `qwen4exp` model: the token embedding, the final norm and the
 /// output projection.
 ///
 /// The final norm *is* `hc_head` (there is no `output_norm.weight`); it mixes
 /// the hyper-connection streams down to `[n_embd, T]`. A pipeline coordinator
-/// owns these three pieces and applies them to the last shard's hidden state.
+/// owns these pieces and applies them to the last shard's hidden state.
 #[derive(Debug)]
 pub struct Qwen4ExpHead {
     /// `token_embd.weight` (or its source), gathered by token id.
@@ -2745,6 +2829,25 @@ pub struct Qwen4ExpHead {
     pub hc_head: HcBlock,
     /// `output.weight`, or the tied token embedding when the file omits it.
     pub output: Linear,
+    /// Vocab width, for [`embed`](Self::embed)'s id check.
+    pub vocab_size: usize,
+    /// Hidden width, for [`embed`](Self::embed)'s row stride.
+    pub hidden_size: usize,
+}
+
+impl Qwen4ExpHead {
+    /// Gather the token embedding rows for `tokens`, identical to the
+    /// single-node [`Qwen4ExpModel::embed_tokens`]. A coordinator uses this to
+    /// build shard 0's widened residual.
+    pub fn embed(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Vec<f32>> {
+        gather_token_embeddings(
+            &self.token_embedding,
+            self.vocab_size,
+            self.hidden_size,
+            tokens,
+            backend,
+        )
+    }
 }
 
 /// Build only the head pieces of a `qwen4exp` model, for a coordinator that
@@ -2756,10 +2859,17 @@ pub fn build_qwen4exp_head(
     source: &dyn ModelSource,
     config: &ModelConfig,
 ) -> ModelResult<Qwen4ExpHead> {
+    let arch = source.architecture();
+    if !matches!(arch, Architecture::Qwen4Exp) {
+        return Err(ModelError::UnsupportedArchitecture(format!(
+            "build_qwen4exp_head needs Qwen4Exp, got {arch:?}"
+        )));
+    }
     let qe = config
         .qwen4exp
         .as_ref()
         .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
+    validate_qwen4exp_moe_scale(qe)?;
     let token_embedding = source.load_tensor("token_embd.weight")?;
     let output = match source.try_load_tensor("output.weight")? {
         Some(w) => Linear::new(w, None)?,
@@ -2779,6 +2889,8 @@ pub fn build_qwen4exp_head(
         token_embedding,
         hc_head,
         output,
+        vocab_size: config.vocab_size,
+        hidden_size: config.hidden_size,
     })
 }
 
@@ -2795,6 +2907,12 @@ pub fn load_qwen4exp_layers_in(
     range: std::ops::Range<usize>,
     config: &ModelConfig,
 ) -> ModelResult<Vec<Qwen4ExpLayer>> {
+    let arch = source.architecture();
+    if !matches!(arch, Architecture::Qwen4Exp) {
+        return Err(ModelError::UnsupportedArchitecture(format!(
+            "load_qwen4exp_layers_in needs Qwen4Exp, got {arch:?}"
+        )));
+    }
     let num_layers = config.num_layers;
     if range.end > num_layers {
         return Err(ModelError::ConfigError(format!(
@@ -2806,6 +2924,7 @@ pub fn load_qwen4exp_layers_in(
         .qwen4exp
         .as_ref()
         .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
+    validate_qwen4exp_moe_scale(qe)?;
     if qe.recurrent_layers.len() != num_layers || qe.ple_layers.len() != num_layers {
         return Err(ModelError::InvalidMetadata {
             key: "qwen4exp.attention.recurrent_layers".into(),
@@ -2875,10 +2994,12 @@ pub fn load_qwen4exp_layers_in(
 }
 
 /// Immutable, model-wide pieces a range forward reads besides the layers
-/// themselves: the hyper-connection stream count and the PLE geometry/table.
+/// themselves: the hyper-connection stream count, the PLE geometry/table and
+/// the RoPE inverse-frequency table.
 ///
 /// A shard builds the same values from its config (and PLE table, when it owns
-/// the PLE layer) via [`Qwen4ExpForwardEnv::from_model`] or by hand.
+/// the PLE layer) via [`Qwen4ExpForwardEnv::new`]; the single-node model uses
+/// [`Qwen4ExpForwardEnv::from_model`].
 pub struct Qwen4ExpForwardEnv<'a> {
     /// Hyper-connection residual streams.
     pub hc_count: usize,
@@ -2886,15 +3007,35 @@ pub struct Qwen4ExpForwardEnv<'a> {
     pub ple_geometry: &'a PleHashGeometry,
     /// PLE table, `Some` iff the model has a PLE layer.
     pub ple_table: Option<&'a PleTable>,
+    /// The 1-D RoPE inverse-frequency table every attention layer uses (see
+    /// [`qwen4exp_attention_inv_freq`]).
+    pub inv_freq: Vec<f32>,
 }
 
 impl<'a> Qwen4ExpForwardEnv<'a> {
+    /// Build from a config and the PLE pieces, for a shard/coordinator that has
+    /// no assembled model.
+    pub fn new(
+        hc_count: usize,
+        ple_geometry: &'a PleHashGeometry,
+        ple_table: Option<&'a PleTable>,
+        config: &ModelConfig,
+    ) -> Self {
+        Self {
+            hc_count,
+            ple_geometry,
+            ple_table,
+            inv_freq: qwen4exp_attention_inv_freq(config),
+        }
+    }
+
     /// Borrow the model-wide fields out of an assembled model.
     pub fn from_model(model: &'a Qwen4ExpModel) -> Self {
         Self {
             hc_count: model.hc_count,
             ple_geometry: &model.ple_geometry,
             ple_table: model.ple_table.as_ref(),
+            inv_freq: model.attention_inv_freq(),
         }
     }
 }
@@ -2931,31 +3072,32 @@ fn ple_row_indices(
     Ok(rows)
 }
 
-/// Run the per-layer body of a `qwen4exp` forward over `layers[range]`,
-/// returning the updated residual `[n_embd, hc, n]`.
+/// Run the per-layer body of a `qwen4exp` forward over every layer in
+/// `layers`, returning the updated residual `[n_embd, hc, n]`.
 ///
 /// This is the loop [`Qwen4ExpModel::run_impl`] used to inline. Single-node
-/// passes the whole layer vector and `0..layers.len()`; a pipeline shard
-/// passes its loaded range. `state` and `recurrent` are indexed by the layer's
-/// position *within `layers`*, so they must come from
+/// passes the whole layer vector; a pipeline shard passes the vector
+/// [`load_qwen4exp_layers_in`] returned for its absolute range. There is no
+/// range parameter: the slice *is* the range, so a caller cannot pass a
+/// model-absolute range and index past the end. `state` and `recurrent` are
+/// indexed by the layer's position within `layers`, so they must come from
 /// [`Qwen4ExpSequenceState::for_layers`] over the same slice. `tokens` is the
 /// current chunk and `base_pos` its first absolute position; `residual` is the
-/// widened embedding for that chunk.
+/// widened embedding for that chunk (`[hidden_size, env.hc_count, tokens.len()]`,
+/// as built by the model's embedding widening or [`Qwen4ExpHead::embed`]).
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4exp_forward_range(
     env: &Qwen4ExpForwardEnv<'_>,
     layers: &[Qwen4ExpLayer],
-    range: std::ops::Range<usize>,
     tokens: &[u32],
     base_pos: usize,
     residual: Tensor,
     state: &mut Qwen4ExpState,
     recurrent: &mut Option<RecurrentState>,
-    inv_freq: &[f32],
     backend: &dyn Backend,
 ) -> ModelResult<Tensor> {
     qwen4exp_forward_range_impl(
-        env, layers, range, tokens, base_pos, residual, state, recurrent, inv_freq, backend, None,
+        env, layers, tokens, base_pos, residual, state, recurrent, backend, None,
     )
 }
 
@@ -2966,23 +3108,29 @@ pub fn qwen4exp_forward_range(
 pub(crate) fn qwen4exp_forward_range_impl(
     env: &Qwen4ExpForwardEnv<'_>,
     layers: &[Qwen4ExpLayer],
-    range: std::ops::Range<usize>,
     tokens: &[u32],
     base_pos: usize,
     residual: Tensor,
     state: &mut Qwen4ExpState,
     recurrent: &mut Option<RecurrentState>,
-    inv_freq: &[f32],
     backend: &dyn Backend,
     mut trace: Option<&mut Vec<Qwen4ExpTrace>>,
 ) -> ModelResult<Tensor> {
     let n = tokens.len();
-    let n_embd = residual.shape()[0];
+    let shape = residual.shape();
+    let expected = vec![*shape.first().unwrap_or(&0), env.hc_count, n];
+    if shape.len() != 3 || shape[1] != env.hc_count || shape[2] != n {
+        return Err(ModelError::TensorShapeMismatch {
+            name: "qwen4exp residual".into(),
+            expected,
+            got: shape.to_vec(),
+        });
+    }
+    let n_embd = shape[0];
     let hc = env.hc_count;
     let mut res = residual;
 
-    for layer_idx in range {
-        let layer = &layers[layer_idx];
+    for (layer_idx, layer) in layers.iter().enumerate() {
         let li = layer_idx as i32;
         if let Some(ple) = layer.ple.as_ref() {
             let rows = ple_row_indices(env.ple_geometry, &state.ple_tokens, tokens, base_pos)?;
@@ -3045,7 +3193,14 @@ pub(crate) fn qwen4exp_forward_range_impl(
         }
 
         let block_out = mixer_forward(
-            layer, &mixed, base_pos, layer_idx, state, recurrent, inv_freq, backend,
+            layer,
+            &mixed,
+            base_pos,
+            layer_idx,
+            state,
+            recurrent,
+            &env.inv_freq,
+            backend,
         )?;
         if let Some(out) = trace.as_mut() {
             let name = match &layer.mixer {
@@ -3149,15 +3304,8 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
     // The oracle threads `expert_weights_scale` into `build_moe_ffn`
     // (qwen4exp.cpp:1003); the generic `MoeLayer` has no such scale, so a
     // non-unit value is refused rather than silently ignored (which would
-    // scale every routed expert wrong).
-    if qe.expert_weights_scale != 1.0 {
-        return Err(ModelError::ConfigError(format!(
-            "qwen4exp.expert_weights_scale = {} is not modeled by the CPU MoE forward \
-             (the oracle passes it to build_moe_ffn); refusing rather than computing \
-             unscaled routed experts",
-            qe.expert_weights_scale
-        )));
-    }
+    // scale every routed expert wrong). The shard entry points check it too.
+    validate_qwen4exp_moe_scale(&qe)?;
     let num_layers = config.num_layers;
     if qe.recurrent_layers.len() != num_layers || qe.ple_layers.len() != num_layers {
         return Err(ModelError::InvalidMetadata {
@@ -3248,60 +3396,21 @@ impl Qwen4ExpModel {
     }
 
     /// The 1-D RoPE inverse-frequency table `run` passes to every attention
-    /// layer. ggml's IMROPE for a text position stream is the standard
-    /// `base^(-2i/n_dims)` schedule (see [`build_standard_inv_freq`]); the
-    /// test pins this so a regression here fails now, not only at Task 7
-    /// oracle parity.
+    /// layer, via [`qwen4exp_attention_inv_freq`].
     fn attention_inv_freq(&self) -> Vec<f32> {
-        build_standard_inv_freq(
-            self.config.rope_config.n_dims,
-            self.config.rope_config.freq_base,
-            self.config.rope_config.freq_scale,
-        )
+        qwen4exp_attention_inv_freq(&self.config)
     }
 
-    /// Gather the `token_embd.weight` rows for `tokens` into a token-major
-    /// `[tokens.len(), n_embd]` buffer, so row `t` is the embedding of
-    /// `tokens[t]` (the oracle gathers by token id via `build_inp_embd`).
-    /// Non-F32 weights are dequantized once per call; only the rows actually
-    /// needed are read.
+    /// Gather the `token_embd.weight` rows for `tokens`; see
+    /// [`gather_token_embeddings`].
     fn embed_tokens(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Vec<f32>> {
-        let vocab = self.config.vocab_size;
-        let n_embd = self.config.hidden_size;
-        for &t in tokens {
-            if t as usize >= vocab {
-                return Err(ModelError::InvalidMetadata {
-                    key: "token".into(),
-                    message: format!("Token ID {t} exceeds vocab size {vocab}"),
-                });
-            }
-        }
-        let dequant;
-        let table: &[f32] = if self.token_embedding.dtype() == DType::F32 {
-            self.token_embedding.as_f32()?
-        } else {
-            let mut buf = Tensor::zeros(vec![self.token_embedding.numel()], DType::F32);
-            backend.dequantize(&self.token_embedding, &mut buf)?;
-            dequant = buf;
-            dequant.as_f32()?
-        };
-        let mut gathered = Vec::with_capacity(tokens.len() * n_embd);
-        for &t in tokens {
-            let start = t as usize * n_embd;
-            let end = start + n_embd;
-            if end > table.len() {
-                return Err(ModelError::InvalidMetadata {
-                    key: "embedding".into(),
-                    message: format!(
-                        "Embedding index out of bounds: token_idx={t}, end={end}, \
-                         embedding_len={}",
-                        table.len()
-                    ),
-                });
-            }
-            gathered.extend_from_slice(&table[start..end]);
-        }
-        Ok(gathered)
+        gather_token_embeddings(
+            &self.token_embedding,
+            self.config.vocab_size,
+            self.config.hidden_size,
+            tokens,
+            backend,
+        )
     }
 
     /// Fresh per-sequence caches for every attention and PLE layer, indexed by
@@ -3367,27 +3476,23 @@ impl Qwen4ExpModel {
                 }
             }
         }
-        let inv_freq = self.attention_inv_freq();
-
         let (q4_state, recurrent_state) = (&mut ctx.qwen4exp_state, &mut ctx.recurrent_state);
         if q4_state.is_none() {
             *q4_state = Some(self.init_state()?);
         }
         let state = q4_state.as_mut().expect("initialized above");
 
-        // The single-node forward is the whole range over the whole layer
-        // vector, run through the same range function a pipeline shard calls.
+        // The single-node forward runs the whole layer vector through the same
+        // function a pipeline shard calls.
         let env = Qwen4ExpForwardEnv::from_model(self);
         res = qwen4exp_forward_range_impl(
             &env,
             &self.layers,
-            0..self.layers.len(),
             tokens,
             base_pos,
             res,
             state,
             recurrent_state,
-            &inv_freq,
             backend,
             trace.as_deref_mut(),
         )?;
@@ -5681,8 +5786,10 @@ pub(crate) mod tests {
         let backend = CpuBackend::new();
         let env = Qwen4ExpForwardEnv::from_model(&model);
         let head = build_qwen4exp_head(&loader, &config).unwrap();
-        let inv_freq = model.attention_inv_freq();
-        let emb = model.embed_tokens(&tokens, &backend).unwrap();
+        // The coordinator reconstructs the widened embedding through the head,
+        // not the model.
+        let emb = head.embed(&tokens, &backend).unwrap();
+        assert_eq!(emb, model.embed_tokens(&tokens, &backend).unwrap());
 
         // Whole-range load: 0..4 in one call, one state.
         let all = load_qwen4exp_layers_in(&loader, 0..4, &config).unwrap();
@@ -5692,13 +5799,11 @@ pub(crate) mod tests {
         let res = qwen4exp_forward_range(
             &env,
             &all,
-            0..all.len(),
             &tokens,
             0,
             widen(&emb, n_embd, hc, n),
             &mut whole.qwen4exp,
             &mut whole.recurrent,
-            &inv_freq,
             &backend,
         )
         .unwrap();
@@ -5722,26 +5827,22 @@ pub(crate) mod tests {
         let res = qwen4exp_forward_range(
             &env,
             &lo,
-            0..lo.len(),
             &tokens,
             0,
             widen(&emb, n_embd, hc, n),
             &mut lo_state.qwen4exp,
             &mut lo_state.recurrent,
-            &inv_freq,
             &backend,
         )
         .unwrap();
         let res = qwen4exp_forward_range(
             &env,
             &hi,
-            0..hi.len(),
             &tokens,
             0,
             res,
             &mut hi_state.qwen4exp,
             &mut hi_state.recurrent,
-            &inv_freq,
             &backend,
         )
         .unwrap();
@@ -5769,10 +5870,74 @@ pub(crate) mod tests {
             "two contiguous shards must match the single-node logits"
         );
 
-        // Reset forgets the sequence.
+        // A residual whose token axis disagrees with `tokens` is refused
+        // before any state is touched, not read out of bounds.
+        let err = qwen4exp_forward_range(
+            &env,
+            &all,
+            &tokens,
+            0,
+            Tensor::zeros(vec![n_embd, hc, n + 1], DType::F32),
+            &mut whole.qwen4exp,
+            &mut whole.recurrent,
+            &backend,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ModelError::TensorShapeMismatch { .. }),
+            "a mis-shaped residual must be a shape error, got {err:?}"
+        );
+
+        // Reset forgets the sequence: no tokens, no live K/V cells, a zeroed
+        // PLE conv history and zeroed recurrent state.
         whole.reset();
         assert!(whole.qwen4exp.ple_tokens.is_empty());
         assert!(whole.qwen4exp.caches.iter().flatten().all(|c| c.n_kv == 0));
+        assert!(
+            whole
+                .qwen4exp
+                .ple_history
+                .iter()
+                .flatten()
+                .all(|h| h.as_slice().iter().all(|v| *v == 0.0))
+        );
+        for state in whole
+            .recurrent
+            .iter()
+            .flat_map(|r| r.states.iter().flatten())
+        {
+            if let RecurrentLayerState::DeltaNet(d) = state {
+                assert!(d.conv_state.iter().all(|v| *v == 0.0));
+                assert!(d.ssm_state.iter().all(|v| *v == 0.0));
+            }
+        }
+        // Re-running after reset must reproduce the single-node logits, so a
+        // reset that left stale K/V or PLE history behind would fail here.
+        let res = qwen4exp_forward_range(
+            &env,
+            &all,
+            &tokens,
+            0,
+            widen(&emb, n_embd, hc, n),
+            &mut whole.qwen4exp,
+            &mut whole.recurrent,
+            &backend,
+        )
+        .unwrap();
+        let (hidden, _) = head.hc_head.mix(&res, hc, &backend).unwrap();
+        let mut reset_logits = Tensor::zeros(vec![QE_VOCAB], DType::F32);
+        head.output
+            .forward_no_bias(
+                &Qwen4ExpModel::last_column(&hidden).unwrap(),
+                &mut reset_logits,
+                &backend,
+            )
+            .unwrap();
+        assert_eq!(
+            reset_logits.as_f32().unwrap(),
+            want.as_f32().unwrap(),
+            "a reset sequence must reproduce the single-node logits"
+        );
     }
 
     /// The synthetic `qwen4exp` GGUF loads through the real loader and the
@@ -5930,8 +6095,9 @@ pub(crate) mod tests {
 
     /// The oracle threads `hparams.expert_weights_scale` into `build_moe_ffn`
     /// (qwen4exp.cpp:1003); this CPU forward does not model it. A file that
-    /// sets it to something other than 1.0 must be refused at build, never
-    /// silently run with unscaled routed experts.
+    /// sets it to something other than 1.0 must be refused at every load entry
+    /// point — the single-node build, the coordinator's head builder and the
+    /// shard's range loader — never silently run with unscaled routed experts.
     #[test]
     fn qwen4exp_rejects_non_unit_expert_weights_scale() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -5948,11 +6114,20 @@ pub(crate) mod tests {
             2.5,
             "the key must be parsed, not ignored"
         );
-        let err = build_qwen4exp_model(&loader)
-            .expect_err("a non-unit expert_weights_scale must refuse the build");
-        let msg = err.to_string();
-        assert!(msg.contains("expert_weights_scale"), "{msg}");
-        assert!(msg.contains("2.5"), "{msg}");
+        let cfg = loader.config().clone();
+        let errs = [
+            ("build", build_qwen4exp_model(&loader).unwrap_err()),
+            ("head", build_qwen4exp_head(&loader, &cfg).unwrap_err()),
+            (
+                "layer range",
+                load_qwen4exp_layers_in(&loader, 0..cfg.num_layers, &cfg).unwrap_err(),
+            ),
+        ];
+        for (what, err) in errs {
+            let msg = err.to_string();
+            assert!(msg.contains("expert_weights_scale"), "{what}: {msg}");
+            assert!(msg.contains("2.5"), "{what}: {msg}");
+        }
     }
 
     /// An absent `expert_weights_scale` is the upstream default 1.0, which the
