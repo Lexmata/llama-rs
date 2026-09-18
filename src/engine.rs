@@ -4536,9 +4536,10 @@ mod tests {
     }
 
     /// Oracle-parity harness (not an assertion): writes the tiny qwen4exp
-    /// fixture to `QWEN4EXP_FIXTURE_OUT` so the pinned llama.cpp build can be
-    /// run on the exact same bytes. `#[ignore]`d — it exists only to produce
-    /// the input for the parity comparison below.
+    /// fixture to `QWEN4EXP_FIXTURE_OUT` so the committed llama.cpp harnesses
+    /// (`tests/fixtures/qwen4exp/ref_probe.c`, `ref_oracle.c`) can be run on the
+    /// exact same bytes and the committed reference logits regenerated.
+    /// `#[ignore]`d — it exists to maintain the tracked fixtures, not to test.
     #[test]
     #[ignore = "manual oracle harness; writes the fixture for llama.cpp"]
     fn write_qwen4exp_fixture_for_oracle() {
@@ -4552,22 +4553,38 @@ mod tests {
         );
     }
 
-    /// Oracle parity, opt-in. `QWEN4EXP_REFERENCE_DIR` must hold a
-    /// `manifest.txt` with one `<comma-token-ids> <logits-file>` line per
-    /// probe, and the logits files, all produced by the pinned llama.cpp build
-    /// (`972d2313bc0bf0a45f634f77d95c9fb03aeab12c`, whose
-    /// `src/models/qwen4exp.cpp` is byte-identical to the porting oracle) on
-    /// the same fixture. For each probe the greedy (argmax) token must match
-    /// and every logit must agree to 1e-2 absolute. Multiple prompt lengths
-    /// and token ids exercise different PLE history and cache positions, so a
-    /// wrong gate/norm/PLE composition shows up as an O(1) difference rather
-    /// than passing on a coincidental argmax. Skipped when the env var is
-    /// unset; a green run here is fixture parity, not the real-quant figure.
+    /// Oracle parity against the committed reference logits, run by default so
+    /// a forward regression fails CI.
+    ///
+    /// The reference files in `tests/fixtures/qwen4exp/` were produced by the
+    /// pinned llama.cpp build `972d2313bc0bf0a45f634f77d95c9fb03aeab12c`
+    /// (whose `src/models/qwen4exp.cpp` is byte-identical to the porting
+    /// oracle) with a **F32 KV cache** (`ref_probe.c`/`ref_oracle.c` pin
+    /// `type_k = type_v = GGML_TYPE_F32` to match this crate's cache; llama.cpp
+    /// defaults to F16). Pinning F32 gave byte-identical reference logits, so
+    /// the KV dtype is *not* a source of the residual below.
+    ///
+    /// **This is greedy parity, not bit-exact parity.** On the tiny random
+    /// fixture the argmax token matches llama.cpp on every probe (and the
+    /// multi-step greedy sequence is byte-identical), but the raw logits carry
+    /// a real, structured residual of up to ~4.7e-4 relative (`~5e-4`
+    /// absolute on logits of ~5). That is ~1000x larger than llama.cpp's own
+    /// SIMD-vs-scalar f32 rounding on the same model (~1.7e-7 relative), and
+    /// is unchanged by the KV dtype, thread count, or flash-attention setting,
+    /// so it is a genuine small numerical difference in this forward whose
+    /// root cause is not yet located. The `1e-3` relative ceiling below is
+    /// therefore a **regression gate** (it catches any error >= 2x the known
+    /// residual), not evidence of bit-exactness; tightening it requires
+    /// locating and fixing the residual first.
+    ///
+    /// Multiple prompt lengths and token ids exercise different PLE history and
+    /// cache positions, so a wrong gate/norm/PLE composition shows up as an
+    /// O(1) difference rather than passing on a coincidental argmax. A green
+    /// run is fixture parity on a random-weight tiny model; the real-quant
+    /// figure (top-1 >= 98% over 512 prose tokens) is not measured here.
     #[test]
-    fn qwen4exp_matches_llama_cpp_reference_when_available() {
-        let Ok(dir) = std::env::var("QWEN4EXP_REFERENCE_DIR") else {
-            return;
-        };
+    fn qwen4exp_matches_llama_cpp_reference() {
+        const REF_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen4exp");
         use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
         let fixture_dir = tempfile::TempDir::new().unwrap();
         let path = fixture_dir.path().join("tiny_qwen4exp.gguf");
@@ -4578,7 +4595,7 @@ mod tests {
         })
         .expect("parity fixture must load");
 
-        let manifest = std::fs::read_to_string(format!("{dir}/manifest.txt"))
+        let manifest = std::fs::read_to_string(format!("{REF_DIR}/manifest.txt"))
             .expect("read reference manifest");
         // First-maximum wins, matching the reference harness's `>` scan (Rust's
         // `max_by` returns the *last* maximum on a tie, which could pick a
@@ -4609,7 +4626,7 @@ mod tests {
                 .forward(&prompt, &mut ctx)
                 .expect("parity probe must forward");
             let ours = logits.as_f32().unwrap();
-            let text = std::fs::read_to_string(format!("{dir}/{logits_file}"))
+            let text = std::fs::read_to_string(format!("{REF_DIR}/{logits_file}"))
                 .expect("read reference logits");
             let theirs: Vec<f32> = text
                 .split_whitespace()
@@ -4627,17 +4644,24 @@ mod tests {
                 .zip(&theirs)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
+            let max_ref = theirs.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let rel = max_abs / max_ref;
             eprintln!(
                 "qwen4exp oracle parity prompt={prompt:?}: ours top={ours_top} \
-                 llama.cpp top={theirs_top} max_abs_diff={max_abs}"
+                 llama.cpp top={theirs_top} max_abs={max_abs} rel={rel}"
             );
             assert_eq!(
                 ours_top, theirs_top,
                 "greedy (argmax) token must match llama.cpp for prompt {prompt:?}"
             );
+            // Regression ceiling, not a bit-exactness proof: the known residual
+            // is <= 4.7e-4 relative (see the doc comment). 1e-3 catches any
+            // error at least twice as large, and fails a wrong-but-small
+            // scale/norm factor of that size.
             assert!(
-                max_abs < 1e-2,
-                "logits must agree to 1e-2 absolute for prompt {prompt:?}; got {max_abs}"
+                rel < 1e-3,
+                "logits must agree to 1e-3 relative for prompt {prompt:?}; \
+                 got {rel} (max_abs {max_abs}, max_ref {max_ref})"
             );
             probes += 1;
         }
@@ -4647,7 +4671,7 @@ mod tests {
         // (one token id per line, starting from the [1, 2, 3] prompt): the
         // acceptance wording is "CPU greedy output byte-identical", so compare
         // the emitted sequence token-for-token, not just the first argmax.
-        if let Ok(text) = std::fs::read_to_string(format!("{dir}/greedy.tokens")) {
+        if let Ok(text) = std::fs::read_to_string(format!("{REF_DIR}/greedy.tokens")) {
             let expected: Vec<u32> = text
                 .lines()
                 .filter(|l| !l.trim().is_empty())

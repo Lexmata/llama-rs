@@ -45,9 +45,11 @@ pub enum Architecture {
     ///
     /// `uses_mla()` is deliberately false: QSA is sparse full attention, not
     /// MLA, and returning true would route this into the MLA config builders
-    /// at `loader.rs:1928`. `is_hybrid_linear_attention()` is true, which is
-    /// what makes `unimplemented_forward_path_reason()` refuse the load until
-    /// the forward path lands.
+    /// at `loader.rs:1928`. `is_hybrid_linear_attention()` is true (the layer
+    /// schedule interleaves GDN and QSA), but it is *not* what gates the load:
+    /// the CPU forward path landed in Phase 2, so
+    /// `unimplemented_forward_path_reason()` returns `None` and the engine
+    /// dispatches to `select_qwen4exp_model`.
     Qwen4Exp,
 
     // Phi family
