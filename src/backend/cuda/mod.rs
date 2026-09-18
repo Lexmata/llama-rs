@@ -63,6 +63,9 @@ pub mod gpu_only;
 pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
+/// Fused Qwen3.8-Flash-Next engine (Plan 5). Not yet dispatched; Task 3 wires
+/// `Engine::select_qwen4exp_model` to try it before the per-op path.
+pub(crate) mod qwen4exp_gpu;
 /// Fused DeepSeek-V4.1-Flash engine. Separate from [`v4_gpu`] because the
 /// V4 engine's per-layer state layout is keyed to V4's ratio vocabulary
 /// `{0, 4, 128}`; V4.1's is `{0, 1, 2}` (see the module docs).

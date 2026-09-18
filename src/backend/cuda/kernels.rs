@@ -3472,7 +3472,7 @@ pub(crate) fn validate_hc_quant_weight(
     byte_len: usize,
 ) -> BackendResult<()> {
     let block_size = dtype.block_size();
-    if block_size == 0 || k % block_size != 0 {
+    if block_size == 0 || !k.is_multiple_of(block_size) {
         return Err(BackendError::OperationFailed(format!(
             "hc matmul: quantized {dtype:?} weight needs k % block_size == 0 \
              (block_size {block_size}), got k={k}"

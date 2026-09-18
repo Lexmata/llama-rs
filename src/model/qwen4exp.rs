@@ -402,6 +402,45 @@ pub fn hc_combine(
     Ok(out)
 }
 
+/// Device seam for the hyper-connection read/write, mirroring
+/// `V41DenseAttnHook`: [`qwen4exp_forward_range`] stays the single
+/// orchestrator (CPU and GPU share one control flow), and a fused engine
+/// overrides only the four per-layer [`HcBlock`] invocations with the Task-1
+/// device kernels. The default methods are the host path, so a `None` hook
+/// (every production caller and the oracle-trace harness) is byte-identical
+/// to the pre-hook forward.
+///
+/// `hc_mix`/`hc_combine` take `&mut self` because a fused implementor owns a
+/// device scratch arena it copies the residual into and out of; a stateless
+/// host implementor ignores the mutability.
+pub trait Qwen4ExpHcHook {
+    /// Read `(mixed, inject)` (`[n_embd, T]`, `[hc, T]`) out of the
+    /// `[n_embd, hc, T]` residual using `block`. Default: the host path.
+    fn hc_mix(
+        &mut self,
+        block: &HcBlock,
+        residual: &Tensor,
+        hc: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<(Tensor, Tensor)> {
+        block.mix_inner(residual, hc, backend, None)
+    }
+
+    /// Write the `[n_embd, T]` `block_out` back into the residual with the
+    /// per-stream scatter weights from `inject` (`[hc, T]`). Default: the
+    /// host path.
+    fn hc_combine(
+        &mut self,
+        residual: &Tensor,
+        block_out: &Tensor,
+        inject: &Tensor,
+        hc: usize,
+        backend: &dyn Backend,
+    ) -> ModelResult<Tensor> {
+        hc_combine(residual, block_out, inject, hc, backend)
+    }
+}
+
 /// One captured `qwen4exp` activation from [`Qwen4ExpModel::run_with_trace`].
 ///
 /// `data` is flattened in **ggml column-major order** (dim 0 fastest), which
@@ -3212,7 +3251,16 @@ pub fn qwen4exp_forward_range(
     backend: &dyn Backend,
 ) -> ModelResult<Tensor> {
     qwen4exp_forward_range_impl(
-        env, layers, tokens, base_pos, residual, state, recurrent, backend, None,
+        env,
+        layers,
+        tokens,
+        base_pos,
+        residual,
+        state,
+        recurrent,
+        backend,
+        None,
+        None::<&mut dyn Qwen4ExpHcHook>,
     )
 }
 
@@ -3220,7 +3268,7 @@ pub fn qwen4exp_forward_range(
 /// crate-internal because [`Qwen4ExpTrace`] is; production callers use the
 /// public wrapper.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn qwen4exp_forward_range_impl(
+pub(crate) fn qwen4exp_forward_range_impl<H>(
     env: &Qwen4ExpForwardEnv<'_>,
     layers: &[Qwen4ExpLayer],
     tokens: &[u32],
@@ -3230,7 +3278,11 @@ pub(crate) fn qwen4exp_forward_range_impl(
     recurrent: &mut Option<RecurrentState>,
     backend: &dyn Backend,
     mut trace: Option<&mut Vec<Qwen4ExpTrace>>,
-) -> ModelResult<Tensor> {
+    mut hook: Option<&mut H>,
+) -> ModelResult<Tensor>
+where
+    H: Qwen4ExpHcHook + ?Sized,
+{
     let n = tokens.len();
     let shape = residual.shape();
     let expected = vec![*shape.first().unwrap_or(&0), env.hc_count, n];
@@ -3273,12 +3325,17 @@ pub(crate) fn qwen4exp_forward_range_impl(
         }
 
         let mut attn_mix = HcMixTrace::default();
-        let (mixed, inject) = if trace.is_some() {
-            layer
-                .hc_attn
-                .mix_inner(&res, hc, backend, Some(&mut attn_mix))?
-        } else {
-            layer.hc_attn.mix_inner(&res, hc, backend, None)?
+        let (mixed, inject) = match hook.as_deref_mut() {
+            Some(h) => h.hc_mix(&layer.hc_attn, &res, hc, backend)?,
+            // The hook and the oracle-trace sink are mutually exclusive by
+            // construction (`run_with_trace` passes no hook), so the capture
+            // stays on the host branch.
+            None if trace.is_some() => {
+                layer
+                    .hc_attn
+                    .mix_inner(&res, hc, backend, Some(&mut attn_mix))?
+            }
+            None => layer.hc_attn.mix_inner(&res, hc, backend, None)?,
         };
         if let Some(out) = trace.as_mut() {
             out.push(Qwen4ExpTrace {
@@ -3329,7 +3386,10 @@ pub(crate) fn qwen4exp_forward_range_impl(
                 data: flatten_ggml_2d(block_out.as_f32()?, n_embd, n),
             });
         }
-        res = hc_combine(&res, &block_out, &inject, hc, backend)?;
+        res = match hook.as_deref_mut() {
+            Some(h) => h.hc_combine(&res, &block_out, &inject, hc, backend)?,
+            None => hc_combine(&res, &block_out, &inject, hc, backend)?,
+        };
         if let Some(out) = trace.as_mut() {
             out.push(Qwen4ExpTrace {
                 name: "hc_combine",
@@ -3340,12 +3400,14 @@ pub(crate) fn qwen4exp_forward_range_impl(
         }
 
         let mut ffn_mix = HcMixTrace::default();
-        let (mixed, inject) = if trace.is_some() {
-            layer
-                .hc_ffn
-                .mix_inner(&res, hc, backend, Some(&mut ffn_mix))?
-        } else {
-            layer.hc_ffn.mix_inner(&res, hc, backend, None)?
+        let (mixed, inject) = match hook.as_deref_mut() {
+            Some(h) => h.hc_mix(&layer.hc_ffn, &res, hc, backend)?,
+            None if trace.is_some() => {
+                layer
+                    .hc_ffn
+                    .mix_inner(&res, hc, backend, Some(&mut ffn_mix))?
+            }
+            None => layer.hc_ffn.mix_inner(&res, hc, backend, None)?,
         };
         if let Some(out) = trace.as_mut() {
             out.push(Qwen4ExpTrace {
@@ -3383,7 +3445,10 @@ pub(crate) fn qwen4exp_forward_range_impl(
                 data: flatten_ggml_2d(ffn_out.as_f32()?, n_embd, n),
             });
         }
-        res = hc_combine(&res, &ffn_out, &inject, hc, backend)?;
+        res = match hook.as_deref_mut() {
+            Some(h) => h.hc_combine(&res, &ffn_out, &inject, hc, backend)?,
+            None => hc_combine(&res, &ffn_out, &inject, hc, backend)?,
+        };
         if let Some(out) = trace.as_mut() {
             out.push(Qwen4ExpTrace {
                 name: "hc_combine",
@@ -3543,7 +3608,7 @@ impl Qwen4ExpModel {
     /// Run the whole stack, returning the post-head-mixer hidden states
     /// `[n_embd, n]`.
     fn run(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
-        self.run_impl(tokens, ctx, None)
+        self.run_impl(tokens, ctx, None, None::<&mut dyn Qwen4ExpHcHook>)
     }
 
     /// [`run`](Self::run) with an optional oracle-trace sink. `trace` is only
@@ -3551,12 +3616,16 @@ impl Qwen4ExpModel {
     /// forwards pass `None`, so each capture block below is skipped entirely
     /// (no extra arithmetic, allocations or tensor reads) and the result is
     /// bit-identical to [`run`](Self::run).
-    fn run_impl(
+    fn run_impl<H>(
         &self,
         tokens: &[u32],
         ctx: &mut InferenceContext,
         mut trace: Option<&mut Vec<Qwen4ExpTrace>>,
-    ) -> ModelResult<Tensor> {
+        hook: Option<&mut H>,
+    ) -> ModelResult<Tensor>
+    where
+        H: Qwen4ExpHcHook + ?Sized,
+    {
         let n = tokens.len();
         if n == 0 {
             return Err(ModelError::ConfigError(
@@ -3610,6 +3679,7 @@ impl Qwen4ExpModel {
             recurrent_state,
             backend,
             trace.as_deref_mut(),
+            hook,
         )?;
 
         let (hidden, _inject) = self.hc_head.mix(&res, hc, backend)?;
@@ -3635,8 +3705,29 @@ impl Qwen4ExpModel {
         ctx: &mut InferenceContext,
     ) -> ModelResult<(Tensor, Vec<Qwen4ExpTrace>)> {
         let mut trace = Vec::new();
-        let hidden = self.run_impl(tokens, ctx, Some(&mut trace))?;
+        let hidden = self.run_impl(
+            tokens,
+            ctx,
+            Some(&mut trace),
+            None::<&mut dyn Qwen4ExpHcHook>,
+        )?;
         Ok((hidden, trace))
+    }
+
+    /// [`run`](Self::run) with a hyper-connection device hook. `pub(crate)`
+    /// so the fused CUDA engine can route the four per-layer HC invocations
+    /// through the Task-1 kernels while this remains the single orchestrator;
+    /// every other caller passes no hook and runs the host path unchanged.
+    // The only caller is the not-yet-dispatched fused engine (Task 3 wires the
+    // dispatch); until then a non-test build sees this as dead.
+    #[allow(dead_code)]
+    pub(crate) fn run_hooked(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        hook: &mut dyn Qwen4ExpHcHook,
+    ) -> ModelResult<Tensor> {
+        self.run_impl(tokens, ctx, None, Some(hook))
     }
 
     /// The hidden state of the last token in `[n_embd, T]`.
