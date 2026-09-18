@@ -192,7 +192,7 @@ impl Coordinator {
     /// Set up a cluster whose shards load their own layers from disk.
     ///
     /// This is the path for models that do not fit on the coordinator. It
-    /// never calls `build_model`: the partition comes from `plan_only` (a
+    /// never builds the full model: the partition comes from `plan_only` (a
     /// header walk, no tensor reads), each shard receives a path and its
     /// range, and the coordinator loads only the embedding, final norm and
     /// output projection for itself. On a 744 GB checkpoint the coordinator's

@@ -73,6 +73,10 @@ pub fn max_rows_per_message(width: usize, element_bytes: usize) -> usize {
     let per_row = width
         .saturating_mul(element_bytes.max(1))
         .saturating_add(std::mem::size_of::<u32>());
+    // Limitation: `row_selections` (the per-row MLA/DSA indexer state that
+    // rides the same message) is not counted here, so a consumer relying on
+    // this cap for MLA should size it with headroom; the selection is a
+    // top-k list rather than one u32 per row.
     (super::MAX_MESSAGE_BYTES / per_row.max(1)).max(1)
 }
 

@@ -1290,6 +1290,17 @@ fn backend_for_probe() -> std::sync::Arc<dyn llama_rs::Backend> {
 fn assert_last_row_matches(distributed: &[f32], single: &[f32], vocab: usize, what: &str) {
     let d = &distributed[distributed.len() - vocab..];
     let s = &single[single.len() - vocab..];
+    // A NaN never satisfies `> 1e-3`, so an explicit finiteness check is
+    // needed: `f32::max` would otherwise fold NaN away and `spread.is_finite()`
+    // alone misses a NaN that only appears in some element.
+    assert!(
+        d.iter().all(|v| v.is_finite()),
+        "{what}: distributed logits contain a non-finite value"
+    );
+    assert!(
+        s.iter().all(|v| v.is_finite()),
+        "{what}: single-node logits contain a non-finite value"
+    );
     let spread = s.iter().fold(0f32, |m, v| m.max(v.abs()));
     assert!(
         spread.is_finite() && spread > 1e-3,
@@ -1317,6 +1328,16 @@ fn assert_last_row_matches(distributed: &[f32], single: &[f32], vocab: usize, wh
 fn assert_last_row_matches_exactly(distributed: &[f32], single: &[f32], vocab: usize, what: &str) {
     let d = &distributed[distributed.len() - vocab..];
     let s = &single[single.len() - vocab..];
+    // A NaN delta never exceeds `worst`, so without this check a NaN anywhere
+    // would fall through to `assert_eq!(worst, 0.0)` and pass.
+    assert!(
+        d.iter().all(|v| v.is_finite()),
+        "{what}: distributed logits contain a non-finite value"
+    );
+    assert!(
+        s.iter().all(|v| v.is_finite()),
+        "{what}: single-node logits contain a non-finite value"
+    );
     let spread = s.iter().fold(0f32, |m, v| m.max(v.abs()));
     assert!(
         spread.is_finite() && spread > 1e-3,
@@ -2941,10 +2962,10 @@ async fn resetting_one_sequence_leaves_the_others_intact() {
 ///
 /// Logit equality: distributed and single-node run the *same* f32 ops in the
 /// *same* order -- the pipeline only moves the residual between nodes -- so
-/// the expected result is byte-exact. `assert_last_row_matches` allows a
-/// 1e-4 absolute slack, which here absorbs nothing: the measured worst delta
-/// is printed so a future accumulation-order change is visible rather than
-/// hidden under the tolerance.
+/// the expected result is byte-exact. `assert_last_row_matches_exactly`
+/// requires `worst == 0.0` and prints the measured worst delta, so a future
+/// accumulation-order change is visible rather than hidden under a loose
+/// tolerance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_two_shard_local_pipeline_matches_single_node_on_qwen4exp() {
     use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
