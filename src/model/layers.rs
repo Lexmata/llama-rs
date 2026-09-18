@@ -2944,6 +2944,7 @@ mod tests {
                 conv_kernel: 1,
                 qkv_dim: 1,
                 gate_activation: DeltaNetGateActivation::Silu,
+                norm_eps: DeltaNetConfig::DEFAULT_NORM_EPS,
             },
             attn_qkv: lin(),
             attn_gate: lin(),

@@ -154,6 +154,11 @@ impl LlamaModel {
                     } else {
                         DeltaNetGateActivation::Silu
                     },
+                    norm_eps: if architecture == Architecture::Qwen4Exp {
+                        config.norm_eps
+                    } else {
+                        DeltaNetConfig::DEFAULT_NORM_EPS
+                    },
                 })
             })
         } else {

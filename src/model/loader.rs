@@ -1953,6 +1953,23 @@ impl ModelLoader {
             });
         }
 
+        // ---- routed-expert scale ----
+        // Upstream default is 1.0 (an absent key leaves the MoE unscaled);
+        // a present-but-unparseable value is an error, not a silent 1.0.
+        let expert_weights_scale = {
+            let key = format!("{arch}.expert_weights_scale");
+            match data.get_f32_lossy(&key) {
+                Some(v) => v,
+                None if data.metadata.contains_key(&key) => {
+                    return Err(ModelError::InvalidMetadata {
+                        key,
+                        message: "expected a Float32 (or numeric string) value".into(),
+                    });
+                }
+                None => 1.0,
+            }
+        };
+
         Ok((
             Qwen4ExpConfig {
                 compress_ratios,
@@ -1968,6 +1985,7 @@ impl ModelLoader {
                 ple_head_vocab_sizes: ple.head_vocab_sizes,
                 ple_eos_token_id: ple.eos_token_id,
                 ple_head_dim: ple.head_dim,
+                expert_weights_scale,
             },
             QsaConfig {
                 index_n_heads,
@@ -4052,6 +4070,14 @@ pub(crate) fn load_deltanet_layer(
         } else {
             DeltaNetGateActivation::Silu
         },
+        // Only Qwen4Exp's oracle feeds `layer_norm_rms_epsilon` into the GDN
+        // L2 norm (qwen4exp.cpp:957); every other architecture keeps the
+        // default so their output is unchanged.
+        norm_eps: if matches!(arch, Architecture::Qwen4Exp) {
+            cfg.norm_eps
+        } else {
+            DeltaNetConfig::DEFAULT_NORM_EPS
+        },
     };
 
     let attn_qkv = Linear::new(
@@ -4712,6 +4738,11 @@ pub fn deltanet_config_from_source(source: &dyn ModelSource) -> Option<DeltaNetC
         } else {
             DeltaNetGateActivation::Silu
         },
+        norm_eps: if matches!(arch, Architecture::Qwen4Exp) {
+            config.norm_eps
+        } else {
+            DeltaNetConfig::DEFAULT_NORM_EPS
+        },
     })
 }
 
@@ -4766,9 +4797,11 @@ mod tests {
     }
 
     /// The gated DeltaNet's output gate is silu for every Qwen3Next/Qwen3.5
-    /// model and sigmoid only for Qwen4Exp (qwen4exp.cpp:481-483).
+    /// model and sigmoid only for Qwen4Exp (qwen4exp.cpp:481-483). Its L2
+    /// epsilon is the pre-existing `1e-6` for Qwen3Next/Qwen3.5 and the
+    /// model's `layer_norm_rms_epsilon` for Qwen4Exp (qwen4exp.cpp:957).
     #[test]
-    fn test_deltanet_gate_activation_by_architecture() {
+    fn test_deltanet_gate_activation_and_norm_eps_by_architecture() {
         let config = ModelConfig {
             ssm_d_inner: 4,
             ssm_d_state: 2,
@@ -4777,29 +4810,28 @@ mod tests {
             ssm_conv_kernel: 4,
             ..Default::default()
         };
+        let model_eps = config.norm_eps;
 
         let qwen3next = MockSource {
             tensors: HashMap::new(),
             config: config.clone(),
             arch: Architecture::Qwen3Next,
         };
-        assert_eq!(
-            deltanet_config_from_source(&qwen3next)
-                .expect("Qwen3Next has SSM layers")
-                .gate_activation,
-            DeltaNetGateActivation::Silu
-        );
+        let dn_qwen3next =
+            deltanet_config_from_source(&qwen3next).expect("Qwen3Next has SSM layers");
+        assert_eq!(dn_qwen3next.gate_activation, DeltaNetGateActivation::Silu);
+        assert_eq!(dn_qwen3next.norm_eps, DeltaNetConfig::DEFAULT_NORM_EPS);
 
         let qwen4exp = MockSource {
             tensors: HashMap::new(),
             config,
             arch: Architecture::Qwen4Exp,
         };
+        let dn_qwen4exp = deltanet_config_from_source(&qwen4exp).expect("Qwen4Exp has SSM layers");
+        assert_eq!(dn_qwen4exp.gate_activation, DeltaNetGateActivation::Sigmoid);
         assert_eq!(
-            deltanet_config_from_source(&qwen4exp)
-                .expect("Qwen4Exp has SSM layers")
-                .gate_activation,
-            DeltaNetGateActivation::Sigmoid
+            dn_qwen4exp.norm_eps, model_eps,
+            "Qwen4Exp must use the model's layer_norm_rms_epsilon"
         );
     }
 

@@ -31,6 +31,21 @@ pub struct DeltaNetConfig {
     /// (qwen4exp) uses sigmoid — the sole numerical difference between the
     /// two GDN implementations (llama.cpp `qwen4exp.cpp:481-483`).
     pub gate_activation: DeltaNetGateActivation,
+    /// Epsilon for the per-head L2 normalization of Q and K inside the GDN
+    /// layer. Qwen3Next/Qwen3.5 have always used [`DEFAULT_NORM_EPS`];
+    /// Qwen4Exp must use the model's `layer_norm_rms_epsilon` instead, to
+    /// match the oracle (`qwen4exp.cpp:957`).
+    ///
+    /// [`DEFAULT_NORM_EPS`]: DeltaNetConfig::DEFAULT_NORM_EPS
+    pub norm_eps: f32,
+}
+
+impl DeltaNetConfig {
+    /// The GDN L2 epsilon every Qwen3Next/Qwen3.5 layer has used since the
+    /// layer was hardcoded; kept as the default so those architectures are
+    /// byte-for-byte unchanged. Qwen4Exp overrides it with the model's
+    /// `layer_norm_rms_epsilon`.
+    pub const DEFAULT_NORM_EPS: f32 = 1e-6;
 }
 
 /// Output-gate activation for the gated DeltaNet.
@@ -246,7 +261,7 @@ impl DeltaNetLayer {
         let (q_raw, rest) = conv_silu.split_at_mut(q_dim);
         let (k_raw, v_raw) = rest.split_at_mut(k_dim);
 
-        let l2_eps = 1e-6_f32;
+        let l2_eps = cfg.norm_eps;
 
         // L2-normalize Q and K per head
         for h in 0..cfg.num_k_heads {
@@ -466,6 +481,7 @@ impl DeltaNetConfig {
             conv_kernel: 0,
             qkv_dim: 0,
             gate_activation: DeltaNetGateActivation::default(),
+            norm_eps: Self::DEFAULT_NORM_EPS,
         }
     }
 }
@@ -479,6 +495,17 @@ mod tests {
         assert_eq!(
             DeltaNetConfig::default_for_test().gate_activation,
             DeltaNetGateActivation::Silu
+        );
+    }
+
+    /// Qwen3Next/Qwen3.5 keep the pre-existing hardcoded GDN L2 epsilon
+    /// (`1e-6`); only Qwen4Exp swaps in the model's `layer_norm_rms_epsilon`.
+    #[test]
+    fn delta_net_norm_epsilon_defaults_to_1e_6() {
+        assert_eq!(DeltaNetConfig::DEFAULT_NORM_EPS, 1e-6);
+        assert_eq!(
+            DeltaNetConfig::default_for_test().norm_eps,
+            DeltaNetConfig::DEFAULT_NORM_EPS
         );
     }
 

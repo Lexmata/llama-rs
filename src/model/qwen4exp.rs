@@ -2337,6 +2337,18 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         .qwen4exp
         .clone()
         .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
+    // The oracle threads `expert_weights_scale` into `build_moe_ffn`
+    // (qwen4exp.cpp:1003); the generic `MoeLayer` has no such scale, so a
+    // non-unit value is refused rather than silently ignored (which would
+    // scale every routed expert wrong).
+    if qe.expert_weights_scale != 1.0 {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp.expert_weights_scale = {} is not modeled by the CPU MoE forward \
+             (the oracle passes it to build_moe_ffn); refusing rather than computing \
+             unscaled routed experts",
+            qe.expert_weights_scale
+        )));
+    }
     let num_layers = config.num_layers;
     if qe.recurrent_layers.len() != num_layers || qe.ple_layers.len() != num_layers {
         return Err(ModelError::InvalidMetadata {
@@ -2829,7 +2841,10 @@ impl Model for Qwen4ExpModel {
 
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
         match &self.recurrent_config {
-            Some(rc) => InferenceContext::new_with_recurrent(
+            // `no_kv`: Qwen4Exp keeps its QSA indexer keys in `Qwen4ExpState`
+            // and never reads `ctx.kv_cache`, so the generic per-layer cache
+            // is left unallocated (zero layers).
+            Some(rc) => InferenceContext::new_with_recurrent_no_kv(
                 &self.config,
                 backend,
                 &self.recurrent_mask,
@@ -4222,6 +4237,19 @@ pub(crate) mod tests {
         table_seed: u32,
         ratio: u32,
     ) {
+        write_qwen4exp_model_gguf_with_scale(path, ple_rows, table_seed, ratio, None);
+    }
+
+    /// As [`write_qwen4exp_model_gguf`], but optionally writes
+    /// `qwen4exp.expert_weights_scale` (absent by default, matching the
+    /// oracle's default-1.0 behaviour).
+    pub(crate) fn write_qwen4exp_model_gguf_with_scale(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+        expert_weights_scale: Option<f32>,
+    ) {
         let u32_arr = |v: &[u32]| {
             MetadataValue::Array(MetadataArray {
                 values: v.iter().map(|&x| MetadataValue::Uint32(x)).collect(),
@@ -4364,6 +4392,12 @@ pub(crate) mod tests {
                         .collect(),
                 }),
             );
+        if let Some(scale) = expert_weights_scale {
+            b = b.metadata(
+                "qwen4exp.expert_weights_scale",
+                MetadataValue::Float32(scale),
+            );
+        }
 
         let hc_dim = (QE_HC * QE_N_EMBD) as u64;
         b = qe_add(
@@ -4654,6 +4688,16 @@ pub(crate) mod tests {
         assert!(model.ple_table().is_some());
         assert!(matches!(model.layers()[2].mixer, Qwen4ExpMixer::Gdn(_)));
         assert!(matches!(model.layers()[3].mixer, Qwen4ExpMixer::Attn(_)));
+        // The fixture writes `layer_norm_rms_epsilon = 1e-5`, which the GDN
+        // L2 norm must use (qwen4exp.cpp:957) — not the Qwen3Next default
+        // `1e-6`.
+        if let Qwen4ExpMixer::Gdn(d) = &model.layers()[2].mixer {
+            assert_eq!(model.config().norm_eps, 1e-5, "fixture epsilon");
+            assert_eq!(
+                d.config.norm_eps, 1e-5,
+                "GDN L2 epsilon must come from the model, not the 1e-6 default"
+            );
+        }
 
         let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
         assert!(ctx.recurrent_state.is_some(), "GDN layers need state");
@@ -4661,6 +4705,14 @@ pub(crate) mod tests {
             ctx.qwen4exp_state.is_none(),
             "state is built on first forward"
         );
+        // Qwen4Exp never reads `ctx.kv_cache`; allocating the generic
+        // `num_layers x num_kv_heads x max_seq_len x (k+v)` cache would be
+        // ~100 GB at the real 48-layer / 262144-context geometry.
+        assert_eq!(
+            ctx.kv_cache.num_layers, 0,
+            "Qwen4Exp must not allocate the unused generic KV cache"
+        );
+        assert!(ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty());
 
         let logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
         assert_eq!(logits.shape(), vec![QE_VOCAB]);
@@ -4705,9 +4757,61 @@ pub(crate) mod tests {
 
         let a = l0.as_f32().unwrap();
         let b = l1.as_f32().unwrap();
+        // A skipped PLE layer would leave the two models bit-identical (the
+        // table is the only difference), so any nonzero diff proves the table
+        // feeds the forward. On this tiny fixture the PLE path is heavily
+        // attenuated at the logits (~1e-6), so the floor is 1e-7, not 1e-6.
+        let max_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
         assert!(
-            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 1e-6),
-            "a different PLE table must change the logits"
+            max_diff > 1e-7,
+            "a different PLE table must change the logits (max diff {max_diff})"
+        );
+    }
+
+    /// The oracle threads `hparams.expert_weights_scale` into `build_moe_ffn`
+    /// (qwen4exp.cpp:1003); this CPU forward does not model it. A file that
+    /// sets it to something other than 1.0 must be refused at build, never
+    /// silently run with unscaled routed experts.
+    #[test]
+    fn qwen4exp_rejects_non_unit_expert_weights_scale() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-scale.gguf");
+        write_qwen4exp_model_gguf_with_scale(&path, 8, 1, 2, Some(2.5));
+        let loader = ModelLoader::load(&path).unwrap();
+        assert_eq!(
+            loader
+                .config()
+                .qwen4exp
+                .as_ref()
+                .unwrap()
+                .expert_weights_scale,
+            2.5,
+            "the key must be parsed, not ignored"
+        );
+        let err = build_qwen4exp_model(&loader)
+            .expect_err("a non-unit expert_weights_scale must refuse the build");
+        let msg = err.to_string();
+        assert!(msg.contains("expert_weights_scale"), "{msg}");
+        assert!(msg.contains("2.5"), "{msg}");
+    }
+
+    /// An absent `expert_weights_scale` is the upstream default 1.0, which the
+    /// forward models exactly; it must build and run.
+    #[test]
+    fn qwen4exp_absent_expert_weights_scale_defaults_to_one() {
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        assert_eq!(
+            model
+                .config()
+                .qwen4exp
+                .as_ref()
+                .unwrap()
+                .expert_weights_scale,
+            1.0
         );
     }
 

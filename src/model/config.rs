@@ -392,7 +392,7 @@ pub struct QsaConfig {
 /// `qwen4exp`'s per-layer schedule and residual geometry. The hyper-connection
 /// fields are the *low-rank* formulation (silu gate, mean collapse), which is
 /// not DeepSeek-V4's Sinkhorn [`MhcConfig`] — see the design doc §6.2.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Qwen4ExpConfig {
     /// Per-layer QSA block size (`{arch}.attention.compress_ratios`), length
     /// `num_layers`. `0` = that layer attends densely; `1..=64` = QSA with
@@ -440,6 +440,33 @@ pub struct Qwen4ExpConfig {
     /// PLE table row width (`{arch}.embedding_length_per_layer_input`); the
     /// product with the head count is `n_embd`.
     pub ple_head_dim: usize,
+    /// Routed-expert scale (`{arch}.expert_weights_scale`), threaded into the
+    /// oracle's `build_moe_ffn` (`qwen4exp.cpp:1003`). Upstream default is
+    /// `1.0`; the CPU MoE path models only `1.0` and refuses anything else at
+    /// build, rather than silently running unscaled experts.
+    pub expert_weights_scale: f32,
+}
+
+impl Default for Qwen4ExpConfig {
+    fn default() -> Self {
+        Self {
+            compress_ratios: Vec::new(),
+            recurrent_layers: Vec::new(),
+            ple_layers: Vec::new(),
+            hc_count: 0,
+            hc_low_rank: 0,
+            ple_ngram_size: 0,
+            ple_heads_per_ngram: 0,
+            ple_conv_kernel: 0,
+            ple_layer_multipliers: Vec::new(),
+            ple_head_offsets: Vec::new(),
+            ple_head_vocab_sizes: Vec::new(),
+            ple_eos_token_id: 0,
+            ple_head_dim: 0,
+            // The upstream default: an absent key means an unscaled MoE.
+            expert_weights_scale: 1.0,
+        }
+    }
 }
 
 impl Default for ModelConfig {

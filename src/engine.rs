@@ -4567,15 +4567,33 @@ mod tests {
     /// **This is greedy parity, not bit-exact parity.** On the tiny random
     /// fixture the argmax token matches llama.cpp on every probe (and the
     /// multi-step greedy sequence is byte-identical), but the raw logits carry
-    /// a real, structured residual of up to ~4.7e-4 relative (`~5e-4`
-    /// absolute on logits of ~5). That is ~1000x larger than llama.cpp's own
-    /// SIMD-vs-scalar f32 rounding on the same model (~1.7e-7 relative), and
-    /// is unchanged by the KV dtype, thread count, or flash-attention setting,
-    /// so it is a genuine small numerical difference in this forward whose
-    /// root cause is not yet located. The `1e-3` relative ceiling below is
-    /// therefore a **regression gate** (it catches any error >= 2x the known
-    /// residual), not evidence of bit-exactness; tightening it requires
-    /// locating and fixing the residual first.
+    /// a real residual. Measured (the test prints every probe's `max_abs`/`rel`
+    /// and the aggregate differencing residual, and asserts both):
+    ///
+    /// - per probe `max_abs` 3.3e-6 .. 2.6e-3, `rel` up to 4.7e-4. The
+    ///   `[0..11]` probe is essentially exact (6e-7 relative), so the residual
+    ///   is not a uniform f32 accumulation.
+    /// - **differencing** (see below): worst `|(ours_p-ours_q)-(ref_p-ref_q)|`
+    ///   = 3.3e-3 absolute / 6.0e-4 relative, at the `[1,2,3]` vs `[20..26]`
+    ///   pair. That is *larger* than the reference probes' own input
+    ///   dependence (2.4e-3), so the residual is **structural
+    ///   (context-dependent), not a constant offset** — the context-dependent
+    ///   path itself differs from llama.cpp at the ~1e-3 level. The root
+    ///   cause is not located (fixing it needs the real checkpoint, which was
+    ///   not downloaded).
+    ///
+    /// The `1e-3` per-probe relative ceiling is a **regression gate** (it
+    /// catches any error >= 2x the known residual), not evidence of
+    /// bit-exactness. Because the residual is structural, the per-probe gate
+    /// and the differencing gate have comparable discriminating power; neither
+    /// can be tightened without locating the residual first.
+    ///
+    /// The **differencing assertion** guards against a fixture that is too
+    /// near-constant to prove anything: it requires the reference probes'
+    /// input dependence to exceed f32 noise (currently 2.4e-3), then requires
+    /// our *deltas* to stay within the measured structural bound (currently
+    /// 6.0e-4 relative). A constant-offset residual would show up as a
+    /// differencing residual of ~1e-6; it does not, which is the finding.
     ///
     /// Multiple prompt lengths and token ids exercise different PLE history and
     /// cache positions, so a wrong gate/norm/PLE composition shows up as an
@@ -4609,7 +4627,9 @@ mod tests {
             }
             best
         };
-        let mut probes = 0usize;
+        // (prompt, ours, reference) per committed probe, kept for the
+        // differencing assertion after the loop.
+        let mut probes: Vec<(Vec<u32>, Vec<f32>, Vec<f32>)> = Vec::new();
         for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
             let mut parts = line.split_whitespace();
             let prompt: Vec<u32> = parts
@@ -4663,9 +4683,83 @@ mod tests {
                 "logits must agree to 1e-3 relative for prompt {prompt:?}; \
                  got {rel} (max_abs {max_abs}, max_ref {max_ref})"
             );
-            probes += 1;
+            probes.push((prompt, ours.to_vec(), theirs));
         }
-        assert!(probes > 0, "the reference manifest must contain a probe");
+        assert!(
+            !probes.is_empty(),
+            "the reference manifest must contain a probe"
+        );
+
+        // Differencing assertion. The committed reference logits vary by only
+        // ~2e-3 across these very different prompts — the same size as the
+        // per-probe residual — so the `rel < 1e-3` gate above cannot tell a
+        // context-independent wiring error of that size from the known
+        // residual. Differencing a pair cancels any constant offset: if
+        // `ours(p) - ours(q) == ref(p) - ref(q)` to ~1e-6, the residual is a
+        // constant (e.g. the final head-mixer) and the context-dependent path
+        // is genuinely sound; if it does not, the residual is structural.
+        let mut diff_worst = 0.0f32;
+        let mut diff_worst_pair = (Vec::new(), Vec::new());
+        let mut ref_dependence = 0.0f32;
+        for i in 0..probes.len() {
+            for j in (i + 1)..probes.len() {
+                let (pi, oi, ri) = &probes[i];
+                let (pj, oj, rj) = &probes[j];
+                let mut pair_diff = 0.0f32;
+                let mut pair_ref = 0.0f32;
+                for k in 0..oi.len() {
+                    let d_ours = oi[k] - oj[k];
+                    let d_ref = ri[k] - rj[k];
+                    pair_diff = pair_diff.max((d_ours - d_ref).abs());
+                    pair_ref = pair_ref.max(d_ref.abs());
+                }
+                if pair_diff > diff_worst {
+                    diff_worst = pair_diff;
+                    diff_worst_pair = (pi.clone(), pj.clone());
+                }
+                ref_dependence = ref_dependence.max(pair_ref);
+            }
+        }
+        let diff_rel = diff_worst
+            / (probes
+                .iter()
+                .map(|(_, _, r)| r.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+                .fold(0.0f32, f32::max));
+        eprintln!(
+            "qwen4exp parity differencing: worst |(ours_p-ours_q)-(ref_p-ref_q)| = \
+             {diff_worst} (rel {diff_rel}) at pair {:?} vs {:?}; reference input \
+             dependence max|ref_p-ref_q| = {ref_dependence}",
+            diff_worst_pair.0, diff_worst_pair.1
+        );
+        // The fixture must carry enough input dependence for differencing to
+        // prove anything: a near-constant model would make both deltas ~0.
+        assert!(
+            ref_dependence > 1e-4,
+            "reference probes must differ by more than f32 noise; got {ref_dependence}"
+        );
+        // Measured on the committed fixture the differencing residual is
+        // 3.3e-3 absolute / 6.0e-4 relative — the same size as (larger than)
+        // the per-probe residual and the reference input dependence itself,
+        // so the residual is **structural (context-dependent)**, not a
+        // constant offset. This ceiling is a regression gate around that
+        // measured value, not a proof of correctness; tightening it further
+        // requires locating the residual (needs the real checkpoint).
+        assert!(
+            diff_rel < 2e-3,
+            "context-dependent deltas must stay within the measured structural \
+             bound; got |Δours-Δref|_rel {diff_rel} (|Δours-Δref|_max {diff_worst}, \
+             ref dependence {ref_dependence}, pair {:?} vs {:?})",
+            diff_worst_pair.0,
+            diff_worst_pair.1
+        );
+        eprintln!(
+            "qwen4exp parity differencing verdict: {}",
+            if diff_worst < 1e-5 {
+                "residual is a constant offset (context-dependent path sound)"
+            } else {
+                "residual is structural (context-dependent)"
+            }
+        );
 
         // Greedy sequence check when the harness also dumped `greedy.tokens`
         // (one token id per line, starting from the [1, 2, 3] prompt): the
