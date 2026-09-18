@@ -712,9 +712,9 @@ pub fn upload_qwen4exp_weights(
                 // presents to `vec_mat_q` by name — required.
                 if let Some(routed) = moe.experts.as_resident() {
                     for e in routed {
-                        up_linear(&mut store, &e.gate_proj)?;
-                        up_linear(&mut store, &e.up_proj)?;
-                        up_linear(&mut store, &e.down_proj)?;
+                        up_required(&mut store, &e.gate_proj)?;
+                        up_required(&mut store, &e.up_proj)?;
+                        up_required(&mut store, &e.down_proj)?;
                     }
                 }
                 // Shared experts run on every token — required.
