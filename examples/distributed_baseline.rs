@@ -259,6 +259,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 wire_dtype: wire_dtype.to_u32(),
                 kv_cache_type: kv_type_tag,
                 kv_cache_bits: kv_bits,
+                architecture_code: 0,
             })
             .await?;
 

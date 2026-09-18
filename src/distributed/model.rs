@@ -7,10 +7,44 @@ use std::sync::Arc;
 
 use crate::backend::Backend;
 use crate::model::layers::{Linear, NormLayer};
+use crate::model::qwen4exp::Qwen4ExpHead;
 use crate::model::{Architecture, InferenceContext, Model, ModelConfig, ModelError, ModelResult};
 use crate::tensor::{DType, Tensor};
 
 use super::pipeline::PipelineExecutor;
+
+/// The pieces a coordinator keeps while the layers run on shards, and how it
+/// turns a token stream into shard 0's stage-boundary input and the last
+/// stage's output back into logits.
+///
+/// Two shapes exist because the two model families disagree at *both* ends:
+/// every other architecture embeds to `[T, hidden_size]`, runs the layers,
+/// applies a final norm and projects; `qwen4exp` embeds to `[T, hidden_size]`,
+/// **broadcasts** it to the `hc` hyper-connection streams as the widened
+/// `[T, hc*hidden_size]` residual, and its final norm is the `hc_head` mixer,
+/// which reads the widened residual back down to `[T, hidden_size]`.
+///
+/// The variant size difference is real (`Normed` carries two weight structs,
+/// `Qwen4Exp` a boxed head), but this is built exactly once per model and
+/// lives inside `DistributedModel`, so the boxing clippy suggests would add
+/// indirection to a per-model struct for no benefit.
+#[allow(clippy::large_enum_variant)]
+pub enum CoordinatorHead {
+    /// `output_norm` + output projection; the pre-`qwen4exp` path, unchanged.
+    Normed {
+        /// Final normalization (kept on coordinator)
+        norm: NormLayer,
+        /// Output projection to vocab logits (kept on coordinator)
+        output: Linear,
+    },
+    /// `qwen4exp`: token embedding, `hc_head` (which *is* the final norm) and
+    /// the output projection. The embedding is broadcast to the `hc` streams
+    /// by [`DistributedModel::widen_embedding`].
+    Qwen4Exp {
+        /// The embedding, `hc_head` and output, in one builder's struct.
+        head: Box<Qwen4ExpHead>,
+    },
+}
 
 /// A model that distributes transformer layers across remote shards
 /// while keeping embedding and output projection on the coordinator.
@@ -19,10 +53,8 @@ use super::pipeline::PipelineExecutor;
 pub struct DistributedModel {
     /// Token embedding table (kept on coordinator)
     token_embedding: Tensor,
-    /// Final normalization (kept on coordinator)
-    norm: NormLayer,
-    /// Output projection to vocab logits (kept on coordinator)
-    output: Linear,
+    /// Final norm + output projection, or qwen4exp's head bundle.
+    head: CoordinatorHead,
     /// Pipeline executor that chains forward passes across shards. Not
     /// locked: every context is its own sequence on the shards, so
     /// concurrent forwards pipeline through the stages instead of queueing
@@ -35,7 +67,7 @@ pub struct DistributedModel {
 }
 
 impl DistributedModel {
-    /// Create a new distributed model.
+    /// Create a new distributed model with the `NormLayer + Linear` head.
     pub fn new(
         token_embedding: Tensor,
         norm: NormLayer,
@@ -44,14 +76,72 @@ impl DistributedModel {
         config: ModelConfig,
         architecture: Architecture,
     ) -> Self {
+        Self::with_head(
+            token_embedding,
+            CoordinatorHead::Normed { norm, output },
+            pipeline,
+            config,
+            architecture,
+        )
+    }
+
+    /// Create a new distributed model with a caller-built head, so a
+    /// `qwen4exp` coordinator can keep its `HcBlock + Linear` head instead.
+    pub fn with_head(
+        token_embedding: Tensor,
+        head: CoordinatorHead,
+        pipeline: PipelineExecutor,
+        config: ModelConfig,
+        architecture: Architecture,
+    ) -> Self {
         Self {
             token_embedding,
-            norm,
-            output,
+            head,
             pipeline,
             config,
             architecture,
         }
+    }
+
+    /// The stage-boundary element width for this model: `hidden_size` for
+    /// every architecture but `qwen4exp`, whose inter-layer state is the
+    /// widened hyper-connection residual.
+    fn wire_width(&self) -> usize {
+        super::wire_element_width(&self.config)
+    }
+
+    /// Broadcast a token-major `[T, hidden_size]` embedding into the widened
+    /// `[T, hc*hidden_size]` hyper-connection residual for stage 0.
+    ///
+    /// The order is the inverse of the shard's
+    /// `qwen4exp_wire_to_residual`: element `d = e*hc + c` of row `t` holds
+    /// the embedding's `e`, identical for every stream `c`, exactly as the
+    /// single-node [`Qwen4ExpModel::run`](crate::model::qwen4exp) widens it.
+    fn widen_embedding(
+        emb: &[f32],
+        n_embd: usize,
+        hc: usize,
+        tokens: usize,
+    ) -> ModelResult<Vec<f32>> {
+        let width = n_embd.checked_mul(hc).ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp: hc * hidden_size overflows usize".into())
+        })?;
+        if emb.len() != tokens * n_embd {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp embedding: {} values for {tokens} tokens of width {n_embd}",
+                emb.len()
+            )));
+        }
+        let mut out = vec![0.0f32; tokens * width];
+        for t in 0..tokens {
+            for e in 0..n_embd {
+                let v = emb[t * n_embd + e];
+                for c in 0..hc {
+                    out[t * width + e * hc + c] = v;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Dequantize the embedding table to f32 for token lookup.
@@ -116,16 +206,90 @@ impl DistributedModel {
         InferenceContext::new(&cfg, backend)
     }
 
-    /// Compute logits from hidden state.
+    /// Compute logits from a stage's output, applying whichever final norm
+    /// this model has.
+    ///
+    /// A `qwen4exp` pipeline returns the widened `[T, hc*hidden_size]`
+    /// residual; its final norm is `hc_head`, which mixes the streams down to
+    /// `[n_embd, T]`. Every other architecture returns `[T, hidden_size]` and
+    /// uses the plain norm.
     fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
-        let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
-        self.norm.forward(hidden, &mut normed, backend)?;
+        match &self.head {
+            CoordinatorHead::Normed { norm, output } => {
+                let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
+                norm.forward(hidden, &mut normed, backend)?;
 
-        let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
-        self.output.forward(&normed, &mut logits, backend)?;
+                let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
+                output.forward(&normed, &mut logits, backend)?;
 
-        Ok(logits)
+                Ok(logits)
+            }
+            CoordinatorHead::Qwen4Exp { head } => {
+                let (normed, _inject) = self.hc_head_mix(hidden, backend)?;
+                let last = last_column(&normed)?;
+                let mut logits = Tensor::zeros(vec![self.config.vocab_size], DType::F32);
+                head.output.forward_no_bias(&last, &mut logits, backend)?;
+                Ok(logits)
+            }
+        }
     }
+
+    /// Apply the `qwen4exp` `hc_head` to a widened `[T, hc*n_embd]` stage
+    /// output, returning `[n_embd, T]`. The shard's residual order is
+    /// `[n_embd, hc, T]`, so the transposition matches
+    /// `qwen4exp_wire_to_residual` on the shard side.
+    fn hc_head_mix(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<(Tensor, Tensor)> {
+        let CoordinatorHead::Qwen4Exp { head } = &self.head else {
+            return Err(ModelError::ConfigError(
+                "hc_head_mix called on a non-qwen4exp coordinator head".into(),
+            ));
+        };
+        let qe = self.config.qwen4exp.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp head without a qwen4exp config".into())
+        })?;
+        let n_embd = self.config.hidden_size;
+        let hc = qe.hc_count;
+        let width = n_embd.checked_mul(hc).ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp: hc * hidden_size overflows usize".into())
+        })?;
+        let shape = hidden.shape();
+        let rows = if shape.len() == 2 { shape[0] } else { 1 };
+        if shape.last() != Some(&width) {
+            return Err(ModelError::Distributed(format!(
+                "the pipeline returned a {shape:?} tensor but qwen4exp's stage boundary is \
+                 {width} wide"
+            )));
+        }
+        let data = hidden.as_f32()?;
+        let mut residual = vec![0.0f32; width * rows];
+        for t in 0..rows {
+            for d in 0..width {
+                residual[d * rows + t] = data[t * width + d];
+            }
+        }
+        let residual = Tensor::from_f32(&residual, vec![n_embd, hc, rows])?;
+        head.hc_head.mix(&residual, hc, backend)
+    }
+}
+
+/// The last column of a `[rows, T]` tensor, as a `[rows]` vector. Mirrors
+/// `Qwen4ExpModel::last_column`, which the single-node head uses before its
+/// output projection.
+fn last_column(hidden: &Tensor) -> ModelResult<Tensor> {
+    let shape = hidden.shape();
+    let rows = shape[0];
+    let cols = *shape.get(1).unwrap_or(&1);
+    if cols == 0 {
+        return Err(ModelError::ConfigError(
+            "last_column on a tensor with no columns".into(),
+        ));
+    }
+    let d = hidden.as_f32()?;
+    let mut v = vec![0.0f32; rows];
+    for (r, slot) in v.iter_mut().enumerate() {
+        *slot = d[r * cols + (cols - 1)];
+    }
+    Tensor::from_f32(&v, vec![rows]).map_err(Into::into)
 }
 
 impl Model for DistributedModel {
@@ -144,9 +308,19 @@ impl Model for DistributedModel {
     fn hidden_states(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
         let hidden = self.run_pipeline(tokens, ctx)?;
         let backend = ctx.backend.as_ref();
-        let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
-        self.norm.forward(&hidden, &mut normed, backend)?;
-        Ok(normed)
+        match &self.head {
+            CoordinatorHead::Normed { norm, .. } => {
+                let mut normed = Tensor::zeros(hidden.shape().to_vec(), DType::F32);
+                norm.forward(&hidden, &mut normed, backend)?;
+                Ok(normed)
+            }
+            // The `hc_head` is qwen4exp's final norm; its `[n_embd, T]` output
+            // is the equivalent hidden state.
+            CoordinatorHead::Qwen4Exp { .. } => {
+                let (normed, _inject) = self.hc_head_mix(&hidden, backend)?;
+                Ok(normed)
+            }
+        }
     }
     /// Free `ctx`'s sequence on every shard. A context that simply goes away
     /// otherwise holds one of `max_sequences` slots until it ages out; a
@@ -174,8 +348,12 @@ impl Model for DistributedModel {
 }
 
 impl DistributedModel {
-    /// Feed `tokens` through the pipeline one at a time and return the last
-    /// token's output hidden state (before the final norm).
+    /// Feed `tokens` through the pipeline and return the last stage's output.
+    ///
+    /// For every architecture but `qwen4exp` that is the `[hidden_size]` (or
+    /// `[T, hidden_size]`) output before the final norm. For `qwen4exp` it is
+    /// the widened `[hc*hidden_size]` (or `[T, hc*hidden_size]`)
+    /// hyper-connection residual, before `hc_head`.
     fn run_pipeline(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
         let backend = ctx.backend.as_ref();
 
@@ -188,6 +366,7 @@ impl DistributedModel {
         }
 
         let hidden_size = self.config.hidden_size;
+        let width = self.wire_width();
         let vocab_size = self.config.vocab_size;
 
         // We need to call async pipeline.forward() from sync Model::forward().
@@ -217,10 +396,24 @@ impl DistributedModel {
             }
             flat.extend_from_slice(&self.embedding_row(token_idx, backend)?);
         }
+        // `qwen4exp` broadcasts the embedding into its `hc` streams before
+        // stage 0; every other architecture sends the embedding as-is.
+        let (flat, width) = match &self.head {
+            CoordinatorHead::Normed { .. } => (flat, width),
+            CoordinatorHead::Qwen4Exp { .. } => {
+                let qe = self.config.qwen4exp.as_ref().ok_or_else(|| {
+                    ModelError::ConfigError("qwen4exp head without a qwen4exp config".into())
+                })?;
+                (
+                    Self::widen_embedding(&flat, hidden_size, qe.hc_count, tokens.len())?,
+                    width,
+                )
+            }
+        };
         let hidden = if tokens.len() == 1 {
-            Tensor::from_f32(&flat, vec![hidden_size])?
+            Tensor::from_f32(&flat, vec![width])?
         } else {
-            Tensor::from_f32(&flat, vec![tokens.len(), hidden_size])?
+            Tensor::from_f32(&flat, vec![tokens.len(), width])?
         };
 
         // The shards key their KV state by the context's sequence id, and a
@@ -229,7 +422,12 @@ impl DistributedModel {
         // separate reset round-trip.
         let start_pos = ctx.position;
         let output = tokio::task::block_in_place(|| {
-            handle.block_on(self.pipeline.forward(&hidden, start_pos, ctx.sequence_id))
+            handle.block_on(self.pipeline.forward_tokens(
+                &hidden,
+                tokens,
+                start_pos,
+                ctx.sequence_id,
+            ))
         })
         .map_err(|e| match e {
             super::DistributedError::SequenceLost { sequence_id, .. } => {
@@ -240,13 +438,13 @@ impl DistributedModel {
 
         // The wire decides the shape; validate it before indexing by ours.
         let expected: &[usize] = if tokens.len() == 1 {
-            &[hidden_size]
+            &[width]
         } else {
-            &[tokens.len(), hidden_size]
+            &[tokens.len(), width]
         };
         if output.shape() != expected {
             return Err(ModelError::Distributed(format!(
-                "pipeline returned a {:?} hidden state for {} token(s) of width {hidden_size}",
+                "pipeline returned a {:?} hidden state for {} token(s) of width {width}",
                 output.shape(),
                 tokens.len()
             )));
@@ -258,10 +456,45 @@ impl DistributedModel {
         // Last row only.
         if output.ndim() == 2 {
             let all = output.as_f32()?;
-            let last = &all[all.len() - hidden_size..];
-            Ok(Tensor::from_f32(last, vec![hidden_size])?)
+            let last = &all[all.len() - width..];
+            Ok(Tensor::from_f32(last, vec![width])?)
         } else {
             Ok(output)
         }
+    }
+}
+
+#[cfg(test)]
+mod widen_tests {
+    use super::DistributedModel;
+
+    /// The coordinator's broadcast and the shard's
+    /// `qwen4exp_wire_to_residual` must agree element for element: the
+    /// element at wire index `e*hc + c` of row `t` must be the embedding's
+    /// `e`, identical across `c`, which is exactly the widened residual the
+    /// single-node model builds before stage 0.
+    #[test]
+    fn the_embedding_broadcasts_across_hc_streams_in_wire_order() {
+        let n_embd = 3;
+        let hc = 2;
+        // Two tokens, token-major [T, n_embd].
+        let emb = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let widened = DistributedModel::widen_embedding(&emb, n_embd, hc, 2).unwrap();
+        assert_eq!(widened.len(), 2 * n_embd * hc);
+        // Row 0: e=0 -> 1,1 ; e=1 -> 2,2 ; e=2 -> 3,3.
+        assert_eq!(widened[0..6], [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+        // Row 1 follows at the same stride.
+        assert_eq!(widened[6..12], [4.0, 4.0, 5.0, 5.0, 6.0, 6.0]);
+    }
+
+    /// A width the shard will reject (wrong embedding length) fails here
+    /// rather than building a wire tensor the shard then refuses.
+    #[test]
+    fn a_wrong_embedding_length_is_refused() {
+        let err = DistributedModel::widen_embedding(&[1.0, 2.0], 2, 2, 2).unwrap_err();
+        assert!(
+            err.to_string().contains("embedding"),
+            "the error must name the embedding: {err}"
+        );
     }
 }

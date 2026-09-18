@@ -1128,6 +1128,46 @@ impl Engine {
         )))
     }
 
+    /// Qwen4exp + `--distributed`: `local_load = true` takes the local-load
+    /// pipeline (its only sharded mode); anything else keeps the refusal,
+    /// because the streamed `LoadLayers` path cannot carry its layers.
+    #[cfg(feature = "distributed")]
+    fn load_qwen4exp_distributed_or_refuse(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::ClusterConfig;
+
+        let cluster = ClusterConfig::from_file(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        if !cluster.local_load {
+            return Err(Self::qwen4exp_distributed_refusal());
+        }
+        Self::load_distributed(config, gguf, tokenizer, cluster_path)
+    }
+
+    /// Qwen4exp + `--distributed` without the feature: there is no
+    /// local-load pipeline to take, so the refusal stands.
+    #[cfg(not(feature = "distributed"))]
+    fn load_qwen4exp_distributed_or_refuse(
+        _config: EngineConfig,
+        _gguf: GgufFile,
+        _tokenizer: Tokenizer,
+        _cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        Err(Self::qwen4exp_distributed_refusal())
+    }
+
+    /// The qwen4exp distributed refusal, worded once so the engine arm and
+    /// the shard's own gate cannot drift apart.
+    fn qwen4exp_distributed_refusal() -> EngineError {
+        EngineError::Model(crate::model::ModelError::UnsupportedArchitecture(
+            crate::model::qwen4exp::QWEN4EXP_DISTRIBUTED_UNSUPPORTED.to_string(),
+        ))
+    }
+
     /// The Plan-1 V41 distributed refusal, worded once so the pipeline arm
     /// and the expert-parallel fallback cannot drift apart.
     fn v41_distributed_refusal() -> EngineError {
@@ -1371,18 +1411,19 @@ impl Engine {
                             ),
                         ));
                     }
-                    // qwen4exp has a single-node CPU forward (Phase 2) but no
-                    // sharded one (Phase 4): refuse here, before any cluster
-                    // setup, rather than distribute layers the shards refuse.
-                    // The pre-fork `reject_unimplemented_forward_path` above
-                    // no longer catches it.
+                    // qwen4exp's layers are only reachable through
+                    // `local_load` (its own layer type, its own range
+                    // forward, no MoE or QK-norm on the streamed wire).
+                    // Refuse before any cluster setup unless the cluster says
+                    // `local_load = true`; the streamed path would otherwise
+                    // distribute layers the shards themselves refuse.
                     Architecture::Qwen4Exp => {
-                        return Err(EngineError::Model(
-                            crate::model::ModelError::UnsupportedArchitecture(
-                                crate::model::qwen4exp::QWEN4EXP_DISTRIBUTED_UNSUPPORTED
-                                    .to_string(),
-                            ),
-                        ));
+                        return Self::load_qwen4exp_distributed_or_refuse(
+                            config,
+                            gguf,
+                            tokenizer,
+                            &cluster_path,
+                        );
                     }
                     _ => {}
                 }
@@ -4611,27 +4652,37 @@ mod tests {
         );
     }
 
-    /// qwen4exp has a local forward (Phase 2) but no sharded one (Phase 4):
-    /// a cluster-configured load must refuse by name *before* any cluster
-    /// setup, rather than distribute layers the shards themselves refuse.
+    /// qwen4exp runs distributed only through `local_load = true`: a cluster
+    /// that does not set it must refuse by name *before* any cluster setup,
+    /// because the streamed `LoadLayers` path cannot carry qwen4exp's layers.
     #[test]
-    fn qwen4exp_with_distributed_cluster_is_refused_before_setup() {
+    fn qwen4exp_without_local_load_is_refused_before_setup() {
         use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("tiny_qwen4exp.gguf");
         write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let cluster = dir.path().join("cluster.toml");
+        // A real TOML with local_load left at its false default and a
+        // syntactic shard, so the refusal comes from the mode check rather
+        // than a parse or validation error (the shard is never contacted --
+        // the refusal happens before any connection).
+        std::fs::write(
+            &cluster,
+            "use_gpu = false\n\n[[shards]]\nname = \"unused\"\naddress = \"127.0.0.1:1\"\n",
+        )
+        .unwrap();
         let config = EngineConfig {
             model_path: path.to_string_lossy().into_owned(),
-            distributed_cluster: Some("/nonexistent/cluster.toml".into()),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
             ..Default::default()
         };
         let err = Engine::load(config)
             .err()
-            .expect("qwen4exp + distributed must be refused");
+            .expect("qwen4exp + distributed without local_load must be refused");
         let msg = err.to_string();
         assert!(
-            msg.contains("qwen4exp") && msg.contains("Phase 4"),
-            "the refusal must name the model and the plan, got: {msg}"
+            msg.contains("qwen4exp") && msg.contains("local_load"),
+            "the refusal must name the model and the supported mode, got: {msg}"
         );
     }
 

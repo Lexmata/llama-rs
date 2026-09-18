@@ -56,6 +56,20 @@ pub fn forward_timeout(
         .min(ceiling)
 }
 
+/// The largest number of rows one forward message may carry.
+///
+/// The per-row cost is the widened element (its wire bytes) plus the token id
+/// that travels with it; the message must fit [`MAX_MESSAGE_BYTES`] in both
+/// directions, and tonic applies the same cap each way. At least one row, so
+/// a pathological width still forwards (and is caught by the shard's own
+/// shape check) rather than looping forever.
+pub fn max_rows_per_message(width: usize, element_bytes: usize) -> usize {
+    let per_row = width
+        .saturating_mul(element_bytes.max(1))
+        .saturating_add(std::mem::size_of::<u32>());
+    (super::MAX_MESSAGE_BYTES / per_row.max(1)).max(1)
+}
+
 impl PipelineExecutor {
     /// Create a new pipeline executor from a list of connected shards.
     ///
@@ -109,6 +123,79 @@ impl PipelineExecutor {
         position: usize,
         sequence_id: u64,
     ) -> DistributedResult<Tensor> {
+        self.forward_tokens(hidden, &[], position, sequence_id)
+            .await
+    }
+
+    /// [`forward`](Self::forward) carrying the chunk's token ids alongside the
+    /// hidden state.
+    ///
+    /// `qwen4exp`'s PLE layer hashes the preceding token n-gram and so needs
+    /// the ids on the wire; every other architecture passes an empty `tokens`
+    /// slice, which leaves the request byte-identical to the token-less
+    /// version. When the payload would exceed [`MAX_MESSAGE_BYTES`], the
+    /// chunk is split into sub-chunks and run through the pipeline in
+    /// sequence, each at its own position, so a long prefill never builds a
+    /// message the gRPC layer would reject.
+    pub async fn forward_tokens(
+        &self,
+        hidden: &Tensor,
+        tokens: &[u32],
+        position: usize,
+        sequence_id: u64,
+    ) -> DistributedResult<Tensor> {
+        if tokens.is_empty() || hidden.shape().last().copied().unwrap_or(0) == 0 {
+            return self
+                .forward_chunk(hidden, tokens, position, sequence_id)
+                .await;
+        }
+        let rows = if hidden.ndim() == 2 {
+            hidden.shape()[0]
+        } else {
+            1
+        };
+        if tokens.len() != rows {
+            return Err(DistributedError::Shard(format!(
+                "{} tokens for {rows} hidden row(s)",
+                tokens.len()
+            )));
+        }
+        let width = *hidden.shape().last().unwrap();
+        let element_bytes = self.wire_dtype.element_bytes().max(1);
+        let max_rows = max_rows_per_message(width, element_bytes);
+        if rows <= max_rows {
+            return self
+                .forward_chunk(hidden, tokens, position, sequence_id)
+                .await;
+        }
+
+        let data = hidden
+            .as_f32()
+            .map_err(|e| DistributedError::TensorTransfer(format!("hidden readback: {e}")))?;
+        let mut last = None;
+        for start in (0..rows).step_by(max_rows) {
+            let end = (start + max_rows).min(rows);
+            let chunk =
+                Tensor::from_f32(&data[start * width..end * width], vec![end - start, width])
+                    .map_err(|e| DistributedError::TensorTransfer(format!("sub-chunk: {e}")))?;
+            let out = self
+                .forward_chunk(&chunk, &tokens[start..end], position + start, sequence_id)
+                .await?;
+            last = Some(out);
+        }
+        // `rows` is at least one row and `max_rows` at least one, so the loop
+        // ran at least once.
+        Ok(last.expect("at least one sub-chunk"))
+    }
+
+    /// One pipeline pass for a chunk already known to fit the message cap.
+    async fn forward_chunk(
+        &self,
+        hidden: &Tensor,
+        tokens: &[u32],
+        position: usize,
+        sequence_id: u64,
+    ) -> DistributedResult<Tensor> {
         let mut current_hidden = hidden.clone();
         // `hidden` is one row ([hidden]) for decode or T rows ([T, hidden])
         // for a prefill. Every stage processes all T rows and hands all T
@@ -131,6 +218,7 @@ impl PipelineExecutor {
                 seq_len: (position + rows) as u32,
                 sequence_id,
                 row_selections: selections_to_proto(&carried),
+                tokens: tokens.to_vec(),
             };
 
             // Bound the call here, scaled by rows, rather than on the channel:
@@ -252,6 +340,58 @@ impl PipelineExecutor {
             self.shards.len(),
             failures.join("; ")
         )))
+    }
+}
+
+#[cfg(test)]
+mod message_size_tests {
+    use super::max_rows_per_message;
+    use crate::distributed::MAX_MESSAGE_BYTES;
+
+    /// A `qwen4exp` stage boundary is `hc * n_embd` wide (10,240 f32 on the
+    /// real checkpoint), so a long F32 prefill must chunk well before a whole
+    /// prompt would exceed the 256 MiB cap. The number this returns is the
+    /// reason a 6.4k-token prompt still forwards.
+    #[test]
+    fn a_widened_prefill_chunks_under_the_message_cap() {
+        let width = 10_240; // hc(10) * n_embd(1024) on the real checkpoint
+        let rows = max_rows_per_message(width, 4);
+        // 256 MiB / (10240*4 + 4) == 6552.
+        assert_eq!(rows, 6_552);
+        assert!(
+            rows * (width * 4 + 4) <= MAX_MESSAGE_BYTES,
+            "one full chunk must fit the cap"
+        );
+    }
+
+    /// `bf16` halves the element and so roughly doubles the rows per message
+    /// -- the lever the plan names for a widened F32 prefill.
+    #[test]
+    fn bf16_carries_twice_the_rows_of_f32() {
+        let width = 10_240;
+        assert_eq!(
+            max_rows_per_message(width, 2),
+            2 * max_rows_per_message(width, 4)
+        );
+    }
+
+    /// A narrow model (`hidden_size`, no widening) gets the historical
+    /// behaviour in one message: 6144 f32/token is ~1.1 MiB/row, so a 64k
+    /// context is still many chunks -- the cap is not vacuous.
+    #[test]
+    fn an_unwidened_model_chunks_too() {
+        let rows = max_rows_per_message(6_144, 4);
+        assert_eq!(rows, 10_920);
+        assert!(rows > 6_552, "a narrower row carries more of them");
+    }
+
+    /// A row wider than the whole message must not make the divisor zero and
+    /// hang the chunk loop; it yields one row, and the shard's shape check
+    /// then reports the real problem.
+    #[test]
+    fn an_over_wide_row_yields_one_row_not_a_zero_divisor() {
+        assert_eq!(max_rows_per_message(MAX_MESSAGE_BYTES, 8), 1);
+        assert_eq!(max_rows_per_message(usize::MAX, 4), 1);
     }
 }
 

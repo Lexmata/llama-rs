@@ -188,6 +188,14 @@ impl WireDtype {
         }
     }
 
+    /// Bytes one element occupies on the wire. Used to size a forward against
+    /// `MAX_MESSAGE_BYTES`: a widened `qwen4exp` stage boundary is many times
+    /// a f32 hidden state, so the coordinator has to know when one message
+    /// would exceed the cap.
+    pub fn element_bytes(self) -> usize {
+        self.dtype().block_bytes() / self.dtype().block_size()
+    }
+
     /// The `ConfigureRequest.wire_dtype` tag (reuses the `dtype_to_u32`
     /// numbering so there is one wire-tag source of truth).
     pub fn to_u32(self) -> u32 {

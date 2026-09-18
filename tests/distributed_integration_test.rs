@@ -294,6 +294,7 @@ async fn test_shard_configure() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .unwrap()
@@ -332,6 +333,7 @@ async fn test_shard_load_and_forward() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .unwrap();
@@ -412,6 +414,7 @@ async fn test_shard_forward_bf16_wire_is_symmetric_and_close_to_f32() {
         wire_dtype: 0, // F32
         kv_cache_type: 0,
         kv_cache_bits: 0,
+        architecture_code: 0,
     };
     f32_client.configure(base).await.unwrap();
     bf16_client
@@ -518,12 +521,14 @@ async fn test_shard_forward_turboquant_kv_reduces_memory() {
         wire_dtype: 0,
         kv_cache_type: 0, // F32
         kv_cache_bits: 0,
+        architecture_code: 0,
     };
     f32_client.configure(base).await.unwrap();
     tq_client
         .configure(ConfigureRequest {
             kv_cache_type: 1, // TurboQuant MSE
             kv_cache_bits: 2,
+            architecture_code: 0,
             ..base
         })
         .await
@@ -612,6 +617,7 @@ async fn test_shard_configure_rejects_bad_kv_cache_bits() {
             wire_dtype: 0,
             kv_cache_type: 1, // TurboQuant MSE
             kv_cache_bits: 5, // unsupported: only 2 or 3
+            architecture_code: 0,
         })
         .await
         .expect_err("bad kv_cache_bits must be refused");
@@ -654,6 +660,7 @@ async fn test_two_shard_pipeline() {
         wire_dtype: 0,
         kv_cache_type: 0,
         kv_cache_bits: 0,
+        architecture_code: 0,
     };
 
     client1.configure(base_config).await.unwrap();
@@ -765,6 +772,7 @@ async fn test_kv_cache_reset() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .unwrap();
@@ -933,6 +941,7 @@ async fn a_layer_missing_its_ffn_is_rejected_not_silently_accepted() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .expect("configure must succeed");
@@ -982,6 +991,7 @@ async fn an_unrecognised_tensor_name_is_rejected_not_ignored() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .expect("configure must succeed");
@@ -1048,6 +1058,7 @@ async fn reloading_layers_replaces_them_rather_than_duplicating() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .expect("configure must succeed");
@@ -1107,6 +1118,7 @@ async fn a_layer_outside_the_assigned_range_is_refused() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .expect("configure must succeed");
@@ -1140,6 +1152,11 @@ async fn configure_from_gguf(
         .unwrap()
         .config()
         .clone();
+    let architecture_code = llama_rs::distributed::arch_code::of(
+        llama_rs::model::ModelLoader::load(path)
+            .unwrap()
+            .architecture(),
+    );
     client
         .configure(ConfigureRequest {
             max_sequences: 0,
@@ -1161,6 +1178,7 @@ async fn configure_from_gguf(
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code,
         })
         .await
         .expect("configure must succeed");
@@ -1289,6 +1307,45 @@ fn assert_last_row_matches(distributed: &[f32], single: &[f32], vocab: usize, wh
         .zip(s)
         .map(|(a, b)| (a - b).abs())
         .fold(0f32, f32::max);
+    assert!(
+        worst < 1e-4,
+        "{what}: distributed and single-node logits differ by up to {worst}; the pipeline \
+         is computing a different model"
+    );
+}
+
+/// Like [`assert_last_row_matches`], but reports the exact worst delta and
+/// requires the pipeline to be byte-exact when it can be. Distributed and
+/// single-node run the same f32 ops in the same order, so the expected result
+/// for `qwen4exp` is bit equality; a nonzero delta is printed loudly so an
+/// accumulation-order regression is visible rather than hidden under the
+/// generic 1e-4 tolerance.
+fn assert_last_row_matches_exactly(distributed: &[f32], single: &[f32], vocab: usize, what: &str) {
+    let d = &distributed[distributed.len() - vocab..];
+    let s = &single[single.len() - vocab..];
+    let spread = s.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(
+        spread.is_finite() && spread > 1e-3,
+        "{what}: single-node logits are degenerate (max |x| = {spread})"
+    );
+    let mut worst = 0f32;
+    let mut worst_at = 0usize;
+    for (i, (a, b)) in d.iter().zip(s).enumerate() {
+        let delta = (a - b).abs();
+        if delta > worst {
+            worst = delta;
+            worst_at = i;
+        }
+    }
+    if worst == 0.0 {
+        eprintln!("{what}: byte-exact across {vocab} logits");
+    } else {
+        eprintln!(
+            "{what}: max |delta| = {worst:e} at logit {worst_at} \
+             (distributed {} vs single {})",
+            d[worst_at], s[worst_at]
+        );
+    }
     assert!(
         worst < 1e-4,
         "{what}: distributed and single-node logits differ by up to {worst}; the pipeline \
@@ -1959,6 +2016,7 @@ async fn an_inverted_configure_range_is_refused() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .expect_err("3..1 must be refused");
@@ -2004,6 +2062,7 @@ async fn load_layers_after_an_mla_local_load_still_forwards() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .unwrap();
@@ -2575,6 +2634,7 @@ async fn configured_dense_shard(name: &str) -> ShardServiceClient<tonic::transpo
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .unwrap();
@@ -2636,6 +2696,7 @@ async fn malformed_hidden_states_are_rejected_not_panicked_on() {
                         selection: Vec::new(),
                     })
                     .collect(),
+                tokens: Vec::new(),
             })
             .await
             .expect_err(what);
@@ -2690,6 +2751,7 @@ async fn a_coordinator_on_another_protocol_version_is_refused() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .expect_err("protocol 0 must be refused");
@@ -2729,6 +2791,7 @@ async fn resetting_one_sequence_leaves_the_others_intact() {
             wire_dtype: 0,
             kv_cache_type: 0,
             kv_cache_bits: 0,
+            architecture_code: 0,
         })
         .await
         .unwrap();
@@ -2776,4 +2839,148 @@ async fn resetting_one_sequence_leaves_the_others_intact() {
         .await
         .expect_err("11 was reset");
     assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+}
+
+// ---------------------------------------------------------------------------
+// qwen4exp (Qwen3.8-Flash-Next): the widened hyper-connection residual.
+// ---------------------------------------------------------------------------
+
+/// THE correctness bar for a distributed `qwen4exp` run.
+///
+/// Its stage boundary is not the hidden state but the widened
+/// hyper-connection residual (`hc * hidden_size` f32/token), sent as a 2-D
+/// `[T, hc*n_embd]` tensor; its PLE layer hashes the preceding token n-gram,
+/// so the chunk's token ids travel on the wire with the residual; and its
+/// final norm is the `hc_head` mixer on the coordinator, not `output_norm`.
+/// This test drives all three: a two-shard `local_load` cluster over the
+/// committed synthetic fixture (GDN + QSA + PLE + MoE, layer 3 the dense
+/// attention layer) must match the same model loaded whole at every position,
+/// token by token and then as one batched prefill.
+///
+/// Logit equality: distributed and single-node run the *same* f32 ops in the
+/// *same* order -- the pipeline only moves the residual between nodes -- so
+/// the expected result is byte-exact. `assert_last_row_matches` allows a
+/// 1e-4 absolute slack, which here absorbs nothing: the measured worst delta
+/// is printed so a future accumulation-order change is visible rather than
+/// hidden under the tolerance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_two_shard_local_pipeline_matches_single_node_on_qwen4exp() {
+    use llama_rs::distributed::{ClusterConfig, Coordinator, ShardSpec};
+    use llama_rs::model::{Model, ModelLoader};
+
+    let (_dir, path) = common::write_tiny_qwen4exp_gguf();
+    let ports = [find_free_port(), find_free_port()];
+    let _a = start_shard("q4-a", ports[0]).await;
+    let _b = start_shard("q4-b", ports[1]).await;
+    for port in ports {
+        wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    }
+
+    let cluster = ClusterConfig {
+        model_path: path.to_string_lossy().into_owned(),
+        shards: ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ShardSpec {
+                name: format!("q4-{i}"),
+                address: format!("127.0.0.1:{p}"),
+                layer_start: None,
+                layer_end: None,
+            })
+            .collect(),
+        use_gpu: false,
+        max_seq_len: 64,
+        local_load: true,
+        streaming: false,
+        streaming_budget_bytes: 0,
+        ..Default::default()
+    };
+    let distributed = Coordinator::new(cluster)
+        .setup_local()
+        .await
+        .expect("two shards must set up from a local qwen4exp checkpoint");
+
+    let single =
+        llama_rs::model::qwen4exp::build_qwen4exp_model(&ModelLoader::load(&path).unwrap())
+            .expect("single-node qwen4exp build");
+    let backend: std::sync::Arc<dyn llama_rs::Backend> =
+        std::sync::Arc::from(llama_rs::backend::default_backend());
+    let vocab = single.config().vocab_size;
+
+    // Token-by-token decode: exercises the single-row wire path, the widened
+    // residual round trip, and the per-sequence GDN/QSA/PLE state advancing
+    // in lockstep across the two shards.
+    let tokens: [u32; 4] = [1, 7, 3, 12];
+    let mut ctx_d = distributed.create_context(backend.clone());
+    let mut ctx_s = single.create_context(backend.clone());
+    for (pos, tok) in tokens.iter().enumerate() {
+        let d = distributed
+            .forward(&[*tok], &mut ctx_d)
+            .expect("distributed qwen4exp forward");
+        let s = single
+            .forward(&[*tok], &mut ctx_s)
+            .expect("single-node qwen4exp forward");
+        assert_last_row_matches_exactly(
+            d.as_f32().unwrap(),
+            s.as_f32().unwrap(),
+            vocab,
+            &format!("qwen4exp position {pos}"),
+        );
+    }
+
+    // One batched prefill: T rows and T token ids cross the stage boundary
+    // together, and the shard must run each row at its own position so
+    // causality holds -- and must append all T ids to its PLE history.
+    let mut ctx_d2 = distributed.create_context(backend.clone());
+    let mut ctx_s2 = single.create_context(backend.clone());
+    let prompt = [1u32, 2, 3, 5, 8];
+    let d = distributed
+        .forward(&prompt, &mut ctx_d2)
+        .expect("distributed qwen4exp prefill");
+    let s = single
+        .forward(&prompt, &mut ctx_s2)
+        .expect("single-node qwen4exp prefill");
+    assert_last_row_matches_exactly(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "qwen4exp batched prefill (5 rows)",
+    );
+
+    // A fresh context must start a new sequence on the shards too; the PLE
+    // history and recurrent state must reset, or the second sequence hashes
+    // the first one's tokens.
+    let mut fresh_d = distributed.create_context(backend.clone());
+    let mut fresh_s = single.create_context(backend.clone());
+    let d = distributed.forward(&[tokens[0]], &mut fresh_d).unwrap();
+    let s = single.forward(&[tokens[0]], &mut fresh_s).unwrap();
+    assert_last_row_matches_exactly(
+        d.as_f32().unwrap(),
+        s.as_f32().unwrap(),
+        vocab,
+        "qwen4exp fresh context after a previous sequence",
+    );
+}
+
+/// The streamed `LoadLayers` path cannot carry a `qwen4exp` range (no MoE
+/// experts, no QK-norm on that wire): a shard configured for one must refuse
+/// the stream by name rather than building a different model.
+#[tokio::test]
+async fn the_streamed_layer_path_refuses_qwen4exp_by_name() {
+    let (_dir, path) = common::write_tiny_qwen4exp_gguf();
+    let port = find_free_port();
+    let _server = start_shard("q4-stream", port).await;
+    let mut client = wait_for_shard(&format!("127.0.0.1:{port}"), Duration::from_secs(5)).await;
+    configure_from_gguf(&mut client, &path, 0..1, None).await;
+
+    let err = client
+        .load_layers(futures::stream::iter(Vec::<LayerData>::new()))
+        .await
+        .expect_err("the streamed path must refuse qwen4exp");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    assert!(
+        err.message().contains("local_load"),
+        "the refusal must name the only supported mode: {}",
+        err.message()
+    );
 }

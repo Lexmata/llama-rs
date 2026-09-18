@@ -17,6 +17,9 @@ use crate::model::ModelSource;
 use crate::model::layers::{
     Attention, AttentionLayer, FeedForward, FfnLayer, Linear, NormLayer, RMSNorm, TransformerLayer,
 };
+use crate::model::qwen4exp::{
+    Qwen4ExpEnvParts, Qwen4ExpLayer, Qwen4ExpSequenceState, qwen4exp_forward_range,
+};
 use crate::model::streaming::StreamingConfig;
 use crate::model::{
     KVCache, KVCacheType, ModelConfig, ModelLoader, RopeConfig, RopeScalingType, RopeType,
@@ -111,13 +114,15 @@ fn reject_v41_distributed(arch: crate::model::Architecture) -> Result<(), Status
     Ok(())
 }
 
-/// Qwen3.8-Flash-Next has a single-node CPU forward (Phase 2) but no sharded
-/// one (Phase 4): a shard holding its interleaved GDN/QSA layers would fail
-/// deep in the generic layer builder. This gate is *separate* from
-/// [`reject_unimplemented_forward_path`] on purpose: lifting the latter for
-/// `Qwen4Exp` must not let the shard accept a distributed `qwen4exp` plan by
-/// accident. Pure (no loader needed) so the refusal itself is unit-testable.
-/// Loan term: remove once a sharded qwen4exp forward exists.
+/// Qwen3.8-Flash-Next (`qwen4exp`) runs on a shard through `local_load`
+/// only: its layers are built by its own builder from the shard's checkpoint
+/// copy, and the streamed/generic paths cannot carry them (no MoE experts or
+/// QK-norm on that wire, and `qwen4exp`'s layers are not
+/// `TransformerLayer`s). This gate is *separate* from
+/// [`reject_unimplemented_forward_path`] on purpose: the streamed
+/// `LoadLayers` path and the generic dense builder must keep refusing
+/// `qwen4exp` even though the local-load path now accepts it. Pure (no
+/// loader needed) so the refusal itself is unit-testable.
 fn reject_qwen4exp_distributed(arch: crate::model::Architecture) -> Result<(), Status> {
     if arch == crate::model::Architecture::Qwen4Exp {
         return Err(Status::invalid_argument(
@@ -127,27 +132,30 @@ fn reject_qwen4exp_distributed(arch: crate::model::Architecture) -> Result<(), S
     Ok(())
 }
 
-/// Split a `[hidden]` or `[T, hidden]` f32 tensor into T row tensors. The
-/// caller has already checked that `hidden_size` divides the data.
-fn split_rows(hidden: &Tensor, hidden_size: usize) -> Result<Vec<Tensor>, Status> {
+/// Split a `[width]` or `[T, width]` f32 tensor into T row tensors. The
+/// caller has already checked that `width` divides the data; `width` is the
+/// stage-boundary element width (`hidden_size`, or `hc * hidden_size` for
+/// `qwen4exp` — see [`super::wire_element_width`]).
+fn split_rows(hidden: &Tensor, width: usize) -> Result<Vec<Tensor>, Status> {
     let data = hidden
         .as_f32()
         .map_err(|e| Status::internal(format!("hidden must be f32: {e}")))?;
-    if hidden_size == 0 || !data.len().is_multiple_of(hidden_size) {
+    if width == 0 || !data.len().is_multiple_of(width) {
         return Err(Status::invalid_argument(format!(
-            "{} values do not split into rows of {hidden_size}",
+            "{} values do not split into rows of {width}",
             data.len()
         )));
     }
-    data.chunks_exact(hidden_size)
-        .map(|r| Tensor::from_f32(r, vec![hidden_size]))
+    data.chunks_exact(width)
+        .map(|r| Tensor::from_f32(r, vec![width]))
         .collect::<Result<_, _>>()
         .map_err(|e| Status::internal(format!("row tensor: {e}")))
 }
 
-/// Reassemble rows into `[T, hidden]`, or `[hidden]` for a single row, for
-/// the wire.
-fn join_rows(rows: &[Tensor], hidden_size: usize) -> Result<Tensor, Status> {
+/// Reassemble rows into `[T, width]`, or `[width]` for a single row, for
+/// the wire. `width` is the stage-boundary element width (see
+/// [`split_rows`]).
+fn join_rows(rows: &[Tensor], width: usize) -> Result<Tensor, Status> {
     let flat: Vec<f32> = rows
         .iter()
         .map(|r| r.as_f32())
@@ -158,11 +166,80 @@ fn join_rows(rows: &[Tensor], hidden_size: usize) -> Result<Tensor, Status> {
         .copied()
         .collect();
     if rows.len() == 1 {
-        Tensor::from_f32(&flat, vec![hidden_size])
+        Tensor::from_f32(&flat, vec![width])
     } else {
-        Tensor::from_f32(&flat, vec![rows.len(), hidden_size])
+        Tensor::from_f32(&flat, vec![rows.len(), width])
     }
     .map_err(|e| Status::internal(format!("reassemble hidden: {e}")))
+}
+
+/// Transpose a `[T, hc*n_embd]` wire tensor into the `[n_embd, hc, T]`
+/// hyper-connection residual [`qwen4exp_forward_range`] expects.
+///
+/// The wire's element `d` of token `t` is `d = e*hc + c`; the internal
+/// residual is `[e][c][t]` at `(e*hc + c)*T + t`. The two orders therefore
+/// differ by a transpose of the `hc*n_embd` axis against the token axis, not
+/// a reshape.
+fn qwen4exp_wire_to_residual(
+    hidden: &Tensor,
+    n_embd: usize,
+    hc: usize,
+    rows: usize,
+) -> Result<Tensor, Status> {
+    let width = n_embd
+        .checked_mul(hc)
+        .ok_or_else(|| Status::internal("qwen4exp width overflow"))?;
+    let data = hidden
+        .as_f32()
+        .map_err(|e| Status::invalid_argument(format!("hidden must be f32: {e}")))?;
+    if data.len() != width * rows {
+        return Err(Status::invalid_argument(format!(
+            "qwen4exp residual: {} values for {rows} row(s) of width {width}",
+            data.len()
+        )));
+    }
+    let mut out = vec![0.0f32; width * rows];
+    for t in 0..rows {
+        for d in 0..width {
+            out[d * rows + t] = data[t * width + d];
+        }
+    }
+    Tensor::from_f32(&out, vec![n_embd, hc, rows])
+        .map_err(|e| Status::internal(format!("qwen4exp residual: {e}")))
+}
+
+/// Inverse of [`qwen4exp_wire_to_residual`]: a `[n_embd, hc, T]` residual back
+/// to the `[T, hc*n_embd]` (or `[hc*n_embd]` for one row) wire shape.
+fn qwen4exp_residual_to_wire(
+    residual: &Tensor,
+    n_embd: usize,
+    hc: usize,
+    rows: usize,
+) -> Result<Tensor, Status> {
+    let width = n_embd
+        .checked_mul(hc)
+        .ok_or_else(|| Status::internal("qwen4exp width overflow"))?;
+    let data = residual
+        .as_f32()
+        .map_err(|e| Status::internal(format!("residual must be f32: {e}")))?;
+    if data.len() != width * rows {
+        return Err(Status::internal(format!(
+            "qwen4exp residual: {} values for {rows} row(s) of width {width}",
+            data.len()
+        )));
+    }
+    let mut out = vec![0.0f32; width * rows];
+    for t in 0..rows {
+        for d in 0..width {
+            out[t * width + d] = data[d * rows + t];
+        }
+    }
+    if rows == 1 {
+        Tensor::from_f32(&out, vec![width])
+    } else {
+        Tensor::from_f32(&out, vec![rows, width])
+    }
+    .map_err(|e| Status::internal(format!("qwen4exp wire: {e}")))
 }
 
 /// A dense shard's per-sequence KV cache: either the fixed F32 cache (the
@@ -352,6 +429,19 @@ enum ShardLayers {
         layers: Vec<crate::model::deepseek::DeepSeekLayer>,
         sequences: SequenceTable<crate::model::deepseek::MlaKvCache>,
     },
+    /// `qwen4exp` layers run on the CPU with their own per-sequence state:
+    /// the QSA caches and PLE history live in `Qwen4ExpState`, the gated
+    /// DeltaNet state in `RecurrentState`. The stage boundary is not the
+    /// hidden state but the widened hyper-connection residual
+    /// (`hc * hidden_size` f32/token), so this variant's `forward_on` arm
+    /// reshapes the wire tensor to/from `[n_embd, hc, T]` around
+    /// `qwen4exp_forward_range`. `env` holds the model-wide PLE geometry/table
+    /// and RoPE table the range forward needs.
+    Qwen4Exp {
+        layers: Vec<Qwen4ExpLayer>,
+        sequences: SequenceTable<Qwen4ExpSequenceState>,
+        env: Box<Qwen4ExpEnvParts>,
+    },
     /// MLA layers resident on the device, run through the fused CUDA
     /// forward (`DeepSeekGpuInference::process_hidden_in`) -- the same
     /// engine a single-node `--gpu` run uses, holding this shard's layer
@@ -380,6 +470,7 @@ impl ShardLayers {
         match self {
             ShardLayers::Dense { layers, .. } => layers.len(),
             ShardLayers::Mla { layers, .. } => layers.len(),
+            ShardLayers::Qwen4Exp { layers, .. } => layers.len(),
             #[cfg(feature = "cuda")]
             ShardLayers::MlaGpu { gpu, .. } => gpu.device_block_count(),
         }
@@ -391,6 +482,7 @@ impl ShardLayers {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.map.len(),
             ShardLayers::Mla { sequences, .. } => sequences.map.len(),
+            ShardLayers::Qwen4Exp { sequences, .. } => sequences.map.len(),
             #[cfg(feature = "cuda")]
             ShardLayers::MlaGpu { sequences, .. } => sequences.map.len(),
         }
@@ -399,6 +491,7 @@ impl ShardLayers {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.evicted,
             ShardLayers::Mla { sequences, .. } => sequences.evicted,
+            ShardLayers::Qwen4Exp { sequences, .. } => sequences.evicted,
             #[cfg(feature = "cuda")]
             ShardLayers::MlaGpu { sequences, .. } => sequences.evicted,
         }
@@ -407,6 +500,11 @@ impl ShardLayers {
         match self {
             ShardLayers::Dense { sequences, .. } => sequences.forget(seq_id),
             ShardLayers::Mla { sequences, .. } => sequences.forget(seq_id),
+            // Dropping the slot drops the whole `Qwen4ExpSequenceState` with
+            // it -- QSA caches, PLE history and DeltaNet recurrent state -- so
+            // a forgotten sequence releases every byte it held and a later
+            // `max_sequences` count does not include it.
+            ShardLayers::Qwen4Exp { sequences, .. } => sequences.forget(seq_id),
             // Dropping the slot frees its device buffers, so a released
             // sequence gives its VRAM back rather than pinning a cache the
             // coordinator will never ask about again.
@@ -420,6 +518,9 @@ impl ShardLayers {
                 sequences.memory_used(DenseKvCache::memory_usage)
             }
             ShardLayers::Mla { sequences, .. } => sequences.memory_used(|c| c.memory_usage()),
+            ShardLayers::Qwen4Exp { sequences, .. } => {
+                sequences.memory_used(Qwen4ExpSequenceState::memory_usage)
+            }
             #[cfg(feature = "cuda")]
             ShardLayers::MlaGpu { sequences, .. } => {
                 sequences.memory_used(GpuSequenceCache::memory_usage)
@@ -440,6 +541,11 @@ enum Loaded {
     Mla {
         layers: Vec<crate::model::deepseek::DeepSeekLayer>,
         top_k: Option<usize>,
+        config: ModelConfig,
+    },
+    Qwen4Exp {
+        layers: Vec<Qwen4ExpLayer>,
+        env: Box<Qwen4ExpEnvParts>,
         config: ModelConfig,
     },
     #[cfg(feature = "cuda")]
@@ -472,6 +578,13 @@ struct ShardState {
     layer_range: Range<usize>,
     /// Model configuration (set during Configure)
     model_config: Option<ModelConfig>,
+    /// The coordinator's planned architecture code (set during Configure from
+    /// `ConfigureRequest.architecture_code`). The layers a shard builds are
+    /// architecture-specific, and `Configure` carries only flat dimensions, so
+    /// this is the identity the streamed `LoadLayers` path gates on.
+    /// [`super::arch_code::UNSPECIFIED`] when the coordinator sent nothing
+    /// (an older peer) or the generic path handles the model.
+    architecture_code: u32,
     /// Whether configuration has been received
     configured: bool,
     /// Precision hidden states take on the wire, negotiated at `Configure`.
@@ -573,6 +686,7 @@ impl ShardServer {
                 backend,
                 layer_range: 0..0,
                 model_config: None,
+                architecture_code: super::arch_code::UNSPECIFIED,
                 configured: false,
                 wire_dtype: super::tensor_transfer::WireDtype::F32,
                 kv_cache_type: KVCacheType::F32,
@@ -754,19 +868,22 @@ fn forward_on(
         .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
 
     // The wire decides nothing about shape: [hidden] or [T, hidden], exactly
-    // this model's width, at least one row, inside the configured context.
-    // Anything else is rejected before it can index a cache or panic a split.
+    // this model's stage-boundary width, at least one row, inside the
+    // configured context. Anything else is rejected before it can index a
+    // cache or panic a split. The width is `hidden_size` for every
+    // architecture but `qwen4exp`, whose inter-layer state is the widened
+    // hyper-connection residual (`hc * hidden_size`).
     let shape = hidden.shape();
     if shape.is_empty() || shape.len() > 2 {
         return Err(Status::invalid_argument(format!(
             "hidden_state must be [hidden] or [T, hidden], got {shape:?}"
         )));
     }
-    let hidden_size = shape[shape.len() - 1];
-    if hidden_size != config.hidden_size {
+    let width = shape[shape.len() - 1];
+    let expected_width = super::wire_element_width(&config);
+    if width != expected_width {
         return Err(Status::invalid_argument(format!(
-            "hidden_state width {hidden_size} but this shard's model is {} wide",
-            config.hidden_size
+            "hidden_state width {width} but this shard's model is {expected_width} wide"
         )));
     }
     let rows = if shape.len() == 2 { shape[0] } else { 1 };
@@ -812,7 +929,7 @@ fn forward_on(
     let freq_base = config.rope_config.freq_base;
     let freq_scale = config.rope_config.freq_scale;
 
-    let mut row_tensors = split_rows(&hidden, hidden_size)?;
+    let mut row_tensors = split_rows(&hidden, width)?;
     match layers {
         ShardLayers::Dense { layers, sequences } => {
             let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
@@ -958,7 +1075,7 @@ fn forward_on(
                 // but logged, or a lookahead that never fires looks exactly
                 // like the I/O stall it exists to hide.
                 if let Some(next) = layers.get(local_idx + 1) {
-                    match join_rows(&row_tensors, hidden_size) {
+                    match join_rows(&row_tensors, width) {
                         Ok(batch) => crate::model::deepseek::lookahead_prefetch(
                             next,
                             &batch,
@@ -972,7 +1089,61 @@ fn forward_on(
             }
             cache.seq_len = end;
         }
-        // The fused device path. Unlike the two arms above it does NOT run
+        ShardLayers::Qwen4Exp {
+            layers,
+            sequences,
+            env,
+        } => {
+            let qe = config.qwen4exp.as_ref().ok_or_else(|| {
+                Status::failed_precondition("qwen4exp shard without a qwen4exp config")
+            })?;
+            let n_embd = config.hidden_size;
+            let hc = qe.hc_count;
+            let seq = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
+                Qwen4ExpSequenceState::for_layers(
+                    layers,
+                    &config,
+                    hc,
+                    qe.ple_conv_kernel,
+                    env.ple_geometry.ngram_size,
+                )
+                .map_err(|e| Status::internal(format!("qwen4exp sequence state: {e}")))
+            })?;
+            // The chunk's own token ids, one per row. `Qwen4ExpState` appends
+            // them to its per-sequence PLE history, so only the current chunk
+            // travels the wire -- the accumulated n-gram window stays on the
+            // shard that owns the layer.
+            if req.tokens.len() != rows {
+                return Err(Status::invalid_argument(format!(
+                    "{} tokens for {rows} hidden rows",
+                    req.tokens.len()
+                )));
+            }
+            let residual = qwen4exp_wire_to_residual(&hidden, n_embd, hc, rows)?;
+            // One call over the whole chunk: `qwen4exp_forward_range` runs each
+            // row at its own position, exactly as the single-node forward
+            // does, so causality holds across the rows.
+            let fwd_env = env.env();
+            let out = qwen4exp_forward_range(
+                &fwd_env,
+                layers,
+                &req.tokens,
+                position,
+                residual,
+                &mut seq.qwen4exp,
+                &mut seq.recurrent,
+                backend.as_ref(),
+            )
+            .map_err(|e| {
+                Status::internal(format!(
+                    "qwen4exp forward failed at layers {}..{}: {e}",
+                    range.start, range.end
+                ))
+            })?;
+            let widened = qwen4exp_residual_to_wire(&out, n_embd, hc, rows)?;
+            row_tensors = split_rows(&widened, width)?;
+        }
+        // The fused device path. Unlike the arms above it does NOT run
         // row by row: the engine's kernels are batched over rows and it
         // takes the whole `[T, hidden]` block, so `row_tensors` is rebuilt
         // from what comes back rather than mutated in place.
@@ -1010,21 +1181,21 @@ fn forward_on(
                         range.start, range.end
                     ))
                 })?;
-            if out.len() != rows * hidden_size {
+            if out.len() != rows * width {
                 return Err(Status::internal(format!(
-                    "fused GPU forward returned {} values for {rows} rows of {hidden_size}",
+                    "fused GPU forward returned {} values for {rows} rows of {width}",
                     out.len()
                 )));
             }
             row_tensors = out
-                .chunks_exact(hidden_size)
-                .map(|r| Tensor::from_f32(r, vec![hidden_size]))
+                .chunks_exact(width)
+                .map(|r| Tensor::from_f32(r, vec![width]))
                 .collect::<Result<_, _>>()
                 .map_err(|e| Status::internal(format!("row tensor: {e}")))?;
             carried = carried_out;
         }
     }
-    let hidden = join_rows(&row_tensors, hidden_size)?;
+    let hidden = join_rows(&row_tensors, width)?;
     Ok((hidden, carried))
 }
 
@@ -1144,6 +1315,7 @@ impl ShardService for ShardServer {
         state.kv_cache_type = kv_cache_type;
 
         state.model_config = Some(model_config);
+        state.architecture_code = req.architecture_code;
         state.backend = backend;
         state.layer_range = (req.layer_start as usize)..(req.layer_end as usize);
         state.configured = true;
@@ -1181,6 +1353,15 @@ impl ShardService for ShardServer {
             ));
         }
 
+        // A `qwen4exp` shard is only ever built by `LoadLocal`, from its own
+        // checkpoint: its layers are not `TransformerLayer`s and the wire
+        // carries neither MoE experts nor QK-norm. Refuse the streamed path
+        // by name here rather than letting a generic layer build fail
+        // obscurely (or, worse, build something that loads and computes a
+        // different model).
+        if state.architecture_code == super::arch_code::QWEN4EXP {
+            reject_qwen4exp_distributed(crate::model::Architecture::Qwen4Exp)?;
+        }
         // A LoadLayers call REPLACES this shard's layers; it does not add to
         // them. Without this, a retry -- which the coordinator is free to do
         // after a transport error, and which a fault-recovery path would do
@@ -1452,12 +1633,35 @@ impl ShardService for ShardServer {
             // (Plan 3): refuse here rather than falling into a layer
             // builder below, which would fail deep in a tensor lookup.
             reject_v41_distributed(loader.architecture())?;
-            // Qwen4Exp has a single-node CPU forward (Phase 2) but no
-            // sharded one (Phase 4): refuse here rather than falling into
-            // the generic layer builder below.
-            reject_qwen4exp_distributed(loader.architecture())?;
 
-            if loader.architecture().uses_mla() {
+            if loader.architecture() == crate::model::Architecture::Qwen4Exp {
+                // `qwen4exp` has its own per-layer builder and a range
+                // forward. It is refused on the STREAMED `LoadLayers` path
+                // (the coordinator never builds one), so `local_load` is the
+                // only way a qwen4exp range reaches a shard.
+                let layers = crate::model::qwen4exp::load_qwen4exp_layers_in(
+                    &loader,
+                    range_for_task.clone(),
+                    &full_config,
+                )
+                .map_err(|e| {
+                    Status::internal(format!(
+                        "failed to build qwen4exp layers {}..{}: {e}",
+                        range_for_task.start, range_for_task.end
+                    ))
+                })?;
+                let env = Qwen4ExpEnvParts::from_source(&loader, &full_config).map_err(|e| {
+                    Status::internal(format!(
+                        "failed to build the qwen4exp forward env for layers {}..{}: {e}",
+                        range_for_task.start, range_for_task.end
+                    ))
+                })?;
+                Ok(Loaded::Qwen4Exp {
+                    layers,
+                    env: Box::new(env),
+                    config: full_config,
+                })
+            } else if loader.architecture().uses_mla() {
                 let layers = crate::model::deepseek::load_deepseek_layers_in(
                     &loader,
                     range_for_task.clone(),
@@ -1561,6 +1765,23 @@ impl ShardService for ShardServer {
                     sequences: SequenceTable::new(),
                 };
                 state.dsa_top_k = top_k;
+                state.model_config = Some(config);
+                n
+            }
+            Loaded::Qwen4Exp {
+                layers,
+                env,
+                config,
+            } => {
+                let n = layers.len() as u32;
+                state.layers = ShardLayers::Qwen4Exp {
+                    layers,
+                    sequences: SequenceTable::new(),
+                    env,
+                };
+                // Qwen4Exp has no DSA top-k; it carries its own QSA budget in
+                // the layer's indexer.
+                state.dsa_top_k = None;
                 state.model_config = Some(config);
                 n
             }
@@ -1939,14 +2160,14 @@ mod unimplemented_forward_path_tests {
         }
     }
 
-    /// Qwen4Exp has a local CPU forward (Phase 2) but no sharded one
-    /// (Phase 4). Lifting the unimplemented-forward refusal must not let the
-    /// shard accept it by accident: the dedicated gate still refuses, by name
-    /// and by plan, and leaves every other architecture alone.
+    /// Qwen4Exp runs on a shard through `local_load` only. The streamed
+    /// `LoadLayers` path and the generic dense builder still refuse it — the
+    /// gate names the model and the required mode, and leaves every other
+    /// architecture alone.
     #[test]
-    fn qwen4exp_distributed_is_refused() {
+    fn qwen4exp_streamed_distributed_is_refused() {
         let status = reject_qwen4exp_distributed(Architecture::Qwen4Exp)
-            .expect_err("qwen4exp has no sharded path and must be refused");
+            .expect_err("qwen4exp has no streamed sharded path and must be refused");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         let msg = status.message();
         assert!(
@@ -1954,8 +2175,8 @@ mod unimplemented_forward_path_tests {
             "the refusal must name the model: {msg}"
         );
         assert!(
-            msg.contains("Phase 4"),
-            "the refusal must name the plan: {msg}"
+            msg.contains("local_load"),
+            "the refusal must name the only supported mode: {msg}"
         );
         assert!(reject_qwen4exp_distributed(Architecture::DeepSeekV4).is_ok());
         assert!(reject_qwen4exp_distributed(Architecture::Llama).is_ok());

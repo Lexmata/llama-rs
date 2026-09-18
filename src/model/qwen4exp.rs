@@ -73,11 +73,15 @@ use std::sync::Arc;
 /// engine and the pipeline shards import this so every "not supported in
 /// distributed mode" path reports the identical string.
 ///
-/// `qwen4exp` has a single-node CPU forward as of Phase 2, but pipeline
-/// sharding (a per-layer plan, a per-sequence QSA indexer cache on the wire)
-/// is Phase 4. Keep the constant next to the forward path, like V4's.
-pub(crate) const QWEN4EXP_DISTRIBUTED_UNSUPPORTED: &str =
-    "Qwen3.8-Flash-Next (qwen4exp) distributed lands in Phase 4; use single-node";
+/// A `qwen4exp` pipeline shard exists (Phase 4) and is reached through
+/// `local_load = true`; this message now guards only the paths that cannot
+/// carry its layers — the coordinator's streamed `LoadLayers` path (no MoE,
+/// no QK-norm on that wire) and the generic dense builder a shard would
+/// otherwise fall into. Keep the constant next to the forward path, like
+/// V4's.
+pub(crate) const QWEN4EXP_DISTRIBUTED_UNSUPPORTED: &str = "Qwen3.8-Flash-Next (qwen4exp) distributed inference requires local_load = true; \
+     the streamed/generic layer path cannot carry its hyper-connection, MoE and \
+     QK-norm layers";
 
 /// One hyper-connection read/write module: the `hc_*_{norm,down,up,inject}`
 /// projection set upstream attaches before a token mixer or before the MoE.
@@ -2512,6 +2516,25 @@ impl Qwen4ExpState {
         }
         self.ple_tokens.clear();
     }
+
+    /// Resident bytes of this sequence's caches: QSA K/V and indexer keys, the
+    /// fixed indexer scratches, the PLE conv history and the n-gram window.
+    /// A shard reports the sum over its live sequences through `memory_used`.
+    pub fn memory_usage(&self) -> usize {
+        let f32_bytes = std::mem::size_of::<f32>();
+        let mut bytes = self.ple_tokens.len() * std::mem::size_of::<u32>();
+        for c in self.caches.iter().flatten() {
+            bytes += (c.k.numel() + c.v.numel() + c.indexer_k.numel()) * f32_bytes;
+        }
+        for s in self.scratches.iter().flatten() {
+            bytes +=
+                (s.k_raw.numel() + s.q.numel() + s.pooled.numel() + s.rope.numel()) * f32_bytes;
+        }
+        for h in self.ple_history.iter().flatten() {
+            bytes += h.buf.len() * f32_bytes;
+        }
+        bytes
+    }
 }
 
 /// Everything one sequence needs to run a `qwen4exp` layer range: its QSA and
@@ -2563,6 +2586,23 @@ impl Qwen4ExpSequenceState {
         if let Some(recurrent) = self.recurrent.as_mut() {
             recurrent.reset();
         }
+    }
+
+    /// Resident bytes of this bundle: the QSA/PLE caches plus the DeltaNet
+    /// recurrent state. Mamba variants are not used by `qwen4exp`, so a
+    /// non-DeltaNet layer (impossible for this architecture) contributes
+    /// nothing rather than being miscounted.
+    pub fn memory_usage(&self) -> usize {
+        let f32_bytes = std::mem::size_of::<f32>();
+        let mut bytes = self.qwen4exp.memory_usage();
+        if let Some(recurrent) = self.recurrent.as_ref() {
+            for state in recurrent.states.iter().flatten() {
+                if let RecurrentLayerState::DeltaNet(d) = state {
+                    bytes += (d.conv_state.len() + d.ssm_state.len()) * f32_bytes;
+                }
+            }
+        }
+        bytes
     }
 }
 
@@ -3036,6 +3076,81 @@ impl<'a> Qwen4ExpForwardEnv<'a> {
             ple_geometry: &model.ple_geometry,
             ple_table: model.ple_table.as_ref(),
             inv_freq: model.attention_inv_freq(),
+        }
+    }
+}
+
+/// The model-wide pieces a shard needs to build a [`Qwen4ExpForwardEnv`] per
+/// forward, owned rather than borrowed.
+///
+/// A single-node model already holds these on [`Qwen4ExpModel`]; a pipeline
+/// shard has only a layer range and a config, so it materializes the PLE
+/// geometry/table (when the model has a PLE layer) and the RoPE inverse
+/// frequencies once at load and hands out a borrowed env on each forward.
+pub struct Qwen4ExpEnvParts {
+    /// Hyper-connection residual streams.
+    pub hc_count: usize,
+    /// n-gram geometry for the PLE hash.
+    pub ple_geometry: PleHashGeometry,
+    /// PLE table, `Some` iff the model has a PLE layer.
+    pub ple_table: Option<PleTable>,
+    /// The 1-D RoPE inverse-frequency table attention layers use.
+    pub inv_freq: Vec<f32>,
+}
+
+impl Qwen4ExpEnvParts {
+    /// Load the model-wide pieces from `source`, mirroring
+    /// [`build_qwen4exp_model`]'s own load (same geometry, same required-row
+    /// validation), so a shard's env is byte-identical to the single-node
+    /// one.
+    pub fn from_source(source: &dyn ModelSource, config: &ModelConfig) -> ModelResult<Self> {
+        if !matches!(source.architecture(), Architecture::Qwen4Exp) {
+            return Err(ModelError::UnsupportedArchitecture(format!(
+                "Qwen4ExpEnvParts needs Qwen4Exp, got {:?}",
+                source.architecture()
+            )));
+        }
+        let qe = config
+            .qwen4exp
+            .as_ref()
+            .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
+        let ple_geometry = PleHashGeometry::from_config(qe);
+        let ple_table = if ple_geometry.n_heads() > 0 {
+            let gguf = source.gguf().ok_or_else(|| {
+                ModelError::ConfigError(
+                    "qwen4exp PLE needs a GGUF-backed source for \
+                     per_layer_token_embd.weight"
+                        .into(),
+                )
+            })?;
+            let table = PleTable::from_gguf(gguf, "per_layer_token_embd.weight")?;
+            let required = ple_required_rows(&ple_geometry)?;
+            if table.rows() < required {
+                return Err(ModelError::ConfigError(format!(
+                    "per_layer_token_embd.weight has {} rows, too few for the PLE head \
+                     ranges ({required})",
+                    table.rows()
+                )));
+            }
+            Some(table)
+        } else {
+            None
+        };
+        Ok(Self {
+            hc_count: qe.hc_count,
+            ple_geometry,
+            ple_table,
+            inv_freq: qwen4exp_attention_inv_freq(config),
+        })
+    }
+
+    /// Borrow an env for one forward.
+    pub fn env(&self) -> Qwen4ExpForwardEnv<'_> {
+        Qwen4ExpForwardEnv {
+            hc_count: self.hc_count,
+            ple_geometry: &self.ple_geometry,
+            ple_table: self.ple_table.as_ref(),
+            inv_freq: self.inv_freq.clone(),
         }
     }
 }
