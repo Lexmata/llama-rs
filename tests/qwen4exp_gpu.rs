@@ -1,0 +1,195 @@
+//! CUDA (per-op) parity for Qwen3.8-Flash-Next (`qwen4exp`).
+//!
+//! `select_qwen4exp_model` runs the CPU-orchestrated forward with every matmul
+//! uploaded to `CudaBackend` when `--gpu` is passed, and degrades to CPU (never
+//! failing the load) when no device or upload is available. These tests pin the
+//! device path to the CPU reference: the committed tiny synthetic fixture
+//! (same parameters the `tests/fixtures/qwen4exp/` reference logits were
+//! generated from), and — when `QWEN4EXP_REAL_MODEL` is set — the real Q4_K_M
+//! checkpoint.
+//!
+//! Every test is `#[cfg(feature = "cuda")]` and needs a real device; run with:
+//!
+//!   cargo test --release --features cuda --test qwen4exp_gpu
+//!
+//! A host with no device skips cleanly (each test returns early rather than
+//! failing). The real-checkpoint case is opt-in via `QWEN4EXP_REAL_MODEL`
+//! because the 28.4 GB file is not present everywhere, and the two arms load it
+//! resident one at a time (`LLAMA_RS_V41_E2E` precedent in `deepseek_e2e.rs`).
+
+#![cfg(feature = "cuda")]
+
+mod common;
+
+use llama_rs::backend::cuda::CudaBackend;
+use llama_rs::{Engine, EngineConfig};
+
+/// First-maximum argmax, matching `Engine`'s greedy harness and llama.cpp's
+/// `>` scan (Rust's `max_by` returns the *last* maximum on a tie, which could
+/// pick a different token than the reference).
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0usize;
+    for (i, &x) in v.iter().enumerate().skip(1) {
+        if x > v[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+fn cuda_available() -> bool {
+    CudaBackend::new().is_ok()
+}
+
+fn load(path: &str, use_gpu: bool) -> Engine {
+    Engine::load(EngineConfig {
+        model_path: path.to_string(),
+        use_gpu,
+        temperature: 0.0,
+        max_tokens: 8,
+        max_context_len: Some(128),
+        ..Default::default()
+    })
+    .unwrap_or_else(|e| panic!("qwen4exp load (use_gpu={use_gpu}) failed: {e}"))
+}
+
+/// Greedily decodes `n` tokens from `prompt`, returning the token stream and
+/// both the prefill and post-stream logits (compared with a tolerance).
+fn greedy(engine: &Engine, prompt: &[u32], n: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+    let mut ctx = engine.create_inference_context();
+    let mut logits = engine
+        .model()
+        .forward(prompt, &mut ctx)
+        .expect("qwen4exp prefill must forward");
+    let prefill = logits.as_f32().unwrap().to_vec();
+    let mut tokens = Vec::with_capacity(n);
+    for _ in 0..n {
+        let next = argmax(logits.as_f32().unwrap());
+        tokens.push(next);
+        logits = engine
+            .model()
+            .forward(&[next], &mut ctx)
+            .expect("qwen4exp greedy step must forward");
+    }
+    (tokens, prefill, logits.as_f32().unwrap().to_vec())
+}
+
+/// Reports the worst absolute/relative logit deviation and asserts it stays
+/// under `tol`. `tol` is a regression gate, not a bit-exactness claim: per-op
+/// CUDA is expected to match CPU to f32 accumulation noise.
+fn assert_logits_close(cpu: &[f32], gpu: &[f32], tol: f32, label: &str) {
+    assert_eq!(cpu.len(), gpu.len(), "{label}: vocab width must match");
+    let max_abs = cpu
+        .iter()
+        .zip(gpu)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let max_ref = cpu
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()))
+        .max(f32::MIN_POSITIVE);
+    let rel = max_abs / max_ref;
+    eprintln!("{label}: max_abs={max_abs} rel={rel}");
+    assert!(
+        rel < tol,
+        "{label}: CPU/GPU logits diverged (max_abs {max_abs}, rel {rel}, tol {tol})"
+    );
+}
+
+/// The committed tiny fixture, on CPU and per-op CUDA: identical greedy token
+/// streams and logits within f32 noise. The fixture covers QSA dense attention,
+/// sigmoid-gated DeltaNet, hyper-connections, MoE and PLE; the real checkpoint
+/// does not (dense attention, no PLE), so this is the only GPU path that
+/// exercises the QSA/PLE tensors at all.
+#[test]
+fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
+    if !cuda_available() {
+        eprintln!("Skipping: no CUDA device available");
+        return;
+    }
+    let (_dir, path) = common::write_tiny_qwen4exp_gguf();
+    let path = path.to_string_lossy().into_owned();
+
+    let cpu = load(&path, false);
+    let gpu = load(&path, true);
+    assert_eq!(
+        gpu.backend().name(),
+        "cuda",
+        "--gpu on a device host must select the per-op CUDA backend, not CPU"
+    );
+
+    let (cpu_tokens, cpu_prefill, cpu_final) = greedy(&cpu, &[1, 2, 3], 8);
+    let (gpu_tokens, gpu_prefill, gpu_final) = greedy(&gpu, &[1, 2, 3], 8);
+    eprintln!("qwen4exp fixture cpu={cpu_tokens:?} gpu={gpu_tokens:?}");
+    assert_eq!(
+        cpu_tokens, gpu_tokens,
+        "qwen4exp CPU and per-op CUDA greedy token streams must match"
+    );
+    assert_logits_close(&cpu_prefill, &gpu_prefill, 1e-4, "qwen4exp fixture prefill");
+    assert_logits_close(&cpu_final, &gpu_final, 1e-4, "qwen4exp fixture final");
+}
+
+// Sanity bound for the real-checkpoint logit delta. Measured on spark1 (16
+// tokens from the real-weight prompt): CPU and GPU streams byte-identical,
+// prefill logit `max_abs` 1.1e-4 (rel 7.0e-6), final 9.8e-5 (rel 6.5e-6) —
+// this gate is ~140x above that noise, not a bit-exactness claim.
+const REAL_LOGIT_REL_TOL: f32 = 1e-3;
+
+/// The real Q4_K_M checkpoint, opt-in via `QWEN4EXP_REAL_MODEL`. Loads the
+/// same file resident on CPU, then on per-op CUDA (one at a time), and asserts
+/// the greedy token streams match. Only the token stream is required to match:
+/// the per-op path may differ from CPU in the last f32 bits, and a near-tie
+/// would legitimately flip an argmax.
+#[test]
+fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
+    if !cuda_available() {
+        eprintln!("Skipping: no CUDA device available");
+        return;
+    }
+    let Ok(path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
+        eprintln!("Skipping: set QWEN4EXP_REAL_MODEL to the qwen4exp GGUF to run this");
+        return;
+    };
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("Skipping: QWEN4EXP_REAL_MODEL={path} does not exist");
+        return;
+    }
+    // Raw token ids (no tokenizer path), the same prompt prefix the real-weight
+    // oracle used: "The quick brown fox jumps over the lazy dog."
+    let prompt = [760u32, 3841, 13477, 37550, 33075, 888, 279, 15217, 5388];
+
+    let cpu = load(&path, false);
+    let (cpu_tokens, cpu_prefill, cpu_final) = greedy(&cpu, &prompt, 16);
+    // Drop the ~28 GB CPU engine before the CUDA arm loads a second copy, so a
+    // single 121 GB node never holds two resident copies.
+    drop(cpu);
+
+    let gpu = load(&path, true);
+    assert_eq!(
+        gpu.backend().name(),
+        "cuda",
+        "--gpu on a device host must select the per-op CUDA backend, not CPU"
+    );
+    let (gpu_tokens, gpu_prefill, gpu_final) = greedy(&gpu, &prompt, 16);
+
+    eprintln!("qwen4exp real cpu={cpu_tokens:?}");
+    eprintln!("qwen4exp real gpu={gpu_tokens:?}");
+    assert_eq!(
+        cpu_tokens, gpu_tokens,
+        "qwen4exp real-checkpoint CPU and per-op CUDA greedy streams must match"
+    );
+    // Sanity: the two paths compute the same function, so they cannot differ
+    // grossly even if they are not bit-identical.
+    assert_logits_close(
+        &cpu_prefill,
+        &gpu_prefill,
+        REAL_LOGIT_REL_TOL,
+        "qwen4exp real prefill",
+    );
+    assert_logits_close(
+        &cpu_final,
+        &gpu_final,
+        REAL_LOGIT_REL_TOL,
+        "qwen4exp real final",
+    );
+}
