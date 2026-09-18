@@ -3531,7 +3531,7 @@ impl CudaKernels {
     //
     // 8 args: kernels/stream/weight/x/out plus the three geometry scalars.
     #[allow(clippy::too_many_arguments)]
-    fn hc_matmul(
+    pub(crate) fn hc_matmul(
         kernels: &CudaKernels,
         stream: &Arc<CudaStream>,
         weight: &HcWeight<'_>,

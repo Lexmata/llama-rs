@@ -439,6 +439,26 @@ pub trait Qwen4ExpHcHook {
     ) -> ModelResult<Tensor> {
         hc_combine(residual, block_out, inject, hc, backend)
     }
+
+    /// Run one GDN token-mixer block (`DeltaNetLayer`) on the device for
+    /// `mixed` (`[n_embd, T]`), returning the block output `[n_embd, T]`.
+    ///
+    /// `layer_idx` is the layer's position in the slice being forwarded, the
+    /// same key `mixer_forward` uses for `state`/`recurrent`. Returning
+    /// `Ok(None)` means "no device path here": the caller then falls back to
+    /// the host `DeltaNetLayer::forward` loop. The default is `Ok(None)`, so a
+    /// `None` hook and every host-only implementor stay byte-identical to the
+    /// pre-hook forward.
+    fn gdn_forward(
+        &mut self,
+        layer_idx: usize,
+        delta: &DeltaNetLayer,
+        mixed: &Tensor,
+        backend: &dyn Backend,
+    ) -> ModelResult<Option<Tensor>> {
+        let _ = (layer_idx, delta, mixed, backend);
+        Ok(None)
+    }
 }
 
 /// One captured `qwen4exp` activation from [`Qwen4ExpModel::run_with_trace`].
@@ -3364,16 +3384,27 @@ where
             });
         }
 
-        let block_out = mixer_forward(
-            layer,
-            &mixed,
-            base_pos,
-            layer_idx,
-            state,
-            recurrent,
-            &env.inv_freq,
-            backend,
-        )?;
+        // A device hook may run the whole GDN block itself; attention, an
+        // unhandled page or no hook at all stay on the host `mixer_forward`
+        // path. `device_block` is owned, so the hook borrow ends here and the
+        // later `hc_combine` can reborrow it.
+        let mut device_block = None;
+        if let (Qwen4ExpMixer::Gdn(delta), Some(h)) = (&layer.mixer, hook.as_deref_mut()) {
+            device_block = h.gdn_forward(layer_idx, delta, &mixed, backend)?;
+        }
+        let block_out = match device_block {
+            Some(out) => out,
+            None => mixer_forward(
+                layer,
+                &mixed,
+                base_pos,
+                layer_idx,
+                state,
+                recurrent,
+                &env.inv_freq,
+                backend,
+            )?,
+        };
         if let Some(out) = trace.as_mut() {
             let name = match &layer.mixer {
                 Qwen4ExpMixer::Gdn(_) => "linear_attn_out",
