@@ -2530,10 +2530,40 @@ impl Engine {
         ))
     }
 
-    /// Qwen3.8-Flash-Next (`qwen4exp`) model selection (Phase 2): builds the
-    /// real CPU model. `--gpu` degrades to CPU with a warning — Phase 3 owns
-    /// the GPU forward, so a GPU request must never fail the load (same
-    /// posture as the V4.1 non-CUDA fallback).
+    /// Per-op CUDA backend for `qwen4exp` with uploaded weights, or `None`
+    /// when CUDA is unavailable or the upload fails (the caller falls back to
+    /// CPU — neither case fails the load, since the selector borrows the
+    /// model and never consumes it).
+    #[cfg(feature = "cuda")]
+    fn select_qwen4exp_cuda_backend(
+        model: &crate::model::qwen4exp::Qwen4ExpModel,
+    ) -> Option<Arc<dyn Backend>> {
+        let mut cuda = match crate::backend::cuda::CudaBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("CUDA backend init failed ({e}); qwen4exp falls back to CPU");
+                return None;
+            }
+        };
+        match cuda.load_qwen4exp_weights(model) {
+            Ok(()) => {
+                tracing::info!("Qwen3.8-Flash-Next matmul weights uploaded to CUDA (per-op path)");
+                Some(Arc::new(cuda))
+            }
+            Err(e) => {
+                tracing::warn!("qwen4exp CUDA weight upload failed ({e}); falling back to CPU");
+                None
+            }
+        }
+    }
+
+    /// Qwen3.8-Flash-Next (`qwen4exp`) model selection: builds the real CPU
+    /// model, then, when `--gpu` was passed and the CUDA feature is compiled
+    /// in, tries the per-op CUDA backend (Task 1's weight upload). Any GPU
+    /// failure — no device, backend init, or upload — warns and degrades to
+    /// CPU; it never fails the load and never `exit`s (same posture as
+    /// `select_v4_model`). The model is only borrowed by the GPU selector, so
+    /// a failure can still hand the same model to CPU.
     ///
     /// Fallible only through the builder: `build_qwen4exp_model` validates the
     /// parsed config (schedule length, key/value geometry, PLE table size) and
@@ -2547,9 +2577,21 @@ impl Engine {
         let model =
             crate::model::qwen4exp::build_qwen4exp_model(source).map_err(EngineError::Model)?;
         if engine_config.use_gpu {
-            tracing::warn!(
-                "GPU requested but qwen4exp has no GPU forward yet (Phase 3); using CPU"
-            );
+            #[cfg(feature = "cuda")]
+            {
+                if let Some(backend) = Self::select_qwen4exp_cuda_backend(&model) {
+                    return Ok((backend, Box::new(model)));
+                }
+                tracing::warn!(
+                    "qwen4exp per-op CUDA unavailable; running on CPU even though --gpu was passed"
+                );
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                tracing::warn!(
+                    "GPU requested but the cuda feature is not enabled; using CPU for qwen4exp"
+                );
+            }
         }
         Ok((
             Arc::new(crate::backend::cpu::CpuBackend::new()),
@@ -4469,9 +4511,11 @@ mod tests {
     }
 
     /// The qwen4exp dispatch arm loads the tiny synthetic checkpoint through
-    /// `Engine::load` and runs a real CPU forward: `[1, 2, 3]` yields finite,
-    /// non-zero vocab logits. `--gpu` is requested on purpose: Phase 3 owns the
-    /// GPU forward, so the load must degrade to CPU, never fail.
+    /// `Engine::load` and runs a real forward: `[1, 2, 3]` yields finite,
+    /// non-zero vocab logits. `--gpu` is requested on purpose: where no CUDA
+    /// device is available the load must degrade to CPU, never fail (with a
+    /// device, `qwen4exp_dispatch_selects_cuda_when_device_present` pins the
+    /// CUDA selection instead).
     #[test]
     fn qwen4exp_dispatch_runs_real_forward_on_cpu() {
         use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
@@ -4483,12 +4527,18 @@ mod tests {
             use_gpu: true,
             ..Default::default()
         })
-        .expect("qwen4exp must load (Phase 2 CPU forward), even with --gpu");
-        assert_eq!(
-            engine.backend().name(),
-            "cpu",
-            "there is no GPU forward yet; --gpu must degrade to CPU"
-        );
+        .expect("qwen4exp must load (CPU forward or per-op CUDA), even with --gpu");
+        #[cfg(feature = "cuda")]
+        let cuda_device = crate::backend::cuda::CudaBackend::new().is_ok();
+        #[cfg(not(feature = "cuda"))]
+        let cuda_device = false;
+        if !cuda_device {
+            assert_eq!(
+                engine.backend().name(),
+                "cpu",
+                "with no CUDA device, --gpu must degrade to CPU"
+            );
+        }
         assert_eq!(engine.model().architecture(), Architecture::Qwen4Exp);
         assert!(
             engine.model_config().qwen4exp.is_some(),
@@ -4508,6 +4558,45 @@ mod tests {
         assert!(
             data.iter().any(|&v| v != 0.0),
             "qwen4exp engine logits must not be all zero"
+        );
+    }
+
+    /// With a CUDA device present, the qwen4exp dispatch arm must actually
+    /// select the per-op CUDA backend for `--gpu` (Task 2's point) and run the
+    /// forward through it. Skips cleanly when no device is available; the
+    /// GPU-only build on spark1 actually runs it.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn qwen4exp_dispatch_selects_cuda_when_device_present() {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+
+        if crate::backend::cuda::CudaBackend::new().is_err() {
+            return; // no CUDA device: skip cleanly
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: true,
+            ..Default::default()
+        })
+        .expect("qwen4exp must load with --gpu on a CUDA host");
+        assert_eq!(
+            engine.backend().name(),
+            "cuda",
+            "with a CUDA device, --gpu must select the per-op CUDA backend"
+        );
+        assert_eq!(engine.model().architecture(), Architecture::Qwen4Exp);
+
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .expect("qwen4exp CUDA forward must run");
+        assert!(
+            logits.as_f32().unwrap().iter().all(|v| v.is_finite()),
+            "qwen4exp CUDA logits must be finite"
         );
     }
 
