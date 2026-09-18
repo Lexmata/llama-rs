@@ -2587,13 +2587,14 @@ impl Qwen4ExpModel {
         )
     }
 
-    /// Dequantize the token embedding once per call (F32 borrows).
-    fn embed_tokens<'a>(
-        &'a self,
-        tokens: &[u32],
-        backend: &dyn Backend,
-    ) -> ModelResult<std::borrow::Cow<'a, [f32]>> {
+    /// Gather the `token_embd.weight` rows for `tokens` into a token-major
+    /// `[tokens.len(), n_embd]` buffer, so row `t` is the embedding of
+    /// `tokens[t]` (the oracle gathers by token id via `build_inp_embd`).
+    /// Non-F32 weights are dequantized once per call; only the rows actually
+    /// needed are read.
+    fn embed_tokens(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Vec<f32>> {
         let vocab = self.config.vocab_size;
+        let n_embd = self.config.hidden_size;
         for &t in tokens {
             if t as usize >= vocab {
                 return Err(ModelError::InvalidMetadata {
@@ -2602,13 +2603,21 @@ impl Qwen4ExpModel {
                 });
             }
         }
-        if self.token_embedding.dtype() == DType::F32 {
-            Ok(std::borrow::Cow::Borrowed(self.token_embedding.as_f32()?))
+        let dequant;
+        let table: &[f32] = if self.token_embedding.dtype() == DType::F32 {
+            self.token_embedding.as_f32()?
         } else {
-            let mut dequant = Tensor::zeros(vec![self.token_embedding.numel()], DType::F32);
-            backend.dequantize(&self.token_embedding, &mut dequant)?;
-            Ok(std::borrow::Cow::Owned(dequant.as_f32()?.to_vec()))
+            let mut buf = Tensor::zeros(vec![self.token_embedding.numel()], DType::F32);
+            backend.dequantize(&self.token_embedding, &mut buf)?;
+            dequant = buf;
+            dequant.as_f32()?
+        };
+        let mut gathered = Vec::with_capacity(tokens.len() * n_embd);
+        for &t in tokens {
+            let start = t as usize * n_embd;
+            gathered.extend_from_slice(&table[start..start + n_embd]);
         }
+        Ok(gathered)
     }
 
     /// PLE row indices for `tokens`, using `history` (every token before this
@@ -4972,6 +4981,40 @@ pub(crate) mod tests {
                 "dim {i}: reset must reproduce ({a} vs {b})"
             );
         }
+    }
+
+    /// Regression for the embedding-lookup bug found by the layer-trace
+    /// bisection: `run_impl` used to index the whole embedding table by
+    /// sequence position, so any prompt with `tokens[t] != t` ran on the wrong
+    /// token stream. The oracle gathers rows by token id (`build_inp_embd`),
+    /// so `embed_tokens` must return row `tokens[t]` for position `t`.
+    #[test]
+    fn embed_tokens_gathers_rows_by_token_id_not_position() {
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        let backend = CpuBackend::new();
+        // Token ids deliberately different from their positions.
+        let tokens = [5u32, 6, 7, 8];
+        let gathered = model.embed_tokens(&tokens, &backend).unwrap();
+        let n_embd = QE_N_EMBD;
+        assert_eq!(
+            gathered.len(),
+            tokens.len() * n_embd,
+            "embed_tokens must return one gathered row per token, not the whole table"
+        );
+        let table = model.token_embedding.as_f32().unwrap();
+        for (t, &tok) in tokens.iter().enumerate() {
+            let want = &table[tok as usize * n_embd..(tok as usize + 1) * n_embd];
+            let got = &gathered[t * n_embd..(t + 1) * n_embd];
+            assert_eq!(
+                got, want,
+                "position {t} must gather the row for token {tok}, not row {t}"
+            );
+        }
+        assert_ne!(
+            &gathered[..n_embd],
+            &table[..n_embd],
+            "token 5's embedding must not be table row 0"
+        );
     }
 
     /// The PLE table actually feeds the forward: changing only the table

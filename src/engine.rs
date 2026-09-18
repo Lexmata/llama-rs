@@ -4564,36 +4564,28 @@ mod tests {
     /// defaults to F16). Pinning F32 gave byte-identical reference logits, so
     /// the KV dtype is *not* a source of the residual below.
     ///
-    /// **This is greedy parity, not bit-exact parity.** On the tiny random
-    /// fixture the argmax token matches llama.cpp on every probe (and the
-    /// multi-step greedy sequence is byte-identical), but the raw logits carry
-    /// a real residual. Measured (the test prints every probe's `max_abs`/`rel`
-    /// and the aggregate differencing residual, and asserts both):
+    /// **This is greedy parity, not bit-exact parity.** With the token
+    /// embedding gathered by token id (the bug fixed by
+    /// `embed_tokens_gathers_rows_by_token_id_not_position`) the argmax token
+    /// matches llama.cpp on every probe and the multi-step greedy sequence is
+    /// byte-identical; the raw logits agree to f32 accumulation noise. Measured
+    /// on the committed fixture (the test prints every probe's `max_abs`/`rel`):
     ///
-    /// - per probe `max_abs` 3.3e-6 .. 2.6e-3, `rel` up to 4.7e-4. The
-    ///   `[0..11]` probe is essentially exact (6e-7 relative), so the residual
-    ///   is not a uniform f32 accumulation.
+    /// - per probe `max_abs` 2.4e-6 .. 3.8e-6, `rel` up to 6.9e-7.
     /// - **differencing** (see below): worst `|(ours_p-ours_q)-(ref_p-ref_q)|`
-    ///   = 3.3e-3 absolute / 6.0e-4 relative, at the `[1,2,3]` vs `[20..26]`
-    ///   pair. That is *larger* than the reference probes' own input
-    ///   dependence (2.4e-3), so the residual is **structural
-    ///   (context-dependent), not a constant offset** — the context-dependent
-    ///   path itself differs from llama.cpp at the ~1e-3 level. The root
-    ///   cause is not located (fixing it needs the real checkpoint, which was
-    ///   not downloaded).
+    ///   = 5.7e-6 absolute / 1.0e-6 relative. That is ~400x smaller than the
+    ///   reference probes' own input dependence (2.4e-3), so the residual is a
+    ///   (near-)constant offset, not a context-dependent path difference; the
+    ///   context-dependent path is sound.
     ///
-    /// The `1e-3` per-probe relative ceiling is a **regression gate** (it
-    /// catches any error >= 2x the known residual), not evidence of
-    /// bit-exactness. Because the residual is structural, the per-probe gate
-    /// and the differencing gate have comparable discriminating power; neither
-    /// can be tightened without locating the residual first.
+    /// The per-probe relative ceiling is a **regression gate** held ~14x above
+    /// the measured residual, not evidence of bit-exactness.
     ///
-    /// The **differencing assertion** guards against a fixture that is too
-    /// near-constant to prove anything: it requires the reference probes'
-    /// input dependence to exceed f32 noise (currently 2.4e-3), then requires
-    /// our *deltas* to stay within the measured structural bound (currently
-    /// 6.0e-4 relative). A constant-offset residual would show up as a
-    /// differencing residual of ~1e-6; it does not, which is the finding.
+    /// One internal divergence survives and is *not* covered by this gate: on
+    /// the `[0..11]` probe (where position == token id, so the embedding bug
+    /// never applied) the layer-3 QSA mixer output carries ~3.3e-4 relative
+    /// error, attenuating to ~6e-7 in the final logits. Locating it needs a
+    /// selected-cell/indexer trace; it is a separate, unlocated divergence.
     ///
     /// Multiple prompt lengths and token ids exercise different PLE history and
     /// cache positions, so a wrong gate/norm/PLE composition shows up as an
@@ -4674,13 +4666,13 @@ mod tests {
                 ours_top, theirs_top,
                 "greedy (argmax) token must match llama.cpp for prompt {prompt:?}"
             );
-            // Regression ceiling, not a bit-exactness proof: the known residual
-            // is <= 4.7e-4 relative (see the doc comment). 1e-3 catches any
-            // error at least twice as large, and fails a wrong-but-small
-            // scale/norm factor of that size.
+            // Regression ceiling, not a bit-exactness proof: the measured
+            // residual is <= 6.9e-7 relative (see the doc comment). 1e-5 is
+            // ~14x the measured value and 100x tighter than the old 1e-3 gate,
+            // so it still catches any materially larger error.
             assert!(
-                rel < 1e-3,
-                "logits must agree to 1e-3 relative for prompt {prompt:?}; \
+                rel < 1e-5,
+                "logits must agree to 1e-5 relative for prompt {prompt:?}; \
                  got {rel} (max_abs {max_abs}, max_ref {max_ref})"
             );
             probes.push((prompt, ours.to_vec(), theirs));
@@ -4690,13 +4682,11 @@ mod tests {
             "the reference manifest must contain a probe"
         );
 
-        // Differencing assertion. The committed reference logits vary by only
-        // ~2e-3 across these very different prompts — the same size as the
-        // per-probe residual — so the `rel < 1e-3` gate above cannot tell a
-        // context-independent wiring error of that size from the known
-        // residual. Differencing a pair cancels any constant offset: if
-        // `ours(p) - ours(q) == ref(p) - ref(q)` to ~1e-6, the residual is a
-        // constant (e.g. the final head-mixer) and the context-dependent path
+        // Differencing assertion. The per-probe gate alone cannot tell a
+        // residual that is constant across prompts from one that tracks the
+        // context. Differencing a pair cancels any constant offset: if
+        // `ours(p) - ours(q) == ref(p) - ref(q)` to f32 noise, the residual is
+        // a constant (e.g. the final head-mixer) and the context-dependent path
         // is genuinely sound; if it does not, the residual is structural.
         let mut diff_worst = 0.0f32;
         let mut diff_worst_pair = (Vec::new(), Vec::new());
@@ -4738,17 +4728,15 @@ mod tests {
             "reference probes must differ by more than f32 noise; got {ref_dependence}"
         );
         // Measured on the committed fixture the differencing residual is
-        // 3.3e-3 absolute / 6.0e-4 relative — the same size as (larger than)
-        // the per-probe residual and the reference input dependence itself,
-        // so the residual is **structural (context-dependent)**, not a
-        // constant offset. This ceiling is a regression gate around that
-        // measured value, not a proof of correctness; tightening it further
-        // requires locating the residual (needs the real checkpoint).
+        // 5.7e-6 absolute / 1.0e-6 relative — ~400x below the reference input
+        // dependence (2.4e-3), so the residual is a (near-)constant offset and
+        // the context-dependent path is sound. This ceiling is a regression
+        // gate ~10x above that measured value, not a proof of correctness.
         assert!(
-            diff_rel < 2e-3,
-            "context-dependent deltas must stay within the measured structural \
-             bound; got |Δours-Δref|_rel {diff_rel} (|Δours-Δref|_max {diff_worst}, \
-             ref dependence {ref_dependence}, pair {:?} vs {:?})",
+            diff_rel < 1e-5,
+            "context-dependent deltas must stay within the measured bound; got \
+             |Δours-Δref|_rel {diff_rel} (|Δours-Δref|_max {diff_worst}, ref \
+             dependence {ref_dependence}, pair {:?} vs {:?})",
             diff_worst_pair.0,
             diff_worst_pair.1
         );
