@@ -2574,6 +2574,15 @@ impl Engine {
         source: &dyn crate::model::ModelSource,
         engine_config: &EngineConfig,
     ) -> Result<SelectedModel, EngineError> {
+        // qwen4exp has no MLA and no streamed-expert GPU path. Under
+        // `--streaming` the routed expert bank holds no resident tensors, so
+        // the per-op GPU path would leave every expert matmul on the CPU —
+        // a mixed GPU/CPU path that is slower and gives no speedup, not the
+        // streaming tier. Refuse the combination loudly before the build
+        // (the same guard every other non-MLA dispatch uses) rather than
+        // silently ignoring `--streaming`; the check is arch-specific because
+        // the architecture is only known after the loader parses the model.
+        reject_non_mla_gpu_streaming(engine_config)?;
         let model =
             crate::model::qwen4exp::build_qwen4exp_model(source).map_err(EngineError::Model)?;
         if engine_config.use_gpu {
@@ -4621,6 +4630,62 @@ mod tests {
         assert!(
             msg.contains("qwen4exp") && msg.contains("Phase 4"),
             "the refusal must name the model and the plan, got: {msg}"
+        );
+    }
+
+    /// qwen4exp has neither MLA nor a streamed-expert GPU path, so
+    /// `--gpu --streaming` must be refused loudly rather than silently
+    /// ignored. The guard runs before the build, so a dummy source proves it
+    /// is wired into the qwen4exp dispatch itself. Feature-independent: the
+    /// arch-specific check runs on every build, unlike the top-level
+    /// `validate_gpu_streaming` gate (which rejects `--gpu --streaming`
+    /// without the `cuda` feature before dispatch is ever reached).
+    #[test]
+    fn qwen4exp_gpu_streaming_is_refused_before_build() {
+        use crate::model::streaming::{CacheMode, StreamingConfig};
+        use crate::model::{ModelError, ModelResult, ModelSource};
+        use crate::tensor::Tensor;
+
+        struct DummySource {
+            config: ModelConfig,
+        }
+        impl ModelSource for DummySource {
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn config_mut(&mut self) -> &mut ModelConfig {
+                &mut self.config
+            }
+            fn architecture(&self) -> Architecture {
+                Architecture::Qwen4Exp
+            }
+            fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+                Err(ModelError::MissingTensor(name.into()))
+            }
+            fn try_load_tensor(&self, _name: &str) -> ModelResult<Option<Tensor>> {
+                Ok(None)
+            }
+        }
+
+        let source = DummySource {
+            config: ModelConfig::default(),
+        };
+        let config = EngineConfig {
+            use_gpu: true,
+            streaming: Some(StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = Engine::select_qwen4exp_model(&source, &config)
+            .err()
+            .expect("qwen4exp --gpu --streaming must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MLA"),
+            "the refusal must explain the MLA/streaming restriction, got: {msg}"
         );
     }
 
