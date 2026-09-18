@@ -69,6 +69,16 @@ use crate::model::{
 use crate::tensor::{DType, Tensor};
 use std::sync::Arc;
 
+/// Distributed-mode gate message for Qwen3.8-Flash-Next (`qwen4exp`): the
+/// engine and the pipeline shards import this so every "not supported in
+/// distributed mode" path reports the identical string.
+///
+/// `qwen4exp` has a single-node CPU forward as of Phase 2, but pipeline
+/// sharding (a per-layer plan, a per-sequence QSA indexer cache on the wire)
+/// is Phase 4. Keep the constant next to the forward path, like V4's.
+pub(crate) const QWEN4EXP_DISTRIBUTED_UNSUPPORTED: &str =
+    "Qwen3.8-Flash-Next (qwen4exp) distributed lands in Phase 4; use single-node";
+
 /// One hyper-connection read/write module: the `hc_*_{norm,down,up,inject}`
 /// projection set upstream attaches before a token mixer or before the MoE.
 ///
@@ -2831,7 +2841,7 @@ impl Model for Qwen4ExpModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
     use crate::backend::default_backend;
@@ -4202,7 +4212,11 @@ mod tests {
     /// transposed/HC-order/head-grouping bug cannot pass by luck.
     /// `table_seed` varies only the PLE table. Layers 0-2 recur (PLE on 2);
     /// layer 3 attends with a compress ratio of 2.
-    fn write_qwen4exp_model_gguf(
+    ///
+    /// `pub(crate)` so the engine-level dispatch test can load the identical
+    /// checkpoint through `Engine::load`; the tokenizer metadata below is what
+    /// `Tokenizer::from_gguf` needs and is inert to `ModelLoader`.
+    pub(crate) fn write_qwen4exp_model_gguf(
         path: &std::path::Path,
         ple_rows: u64,
         table_seed: u32,
@@ -4331,12 +4345,24 @@ mod tests {
                 MetadataValue::Uint32(QE_CONV as u32),
             )
             .metadata("qwen4exp.ple.eos_token_id", MetadataValue::Uint32(2))
-            .metadata("qwen4exp.ple.layer_multipliers", u32_arr(&[1, 2, 3]))
+            .metadata("qwen4exp.ple.layer_multipliers", u64_arr(&[1, 2, 3]))
             .metadata("qwen4exp.ple.head_offsets", u64_arr(&[0, 4]))
             .metadata("qwen4exp.ple.head_vocab_sizes", u64_arr(&[4, 4]))
             .metadata(
                 "qwen4exp.embedding_length_per_layer_input",
                 MetadataValue::Uint32(QE_PLE_ROWDIM as u32),
+            )
+            .metadata(
+                "tokenizer.ggml.model",
+                MetadataValue::String("llama".into()),
+            )
+            .metadata(
+                "tokenizer.ggml.tokens",
+                MetadataValue::Array(MetadataArray {
+                    values: (0..QE_VOCAB)
+                        .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                        .collect(),
+                }),
             );
 
         let hc_dim = (QE_HC * QE_N_EMBD) as u64;

@@ -111,6 +111,22 @@ fn reject_v41_distributed(arch: crate::model::Architecture) -> Result<(), Status
     Ok(())
 }
 
+/// Qwen3.8-Flash-Next has a single-node CPU forward (Phase 2) but no sharded
+/// one (Phase 4): a shard holding its interleaved GDN/QSA layers would fail
+/// deep in the generic layer builder. This gate is *separate* from
+/// [`reject_unimplemented_forward_path`] on purpose: lifting the latter for
+/// `Qwen4Exp` must not let the shard accept a distributed `qwen4exp` plan by
+/// accident. Pure (no loader needed) so the refusal itself is unit-testable.
+/// Loan term: remove once a sharded qwen4exp forward exists.
+fn reject_qwen4exp_distributed(arch: crate::model::Architecture) -> Result<(), Status> {
+    if arch == crate::model::Architecture::Qwen4Exp {
+        return Err(Status::invalid_argument(
+            crate::model::qwen4exp::QWEN4EXP_DISTRIBUTED_UNSUPPORTED.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Split a `[hidden]` or `[T, hidden]` f32 tensor into T row tensors. The
 /// caller has already checked that `hidden_size` divides the data.
 fn split_rows(hidden: &Tensor, hidden_size: usize) -> Result<Vec<Tensor>, Status> {
@@ -1436,6 +1452,10 @@ impl ShardService for ShardServer {
             // (Plan 3): refuse here rather than falling into a layer
             // builder below, which would fail deep in a tensor lookup.
             reject_v41_distributed(loader.architecture())?;
+            // Qwen4Exp has a single-node CPU forward (Phase 2) but no
+            // sharded one (Phase 4): refuse here rather than falling into
+            // the generic layer builder below.
+            reject_qwen4exp_distributed(loader.architecture())?;
 
             if loader.architecture().uses_mla() {
                 let layers = crate::model::deepseek::load_deepseek_layers_in(
@@ -1873,8 +1893,8 @@ mod sequence_table_tests {
 #[cfg(test)]
 mod unimplemented_forward_path_tests {
     use super::{
-        check_expected_architecture, reject_unimplemented_forward_path, reject_v4_distributed,
-        reject_v41_distributed,
+        check_expected_architecture, reject_qwen4exp_distributed,
+        reject_unimplemented_forward_path, reject_v4_distributed, reject_v41_distributed,
     };
     use crate::model::Architecture;
 
@@ -1907,12 +1927,38 @@ mod unimplemented_forward_path_tests {
             Architecture::DeepSeekV4,
             Architecture::KimiK2,
             Architecture::Llama,
+            // Phase 2 gives qwen4exp a single-node CPU forward: its
+            // unimplemented-forward refusal is lifted (the shard's own
+            // distributed refusal is a separate gate, below).
+            Architecture::Qwen4Exp,
         ] {
             assert!(
                 reject_unimplemented_forward_path(arch).is_ok(),
                 "{arch:?} has a forward path and must load"
             );
         }
+    }
+
+    /// Qwen4Exp has a local CPU forward (Phase 2) but no sharded one
+    /// (Phase 4). Lifting the unimplemented-forward refusal must not let the
+    /// shard accept it by accident: the dedicated gate still refuses, by name
+    /// and by plan, and leaves every other architecture alone.
+    #[test]
+    fn qwen4exp_distributed_is_refused() {
+        let status = reject_qwen4exp_distributed(Architecture::Qwen4Exp)
+            .expect_err("qwen4exp has no sharded path and must be refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let msg = status.message();
+        assert!(
+            msg.contains("qwen4exp"),
+            "the refusal must name the model: {msg}"
+        );
+        assert!(
+            msg.contains("Phase 4"),
+            "the refusal must name the plan: {msg}"
+        );
+        assert!(reject_qwen4exp_distributed(Architecture::DeepSeekV4).is_ok());
+        assert!(reject_qwen4exp_distributed(Architecture::Llama).is_ok());
     }
 
     /// V4 loads locally but must never reach the sharded V2/V3 builder:

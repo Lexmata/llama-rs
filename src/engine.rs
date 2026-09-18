@@ -1371,6 +1371,19 @@ impl Engine {
                             ),
                         ));
                     }
+                    // qwen4exp has a single-node CPU forward (Phase 2) but no
+                    // sharded one (Phase 4): refuse here, before any cluster
+                    // setup, rather than distribute layers the shards refuse.
+                    // The pre-fork `reject_unimplemented_forward_path` above
+                    // no longer catches it.
+                    Architecture::Qwen4Exp => {
+                        return Err(EngineError::Model(
+                            crate::model::ModelError::UnsupportedArchitecture(
+                                crate::model::qwen4exp::QWEN4EXP_DISTRIBUTED_UNSUPPORTED
+                                    .to_string(),
+                            ),
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -1446,6 +1459,8 @@ impl Engine {
         } else if arch == Architecture::DeepSeekV4 {
             let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
             Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
+        } else if arch == Architecture::Qwen4Exp {
+            Self::select_qwen4exp_model(&loader, &config)?
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -1626,6 +1641,8 @@ impl Engine {
                 // V4 fields; until then the builder error is the contract.
                 let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
                 Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
+            } else if architecture == Architecture::Qwen4Exp {
+                Self::select_qwen4exp_model(&loader, &config)?
             } else if architecture.uses_mla() {
                 let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
                 Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -2507,6 +2524,33 @@ impl Engine {
             );
         }
 
+        Ok((
+            Arc::new(crate::backend::cpu::CpuBackend::new()),
+            Box::new(model),
+        ))
+    }
+
+    /// Qwen3.8-Flash-Next (`qwen4exp`) model selection (Phase 2): builds the
+    /// real CPU model. `--gpu` degrades to CPU with a warning — Phase 3 owns
+    /// the GPU forward, so a GPU request must never fail the load (same
+    /// posture as the V4.1 non-CUDA fallback).
+    ///
+    /// Fallible only through the builder: `build_qwen4exp_model` validates the
+    /// parsed config (schedule length, key/value geometry, PLE table size) and
+    /// returns a named `ModelError`, so a config reaching here without a
+    /// forward-capable geometry fails `Engine::load` rather than serving a
+    /// model that panics mid-forward.
+    fn select_qwen4exp_model(
+        source: &dyn crate::model::ModelSource,
+        engine_config: &EngineConfig,
+    ) -> Result<SelectedModel, EngineError> {
+        let model =
+            crate::model::qwen4exp::build_qwen4exp_model(source).map_err(EngineError::Model)?;
+        if engine_config.use_gpu {
+            tracing::warn!(
+                "GPU requested but qwen4exp has no GPU forward yet (Phase 3); using CPU"
+            );
+        }
         Ok((
             Arc::new(crate::backend::cpu::CpuBackend::new()),
             Box::new(model),
@@ -4424,6 +4468,212 @@ mod tests {
         assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
     }
 
+    /// The qwen4exp dispatch arm loads the tiny synthetic checkpoint through
+    /// `Engine::load` and runs a real CPU forward: `[1, 2, 3]` yields finite,
+    /// non-zero vocab logits. `--gpu` is requested on purpose: Phase 3 owns the
+    /// GPU forward, so the load must degrade to CPU, never fail.
+    #[test]
+    fn qwen4exp_dispatch_runs_real_forward_on_cpu() {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: true,
+            ..Default::default()
+        })
+        .expect("qwen4exp must load (Phase 2 CPU forward), even with --gpu");
+        assert_eq!(
+            engine.backend().name(),
+            "cpu",
+            "there is no GPU forward yet; --gpu must degrade to CPU"
+        );
+        assert_eq!(engine.model().architecture(), Architecture::Qwen4Exp);
+        assert!(
+            engine.model_config().qwen4exp.is_some(),
+            "a dispatched qwen4exp engine must carry the parsed config"
+        );
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .expect("qwen4exp forward must run, not refuse");
+        let vocab = engine.model_config().vocab_size;
+        assert_eq!(logits.shape(), &[vocab]);
+        let data = logits.as_f32().unwrap();
+        assert!(
+            data.iter().all(|v| v.is_finite()),
+            "qwen4exp engine logits must be finite"
+        );
+        assert!(
+            data.iter().any(|&v| v != 0.0),
+            "qwen4exp engine logits must not be all zero"
+        );
+    }
+
+    /// qwen4exp has a local forward (Phase 2) but no sharded one (Phase 4):
+    /// a cluster-configured load must refuse by name *before* any cluster
+    /// setup, rather than distribute layers the shards themselves refuse.
+    #[test]
+    fn qwen4exp_with_distributed_cluster_is_refused_before_setup() {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some("/nonexistent/cluster.toml".into()),
+            ..Default::default()
+        };
+        let err = Engine::load(config)
+            .err()
+            .expect("qwen4exp + distributed must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("qwen4exp") && msg.contains("Phase 4"),
+            "the refusal must name the model and the plan, got: {msg}"
+        );
+    }
+
+    /// Oracle-parity harness (not an assertion): writes the tiny qwen4exp
+    /// fixture to `QWEN4EXP_FIXTURE_OUT` so the pinned llama.cpp build can be
+    /// run on the exact same bytes. `#[ignore]`d — it exists only to produce
+    /// the input for the parity comparison below.
+    #[test]
+    #[ignore = "manual oracle harness; writes the fixture for llama.cpp"]
+    fn write_qwen4exp_fixture_for_oracle() {
+        let out = std::env::var("QWEN4EXP_FIXTURE_OUT")
+            .expect("set QWEN4EXP_FIXTURE_OUT to the destination .gguf path");
+        crate::model::qwen4exp::tests::write_qwen4exp_model_gguf(
+            std::path::Path::new(&out),
+            8,
+            1,
+            2,
+        );
+    }
+
+    /// Oracle parity, opt-in. `QWEN4EXP_REFERENCE_DIR` must hold a
+    /// `manifest.txt` with one `<comma-token-ids> <logits-file>` line per
+    /// probe, and the logits files, all produced by the pinned llama.cpp build
+    /// (`972d2313bc0bf0a45f634f77d95c9fb03aeab12c`, whose
+    /// `src/models/qwen4exp.cpp` is byte-identical to the porting oracle) on
+    /// the same fixture. For each probe the greedy (argmax) token must match
+    /// and every logit must agree to 1e-2 absolute. Multiple prompt lengths
+    /// and token ids exercise different PLE history and cache positions, so a
+    /// wrong gate/norm/PLE composition shows up as an O(1) difference rather
+    /// than passing on a coincidental argmax. Skipped when the env var is
+    /// unset; a green run here is fixture parity, not the real-quant figure.
+    #[test]
+    fn qwen4exp_matches_llama_cpp_reference_when_available() {
+        let Ok(dir) = std::env::var("QWEN4EXP_REFERENCE_DIR") else {
+            return;
+        };
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let fixture_dir = tempfile::TempDir::new().unwrap();
+        let path = fixture_dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("parity fixture must load");
+
+        let manifest = std::fs::read_to_string(format!("{dir}/manifest.txt"))
+            .expect("read reference manifest");
+        // First-maximum wins, matching the reference harness's `>` scan (Rust's
+        // `max_by` returns the *last* maximum on a tie, which could pick a
+        // different token than llama.cpp).
+        let argmax = |v: &[f32]| {
+            let mut best = 0usize;
+            for (i, &x) in v.iter().enumerate().skip(1) {
+                if x > v[best] {
+                    best = i;
+                }
+            }
+            best
+        };
+        let mut probes = 0usize;
+        for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
+            let mut parts = line.split_whitespace();
+            let prompt: Vec<u32> = parts
+                .next()
+                .expect("prompt column")
+                .split(',')
+                .map(|t| t.parse::<u32>().expect("prompt token id"))
+                .collect();
+            let logits_file = parts.next().expect("logits file column");
+
+            let mut ctx = engine.create_inference_context();
+            let logits = engine
+                .model()
+                .forward(&prompt, &mut ctx)
+                .expect("parity probe must forward");
+            let ours = logits.as_f32().unwrap();
+            let text = std::fs::read_to_string(format!("{dir}/{logits_file}"))
+                .expect("read reference logits");
+            let theirs: Vec<f32> = text
+                .split_whitespace()
+                .map(|v| v.parse::<f32>().expect("parse reference logit"))
+                .collect();
+            assert_eq!(
+                ours.len(),
+                theirs.len(),
+                "reference logits must cover the whole vocab"
+            );
+            let ours_top = argmax(ours);
+            let theirs_top = argmax(&theirs);
+            let max_abs = ours
+                .iter()
+                .zip(&theirs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "qwen4exp oracle parity prompt={prompt:?}: ours top={ours_top} \
+                 llama.cpp top={theirs_top} max_abs_diff={max_abs}"
+            );
+            assert_eq!(
+                ours_top, theirs_top,
+                "greedy (argmax) token must match llama.cpp for prompt {prompt:?}"
+            );
+            assert!(
+                max_abs < 1e-2,
+                "logits must agree to 1e-2 absolute for prompt {prompt:?}; got {max_abs}"
+            );
+            probes += 1;
+        }
+        assert!(probes > 0, "the reference manifest must contain a probe");
+
+        // Greedy sequence check when the harness also dumped `greedy.tokens`
+        // (one token id per line, starting from the [1, 2, 3] prompt): the
+        // acceptance wording is "CPU greedy output byte-identical", so compare
+        // the emitted sequence token-for-token, not just the first argmax.
+        if let Ok(text) = std::fs::read_to_string(format!("{dir}/greedy.tokens")) {
+            let expected: Vec<u32> = text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.trim().parse::<u32>().expect("greedy token id"))
+                .collect();
+            let mut ctx = engine.create_inference_context();
+            let mut logits = engine
+                .model()
+                .forward(&[1, 2, 3], &mut ctx)
+                .expect("greedy prefill must forward");
+            let mut ours = Vec::with_capacity(expected.len());
+            for _ in 0..expected.len() {
+                let next = argmax(logits.as_f32().unwrap()) as u32;
+                ours.push(next);
+                logits = engine
+                    .model()
+                    .forward(&[next], &mut ctx)
+                    .expect("greedy step must forward");
+            }
+            assert_eq!(
+                ours, expected,
+                "greedy token sequence must be byte-identical to llama.cpp"
+            );
+        }
+    }
+
     /// `select_v41_model` validates the parsed CSA2 config at both dispatch
     /// sites: a missing schedule, zeroed grouped-O geometry, or a schedule
     /// shorter than the layer count fails `Engine::load` instead of serving
@@ -5071,19 +5321,21 @@ mod unimplemented_forward_path_tests {
         );
     }
 
-    /// qwen4exp is refused in Phase 1 for the same reason as Glm5Next: its
-    /// layer schedule interleaves full-attention (QSA) with linear-attention
-    /// layers, and no dispatch path implements that mix. `uses_mla()` is false,
-    /// so the MLA route cannot load it either. The refusal must name the arch
-    /// and say why, because "unsupported architecture" alone would send a user
-    /// hunting for a config bug rather than waiting for the Phase 2 forward.
+    /// qwen4exp's CPU forward lands in Phase 2: the pre-dispatch refusal must
+    /// lift for it *only*. Glm5Next keeps refusing for the same reason it
+    /// always did (no forward path for its linear-attention mix). A lift that
+    /// was not per-arch would wave Glm5Next into the MLA builder.
     #[test]
-    fn qwen4exp_is_refused_until_its_forward_lands() {
-        let err = reject_unimplemented_forward_path(Architecture::Qwen4Exp)
-            .expect_err("qwen4exp has no forward path in Phase 1 and must be refused");
+    fn qwen4exp_is_not_refused_and_glm5next_still_is() {
+        assert!(
+            reject_unimplemented_forward_path(Architecture::Qwen4Exp).is_ok(),
+            "qwen4exp has a CPU forward path (Phase 2) and must load"
+        );
+        let err = reject_unimplemented_forward_path(Architecture::Glm5Next)
+            .expect_err("Glm5Next still has no forward path and must be refused");
         let msg = err.to_string();
         assert!(
-            msg.contains("qwen4exp"),
+            msg.contains("glm5_next"),
             "the refusal must name the architecture: {msg}"
         );
         assert!(

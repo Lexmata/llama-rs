@@ -587,11 +587,15 @@ impl Architecture {
     /// having checked. Every one of them must refuse for the same reason
     /// and say so in the same words.
     ///
-    /// `Qwen4Exp` is covered by the same rule: its QSA layers are sparse
-    /// *full* attention, so `uses_mla()` is false and this hybrid check is
-    /// the only thing keeping the load refused until Phase 2.
+    /// Deliberately keyed on [`Self::Glm5Next`] alone, not on
+    /// `is_hybrid_linear_attention()`: `Qwen4Exp` shares the hybrid schedule
+    /// but its CPU forward landed in Phase 2, so it must load. Its QSA
+    /// layers are sparse *full* attention, not MLA, so `uses_mla()` is false
+    /// for it. Lifting the refusal for `Qwen4Exp` was the Phase 2 change;
+    /// `Glm5Next` still interleaves KDA linear-attention with MLA full
+    /// attention and has no forward path.
     pub fn unimplemented_forward_path_reason(&self) -> Option<String> {
-        if self.is_hybrid_linear_attention() {
+        if matches!(self, Self::Glm5Next) {
             return Some(format!(
                 "{} interleaves linear-attention and full-attention layers; \
                  llama-rs can read its configuration but has no forward path \
@@ -957,14 +961,27 @@ mod tests {
         assert!(Architecture::Qwen4Exp.uses_qk_norm());
     }
 
+    /// The refusal is per-arch: `Qwen4Exp`'s CPU forward landed in Phase 2, so
+    /// its reason is `None`, while `Glm5Next` still interleaves KDA
+    /// linear-attention with MLA full attention and keeps refusing.
     #[test]
-    fn qwen4exp_forward_path_is_refused_until_phase2() {
-        let reason = Architecture::Qwen4Exp
-            .unimplemented_forward_path_reason()
-            .expect("qwen4exp must refuse until its forward path lands");
+    fn qwen4exp_forward_path_is_available_and_glm5next_still_refused() {
         assert!(
-            reason.contains("qwen4exp"),
+            Architecture::Qwen4Exp
+                .unimplemented_forward_path_reason()
+                .is_none(),
+            "qwen4exp's CPU forward landed in Phase 2 and must load"
+        );
+        let reason = Architecture::Glm5Next
+            .unimplemented_forward_path_reason()
+            .expect("Glm5Next still has no forward path and must be refused");
+        assert!(
+            reason.contains("glm5_next"),
             "the refusal must name the arch: {reason}"
+        );
+        assert!(
+            reason.contains("linear-attention"),
+            "the refusal must say why: {reason}"
         );
     }
 
