@@ -1,0 +1,22 @@
+# Measured pairwise input dependence of the discriminating probe set
+# metric: max_k |logit_p[k] - logit_q[k]| over the 32-vocab logit vectors
+max_pairwise_maxabs 0.0052495
+min_pairwise_maxabs 0.00160789
+mean_pairwise_maxabs 0.002836083
+
+# pairwise matrix (rows/cols = disc_1..disc_5, upper triangle):
+0,0.0052495,0.00295066,0.00191784,0.00160789
+0.0052495,0,0.0024395,0.00333166,0.00364161
+0.00295066,0.0024395,0,0.00286436,0.00256204
+0.00191784,0.00333166,0.00286436,0,0.00179577
+0.00160789,0.00364161,0.00256204,0.00179577,0
+
+# searched fixture ceiling: no pair among tens of thousands of probed sequences (len<=64) exceeded
+# 0.0052495 max-abs; an extremisation hill-climb converged to the same value.
+
+# per-probe: length, argmax, |logit|max
+disc_1 len=63 argmax=1 absmax=5.49740505
+disc_2 len=1 argmax=1 absmax=5.4955039
+disc_3 len=24 argmax=1 absmax=5.49677372
+disc_4 len=64 argmax=1 absmax=5.49723673
+disc_5 len=2 argmax=1 absmax=5.49598742

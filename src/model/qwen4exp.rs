@@ -100,6 +100,23 @@ pub struct HcBlock {
     pub inject: Option<Linear>,
 }
 
+/// The two intermediate activations [`HcBlock::mix`] computes before the
+/// sigmoid gate collapses them: the grouped RMS-normed/gamma-scaled residual
+/// (`norm`, the oracle's `hc_norm`) and the pre-sigmoid gate (`gate`, the
+/// oracle's `hc_gate`). Both are stored one token at a time, each token's
+/// `hc_dim` slice already in ggml `[n_embd, hc]` column-major order, so
+/// concatenating them is the oracle's flattened `[hc_dim, n_tokens]` tensor.
+///
+/// Only the oracle-trace entry point fills this; the production [`run`] never
+/// constructs one.
+///
+/// [`run`]: Qwen4ExpModel::run
+#[derive(Debug, Default)]
+struct HcMixTrace {
+    norm: Vec<f32>,
+    gate: Vec<f32>,
+}
+
 impl HcBlock {
     /// Assemble a block from its stored weights.
     ///
@@ -192,6 +209,20 @@ impl HcBlock {
         hc: usize,
         backend: &dyn Backend,
     ) -> ModelResult<(Tensor, Tensor)> {
+        self.mix_inner(residual, hc, backend, None)
+    }
+
+    /// [`mix`](Self::mix) with the oracle-trace capture sink. `capture` is
+    /// only ever `Some` from [`Qwen4ExpModel::run_with_trace`]; production
+    /// forwards pass `None`, so the extra writes are skipped and the
+    /// arithmetic below is byte-for-byte the production path.
+    fn mix_inner(
+        &self,
+        residual: &Tensor,
+        hc: usize,
+        backend: &dyn Backend,
+        mut capture: Option<&mut HcMixTrace>,
+    ) -> ModelResult<(Tensor, Tensor)> {
         let shape = residual.shape();
         if shape.len() != 3 || shape[1] != hc {
             return Err(ModelError::TensorShapeMismatch {
@@ -264,6 +295,9 @@ impl HcBlock {
                     }
                 }
                 flat.as_f32_mut()?.copy_from_slice(&xn);
+                if let Some(cap) = capture.as_mut() {
+                    cap.norm.extend_from_slice(&xn);
+                }
 
                 self.down.forward(&flat, &mut lo, backend)?;
                 {
@@ -278,6 +312,9 @@ impl HcBlock {
                 self.up.forward(&lo, &mut gate, backend)?;
 
                 let gate_data = gate.as_f32()?;
+                if let Some(cap) = capture.as_mut() {
+                    cap.gate.extend_from_slice(gate_data);
+                }
                 for e in 0..n_embd {
                     let mut acc = 0.0f32;
                     for c in 0..hc {
@@ -370,6 +407,60 @@ pub fn hc_combine(
     }
 
     Ok(out)
+}
+
+/// One captured `qwen4exp` activation from [`Qwen4ExpModel::run_with_trace`].
+///
+/// `data` is flattened in **ggml column-major order** (dim 0 fastest), which
+/// is the layout the oracle's `cb(name, il)` tensors dump, so `data[i]` lines
+/// up element-for-element with the oracle's `index` `i` for the same tensor.
+// The fields are populated by `run_impl`'s capture path on every build but
+// read only by the `cfg(test)` oracle-trace harness, so a normal `cargo build`
+// sees them as write-only. Kept un-gated so `run_impl` keeps a single body.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct Qwen4ExpTrace {
+    /// The oracle's capture name (`hc_norm`, `hc_gate`, `hc_mixed`,
+    /// `hc_inject`, `hc_combine`, `linear_attn_out`/`attn_output`,
+    /// `ffn_out`, `result_norm`).
+    pub name: &'static str,
+    /// Layer index, or `-1` for the head (`result_norm`).
+    pub layer: i32,
+    /// Call site: `mix_attn`/`mix_ffn` (the two `hc_mix` invocations), `mixer`
+    /// (token-mixer output), `combine_attn`/`combine_ffn`, or `head`. The
+    /// oracle reuses `hc_norm`..`hc_inject` for both `hc_mix` calls, so this
+    /// is what disambiguates them when two `(name, layer)` rows exist.
+    pub phase: &'static str,
+    /// `[hc_dim * n_tokens]` (or the tensor's own flattened length).
+    pub data: Vec<f32>,
+}
+
+/// Flatten a `[rows, cols]` row-major tensor (`data[r * cols + c]`) into ggml
+/// column-major order (`flat[c * rows + r]`), i.e. dim 0 fastest.
+fn flatten_ggml_2d(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * cols];
+    for c in 0..cols {
+        for r in 0..rows {
+            out[c * rows + r] = data[r * cols + c];
+        }
+    }
+    out
+}
+
+/// Flatten the `[n_embd, hc, T]` residual, stored row-major as
+/// `data[(e * hc + c) * t + token]`, into the oracle's ggml order
+/// `e + n_embd * c + n_embd * hc * token`.
+fn flatten_ggml_hc(data: &[f32], n_embd: usize, hc: usize, t: usize) -> Vec<f32> {
+    let hc_dim = n_embd * hc;
+    let mut out = vec![0.0f32; hc_dim * t];
+    for token in 0..t {
+        for c in 0..hc {
+            for e in 0..n_embd {
+                out[token * hc_dim + c * n_embd + e] = data[(e * hc + c) * t + token];
+            }
+        }
+    }
+    out
 }
 
 /// Decode a stored gamma/kernel to F32. F32 passes through; F16/BF16 are
@@ -2672,6 +2763,20 @@ impl Qwen4ExpModel {
     /// Run the whole stack, returning the post-head-mixer hidden states
     /// `[n_embd, n]`.
     fn run(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+        self.run_impl(tokens, ctx, None)
+    }
+
+    /// [`run`](Self::run) with an optional oracle-trace sink. `trace` is only
+    /// ever `Some` from [`run_with_trace`](Self::run_with_trace); production
+    /// forwards pass `None`, so each capture block below is skipped entirely
+    /// (no extra arithmetic, allocations or tensor reads) and the result is
+    /// bit-identical to [`run`](Self::run).
+    fn run_impl(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        mut trace: Option<&mut Vec<Qwen4ExpTrace>>,
+    ) -> ModelResult<Tensor> {
         let n = tokens.len();
         if n == 0 {
             return Err(ModelError::ConfigError(
@@ -2716,6 +2821,7 @@ impl Qwen4ExpModel {
 
         for layer_idx in 0..self.layers.len() {
             let layer = &self.layers[layer_idx];
+            let li = layer_idx as i32;
             if let Some(ple) = layer.ple.as_ref() {
                 let rows = self.ple_row_indices(&state.ple_tokens, tokens, base_pos)?;
                 let (new_res, norm) = {
@@ -2741,7 +2847,41 @@ impl Qwen4ExpModel {
                 }
             }
 
-            let (mixed, inject) = layer.hc_attn.mix(&res, hc, backend)?;
+            let mut attn_mix = HcMixTrace::default();
+            let (mixed, inject) = if trace.is_some() {
+                layer
+                    .hc_attn
+                    .mix_inner(&res, hc, backend, Some(&mut attn_mix))?
+            } else {
+                layer.hc_attn.mix_inner(&res, hc, backend, None)?
+            };
+            if let Some(out) = trace.as_mut() {
+                out.push(Qwen4ExpTrace {
+                    name: "hc_norm",
+                    layer: li,
+                    phase: "mix_attn",
+                    data: attn_mix.norm,
+                });
+                out.push(Qwen4ExpTrace {
+                    name: "hc_gate",
+                    layer: li,
+                    phase: "mix_attn",
+                    data: attn_mix.gate,
+                });
+                out.push(Qwen4ExpTrace {
+                    name: "hc_mixed",
+                    layer: li,
+                    phase: "mix_attn",
+                    data: flatten_ggml_2d(mixed.as_f32()?, n_embd, n),
+                });
+                out.push(Qwen4ExpTrace {
+                    name: "hc_inject",
+                    layer: li,
+                    phase: "mix_attn",
+                    data: flatten_ggml_2d(inject.as_f32()?, hc, n),
+                });
+            }
+
             let block_out = self.mixer_forward(
                 layer,
                 &mixed,
@@ -2752,17 +2892,109 @@ impl Qwen4ExpModel {
                 &inv_freq,
                 backend,
             )?;
+            if let Some(out) = trace.as_mut() {
+                let name = match &layer.mixer {
+                    Qwen4ExpMixer::Gdn(_) => "linear_attn_out",
+                    Qwen4ExpMixer::Attn(_) => "attn_output",
+                };
+                out.push(Qwen4ExpTrace {
+                    name,
+                    layer: li,
+                    phase: "mixer",
+                    data: flatten_ggml_2d(block_out.as_f32()?, n_embd, n),
+                });
+            }
             res = hc_combine(&res, &block_out, &inject, hc, backend)?;
+            if let Some(out) = trace.as_mut() {
+                out.push(Qwen4ExpTrace {
+                    name: "hc_combine",
+                    layer: li,
+                    phase: "combine_attn",
+                    data: flatten_ggml_hc(res.as_f32()?, n_embd, hc, n),
+                });
+            }
 
-            let (mixed, inject) = layer.hc_ffn.mix(&res, hc, backend)?;
+            let mut ffn_mix = HcMixTrace::default();
+            let (mixed, inject) = if trace.is_some() {
+                layer
+                    .hc_ffn
+                    .mix_inner(&res, hc, backend, Some(&mut ffn_mix))?
+            } else {
+                layer.hc_ffn.mix_inner(&res, hc, backend, None)?
+            };
+            if let Some(out) = trace.as_mut() {
+                out.push(Qwen4ExpTrace {
+                    name: "hc_norm",
+                    layer: li,
+                    phase: "mix_ffn",
+                    data: ffn_mix.norm,
+                });
+                out.push(Qwen4ExpTrace {
+                    name: "hc_gate",
+                    layer: li,
+                    phase: "mix_ffn",
+                    data: ffn_mix.gate,
+                });
+                out.push(Qwen4ExpTrace {
+                    name: "hc_mixed",
+                    layer: li,
+                    phase: "mix_ffn",
+                    data: flatten_ggml_2d(mixed.as_f32()?, n_embd, n),
+                });
+                out.push(Qwen4ExpTrace {
+                    name: "hc_inject",
+                    layer: li,
+                    phase: "mix_ffn",
+                    data: flatten_ggml_2d(inject.as_f32()?, hc, n),
+                });
+            }
+
             let ffn_out = moe_forward(&layer.ffn, &mixed, n, backend)?;
+            if let Some(out) = trace.as_mut() {
+                out.push(Qwen4ExpTrace {
+                    name: "ffn_out",
+                    layer: li,
+                    phase: "ffn",
+                    data: flatten_ggml_2d(ffn_out.as_f32()?, n_embd, n),
+                });
+            }
             res = hc_combine(&res, &ffn_out, &inject, hc, backend)?;
+            if let Some(out) = trace.as_mut() {
+                out.push(Qwen4ExpTrace {
+                    name: "hc_combine",
+                    layer: li,
+                    phase: "combine_ffn",
+                    data: flatten_ggml_hc(res.as_f32()?, n_embd, hc, n),
+                });
+            }
         }
 
         state.ple_tokens.extend_from_slice(tokens);
         let (hidden, _inject) = self.hc_head.mix(&res, hc, backend)?;
+        if let Some(out) = trace.as_mut() {
+            out.push(Qwen4ExpTrace {
+                name: "result_norm",
+                layer: -1,
+                phase: "head",
+                data: flatten_ggml_2d(hidden.as_f32()?, n_embd, n),
+            });
+        }
         ctx.position = new_pos;
         Ok(hidden)
+    }
+
+    /// Run the stack and return the post-head-mixer hidden states plus every
+    /// oracle-capture activation (in capture order). Test-only: the crate's
+    /// oracle-trace harness is the only caller.
+    #[cfg(test)]
+    pub(crate) fn run_with_trace(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+    ) -> ModelResult<(Tensor, Vec<Qwen4ExpTrace>)> {
+        let mut trace = Vec::new();
+        let hidden = self.run_impl(tokens, ctx, Some(&mut trace))?;
+        Ok((hidden, trace))
     }
 
     /// The hidden state of the last token in `[n_embd, T]`.
@@ -4980,5 +5212,182 @@ pub(crate) mod tests {
             "inv[1] = {} (standard base^-2/4)",
             inv[1]
         );
+    }
+
+    /// Format an `f32` like C's `printf("%.9g", v)`: at most 9 significant
+    /// digits, fixed notation when the decimal exponent is in `[-4, 9)` and
+    /// scientific otherwise, trailing zeros trimmed. Rust's `std` has no `%g`,
+    /// and the oracle harness dumps with `%.9g`, so this keeps the two trace
+    /// dumps text-diffable as well as numerically comparable.
+    fn fmt_g9(v: f32) -> String {
+        fn trim(s: String) -> String {
+            if !s.contains('.') {
+                return s;
+            }
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
+        if v == 0.0 {
+            return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
+        }
+        if !v.is_finite() {
+            return format!("{v}");
+        }
+        let sci = format!("{v:e}");
+        let (_, exp) = sci.split_once('e').expect("scientific form");
+        let exp: i32 = exp.parse().expect("exponent");
+        const PREC: i32 = 9;
+        if (-4..PREC).contains(&exp) {
+            let decimals = (PREC - 1 - exp).max(0) as usize;
+            trim(format!("{v:.decimals$}"))
+        } else {
+            let s = format!("{v:.8e}");
+            let (m, e) = s.split_once('e').expect("scientific form");
+            let m = trim(m.to_string());
+            let e: i32 = e.parse().expect("exponent");
+            format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
+        }
+    }
+
+    #[test]
+    fn fmt_g9_matches_c_percent_g() {
+        // Spot values whose `%.9g` rendering is unambiguous.
+        assert_eq!(fmt_g9(0.0), "0");
+        assert_eq!(fmt_g9(1.0), "1");
+        assert_eq!(fmt_g9(0.5), "0.5");
+        // 1e-4 is below the `%g` fixed threshold, and 1/1024 is exact.
+        assert_eq!(fmt_g9(9.765625e-4), "0.0009765625");
+        // 1e-5f32 is 9.99999975e-6; `%.9g` prints all nine significant digits
+        // and falls back to scientific, so this is not "1e-05".
+        assert_eq!(fmt_g9(1.0e-5), "9.99999975e-06");
+        assert_eq!(fmt_g9(1.5e8), "150000000");
+        assert_eq!(fmt_g9(1.5e9), "1.5e+09");
+        assert_eq!(fmt_g9(-9.765625e-4), "-0.0009765625");
+    }
+
+    /// Oracle-trace harness (not an assertion): dumps the per-layer hidden
+    /// states of the `qwen4exp` CPU forward for every committed probe so they
+    /// can be diffed against the llama.cpp oracle's `cb(...)` dump.
+    ///
+    /// One CSV per probe at `$QWEN4EXP_TRACE_OUT`
+    /// (default `/tmp/opencode/rust-trace`), named `probe_<tokens>.csv` with
+    /// the prompt's token ids joined by `_`. Header and rows:
+    ///
+    /// ```text
+    /// name,layer,index,value,phase,seq
+    /// ```
+    ///
+    /// Columns: `name` is the oracle capture name (`hc_norm`, `hc_gate`,
+    /// `hc_mixed`, `hc_inject`, `hc_combine`, `linear_attn_out`/`attn_output`,
+    /// `ffn_out`, `result_norm`); `layer` is the layer index (`-1` for
+    /// `result_norm`); `index` is the element's flat index in the oracle
+    /// tensor's ggml column-major order (dim 0 fastest), directly comparable
+    /// to the oracle's own element index; `value` is `%.9g` via [`fmt_g9`];
+    /// `phase` is `mix_attn`/`mix_ffn`/`mixer`/`combine_attn`/`combine_ffn`/
+    /// `head` and disambiguates the oracle's two `hc_mix` captures per layer;
+    /// `seq` is the per-probe capture order (0-based), matching the oracle's
+    /// `cb` call order layer by layer.
+    #[test]
+    fn dump_qwen4exp_trace_for_oracle() {
+        use std::fmt::Write as _;
+        let ref_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen4exp");
+        let manifest = std::fs::read_to_string(format!("{ref_dir}/manifest.txt"))
+            .expect("read the committed probe manifest");
+        let out_dir = std::env::var("QWEN4EXP_TRACE_OUT")
+            .unwrap_or_else(|_| "/tmp/opencode/rust-trace".to_string());
+        std::fs::create_dir_all(&out_dir).expect("create the trace output dir");
+
+        let (_fixture, model) = load_qwen4exp_model(8, 1, 2);
+        for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
+            // Per-probe capture order, matching a per-probe oracle dump.
+            let mut seq = 0usize;
+            let prompt: Vec<u32> = line
+                .split_whitespace()
+                .next()
+                .expect("prompt column")
+                .split(',')
+                .map(|t| t.parse::<u32>().expect("prompt token id"))
+                .collect();
+            let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+            let (_hidden, trace) = model
+                .run_with_trace(&prompt, &mut ctx)
+                .expect("trace forward must run");
+            // The trace must be in the oracle's per-layer order: 12 captures
+            // per layer (4 per hc_mix, the mixer, and a combine after each)
+            // plus the head norm.
+            let names: Vec<&str> = trace.iter().map(|e| e.name).collect();
+            assert_eq!(
+                names.len(),
+                4 * 12 + 1,
+                "prompt {prompt:?}: unexpected capture count {names:?}"
+            );
+            assert_eq!(
+                &names[0..4],
+                ["hc_norm", "hc_gate", "hc_mixed", "hc_inject"]
+            );
+            assert_eq!(names[4], "linear_attn_out", "layer 0 is a GDN layer");
+            assert_eq!(names[5], "hc_combine");
+            assert_eq!(
+                &names[6..10],
+                ["hc_norm", "hc_gate", "hc_mixed", "hc_inject"]
+            );
+            assert_eq!(names[10], "ffn_out");
+            assert_eq!(names[11], "hc_combine");
+            assert_eq!(*names.last().unwrap(), "result_norm");
+
+            let mut body = String::from("name,layer,index,value,phase,seq\n");
+            for entry in &trace {
+                for (i, v) in entry.data.iter().enumerate() {
+                    writeln!(
+                        body,
+                        "{},{},{},{},{},{}",
+                        entry.name,
+                        entry.layer,
+                        i,
+                        fmt_g9(*v),
+                        entry.phase,
+                        seq
+                    )
+                    .expect("write to a String");
+                    seq += 1;
+                }
+            }
+            let name = format!(
+                "{out_dir}/probe_{}.csv",
+                prompt
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join("_")
+            );
+            std::fs::write(&name, body).expect("write the probe trace");
+            eprintln!("wrote {name}");
+        }
+    }
+
+    /// The capture path must not perturb the production forward: a traced run
+    /// and a plain run on two identical fresh contexts must produce
+    /// bit-identical hidden states.
+    #[test]
+    fn qwen4exp_trace_is_bit_identical_to_run() {
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        let prompt = [1u32, 2, 3, 20, 21];
+
+        let mut plain_ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let plain = model.run(&prompt, &mut plain_ctx).unwrap();
+
+        let mut trace_ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let (traced, trace) = model.run_with_trace(&prompt, &mut trace_ctx).unwrap();
+
+        assert!(!trace.is_empty(), "the trace must capture activations");
+        assert_eq!(plain.shape(), traced.shape());
+        let a = plain.as_f32().unwrap();
+        let b = traced.as_f32().unwrap();
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "hidden[{i}] differs: traced must be bit-identical ({x} vs {y})"
+            );
+        }
     }
 }
