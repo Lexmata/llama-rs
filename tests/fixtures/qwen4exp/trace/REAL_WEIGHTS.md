@@ -362,3 +362,92 @@ cargo test --release --lib qwen4exp_real_mixer_teacher_forcing         -- --igno
 ```
 
 No production forward or math was changed; the probes are `#[ignore]`d tests.
+
+---
+
+# GPU (per-op CUDA) validation on spark1 (2026-09-18)
+
+Phase 3 adds a per-op CUDA path for qwen4exp (every matmul uploaded to
+`CudaBackend`; no fused `qwen4exp_gpu.rs`). Validated on the same 28.4 GB
+Q4_K_M checkpoint on spark1 (aarch64 GB10, sm_121, CUDA 13). The GPU result is
+**byte-identical to CPU at the token level** (16/16 greedy tokens), with logits
+agreeing to ≤ 7e-6 relative.
+
+## Build
+
+```sh
+git archive --format=tar HEAD | ssh spark1 \
+    'rm -rf ~/llama-rs-qwen4exp && mkdir -p ~/llama-rs-qwen4exp && tar -x -C ~/llama-rs-qwen4exp'
+ssh spark1 'cd ~/llama-rs-qwen4exp && ~/.cargo/bin/cargo build --release --features cuda'
+```
+
+## Parity test (fixture + real checkpoint)
+
+`tests/qwen4exp_gpu.rs` is cuda-gated (`#![cfg(feature = "cuda")]`) and skips
+cleanly without a device. Both cases:
+
+```sh
+# tiny synthetic fixture (CPU vs per-op CUDA)
+cargo test --release --features cuda --test qwen4exp_gpu \
+    qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match -- --nocapture
+
+# real 28.4 GB Q4_K_M (opt-in)
+M=$HOME/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf
+QWEN4EXP_REAL_MODEL=$M cargo test --release --features cuda --test qwen4exp_gpu \
+    qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match -- --nocapture
+```
+
+Results (spark1):
+
+```
+tiny fixture    cpu=[1,1,1,1,1,1,1,1] gpu=[1,1,1,1,1,1,1,1]
+                prefill max_abs=4.8e-7 rel=8.7e-8; final max_abs=1.4e-6 rel=2.6e-7
+real checkpoint cpu=[579,17435,303,264,3074,3166,13,198,5423,310,279,3889,2234,13,271,5423]
+                gpu=[579,17435,303,264,3074,3166,13,198,5423,310,279,3889,2234,13,271,5423]
+                prefill max_abs=1.1e-4 rel=7.0e-6; final max_abs=9.8e-5 rel=6.5e-6
+```
+
+CPU and per-op CUDA produce the identical greedy token stream; the logits
+differ only at f32 accumulation noise (≤ 7e-6 relative, ~140x below the test's
+1e-3 regression gate). Real-checkpoint wall time: 94.5 s for both arms
+(each loads the 28.4 GB file resident; the CPU engine is dropped before the
+CUDA engine loads).
+
+## Device dispatch (not silently CPU)
+
+`llama-rs run <model> --gpu -t 0.0 -n 4 -p "The capital of France is"`:
+
+```
+INFO Qwen3.8-Flash-Next matmul weights uploaded to CUDA (per-op path)
+...
+GPU dispatch: 35738 hits, 0 cpu fallbacks
+```
+
+`--gpu` selects the CUDA backend and every dispatched op executes on the
+device (zero CPU fallbacks). A longer 32-token Phase-3 run recorded
+96724 hits / 0 fallbacks.
+
+## `--gpu --streaming` is refused
+
+qwen4exp has no MLA and no streamed-expert GPU tier. Under `--streaming` the
+routed expert bank holds no resident tensors, so the per-op path would leave
+every expert matmul on the CPU — a mixed path with no speedup. Refused loudly,
+the same guard every other non-MLA dispatch uses:
+
+```sh
+llama-rs run "$M" --gpu --streaming -p hi -n 1
+# exit 1
+# Error: Engine error: GPU streaming is only supported for DeepSeek/MLA-family
+# models; drop --streaming or the GPU flag for this architecture, or use CPU
+```
+
+## Caveats
+
+- Per-op is a correctness/parity path, not a speedup: it pays per-op
+  host↔device transfers and is currently slower than CPU. The fused
+  `qwen4exp_gpu.rs` engine is not implemented (out of scope for Phase 3).
+- QSA/PLE run on the GPU only through the tiny fixture; the real checkpoint is
+  dense attention (all `compress_ratios` 0) with no PLE tensors.
+- This is CPU-vs-CUDA parity, not parity against llama.cpp: the real-quant
+  top-1 divergence is activation quantization (see above), where the port is
+  deliberately more precise.
