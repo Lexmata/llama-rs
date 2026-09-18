@@ -1267,6 +1267,14 @@ impl Qwen4ExpCache {
     pub fn max_seq_len(&self) -> usize {
         self.k.shape()[1]
     }
+
+    /// Forget the sequence by rewinding the write cursor. Cells past `n_kv`
+    /// are never read (`attend`/the indexer walk `0..n_kv`), so unlike the
+    /// PLE history they need no zeroing, and the key/value bytes stay put for
+    /// the next sequence to overwrite.
+    pub fn reset(&mut self) {
+        self.n_kv = 0;
+    }
 }
 
 /// The QSA indexer for one attention layer: the query/key projections and
@@ -2410,6 +2418,15 @@ impl PleHistory {
         }
         self.valid = keep;
     }
+
+    /// Forget the sequence: zero every column and mark none live, so the
+    /// history is indistinguishable from a freshly built one (`push` never
+    /// writes past `valid`, so stale columns beyond it would otherwise leak
+    /// into the next sequence's conv).
+    pub fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.valid = 0;
+    }
 }
 
 /// Per-sequence state a `qwen4exp` forward needs beyond the generic KV cache:
@@ -2425,6 +2442,128 @@ pub struct Qwen4ExpState {
     pub ple_history: Vec<Option<PleHistory>>,
     /// Every token seen by this sequence, for the PLE n-gram window.
     pub ple_tokens: Vec<u32>,
+}
+
+impl Qwen4ExpState {
+    /// Fresh caches for `layers`, which are a contiguous slice of the model's
+    /// layers: the whole vector single-node, one shard's loaded range
+    /// otherwise. Every per-layer vector is indexed by the layer's position
+    /// *within `layers`*, so a range forward addresses slot `i` for its
+    /// `i`-th layer.
+    ///
+    /// `hc_count`, `ple_conv_kernel` and `ngram_size` mirror the assembled
+    /// model's fields; the PLE conv history is `(ple_conv_kernel - 1) *
+    /// ngram_size` deep.
+    pub fn for_layers(
+        layers: &[Qwen4ExpLayer],
+        config: &ModelConfig,
+        hc_count: usize,
+        ple_conv_kernel: usize,
+        ngram_size: usize,
+    ) -> ModelResult<Self> {
+        let mut caches = Vec::with_capacity(layers.len());
+        let mut scratches = Vec::with_capacity(layers.len());
+        let mut ple_history = Vec::with_capacity(layers.len());
+        for layer in layers {
+            match &layer.mixer {
+                Qwen4ExpMixer::Attn(a) => {
+                    let idx_dim = a.indexer.as_ref().map(|i| i.index_head_dim).unwrap_or(1);
+                    caches.push(Some(Qwen4ExpCache::new(
+                        config.num_kv_heads,
+                        config.key_length,
+                        config.value_length,
+                        idx_dim,
+                        config.max_seq_len,
+                    )?));
+                    scratches.push(a.indexer.as_ref().map(|i| {
+                        QsaScratch::new(i.index_n_heads, idx_dim, config.rope_config.n_dims)
+                    }));
+                }
+                Qwen4ExpMixer::Gdn(_) => {
+                    caches.push(None);
+                    scratches.push(None);
+                }
+            }
+            if layer.ple.is_some() {
+                let channels = hc_count * config.hidden_size;
+                let hist = (ple_conv_kernel - 1) * ngram_size;
+                ple_history.push(Some(PleHistory::new(channels, hist)));
+            } else {
+                ple_history.push(None);
+            }
+        }
+        Ok(Self {
+            caches,
+            scratches,
+            ple_history,
+            ple_tokens: Vec::new(),
+        })
+    }
+
+    /// Forget every token seen: rewind the caches, zero the PLE conv history
+    /// and clear the n-gram window, so the state serves a new sequence without
+    /// reallocating.
+    pub fn reset(&mut self) {
+        for cache in self.caches.iter_mut().flatten() {
+            cache.reset();
+        }
+        for history in self.ple_history.iter_mut().flatten() {
+            history.reset();
+        }
+        self.ple_tokens.clear();
+    }
+}
+
+/// Everything one sequence needs to run a `qwen4exp` layer range: its QSA and
+/// PLE caches plus the DeltaNet recurrent state, all sized for that range.
+///
+/// Single-node forwards keep these split across
+/// [`InferenceContext`](crate::model::InferenceContext)'s `qwen4exp_state` /
+/// `recurrent_state`; a pipeline shard holds one bundle per sequence and hands
+/// a single `&mut` to [`qwen4exp_forward_range`].
+#[derive(Debug)]
+pub struct Qwen4ExpSequenceState {
+    /// QSA caches, indexer scratches and PLE history.
+    pub qwen4exp: Qwen4ExpState,
+    /// DeltaNet state, `None` when the range holds no recurrent layer.
+    pub recurrent: Option<RecurrentState>,
+}
+
+impl Qwen4ExpSequenceState {
+    /// Fresh state for `layers`, a contiguous slice of the model's layers.
+    pub fn for_layers(
+        layers: &[Qwen4ExpLayer],
+        config: &ModelConfig,
+        hc_count: usize,
+        ple_conv_kernel: usize,
+        ngram_size: usize,
+    ) -> ModelResult<Self> {
+        let qwen4exp =
+            Qwen4ExpState::for_layers(layers, config, hc_count, ple_conv_kernel, ngram_size)?;
+        // The recurrent mask/config come from the slice itself, so a shard's
+        // range state is sized to the range, not the whole model.
+        let recurrent_config = layers.iter().find_map(|l| match &l.mixer {
+            Qwen4ExpMixer::Gdn(d) => Some(RecurrentConfig::DeltaNet(d.config.clone())),
+            Qwen4ExpMixer::Attn(_) => None,
+        });
+        let mask: Vec<bool> = layers
+            .iter()
+            .map(|l| matches!(l.mixer, Qwen4ExpMixer::Gdn(_)))
+            .collect();
+        let recurrent = recurrent_config.map(|rc| RecurrentState::new(layers.len(), &mask, &rc));
+        Ok(Self {
+            qwen4exp,
+            recurrent,
+        })
+    }
+
+    /// Forget the sequence: reset both halves.
+    pub fn reset(&mut self) {
+        self.qwen4exp.reset();
+        if let Some(recurrent) = self.recurrent.as_mut() {
+            recurrent.reset();
+        }
+    }
 }
 
 /// The assembled `qwen4exp` text model.
@@ -2592,6 +2731,403 @@ fn load_qwen4exp_attention(
     )
 }
 
+/// The head of a `qwen4exp` model: the token embedding, the final norm and the
+/// output projection.
+///
+/// The final norm *is* `hc_head` (there is no `output_norm.weight`); it mixes
+/// the hyper-connection streams down to `[n_embd, T]`. A pipeline coordinator
+/// owns these three pieces and applies them to the last shard's hidden state.
+#[derive(Debug)]
+pub struct Qwen4ExpHead {
+    /// `token_embd.weight` (or its source), gathered by token id.
+    pub token_embedding: Tensor,
+    /// `output_hc_{norm,down,up}.weight`; the model's final norm.
+    pub hc_head: HcBlock,
+    /// `output.weight`, or the tied token embedding when the file omits it.
+    pub output: Linear,
+}
+
+/// Build only the head pieces of a `qwen4exp` model, for a coordinator that
+/// runs the head itself over a pipeline's final hidden state.
+///
+/// Same weights and tied-embedding fallback `build_qwen4exp_model` uses, so the
+/// head is byte-identical to the single-node one.
+pub fn build_qwen4exp_head(
+    source: &dyn ModelSource,
+    config: &ModelConfig,
+) -> ModelResult<Qwen4ExpHead> {
+    let qe = config
+        .qwen4exp
+        .as_ref()
+        .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
+    let token_embedding = source.load_tensor("token_embd.weight")?;
+    let output = match source.try_load_tensor("output.weight")? {
+        Some(w) => Linear::new(w, None)?,
+        None => Linear::new(token_embedding.clone(), None)?,
+    };
+    let hc_head = load_hc_block(
+        source,
+        "output_hc_norm.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        None,
+        config.hidden_size,
+        qe.hc_count,
+        config.norm_eps,
+    )?;
+    Ok(Qwen4ExpHead {
+        token_embedding,
+        hc_head,
+        output,
+    })
+}
+
+/// Build only the `qwen4exp` layers in `range`, as a pipeline shard does.
+///
+/// Same per-layer builder and schedule `build_qwen4exp_model` uses, so a
+/// shard's layers are byte-identical to a single-node build's. `range` is over
+/// the whole model's layer indices; the returned vector is in ascending order
+/// and its slot `i` is the model's layer `range.start + i`. Per-sequence state
+/// for the result comes from [`Qwen4ExpSequenceState::for_layers`] over the
+/// same vector.
+pub fn load_qwen4exp_layers_in(
+    source: &dyn ModelSource,
+    range: std::ops::Range<usize>,
+    config: &ModelConfig,
+) -> ModelResult<Vec<Qwen4ExpLayer>> {
+    let num_layers = config.num_layers;
+    if range.end > num_layers {
+        return Err(ModelError::ConfigError(format!(
+            "layer range {}..{} exceeds the model's {} layers",
+            range.start, range.end, num_layers
+        )));
+    }
+    let qe = config
+        .qwen4exp
+        .as_ref()
+        .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
+    if qe.recurrent_layers.len() != num_layers || qe.ple_layers.len() != num_layers {
+        return Err(ModelError::InvalidMetadata {
+            key: "qwen4exp.attention.recurrent_layers".into(),
+            message: format!("schedule must have {num_layers} entries"),
+        });
+    }
+    let qsa = config
+        .qsa
+        .clone()
+        .ok_or_else(|| ModelError::MissingMetadata("qwen4exp QSA config".into()))?;
+    // The oracle asserts `n_embd_head_v() == n_embd_head_k()`
+    // (`qwen4exp.cpp:357`); the attention mixer uses one `head_dim` for both.
+    if config.key_length != config.value_length {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp key_length {} and value_length {} must match",
+            config.key_length, config.value_length
+        )));
+    }
+    let eps = config.norm_eps;
+    let n_embd = config.hidden_size;
+    let hc = qe.hc_count;
+
+    let mut layers = Vec::with_capacity(range.len());
+    for il in range {
+        let hc_attn = load_hc_block(
+            source,
+            &format!("blk.{il}.hc_attn_norm.weight"),
+            &format!("blk.{il}.hc_attn_down.weight"),
+            &format!("blk.{il}.hc_attn_up.weight"),
+            Some(&format!("blk.{il}.hc_attn_inject.weight")),
+            n_embd,
+            hc,
+            eps,
+        )?;
+        let hc_ffn = load_hc_block(
+            source,
+            &format!("blk.{il}.hc_ffn_norm.weight"),
+            &format!("blk.{il}.hc_ffn_down.weight"),
+            &format!("blk.{il}.hc_ffn_up.weight"),
+            Some(&format!("blk.{il}.hc_ffn_inject.weight")),
+            n_embd,
+            hc,
+            eps,
+        )?;
+        let mixer = if qe.recurrent_layers[il] {
+            Qwen4ExpMixer::Gdn(Box::new(load_deltanet_layer(source, il)?))
+        } else {
+            Qwen4ExpMixer::Attn(Box::new(load_qwen4exp_attention(
+                source, il, config, &qsa, qe,
+            )?))
+        };
+        let ffn = load_moe_layer(source, il)?;
+        let ple = if qe.ple_layers[il] {
+            Some(load_ple_layer(source, il, n_embd, hc, eps)?)
+        } else {
+            None
+        };
+        layers.push(Qwen4ExpLayer {
+            hc_attn,
+            hc_ffn,
+            mixer,
+            ffn,
+            ple,
+        });
+    }
+    Ok(layers)
+}
+
+/// Immutable, model-wide pieces a range forward reads besides the layers
+/// themselves: the hyper-connection stream count and the PLE geometry/table.
+///
+/// A shard builds the same values from its config (and PLE table, when it owns
+/// the PLE layer) via [`Qwen4ExpForwardEnv::from_model`] or by hand.
+pub struct Qwen4ExpForwardEnv<'a> {
+    /// Hyper-connection residual streams.
+    pub hc_count: usize,
+    /// n-gram geometry that turns a token window into PLE table rows.
+    pub ple_geometry: &'a PleHashGeometry,
+    /// PLE table, `Some` iff the model has a PLE layer.
+    pub ple_table: Option<&'a PleTable>,
+}
+
+impl<'a> Qwen4ExpForwardEnv<'a> {
+    /// Borrow the model-wide fields out of an assembled model.
+    pub fn from_model(model: &'a Qwen4ExpModel) -> Self {
+        Self {
+            hc_count: model.hc_count,
+            ple_geometry: &model.ple_geometry,
+            ple_table: model.ple_table.as_ref(),
+        }
+    }
+}
+
+/// PLE row indices for `tokens`, using `history` (every token before this
+/// chunk) to build each token's n-gram window. `row_indices` applies the EOS
+/// cut and treats a missing predecessor as EOS.
+fn ple_row_indices(
+    geometry: &PleHashGeometry,
+    history: &[u32],
+    tokens: &[u32],
+    base_pos: usize,
+) -> ModelResult<Vec<u32>> {
+    let n_heads = geometry.n_heads();
+    let ngram = geometry.ngram_size;
+    let eos = geometry.eos_token_id;
+    let mut rows = Vec::with_capacity(n_heads * tokens.len());
+    for (t, &tok) in tokens.iter().enumerate() {
+        let cur = base_pos + t;
+        let mut window = vec![eos; ngram];
+        for (s, slot) in window.iter_mut().enumerate() {
+            *slot = if s == 0 {
+                tok
+            } else if s <= t {
+                tokens[t - s]
+            } else if cur >= s {
+                history.get(cur - s).copied().unwrap_or(eos)
+            } else {
+                eos
+            };
+        }
+        rows.extend(geometry.row_indices(&window)?);
+    }
+    Ok(rows)
+}
+
+/// Run the per-layer body of a `qwen4exp` forward over `layers[range]`,
+/// returning the updated residual `[n_embd, hc, n]`.
+///
+/// This is the loop [`Qwen4ExpModel::run_impl`] used to inline. Single-node
+/// passes the whole layer vector and `0..layers.len()`; a pipeline shard
+/// passes its loaded range. `state` and `recurrent` are indexed by the layer's
+/// position *within `layers`*, so they must come from
+/// [`Qwen4ExpSequenceState::for_layers`] over the same slice. `tokens` is the
+/// current chunk and `base_pos` its first absolute position; `residual` is the
+/// widened embedding for that chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4exp_forward_range(
+    env: &Qwen4ExpForwardEnv<'_>,
+    layers: &[Qwen4ExpLayer],
+    range: std::ops::Range<usize>,
+    tokens: &[u32],
+    base_pos: usize,
+    residual: Tensor,
+    state: &mut Qwen4ExpState,
+    recurrent: &mut Option<RecurrentState>,
+    inv_freq: &[f32],
+    backend: &dyn Backend,
+) -> ModelResult<Tensor> {
+    qwen4exp_forward_range_impl(
+        env, layers, range, tokens, base_pos, residual, state, recurrent, inv_freq, backend, None,
+    )
+}
+
+/// [`qwen4exp_forward_range`] with an optional oracle-trace sink. Kept
+/// crate-internal because [`Qwen4ExpTrace`] is; production callers use the
+/// public wrapper.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen4exp_forward_range_impl(
+    env: &Qwen4ExpForwardEnv<'_>,
+    layers: &[Qwen4ExpLayer],
+    range: std::ops::Range<usize>,
+    tokens: &[u32],
+    base_pos: usize,
+    residual: Tensor,
+    state: &mut Qwen4ExpState,
+    recurrent: &mut Option<RecurrentState>,
+    inv_freq: &[f32],
+    backend: &dyn Backend,
+    mut trace: Option<&mut Vec<Qwen4ExpTrace>>,
+) -> ModelResult<Tensor> {
+    let n = tokens.len();
+    let n_embd = residual.shape()[0];
+    let hc = env.hc_count;
+    let mut res = residual;
+
+    for layer_idx in range {
+        let layer = &layers[layer_idx];
+        let li = layer_idx as i32;
+        if let Some(ple) = layer.ple.as_ref() {
+            let rows = ple_row_indices(env.ple_geometry, &state.ple_tokens, tokens, base_pos)?;
+            let (new_res, norm) = {
+                let table = env.ple_table.ok_or_else(|| {
+                    ModelError::ConfigError("qwen4exp PLE layer without a table".into())
+                })?;
+                let hist = state.ple_history[layer_idx]
+                    .as_ref()
+                    .map(|h| h.as_slice())
+                    .unwrap_or(&[]);
+                ple.forward_with_norm(
+                    table,
+                    &rows,
+                    &res,
+                    hist,
+                    env.ple_geometry.ngram_size,
+                    backend,
+                )?
+            };
+            res = new_res;
+            if let Some(h) = state.ple_history[layer_idx].as_mut() {
+                h.push(&norm, n);
+            }
+        }
+
+        let mut attn_mix = HcMixTrace::default();
+        let (mixed, inject) = if trace.is_some() {
+            layer
+                .hc_attn
+                .mix_inner(&res, hc, backend, Some(&mut attn_mix))?
+        } else {
+            layer.hc_attn.mix_inner(&res, hc, backend, None)?
+        };
+        if let Some(out) = trace.as_mut() {
+            out.push(Qwen4ExpTrace {
+                name: "hc_norm",
+                layer: li,
+                phase: "mix_attn",
+                data: attn_mix.norm,
+            });
+            out.push(Qwen4ExpTrace {
+                name: "hc_gate",
+                layer: li,
+                phase: "mix_attn",
+                data: attn_mix.gate,
+            });
+            out.push(Qwen4ExpTrace {
+                name: "hc_mixed",
+                layer: li,
+                phase: "mix_attn",
+                data: flatten_ggml_2d(mixed.as_f32()?, n_embd, n),
+            });
+            out.push(Qwen4ExpTrace {
+                name: "hc_inject",
+                layer: li,
+                phase: "mix_attn",
+                data: flatten_ggml_2d(inject.as_f32()?, hc, n),
+            });
+        }
+
+        let block_out = mixer_forward(
+            layer, &mixed, base_pos, layer_idx, state, recurrent, inv_freq, backend,
+        )?;
+        if let Some(out) = trace.as_mut() {
+            let name = match &layer.mixer {
+                Qwen4ExpMixer::Gdn(_) => "linear_attn_out",
+                Qwen4ExpMixer::Attn(_) => "attn_output",
+            };
+            out.push(Qwen4ExpTrace {
+                name,
+                layer: li,
+                phase: "mixer",
+                data: flatten_ggml_2d(block_out.as_f32()?, n_embd, n),
+            });
+        }
+        res = hc_combine(&res, &block_out, &inject, hc, backend)?;
+        if let Some(out) = trace.as_mut() {
+            out.push(Qwen4ExpTrace {
+                name: "hc_combine",
+                layer: li,
+                phase: "combine_attn",
+                data: flatten_ggml_hc(res.as_f32()?, n_embd, hc, n),
+            });
+        }
+
+        let mut ffn_mix = HcMixTrace::default();
+        let (mixed, inject) = if trace.is_some() {
+            layer
+                .hc_ffn
+                .mix_inner(&res, hc, backend, Some(&mut ffn_mix))?
+        } else {
+            layer.hc_ffn.mix_inner(&res, hc, backend, None)?
+        };
+        if let Some(out) = trace.as_mut() {
+            out.push(Qwen4ExpTrace {
+                name: "hc_norm",
+                layer: li,
+                phase: "mix_ffn",
+                data: ffn_mix.norm,
+            });
+            out.push(Qwen4ExpTrace {
+                name: "hc_gate",
+                layer: li,
+                phase: "mix_ffn",
+                data: ffn_mix.gate,
+            });
+            out.push(Qwen4ExpTrace {
+                name: "hc_mixed",
+                layer: li,
+                phase: "mix_ffn",
+                data: flatten_ggml_2d(mixed.as_f32()?, n_embd, n),
+            });
+            out.push(Qwen4ExpTrace {
+                name: "hc_inject",
+                layer: li,
+                phase: "mix_ffn",
+                data: flatten_ggml_2d(inject.as_f32()?, hc, n),
+            });
+        }
+
+        let ffn_out = moe_forward(&layer.ffn, &mixed, n, backend)?;
+        if let Some(out) = trace.as_mut() {
+            out.push(Qwen4ExpTrace {
+                name: "ffn_out",
+                layer: li,
+                phase: "ffn",
+                data: flatten_ggml_2d(ffn_out.as_f32()?, n_embd, n),
+            });
+        }
+        res = hc_combine(&res, &ffn_out, &inject, hc, backend)?;
+        if let Some(out) = trace.as_mut() {
+            out.push(Qwen4ExpTrace {
+                name: "hc_combine",
+                layer: li,
+                phase: "combine_ffn",
+                data: flatten_ggml_hc(res.as_f32()?, n_embd, hc, n),
+            });
+        }
+    }
+
+    state.ple_tokens.extend_from_slice(tokens);
+    Ok(res)
+}
+
 /// Build a [`Qwen4ExpModel`] from any [`ModelSource`].
 ///
 /// Mirrors the oracle's `load_arch_tensors` + layer loop: the head mixer
@@ -2629,25 +3165,10 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
             message: format!("schedule must have {num_layers} entries"),
         });
     }
-    let eps = config.norm_eps;
-    let n_embd = config.hidden_size;
-    let hc = qe.hc_count;
-
-    let token_embedding = source.load_tensor("token_embd.weight")?;
-    let output = match source.try_load_tensor("output.weight")? {
-        Some(w) => Linear::new(w, None)?,
-        None => Linear::new(token_embedding.clone(), None)?,
-    };
-    let hc_head = load_hc_block(
-        source,
-        "output_hc_norm.weight",
-        "output_hc_down.weight",
-        "output_hc_up.weight",
-        None,
-        n_embd,
-        hc,
-        eps,
-    )?;
+    // Load the head first, then the model-wide PLE pieces, exactly in the
+    // order the original inline build did, so a malformed model still reports
+    // the same error first.
+    let head = build_qwen4exp_head(source, &config)?;
 
     let ple_geometry = PleHashGeometry::from_config(&qe);
     let ple_table = if ple_geometry.n_heads() > 0 {
@@ -2670,63 +3191,9 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         None
     };
 
-    let qsa = config
-        .qsa
-        .clone()
-        .ok_or_else(|| ModelError::MissingMetadata("qwen4exp QSA config".into()))?;
-
-    // The oracle asserts `n_embd_head_v() == n_embd_head_k()`
-    // (`qwen4exp.cpp:357`); the attention mixer uses one `head_dim` for both.
-    if config.key_length != config.value_length {
-        return Err(ModelError::ConfigError(format!(
-            "qwen4exp key_length {} and value_length {} must match",
-            config.key_length, config.value_length
-        )));
-    }
-
-    let mut layers = Vec::with_capacity(num_layers);
-    for il in 0..num_layers {
-        let hc_attn = load_hc_block(
-            source,
-            &format!("blk.{il}.hc_attn_norm.weight"),
-            &format!("blk.{il}.hc_attn_down.weight"),
-            &format!("blk.{il}.hc_attn_up.weight"),
-            Some(&format!("blk.{il}.hc_attn_inject.weight")),
-            n_embd,
-            hc,
-            eps,
-        )?;
-        let hc_ffn = load_hc_block(
-            source,
-            &format!("blk.{il}.hc_ffn_norm.weight"),
-            &format!("blk.{il}.hc_ffn_down.weight"),
-            &format!("blk.{il}.hc_ffn_up.weight"),
-            Some(&format!("blk.{il}.hc_ffn_inject.weight")),
-            n_embd,
-            hc,
-            eps,
-        )?;
-        let mixer = if qe.recurrent_layers[il] {
-            Qwen4ExpMixer::Gdn(Box::new(load_deltanet_layer(source, il)?))
-        } else {
-            Qwen4ExpMixer::Attn(Box::new(load_qwen4exp_attention(
-                source, il, &config, &qsa, &qe,
-            )?))
-        };
-        let ffn = load_moe_layer(source, il)?;
-        let ple = if qe.ple_layers[il] {
-            Some(load_ple_layer(source, il, n_embd, hc, eps)?)
-        } else {
-            None
-        };
-        layers.push(Qwen4ExpLayer {
-            hc_attn,
-            hc_ffn,
-            mixer,
-            ffn,
-            ple,
-        });
-    }
+    // Same per-layer loader a pipeline shard calls for a sub-range; it also
+    // re-checks the QSA config and the key/value head dims.
+    let layers = load_qwen4exp_layers_in(source, 0..num_layers, &config)?;
 
     let recurrent_config = layers.iter().find_map(|l| match &l.mixer {
         Qwen4ExpMixer::Gdn(d) => Some(RecurrentConfig::DeltaNet(d.config.clone())),
@@ -2739,9 +3206,9 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         recurrent_mask: qe.recurrent_layers.clone(),
         recurrent_config,
         config,
-        token_embedding,
-        hc_head,
-        output,
+        token_embedding: head.token_embedding,
+        hc_head: head.hc_head,
+        output: head.output,
         layers,
         ple_table,
         ple_geometry,
@@ -2837,153 +3304,16 @@ impl Qwen4ExpModel {
         Ok(gathered)
     }
 
-    /// PLE row indices for `tokens`, using `history` (every token before this
-    /// chunk) to build each token's n-gram window. `row_indices` applies the
-    /// EOS cut and treats a missing predecessor as EOS.
-    fn ple_row_indices(
-        &self,
-        history: &[u32],
-        tokens: &[u32],
-        base_pos: usize,
-    ) -> ModelResult<Vec<u32>> {
-        let n_heads = self.ple_geometry.n_heads();
-        let ngram = self.ple_geometry.ngram_size;
-        let eos = self.ple_geometry.eos_token_id;
-        let mut rows = Vec::with_capacity(n_heads * tokens.len());
-        for (t, &tok) in tokens.iter().enumerate() {
-            let cur = base_pos + t;
-            let mut window = vec![eos; ngram];
-            for (s, slot) in window.iter_mut().enumerate() {
-                *slot = if s == 0 {
-                    tok
-                } else if s <= t {
-                    tokens[t - s]
-                } else if cur >= s {
-                    history.get(cur - s).copied().unwrap_or(eos)
-                } else {
-                    eos
-                };
-            }
-            rows.extend(self.ple_geometry.row_indices(&window)?);
-        }
-        Ok(rows)
-    }
-
-    /// Fresh per-sequence caches for every attention and PLE layer.
+    /// Fresh per-sequence caches for every attention and PLE layer, indexed by
+    /// the layer's position in `self.layers`.
     fn init_state(&self) -> ModelResult<Qwen4ExpState> {
-        let n_layers = self.config.num_layers;
-        let mut caches = Vec::with_capacity(n_layers);
-        let mut scratches = Vec::with_capacity(n_layers);
-        let mut ple_history = Vec::with_capacity(n_layers);
-        for layer in &self.layers {
-            match &layer.mixer {
-                Qwen4ExpMixer::Attn(a) => {
-                    let idx_dim = a.indexer.as_ref().map(|i| i.index_head_dim).unwrap_or(1);
-                    caches.push(Some(Qwen4ExpCache::new(
-                        self.config.num_kv_heads,
-                        self.config.key_length,
-                        self.config.value_length,
-                        idx_dim,
-                        self.config.max_seq_len,
-                    )?));
-                    scratches.push(a.indexer.as_ref().map(|i| {
-                        QsaScratch::new(i.index_n_heads, idx_dim, self.config.rope_config.n_dims)
-                    }));
-                }
-                Qwen4ExpMixer::Gdn(_) => {
-                    caches.push(None);
-                    scratches.push(None);
-                }
-            }
-            if layer.ple.is_some() {
-                let channels = self.hc_count * self.config.hidden_size;
-                let hist = (self.ple_conv_kernel - 1) * self.ple_geometry.ngram_size;
-                ple_history.push(Some(PleHistory::new(channels, hist)));
-            } else {
-                ple_history.push(None);
-            }
-        }
-        Ok(Qwen4ExpState {
-            caches,
-            scratches,
-            ple_history,
-            ple_tokens: Vec::new(),
-        })
-    }
-
-    /// Run the mixer for one layer over all `n` tokens of `mixed`
-    /// (`[n_embd, n]`), returning the block output `[n_embd, n]`.
-    // State, recurrent state, layer index and the RoPE table are each owned
-    // by a different caller field; grouping them would need a borrow facade.
-    #[allow(clippy::too_many_arguments)]
-    fn mixer_forward(
-        &self,
-        layer: &Qwen4ExpLayer,
-        mixed: &Tensor,
-        base_pos: usize,
-        layer_idx: usize,
-        state: &mut Qwen4ExpState,
-        recurrent: &mut Option<RecurrentState>,
-        inv_freq: &[f32],
-        backend: &dyn Backend,
-    ) -> ModelResult<Tensor> {
-        let n_embd = mixed.shape()[0];
-        let n = mixed.shape()[1];
-        let md = mixed.as_f32()?;
-        let mut out = Tensor::zeros(vec![n_embd, n], DType::F32);
-
-        match &layer.mixer {
-            Qwen4ExpMixer::Gdn(delta) => {
-                let ds = recurrent
-                    .as_mut()
-                    .and_then(|rs| rs.states[layer_idx].as_mut())
-                    .and_then(|s| match s {
-                        RecurrentLayerState::DeltaNet(d) => Some(d),
-                        _ => None,
-                    })
-                    .ok_or_else(|| {
-                        ModelError::ConfigError(format!(
-                            "qwen4exp layer {layer_idx}: missing DeltaNet recurrent state"
-                        ))
-                    })?;
-                let od = out.as_f32_mut()?;
-                for t in 0..n {
-                    let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + t]).collect();
-                    let x = Tensor::from_f32(&col, vec![n_embd])?;
-                    let y = delta.forward(&x, ds, backend)?;
-                    let yd = y.as_f32()?;
-                    for e in 0..n_embd {
-                        od[e * n + t] = yd[e];
-                    }
-                }
-            }
-            Qwen4ExpMixer::Attn(attn) => {
-                let cache = state.caches[layer_idx].as_mut().ok_or_else(|| {
-                    ModelError::ConfigError(format!(
-                        "qwen4exp layer {layer_idx}: missing attention cache"
-                    ))
-                })?;
-                let mut scratch = state.scratches[layer_idx].as_mut();
-                let od = out.as_f32_mut()?;
-                for t in 0..n {
-                    let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + t]).collect();
-                    let x = Tensor::from_f32(&col, vec![n_embd])?;
-                    let y = attn.forward(
-                        &x,
-                        base_pos + t,
-                        cache,
-                        scratch.as_deref_mut(),
-                        inv_freq,
-                        backend,
-                    )?;
-                    let yd = y.as_f32()?;
-                    for e in 0..n_embd {
-                        od[e * n + t] = yd[e];
-                    }
-                }
-            }
-        }
-        Ok(out)
+        Qwen4ExpState::for_layers(
+            &self.layers,
+            &self.config,
+            self.hc_count,
+            self.ple_conv_kernel,
+            self.ple_geometry.ngram_size,
+        )
     }
 
     /// Run the whole stack, returning the post-head-mixer hidden states
@@ -3045,157 +3375,23 @@ impl Qwen4ExpModel {
         }
         let state = q4_state.as_mut().expect("initialized above");
 
-        for layer_idx in 0..self.layers.len() {
-            let layer = &self.layers[layer_idx];
-            let li = layer_idx as i32;
-            if let Some(ple) = layer.ple.as_ref() {
-                let rows = self.ple_row_indices(&state.ple_tokens, tokens, base_pos)?;
-                let (new_res, norm) = {
-                    let table = self.ple_table.as_ref().ok_or_else(|| {
-                        ModelError::ConfigError("qwen4exp PLE layer without a table".into())
-                    })?;
-                    let hist = state.ple_history[layer_idx]
-                        .as_ref()
-                        .map(|h| h.as_slice())
-                        .unwrap_or(&[]);
-                    ple.forward_with_norm(
-                        table,
-                        &rows,
-                        &res,
-                        hist,
-                        self.ple_geometry.ngram_size,
-                        backend,
-                    )?
-                };
-                res = new_res;
-                if let Some(h) = state.ple_history[layer_idx].as_mut() {
-                    h.push(&norm, n);
-                }
-            }
+        // The single-node forward is the whole range over the whole layer
+        // vector, run through the same range function a pipeline shard calls.
+        let env = Qwen4ExpForwardEnv::from_model(self);
+        res = qwen4exp_forward_range_impl(
+            &env,
+            &self.layers,
+            0..self.layers.len(),
+            tokens,
+            base_pos,
+            res,
+            state,
+            recurrent_state,
+            &inv_freq,
+            backend,
+            trace.as_deref_mut(),
+        )?;
 
-            let mut attn_mix = HcMixTrace::default();
-            let (mixed, inject) = if trace.is_some() {
-                layer
-                    .hc_attn
-                    .mix_inner(&res, hc, backend, Some(&mut attn_mix))?
-            } else {
-                layer.hc_attn.mix_inner(&res, hc, backend, None)?
-            };
-            if let Some(out) = trace.as_mut() {
-                out.push(Qwen4ExpTrace {
-                    name: "hc_norm",
-                    layer: li,
-                    phase: "mix_attn",
-                    data: attn_mix.norm,
-                });
-                out.push(Qwen4ExpTrace {
-                    name: "hc_gate",
-                    layer: li,
-                    phase: "mix_attn",
-                    data: attn_mix.gate,
-                });
-                out.push(Qwen4ExpTrace {
-                    name: "hc_mixed",
-                    layer: li,
-                    phase: "mix_attn",
-                    data: flatten_ggml_2d(mixed.as_f32()?, n_embd, n),
-                });
-                out.push(Qwen4ExpTrace {
-                    name: "hc_inject",
-                    layer: li,
-                    phase: "mix_attn",
-                    data: flatten_ggml_2d(inject.as_f32()?, hc, n),
-                });
-            }
-
-            let block_out = self.mixer_forward(
-                layer,
-                &mixed,
-                base_pos,
-                layer_idx,
-                state,
-                recurrent_state,
-                &inv_freq,
-                backend,
-            )?;
-            if let Some(out) = trace.as_mut() {
-                let name = match &layer.mixer {
-                    Qwen4ExpMixer::Gdn(_) => "linear_attn_out",
-                    Qwen4ExpMixer::Attn(_) => "attn_output",
-                };
-                out.push(Qwen4ExpTrace {
-                    name,
-                    layer: li,
-                    phase: "mixer",
-                    data: flatten_ggml_2d(block_out.as_f32()?, n_embd, n),
-                });
-            }
-            res = hc_combine(&res, &block_out, &inject, hc, backend)?;
-            if let Some(out) = trace.as_mut() {
-                out.push(Qwen4ExpTrace {
-                    name: "hc_combine",
-                    layer: li,
-                    phase: "combine_attn",
-                    data: flatten_ggml_hc(res.as_f32()?, n_embd, hc, n),
-                });
-            }
-
-            let mut ffn_mix = HcMixTrace::default();
-            let (mixed, inject) = if trace.is_some() {
-                layer
-                    .hc_ffn
-                    .mix_inner(&res, hc, backend, Some(&mut ffn_mix))?
-            } else {
-                layer.hc_ffn.mix_inner(&res, hc, backend, None)?
-            };
-            if let Some(out) = trace.as_mut() {
-                out.push(Qwen4ExpTrace {
-                    name: "hc_norm",
-                    layer: li,
-                    phase: "mix_ffn",
-                    data: ffn_mix.norm,
-                });
-                out.push(Qwen4ExpTrace {
-                    name: "hc_gate",
-                    layer: li,
-                    phase: "mix_ffn",
-                    data: ffn_mix.gate,
-                });
-                out.push(Qwen4ExpTrace {
-                    name: "hc_mixed",
-                    layer: li,
-                    phase: "mix_ffn",
-                    data: flatten_ggml_2d(mixed.as_f32()?, n_embd, n),
-                });
-                out.push(Qwen4ExpTrace {
-                    name: "hc_inject",
-                    layer: li,
-                    phase: "mix_ffn",
-                    data: flatten_ggml_2d(inject.as_f32()?, hc, n),
-                });
-            }
-
-            let ffn_out = moe_forward(&layer.ffn, &mixed, n, backend)?;
-            if let Some(out) = trace.as_mut() {
-                out.push(Qwen4ExpTrace {
-                    name: "ffn_out",
-                    layer: li,
-                    phase: "ffn",
-                    data: flatten_ggml_2d(ffn_out.as_f32()?, n_embd, n),
-                });
-            }
-            res = hc_combine(&res, &ffn_out, &inject, hc, backend)?;
-            if let Some(out) = trace.as_mut() {
-                out.push(Qwen4ExpTrace {
-                    name: "hc_combine",
-                    layer: li,
-                    phase: "combine_ffn",
-                    data: flatten_ggml_hc(res.as_f32()?, n_embd, hc, n),
-                });
-            }
-        }
-
-        state.ple_tokens.extend_from_slice(tokens);
         let (hidden, _inject) = self.hc_head.mix(&res, hc, backend)?;
         if let Some(out) = trace.as_mut() {
             out.push(Qwen4ExpTrace {
@@ -3235,6 +3431,85 @@ impl Qwen4ExpModel {
         }
         Tensor::from_f32(&v, vec![rows]).map_err(Into::into)
     }
+}
+
+/// Run one layer's token mixer over all `n` tokens of `mixed`
+/// (`[n_embd, n]`), returning the block output `[n_embd, n]`.
+///
+/// `layer_idx` is the layer's position in the slice the caller forwards, so
+/// `state` and `recurrent` must be indexed the same way (see
+/// [`Qwen4ExpSequenceState::for_layers`] / [`Qwen4ExpState::for_layers`]).
+// The layer, its input, the position, the state/recurrent refs and the RoPE
+// table are each owned by a different caller field; a wrapper would only move
+// the argument list to its constructor.
+#[allow(clippy::too_many_arguments)]
+fn mixer_forward(
+    layer: &Qwen4ExpLayer,
+    mixed: &Tensor,
+    base_pos: usize,
+    layer_idx: usize,
+    state: &mut Qwen4ExpState,
+    recurrent: &mut Option<RecurrentState>,
+    inv_freq: &[f32],
+    backend: &dyn Backend,
+) -> ModelResult<Tensor> {
+    let n_embd = mixed.shape()[0];
+    let n = mixed.shape()[1];
+    let md = mixed.as_f32()?;
+    let mut out = Tensor::zeros(vec![n_embd, n], DType::F32);
+
+    match &layer.mixer {
+        Qwen4ExpMixer::Gdn(delta) => {
+            let ds = recurrent
+                .as_mut()
+                .and_then(|rs| rs.states[layer_idx].as_mut())
+                .and_then(|s| match s {
+                    RecurrentLayerState::DeltaNet(d) => Some(d),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "qwen4exp layer {layer_idx}: missing DeltaNet recurrent state"
+                    ))
+                })?;
+            let od = out.as_f32_mut()?;
+            for t in 0..n {
+                let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + t]).collect();
+                let x = Tensor::from_f32(&col, vec![n_embd])?;
+                let y = delta.forward(&x, ds, backend)?;
+                let yd = y.as_f32()?;
+                for e in 0..n_embd {
+                    od[e * n + t] = yd[e];
+                }
+            }
+        }
+        Qwen4ExpMixer::Attn(attn) => {
+            let cache = state.caches[layer_idx].as_mut().ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "qwen4exp layer {layer_idx}: missing attention cache"
+                ))
+            })?;
+            let mut scratch = state.scratches[layer_idx].as_mut();
+            let od = out.as_f32_mut()?;
+            for t in 0..n {
+                let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + t]).collect();
+                let x = Tensor::from_f32(&col, vec![n_embd])?;
+                let y = attn.forward(
+                    &x,
+                    base_pos + t,
+                    cache,
+                    scratch.as_deref_mut(),
+                    inv_freq,
+                    backend,
+                )?;
+                let yd = y.as_f32()?;
+                for e in 0..n_embd {
+                    od[e * n + t] = yd[e];
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The MoE FFN over a `[n_embd, n]` block. `MoeLayer::forward` is
@@ -5369,6 +5644,135 @@ pub(crate) mod tests {
             flat_logits.as_f32().unwrap(),
             "1D reshaped gammas must be byte-identical to the 2D form"
         );
+    }
+
+    /// A pipeline-shaped decomposition: the range loader, the head builder and
+    /// the range forward, each with a range-local `Qwen4ExpSequenceState`,
+    /// must reproduce the single-node forward byte-for-byte — both as one
+    /// `0..N` range and as two contiguous halves (the shard case).
+    #[test]
+    fn qwen4exp_range_load_and_head_match_the_full_model() {
+        fn widen(emb: &[f32], n_embd: usize, hc: usize, n: usize) -> Tensor {
+            let mut res = Tensor::zeros(vec![n_embd, hc, n], DType::F32);
+            let d = res.as_f32_mut().unwrap();
+            for t in 0..n {
+                for c in 0..hc {
+                    for e in 0..n_embd {
+                        d[(e * hc + c) * n + t] = emb[t * n_embd + e];
+                    }
+                }
+            }
+            res
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-range.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let config = model.config().clone();
+        let hc = model.hc_count();
+        let ngram = model.ple_geometry.ngram_size;
+        let ple_conv_kernel = config.qwen4exp.as_ref().unwrap().ple_conv_kernel;
+        let n_embd = config.hidden_size;
+
+        let tokens = [1u32, 2, 3, 4];
+        let n = tokens.len();
+        let backend = CpuBackend::new();
+        let env = Qwen4ExpForwardEnv::from_model(&model);
+        let head = build_qwen4exp_head(&loader, &config).unwrap();
+        let inv_freq = model.attention_inv_freq();
+        let emb = model.embed_tokens(&tokens, &backend).unwrap();
+
+        // Whole-range load: 0..4 in one call, one state.
+        let all = load_qwen4exp_layers_in(&loader, 0..4, &config).unwrap();
+        assert_eq!(all.len(), 4);
+        let mut whole =
+            Qwen4ExpSequenceState::for_layers(&all, &config, hc, ple_conv_kernel, ngram).unwrap();
+        let res = qwen4exp_forward_range(
+            &env,
+            &all,
+            0..all.len(),
+            &tokens,
+            0,
+            widen(&emb, n_embd, hc, n),
+            &mut whole.qwen4exp,
+            &mut whole.recurrent,
+            &inv_freq,
+            &backend,
+        )
+        .unwrap();
+        let (hidden, _) = head.hc_head.mix(&res, hc, &backend).unwrap();
+        let mut whole_logits = Tensor::zeros(vec![QE_VOCAB], DType::F32);
+        head.output
+            .forward_no_bias(
+                &Qwen4ExpModel::last_column(&hidden).unwrap(),
+                &mut whole_logits,
+                &backend,
+            )
+            .unwrap();
+
+        // Two contiguous shards, each with its own range-local state.
+        let lo = load_qwen4exp_layers_in(&loader, 0..2, &config).unwrap();
+        let hi = load_qwen4exp_layers_in(&loader, 2..4, &config).unwrap();
+        let mut lo_state =
+            Qwen4ExpSequenceState::for_layers(&lo, &config, hc, ple_conv_kernel, ngram).unwrap();
+        let mut hi_state =
+            Qwen4ExpSequenceState::for_layers(&hi, &config, hc, ple_conv_kernel, ngram).unwrap();
+        let res = qwen4exp_forward_range(
+            &env,
+            &lo,
+            0..lo.len(),
+            &tokens,
+            0,
+            widen(&emb, n_embd, hc, n),
+            &mut lo_state.qwen4exp,
+            &mut lo_state.recurrent,
+            &inv_freq,
+            &backend,
+        )
+        .unwrap();
+        let res = qwen4exp_forward_range(
+            &env,
+            &hi,
+            0..hi.len(),
+            &tokens,
+            0,
+            res,
+            &mut hi_state.qwen4exp,
+            &mut hi_state.recurrent,
+            &inv_freq,
+            &backend,
+        )
+        .unwrap();
+        let (hidden, _) = head.hc_head.mix(&res, hc, &backend).unwrap();
+        let mut shard_logits = Tensor::zeros(vec![QE_VOCAB], DType::F32);
+        head.output
+            .forward_no_bias(
+                &Qwen4ExpModel::last_column(&hidden).unwrap(),
+                &mut shard_logits,
+                &backend,
+            )
+            .unwrap();
+
+        // The assembled single-node model, fresh.
+        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let want = model.forward(&tokens, &mut ctx).unwrap();
+        assert_eq!(
+            whole_logits.as_f32().unwrap(),
+            want.as_f32().unwrap(),
+            "whole-range load + head must match the single-node logits"
+        );
+        assert_eq!(
+            shard_logits.as_f32().unwrap(),
+            want.as_f32().unwrap(),
+            "two contiguous shards must match the single-node logits"
+        );
+
+        // Reset forgets the sequence.
+        whole.reset();
+        assert!(whole.qwen4exp.ple_tokens.is_empty());
+        assert!(whole.qwen4exp.caches.iter().flatten().all(|c| c.n_kv == 0));
     }
 
     /// The synthetic `qwen4exp` GGUF loads through the real loader and the
