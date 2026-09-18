@@ -114,6 +114,36 @@ fn hc_weight<'a>(
     )))
 }
 
+/// Probe that every HC weight and gamma the fused hook looks up by name is
+/// device-resident. [`Qwen4ExpGpuInference::from_model`] runs this so a missing
+/// gamma or projection fails init — engaging Task 3's degrade — instead of
+/// building an engine that errors on every token. The head mixer is checked
+/// too: its projections are resolved through the same per-op backend, and a
+/// partially-resident fused engine is a load-time bug, not a forward-time
+/// surprise.
+fn require_hc_residency(store: &GpuWeightStore, block: &HcBlock, what: &str) -> BackendResult<()> {
+    let gamma = block.norm.weight.name().ok_or_else(|| {
+        BackendError::OperationFailed(format!("qwen4exp fused: {what} gamma has no tensor name"))
+    })?;
+    if store.get(gamma).is_none() {
+        return Err(BackendError::OperationFailed(format!(
+            "qwen4exp fused: {what} gamma {gamma:?} is not device-resident (f32)"
+        )));
+    }
+    let projections = [
+        ("down", Some(&block.down)),
+        ("up", Some(&block.up)),
+        ("inject", block.inject.as_ref()),
+    ];
+    for (label, linear) in projections {
+        let Some(linear) = linear else { continue };
+        hc_weight(store, linear, &format!("{what} {label}")).map_err(|e| {
+            BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
 /// [`Qwen4ExpHcHook`] implementor backing the fused engine: copies the host
 /// residual through the persistent scratch and runs the Task-1 device kernels
 /// for the hyper-connection read/write. The rest of the layer's ops stay on
@@ -312,23 +342,70 @@ pub(crate) struct Qwen4ExpGpuInference {
 }
 
 impl Qwen4ExpGpuInference {
-    /// Build the fused engine for `model`, capping the scratch at `max_seq`
-    /// tokens. Borrows `model` for weight upload and context creation only.
+    /// Build the fused engine for `model`, sizing the scratch to `max_batch`
+    /// tokens — the most one `run_hooked` call may carry.
     ///
-    /// Fallible by design: a CUDA init/OOM/upload failure must stay
-    /// recoverable so the dispatch (Task 3) can degrade to the per-op path or
-    /// CPU rather than failing the load.
-    pub(crate) fn from_model(model: Qwen4ExpModel, max_seq: usize) -> BackendResult<Self> {
+    /// The skeleton is single-token: `forward`, `prefill_token` and
+    /// `hidden_states` all call `run_hooked(&[token])`. The arena is capped at
+    /// `max_batch` (Task 3 passes 1), deliberately NOT sized to
+    /// `config.max_seq_len`: at the real checkpoint's context (262144) that
+    /// would reserve tens of GiB of always-zero-touch scratch and turn a
+    /// recoverable init into an OOM, defeating the degrade goal. A future
+    /// batched caller must raise the cap here; [`HcDeviceHook`] rejects any
+    /// chunk larger than the allocation, so the cap cannot be silently
+    /// exceeded.
+    ///
+    /// Borrows `model` for weight upload and context creation only. Fallible
+    /// by design: a CUDA init/OOM/upload failure or a missing required HC
+    /// weight must stay recoverable so the dispatch (Task 3) can degrade to
+    /// the per-op path or CPU rather than failing the load.
+    pub(crate) fn from_model(model: Qwen4ExpModel, max_batch: usize) -> BackendResult<Self> {
         let mut backend = CudaBackend::new()?;
         backend.load_qwen4exp_weights(&model)?;
-        let backend = Arc::new(backend);
+        Self::from_loaded_backend(backend, model, max_batch)
+    }
 
+    /// Build on an already-uploaded backend. Split from [`Self::from_model`]
+    /// so a test can hand in a store with a required HC weight removed and
+    /// prove the residency probe rejects it.
+    fn from_loaded_backend(
+        backend: CudaBackend,
+        model: Qwen4ExpModel,
+        max_batch: usize,
+    ) -> BackendResult<Self> {
         let config = model.config();
         let n_embd = config.hidden_size;
         let vocab = config.vocab_size;
-        let max_t = config.max_seq_len.min(max_seq).max(1);
+        let max_seq = config.max_seq_len;
+        if max_batch == 0 {
+            return Err(BackendError::OperationFailed(
+                "qwen4exp fused: max_batch must be nonzero".into(),
+            ));
+        }
+        if max_batch > max_seq {
+            return Err(BackendError::OperationFailed(format!(
+                "qwen4exp fused: max_batch {max_batch} exceeds model context {max_seq}"
+            )));
+        }
+
+        // Residency probe before any allocation: a missing weight must fail
+        // here, not on every token at forward time.
+        {
+            let store = backend.gpu_weights.as_ref().ok_or_else(|| {
+                BackendError::OperationFailed(
+                    "qwen4exp fused: weight upload produced no device store".into(),
+                )
+            })?;
+            require_hc_residency(store, model.hc_head(), "hc_head")?;
+            for (i, layer) in model.layers().iter().enumerate() {
+                require_hc_residency(store, &layer.hc_attn, &format!("layer {i} hc_attn"))?;
+                require_hc_residency(store, &layer.hc_ffn, &format!("layer {i} hc_ffn"))?;
+            }
+        }
+
+        let backend = Arc::new(backend);
         let hc = model.hc_count();
-        let scratch = Scratch::new(&backend.stream, n_embd, hc, max_t)?;
+        let scratch = Scratch::new(&backend.stream, n_embd, hc, max_batch)?;
         let ctx = model.create_context(Arc::clone(&backend) as Arc<dyn Backend>);
         Ok(Self {
             backend,
@@ -337,7 +414,7 @@ impl Qwen4ExpGpuInference {
             scratch,
             n_embd,
             vocab,
-            max_t,
+            max_t: max_batch,
         })
     }
 
@@ -466,8 +543,7 @@ mod tests {
         // Fused engine, driven exactly as `GpuModelWrapper` would.
         let gpu_loader = ModelLoader::load(&path).unwrap();
         let gpu_model = build_qwen4exp_model(&gpu_loader).unwrap();
-        let max_seq = gpu_model.config().max_seq_len;
-        let mut engine = Qwen4ExpGpuInference::from_model(gpu_model, max_seq)
+        let mut engine = Qwen4ExpGpuInference::from_model(gpu_model, 1)
             .expect("fused engine must build on a CUDA host");
         let last = tokens.len() - 1;
         for &t in &tokens[..last] {
@@ -518,5 +594,48 @@ mod tests {
 
         engine.reset();
         assert_eq!(engine.position(), 0, "reset must rewind the cache");
+    }
+
+    /// Important 2: a required HC weight that is not device-resident must fail
+    /// init (engaging Task 3's degrade) rather than build an engine that errors
+    /// on every token. Drop the head mixer's gamma from the store and drive the
+    /// same construction path `from_model` uses.
+    #[test]
+    fn from_model_rejects_a_nonresident_hc_weight() {
+        if !cuda_present_or_skip("qwen4exp HC residency probe") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let gamma = model
+            .hc_head()
+            .norm
+            .weight
+            .name()
+            .expect("fixture gamma is named")
+            .to_string();
+
+        let mut backend = CudaBackend::new().unwrap();
+        backend.load_qwen4exp_weights(&model).unwrap();
+        // The gamma is uploaded best-effort, so it must be present before the
+        // removal proves anything.
+        assert!(
+            backend.gpu_weights.as_ref().unwrap().get(&gamma).is_some(),
+            "fixture gamma must be resident before the negative case"
+        );
+        backend.gpu_weights.as_mut().unwrap().remove(&gamma);
+
+        let err = match Qwen4ExpGpuInference::from_loaded_backend(backend, model, 1) {
+            Ok(_) => panic!("a non-resident HC gamma must fail init, not build an engine"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("gamma") && msg.contains(&gamma),
+            "init error should name the missing gamma, got: {msg}"
+        );
     }
 }
