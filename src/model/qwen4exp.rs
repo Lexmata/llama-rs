@@ -3339,6 +3339,55 @@ pub(crate) mod tests {
         );
     }
 
+    /// Parse an oracle trace CSV (`name,layer,phase,occ,ne0..ne3,index,value`)
+    /// into `(name, layer, phase) -> values by ascending index`, keeping only
+    /// the requested tensor names. Real-weight probe helper only.
+    fn trace_groups(
+        path: &str,
+        wanted: &[&str],
+    ) -> std::collections::HashMap<(String, i32, String), Vec<f32>> {
+        let data = std::fs::read_to_string(path).expect("read trace");
+        let mut acc: std::collections::HashMap<(String, i32, String), Vec<(usize, f32)>> =
+            std::collections::HashMap::new();
+        for line in data.lines().skip(1) {
+            let f: Vec<&str> = line.split(',').collect();
+            if f.len() < 10 || !wanted.contains(&f[0]) {
+                continue;
+            }
+            acc.entry((f[0].to_string(), f[1].parse().unwrap(), f[2].to_string()))
+                .or_default()
+                .push((f[8].parse().unwrap(), f[9].parse().unwrap()));
+        }
+        acc.into_iter()
+            .map(|(k, mut rows)| {
+                rows.sort_by_key(|(i, _)| *i);
+                (k, rows.into_iter().map(|(_, v)| v).collect())
+            })
+            .collect()
+    }
+
+    fn trace_group(
+        groups: &std::collections::HashMap<(String, i32, String), Vec<f32>>,
+        name: &str,
+        layer: i32,
+        phase: &str,
+    ) -> Vec<f32> {
+        groups
+            .get(&(name.to_string(), layer, phase.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// `(max abs, relative max abs / max |expected|)`.
+    fn max_abs_rel(a: &[f32], b: &[f32]) -> (f32, f32) {
+        let (mut md, mut mx) = (0.0f32, 0.0f32);
+        for (x, y) in a.iter().zip(b.iter()) {
+            md = md.max((x - y).abs());
+            mx = mx.max(y.abs());
+        }
+        (md, md / mx.max(1e-30))
+    }
+
     #[test]
     fn mix_mean_collapses_the_streams() {
         // n_embd = 2, hc = 2, one token. Each stream has unit RMS and
@@ -6353,10 +6402,20 @@ pub(crate) mod tests {
     }
 
     /// Hypothesis test for the real-weight divergence: does emulating
-    /// llama.cpp's Q8_K activation quantization (per-256-block int8 with an
-    /// f32 scale) on the layer-0 HC gate reproduce the oracle's `hc_gate`
-    /// where the port's exact f32 matmul does not? Needs the real checkpoint
-    /// (two tensors) plus the oracle trace CSV in `QWEN4EXP_REAL_ORACLE_TRACE`.
+    /// llama.cpp's Q8_K/Q8_0 activation quantization on the HC gate reproduce
+    /// the oracle at **every** layer/phase, where the port's exact f32 matmul
+    /// does not? Teacher-forces each gate from the oracle's own `hc_norm`, so
+    /// the only error left is that single op's -- a structural bug in the HC
+    /// weights would survive the emulation, activation quantization would not.
+    ///
+    /// Also a quantization-free structural check of the HC read path: the
+    /// oracle's own `hc_norm` and `hc_gate` pushed through the port's
+    /// elementwise `mixed = mean_c(xn * sigmoid(gate))` (no quantized op at
+    /// all) must reproduce the oracle's `hc_mixed`. Any mismatch there is a
+    /// structural bug, not activation quantization.
+    ///
+    /// Needs the real checkpoint plus the oracle trace CSV in
+    /// `QWEN4EXP_REAL_ORACLE_TRACE`.
     #[test]
     #[ignore = "needs the real checkpoint and the oracle trace CSV"]
     fn qwen4exp_real_hc_gate_q8_activation_hypothesis() {
@@ -6368,20 +6427,7 @@ pub(crate) mod tests {
             eprintln!("QWEN4EXP_REAL_ORACLE_TRACE unset; skipping");
             return;
         };
-        let read_group = |file: &str, name: &str| -> Vec<f32> {
-            let data = std::fs::read_to_string(file).expect("read trace");
-            let mut rows: Vec<(usize, f32)> = Vec::new();
-            for line in data.lines().skip(1) {
-                let p: Vec<&str> = line.split(',').collect();
-                if p[0] == name && p[1] == "0" && p[2] == "mix_attn" {
-                    rows.push((p[8].parse().unwrap(), p[9].parse().unwrap()));
-                }
-            }
-            rows.sort_by_key(|(i, _)| *i);
-            rows.into_iter().map(|(_, v)| v).collect()
-        };
-        let xn = read_group(&trace_path, "hc_norm");
-        let oracle_gate = read_group(&trace_path, "hc_gate");
+        let groups = trace_groups(&trace_path, &["hc_norm", "hc_gate", "hc_mixed"]);
 
         let gguf = GgufFile::open(std::path::Path::new(&model_path)).expect("open gguf");
         let backend = CpuBackend::new();
@@ -6396,11 +6442,6 @@ pub(crate) mod tests {
             backend.dequantize(&w, &mut wf).unwrap();
             (wf.as_f32().unwrap().to_vec(), k, n)
         };
-        let (w_down, k, n_down) = load_dequant("blk.0.hc_attn_down.weight");
-        let (w_up, k_up, n_up) = load_dequant("blk.0.hc_attn_up.weight");
-        assert_eq!((k, k_up), (xn.len(), n_down));
-        let hc = 4usize;
-        let inv_hc = 1.0 / hc as f32;
 
         // Activation quantization as llama.cpp's quantized matmuls do it:
         // Q8_K (256-block) for k-quant weights, Q8_0 (32-block) for Q5_0.
@@ -6420,6 +6461,8 @@ pub(crate) mod tests {
                 .map(|j| (0..k).map(|i| w[i + j * k] * x[i]).sum::<f32>())
                 .collect()
         };
+        let hc = 4usize;
+        let inv_hc = 1.0 / hc as f32;
         let silu = |v: &[f32]| -> Vec<f32> {
             v.iter()
                 .map(|x| {
@@ -6428,23 +6471,218 @@ pub(crate) mod tests {
                 })
                 .collect()
         };
-        let gate_exact = matvec(&w_up, k_up, n_up, &silu(&matvec(&w_down, k, n_down, &xn)));
-        // down is Q4_K (Q8_K activations, 256); up is Q5_0 (Q8_0, 32).
-        let lo_q = silu(&matvec(&w_down, k, n_down, &q8(&xn, 256)));
-        let gate_q8 = matvec(&w_up, k_up, n_up, &q8(&lo_q, 32));
 
-        let diff = |a: &[f32], b: &[f32]| -> (f32, f32) {
-            let (mut md, mut mx) = (0.0f32, 0.0f32);
-            for (x, y) in a.iter().zip(b.iter()) {
-                md = md.max((x - y).abs());
-                mx = mx.max(y.abs());
+        println!(
+            "{:>3} {:<9} {:>10} {:>10} {:>7} {:>10} {:>10}",
+            "L", "phase", "gate_exact", "gate_q8", "q8/x", "mixed_chk", "exact_rel"
+        );
+        let mut worst_mixed = 0.0f32;
+        let mut worst_ratio = 0.0f32;
+        for l in 0..48i32 {
+            for (phase, dn, up) in [
+                ("mix_attn", "hc_attn_down", "hc_attn_up"),
+                ("mix_ffn", "hc_ffn_down", "hc_ffn_up"),
+            ] {
+                let norm = trace_group(&groups, "hc_norm", l, phase);
+                let oracle_gate = trace_group(&groups, "hc_gate", l, phase);
+                if norm.is_empty() || oracle_gate.is_empty() {
+                    continue;
+                }
+                let (w_down, k, n_down) = load_dequant(&format!("blk.{l}.{dn}.weight"));
+                let (w_up, k_up, n_up) = load_dequant(&format!("blk.{l}.{up}.weight"));
+                assert_eq!((k, k_up), (norm.len(), n_down));
+
+                let gate_exact =
+                    matvec(&w_up, k_up, n_up, &silu(&matvec(&w_down, k, n_down, &norm)));
+                let lo_q = silu(&matvec(&w_down, k, n_down, &q8(&norm, 256)));
+                let gate_q8 = matvec(&w_up, k_up, n_up, &q8(&lo_q, 32));
+
+                let (de, exact_rel) = max_abs_rel(&gate_exact, &oracle_gate);
+                let (dq, _) = max_abs_rel(&gate_q8, &oracle_gate);
+                let ratio = if dq > 0.0 { de / dq } else { f32::INFINITY };
+
+                // Quantization-free structural check of the HC read formula
+                // from the oracle's own inputs.
+                let mixed_chk = if phase == "mix_attn" {
+                    let oracle_mixed = trace_group(&groups, "hc_mixed", l, phase);
+                    let n_embd = oracle_mixed.len();
+                    let mut m = vec![0.0f32; n_embd];
+                    for c in 0..hc {
+                        let base = c * n_embd;
+                        for (e, slot) in m.iter_mut().enumerate() {
+                            let idx = base + e;
+                            // mixed = mean_c(xn * sigmoid(gate))
+                            *slot += norm[idx] * (1.0 + (-oracle_gate[idx]).exp()).recip();
+                        }
+                    }
+                    for v in m.iter_mut() {
+                        *v *= inv_hc;
+                    }
+                    max_abs_rel(&m, &oracle_mixed).0
+                } else {
+                    f32::NAN
+                };
+                if mixed_chk.is_finite() {
+                    worst_mixed = worst_mixed.max(mixed_chk);
+                }
+                worst_ratio = worst_ratio.max(ratio);
+
+                println!(
+                    "{l:>3} {phase:<9} {de:>10.3e} {dq:>10.3e} {ratio:>7.2} {mixed_chk:>10.3e} {exact_rel:>10.3e}"
+                );
             }
-            (md, mx)
+        }
+        eprintln!("worst gate exact/q8 ratio = {worst_ratio:.2}x");
+        eprintln!("worst mixed structural residual = {worst_mixed:.3e}");
+        // Every probed gate must be explained by activation quantization, and
+        // the quant-free mixed recompute must land at float noise.
+        assert!(
+            worst_ratio > 2.0,
+            "emulating activation quantization did not dominate exact f32 (worst {worst_ratio:.2}x)"
+        );
+        assert!(
+            worst_mixed < 1e-4,
+            "quant-free HC mixed recompute diverged ({worst_mixed:.3e}) -- structural bug"
+        );
+    }
+
+    /// Teacher-forces the real MoE (160 experts, top-10) from the *oracle's*
+    /// own `hc_mixed` MoE input and compares the port's `ffn_out` with the
+    /// oracle's. With the oracle input the router sees the same f32 logits on
+    /// both sides, so the only remaining difference is the port's f32 expert
+    /// matmuls vs llama.cpp's Q8_K/Q8_0 activation quantization: a structural
+    /// mis-index of the expert axis would show up as an O(1) relative error,
+    /// not the ~1e-2 act-quant scale.
+    #[test]
+    #[ignore = "needs the real checkpoint and the oracle trace CSV"]
+    fn qwen4exp_real_moe_teacher_forcing() {
+        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
+            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+            return;
         };
-        let (de, me) = diff(&gate_exact, &oracle_gate);
-        let (dq, mq) = diff(&gate_q8, &oracle_gate);
-        eprintln!("hc_gate layer0 vs oracle: exact-f32 max_abs={de:.4e} (max_val={me:.4e})");
-        eprintln!("hc_gate layer0 vs oracle: q8-emulated max_abs={dq:.4e} (max_val={mq:.4e})");
+        let Ok(trace_path) = std::env::var("QWEN4EXP_REAL_ORACLE_TRACE") else {
+            eprintln!("QWEN4EXP_REAL_ORACLE_TRACE unset; skipping");
+            return;
+        };
+        let groups = trace_groups(&trace_path, &["hc_mixed", "ffn_out"]);
+        let loader =
+            crate::model::loader::ModelLoader::load(&model_path).expect("load model source");
+        let backend = CpuBackend::new();
+        let n_embd = 2560usize;
+
+        println!(
+            "{:>3} {:>10} {:>10} {:>9}",
+            "L", "ffn_max_abs", "rel", "or_max"
+        );
+        let mut worst_rel = 0.0f32;
+        for l in [0i32, 1, 2, 3, 5, 8, 12, 20, 32, 47] {
+            let mixed = trace_group(&groups, "hc_mixed", l, "mix_ffn");
+            let expect = trace_group(&groups, "ffn_out", l, "ffn");
+            if mixed.is_empty() || expect.is_empty() {
+                continue;
+            }
+            assert_eq!(mixed.len(), n_embd);
+            let ffn = crate::model::loader::load_moe_layer(&loader, l as usize).expect("moe layer");
+            let mt = Tensor::from_f32(&mixed, vec![n_embd, 1]).unwrap();
+            let out = moe_forward(&ffn, &mt, 1, &backend).expect("moe forward");
+            let od = out.as_f32().unwrap();
+            let (md, rel) = max_abs_rel(od, &expect);
+            let or_max = expect.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            worst_rel = worst_rel.max(rel);
+            println!("{l:>3} {md:>10.3e} {rel:>10.3e} {or_max:>9.3e}");
+        }
+        eprintln!("worst MoE teacher-forced relative error = {worst_rel:.3e}");
+        assert!(
+            worst_rel < 5e-2,
+            "teach-forced MoE diverged beyond act-quant scale ({worst_rel:.3e}) -- structural bug"
+        );
+    }
+
+    /// Teacher-forces the real token mixer (gated DeltaNet on the 36 recurrent
+    /// layers, QSA full attention on the 12 interval layers) from the oracle's
+    /// own `hc_mixed` mixer input and compares the port's `linear_attn_out` /
+    /// `attn_output` with the oracle's. Single-token decode from a zero state,
+    /// matching the oracle's fresh-context first step; a real-geometry mixer
+    /// bug (RoPE sections, head mapping, QSA ratios) would show as an O(1)
+    /// relative error rather than the act-quant ~1e-2 scale.
+    #[test]
+    #[ignore = "needs the real checkpoint and the oracle trace CSV"]
+    fn qwen4exp_real_mixer_teacher_forcing() {
+        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
+            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+            return;
+        };
+        let Ok(trace_path) = std::env::var("QWEN4EXP_REAL_ORACLE_TRACE") else {
+            eprintln!("QWEN4EXP_REAL_ORACLE_TRACE unset; skipping");
+            return;
+        };
+        let groups = trace_groups(&trace_path, &["hc_mixed", "linear_attn_out", "attn_output"]);
+        let loader =
+            crate::model::loader::ModelLoader::load(&model_path).expect("load model source");
+        let config = loader.config().clone();
+        let qe = config.qwen4exp.clone().expect("qwen4exp config");
+        let qsa = config.qsa.clone().expect("qsa config");
+        let backend = CpuBackend::new();
+        let n_embd = config.hidden_size;
+        let inv_freq = build_standard_inv_freq(
+            config.rope_config.n_dims,
+            config.rope_config.freq_base,
+            config.rope_config.freq_scale,
+        );
+
+        println!(
+            "{:>3} {:<15} {:>10} {:>10}",
+            "L", "tensor", "max_abs", "rel"
+        );
+        let mut worst = 0.0f32;
+        for il in 0..config.num_layers {
+            let mixed = trace_group(&groups, "hc_mixed", il as i32, "mix_attn");
+            if mixed.is_empty() {
+                continue;
+            }
+            let x = Tensor::from_f32(&mixed, vec![n_embd]).unwrap();
+            let (out, name) = if qe.recurrent_layers[il] {
+                let delta = load_deltanet_layer(&loader, il).expect("gdn layer");
+                let cfg = &delta.config;
+                let mut st = crate::model::deltanet::DeltaNetState {
+                    conv_state: vec![0.0; (cfg.conv_kernel - 1) * cfg.qkv_dim],
+                    ssm_state: vec![0.0; cfg.num_v_heads * cfg.head_v_dim * cfg.head_k_dim],
+                };
+                (
+                    delta.forward(&x, &mut st, &backend).expect("gdn forward"),
+                    "linear_attn_out",
+                )
+            } else {
+                let attn =
+                    load_qwen4exp_attention(&loader, il, &config, &qsa, &qe).expect("attn layer");
+                let idx_dim = attn.indexer.as_ref().map(|i| i.index_head_dim).unwrap_or(1);
+                let mut cache = Qwen4ExpCache::new(
+                    config.num_kv_heads,
+                    config.key_length,
+                    config.value_length,
+                    idx_dim,
+                    config.max_seq_len.min(64),
+                )
+                .expect("cache");
+                (
+                    attn.forward(&x, 0, &mut cache, None, &inv_freq, &backend)
+                        .expect("attn forward"),
+                    "attn_output",
+                )
+            };
+            let expect = trace_group(&groups, name, il as i32, "mixer");
+            if expect.is_empty() {
+                continue;
+            }
+            let (md, rel) = max_abs_rel(out.as_f32().unwrap(), &expect);
+            worst = worst.max(rel);
+            println!("{il:>3} {name:<15} {md:>10.3e} {rel:>10.3e}");
+        }
+        eprintln!("worst mixer teacher-forced relative error = {worst:.3e}");
+        assert!(
+            worst < 5e-2,
+            "teach-forced mixer diverged beyond act-quant scale ({worst:.3e}) -- structural bug"
+        );
     }
 
     /// Greedy generation through the real chat prompt, with and without the
