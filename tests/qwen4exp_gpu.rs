@@ -25,7 +25,11 @@
 
 mod common;
 
+use std::sync::Arc;
+
+use llama_rs::backend::Backend;
 use llama_rs::backend::cuda::CudaBackend;
+use llama_rs::model::{InferenceContext, Model, ModelLoader, qwen4exp::build_qwen4exp_model};
 use llama_rs::{Engine, EngineConfig};
 
 /// First-maximum argmax, matching `Engine`'s greedy harness and llama.cpp's
@@ -75,25 +79,47 @@ fn load(path: &str, use_gpu: bool) -> Engine {
     .unwrap_or_else(|e| panic!("qwen4exp load (use_gpu={use_gpu}) failed: {e}"))
 }
 
-/// Greedily decodes `n` tokens from `prompt`, returning the token stream and
-/// both the prefill and post-stream logits (compared with a tolerance).
-fn greedy(engine: &Engine, prompt: &[u32], n: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
-    let mut ctx = engine.create_inference_context();
-    let mut logits = engine
-        .model()
-        .forward(prompt, &mut ctx)
+/// Greedily decodes `n` tokens from `prompt` through `model`/`ctx`,
+/// returning the token stream and both the prefill and post-stream logits
+/// (compared with a tolerance).
+fn greedy_model(
+    model: &dyn Model,
+    ctx: &mut InferenceContext,
+    prompt: &[u32],
+    n: usize,
+) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+    let mut logits = model
+        .forward(prompt, ctx)
         .expect("qwen4exp prefill must forward");
     let prefill = logits.as_f32().unwrap().to_vec();
     let mut tokens = Vec::with_capacity(n);
     for _ in 0..n {
         let next = argmax(logits.as_f32().unwrap());
         tokens.push(next);
-        logits = engine
-            .model()
-            .forward(&[next], &mut ctx)
+        logits = model
+            .forward(&[next], ctx)
             .expect("qwen4exp greedy step must forward");
     }
     (tokens, prefill, logits.as_f32().unwrap().to_vec())
+}
+
+/// `greedy_model` through an [`Engine`]'s own context (CPU, or the fused
+/// engine's trampoline).
+fn greedy(engine: &Engine, prompt: &[u32], n: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+    let mut ctx = engine.create_inference_context();
+    greedy_model(engine.model(), &mut ctx, prompt, n)
+}
+
+/// The qwen4exp model driven through an explicit [`CudaBackend`] context: the
+/// per-op CUDA forward. `Engine::load(use_gpu=true)` now prefers the fused
+/// engine (Task 3), so this is what keeps the per-op path's tighter numeric
+/// gate under test.
+fn per_op_cuda_model(path: &str) -> (Box<dyn Model>, InferenceContext) {
+    let loader = ModelLoader::load(path).expect("qwen4exp fixture must load");
+    let model = build_qwen4exp_model(&loader).expect("qwen4exp model must build");
+    let backend = Arc::new(CudaBackend::new().expect("a CUDA device")) as Arc<dyn Backend>;
+    let ctx = model.create_context(backend);
+    (Box::new(model), ctx)
 }
 
 /// Reports the worst absolute/relative logit deviation and asserts it stays
@@ -118,11 +144,17 @@ fn assert_logits_close(cpu: &[f32], gpu: &[f32], tol: f32, label: &str) {
     );
 }
 
-/// The committed tiny fixture, on CPU and per-op CUDA: identical greedy token
-/// streams and logits within f32 noise. The fixture covers QSA dense attention,
-/// sigmoid-gated DeltaNet, hyper-connections, MoE and PLE; the real checkpoint
-/// does not (dense attention, no PLE), so this is the only GPU path that
-/// exercises the QSA/PLE tensors at all.
+/// The committed tiny fixture on CPU, per-op CUDA and the fused engine:
+/// identical greedy token streams and logits within f32 noise. The fixture
+/// covers QSA dense attention, sigmoid-gated DeltaNet, hyper-connections, MoE
+/// and PLE; the real checkpoint does not (dense attention, no PLE), so this is
+/// the only path that exercises the QSA/PLE tensors at all.
+///
+/// The per-op arm is built explicitly against a [`CudaBackend`] context, so it
+/// keeps the tight 1e-4 gate it had before Task 3's fused-tier dispatch; the
+/// `Engine` arm pins that `--gpu` selects the fused engine (`--gpu` returns a
+/// `GpuModelWrapper` whose trampoline is the CPU backend, hence the "cpu"
+/// name) and matches CPU at the plan's 1e-3 fused gate.
 #[test]
 fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
@@ -132,22 +164,61 @@ fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
     let path = path.to_string_lossy().into_owned();
 
     let cpu = load(&path, false);
-    let gpu = load(&path, true);
-    assert_eq!(
-        gpu.backend().name(),
-        "cuda",
-        "--gpu on a device host must select the per-op CUDA backend, not CPU"
-    );
-
     let (cpu_tokens, cpu_prefill, cpu_final) = greedy(&cpu, &[1, 2, 3], 8);
-    let (gpu_tokens, gpu_prefill, gpu_final) = greedy(&gpu, &[1, 2, 3], 8);
-    eprintln!("qwen4exp fixture cpu={cpu_tokens:?} gpu={gpu_tokens:?}");
+
+    // Per-op CUDA, directly. `Engine::load(use_gpu=true)` now prefers the
+    // fused engine, so the per-op forward must be selected explicitly to keep
+    // this tighter gate meaningful.
+    let (per_op, mut per_op_ctx) = per_op_cuda_model(&path);
+    let (per_op_tokens, per_op_prefill, per_op_final) =
+        greedy_model(per_op.as_ref(), &mut per_op_ctx, &[1, 2, 3], 8);
+    eprintln!("qwen4exp fixture cpu={cpu_tokens:?} per_op_cuda={per_op_tokens:?}");
     assert_eq!(
-        cpu_tokens, gpu_tokens,
+        cpu_tokens, per_op_tokens,
         "qwen4exp CPU and per-op CUDA greedy token streams must match"
     );
-    assert_logits_close(&cpu_prefill, &gpu_prefill, 1e-4, "qwen4exp fixture prefill");
-    assert_logits_close(&cpu_final, &gpu_final, 1e-4, "qwen4exp fixture final");
+    assert_logits_close(
+        &cpu_prefill,
+        &per_op_prefill,
+        1e-4,
+        "qwen4exp fixture per-op prefill",
+    );
+    assert_logits_close(
+        &cpu_final,
+        &per_op_final,
+        1e-4,
+        "qwen4exp fixture per-op final",
+    );
+
+    // `--gpu` selects the fused engine first (Task 3) and its trampoline is
+    // the CPU backend (the engine owns its CUDA context internally), so a
+    // "cpu" name here is the fused tier; selection is pinned by
+    // `engine::tests::qwen4exp_dispatch_selects_fused_engine_when_device_present`
+    // and the per-op fallback by its forced-failure sibling.
+    let fused = load(&path, true);
+    assert_eq!(
+        fused.backend().name(),
+        "cpu",
+        "with a device, --gpu must select the fused engine (CPU trampoline)"
+    );
+    let (fused_tokens, fused_prefill, fused_final) = greedy(&fused, &[1, 2, 3], 8);
+    eprintln!("qwen4exp fixture fused={fused_tokens:?}");
+    assert_eq!(
+        cpu_tokens, fused_tokens,
+        "qwen4exp CPU and fused-engine greedy token streams must match"
+    );
+    assert_logits_close(
+        &cpu_prefill,
+        &fused_prefill,
+        1e-3,
+        "qwen4exp fixture fused prefill",
+    );
+    assert_logits_close(
+        &cpu_final,
+        &fused_final,
+        1e-3,
+        "qwen4exp fixture fused final",
+    );
 }
 
 // Sanity bound for the real-checkpoint logit delta. Measured on spark1 (16
@@ -157,10 +228,10 @@ fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
 const REAL_LOGIT_REL_TOL: f32 = 1e-3;
 
 /// The real Q4_K_M checkpoint, opt-in via `QWEN4EXP_REAL_MODEL`. Loads the
-/// same file resident on CPU, then on per-op CUDA (one at a time), and asserts
-/// the greedy token streams match. Only the token stream is required to match:
-/// the per-op path may differ from CPU in the last f32 bits, and a near-tie
-/// would legitimately flip an argmax.
+/// same file resident on CPU, then on the GPU-forwarded engine (one at a
+/// time), and asserts the greedy token streams match. Only the token stream is
+/// required to match: the GPU path may differ from CPU in the last f32 bits,
+/// and a near-tie would legitimately flip an argmax.
 #[test]
 fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
@@ -187,8 +258,9 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     let gpu = load(&path, true);
     assert_eq!(
         gpu.backend().name(),
-        "cuda",
-        "--gpu on a device host must select the per-op CUDA backend, not CPU"
+        "cpu",
+        "with a device, --gpu selects the fused engine (CPU trampoline); a \"cuda\" \
+         here would mean the fused engine regressed to the per-op tier"
     );
     let (gpu_tokens, gpu_prefill, gpu_final) = greedy(&gpu, &prompt, 16);
 
