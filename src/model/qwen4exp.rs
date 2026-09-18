@@ -1205,8 +1205,12 @@ impl Qwen4ExpAttn {
     /// every shape so a transposed projection fails at load rather than
     /// producing a plausible-but-wrong selection.
     ///
-    /// `index_rope_sections` is the model's `rope.dimension_sections` (four
-    /// entries upstream); it is required only when `index_rope_dims > 0`.
+    /// The indexer's RoPE uses the standard 1-D schedule
+    /// [`build_standard_inv_freq`]; `rope.dimension_sections` does **not**
+    /// enter it. The oracle's `ggml_rope_multi` with `LLAMA_ROPE_TYPE_IMROPE`
+    /// keeps `theta_scale = base^(-2/n_dims)` for every axis and only reads a
+    /// different position per section, so for a 1-D text position stream the
+    /// sections are inert (see `build_standard_inv_freq`).
     // The geometry mirrors upstream's flat `hparams` fields; a config struct
     // would only move the argument list, not shrink it.
     #[allow(clippy::too_many_arguments)]
@@ -1220,7 +1224,6 @@ impl Qwen4ExpAttn {
         index_top_k: usize,
         compress_ratio: usize,
         index_rope_dims: usize,
-        index_rope_sections: &[usize],
         index_rope_base: f32,
         index_rope_freq_scale: f32,
         index_rope_neox: bool,
@@ -1282,11 +1285,6 @@ impl Qwen4ExpAttn {
         let index_rope_inv_freq = if index_rope_dims == 0 {
             Vec::new()
         } else {
-            if index_rope_sections.is_empty() {
-                return Err(ModelError::ConfigError(
-                    "qwen4exp indexer RoPE needs non-empty dimension sections".into(),
-                ));
-            }
             if !index_rope_base.is_finite() || index_rope_base <= 0.0 {
                 return Err(ModelError::ConfigError(format!(
                     "qwen4exp indexer rope base {index_rope_base} must be finite and > 0"
@@ -1297,17 +1295,7 @@ impl Qwen4ExpAttn {
                     "qwen4exp indexer rope freq_scale {index_rope_freq_scale} must be finite and > 0"
                 )));
             }
-            if index_rope_sections.contains(&0) {
-                return Err(ModelError::ConfigError(
-                    "qwen4exp indexer rope section must be nonzero".into(),
-                ));
-            }
-            build_mrope_inv_freq(
-                index_rope_dims,
-                index_rope_sections,
-                index_rope_base,
-                index_rope_freq_scale,
-            )
+            build_standard_inv_freq(index_rope_dims, index_rope_base, index_rope_freq_scale)
         };
         Ok(Self {
             index_q_proj,
@@ -1805,28 +1793,6 @@ fn rms_norm_rows(
     Ok(())
 }
 
-/// Build the MRoPE inverse-frequency table the oracle's `ggml_rope_multi`
-/// uses for the indexer (`sections` pairs per axis; the frequency index resets
-/// per section, `qwen4exp.cpp:630`). `freq_scale` is folded into the table so
-/// [`apply_yarn_rope`] can be called with the raw position.
-fn build_mrope_inv_freq(
-    rope_dims: usize,
-    sections: &[usize],
-    base: f32,
-    freq_scale: f32,
-) -> Vec<f32> {
-    let half = rope_dims / 2;
-    let n_axes = sections.len();
-    (0..half)
-        .map(|i| {
-            let axis = i % n_axes;
-            let local_i = i / n_axes;
-            let section_size = sections[axis] * 2;
-            1.0 / base.powf((2 * local_i) as f32 / section_size as f32) / freq_scale
-        })
-        .collect()
-}
-
 /// Standard 1-D RoPE inverse frequencies for `dims` rotated dimensions.
 ///
 /// `qwen4exp`'s oracle calls `ggml_rope_multi` with `LLAMA_ROPE_TYPE_IMROPE`,
@@ -2033,9 +1999,8 @@ impl Qwen4ExpAttention {
     /// One token's attention: project `[q | gate]`, per-head norm, NeoX RoPE,
     /// write the KV cache, select cells, dense attention, `sigmoid(gate)`,
     /// then `wo`. `hidden` and the return are `[n_embd]`.
-    // The per-token arguments (cache, optional indexer scratch, RoPE table)
+    // One token's arguments (cache, optional indexer scratch, RoPE table)
     // mirror the oracle's graph inputs; a scratch struct is not worth it.
-    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         hidden: &Tensor,
@@ -2309,11 +2274,6 @@ fn load_qwen4exp_attention(
             source.load_tensor(&format!("{p}.indexer.k_norm.weight"))?,
             eps,
         )?;
-        let sections = config
-            .rope_config
-            .mrope_sections
-            .clone()
-            .unwrap_or_default();
         let neox = matches!(config.rope_config.rope_type, RopeType::NeoX);
         Some(Qwen4ExpAttn::new(
             iq,
@@ -2325,7 +2285,6 @@ fn load_qwen4exp_attention(
             qsa.index_top_k,
             ratio,
             config.rope_config.n_dims,
-            &sections,
             config.rope_config.freq_base,
             config.rope_config.freq_scale,
             neox,
@@ -2500,6 +2459,19 @@ impl Qwen4ExpModel {
     /// The PLE table, when the model has a PLE layer.
     pub fn ple_table(&self) -> Option<&PleTable> {
         self.ple_table.as_ref()
+    }
+
+    /// The 1-D RoPE inverse-frequency table `run` passes to every attention
+    /// layer. ggml's IMROPE for a text position stream is the standard
+    /// `base^(-2i/n_dims)` schedule (see [`build_standard_inv_freq`]); the
+    /// test pins this so a regression here fails now, not only at Task 7
+    /// oracle parity.
+    fn attention_inv_freq(&self) -> Vec<f32> {
+        build_standard_inv_freq(
+            self.config.rope_config.n_dims,
+            self.config.rope_config.freq_base,
+            self.config.rope_config.freq_scale,
+        )
     }
 
     /// Dequantize the token embedding once per call (F32 borrows).
@@ -2712,11 +2684,7 @@ impl Qwen4ExpModel {
                 }
             }
         }
-        let inv_freq = build_standard_inv_freq(
-            self.config.rope_config.n_dims,
-            self.config.rope_config.freq_base,
-            self.config.rope_config.freq_scale,
-        );
+        let inv_freq = self.attention_inv_freq();
 
         let (q4_state, recurrent_state) = (&mut ctx.qwen4exp_state, &mut ctx.recurrent_state);
         if q4_state.is_none() {
@@ -3382,7 +3350,6 @@ mod tests {
             top_k,
             r,
             0,
-            &[],
             10_000.0,
             1.0,
             false,
@@ -3420,7 +3387,6 @@ mod tests {
             8,
             4,
             4,
-            &[1, 1, 1, 1],
             10_000.0,
             1.0,
             false,
@@ -3704,30 +3670,62 @@ mod tests {
         );
     }
 
-    /// The indexer's MRoPE table resets the frequency index per axis
-    /// (`ggml_rope_multi`): with sections `[1, 3]` the first two pairs use
-    /// local index 0 (frequency 1), the next pair uses axis 0 / local 1
-    /// (`1/base`), and the one after uses axis 1 / local 1 (`1/base^(1/3)`).
-    /// `freq_scale` folds in as a division.
+    /// The indexer's RoPE uses the standard 1-D schedule
+    /// `base^(-2i/n_dims)`, **not** a per-section reset. This is the same
+    /// equivalence the main attention relies on (ggml IMROPE keeps
+    /// `theta_scale = base^(-2/n_dims)` for every axis and only reads a
+    /// different position per section). The old per-section table for these
+    /// dims was `[1, 1, base^-1, base^-(1/3)]`, so every asserted entry from
+    /// index 1 on fails under it. `freq_scale` folds in as a division.
     #[test]
-    fn qsa_mrope_inv_freq_resets_per_section() {
-        let inv = build_mrope_inv_freq(8, &[1, 3], 10_000.0, 1.0);
+    fn qsa_indexer_rope_uses_the_standard_schedule() {
+        let idx = Qwen4ExpAttn::new(
+            linear(&identity(8), 8, 8, None),
+            linear(&identity(8), 8, 8, None),
+            rms(&[1.0; 8], 0.0),
+            rms(&[1.0; 8], 0.0),
+            1,
+            8,
+            8,
+            4,
+            8,
+            10_000.0,
+            1.0,
+            true,
+        )
+        .unwrap();
+
+        let inv = &idx.index_rope_inv_freq;
         assert_eq!(inv.len(), 4);
-        assert!((inv[0] - 1.0).abs() < 1e-6, "inv[0] = {}", inv[0]);
-        assert!((inv[1] - 1.0).abs() < 1e-6, "inv[1] = {}", inv[1]);
+        let expected = build_standard_inv_freq(8, 10_000.0, 1.0);
+        for (i, (got, want)) in inv.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-9,
+                "inv_freq[{i}] = {got}, want standard {want}"
+            );
+        }
         assert!(
-            (inv[2] - 1.0 / 10_000.0f32.powf(1.0)).abs() < 1e-9,
-            "inv[2] = {}",
-            inv[2]
-        );
-        assert!(
-            (inv[3] - 1.0 / 10_000.0f32.powf(1.0 / 3.0)).abs() < 1e-7,
-            "inv[3] = {}",
-            inv[3]
+            (inv[1] - 10_000.0f32.powf(-0.25)).abs() < 1e-9,
+            "inv[1] = {} (standard base^-2/8)",
+            inv[1]
         );
 
-        let scaled = build_mrope_inv_freq(8, &[1, 3], 10_000.0, 2.0);
-        assert!((scaled[2] - inv[2] / 2.0).abs() < 1e-12);
+        let scaled = Qwen4ExpAttn::new(
+            linear(&identity(8), 8, 8, None),
+            linear(&identity(8), 8, 8, None),
+            rms(&[1.0; 8], 0.0),
+            rms(&[1.0; 8], 0.0),
+            1,
+            8,
+            8,
+            4,
+            8,
+            10_000.0,
+            2.0,
+            true,
+        )
+        .unwrap();
+        assert!((scaled.index_rope_inv_freq[1] - inv[1] / 2.0).abs() < 1e-12);
     }
 
     /// The pooled block key and the query are **each** RoPE-rotated, at their
@@ -3735,8 +3733,9 @@ mod tests {
     /// the query at `position`. Pinned to hand-computed `cos`/`sin` values so
     /// rotating only one of the two fails.
     ///
-    /// `r = 2`, `d_i = 4`, `rope_dims = 2`, sections `[1, 1, 1, 1]` (so the
-    /// one pair rotates with frequency 1), every raw key `[1, 0, 0, 0]`.
+    /// `r = 2`, `d_i = 4`, `rope_dims = 2` (so the one pair rotates with
+    /// frequency `base^0 = 1` under the standard schedule), every raw key
+    /// `[1, 0, 0, 0]`.
     /// After the unit RMS norm both rows are `[2, 0, 0, 0]`; RoPE rotates the
     /// leading pair `(x0, x1)` to `(x0 cos p - x1 sin p, x0 sin p + x1 cos p)`.
     /// Query at 3, block 0 at 0, block 1 at 2:
@@ -3771,7 +3770,6 @@ mod tests {
             8,
             2,
             2,
-            &[1, 1, 1, 1],
             10_000.0,
             1.0,
             false,
@@ -4127,7 +4125,6 @@ mod tests {
             8,
             4,
             0,
-            &[],
             10_000.0,
             1.0,
             false,
@@ -4834,5 +4831,24 @@ mod tests {
                 "dim {i}: got {got}, want {want} (NeoX split-half)"
             );
         }
+    }
+
+    /// The assembled forward's RoPE table is the standard schedule, pinned at
+    /// the call site: a regression that reintroduced a per-section table
+    /// (`[1, 1, ...]` for this 4-dim geometry) fails here, not only at Task 7
+    /// oracle parity. The table is what `run` hands every attention layer.
+    #[test]
+    fn qwen4exp_model_attention_uses_the_standard_rope_schedule() {
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        let inv = model.attention_inv_freq();
+        let expected = build_standard_inv_freq(QE_HEAD_DIM, 10_000.0, 1.0);
+        assert_eq!(inv, expected, "the forward must use the standard schedule");
+        // Under a per-section reset with sections [1, 1, 1, 1] this pair would
+        // carry frequency 1, not base^-0.5.
+        assert!(
+            (inv[1] - 10_000.0f32.powf(-0.5)).abs() < 1e-9,
+            "inv[1] = {} (standard base^-2/4)",
+            inv[1]
+        );
     }
 }
