@@ -4522,11 +4522,13 @@ mod tests {
     /// The qwen4exp dispatch arm loads the tiny synthetic checkpoint through
     /// `Engine::load` and runs a real forward: `[1, 2, 3]` yields finite,
     /// non-zero vocab logits. `--gpu` is requested on purpose: where no CUDA
-    /// device is available the load must degrade to CPU, never fail (with a
-    /// device, `qwen4exp_dispatch_selects_cuda_when_device_present` pins the
-    /// CUDA selection instead).
+    /// device is available the load must degrade to CPU, never fail. This test
+    /// therefore asserts the *CPU fallback*; with a device the backend is
+    /// `cuda` and the CPU-selection assertion is skipped.
+    /// `qwen4exp_dispatch_selects_cuda_when_device_present` pins the CUDA
+    /// selection instead.
     #[test]
-    fn qwen4exp_dispatch_runs_real_forward_on_cpu() {
+    fn qwen4exp_dispatch_degrades_to_cpu_without_a_device() {
         use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("tiny_qwen4exp.gguf");

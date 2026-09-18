@@ -12,10 +12,14 @@
 //!
 //!   cargo test --release --features cuda --test qwen4exp_gpu
 //!
-//! A host with no device skips cleanly (each test returns early rather than
-//! failing). The real-checkpoint case is opt-in via `QWEN4EXP_REAL_MODEL`
-//! because the 28.4 GB file is not present everywhere, and the two arms load it
-//! resident one at a time (`LLAMA_RS_V41_E2E` precedent in `deepseek_e2e.rs`).
+//! A host with no device skips cleanly (each test returns early). Set
+//! `LLAMA_RS_REQUIRE_CUDA=1` on hosts that are supposed to have one (spark1):
+//! then a missing or broken device fails these tests instead of skipping, so a
+//! lost GPU (or a bad NVRTC include path) can never report the device path as
+//! green. The real-checkpoint case is additionally opt-in via
+//! `QWEN4EXP_REAL_MODEL` because the 28.4 GB file is not present everywhere,
+//! and the two arms load it resident one at a time (`LLAMA_RS_V41_E2E`
+//! precedent in `deepseek_e2e.rs`).
 
 #![cfg(feature = "cuda")]
 
@@ -37,8 +41,26 @@ fn argmax(v: &[f32]) -> u32 {
     best as u32
 }
 
+/// Whether a CUDA device is usable. On a host with none the device tests skip
+/// (they `return` on `false`). `LLAMA_RS_REQUIRE_CUDA=1` turns that skip into a
+/// failure, mirroring the fused-engine guard in
+/// `src/backend/cuda/v41_gpu.rs`: a host that is supposed to have a GPU must
+/// not report the device path as green when the device is gone. The init error
+/// is logged on the skip path so a non-device failure (bad NVRTC include, driver
+/// mismatch) is diagnosable rather than a bare "no CUDA".
 fn cuda_available() -> bool {
-    CudaBackend::new().is_ok()
+    match CudaBackend::new() {
+        Ok(_) => true,
+        Err(e) => {
+            assert!(
+                std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1"),
+                "LLAMA_RS_REQUIRE_CUDA=1 but CudaBackend::new() failed, so the \
+                 qwen4exp device tests would skip instead of running: {e}"
+            );
+            eprintln!("Skipping: no CUDA device available ({e})");
+            false
+        }
+    }
 }
 
 fn load(path: &str, use_gpu: bool) -> Engine {
@@ -104,8 +126,7 @@ fn assert_logits_close(cpu: &[f32], gpu: &[f32], tol: f32, label: &str) {
 #[test]
 fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
-        eprintln!("Skipping: no CUDA device available");
-        return;
+        return; // cuda_available() already explained and (if required) panicked
     }
     let (_dir, path) = common::write_tiny_qwen4exp_gguf();
     let path = path.to_string_lossy().into_owned();
@@ -143,8 +164,7 @@ const REAL_LOGIT_REL_TOL: f32 = 1e-3;
 #[test]
 fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
-        eprintln!("Skipping: no CUDA device available");
-        return;
+        return; // cuda_available() already explained and (if required) panicked
     }
     let Ok(path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
         eprintln!("Skipping: set QWEN4EXP_REAL_MODEL to the qwen4exp GGUF to run this");

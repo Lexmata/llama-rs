@@ -5313,6 +5313,42 @@ pub(crate) mod tests {
         (dir, model)
     }
 
+    /// FNV-1a 64 over the produced fixture. Not cryptographic — the point is a
+    /// stable, dependency-free pin the two independent copies of the writer
+    /// can share (see `tiny_fixture_bytes_are_pinned_for_the_tests_common_port`).
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Drift guard for the `tests/common/mod.rs` byte-exact port of
+    /// [`write_qwen4exp_model_gguf`]. That copy lives in an integration-test
+    /// module (it cannot call a `cfg(test)` item), so the two are pinned to the
+    /// *same* FNV-1a constant: if either copy changes its bytes, the other
+    /// copy's matching assertion in `tests/qwen4exp_fixture_drift.rs` goes red
+    /// too. The writer is deterministic — GGUF metadata keys are sorted before
+    /// writing and no timestamp is emitted — so the whole-file hash is stable
+    /// across runs and hosts.
+    #[test]
+    fn tiny_fixture_bytes_are_pinned_for_the_tests_common_port() {
+        // Must equal `TINY_QWEN4EXP_FNV1A` in `tests/qwen4exp_fixture_drift.rs`.
+        const TINY_QWEN4EXP_FNV1A: u64 = 0x0f25_249d_6ccc_c0f7;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            fnv1a64(&bytes),
+            TINY_QWEN4EXP_FNV1A,
+            "the in-crate tiny qwen4exp fixture changed bytes; update this pin \
+             and the matching one in tests/qwen4exp_fixture_drift.rs together"
+        );
+    }
+
     /// The real Q4_K_M checkpoint stores every grouped gamma 1D
     /// (`TENSOR_ALLOW_RESHAPE`); the loader previously rejected that shape
     /// because `HcBlock::new` and `grouped_gamma` required 2D. The bytes are
