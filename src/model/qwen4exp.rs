@@ -120,29 +120,25 @@ struct HcMixTrace {
 impl HcBlock {
     /// Assemble a block from its stored weights.
     ///
-    /// `norm_weight` is the `[n_embd, hc]` gamma in any of F32/F16/BF16
-    /// (half and bf16 are decoded to F32; a quantized gamma is refused). The
-    /// projections keep their native dtype — [`Linear::forward`] dispatches
-    /// to the quantized kernel as needed. The shapes are cross-checked so a
-    /// transposed `down`/`up` fails at load rather than producing plausible
-    /// garbage.
+    /// `norm_weight` is the grouped `[n_embd, hc]` gamma in any of
+    /// F32/F16/BF16, either as the 2D GGUF shape or upstream's
+    /// `TENSOR_ALLOW_RESHAPE` 1D `[n_embd * hc]` form (see
+    /// [`grouped_gamma`]); `n_embd` and `hc` come from the model config and
+    /// both forms are validated against them. A quantized gamma is refused.
+    /// The projections keep their native dtype — [`Linear::forward`]
+    /// dispatches to the quantized kernel as needed. The shapes are
+    /// cross-checked so a transposed `down`/`up` fails at load rather than
+    /// producing plausible garbage.
     pub fn new(
         norm_weight: Tensor,
+        n_embd: usize,
+        hc: usize,
         eps: f32,
         down: Linear,
         up: Linear,
         inject: Option<Linear>,
     ) -> ModelResult<Self> {
-        let norm_weight = norm_weight_to_f32(&norm_weight, "hc norm weight")?;
-        if norm_weight.ndim() != 2 {
-            return Err(ModelError::TensorShapeMismatch {
-                name: "hc norm weight".into(),
-                expected: vec![0, 0],
-                got: norm_weight.shape().to_vec(),
-            });
-        }
-        let n_embd = norm_weight.shape()[0];
-        let hc = norm_weight.shape()[1];
+        let norm = grouped_gamma(&norm_weight, "hc norm weight", n_embd, hc, eps)?;
         let hc_dim = n_embd.checked_mul(hc).ok_or_else(|| {
             ModelError::ConfigError("hc norm weight: n_embd * hc overflows usize".into())
         })?;
@@ -179,17 +175,10 @@ impl HcBlock {
         }
 
         Ok(Self {
-            // `RMSNorm::new` rejects a 2D weight and would set `hidden_size`
-            // to the flattened length; the grouped application needs the
-            // `[n_embd, hc]` gamma flattened to `[hc_dim]` with
-            // `hidden_size = n_embd`. `reshape` only relabels the loaded
-            // bytes, so the gamma keeps the loader's GGUF column-major order
-            // (gamma(e, c) at `c * n_embd + e`).
-            norm: RMSNorm {
-                weight: norm_weight.reshape(vec![hc_dim])?,
-                eps,
-                hidden_size: n_embd,
-            },
+            // `grouped_gamma` has already flattened the gamma to `[hc_dim]`
+            // with `hidden_size = n_embd` in the loader's GGUF column-major
+            // order (gamma(e, c) at `c * n_embd + e`).
+            norm,
             down,
             up,
             inject,
@@ -902,10 +891,15 @@ pub struct PleLayer {
 }
 
 impl PleLayer {
-    /// Assemble the module from its stored weights. The three gammas are
-    /// `[n_embd, hc]` in any of F32/F16/BF16 (stored GGUF column-major, as in
-    /// [`HcBlock`]); a quantized gamma is refused. Shapes are cross-checked
-    /// so a transposed weight fails at load, not on the first forward.
+    /// Assemble the module from its stored weights. The three gammas are the
+    /// grouped `[n_embd, hc]` shape in any of F32/F16/BF16, either 2D or
+    /// upstream's 1D reshaped form (see [`grouped_gamma`]); `n_embd` and `hc`
+    /// come from the model config. A quantized gamma is refused. Shapes are
+    /// cross-checked so a transposed weight fails at load, not on the first
+    /// forward.
+    // The six stored weights, the config's grouped-gamma `(n_embd, hc)` and
+    // `eps` are independent inputs; bundling them would only rename the args.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         key: Linear,
         value: Linear,
@@ -913,18 +907,13 @@ impl PleLayer {
         norm_query: Tensor,
         norm_conv: Tensor,
         conv1d: Tensor,
+        n_embd: usize,
+        hc: usize,
         eps: f32,
     ) -> ModelResult<Self> {
-        let (norm_key, n_embd, hc) = grouped_gamma(&norm_key, "ple_norm_key", eps)?;
-        let (norm_query, nq, hq) = grouped_gamma(&norm_query, "ple_norm_query", eps)?;
-        let (norm_conv, nc, hc_c) = grouped_gamma(&norm_conv, "ple_norm_conv", eps)?;
-        if nq != n_embd || nc != n_embd || hq != hc || hc_c != hc {
-            return Err(ModelError::TensorShapeMismatch {
-                name: "ple norm gamma".into(),
-                expected: vec![n_embd, hc],
-                got: vec![nq, hq],
-            });
-        }
+        let norm_key = grouped_gamma(&norm_key, "ple_norm_key", n_embd, hc, eps)?;
+        let norm_query = grouped_gamma(&norm_query, "ple_norm_query", n_embd, hc, eps)?;
+        let norm_conv = grouped_gamma(&norm_conv, "ple_norm_conv", n_embd, hc, eps)?;
         let hc_dim = n_embd.checked_mul(hc).ok_or_else(|| {
             ModelError::ConfigError("PLE layer: n_embd * hc overflows usize".into())
         })?;
@@ -1129,32 +1118,55 @@ impl PleLayer {
     }
 }
 
-/// Decode a `[n_embd, hc]` gamma and store it flattened for
-/// [`grouped_norm`], matching [`HcBlock`]: GGUF column-major, `hidden_size`
-/// is `n_embd`. Returns `(norm, n_embd, hc)`.
-fn grouped_gamma(t: &Tensor, name: &str, eps: f32) -> ModelResult<(RMSNorm, usize, usize)> {
+/// Decode a grouped `[n_embd, hc]` gamma and store it flattened for
+/// [`grouped_norm`], matching [`HcBlock`]: GGUF column-major,
+/// `hidden_size = n_embd`.
+///
+/// Two on-disk forms are accepted, because the converters emit both:
+///
+/// * the 2D GGUF `[n_embd, hc]` shape, and
+/// * upstream's `TENSOR_ALLOW_RESHAPE` 1D `[n_embd * hc]` form — the real
+///   Q4_K_M checkpoint stores every grouped gamma this way.
+///
+/// The 1D form is only a reshape of the same column-major bytes, so the
+/// `(n_embd, hc)` split is taken from the model config (`hidden_size`,
+/// `qwen4exp.hyper_connection.count`) and validated: a flattened length that
+/// is not exactly `n_embd * hc`, or a 2D gamma whose dims differ from the
+/// config, is refused rather than silently reinterpreted. Allocation-free
+/// for F32 inputs (the loader's own dtype), decoding F16/BF16 once.
+fn grouped_gamma(
+    t: &Tensor,
+    name: &str,
+    n_embd: usize,
+    hc: usize,
+    eps: f32,
+) -> ModelResult<RMSNorm> {
+    if n_embd == 0 || hc == 0 {
+        return Err(ModelError::ConfigError(format!(
+            "{name}: grouped gamma needs a nonzero n_embd and hc"
+        )));
+    }
+    let hc_dim = n_embd
+        .checked_mul(hc)
+        .ok_or_else(|| ModelError::ConfigError(format!("{name}: n_embd * hc overflows usize")))?;
     let w = norm_weight_to_f32(t, name)?;
-    if w.ndim() != 2 {
+    let ok = match w.ndim() {
+        1 => w.shape()[0] == hc_dim,
+        2 => w.shape()[0] == n_embd && w.shape()[1] == hc,
+        _ => false,
+    };
+    if !ok {
         return Err(ModelError::TensorShapeMismatch {
             name: name.into(),
-            expected: vec![0, 0],
+            expected: vec![n_embd, hc],
             got: t.shape().to_vec(),
         });
     }
-    let n_embd = w.shape()[0];
-    let hc = w.shape()[1];
-    let len = n_embd
-        .checked_mul(hc)
-        .ok_or_else(|| ModelError::ConfigError(format!("{name}: n_embd * hc overflows")))?;
-    Ok((
-        RMSNorm {
-            weight: w.reshape(vec![len])?,
-            eps,
-            hidden_size: n_embd,
-        },
-        n_embd,
-        hc,
-    ))
+    Ok(RMSNorm {
+        weight: w.reshape(vec![hc_dim])?,
+        eps,
+        hidden_size: n_embd,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2453,12 +2465,20 @@ fn ple_required_rows(geom: &PleHashGeometry) -> ModelResult<usize> {
 }
 
 /// Load one hyper-connection block from its four (or three) stored weights.
+/// `n_embd` and `hc` are the config's `hidden_size` and
+/// `qwen4exp.hyper_connection.count`; the grouped gamma may be stored 2D or
+/// as upstream's 1D reshape (see [`grouped_gamma`]).
+// The tensor names, the config's grouped-gamma `(n_embd, hc)` and `eps` are
+// disjoint inputs; a wrapper struct would not make the call sites clearer.
+#[allow(clippy::too_many_arguments)]
 fn load_hc_block(
     source: &dyn ModelSource,
     norm: &str,
     down: &str,
     up: &str,
     inject: Option<&str>,
+    n_embd: usize,
+    hc: usize,
     eps: f32,
 ) -> ModelResult<HcBlock> {
     let inject = match inject {
@@ -2467,6 +2487,8 @@ fn load_hc_block(
     };
     HcBlock::new(
         source.load_tensor(norm)?,
+        n_embd,
+        hc,
         eps,
         Linear::new(source.load_tensor(down)?, None)?,
         Linear::new(source.load_tensor(up)?, None)?,
@@ -2475,7 +2497,13 @@ fn load_hc_block(
 }
 
 /// Load one PLE module from its six stored weights.
-fn load_ple_layer(source: &dyn ModelSource, layer: usize, eps: f32) -> ModelResult<PleLayer> {
+fn load_ple_layer(
+    source: &dyn ModelSource,
+    layer: usize,
+    n_embd: usize,
+    hc: usize,
+    eps: f32,
+) -> ModelResult<PleLayer> {
     let p = format!("blk.{layer}");
     PleLayer::new(
         Linear::new(source.load_tensor(&format!("{p}.ple_key.weight"))?, None)?,
@@ -2484,6 +2512,8 @@ fn load_ple_layer(source: &dyn ModelSource, layer: usize, eps: f32) -> ModelResu
         source.load_tensor(&format!("{p}.ple_norm_query.weight"))?,
         source.load_tensor(&format!("{p}.ple_norm_conv.weight"))?,
         source.load_tensor(&format!("{p}.ple_conv1d.weight"))?,
+        n_embd,
+        hc,
         eps,
     )
 }
@@ -2600,6 +2630,8 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         });
     }
     let eps = config.norm_eps;
+    let n_embd = config.hidden_size;
+    let hc = qe.hc_count;
 
     let token_embedding = source.load_tensor("token_embd.weight")?;
     let output = match source.try_load_tensor("output.weight")? {
@@ -2612,6 +2644,8 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         "output_hc_down.weight",
         "output_hc_up.weight",
         None,
+        n_embd,
+        hc,
         eps,
     )?;
 
@@ -2658,6 +2692,8 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
             &format!("blk.{il}.hc_attn_down.weight"),
             &format!("blk.{il}.hc_attn_up.weight"),
             Some(&format!("blk.{il}.hc_attn_inject.weight")),
+            n_embd,
+            hc,
             eps,
         )?;
         let hc_ffn = load_hc_block(
@@ -2666,6 +2702,8 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
             &format!("blk.{il}.hc_ffn_down.weight"),
             &format!("blk.{il}.hc_ffn_up.weight"),
             Some(&format!("blk.{il}.hc_ffn_inject.weight")),
+            n_embd,
+            hc,
             eps,
         )?;
         let mixer = if qe.recurrent_layers[il] {
@@ -2677,7 +2715,7 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         };
         let ffn = load_moe_layer(source, il)?;
         let ple = if qe.ple_layers[il] {
-            Some(load_ple_layer(source, il, eps)?)
+            Some(load_ple_layer(source, il, n_embd, hc, eps)?)
         } else {
             None
         };
@@ -3291,7 +3329,7 @@ pub(crate) mod tests {
             hc_dim,
             Some(&vec![gate; hc_dim]),
         );
-        HcBlock::new(gamma_ones(n_embd, hc), 0.0, down, up, None).unwrap()
+        HcBlock::new(gamma_ones(n_embd, hc), n_embd, hc, 0.0, down, up, None).unwrap()
     }
 
     fn assert_close(actual: f32, expected: f32, what: &str) {
@@ -3368,7 +3406,7 @@ pub(crate) mod tests {
         let hc_dim = 4;
         let down = linear(&[1.0; 4], hc_dim, 1, None);
         let up = linear(&[1.0, 0.0, 0.0, 0.0], 1, hc_dim, None);
-        let block = HcBlock::new(gamma_ones(2, 2), 0.0, down, up, None).unwrap();
+        let block = HcBlock::new(gamma_ones(2, 2), 2, 2, 0.0, down, up, None).unwrap();
         let residual = t(&[1.0, 1.0, 1.0, 1.0], &[2, 2, 1]);
 
         let (mixed, _) = block.mix(&residual, 2, backend.as_ref()).unwrap();
@@ -3406,7 +3444,7 @@ pub(crate) mod tests {
         let gamma = t(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
         let down = linear(&[0.0; 6], 6, 1, None); // lo = 0
         let up = linear(&[0.0; 6], 1, 6, Some(&[0.0; 6])); // gate = 0
-        let block = HcBlock::new(gamma, 0.0, down, up, None).unwrap();
+        let block = HcBlock::new(gamma, 3, 2, 0.0, down, up, None).unwrap();
         // Both streams are [1, 1, 1]: unit RMS, so xn = gamma elementwise.
         let residual = t(&[1.0; 6], &[3, 2, 1]);
 
@@ -3417,6 +3455,56 @@ pub(crate) mod tests {
         assert_close(m[0], 0.25 * (1.0 + 4.0), "mixed[0]");
         assert_close(m[1], 0.25 * (2.0 + 5.0), "mixed[1]");
         assert_close(m[2], 0.25 * (3.0 + 6.0), "mixed[2]");
+    }
+
+    #[test]
+    fn grouped_gamma_accepts_upstream_reshaped_1d() {
+        // The real Q4_K_M checkpoint stores every grouped gamma as 1D
+        // `[n_embd * hc]` (upstream's TENSOR_ALLOW_RESHAPE), e.g.
+        // `output_hc_norm.weight [10240]` for n_embd=2560, hc=4. The 1D
+        // bytes are the same column-major sequence as the 2D form, so both
+        // must decode to the identical flattened `[hc_dim]` gamma with
+        // `hidden_size = n_embd`.
+        let data = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let flat = grouped_gamma(&t(&data, &[6]), "hc norm weight", 3, 2, 0.0).unwrap();
+        let shaped = grouped_gamma(&t(&data, &[3, 2]), "hc norm weight", 3, 2, 0.0).unwrap();
+        assert_eq!(flat.hidden_size, 3);
+        assert_eq!(flat.hidden_size, shaped.hidden_size);
+        assert_eq!(flat.weight.shape(), &[6]);
+        assert_eq!(flat.weight.as_f32().unwrap(), &data);
+        assert_eq!(
+            flat.weight.as_f32().unwrap(),
+            shaped.weight.as_f32().unwrap()
+        );
+    }
+
+    #[test]
+    fn grouped_gamma_rejects_wrong_flattened_length() {
+        // 1D length must be exactly n_embd * hc; 5 != 3 * 2.
+        let err = grouped_gamma(&t(&[0.0; 5], &[5]), "ple_norm_key", 3, 2, 0.0).unwrap_err();
+        assert!(
+            matches!(err, ModelError::TensorShapeMismatch { ref name, .. } if name == "ple_norm_key"),
+            "expected TensorShapeMismatch for ple_norm_key, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn grouped_gamma_rejects_2d_dim_mismatch() {
+        // A 2D gamma must match the config dims exactly (3, 2), not (3, 3).
+        let err = grouped_gamma(&t(&[0.0; 9], &[3, 3]), "hc norm weight", 3, 2, 0.0).unwrap_err();
+        assert!(
+            matches!(err, ModelError::TensorShapeMismatch { .. }),
+            "expected TensorShapeMismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn grouped_gamma_rejects_zero_dims() {
+        let err = grouped_gamma(&t(&[], &[0]), "hc norm weight", 0, 2, 0.0).unwrap_err();
+        assert!(
+            matches!(err, ModelError::ConfigError(_)),
+            "zero n_embd must be a config error, got {err:?}"
+        );
     }
 
     #[test]
@@ -3439,7 +3527,7 @@ pub(crate) mod tests {
             2,
             None,
         );
-        let block = HcBlock::new(gamma_ones(3, 2), 0.0, down, up, Some(inject)).unwrap();
+        let block = HcBlock::new(gamma_ones(3, 2), 3, 2, 0.0, down, up, Some(inject)).unwrap();
         let residual = t(&[1.0; 6], &[3, 2, 1]);
 
         let (mixed, injection) = block.mix(&residual, 2, backend.as_ref()).unwrap();
@@ -3656,6 +3744,8 @@ pub(crate) mod tests {
             gamma(),
             gamma(),
             t(conv_w, &[kernel, hc * n_embd]),
+            n_embd,
+            hc,
             0.0,
         )
         .unwrap()
@@ -4626,6 +4716,24 @@ pub(crate) mod tests {
         qe_add_scaled(b, name, dims, seed, 1.0)
     }
 
+    /// Add a grouped `[n_embd, hc]` gamma, either as the 2D GGUF shape or as
+    /// upstream's 1D `[n_embd * hc]` reshape, so a test can build the fixture
+    /// the real converters emit.
+    fn qe_gamma(
+        b: GgufBuilder,
+        name: &str,
+        n_embd: u64,
+        hc: u64,
+        seed: u32,
+        gamma_1d: bool,
+    ) -> GgufBuilder {
+        if gamma_1d {
+            qe_add(b, name, &[n_embd * hc], seed)
+        } else {
+            qe_add(b, name, &[n_embd, hc], seed)
+        }
+    }
+
     /// A 4-layer tiny `qwen4exp` with real tensor names and dimensions that
     /// are deliberately asymmetric (n_embd != hc, n_head != n_kv_heads), so a
     /// transposed/HC-order/head-grouping bug cannot pass by luck.
@@ -4653,6 +4761,37 @@ pub(crate) mod tests {
         table_seed: u32,
         ratio: u32,
         expert_weights_scale: Option<f32>,
+    ) {
+        write_qwen4exp_model_gguf_inner(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            expert_weights_scale,
+            false,
+        );
+    }
+
+    /// As [`write_qwen4exp_model_gguf`], but stores every grouped `[n_embd,
+    /// hc]` gamma in upstream's `TENSOR_ALLOW_RESHAPE` 1D `[n_embd * hc]`
+    /// form, which is what the real Q4_K_M checkpoint does. Regression
+    /// fixture for the loader refusing the real 1D gamma shape.
+    pub(crate) fn write_qwen4exp_model_gguf_reshaped_gammas(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+    ) {
+        write_qwen4exp_model_gguf_inner(path, ple_rows, table_seed, ratio, None, true);
+    }
+
+    fn write_qwen4exp_model_gguf_inner(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+        expert_weights_scale: Option<f32>,
+        gamma_1d: bool,
     ) {
         let u32_arr = |v: &[u32]| {
             MetadataValue::Array(MetadataArray {
@@ -4810,11 +4949,13 @@ pub(crate) mod tests {
             &[QE_N_EMBD as u64, QE_VOCAB as u64],
             1,
         );
-        b = qe_add(
+        b = qe_gamma(
             b,
             "output_hc_norm.weight",
-            &[QE_N_EMBD as u64, QE_HC as u64],
+            QE_N_EMBD as u64,
+            QE_HC as u64,
             2,
+            gamma_1d,
         );
         b = qe_add(b, "output_hc_down.weight", &[hc_dim, QE_HC_LR as u64], 3);
         b = qe_add(b, "output_hc_up.weight", &[QE_HC_LR as u64, hc_dim], 4);
@@ -4822,11 +4963,13 @@ pub(crate) mod tests {
         for il in 0..4u32 {
             let s = 10 + il * 100;
             let p = format!("blk.{il}");
-            b = qe_add(
+            b = qe_gamma(
                 b,
                 &format!("{p}.hc_attn_norm.weight"),
-                &[QE_N_EMBD as u64, QE_HC as u64],
+                QE_N_EMBD as u64,
+                QE_HC as u64,
                 s + 1,
+                gamma_1d,
             );
             b = qe_add(
                 b,
@@ -4846,11 +4989,13 @@ pub(crate) mod tests {
                 &[hc_dim, QE_HC as u64],
                 s + 4,
             );
-            b = qe_add(
+            b = qe_gamma(
                 b,
                 &format!("{p}.hc_ffn_norm.weight"),
-                &[QE_N_EMBD as u64, QE_HC as u64],
+                QE_N_EMBD as u64,
+                QE_HC as u64,
                 s + 5,
+                gamma_1d,
             );
             b = qe_add(
                 b,
@@ -5037,23 +5182,29 @@ pub(crate) mod tests {
             &[QE_N_EMBD as u64, QE_N_EMBD as u64],
             501,
         );
-        b = qe_add(
+        b = qe_gamma(
             b,
             "blk.2.ple_norm_key.weight",
-            &[QE_N_EMBD as u64, QE_HC as u64],
+            QE_N_EMBD as u64,
+            QE_HC as u64,
             502,
+            gamma_1d,
         );
-        b = qe_add(
+        b = qe_gamma(
             b,
             "blk.2.ple_norm_query.weight",
-            &[QE_N_EMBD as u64, QE_HC as u64],
+            QE_N_EMBD as u64,
+            QE_HC as u64,
             503,
+            gamma_1d,
         );
-        b = qe_add(
+        b = qe_gamma(
             b,
             "blk.2.ple_norm_conv.weight",
-            &[QE_N_EMBD as u64, QE_HC as u64],
+            QE_N_EMBD as u64,
+            QE_HC as u64,
             504,
+            gamma_1d,
         );
         b = qe_add(b, "blk.2.ple_conv1d.weight", &[QE_CONV as u64, hc_dim], 505);
 
@@ -5072,13 +5223,51 @@ pub(crate) mod tests {
         table_seed: u32,
         ratio: u32,
     ) -> (tempfile::TempDir, Qwen4ExpModel) {
+        load_qwen4exp_model_with_gamma_form(ple_rows, table_seed, ratio, false)
+    }
+
+    /// As [`load_qwen4exp_model`], but with `gamma_1d` selecting upstream's
+    /// 1D `[n_embd * hc]` grouped-gamma form (what the real checkpoint uses)
+    /// instead of the 2D `[n_embd, hc]` fixture shape.
+    fn load_qwen4exp_model_with_gamma_form(
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+        gamma_1d: bool,
+    ) -> (tempfile::TempDir, Qwen4ExpModel) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("qwen4exp-model.gguf");
-        write_qwen4exp_model_gguf(&path, ple_rows, table_seed, ratio);
+        if gamma_1d {
+            write_qwen4exp_model_gguf_reshaped_gammas(&path, ple_rows, table_seed, ratio);
+        } else {
+            write_qwen4exp_model_gguf(&path, ple_rows, table_seed, ratio);
+        }
         let loader = ModelLoader::load(&path).unwrap();
         assert_eq!(loader.architecture(), Architecture::Qwen4Exp);
         let model = build_qwen4exp_model(&loader).unwrap();
         (dir, model)
+    }
+
+    /// The real Q4_K_M checkpoint stores every grouped gamma 1D
+    /// (`TENSOR_ALLOW_RESHAPE`); the loader previously rejected that shape
+    /// because `HcBlock::new` and `grouped_gamma` required 2D. The bytes are
+    /// the same column-major sequence, so the 1D fixture must load and
+    /// forward byte-identically to the 2D one.
+    #[test]
+    fn qwen4exp_loads_with_1d_reshaped_grouped_gammas() {
+        let (_d2, shaped) = load_qwen4exp_model_with_gamma_form(8, 1, 2, false);
+        let (_d1, flat) = load_qwen4exp_model_with_gamma_form(8, 1, 2, true);
+
+        let mut shaped_ctx = shaped.create_context(Arc::new(CpuBackend::new()));
+        let mut flat_ctx = flat.create_context(Arc::new(CpuBackend::new()));
+        let shaped_logits = shaped.forward(&[1, 2, 3], &mut shaped_ctx).unwrap();
+        let flat_logits = flat.forward(&[1, 2, 3], &mut flat_ctx).unwrap();
+
+        assert_eq!(
+            shaped_logits.as_f32().unwrap(),
+            flat_logits.as_f32().unwrap(),
+            "1D reshaped gammas must be byte-identical to the 2D form"
+        );
     }
 
     /// The synthetic `qwen4exp` GGUF loads through the real loader and the
