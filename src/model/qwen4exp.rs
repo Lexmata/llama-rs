@@ -5972,4 +5972,535 @@ pub(crate) mod tests {
             );
         }
     }
+
+    /// Real-checkpoint full-vocab logit dump and llama.cpp comparison -- the
+    /// "real-quant top-1" acceptance harness. `#[ignore]`d: it needs the real
+    /// 28.4 GB Q4_K_M checkpoint on disk, so it must never run in CI.
+    ///
+    /// Env:
+    ///   `QWEN4EXP_REAL_MODEL`   path to the real `qwen4exp` Q4_K_M GGUF (required)
+    ///   `QWEN4EXP_REAL_ORACLE`  path to `real_weights_oracle`; when set the test
+    ///                           tokenizes and dumps logits through the oracle
+    ///                           and reports tokenizer agreement + deltas
+    ///   `QWEN4EXP_REAL_PROMPT`  prompt text (a fixed prose paragraph, repeated
+    ///                           to `QWEN4EXP_REAL_TOKENS`, by default)
+    ///   `QWEN4EXP_REAL_TOKENS`  target prompt length (default 512)
+    ///   `QWEN4EXP_REAL_OUT`     output dir (default `/tmp/opencode/qwen4exp-real`)
+    ///   `QWEN4EXP_REAL_CTX`     context cap (default 2048)
+    ///
+    /// Writes `tokens.csv`, `rust.logits.f32`, `rust.argmax.csv` and, with the
+    /// oracle, `oracle.logits.f32`, `oracle.argmax.csv`, `tokens.oracle.csv`,
+    /// `summary.txt` (top-1 agreement, max absolute/relative logit delta,
+    /// tokenizer agreement, per-engine teacher-forcing accuracy).
+    #[test]
+    #[ignore = "needs the real 28.4 GB Q4_K_M checkpoint"]
+    fn dump_and_compare_qwen4exp_real_weights() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        use std::process::Command;
+
+        const DEFAULT_PROMPT: &str = "The quick brown fox jumps over the lazy dog. \
+            A compiler translates source code written in a high level language into machine \
+            instructions that a processor can execute directly. During this translation the \
+            front end parses the program, builds a syntax tree, and checks that every name \
+            refers to a declaration in scope. The middle end then lowers the tree to a \
+            simpler intermediate representation and applies optimisations such as constant \
+            folding, dead code elimination, and loop invariant hoisting. Finally the back end \
+            selects instructions for the target architecture, allocates registers, and emits \
+            assembly. A well designed compiler keeps each of these stages independent so that \
+            adding a new target requires only a new back end.";
+
+        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
+            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping real-weight dump");
+            return;
+        };
+        let out_dir = std::env::var("QWEN4EXP_REAL_OUT")
+            .unwrap_or_else(|_| "/tmp/opencode/qwen4exp-real".to_string());
+        let target: usize = std::env::var("QWEN4EXP_REAL_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(512);
+        let ctx_cap: usize = std::env::var("QWEN4EXP_REAL_CTX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2048);
+        let oracle = std::env::var("QWEN4EXP_REAL_ORACLE").ok();
+        std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+        // --- tokenize with the port's own tokenizer -----------------------
+        let gguf = GgufFile::open(std::path::Path::new(&model_path)).expect("open gguf");
+        let tokenizer = crate::tokenizer::Tokenizer::from_gguf(&gguf).expect("tokenizer");
+        let prompt_text = match std::env::var("QWEN4EXP_REAL_PROMPT") {
+            Ok(text) => text,
+            Err(_) => {
+                let mut text = String::new();
+                loop {
+                    text.push_str(DEFAULT_PROMPT);
+                    text.push('\n');
+                    if tokenizer.encode(&text, true).expect("encode").len() >= target
+                        || text.len() > 1_000_000
+                    {
+                        break;
+                    }
+                }
+                text
+            }
+        };
+        let full_rust_tokens = tokenizer.encode(&prompt_text, true).expect("encode prompt");
+        std::fs::write(
+            format!("{out_dir}/tokens.rust.csv"),
+            full_rust_tokens
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+        .unwrap();
+        let mut rust_tokens = full_rust_tokens.clone();
+        rust_tokens.truncate(target);
+
+        // --- oracle tokenizer agreement (optional) ------------------------
+        let mut tokens = rust_tokens.clone();
+        let mut tokenizer_note = "oracle not provided".to_string();
+        if let Some(ref bin) = oracle {
+            let out = Command::new(bin)
+                .args(["tokenize", model_path.as_str(), prompt_text.as_str()])
+                .output()
+                .expect("run oracle tokenize");
+            assert!(
+                out.status.success(),
+                "oracle tokenize failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let oracle_tokens: Vec<u32> = if line.is_empty() {
+                Vec::new()
+            } else {
+                line.split(',').map(|s| s.trim().parse().unwrap()).collect()
+            };
+            std::fs::write(format!("{out_dir}/tokens.oracle.csv"), &line).unwrap();
+            tokenizer_note = format!(
+                "rust_n={} oracle_n={} agree={}",
+                full_rust_tokens.len(),
+                oracle_tokens.len(),
+                full_rust_tokens == oracle_tokens
+            );
+            eprintln!("tokenizer: {tokenizer_note}");
+            // Compare the forward on the oracle's own token stream so a
+            // tokenizer disagreement cannot masquerade as a logit disagreement.
+            if !oracle_tokens.is_empty() {
+                tokens = oracle_tokens;
+            }
+        }
+        let tokens_csv = tokens
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        std::fs::write(format!("{out_dir}/tokens.csv"), &tokens_csv).unwrap();
+
+        // --- oracle logits (optional) -------------------------------------
+        let oracle_logits_path = format!("{out_dir}/oracle.logits.f32");
+        if let Some(ref bin) = oracle {
+            let oracle_argmax_path = format!("{out_dir}/oracle.argmax.csv");
+            let out = Command::new(bin)
+                .args([
+                    "logits",
+                    model_path.as_str(),
+                    tokens_csv.as_str(),
+                    oracle_logits_path.as_str(),
+                    oracle_argmax_path.as_str(),
+                ])
+                .output()
+                .expect("run oracle logits");
+            assert!(
+                out.status.success(),
+                "oracle logits failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            eprint!("{}", String::from_utf8_lossy(&out.stdout));
+        }
+
+        // --- the port's forward over the whole stream ---------------------
+        let mut loader = crate::model::loader::ModelLoader::load(&model_path).expect("load model");
+        let model_max = loader.config().max_seq_len;
+        loader.config_mut().max_seq_len = ctx_cap.min(model_max);
+        let model = build_qwen4exp_model(&loader).expect("build qwen4exp");
+        let n_tok = tokens.len();
+        let n_embd = model.config.hidden_size;
+        let vocab = model.config.vocab_size;
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+        let mut ctx = model.create_context(backend.clone());
+        let hidden = model.run(&tokens, &mut ctx).expect("forward");
+        let hd = hidden.as_f32().expect("hidden f32");
+        assert_eq!(hd.len(), n_embd * n_tok, "hidden shape");
+
+        let mut rust_logits = vec![0.0f32; n_tok * vocab];
+        let mut rust_argmax = vec![0i32; n_tok];
+        let mut rust_max = vec![0.0f32; n_tok];
+        for t in 0..n_tok {
+            let col = Tensor::from_f32(&hd[t * n_embd..(t + 1) * n_embd], vec![n_embd]).unwrap();
+            let mut logits = Tensor::zeros(vec![vocab], DType::F32);
+            model
+                .output
+                .forward_no_bias(&col, &mut logits, backend.as_ref())
+                .unwrap();
+            let ld = logits.as_f32().unwrap();
+            rust_logits[t * vocab..(t + 1) * vocab].copy_from_slice(ld);
+            let (mut am, mut mv) = (0usize, f32::NEG_INFINITY);
+            for (i, &v) in ld.iter().enumerate() {
+                if v > mv {
+                    mv = v;
+                    am = i;
+                }
+            }
+            rust_argmax[t] = am as i32;
+            rust_max[t] = mv;
+        }
+
+        // Optional per-layer trace for bisecting against qwen4exp_trace.cpp's
+        // real-model CSV (`name,layer,phase,index,value` here).
+        if std::env::var("QWEN4EXP_REAL_TRACE").is_ok() {
+            let mut tctx = model.create_context(backend.clone());
+            let (_hidden, trace) = model
+                .run_with_trace(&tokens, &mut tctx)
+                .expect("trace forward");
+            let mut tc = String::from("name,layer,phase,index,value\n");
+            for e in &trace {
+                for (i, v) in e.data.iter().enumerate() {
+                    writeln!(
+                        tc,
+                        "{},{},{},{},{}",
+                        e.name,
+                        e.layer,
+                        e.phase,
+                        i,
+                        fmt_g9(*v)
+                    )
+                    .unwrap();
+                }
+            }
+            std::fs::write(format!("{out_dir}/rust.trace.csv"), tc).unwrap();
+            eprintln!("wrote {out_dir}/rust.trace.csv ({} captures)", trace.len());
+        }
+
+        let mut rb = std::fs::File::create(format!("{out_dir}/rust.logits.f32")).unwrap();
+        for v in &rust_logits {
+            rb.write_all(&v.to_le_bytes()).unwrap();
+        }
+        drop(rb);
+        let mut ac = String::from("position,argmax,argmax_logit\n");
+        for t in 0..n_tok {
+            writeln!(ac, "{t},{},{:.9}", rust_argmax[t], rust_max[t]).unwrap();
+        }
+        std::fs::write(format!("{out_dir}/rust.argmax.csv"), &ac).unwrap();
+
+        // --- compare ------------------------------------------------------
+        let mut summary = String::new();
+        writeln!(summary, "n_tok={n_tok} vocab={vocab} ctx_cap={ctx_cap}").unwrap();
+        writeln!(summary, "tokenizer: {tokenizer_note}").unwrap();
+        let mut oracle_argmax: Option<Vec<i32>> = None;
+        match std::fs::read(&oracle_logits_path) {
+            Ok(bytes) => {
+                assert_eq!(bytes.len(), n_tok * vocab * 4, "oracle logits size");
+                let oracle: Vec<f32> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                let (mut max_abs, mut max_abs_pos, mut max_rel) = (0.0f32, 0usize, 0.0f32);
+                let mut agree = 0usize;
+                let mut oam_all = vec![0i32; n_tok];
+                for t in 0..n_tok {
+                    let (r, o) = (
+                        &rust_logits[t * vocab..(t + 1) * vocab],
+                        &oracle[t * vocab..(t + 1) * vocab],
+                    );
+                    let (mut oam, mut omv) = (0usize, f32::NEG_INFINITY);
+                    for (i, (rv, ov)) in r.iter().zip(o).enumerate() {
+                        let d = (rv - ov).abs();
+                        if d > max_abs {
+                            max_abs = d;
+                            max_abs_pos = t;
+                        }
+                        let rel = d / ov.abs().max(1.0);
+                        if rel > max_rel {
+                            max_rel = rel;
+                        }
+                        if *ov > omv {
+                            omv = *ov;
+                            oam = i;
+                        }
+                    }
+                    oam_all[t] = oam as i32;
+                    if oam as i32 == rust_argmax[t] {
+                        agree += 1;
+                    }
+                }
+                let tf = |am: &[i32]| -> usize {
+                    (0..n_tok.saturating_sub(1))
+                        .filter(|&t| am[t] as u32 == tokens[t + 1])
+                        .count()
+                };
+                writeln!(
+                    summary,
+                    "top1_agreement={agree}/{n_tok} = {:.4}",
+                    agree as f64 / n_tok as f64
+                )
+                .unwrap();
+                writeln!(
+                    summary,
+                    "max_abs_logit_delta={max_abs:.6e} at position {max_abs_pos}"
+                )
+                .unwrap();
+                writeln!(summary, "max_rel_logit_delta={max_rel:.6e}").unwrap();
+                writeln!(
+                    summary,
+                    "teacher_forcing_top1: rust={}/{} oracle={}/{}",
+                    tf(&rust_argmax),
+                    n_tok.saturating_sub(1),
+                    tf(&oam_all),
+                    n_tok.saturating_sub(1)
+                )
+                .unwrap();
+                eprintln!("{summary}");
+                oracle_argmax = Some(oam_all);
+            }
+            Err(_) => {
+                writeln!(
+                    summary,
+                    "no oracle logits at {oracle_logits_path}; rust dump only"
+                )
+                .unwrap();
+                let tf = (0..n_tok.saturating_sub(1))
+                    .filter(|&t| rust_argmax[t] as u32 == tokens[t + 1])
+                    .count();
+                writeln!(
+                    summary,
+                    "teacher_forcing_top1: rust={tf}/{}",
+                    n_tok.saturating_sub(1)
+                )
+                .unwrap();
+            }
+        }
+        std::fs::write(format!("{out_dir}/summary.txt"), &summary).unwrap();
+        eprintln!("wrote {out_dir}/summary.txt");
+        if let Some(am) = oracle_argmax {
+            eprintln!("rust_argmax[0..8]={:?}", &rust_argmax[..8.min(n_tok)]);
+            eprintln!("oracle_argmax[0..8]={:?}", &am[..8.min(n_tok)]);
+        }
+    }
+
+    /// The fused quantized matvec (`vec_mat_q`, which is what every `Linear`
+    /// uses for a k-quant weight) must agree with dequantizing the same tensor
+    /// and doing an F32 matvec. If it does not, the fused kernel itself is
+    /// wrong and real-weight inference will diverge for reasons unrelated to
+    /// llama.cpp's activation quantization. Needs the real checkpoint only for
+    /// its quantized tensors; it loads one tensor at a time (no 28 GB load).
+    #[test]
+    #[ignore = "needs the real checkpoint for its quantized tensors"]
+    fn qwen4exp_real_quantized_matvec_matches_dequant_reference() {
+        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
+            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+            return;
+        };
+        let gguf = GgufFile::open(std::path::Path::new(&model_path)).expect("open gguf");
+        let backend = CpuBackend::new();
+        let names = [
+            "blk.0.hc_attn_inject.weight",
+            "blk.0.hc_attn_down.weight",
+            "blk.0.hc_attn_up.weight",
+            "blk.0.attn_qkv.weight",
+            "token_embd.weight",
+        ];
+        for name in names {
+            let info = gguf.data.get_tensor(name).expect("tensor present");
+            let shape: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
+            let dtype = DType::from(info.dtype);
+            let bytes = gguf.tensor_data(name).expect("tensor bytes");
+            let w = Tensor::new(bytes.to_vec(), shape.clone(), dtype).unwrap();
+            let (k, n) = (shape[0], shape[1]);
+            let x: Vec<f32> = (0..k)
+                .map(|i| (((i * 7 % 23) as f32) - 11.0) * 0.013)
+                .collect();
+            let xt = Tensor::from_f32(&x, vec![k]).unwrap();
+
+            let mut out_q = Tensor::zeros(vec![n], DType::F32);
+            backend.vec_mat_q(&xt, &w, &mut out_q).unwrap();
+
+            let mut wf = Tensor::zeros(vec![k * n], DType::F32);
+            backend.dequantize(&w, &mut wf).unwrap();
+            let wf2 = Tensor::from_f32(wf.as_f32().unwrap(), vec![k, n]).unwrap();
+            let mut out_f = Tensor::zeros(vec![n], DType::F32);
+            backend.vec_mat(&xt, &wf2, &mut out_f).unwrap();
+
+            let a = out_q.as_f32().unwrap();
+            let b = out_f.as_f32().unwrap();
+            let (mut md, mut mx) = (0.0f32, 0.0f32);
+            for (p, q) in a.iter().zip(b.iter()) {
+                md = md.max((p - q).abs());
+                mx = mx.max(q.abs());
+            }
+            eprintln!(
+                "{name:<28} dtype={dtype:?} k={k} n={n} max_abs_diff={md:.6e} max_val={mx:.6e}"
+            );
+            assert!(
+                md <= 1e-4 * mx.max(1.0),
+                "{name}: fused vs dequant matvec differs by {md} (max val {mx})"
+            );
+        }
+    }
+
+    /// Hypothesis test for the real-weight divergence: does emulating
+    /// llama.cpp's Q8_K activation quantization (per-256-block int8 with an
+    /// f32 scale) on the layer-0 HC gate reproduce the oracle's `hc_gate`
+    /// where the port's exact f32 matmul does not? Needs the real checkpoint
+    /// (two tensors) plus the oracle trace CSV in `QWEN4EXP_REAL_ORACLE_TRACE`.
+    #[test]
+    #[ignore = "needs the real checkpoint and the oracle trace CSV"]
+    fn qwen4exp_real_hc_gate_q8_activation_hypothesis() {
+        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
+            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+            return;
+        };
+        let Ok(trace_path) = std::env::var("QWEN4EXP_REAL_ORACLE_TRACE") else {
+            eprintln!("QWEN4EXP_REAL_ORACLE_TRACE unset; skipping");
+            return;
+        };
+        let read_group = |file: &str, name: &str| -> Vec<f32> {
+            let data = std::fs::read_to_string(file).expect("read trace");
+            let mut rows: Vec<(usize, f32)> = Vec::new();
+            for line in data.lines().skip(1) {
+                let p: Vec<&str> = line.split(',').collect();
+                if p[0] == name && p[1] == "0" && p[2] == "mix_attn" {
+                    rows.push((p[8].parse().unwrap(), p[9].parse().unwrap()));
+                }
+            }
+            rows.sort_by_key(|(i, _)| *i);
+            rows.into_iter().map(|(_, v)| v).collect()
+        };
+        let xn = read_group(&trace_path, "hc_norm");
+        let oracle_gate = read_group(&trace_path, "hc_gate");
+
+        let gguf = GgufFile::open(std::path::Path::new(&model_path)).expect("open gguf");
+        let backend = CpuBackend::new();
+        let load_dequant = |name: &str| -> (Vec<f32>, usize, usize) {
+            let info = gguf.data.get_tensor(name).expect("tensor");
+            let shape: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
+            let dtype = DType::from(info.dtype);
+            let bytes = gguf.tensor_data(name).expect("bytes");
+            let w = Tensor::new(bytes.to_vec(), shape.clone(), dtype).unwrap();
+            let (k, n) = (shape[0], shape[1]);
+            let mut wf = Tensor::zeros(vec![k * n], DType::F32);
+            backend.dequantize(&w, &mut wf).unwrap();
+            (wf.as_f32().unwrap().to_vec(), k, n)
+        };
+        let (w_down, k, n_down) = load_dequant("blk.0.hc_attn_down.weight");
+        let (w_up, k_up, n_up) = load_dequant("blk.0.hc_attn_up.weight");
+        assert_eq!((k, k_up), (xn.len(), n_down));
+        let hc = 4usize;
+        let inv_hc = 1.0 / hc as f32;
+
+        // Activation quantization as llama.cpp's quantized matmuls do it:
+        // Q8_K (256-block) for k-quant weights, Q8_0 (32-block) for Q5_0.
+        let q8 = |x: &[f32], bs: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; x.len()];
+            for (b, chunk) in x.chunks(bs).enumerate() {
+                let amax = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let d = if amax == 0.0 { 1.0 } else { amax / 127.0 };
+                for (i, v) in chunk.iter().enumerate() {
+                    out[b * bs + i] = (v / d).round().clamp(-128.0, 127.0) * d;
+                }
+            }
+            out
+        };
+        let matvec = |w: &[f32], k: usize, n: usize, x: &[f32]| -> Vec<f32> {
+            (0..n)
+                .map(|j| (0..k).map(|i| w[i + j * k] * x[i]).sum::<f32>())
+                .collect()
+        };
+        let silu = |v: &[f32]| -> Vec<f32> {
+            v.iter()
+                .map(|x| {
+                    let s = x * inv_hc;
+                    s / (1.0 + (-s).exp())
+                })
+                .collect()
+        };
+        let gate_exact = matvec(&w_up, k_up, n_up, &silu(&matvec(&w_down, k, n_down, &xn)));
+        // down is Q4_K (Q8_K activations, 256); up is Q5_0 (Q8_0, 32).
+        let lo_q = silu(&matvec(&w_down, k, n_down, &q8(&xn, 256)));
+        let gate_q8 = matvec(&w_up, k_up, n_up, &q8(&lo_q, 32));
+
+        let diff = |a: &[f32], b: &[f32]| -> (f32, f32) {
+            let (mut md, mut mx) = (0.0f32, 0.0f32);
+            for (x, y) in a.iter().zip(b.iter()) {
+                md = md.max((x - y).abs());
+                mx = mx.max(y.abs());
+            }
+            (md, mx)
+        };
+        let (de, me) = diff(&gate_exact, &oracle_gate);
+        let (dq, mq) = diff(&gate_q8, &oracle_gate);
+        eprintln!("hc_gate layer0 vs oracle: exact-f32 max_abs={de:.4e} (max_val={me:.4e})");
+        eprintln!("hc_gate layer0 vs oracle: q8-emulated max_abs={dq:.4e} (max_val={mq:.4e})");
+    }
+
+    /// Greedy generation through the real chat prompt, with and without the
+    /// BOS the port currently prepends. Compared against llama.cpp's own
+    /// `llama-cli` output for the same prompt (which does not add BOS).
+    #[test]
+    #[ignore = "needs the real 28.4 GB checkpoint"]
+    fn qwen4exp_real_greedy_chat_bos_probe() {
+        use crate::engine::{Engine, EngineConfig};
+
+        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
+            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+            return;
+        };
+        let n_gen: usize = std::env::var("QWEN4EXP_REAL_GEN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let prompt = std::env::var("QWEN4EXP_REAL_PROMPT").unwrap_or_else(|_| {
+            "<|im_start|>user\nWrite a Python function to merge two sorted linked lists.<|im_end|>\n<|im_start|>assistant\n".to_string()
+        });
+
+        let cfg = EngineConfig {
+            model_path: model_path.clone(),
+            max_context_len: Some(1024),
+            temperature: 0.0,
+            top_k: 1,
+            ..Default::default()
+        };
+        let engine = Engine::load(cfg).expect("load engine");
+        let model = engine.model();
+        for add_bos in [false, true] {
+            let prompt_tokens = engine.tokenizer().encode(&prompt, add_bos).expect("encode");
+            let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+            let mut logits = model.forward(&prompt_tokens, &mut ctx).expect("prefill");
+            let mut generated = Vec::new();
+            for _ in 0..n_gen {
+                let l = logits.as_f32().unwrap();
+                let mut am = 0usize;
+                for (i, &v) in l.iter().enumerate() {
+                    if v > l[am] {
+                        am = i;
+                    }
+                }
+                generated.push(am as u32);
+                logits = model.forward(&[am as u32], &mut ctx).expect("decode");
+            }
+            let mut text = String::new();
+            for t in &generated {
+                text.push_str(&engine.tokenizer().decode_token(*t).unwrap_or_default());
+            }
+            eprintln!(
+                "=== add_bos={add_bos} prompt_n={} first_tokens={:?} ===\n{text}\n",
+                prompt_tokens.len(),
+                &prompt_tokens[..4.min(prompt_tokens.len())]
+            );
+        }
+    }
 }
