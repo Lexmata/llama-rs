@@ -3101,7 +3101,7 @@ __global__ void mla_attn_sparse_rows(
 // four kernels cover everything the matmuls do not. `hc_combine` is the twin
 // of `hc_combine`.
 //
-// Residual layout is ggml column-major `[n_embd, hc, T]`: element (e, c,
+// Residual layout is row-major `[n_embd, hc, T]` (token axis last; only the gamma is GGUF column-major): element (e, c,
 // token) is at `(e * hc + c) * T + token`. The grouped gamma is the loader's
 // GGUF column-major weight, gamma(e, c) at `c * n_embd + e` (NOT `e * hc + c`).
 // ============================================================================
@@ -3602,7 +3602,7 @@ impl CudaKernels {
 
     /// Device twin of `HcBlock::mix_inner` (`crate::model::qwen4exp`).
     ///
-    /// * `residual` — `[n_embd, hc, T]` ggml column-major: `(e*hc+c)*T+token`.
+    /// * `residual` — `[n_embd, hc, T]` row-major (token axis last): `(e*hc+c)*T+token`.
     /// * `gamma` — `[n_embd*hc]` at `c*n_embd + e` (GGUF column-major, NOT
     ///   `e*hc + c`).
     /// * `down`/`up`/`inject` — projections `[hc_dim, rank]`, `[rank, hc_dim]`,
