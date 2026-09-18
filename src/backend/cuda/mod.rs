@@ -281,10 +281,34 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Upload a Qwen3.8-Flash-Next (`qwen4exp`) model's matmul weights for the
+    /// per-op CUDA path. The model stays CPU-orchestrated (activation-sized
+    /// transfers); the forward's `vec_mat`/`vec_mat_q` calls hit the GPU
+    /// kernels by tensor name. Unlike V4.1, routed experts are uploaded
+    /// per-expert (qwen4exp has no fused/streamed expert path) — see
+    /// `upload_qwen4exp_weights`.
+    #[cfg(feature = "cuda")]
+    pub fn load_qwen4exp_weights(
+        &mut self,
+        model: &crate::model::qwen4exp::Qwen4ExpModel,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_qwen4exp_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
     /// Check if GPU weights are loaded
     #[cfg(feature = "cuda")]
     pub fn has_gpu_weights(&self) -> bool {
         self.gpu_weights.is_some()
+    }
+
+    /// Whether a weight with `name` is resident in the loaded GPU store
+    /// (either the f32 or the quantized table). Used by upload tests to prove
+    /// every name the forward will dispatch actually resolved.
+    #[cfg(feature = "cuda")]
+    pub fn has_gpu_weight(&self, name: &str) -> bool {
+        self.gpu_weights.as_ref().is_some_and(|w| w.contains(name))
     }
 
     /// Get VRAM usage of loaded weights

@@ -2764,6 +2764,22 @@ impl Qwen4ExpModel {
         self.ple_table.as_ref()
     }
 
+    /// The token embedding table, for GPU weight upload.
+    pub fn token_embedding(&self) -> &Tensor {
+        &self.token_embedding
+    }
+
+    /// The output (LM head) projection, for GPU weight upload.
+    pub fn output(&self) -> &Linear {
+        &self.output
+    }
+
+    /// The head hyper-connection mixer (which *is* the final norm), for GPU
+    /// weight upload.
+    pub fn hc_head(&self) -> &HcBlock {
+        &self.hc_head
+    }
+
     /// The 1-D RoPE inverse-frequency table `run` passes to every attention
     /// layer. ggml's IMROPE for a text position stream is the standard
     /// `base^(-2i/n_dims)` schedule (see [`build_standard_inv_freq`]); the
@@ -6740,5 +6756,128 @@ pub(crate) mod tests {
                 &prompt_tokens[..4.min(prompt_tokens.len())]
             );
         }
+    }
+
+    /// Every matmul weight the `qwen4exp` CPU forward dispatches through the
+    /// `Backend` trait, by the exact name `Linear::forward` / `MoeExpert::forward`
+    /// present. Walked independently of `upload_qwen4exp_weights` so an upload
+    /// that drops a name fails here rather than silently falling back to the
+    /// CPU at inference. Mirrors the layer field layout read from
+    /// `Qwen4ExpModel`.
+    #[cfg(feature = "cuda")]
+    fn qwen4exp_forward_weight_names(model: &Qwen4ExpModel) -> Vec<String> {
+        use crate::model::deltanet::BetaAlphaProjection;
+        use crate::model::layers::FfnLayer;
+
+        let mut names = vec![
+            model.token_embedding().name().unwrap().to_string(),
+            model.output().weight.name().unwrap().to_string(),
+        ];
+        let mut push_hc = |hc: &HcBlock, names: &mut Vec<String>| {
+            names.push(hc.down.weight.name().unwrap().to_string());
+            names.push(hc.up.weight.name().unwrap().to_string());
+            if let Some(inject) = &hc.inject {
+                names.push(inject.weight.name().unwrap().to_string());
+            }
+        };
+        push_hc(model.hc_head(), &mut names);
+
+        for layer in model.layers() {
+            push_hc(&layer.hc_attn, &mut names);
+            push_hc(&layer.hc_ffn, &mut names);
+            match &layer.mixer {
+                Qwen4ExpMixer::Gdn(dn) => {
+                    names.push(dn.attn_qkv.weight.name().unwrap().to_string());
+                    names.push(dn.attn_gate.weight.name().unwrap().to_string());
+                    match &dn.ssm_ba {
+                        BetaAlphaProjection::Combined(l) => {
+                            names.push(l.weight.name().unwrap().to_string())
+                        }
+                        BetaAlphaProjection::Separate { beta, alpha } => {
+                            names.push(beta.weight.name().unwrap().to_string());
+                            names.push(alpha.weight.name().unwrap().to_string());
+                        }
+                    }
+                    names.push(dn.ssm_out.weight.name().unwrap().to_string());
+                }
+                Qwen4ExpMixer::Attn(a) => {
+                    names.push(a.wq.weight.name().unwrap().to_string());
+                    names.push(a.wk.weight.name().unwrap().to_string());
+                    names.push(a.wv.weight.name().unwrap().to_string());
+                    names.push(a.wo.weight.name().unwrap().to_string());
+                    if let Some(idx) = &a.indexer {
+                        names.push(idx.index_q_proj.weight.name().unwrap().to_string());
+                        names.push(idx.index_k_proj.weight.name().unwrap().to_string());
+                    }
+                }
+            }
+            match &layer.ffn {
+                FfnLayer::Moe(moe) => {
+                    if let Some(routed) = moe.experts.as_resident() {
+                        for e in routed {
+                            names.push(e.gate_proj.name().unwrap().to_string());
+                            names.push(e.up_proj.name().unwrap().to_string());
+                            names.push(e.down_proj.name().unwrap().to_string());
+                        }
+                    }
+                    for e in &moe.shared_experts {
+                        names.push(e.gate_proj.name().unwrap().to_string());
+                        names.push(e.up_proj.name().unwrap().to_string());
+                        names.push(e.down_proj.name().unwrap().to_string());
+                    }
+                }
+                other => panic!("qwen4exp layer FFN must be MoE, got {other:?}"),
+            }
+            if let Some(ple) = &layer.ple {
+                names.push(ple.key.weight.name().unwrap().to_string());
+                names.push(ple.value.weight.name().unwrap().to_string());
+            }
+        }
+        names
+    }
+
+    /// The per-op Qwen3.8-Flash-Next weight upload: `load_qwen4exp_weights`
+    /// succeeds on the tiny synthetic fixture, every name the CPU forward
+    /// requests resolves in the store, and a forward against the CUDA backend
+    /// runs to finite logits. Skips cleanly with no CUDA device (the GPU-only
+    /// build on spark1 actually runs it).
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn qwen4exp_cuda_weight_upload_covers_forward_and_forwards() {
+        use crate::backend::cuda::CudaBackend;
+
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+
+        let mut backend = match CudaBackend::new() {
+            Ok(b) => b,
+            Err(_) => return, // no CUDA device: skip cleanly
+        };
+        backend
+            .load_qwen4exp_weights(&model)
+            .expect("qwen4exp weight upload must succeed on the synthetic fixture");
+        assert!(backend.has_gpu_weights());
+        assert!(
+            backend.gpu_weight_vram() > 0,
+            "the upload must place weights in VRAM"
+        );
+
+        // Every matmul name the forward will present must resolve; a missing
+        // name would fall through to the CPU fallback forever.
+        let missing: Vec<String> = qwen4exp_forward_weight_names(&model)
+            .into_iter()
+            .filter(|n| !backend.has_gpu_weight(n))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "upload omitted {} forward weight name(s): {missing:?}",
+            missing.len()
+        );
+
+        let mut ctx = model.create_context(Arc::new(backend));
+        let logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
+        assert_eq!(logits.shape(), vec![QE_VOCAB]);
+        let l = logits.as_f32().unwrap();
+        assert!(l.iter().all(|v| v.is_finite()), "logits must be finite");
+        assert!(l.iter().any(|v| *v != 0.0), "logits must not be all zero");
     }
 }
