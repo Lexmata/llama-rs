@@ -213,3 +213,43 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
         "qwen4exp real final",
     );
 }
+
+/// A pipeline shard owns a contiguous layer range and must upload only that
+/// range's matmul weights — not all 48, and not the head (the coordinator
+/// holds `hc_head`/`output`). This pins `CudaBackend::load_qwen4exp_layer_weights`
+/// against a regression to the whole-model upload, which on the real checkpoint
+/// would double each stage's VRAM for no benefit.
+#[test]
+fn qwen4exp_range_upload_uploads_only_the_range() {
+    if !cuda_available() {
+        return;
+    }
+    let (_dir, path) = common::write_tiny_qwen4exp_gguf();
+    let loader = llama_rs::model::ModelLoader::load(&path).unwrap();
+    let config = loader.config().clone();
+    let range = 0usize..2usize;
+    let layers = llama_rs::model::qwen4exp::load_qwen4exp_layers_in(&loader, range, &config)
+        .expect("the tiny fixture must build a two-layer qwen4exp range");
+    assert_eq!(layers.len(), 2);
+
+    let mut cuda = CudaBackend::new().unwrap();
+    cuda.load_qwen4exp_layer_weights(&layers)
+        .expect("a named-range qwen4exp upload must succeed");
+
+    assert!(
+        cuda.has_gpu_weight("blk.0.hc_attn_down.weight"),
+        "a weight inside the uploaded range must resolve on the device"
+    );
+    assert!(
+        cuda.has_gpu_weight("blk.1.hc_attn_down.weight"),
+        "the range's last layer must resolve on the device"
+    );
+    assert!(
+        !cuda.has_gpu_weight("blk.2.hc_attn_down.weight"),
+        "a layer outside the range must NOT be uploaded"
+    );
+    assert!(
+        !cuda.has_gpu_weight("output.weight"),
+        "a shard does not own the head; output must not be uploaded"
+    );
+}

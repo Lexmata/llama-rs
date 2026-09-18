@@ -297,6 +297,22 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Upload one layer range's `qwen4exp` matmul weights for a pipeline
+    /// shard's per-op CUDA path. A shard owns only its range (`local_load`) and
+    /// never the head, which the coordinator holds, so this is the range-aware
+    /// counterpart of [`Self::load_qwen4exp_weights`]: it uploads only the
+    /// layers it is handed, not all 48.
+    #[cfg(feature = "cuda")]
+    pub fn load_qwen4exp_layer_weights(
+        &mut self,
+        layers: &[crate::model::qwen4exp::Qwen4ExpLayer],
+    ) -> Result<(), BackendError> {
+        let store =
+            dequant_weights::upload_qwen4exp_layer_weights(Arc::clone(&self.stream), layers)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
     /// Check if GPU weights are loaded
     #[cfg(feature = "cuda")]
     pub fn has_gpu_weights(&self) -> bool {

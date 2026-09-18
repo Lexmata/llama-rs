@@ -547,6 +547,11 @@ enum Loaded {
         layers: Vec<Qwen4ExpLayer>,
         env: Box<Qwen4ExpEnvParts>,
         config: ModelConfig,
+        /// The per-op CUDA backend carrying this range's uploaded matmul
+        /// weights, when the shard selected CUDA and the upload succeeded.
+        /// `None` means the shard keeps the CPU backend (upload not
+        /// requested, not compiled, or failed) — a load never fails on GPU.
+        backend: Option<Arc<dyn Backend>>,
     },
     #[cfg(feature = "cuda")]
     MlaGpu {
@@ -668,6 +673,55 @@ fn select_shard_gpu_backend() -> Arc<dyn Backend> {
 
     tracing::info!("Shard using CPU backend");
     Arc::new(crate::backend::cpu::CpuBackend::new())
+}
+
+/// Build the per-op CUDA backend for a `qwen4exp` shard, uploading only the
+/// layer range it owns.
+///
+/// Returns `None` — never an error — when CUDA was not selected, is not
+/// compiled in, or init/upload fails. The caller installs the CPU backend in
+/// that case, so a GPU problem degrades the shard to CPU rather than failing
+/// the load. There is no fused `qwen4exp` GPU engine (out of scope): the CPU
+/// forward is driven through this backend, whose `vec_mat`/`vec_mat_q` resolve
+/// the range's weights by tensor name.
+#[cfg(feature = "cuda")]
+fn qwen4exp_shard_gpu_backend(
+    layers: &[Qwen4ExpLayer],
+    cuda_selected: bool,
+) -> Option<Arc<dyn Backend>> {
+    if !cuda_selected || layers.is_empty() {
+        return None;
+    }
+    let mut cuda = match crate::backend::cuda::CudaBackend::new() {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("qwen4exp shard CUDA init failed ({e}); falling back to CPU");
+            return None;
+        }
+    };
+    match cuda.load_qwen4exp_layer_weights(layers) {
+        Ok(()) => {
+            tracing::info!(
+                "Shard qwen4exp layers uploaded to CUDA (per-op path, {} layers)",
+                layers.len()
+            );
+            Some(Arc::new(cuda))
+        }
+        Err(e) => {
+            tracing::warn!("qwen4exp shard CUDA weight upload failed ({e}); falling back to CPU");
+            None
+        }
+    }
+}
+
+/// Non-CUDA build: there is no per-op device backend to upload to, so the
+/// shard stays on whatever `Backend` `Configure` selected (CPU in practice).
+#[cfg(not(feature = "cuda"))]
+fn qwen4exp_shard_gpu_backend(
+    _layers: &[Qwen4ExpLayer],
+    _cuda_selected: bool,
+) -> Option<Arc<dyn Backend>> {
+    None
 }
 
 impl ShardServer {
@@ -1458,7 +1512,7 @@ impl ShardService for ShardServer {
         // Snapshot what the load must agree with, then release the lock: a
         // 26-layer MoE range is minutes of I/O, and holding the state mutex
         // across it would stall health checks for the whole duration.
-        let (expected, range, fused_gpu) = {
+        let (expected, range, cuda_selected) = {
             let mut state = self.state.lock().await;
             if !state.configured {
                 return Err(Status::failed_precondition(
@@ -1476,13 +1530,12 @@ impl ShardService for ShardServer {
                 .model_config
                 .clone()
                 .ok_or_else(|| Status::internal("model config not available"))?;
-            // The fused device path exists for CUDA only; every other GPU
-            // backend keeps driving the layer code through `Backend`.
-            let fused_gpu = cfg!(feature = "cuda") && state.backend.name() == "cuda";
-            (cfg, state.layer_range.clone(), fused_gpu)
+            // CUDA-only: the fused device path (MLA) and the `qwen4exp` per-op
+            // weight upload both need it. Every other GPU backend keeps driving
+            // the layer code through the generic `Backend` trait.
+            let cuda_selected = cfg!(feature = "cuda") && state.backend.name() == "cuda";
+            (cfg, state.layer_range.clone(), cuda_selected)
         };
-        #[cfg(not(feature = "cuda"))]
-        let _ = fused_gpu;
         // Clear the in-progress flag on every exit path.
         struct Done(Arc<Mutex<ShardState>>);
         impl Drop for Done {
@@ -1661,10 +1714,16 @@ impl ShardService for ShardServer {
                         range_for_task.start, range_for_task.end
                     ))
                 })?;
+                // The per-op CUDA backend for this range, when CUDA was
+                // selected. Any failure (init or upload) returns `None`: the
+                // load still succeeds and the install below keeps the shard on
+                // CPU rather than failing — a GPU shard degrades, never dies.
+                let backend = qwen4exp_shard_gpu_backend(&layers, cuda_selected);
                 Ok(Loaded::Qwen4Exp {
                     layers,
                     env: Box::new(env),
                     config: full_config,
+                    backend,
                 })
             } else if loader.architecture().uses_mla() {
                 let layers = crate::model::deepseek::load_deepseek_layers_in(
@@ -1687,7 +1746,7 @@ impl ShardService for ShardServer {
                     full_config.dsa.as_ref().map(|d| d.index_topk)
                 };
                 #[cfg(feature = "cuda")]
-                if fused_gpu {
+                if cuda_selected {
                     let store = loader.expert_store();
                     let gpu = DeepSeekGpuInference::from_layer_range(
                         layers,
@@ -1777,8 +1836,26 @@ impl ShardService for ShardServer {
                 layers,
                 env,
                 config,
+                backend,
             } => {
                 let n = layers.len() as u32;
+                // Swap in the per-op CUDA backend carrying this range's
+                // weights. On a failed/unsupported GPU path (`backend == None`)
+                // a shard that had selected a GPU backend is dropped to CPU so
+                // it computes correctly rather than dispatching through a
+                // backend with no `qwen4exp` weights.
+                if let Some(backend) = backend {
+                    state.backend = backend;
+                } else if state.backend.name() != "cpu" {
+                    tracing::warn!(
+                        "Shard '{}': qwen4exp GPU weights unavailable; running layers {}..{} \
+                         on the CPU backend",
+                        self.name,
+                        range.start,
+                        range.end
+                    );
+                    state.backend = Arc::new(crate::backend::cpu::CpuBackend::new());
+                }
                 state.layers = ShardLayers::Qwen4Exp {
                     layers,
                     sequences: SequenceTable::new(),

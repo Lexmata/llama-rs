@@ -636,9 +636,7 @@ pub fn upload_qwen4exp_weights(
     stream: Arc<CudaStream>,
     model: &crate::model::qwen4exp::Qwen4ExpModel,
 ) -> BackendResult<GpuWeightStore> {
-    use crate::model::deltanet::BetaAlphaProjection;
-    use crate::model::layers::FfnLayer;
-    use crate::model::qwen4exp::{HcBlock, Qwen4ExpMixer};
+    use crate::model::qwen4exp::HcBlock;
 
     let mut store = GpuWeightStore::new(stream);
 
@@ -680,40 +678,86 @@ pub fn upload_qwen4exp_weights(
     up_linear(&mut store, model.output())?;
     up_hc(&mut store, model.hc_head())?;
 
-    for layer in model.layers() {
-        up_hc(&mut store, &layer.hc_attn)?;
-        up_hc(&mut store, &layer.hc_ffn)?;
+    upload_qwen4exp_layers_into(&mut store, model.layers())?;
+
+    Ok(store)
+}
+
+/// Upload one contiguous range of `qwen4exp` layers' weights into `store`.
+///
+/// Shared by the single-node upload (every layer) and a pipeline shard's
+/// range-aware upload (its own slice), so the two cannot drift: both walk the
+/// identical tensor set through the identical dispatch rules. Layer tensors are
+/// named `blk.{absolute_layer}...`, so uploading a range uploads exactly the
+/// names that range's forward will dispatch and never the whole model.
+fn upload_qwen4exp_layers_into(
+    store: &mut GpuWeightStore,
+    layers: &[crate::model::qwen4exp::Qwen4ExpLayer],
+) -> BackendResult<()> {
+    use crate::model::deltanet::BetaAlphaProjection;
+    use crate::model::layers::{FfnLayer, Linear};
+    use crate::model::qwen4exp::{HcBlock, Qwen4ExpMixer};
+
+    // Best-effort: an unnamed tensor (or a host-only one, e.g. an F32 norm)
+    // simply stays CPU-side.
+    let up = |store: &mut GpuWeightStore, t: &Tensor| -> BackendResult<()> {
+        match t.name() {
+            Some(name) => {
+                let name = name.to_string();
+                upload_weight(store, &name, t)
+            }
+            None => Ok(()),
+        }
+    };
+    // A weight `vec_mat`/`vec_mat_q` will dispatch by name: it must be named,
+    // and it must land in the store under that name (see `upload_required`).
+    let up_linear = |store: &mut GpuWeightStore, l: &Linear| -> BackendResult<()> {
+        upload_required(store, &l.weight)
+    };
+    // Both HC projections of one hyper-connection block.
+    let up_hc = |store: &mut GpuWeightStore, hc: &HcBlock| -> BackendResult<()> {
+        upload_required(store, &hc.down.weight)?;
+        upload_required(store, &hc.up.weight)?;
+        if let Some(ref inject) = hc.inject {
+            upload_required(store, &inject.weight)?;
+        }
+        up(store, &hc.norm.weight)
+    };
+
+    for layer in layers {
+        up_hc(&mut *store, &layer.hc_attn)?;
+        up_hc(&mut *store, &layer.hc_ffn)?;
 
         match &layer.mixer {
             Qwen4ExpMixer::Gdn(dn) => {
-                up_linear(&mut store, &dn.attn_qkv)?;
-                up_linear(&mut store, &dn.attn_gate)?;
+                up_linear(&mut *store, &dn.attn_qkv)?;
+                up_linear(&mut *store, &dn.attn_gate)?;
                 match &dn.ssm_ba {
-                    BetaAlphaProjection::Combined(l) => up_linear(&mut store, l)?,
+                    BetaAlphaProjection::Combined(l) => up_linear(&mut *store, l)?,
                     BetaAlphaProjection::Separate { beta, alpha } => {
-                        up_linear(&mut store, beta)?;
-                        up_linear(&mut store, alpha)?;
+                        up_linear(&mut *store, beta)?;
+                        up_linear(&mut *store, alpha)?;
                     }
                 }
-                up_linear(&mut store, &dn.ssm_out)?;
+                up_linear(&mut *store, &dn.ssm_out)?;
                 // Host-computed recurrent inputs/decays: upload best-effort.
-                up(&mut store, &dn.ssm_conv1d_weight)?;
-                up(&mut store, &dn.ssm_a)?;
-                up(&mut store, &dn.ssm_dt_bias)?;
-                up(&mut store, &dn.ssm_norm.weight)?;
+                up(&mut *store, &dn.ssm_conv1d_weight)?;
+                up(&mut *store, &dn.ssm_a)?;
+                up(&mut *store, &dn.ssm_dt_bias)?;
+                up(&mut *store, &dn.ssm_norm.weight)?;
             }
             Qwen4ExpMixer::Attn(a) => {
-                up_linear(&mut store, &a.wq)?;
-                up_linear(&mut store, &a.wk)?;
-                up_linear(&mut store, &a.wv)?;
-                up_linear(&mut store, &a.wo)?;
-                up(&mut store, &a.q_norm.weight)?;
-                up(&mut store, &a.k_norm.weight)?;
+                up_linear(&mut *store, &a.wq)?;
+                up_linear(&mut *store, &a.wk)?;
+                up_linear(&mut *store, &a.wv)?;
+                up_linear(&mut *store, &a.wo)?;
+                up(&mut *store, &a.q_norm.weight)?;
+                up(&mut *store, &a.k_norm.weight)?;
                 if let Some(idx) = &a.indexer {
-                    up_linear(&mut store, &idx.index_q_proj)?;
-                    up_linear(&mut store, &idx.index_k_proj)?;
-                    up(&mut store, &idx.index_q_norm.weight)?;
-                    up(&mut store, &idx.index_k_norm.weight)?;
+                    up_linear(&mut *store, &idx.index_q_proj)?;
+                    up_linear(&mut *store, &idx.index_k_proj)?;
+                    up(&mut *store, &idx.index_q_norm.weight)?;
+                    up(&mut *store, &idx.index_k_norm.weight)?;
                 }
             }
         }
@@ -723,24 +767,24 @@ pub fn upload_qwen4exp_weights(
                 // Router runs on the host (`MoeRouter::route` does its own
                 // dot products), but upload it anyway so the weight is
                 // reachable if a GPU router lands.
-                up(&mut store, &moe.router.weight)?;
+                up(&mut *store, &moe.router.weight)?;
                 // Routed experts: resident per-expert tensors the CPU forward
                 // presents to `vec_mat_q` by name — required.
                 if let Some(routed) = moe.experts.as_resident() {
                     for e in routed {
-                        upload_required(&mut store, &e.gate_proj)?;
-                        upload_required(&mut store, &e.up_proj)?;
-                        upload_required(&mut store, &e.down_proj)?;
+                        upload_required(&mut *store, &e.gate_proj)?;
+                        upload_required(&mut *store, &e.up_proj)?;
+                        upload_required(&mut *store, &e.down_proj)?;
                     }
                 }
                 // Shared experts run on every token — required.
                 for e in &moe.shared_experts {
-                    upload_required(&mut store, &e.gate_proj)?;
-                    upload_required(&mut store, &e.up_proj)?;
-                    upload_required(&mut store, &e.down_proj)?;
+                    upload_required(&mut *store, &e.gate_proj)?;
+                    upload_required(&mut *store, &e.up_proj)?;
+                    upload_required(&mut *store, &e.down_proj)?;
                 }
                 if let Some(ref gate) = moe.shared_expert_gate {
-                    up(&mut store, gate)?;
+                    up(&mut *store, gate)?;
                 }
             }
             other => {
@@ -752,15 +796,32 @@ pub fn upload_qwen4exp_weights(
         }
 
         if let Some(ple) = &layer.ple {
-            up_linear(&mut store, &ple.key)?;
-            up_linear(&mut store, &ple.value)?;
-            up(&mut store, &ple.norm_key.weight)?;
-            up(&mut store, &ple.norm_query.weight)?;
-            up(&mut store, &ple.norm_conv.weight)?;
-            up(&mut store, &ple.conv1d)?;
+            up_linear(&mut *store, &ple.key)?;
+            up_linear(&mut *store, &ple.value)?;
+            up(&mut *store, &ple.norm_key.weight)?;
+            up(&mut *store, &ple.norm_query.weight)?;
+            up(&mut *store, &ple.norm_conv.weight)?;
+            up(&mut *store, &ple.conv1d)?;
         }
     }
 
+    Ok(())
+}
+
+/// Upload just a contiguous layer range's matmul weights for a `qwen4exp`
+/// pipeline shard's per-op CUDA path.
+///
+/// A shard owns only its range of `Qwen4ExpLayer`s (`load_qwen4exp_layers_in`)
+/// and never the `hc_head`/`output` (the coordinator holds those), so this
+/// uploads the layers and nothing else. Layer tensors are named
+/// `blk.{absolute_layer}...`, so a shard's range uploads exactly the names its
+/// forward will dispatch and never all 48.
+pub fn upload_qwen4exp_layer_weights(
+    stream: Arc<CudaStream>,
+    layers: &[crate::model::qwen4exp::Qwen4ExpLayer],
+) -> BackendResult<GpuWeightStore> {
+    let mut store = GpuWeightStore::new(stream);
+    upload_qwen4exp_layers_into(&mut store, layers)?;
     Ok(store)
 }
 
