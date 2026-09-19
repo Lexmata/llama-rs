@@ -81,7 +81,8 @@ impl Coordinator {
             self.config.request_timeout(),
             self.config.max_forward_timeout(),
             self.config.wire_dtype()?,
-        )?;
+        )?
+        .with_selection_bytes_per_row(self.config.dsa_top_k as usize * std::mem::size_of::<u32>());
 
         // Coordinator-local components from the loader itself, so a LayerNorm
         // final norm keeps its bias and mean-centering instead of being
@@ -234,7 +235,7 @@ impl Coordinator {
         // Bring every shard up CONCURRENTLY. Each load is minutes of I/O on a
         // different machine; done one after another, setup time is the
         // per-node load time times the shard count.
-        let request = self.load_request(&plan);
+        let request = self.load_request(&plan)?;
         let futures =
             self.config
                 .shards
@@ -299,13 +300,14 @@ impl Coordinator {
             self.config.request_timeout(),
             self.config.max_forward_timeout(),
             self.config.wire_dtype()?,
-        )?;
+        )?
+        .with_selection_bytes_per_row(self.config.dsa_top_k as usize * std::mem::size_of::<u32>());
 
         self.build_model(loader, model_config, pipeline, architecture)
     }
 
     /// The `LoadLocal` request every shard receives.
-    fn load_request(&self, plan: &ModelPlan) -> LoadLocalRequest {
+    fn load_request(&self, plan: &ModelPlan) -> DistributedResult<LoadLocalRequest> {
         use crate::model::streaming::{CacheMode, PrefetchMode, RequantMode};
         let st = self.config.streaming_config.clone();
         let cache = match st.as_ref().map(|c| c.cache) {
@@ -324,11 +326,13 @@ impl Coordinator {
         // The shards' checkpoint path: the TOML's `model_path` if given, else
         // the coordinator's own (same path on every node).
         let shard_path = if self.config.model_path.is_empty() {
-            unreachable!("setup_local is only reached with a model_path")
+            return Err(DistributedError::Config(
+                "local load requires a non-empty model_path".into(),
+            ));
         } else {
             self.config.model_path.clone()
         };
-        LoadLocalRequest {
+        Ok(LoadLocalRequest {
             model_path: shard_path,
             streaming: self.config.streaming,
             streaming_budget_bytes: self.config.streaming_budget_bytes,
@@ -348,7 +352,7 @@ impl Coordinator {
             // from a V4.1 plan (R1).
             expected_is_v41: plan.architecture == Architecture::DeepSeekV41,
             expected_vocab_size: plan.config.vocab_size as u32,
-        }
+        })
     }
 
     /// A second channel to `shard_spec` without the channel-wide request
@@ -980,16 +984,18 @@ mod sendable_tests {
                 model_path: "x.gguf".into(),
                 ..Default::default()
             });
-            coord.load_request(&ModelPlan {
-                architecture: arch,
-                config: ModelConfig {
-                    num_layers: 2,
-                    ..Default::default()
-                },
-                layers: Vec::new(),
-                shared_bytes: 0,
-                shared_tensors: 0,
-            })
+            coord
+                .load_request(&ModelPlan {
+                    architecture: arch,
+                    config: ModelConfig {
+                        num_layers: 2,
+                        ..Default::default()
+                    },
+                    layers: Vec::new(),
+                    shared_bytes: 0,
+                    shared_tensors: 0,
+                })
+                .expect("a model_path is set")
         };
 
         let v4 = request_for(Architecture::DeepSeekV4);

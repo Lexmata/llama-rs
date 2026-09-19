@@ -4036,6 +4036,49 @@ fn load_combined_qkv_attention(
     }
 }
 
+/// Validate the SSM geometry a DeltaNet layer divides by, returning
+/// `InvalidMetadata` instead of panicking on a malformed checkpoint (e.g. a
+/// `qwen4exp` GGUF with a recurrent layer but no `ssm.time_step_rank`, which
+/// `parse_qwen4exp_config` does not require). `deltanet_config_from_source`
+/// only clamps to 1, so this is the guard that keeps the division safe.
+fn validate_deltanet_geometry(
+    cfg: &ModelConfig,
+    arch: Architecture,
+    layer: usize,
+) -> ModelResult<()> {
+    let namespace = arch.as_str();
+    let missing = |suffix: &str| ModelError::InvalidMetadata {
+        key: format!("{namespace}.ssm.{suffix}"),
+        message: format!("DeltaNet layer {layer} needs a nonzero {namespace}.ssm.{suffix}"),
+    };
+    if cfg.ssm_d_inner == 0 {
+        return Err(missing("inner_size"));
+    }
+    if cfg.ssm_d_state == 0 {
+        return Err(missing("state_size"));
+    }
+    if cfg.ssm_dt_rank == 0 {
+        return Err(missing("time_step_rank"));
+    }
+    if cfg.ssm_n_group == 0 {
+        return Err(missing("group_count"));
+    }
+    if cfg.ssm_conv_kernel == 0 {
+        return Err(missing("conv_kernel"));
+    }
+    if !cfg.ssm_d_inner.is_multiple_of(cfg.ssm_dt_rank) {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{namespace}.ssm.inner_size"),
+            message: format!(
+                "DeltaNet layer {layer}: ssm.inner_size {} is not a multiple of \
+                 ssm.time_step_rank {}",
+                cfg.ssm_d_inner, cfg.ssm_dt_rank
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Load a DeltaNet (recurrent) layer from SSM tensors.
 pub(crate) fn load_deltanet_layer(
     source: &dyn ModelSource,
@@ -4044,6 +4087,7 @@ pub(crate) fn load_deltanet_layer(
     let prefix = format!("blk.{}", layer_idx);
     let cfg = source.config();
     let arch = source.architecture();
+    validate_deltanet_geometry(cfg, arch, layer_idx)?;
 
     let d_inner = cfg.ssm_d_inner;
     let d_state = cfg.ssm_d_state;
@@ -4833,6 +4877,33 @@ mod tests {
             dn_qwen4exp.norm_eps, model_eps,
             "Qwen4Exp must use the model's layer_norm_rms_epsilon"
         );
+    }
+
+    /// A malformed DeltaNet metadata set (zero `time_step_rank`) must be an
+    /// `InvalidMetadata` error, not a divide-by-zero panic. The loader's guard
+    /// is what covers a `qwen4exp` GGUF whose recurrent schedule is present but
+    /// whose `ssm.*` keys are absent, since `parse_qwen4exp_config` does not
+    /// require them.
+    #[test]
+    fn deltanet_zero_time_step_rank_is_an_error_not_a_panic() {
+        let mock = MockSource {
+            tensors: HashMap::new(),
+            config: ModelConfig {
+                ssm_d_inner: 4,
+                ssm_d_state: 2,
+                ssm_n_group: 1,
+                ssm_dt_rank: 0,
+                ssm_conv_kernel: 4,
+                ..Default::default()
+            },
+            arch: Architecture::Qwen4Exp,
+        };
+        match load_deltanet_layer(&mock, 0).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("time_step_rank"), "got key {key}");
+            }
+            other => panic!("expected InvalidMetadata, got {other:?}"),
+        }
     }
 
     /// `extract_expert_tensor` derives its own expert count from `shape[2]`

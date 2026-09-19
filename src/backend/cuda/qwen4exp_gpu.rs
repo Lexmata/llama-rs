@@ -1,23 +1,22 @@
-//! Fused Qwen3.8-Flash-Next (`qwen4exp`) GPU inference skeleton.
+//! Fused Qwen3.8-Flash-Next (`qwen4exp`) GPU inference engine.
 //!
 //! Mirrors [`super::v4_gpu`]'s true-fused shape (a persistent device scratch
 //! arena plus a per-op kernel chain) rather than [`super::v41_gpu`]'s hybrid
-//! shape. Stage 1 keeps the static weights device-resident and fuses the
-//! hyper-connection blocks through the Task-1 `hc_mix`/`hc_combine` kernels;
-//! the token mixer (GDN / dense attention), the MoE and PLE stay
-//! host-orchestrated through the per-op CUDA backend. Later Plan-5 tasks move
-//! those on-device.
+//! shape. Static weights stay device-resident, the hyper-connection blocks run
+//! through the `hc_mix`/`hc_combine` kernels, and the GDN recurrence, dense
+//! attention (device KV cache) and MoE expert dispatch each have their own
+//! device block. QSA/indexer layers and PLE stay host-orchestrated through the
+//! per-op CUDA backend, since the device blocks do not own their state.
 //!
 //! [`crate::model::qwen4exp::qwen4exp_forward_range`] stays the single
 //! orchestrator. The engine implements
-//! [`crate::model::qwen4exp::Qwen4ExpHcHook`], so only the four per-layer HC
-//! invocations leave the host; every other op runs through the same `Backend`
-//! trait the CPU path uses. A `None` hook is the host path, byte-identical to
-//! the forward before this module existed.
+//! [`crate::model::qwen4exp::Qwen4ExpHcHook`], so the per-layer HC, GDN,
+//! attention and MoE invocations are handed to the device blocks; a block that
+//! cannot handle a layer returns `None` and the same `Backend` trait the CPU
+//! path uses runs it. A `None` hook is the pure host path.
 //!
 //! Init never fails a load: [`Qwen4ExpGpuInference::from_model`] returns
-//! `Result`, and the dispatch (Task 3) falls back to the per-op path / CPU on
-//! any error.
+//! `Result`, and the dispatch falls back to the per-op path / CPU on any error.
 
 use std::sync::Arc;
 
@@ -158,7 +157,7 @@ fn hc_weight_tensor<'a>(
 
 /// Probe that every HC weight and gamma the fused hook looks up by name is
 /// device-resident. [`Qwen4ExpGpuInference::from_model`] runs this so a missing
-/// gamma or projection fails init — engaging Task 3's degrade — instead of
+/// gamma or projection fails init — engaging the dispatch's degrade — instead of
 /// building an engine that errors on every token. The head mixer is checked
 /// too: its projections are resolved through the same per-op backend, and a
 /// partially-resident fused engine is a load-time bug, not a forward-time
@@ -189,7 +188,7 @@ fn require_hc_residency(store: &GpuWeightStore, block: &HcBlock, what: &str) -> 
 /// Probe that every GDN weight the fused device block looks up by name is
 /// resident: the projections (any quant `hc_matmul` supports) and the F32
 /// convolution/decay/norm tensors the device conv and recurrence consume. A
-/// missing one fails init — engaging Task 3's degrade to the per-op path —
+/// missing one fails init — engaging the dispatch's degrade to the per-op path —
 /// instead of erroring on the 36 recurrent layers at forward time.
 fn require_dn_residency(
     store: &GpuWeightStore,
@@ -236,7 +235,7 @@ fn require_dn_residency(
 /// up by name: the four projections (any quant `hc_matmul` supports) and the
 /// F32 Q/K per-head norms. A QSA/indexer layer is handled entirely on the host
 /// (the device block declines it), so its indexer weights are not probed. A
-/// missing required weight fails init — engaging Task 3's degrade — instead of
+/// missing required weight fails init — engaging the dispatch's degrade — instead of
 /// erroring on the first attention layer at forward time.
 fn require_attn_residency(
     store: &GpuWeightStore,
@@ -277,7 +276,7 @@ fn require_attn_residency(
 /// Probe that a MoE layer's device block has the expert weights it looks up:
 /// every resident routed expert's three projections and every shared expert's,
 /// all required (the block runs the routed experts itself). A missing one fails
-/// init — engaging Task 3's degrade — instead of erroring mid-forward. A
+/// init — engaging the dispatch's degrade — instead of erroring mid-forward. A
 /// streamed bank has no resident experts, so the device block declines it and
 /// nothing is probed.
 fn require_moe_residency(store: &GpuWeightStore, ffn: &FfnLayer, what: &str) -> BackendResult<()> {
@@ -710,7 +709,11 @@ struct MoeDevice {
     expert_out: CudaSlice<f32>,
     /// `[n_embd]` weighted accumulation across routed + shared experts.
     acc: CudaSlice<f32>,
-    /// Set when the device block cannot be used; the hook then declines MoE.
+    /// Test-only: force the device MoE block to decline so the host
+    /// `moe_forward` fallback can be exercised against the CPU reference. No
+    /// production path sets it (unlike the GDN block, the MoE block holds no
+    /// state that a reset could fail to clear).
+    #[cfg(test)]
     disabled: bool,
     /// Device MoE blocks actually executed (test-only counter).
     #[cfg(test)]
@@ -742,6 +745,7 @@ impl MoeDevice {
             inter: alloc_f32(stream, max_ff, "qwen4exp moe inter")?,
             expert_out: alloc_f32(stream, n_embd, "qwen4exp moe expert_out")?,
             acc: alloc_f32(stream, n_embd, "qwen4exp moe acc")?,
+            #[cfg(test)]
             disabled: false,
             #[cfg(test)]
             calls: 0,
@@ -750,7 +754,7 @@ impl MoeDevice {
 }
 
 /// [`Qwen4ExpHcHook`] implementor backing the fused engine: copies the host
-/// residual through the persistent scratch and runs the Task-1 device kernels
+/// residual through the persistent scratch and runs the device HC kernels
 /// for the hyper-connection read/write. The rest of the layer's ops stay on
 /// the `Backend` the orchestrator was handed.
 struct HcDeviceHook<'a> {
@@ -948,7 +952,8 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
     ///
     /// `self.backend` — not the passed trampoline — owns the resident weights
     /// and kernels this block drives; the passed `backend` is the handler the
-    /// host-orchestrated ops use, which this method does not call.
+    /// host-orchestrated ops use, which this method does not call (the block
+    /// never declines a GDN layer once enabled, so it has no host fallback).
     fn gdn_forward(
         &mut self,
         layer_idx: usize,
@@ -985,7 +990,9 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
         })?;
         let stream = Arc::clone(&self.backend.stream);
         let cfg = delta.config.clone();
-        let kv_ratio = cfg.num_v_heads / cfg.num_k_heads.max(1);
+        // The geometry was validated nonzero in `DnDevice::new`, so the plain
+        // division is exact here; `max(1)` would silently mask a regression.
+        let kv_ratio = cfg.num_v_heads / cfg.num_k_heads;
         let ba_len = cfg.num_k_heads * 2 * kv_ratio;
         let conv_state_len = (cfg.conv_kernel - 1) * cfg.qkv_dim;
 
@@ -1301,10 +1308,10 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
             ModelError::ConfigError("qwen4exp fused attn: position overflow".into())
         })?;
         if end > state.max_seq {
-            return Err(ModelError::ConfigError(format!(
-                "qwen4exp fused attn: positions {}..{end} exceed the device KV capacity {}",
-                base_pos, state.max_seq
-            )));
+            return Err(ModelError::ContextLengthExceeded {
+                current: end,
+                max: state.max_seq,
+            });
         }
 
         let scale = 1.0f32 / (hd as f32).sqrt();
@@ -1579,7 +1586,8 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
     /// resident weights with device `hc_matmul` + `silu_f32` + `mul_f32`, and a
     /// device `scaled_add_f32` accumulation in selection order. Returns
     /// `Ok(None)` for a non-MoE or streamed bank, an unsupported activation, or
-    /// when disabled, so the caller falls back to the host [`moe_forward`].
+    /// when the test-only disable flag is set, so the caller falls back to the
+    /// host [`moe_forward`].
     fn moe_forward(
         &mut self,
         _layer_idx: usize,
@@ -1588,6 +1596,7 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
         n: usize,
         _backend: &dyn Backend,
     ) -> ModelResult<Option<Tensor>> {
+        #[cfg(test)]
         if self.moe.disabled {
             return Ok(None);
         }
@@ -1839,8 +1848,9 @@ fn run_expert_device(
 
 /// Fused Qwen3.8-Flash-Next inference engine (single sequence).
 pub(crate) struct Qwen4ExpGpuInference {
-    /// The per-op backend the host-orchestrated ops (mixer, MoE, PLE) dispatch
-    /// through, and the owner of the resident weight store the HC hook reads.
+    /// The per-op backend the host-orchestrated ops (QSA mixer, PLE, and any
+    /// layer a device block declines) dispatch through, and the owner of the
+    /// resident weight store the device blocks read.
     backend: Arc<CudaBackend>,
     model: Qwen4ExpModel,
     ctx: crate::model::InferenceContext,
@@ -1867,7 +1877,7 @@ impl Qwen4ExpGpuInference {
     ///
     /// Borrows `model` for weight upload and context creation only. Fallible
     /// by design: a CUDA init/OOM/upload failure or a missing required HC
-    /// weight must stay recoverable so the dispatch (Task 3) can degrade to
+    /// weight must stay recoverable so the dispatch can degrade to
     /// the per-op path or CPU rather than failing the load.
     pub(crate) fn from_model(model: Qwen4ExpModel, max_batch: usize) -> BackendResult<Self> {
         #[cfg(test)]
@@ -2076,25 +2086,12 @@ impl GpuInference for Qwen4ExpGpuInference {
 mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
+    use crate::backend::cuda::cuda_present_or_skip;
     use crate::model::ModelLoader;
     use crate::model::qwen4exp::{
         build_qwen4exp_model, tests::write_qwen4exp_model_gguf,
         tests::write_qwen4exp_model_gguf_rope_topk,
     };
-
-    /// Return whether a CUDA device is present; `LLAMA_RS_REQUIRE_CUDA=1`
-    /// turns the absent-device skip into a hard failure so a CUDA build on a
-    /// GPU host cannot go vacuously green.
-    fn cuda_present_or_skip(what: &str) -> bool {
-        if CudaBackend::new().is_ok() {
-            return true;
-        }
-        if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
-            panic!("LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device for {what}");
-        }
-        eprintln!("skipping {what} (no CUDA device)");
-        false
-    }
 
     /// Greedy parity, mirroring `v41_gpu.rs`'s
     /// `fused_engine_forward_matches_cpu_forward`: the same tiny qwen4exp
@@ -2171,6 +2168,48 @@ mod tests {
 
         engine.reset();
         assert_eq!(engine.position(), 0, "reset must rewind the cache");
+    }
+
+    /// `hidden_states` on the fused engine must match the CPU's
+    /// post-final-norm last-token vector. The fused `run_hidden` is otherwise
+    /// only reached through `forward`, which also applies the LM head, so a
+    /// broken hidden-only path could hide behind a correct logits argmax.
+    #[test]
+    fn fused_engine_hidden_states_match_cpu() {
+        if !cuda_present_or_skip("qwen4exp fused hidden states") {
+            return;
+        }
+        let tokens = [1u32, 2, 3, 0, 2];
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+
+        let cpu_loader = ModelLoader::load(&path).unwrap();
+        let cpu_model = build_qwen4exp_model(&cpu_loader).unwrap();
+        let mut cpu_ctx = cpu_model.create_context(Arc::new(CpuBackend::new()) as Arc<dyn Backend>);
+        let cpu_hidden = cpu_model.hidden_states(&tokens, &mut cpu_ctx).unwrap();
+        let cpu_hidden = cpu_hidden.as_f32().unwrap().to_vec();
+
+        let gpu_loader = ModelLoader::load(&path).unwrap();
+        let gpu_model = build_qwen4exp_model(&gpu_loader).unwrap();
+        let mut engine =
+            Qwen4ExpGpuInference::from_model(gpu_model, 1).expect("fused engine builds");
+        let last = tokens.len() - 1;
+        engine.prefill_tokens(&tokens[..last]).unwrap();
+        let fused = engine
+            .hidden_states(tokens[last])
+            .expect("fused engine advertises hidden-state support")
+            .expect("hidden state");
+        assert_eq!(fused.len(), cpu_hidden.len(), "hidden width parity");
+        let max_abs = fused
+            .iter()
+            .zip(cpu_hidden.iter())
+            .map(|(f, c)| (f - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-3,
+            "fused hidden states must match the CPU within 1e-3, max abs {max_abs}"
+        );
     }
 
     /// The parity test would also pass if `gdn_forward` silently declined and
@@ -2302,7 +2341,7 @@ mod tests {
     }
 
     /// Important 2: a required HC weight that is not device-resident must fail
-    /// init (engaging Task 3's degrade) rather than build an engine that errors
+    /// init (engaging the dispatch's degrade) rather than build an engine that errors
     /// on every token. Drop the head mixer's gamma from the store and drive the
     /// same construction path `from_model` uses.
     #[test]
@@ -2345,7 +2384,7 @@ mod tests {
     }
 
     /// `max_batch == 0` would size a zero-length arena and make every hook
-    /// chunk overflow; it must be rejected at init (so Task 3 can degrade)
+    /// chunk overflow; it must be rejected at init (so the dispatch can degrade)
     /// rather than build an engine that cannot run a single token.
     #[test]
     fn from_model_rejects_zero_max_batch() {

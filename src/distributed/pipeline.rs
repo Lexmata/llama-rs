@@ -48,6 +48,10 @@ pub struct PipelineExecutor {
     /// whose real cap is millions of rows, and lets an operator bound messages
     /// below the 256 MiB ceiling.
     max_rows_per_message_override: Option<usize>,
+    /// Wire bytes reserved per row for the MLA/DSA `row_selections` that ride
+    /// the same message. 0 for architectures (every non-MLA/DSA model,
+    /// including `qwen4exp`) that carry none.
+    selection_bytes_per_row: usize,
 }
 
 /// The client-side bound for a forward request of `rows` rows: `row_timeout`
@@ -65,18 +69,21 @@ pub fn forward_timeout(
 /// The largest number of rows one forward message may carry.
 ///
 /// The per-row cost is the widened element (its wire bytes) plus the token id
-/// that travels with it; the message must fit [`MAX_MESSAGE_BYTES`] in both
+/// that travels with it plus `selection_bytes_per_row` — the wire bytes of the
+/// per-row MLA/DSA selection that rides the same message, or 0 for a model
+/// that carries none. The message must fit [`MAX_MESSAGE_BYTES`] in both
 /// directions, and tonic applies the same cap each way. At least one row, so
 /// a pathological width still forwards (and is caught by the shard's own
 /// shape check) rather than looping forever.
-pub fn max_rows_per_message(width: usize, element_bytes: usize) -> usize {
+pub fn max_rows_per_message(
+    width: usize,
+    element_bytes: usize,
+    selection_bytes_per_row: usize,
+) -> usize {
     let per_row = width
         .saturating_mul(element_bytes.max(1))
-        .saturating_add(std::mem::size_of::<u32>());
-    // Limitation: `row_selections` (the per-row MLA/DSA indexer state that
-    // rides the same message) is not counted here, so a consumer relying on
-    // this cap for MLA should size it with headroom; the selection is a
-    // top-k list rather than one u32 per row.
+        .saturating_add(std::mem::size_of::<u32>())
+        .saturating_add(selection_bytes_per_row);
     (super::MAX_MESSAGE_BYTES / per_row.max(1)).max(1)
 }
 
@@ -101,7 +108,18 @@ impl PipelineExecutor {
             forward_ceiling,
             wire_dtype,
             max_rows_per_message_override: None,
+            selection_bytes_per_row: 0,
         })
+    }
+
+    /// Reserve `bytes` per row for the MLA/DSA `row_selections` that ride the
+    /// same forward message, so [`max_rows_per_message`] does not over-count
+    /// the rows a selection-carrying model can send. The coordinator sets this
+    /// from the model's indexer top-k; 0 (the default) is correct for every
+    /// architecture without selections.
+    pub fn with_selection_bytes_per_row(mut self, bytes: usize) -> Self {
+        self.selection_bytes_per_row = bytes;
+        self
     }
 
     /// Cap the rows in a single forward message, overriding the
@@ -186,7 +204,9 @@ impl PipelineExecutor {
         let element_bytes = self.wire_dtype.element_bytes().max(1);
         let max_rows = self
             .max_rows_per_message_override
-            .unwrap_or_else(|| max_rows_per_message(width, element_bytes))
+            .unwrap_or_else(|| {
+                max_rows_per_message(width, element_bytes, self.selection_bytes_per_row)
+            })
             .max(1);
         if rows <= max_rows {
             return self
@@ -399,7 +419,7 @@ mod message_size_tests {
     #[test]
     fn a_widened_prefill_chunks_under_the_message_cap() {
         let width = 10_240; // hc(10) * n_embd(1024) on the real checkpoint
-        let rows = max_rows_per_message(width, 4);
+        let rows = max_rows_per_message(width, 4, 0);
         // 256 MiB / (10240*4 + 4) == 6552.
         assert_eq!(rows, 6_552);
         assert!(
@@ -414,8 +434,8 @@ mod message_size_tests {
     fn bf16_carries_twice_the_rows_of_f32() {
         let width = 10_240;
         assert_eq!(
-            max_rows_per_message(width, 2),
-            2 * max_rows_per_message(width, 4)
+            max_rows_per_message(width, 2, 0),
+            2 * max_rows_per_message(width, 4, 0)
         );
     }
 
@@ -424,7 +444,7 @@ mod message_size_tests {
     /// context is still many chunks -- the cap is not vacuous.
     #[test]
     fn an_unwidened_model_chunks_too() {
-        let rows = max_rows_per_message(6_144, 4);
+        let rows = max_rows_per_message(6_144, 4, 0);
         assert_eq!(rows, 10_920);
         assert!(rows > 6_552, "a narrower row carries more of them");
     }
@@ -434,8 +454,22 @@ mod message_size_tests {
     /// then reports the real problem.
     #[test]
     fn an_over_wide_row_yields_one_row_not_a_zero_divisor() {
-        assert_eq!(max_rows_per_message(MAX_MESSAGE_BYTES, 8), 1);
-        assert_eq!(max_rows_per_message(usize::MAX, 4), 1);
+        assert_eq!(max_rows_per_message(MAX_MESSAGE_BYTES, 8, 0), 1);
+        assert_eq!(max_rows_per_message(usize::MAX, 4, 0), 1);
+    }
+
+    /// A per-row `row_selections` budget is counted, so an MLA/DSA model chunks
+    /// earlier than the hidden-state payload alone would require. Without this
+    /// the cap would let a selection-carrying message grow past the wire limit.
+    #[test]
+    fn row_selections_shrink_the_row_cap() {
+        let width = 10_240;
+        let without = max_rows_per_message(width, 4, 0);
+        let with = max_rows_per_message(width, 4, 512 * std::mem::size_of::<u32>());
+        assert!(
+            with < without,
+            "a 2 KiB/row selection budget must reduce the cap ({with} vs {without})"
+        );
     }
 }
 

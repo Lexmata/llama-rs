@@ -3166,7 +3166,7 @@ __global__ void mla_attn_sparse_rows(
 }
 
 // ============================================================================
-// Qwen3.8-Flash-Next hyper-connection blocks (plan5 Stage 1, Task 1).
+// Qwen3.8-Flash-Next hyper-connection blocks.
 //
 // `hc_mix` is the device twin of `HcBlock::mix_inner`: a grouped RMSNorm over
 // the `[n_embd, hc, T]` residual, the low-rank `down -> silu(lo/hc) -> up`
@@ -3399,7 +3399,7 @@ pub struct CudaKernels {
     pub vec_mat_q6k_rows: CudaFunction,
     pub vec_mat_q5k_rows: CudaFunction,
 
-    // Qwen3.8-Flash-Next hyper-connection blocks (plan5 Stage 1, Task 1).
+    // Qwen3.8-Flash-Next hyper-connection blocks.
     pub hc_mix_norm: CudaFunction,
     pub hc_mix_gate: CudaFunction,
     pub hc_mix_collapse: CudaFunction,
@@ -3599,15 +3599,16 @@ fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<Cu
 /// geometry that will be fed to it; a call whose buffers exceed the arena is
 /// rejected instead of being allowed to overrun.
 pub struct HcMixScratch {
-    /// `[n_embd, hc, max_t]` grouped-norm output, token-major `[t, n_embd*hc]`.
+    /// Token-major `[max_t, n_embd*hc]` grouped-norm output (the down
+    /// projection's input).
     xn: CudaSlice<f32>,
-    /// `[max_rank, max_t]` down projection.
+    /// Token-major `[max_t, max_rank]` down projection.
     lo: CudaSlice<f32>,
-    /// `[max_rank, max_t]` `silu(lo/hc)`.
+    /// Token-major `[max_t, max_rank]` `silu(lo/hc)`.
     act: CudaSlice<f32>,
-    /// `[n_embd, hc, max_t]` up projection.
+    /// Token-major `[max_t, n_embd*hc]` up projection.
     gate: CudaSlice<f32>,
-    /// `[hc, max_t]` inject projection (token-major). Distinct from the
+    /// Token-major `[max_t, hc]` inject projection. Distinct from the
     /// column-major `inject_out` the collapse kernel writes.
     inj: CudaSlice<f32>,
 }
@@ -4218,6 +4219,7 @@ impl CudaKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensor::Tensor;
 
     /// Open the default CUDA device, or skip (returning `None`) when none is
     /// present. `LLAMA_RS_REQUIRE_CUDA=1` turns the skip into a hard failure
@@ -4697,6 +4699,145 @@ mod tests {
         // Q8_0 uses 32-element blocks: k=64 is aligned for Q8_0, not for Q4K.
         assert!(validate_hc_quant_weight(DType::Q8_0, 64, 2, 136).is_ok());
         assert!(validate_hc_quant_weight(DType::Q8_0, 64, 2, 68).is_err());
+    }
+
+    /// Build a quantized GGUF-layout `[k, n]` weight and dequantize it back to
+    /// F32, returning `(quantized, f32 column-major [k, n])`. Blocks run along
+    /// `k` (ne0), so the raw layout is `[n, blocks_per_col, block_bytes]` —
+    /// exactly what `transpose_quantized_bytes` expects.
+    fn quantize_weight(dtype: DType, k: usize, n: usize, seed: usize) -> (Tensor, Tensor) {
+        use crate::tensor::quant::{
+            quantize_q4_0, quantize_q4_k, quantize_q5_k, quantize_q6_k, quantize_q8_0,
+        };
+        let bs = dtype.block_size();
+        let mut raw = Vec::with_capacity(n * (k / bs) * dtype.block_bytes());
+        for col in 0..n {
+            for b in 0..k / bs {
+                let vals: Vec<f32> = (0..bs)
+                    .map(|e| {
+                        let i = b * bs + e;
+                        ((((i * 7 + col * 13 + seed) % 199) as f32) / 100.0) - 1.0
+                    })
+                    .collect();
+                match dtype {
+                    DType::Q4K => {
+                        let a: &[f32; 256] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q4_k(a)));
+                    }
+                    DType::Q6K => {
+                        let a: &[f32; 256] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q6_k(a)));
+                    }
+                    DType::Q5K => {
+                        let a: &[f32; 256] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q5_k(a)));
+                    }
+                    DType::Q4_0 => {
+                        let a: &[f32; 32] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q4_0(a)));
+                    }
+                    DType::Q8_0 => {
+                        let a: &[f32; 32] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q8_0(a)));
+                    }
+                    other => panic!("no quantizer for {other:?}"),
+                }
+            }
+        }
+        let q = Tensor::new(raw, vec![k, n], dtype).unwrap();
+        let mut deq = Tensor::zeros(vec![k, n], DType::F32);
+        {
+            use crate::backend::Backend as _;
+            crate::backend::cpu::CpuBackend::new()
+                .dequantize(&q, &mut deq)
+                .unwrap();
+        }
+        (q, deq)
+    }
+
+    /// The production fused HC path for a quantized weight: `hc_matmul` with
+    /// `HcWeight::Quant` must dequantize the transposed bytes and match an F32
+    /// matmul against the same dequantized weight, for **every supported
+    /// dtype**. The default fused parity tests use an all-F32 fixture, so this
+    /// is the only coverage of the real Q4_K_M path. Also pins that an
+    /// unsupported dtype is refused rather than launched.
+    #[test]
+    fn device_hc_matmul_quantized_matches_dequantized_reference() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("hc_matmul quantized parity") else {
+            return;
+        };
+        let (k, n, rows) = (512usize, 4usize, 2usize);
+        // Every dtype `hc_matmul` dispatches.
+        for dtype in [DType::Q4K, DType::Q6K, DType::Q5K, DType::Q4_0, DType::Q8_0] {
+            let (q, deq) = quantize_weight(dtype, k, n, 1);
+            let (transposed, _, _, _) =
+                crate::backend::cuda::dequant_weights::transpose_quantized_bytes("hc_quant", &q)
+                    .expect("transpose");
+            let d_w = stream.clone_htod(&transposed).expect("quant weight htod");
+            let x = rnd(k * rows, 7);
+            let d_x = htod(&stream, &x);
+            let mut d_out = alloc(&stream, n * rows);
+            CudaKernels::hc_matmul(
+                &kernels,
+                &stream,
+                &HcWeight::Quant(d_w.slice(..), dtype),
+                &d_x.slice(..),
+                &mut d_out.slice_mut(..),
+                k,
+                n,
+                rows,
+            )
+            .unwrap_or_else(|e| panic!("hc_matmul {dtype:?}: {e}"));
+
+            let got = dtoh(&stream, &d_out.slice(..n * rows));
+            let wd = deq.as_f32().unwrap();
+            for r in 0..rows {
+                for col in 0..n {
+                    let mut want = 0.0f32;
+                    for i in 0..k {
+                        want += x[r * k + i] * wd[i + col * k];
+                    }
+                    let diff = (got[r * n + col] - want).abs();
+                    assert!(
+                        diff < 1e-3,
+                        "{dtype:?} row {r} col {col}: {diff} (got {}, want {want})",
+                        got[r * n + col]
+                    );
+                }
+            }
+        }
+
+        // An unsupported dtype passes the length guard but has no kernel.
+        let dummy = Tensor::new(
+            vec![0u8; (k / 256) * n * DType::Q2K.block_bytes()],
+            vec![k, n],
+            DType::Q2K,
+        )
+        .unwrap();
+        let (transposed, _, _, _) =
+            crate::backend::cuda::dequant_weights::transpose_quantized_bytes(
+                "hc_quant_bad",
+                &dummy,
+            )
+            .unwrap();
+        let d_w = stream.clone_htod(&transposed).unwrap();
+        let d_x = htod(&stream, &rnd(k, 1));
+        let mut d_out = alloc(&stream, n);
+        let err = CudaKernels::hc_matmul(
+            &kernels,
+            &stream,
+            &HcWeight::Quant(d_w.slice(..), DType::Q2K),
+            &d_x.slice(..),
+            &mut d_out.slice_mut(..),
+            k,
+            n,
+            1,
+        )
+        .expect_err("Q2K must have no HC kernel");
+        assert!(
+            err.to_string().contains("no GPU kernel"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

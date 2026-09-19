@@ -55,6 +55,42 @@ pub enum EngineError {
     Other(String),
 }
 
+/// Longest token span a single prefill forward processes. The fused CUDA
+/// engine sizes its persistent arena to this, and `forward_prefill` uses it to
+/// bound the activation memory a long qwen4exp prompt would otherwise allocate
+/// in one pass. A prompt no longer than this takes exactly one forward, so
+/// short prompts are unchanged.
+pub const PREFILL_CHUNK: usize = 512;
+
+/// Run a prefill through `model` in bounded chunks, returning the final
+/// chunk's logits (the last token's, as [`Model::forward`] defines them). The
+/// model is stateful, so each chunk advances the KV/recurrent state and the
+/// result equals a single uncapped pass; only the final chunk's logits are
+/// kept.
+///
+/// Chunking is applied to `qwen4exp` only. Its CPU forward widens the residual
+/// to `[n_embd, hc, T]` and runs the full MoE over every token, so an
+/// unbounded prompt can OOM where the fused GPU path already chunks; the other
+/// architectures have their own prefill batching (e.g. the streamed-MoE path)
+/// and are left on their existing single-pass behaviour.
+fn forward_prefill(
+    model: &dyn Model,
+    tokens: &[u32],
+    ctx: &mut InferenceContext,
+    chunk: usize,
+) -> Result<crate::tensor::Tensor, EngineError> {
+    let chunk = if model.architecture() == Architecture::Qwen4Exp {
+        chunk.max(1)
+    } else {
+        tokens.len().max(1)
+    };
+    let mut logits = None;
+    for part in tokens.chunks(chunk) {
+        logits = Some(model.forward(part, ctx)?);
+    }
+    logits.ok_or_else(|| EngineError::Other("prefill requires at least one token".into()))
+}
+
 // ============================================================================
 // Configuration
 // ============================================================================
@@ -1095,12 +1131,13 @@ impl Engine {
     /// Shared by every GGUF-backed constructor so they cannot drift.
     fn gguf_tail(gguf: &GgufFile, tokenizer: &Tokenizer, config: &EngineConfig) -> GgufTail {
         let chat_template = ChatTemplate::detect(gguf);
-        // If the GGUF explicitly says add_bos_token, use that. Otherwise only
-        // add BOS when the model actually defines a bos_token_id.
+        // If the GGUF explicitly says add_bos_token, use that. Otherwise fall
+        // back to the tokenizer-family default: non-byte-level models add BOS
+        // when they define one, byte-level BPE models (Qwen, GPT-2, ...) do not.
         let add_bos = gguf
             .data
             .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(tokenizer.has_explicit_bos);
+            .unwrap_or_else(|| tokenizer.default_add_bos());
         let sampler_config = SamplerConfig {
             temperature: config.temperature,
             top_k: config.top_k,
@@ -2892,7 +2929,8 @@ impl Engine {
                 &tokens[tokens.len() - 1..]
             };
 
-            let logits = self.model.forward(input_tokens, &mut ctx)?;
+            let logits =
+                forward_prefill(self.model.as_ref(), input_tokens, &mut ctx, PREFILL_CHUNK)?;
             let next_token = sampler.sample(&logits, &tokens);
 
             // Check for EOS
@@ -3037,11 +3075,16 @@ impl<'a> Iterator for GenerationStream<'a> {
             &self.tokens[self.tokens.len() - 1..]
         };
 
-        let logits = match self.engine.model.forward(input_tokens, &mut self.ctx) {
+        let logits = match forward_prefill(
+            self.engine.model.as_ref(),
+            input_tokens,
+            &mut self.ctx,
+            PREFILL_CHUNK,
+        ) {
             Ok(l) => l,
             Err(e) => {
                 self.done = true;
-                return Some(Err(EngineError::Model(e)));
+                return Some(Err(e));
             }
         };
 
@@ -3214,7 +3257,12 @@ impl ChatEngine {
             return Ok(response_text);
         }
 
-        let prefill_logits = self.engine.model.forward(&new_tokens, &mut self.ctx)?;
+        let prefill_logits = forward_prefill(
+            self.engine.model.as_ref(),
+            &new_tokens,
+            &mut self.ctx,
+            PREFILL_CHUNK,
+        )?;
         let first_token = self
             .sampler
             .sample(&prefill_logits, &self.conversation_tokens);
@@ -3308,7 +3356,12 @@ impl ChatEngine {
             return Ok(response_text);
         }
 
-        let prefill_logits = self.engine.model.forward(&new_tokens, &mut self.ctx)?;
+        let prefill_logits = forward_prefill(
+            self.engine.model.as_ref(),
+            &new_tokens,
+            &mut self.ctx,
+            PREFILL_CHUNK,
+        )?;
         let first_token = self
             .sampler
             .sample(&prefill_logits, &self.conversation_tokens);
@@ -3393,7 +3446,12 @@ impl ChatEngine {
 
         // Batch-prefill all prompt tokens in a single forward pass.
         let prefill_logits = if !new_tokens.is_empty() {
-            Some(self.engine.model.forward(&new_tokens, &mut self.ctx)?)
+            Some(forward_prefill(
+                self.engine.model.as_ref(),
+                &new_tokens,
+                &mut self.ctx,
+                PREFILL_CHUNK,
+            )?)
         } else {
             None
         };
@@ -4619,6 +4677,34 @@ mod tests {
         assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
     }
 
+    /// A chunked prefill must equal a single uncapped forward. The tiny
+    /// qwen4exp fixture is stateful (KV, GDN recurrence and PLE history all
+    /// carry across calls), so splitting the prompt at an arbitrary boundary
+    /// must not change the final logits.
+    #[test]
+    fn forward_prefill_chunking_matches_a_single_pass() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = crate::model::qwen4exp::build_qwen4exp_model(&loader).unwrap();
+
+        let tokens = [1u32, 2, 3, 4, 5];
+        let backend = || Arc::new(CpuBackend::new()) as Arc<dyn Backend>;
+        let single = model
+            .forward(&tokens, &mut model.create_context(backend()))
+            .unwrap();
+        let chunked = forward_prefill(&model, &tokens, &mut model.create_context(backend()), 2)
+            .expect("chunked prefill");
+        assert_eq!(
+            chunked.as_f32().unwrap(),
+            single.as_f32().unwrap(),
+            "a 2-token chunk size must reproduce the single-pass logits"
+        );
+    }
+
     /// The qwen4exp dispatch arm loads the tiny synthetic checkpoint through
     /// `Engine::load` and runs a real forward: `[1, 2, 3]` yields finite,
     /// non-zero vocab logits. `--gpu` is requested on purpose: where no CUDA
@@ -4640,7 +4726,8 @@ mod tests {
         })
         .expect("qwen4exp must load (CPU forward or per-op CUDA), even with --gpu");
         #[cfg(feature = "cuda")]
-        let cuda_device = crate::backend::cuda::CudaBackend::new().is_ok();
+        let cuda_device =
+            crate::backend::cuda::cuda_present_or_skip("qwen4exp dispatch CPU degrade");
         #[cfg(not(feature = "cuda"))]
         let cuda_device = false;
         if !cuda_device {
@@ -4681,7 +4768,7 @@ mod tests {
     fn qwen4exp_dispatch_selects_fused_engine_when_device_present() {
         use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
 
-        if crate::backend::cuda::CudaBackend::new().is_err() {
+        if !crate::backend::cuda::cuda_present_or_skip("qwen4exp fused dispatch") {
             return; // no CUDA device: skip cleanly
         }
 
@@ -4726,7 +4813,7 @@ mod tests {
     fn qwen4exp_dispatch_falls_back_to_per_op_when_fused_init_fails() {
         use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
 
-        if crate::backend::cuda::CudaBackend::new().is_err() {
+        if !crate::backend::cuda::cuda_present_or_skip("qwen4exp fused-init fallback") {
             return; // no CUDA device: the CPU fallback is covered elsewhere
         }
 

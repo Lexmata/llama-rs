@@ -472,16 +472,17 @@ fn build_kv_cache(config: &ModelConfig) -> KVCache {
     }
 }
 
-/// Build the generic KV cache with `num_kv_layers` physical layers.
+/// Build the generic KV cache, or an empty one when `allocate` is false.
 ///
-/// `num_kv_layers == 0` is the Qwen4Exp case: the model owns its attention
+/// `allocate == false` is the Qwen4Exp case: the model owns its attention
 /// state (`qwen4exp_state`) and never reads `ctx.kv_cache`, so nothing is
-/// allocated (the real geometry would otherwise reserve ~100 GB).
-fn build_kv_cache_with_layers(config: &ModelConfig, num_kv_layers: usize) -> KVCache {
-    if num_kv_layers == 0 {
-        KVCache::new(0, config.num_kv_heads, 0, config.key_length)
-    } else {
+/// allocated (the real geometry would otherwise reserve ~100 GB). When true,
+/// the cache is sized from `config` exactly as [`build_kv_cache`] does.
+fn build_kv_cache_with_layers(config: &ModelConfig, allocate: bool) -> KVCache {
+    if allocate {
         build_kv_cache(config)
+    } else {
+        KVCache::new(0, config.num_kv_heads, 0, config.key_length)
     }
 }
 
@@ -540,7 +541,7 @@ impl InferenceContext {
         is_recurrent: &[bool],
         rc: &RecurrentConfig,
     ) -> Self {
-        Self::new_with_recurrent_impl(config, backend, is_recurrent, rc, config.num_layers)
+        Self::new_with_recurrent_impl(config, backend, is_recurrent, rc, true)
     }
 
     /// Create an inference context for a model that owns its attention state
@@ -555,7 +556,7 @@ impl InferenceContext {
         is_recurrent: &[bool],
         rc: &RecurrentConfig,
     ) -> Self {
-        Self::new_with_recurrent_impl(config, backend, is_recurrent, rc, 0)
+        Self::new_with_recurrent_impl(config, backend, is_recurrent, rc, false)
     }
 
     fn new_with_recurrent_impl(
@@ -563,10 +564,10 @@ impl InferenceContext {
         backend: Arc<dyn Backend>,
         is_recurrent: &[bool],
         rc: &RecurrentConfig,
-        num_kv_layers: usize,
+        allocate_kv: bool,
     ) -> Self {
         Self {
-            kv_cache: build_kv_cache_with_layers(config, num_kv_layers),
+            kv_cache: build_kv_cache_with_layers(config, allocate_kv),
             backend,
             position: 0,
             recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),

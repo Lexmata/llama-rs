@@ -63,8 +63,8 @@ pub mod gpu_only;
 pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
-/// Fused Qwen3.8-Flash-Next engine (Plan 5). Not yet dispatched; Task 3 wires
-/// `Engine::select_qwen4exp_model` to try it before the per-op path.
+/// Fused Qwen3.8-Flash-Next engine. `Engine::select_qwen4exp_model` tries it
+/// first under `--gpu`, before the per-op CUDA path and CPU.
 #[cfg(feature = "cuda")]
 pub(crate) mod qwen4exp_gpu;
 /// Fused DeepSeek-V4.1-Flash engine. Separate from [`v4_gpu`] because the
@@ -1190,6 +1190,25 @@ impl Backend for CudaBackend {
         _scale: f32,
     ) -> BackendResult<()> {
         Err(BackendError::NotAvailable("CUDA".to_string()))
+    }
+}
+
+/// Shared test guard for every device test in the crate: returns whether a
+/// CUDA device is present. `LLAMA_RS_REQUIRE_CUDA=1` turns an absent device
+/// into a hard failure so a GPU host cannot go vacuously green, and the reason
+/// is logged on skip. Crate-wide so `engine.rs`/`model::qwen4exp` tests use the
+/// same policy as the `backend::cuda` ones.
+#[cfg(test)]
+pub(crate) fn cuda_present_or_skip(what: &str) -> bool {
+    match CudaBackend::new() {
+        Ok(_) => true,
+        Err(e) => {
+            if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+                panic!("LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device for {what}: {e}");
+            }
+            eprintln!("skipping {what} (no CUDA device): {e}");
+            false
+        }
     }
 }
 

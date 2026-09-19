@@ -28,8 +28,11 @@ use super::pipeline::PipelineExecutor;
 /// `Qwen4Exp` a boxed head), but this is built exactly once per model and
 /// lives inside `DistributedModel`, so the boxing clippy suggests would add
 /// indirection to a per-model struct for no benefit.
+///
+/// `pub(crate)`: only the coordinator constructs a head, so this is not part
+/// of the crate's public API.
 #[allow(clippy::large_enum_variant)]
-pub enum CoordinatorHead {
+pub(crate) enum CoordinatorHead {
     /// `output_norm` + output projection; the pre-`qwen4exp` path, unchanged.
     Normed {
         /// Final normalization (kept on coordinator)
@@ -87,7 +90,9 @@ impl DistributedModel {
 
     /// Create a new distributed model with a caller-built head, so a
     /// `qwen4exp` coordinator can keep its `HcBlock + Linear` head instead.
-    pub fn with_head(
+    /// `pub(crate)`: the head enum is crate-internal, so only the coordinator
+    /// calls this.
+    pub(crate) fn with_head(
         token_embedding: Tensor,
         head: CoordinatorHead,
         pipeline: PipelineExecutor,
@@ -447,7 +452,10 @@ impl DistributedModel {
         ctx.position = new_pos;
         ctx.kv_cache.seq_len = new_pos;
 
-        // Last row only.
+        // Last row only. Deliberately NOT `Qwen4ExpModel::last_column`: that
+        // helper indexes a column-major `[n_embd, T]` tensor and returns the
+        // last token's whole column, whereas the pipeline's output here is
+        // row-major `[T, width]`, so the last token is the last *row*.
         if output.ndim() == 2 {
             let all = output.as_f32()?;
             let last = &all[all.len() - width..];

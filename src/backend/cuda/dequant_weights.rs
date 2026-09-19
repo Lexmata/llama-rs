@@ -282,8 +282,8 @@ pub(crate) fn transpose_quantized_bytes(
 /// Ring-eligible: a 2D quantized tensor with a GPU matmul kernel (the common
 /// case for real GGUF MoE experts) whose transposed byte size fits in one
 /// ring slot. Everything else (f32 experts, unsupported quant types,
-/// oversized tensors) uploads synchronously via `store`'s own stream,
-/// exactly as in Task 5.
+/// oversized tensors) uploads synchronously via `store`'s own stream, the
+/// same path a non-ring upload takes.
 pub fn upload_expert_weight_via_ring(
     store: &mut GpuWeightStore,
     ring: &mut super::vram_uploader::StagingRing,
@@ -632,40 +632,47 @@ fn upload_required(store: &mut GpuWeightStore, t: &Tensor) -> BackendResult<()> 
 /// `upload_required` fails the upload rather than skipping it quietly; norms
 /// and other host-computed tensors are uploaded best-effort and never gate the
 /// load.
+/// Best-effort upload: an unnamed tensor (or a host-only one, e.g. an F32
+/// norm) simply stays CPU-side. Shared by the single-node and range uploads.
+fn qwen4exp_up_best_effort(store: &mut GpuWeightStore, t: &Tensor) -> BackendResult<()> {
+    match t.name() {
+        Some(name) => {
+            let name = name.to_string();
+            upload_weight(store, &name, t)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Upload a `Linear`'s weight. A weight `vec_mat`/`vec_mat_q` will dispatch by
+/// name, so it must be named and must land in the store under that name (see
+/// `upload_required`). Shared by the single-node and range uploads.
+fn qwen4exp_up_linear(
+    store: &mut GpuWeightStore,
+    l: &crate::model::layers::Linear,
+) -> BackendResult<()> {
+    upload_required(store, &l.weight)
+}
+
+/// Upload one hyper-connection block's projections (required) and norm
+/// (best-effort). Shared by the single-node and range uploads.
+fn qwen4exp_up_hc(
+    store: &mut GpuWeightStore,
+    hc: &crate::model::qwen4exp::HcBlock,
+) -> BackendResult<()> {
+    upload_required(store, &hc.down.weight)?;
+    upload_required(store, &hc.up.weight)?;
+    if let Some(ref inject) = hc.inject {
+        upload_required(store, &inject.weight)?;
+    }
+    qwen4exp_up_best_effort(store, &hc.norm.weight)
+}
+
 pub fn upload_qwen4exp_weights(
     stream: Arc<CudaStream>,
     model: &crate::model::qwen4exp::Qwen4ExpModel,
 ) -> BackendResult<GpuWeightStore> {
-    use crate::model::qwen4exp::HcBlock;
-
     let mut store = GpuWeightStore::new(stream);
-
-    // Best-effort: an unnamed tensor (or a host-only one, e.g. an F32 norm)
-    // simply stays CPU-side.
-    let up = |store: &mut GpuWeightStore, t: &Tensor| -> BackendResult<()> {
-        match t.name() {
-            Some(name) => {
-                let name = name.to_string();
-                upload_weight(store, &name, t)
-            }
-            None => Ok(()),
-        }
-    };
-    // A weight `vec_mat`/`vec_mat_q` will dispatch by name: it must be named,
-    // and it must land in the store under that name (see `upload_required`).
-    // Upload a `Linear`'s weight (the tensor the backend is handed).
-    let up_linear = |store: &mut GpuWeightStore,
-                     l: &crate::model::layers::Linear|
-     -> BackendResult<()> { upload_required(store, &l.weight) };
-    // Both HC projections and the head mixer's weights.
-    let up_hc = |store: &mut GpuWeightStore, hc: &HcBlock| -> BackendResult<()> {
-        upload_required(store, &hc.down.weight)?;
-        upload_required(store, &hc.up.weight)?;
-        if let Some(ref inject) = hc.inject {
-            upload_required(store, &inject.weight)?;
-        }
-        up(store, &hc.norm.weight)
-    };
 
     // The token embedding is deliberately NOT uploaded: the forward gathers it
     // host-side (`Qwen4ExpModel::embed_tokens`), so it never reaches a
@@ -675,8 +682,8 @@ pub fn upload_qwen4exp_weights(
     // `GpuWeightStore` replaces the entry but still adds its bytes again). The
     // head IS required: the final logits matmul resolves `output.weight` by
     // name, tied or not.
-    up_linear(&mut store, model.output())?;
-    up_hc(&mut store, model.hc_head())?;
+    qwen4exp_up_linear(&mut store, model.output())?;
+    qwen4exp_up_hc(&mut store, model.hc_head())?;
 
     upload_qwen4exp_layers_into(&mut store, model.layers())?;
 
@@ -695,34 +702,12 @@ fn upload_qwen4exp_layers_into(
     layers: &[crate::model::qwen4exp::Qwen4ExpLayer],
 ) -> BackendResult<()> {
     use crate::model::deltanet::BetaAlphaProjection;
-    use crate::model::layers::{FfnLayer, Linear};
-    use crate::model::qwen4exp::{HcBlock, Qwen4ExpMixer};
+    use crate::model::layers::FfnLayer;
+    use crate::model::qwen4exp::Qwen4ExpMixer;
 
-    // Best-effort: an unnamed tensor (or a host-only one, e.g. an F32 norm)
-    // simply stays CPU-side.
-    let up = |store: &mut GpuWeightStore, t: &Tensor| -> BackendResult<()> {
-        match t.name() {
-            Some(name) => {
-                let name = name.to_string();
-                upload_weight(store, &name, t)
-            }
-            None => Ok(()),
-        }
-    };
-    // A weight `vec_mat`/`vec_mat_q` will dispatch by name: it must be named,
-    // and it must land in the store under that name (see `upload_required`).
-    let up_linear = |store: &mut GpuWeightStore, l: &Linear| -> BackendResult<()> {
-        upload_required(store, &l.weight)
-    };
-    // Both HC projections of one hyper-connection block.
-    let up_hc = |store: &mut GpuWeightStore, hc: &HcBlock| -> BackendResult<()> {
-        upload_required(store, &hc.down.weight)?;
-        upload_required(store, &hc.up.weight)?;
-        if let Some(ref inject) = hc.inject {
-            upload_required(store, &inject.weight)?;
-        }
-        up(store, &hc.norm.weight)
-    };
+    let up = qwen4exp_up_best_effort;
+    let up_linear = qwen4exp_up_linear;
+    let up_hc = qwen4exp_up_hc;
 
     for layer in layers {
         up_hc(&mut *store, &layer.hc_attn)?;

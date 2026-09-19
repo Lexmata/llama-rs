@@ -524,6 +524,21 @@ impl Tokenizer {
         })
     }
 
+    /// Whether this tokenizer is a GPT-2 style byte-level BPE (the `gpt2`,
+    /// `qwen2`, `deepseek-llm`/`deepseek-coder` and StarCoder pre-tokenizer
+    /// families). These have no implicit BOS prefix.
+    pub fn is_byte_level_bpe(&self) -> bool {
+        self.gpt2_unicode_to_byte.is_some()
+    }
+
+    /// The BOS policy when the GGUF carries no explicit
+    /// `tokenizer.ggml.add_bos_token` key. A SentencePiece/WordPiece/tiktoken
+    /// model prepends BOS when it defines one; a byte-level BPE model does
+    /// not. The explicit key always wins over this fallback.
+    pub fn default_add_bos(&self) -> bool {
+        self.has_explicit_bos && !self.is_byte_level_bpe()
+    }
+
     /// Load tokens from GGUF
     fn load_tokens(gguf: &GgufFile) -> TokenizerResult<Vec<String>> {
         let tokens_value = gguf
@@ -2389,6 +2404,29 @@ mod tests {
         let special = SpecialTokens::default();
         assert_eq!(special.bos_token_id, 1);
         assert_eq!(special.eos_token_id, 2);
+    }
+
+    /// The BOS fallback used when the GGUF omits `add_bos_token`: a model
+    /// that defines a BOS adds it only when it is not byte-level BPE. The real
+    /// Qwen3.8-Flash-Next GGUF has a BOS id but no `add_bos_token` key and must
+    /// not get a synthetic BOS.
+    #[test]
+    fn default_add_bos_skips_byte_level_bpe() {
+        let mut tok = Tokenizer::empty_for_test();
+        assert!(
+            !tok.is_byte_level_bpe(),
+            "the empty fixture is not byte-level BPE"
+        );
+        // Non-byte-level with a BOS id: add it.
+        tok.has_explicit_bos = true;
+        assert!(tok.default_add_bos());
+        // Byte-level BPE with a BOS id: do not add it.
+        tok.gpt2_unicode_to_byte = Some(HashMap::new());
+        assert!(tok.is_byte_level_bpe());
+        assert!(!tok.default_add_bos());
+        // No BOS id: never add one.
+        tok.has_explicit_bos = false;
+        assert!(!tok.default_add_bos());
     }
 
     #[test]

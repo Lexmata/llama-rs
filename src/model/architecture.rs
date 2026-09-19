@@ -952,9 +952,9 @@ mod tests {
     }
 
     /// QSA is sparse full attention, not MLA: `uses_mla()` must stay false or
-    /// the loader routes qwen4exp into the MLA config builders
-    /// (`loader.rs:1928`). Hybrid-linear-attention is what keeps the load
-    /// refused until the forward path lands.
+    /// the loader routes qwen4exp into the MLA config builders. It is still a
+    /// hybrid-linear-attention model (GDN layers interleaved with QSA), which
+    /// is what gives it a DeltaNet recurrent state.
     #[test]
     fn qwen4exp_is_moe_hybrid_and_not_mla() {
         assert!(Architecture::Qwen4Exp.is_moe());

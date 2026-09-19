@@ -67,13 +67,14 @@ use crate::model::{
     Architecture, InferenceContext, Model, RecurrentConfig, RecurrentLayerState, RecurrentState,
 };
 use crate::tensor::{DType, Tensor};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Distributed-mode gate message for Qwen3.8-Flash-Next (`qwen4exp`): the
 /// engine and the pipeline shards import this so every "not supported in
 /// distributed mode" path reports the identical string.
 ///
-/// A `qwen4exp` pipeline shard exists (Phase 4) and is reached through
+/// A `qwen4exp` pipeline shard exists and is reached through
 /// `local_load = true`; this message now guards only the paths that cannot
 /// carry its layers — the coordinator's streamed `LoadLayers` path (no MoE,
 /// no QK-norm on that wire) and the generic dense builder a shard would
@@ -111,10 +112,8 @@ pub struct HcBlock {
 /// `hc_dim` slice already in ggml `[n_embd, hc]` column-major order, so
 /// concatenating them is the oracle's flattened `[hc_dim, n_tokens]` tensor.
 ///
-/// Only the oracle-trace entry point fills this; the production [`run`] never
-/// constructs one.
-///
-/// [`run`]: Qwen4ExpModel::run
+/// Only the oracle-trace path (`run_impl` with a `Some` trace) fills this; a
+/// production forward passes no trace and constructs none.
 #[derive(Debug, Default)]
 struct HcMixTrace {
     norm: Vec<f32>,
@@ -402,13 +401,13 @@ pub fn hc_combine(
     Ok(out)
 }
 
-/// Device seam for the hyper-connection read/write, mirroring
-/// `V41DenseAttnHook`: [`qwen4exp_forward_range`] stays the single
-/// orchestrator (CPU and GPU share one control flow), and a fused engine
-/// overrides only the four per-layer [`HcBlock`] invocations with the Task-1
-/// device kernels. The default methods are the host path, so a `None` hook
-/// (every production caller and the oracle-trace harness) is byte-identical
-/// to the pre-hook forward.
+/// Device seam for the per-layer compute, mirroring `V41DenseAttnHook`:
+/// [`qwen4exp_forward_range`] stays the single orchestrator (CPU and GPU share
+/// one control flow), and a fused engine overrides the hyper-connection
+/// read/write, the GDN recurrence, dense attention and the MoE with its device
+/// blocks. The default methods are the host path, so a `None` hook (every
+/// production caller and the oracle-trace harness) is byte-identical to the
+/// pre-hook forward.
 ///
 /// `hc_mix`/`hc_combine` take `&mut self` because a fused implementor owns a
 /// device scratch arena it copies the residual into and out of; a stateless
@@ -574,12 +573,17 @@ fn norm_weight_to_f32(t: &Tensor, name: &str) -> ModelResult<Tensor> {
             };
             Ok(Tensor::from_f32(&vals, t.shape().to_vec())?)
         }
-        other => Err(ModelError::TensorDTypeMismatch {
-            name: name.into(),
-            expected: DType::F32,
-            got: other,
-        }),
+        other => Err(unsupported_host_dtype(name, other)),
     }
+}
+
+/// The error for a tensor that must be F32/F16/BF16 to be decoded on the host.
+/// `TensorDTypeMismatch` carries a single `expected` dtype, so it cannot name
+/// the three accepted ones; this reports them explicitly.
+fn unsupported_host_dtype(name: &str, got: DType) -> ModelError {
+    ModelError::ConfigError(format!(
+        "{name} must be F32, F16 or BF16 to decode on the host, got {got:?}"
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -607,7 +611,9 @@ pub struct PleTable {
 
 #[derive(Debug)]
 enum PleStorage {
-    /// Owned bytes: tests, and sources without a retained mapping.
+    /// Owned bytes: only [`PleTable::from_bytes`] (a test constructor) builds
+    /// this; production tables always borrow the GGUF mapping.
+    #[cfg(test)]
     Owned(Vec<u8>),
     /// A byte range of a retained GGUF mapping; `file` keeps the map alive.
     Mapped {
@@ -621,6 +627,7 @@ enum PleStorage {
 impl PleStorage {
     fn bytes(&self) -> Option<&[u8]> {
         match self {
+            #[cfg(test)]
             Self::Owned(v) => Some(v),
             Self::Mapped {
                 file,
@@ -635,6 +642,9 @@ impl PleStorage {
 impl PleTable {
     /// Wrap owned row bytes. `row_width` is the per-row element count; the
     /// byte length must hold a whole number of rows. F32/F16/BF16 only.
+    /// `#[cfg(test)]` on purpose: production tables come from the GGUF mapping
+    /// via [`from_gguf`](Self::from_gguf), so there is no non-test caller.
+    #[cfg(test)]
     pub fn from_bytes(bytes: Vec<u8>, row_width: usize, dtype: DType) -> ModelResult<Self> {
         if row_width == 0 {
             return Err(ModelError::ConfigError(
@@ -642,11 +652,7 @@ impl PleTable {
             ));
         }
         if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-            return Err(ModelError::TensorDTypeMismatch {
-                name: "per_layer_token_embd".into(),
-                expected: DType::F32,
-                got: dtype,
-            });
+            return Err(unsupported_host_dtype("per_layer_token_embd", dtype));
         }
         let row_bytes = dtype.size_for_elements(row_width);
         if row_bytes == 0 || !bytes.len().is_multiple_of(row_bytes) {
@@ -689,11 +695,7 @@ impl PleTable {
             )));
         }
         if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-            return Err(ModelError::TensorDTypeMismatch {
-                name: resolved,
-                expected: DType::F32,
-                got: dtype,
-            });
+            return Err(unsupported_host_dtype(&resolved, dtype));
         }
         Ok(Self {
             rows,
@@ -776,13 +778,7 @@ fn decode_ple_row(src: &[u8], dtype: DType, dst: &mut [f32]) -> ModelResult<()> 
                 *d = half::bf16::from_le_bytes(*c).to_f32();
             }
         }
-        other => {
-            return Err(ModelError::TensorDTypeMismatch {
-                name: "per_layer_token_embd".into(),
-                expected: DType::F32,
-                got: other,
-            });
-        }
+        other => return Err(unsupported_host_dtype("per_layer_token_embd", other)),
     }
     Ok(())
 }
@@ -831,8 +827,9 @@ impl PleHashGeometry {
     /// Row index per head for one position.
     ///
     /// `window[0]` is the token itself and `window[s]` is `s` positions back;
-    /// a short window is EOS-padded, and the first EOS truncates every later
-    /// slot to EOS (`qwen4exp.cpp:1101-1127`). Then
+    /// a short window is EOS-padded, and the first EOS among the predecessors
+    /// (slots `>= 1`) truncates every older slot to EOS. Slot 0 is the current
+    /// token and is kept even when it is EOS (`qwen4exp.cpp:1101-1127`). Then
     /// `mixed_n = t0*m0 ^ ... ^ t_{n-1}*m_{n-1}` (recomputed per `n`, so the
     /// bigram is the trigram's first two terms) and
     /// `row_h = mixed % vocab[h] + offset[h]`.
@@ -865,7 +862,12 @@ impl PleHashGeometry {
 
         let eos = self.eos_token_id;
         let mut ctx = vec![0u32; n];
+        // Slot 0 is the current token and is always kept as-is, even when it is
+        // EOS: the oracle's cut walks the predecessors only (the committed
+        // `[1, 2]` probe, whose second token is EOS, pins this).
         ctx[0] = window.first().copied().unwrap_or(eos);
+        // Scanning predecessor slots oldest-last, the first EOS truncates every
+        // older slot to EOS; a missing predecessor (short window) reads as EOS.
         let mut cut = false;
         for (s, slot) in ctx.iter_mut().enumerate().take(n).skip(1) {
             let t = window.get(s).copied().unwrap_or(eos);
@@ -1238,8 +1240,8 @@ impl PleLayer {
 /// `(n_embd, hc)` split is taken from the model config (`hidden_size`,
 /// `qwen4exp.hyper_connection.count`) and validated: a flattened length that
 /// is not exactly `n_embd * hc`, or a 2D gamma whose dims differ from the
-/// config, is refused rather than silently reinterpreted. Allocation-free
-/// for F32 inputs (the loader's own dtype), decoding F16/BF16 once.
+/// config, is refused rather than silently reinterpreted. F32 inputs are only
+/// reshaped (an Arc refcount bump, no data copy); F16/BF16 are decoded once.
 fn grouped_gamma(
     t: &Tensor,
     name: &str,
@@ -1361,6 +1363,22 @@ impl Qwen4ExpCache {
                 "qwen4exp cache needs a nonzero max_seq_len".into(),
             ));
         }
+        // The cache element counts are products of GGUF metadata, so check
+        // them for overflow before `Tensor::zeros` (which panics on a shape
+        // whose element count overflows).
+        let cells = num_kv_heads.checked_mul(max_seq_len).ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp cache: kv_heads * max_seq_len overflows usize".into())
+        })?;
+        for (name, width) in [("key", key_length), ("value", value_length)] {
+            cells.checked_mul(width).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "qwen4exp cache: {name} element count overflows usize"
+                ))
+            })?;
+        }
+        max_seq_len.checked_mul(index_head_dim).ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp indexer cache size overflows usize".into())
+        })?;
         Ok(Self {
             k: Tensor::zeros(vec![num_kv_heads, max_seq_len, key_length], DType::F32),
             v: Tensor::zeros(vec![num_kv_heads, max_seq_len, value_length], DType::F32),
@@ -1393,11 +1411,11 @@ impl Qwen4ExpCache {
 /// boundary. The selection width is `min(n_kv, index_top_k + compress_ratio -
 /// 1)` — whole blocks plus the incomplete tail.
 ///
-/// This type implements the indexer and the selection only. The sparse mask
-/// that consumes the selection, and the dense attention fallback that proves
-/// it is a no-op below the budget, are a later task: below the budget
-/// `n_kv <= index_top_k + compress_ratio - 1`, this returns every cell, which
-/// is why attending densely is bit-identical to sparse attention there.
+/// This type implements the indexer and the selection only; [`attend`]
+/// consumes the selection and re-applies the causal mask. Below the budget
+/// `n_kv <= index_top_k + compress_ratio - 1`, [`select`](Self::select)
+/// returns every cell, so attending densely is bit-identical to sparse
+/// attention there.
 #[derive(Debug)]
 pub struct Qwen4ExpAttn {
     /// `[n_embd, index_n_heads * index_head_dim]`.
@@ -1544,8 +1562,9 @@ impl Qwen4ExpAttn {
     /// pooling precedes norm and rotation, so neither applies to the cache
     /// (`qwen4exp.cpp:598`).
     ///
-    /// Advances `cache.n_kv` to `cell + 1`, so callers that write the same
-    /// cell to the attention cache keep the two in lockstep.
+    /// Advances `cache.n_kv` to at least `cell + 1` (`max` with its current
+    /// value), so callers that write the same cell to the attention cache keep
+    /// the two in lockstep.
     pub fn write_indexer_key(
         &self,
         hidden: &Tensor,
@@ -1833,8 +1852,8 @@ impl Qwen4ExpAttn {
 /// The arithmetic mirrors `Attention`'s manual attention loop (max-subtracted
 /// softmax, GQA head grouping, weighted-value accumulation). Below the budget
 /// QSA is dense by construction, so every cell is selected and this is
-/// bit-identical to dense attention over the same K/V. Sparse masking above the
-/// budget is a later task.
+/// bit-identical to dense attention over the same K/V; above it, only the
+/// selected cells contribute, with the causal mask still applied here.
 pub fn attend(
     q: &Tensor,
     cells: &[u32],
@@ -2003,10 +2022,14 @@ fn qsa_select_topk(expanded: &[f32], width: usize) -> Vec<u32> {
     }
     let mut order: Vec<u32> = (0..n as u32).collect();
     order.sort_unstable_by(|&a, &b| {
-        let (sa, sb) = (expanded[a as usize], expanded[b as usize]);
-        // NaN sorts last; otherwise higher score first, then earlier position.
+        // Normalize NaN to -inf before comparing so the comparator is a total
+        // order (`partial_cmp` alone is transitive-inconsistent when a NaN is
+        // involved, which is undefined behaviour for `sort_unstable_by`).
+        let key = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
+        let (sa, sb) = (key(expanded[a as usize]), key(expanded[b as usize]));
+        // Higher score first, NaN (now -inf) last, then earlier position.
         sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Greater)
+            .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.cmp(&b))
     });
     order.truncate(width);
@@ -2307,6 +2330,19 @@ impl Qwen4ExpAttention {
                 "qwen4exp has {num_heads} query heads over {num_kv_heads} KV heads"
             )));
         }
+        // head counts and head_dim come from GGUF u32 metadata, so their
+        // products can overflow usize; compute each geometry width with
+        // checked arithmetic and refuse a config the projections cannot match.
+        let q_width = num_heads
+            .checked_mul(head_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| {
+                ModelError::ConfigError("qwen4exp attention q width overflows usize".into())
+            })?;
+        let kv_width = num_kv_heads.checked_mul(head_dim).ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp attention kv width overflows usize".into())
+        })?;
+        let q_out = q_width / 2;
         let check = |lin: &Linear, name: &str, in_f: usize, out_f: usize| -> ModelResult<()> {
             if lin.in_features != in_f || lin.out_features != out_f {
                 return Err(ModelError::TensorShapeMismatch {
@@ -2317,10 +2353,10 @@ impl Qwen4ExpAttention {
             }
             Ok(())
         };
-        check(&wq, "attn_q.weight", n_embd, 2 * num_heads * head_dim)?;
-        check(&wk, "attn_k.weight", n_embd, num_kv_heads * head_dim)?;
-        check(&wv, "attn_v.weight", n_embd, num_kv_heads * head_dim)?;
-        check(&wo, "attn_output.weight", num_heads * head_dim, n_embd)?;
+        check(&wq, "attn_q.weight", n_embd, q_width)?;
+        check(&wk, "attn_k.weight", n_embd, kv_width)?;
+        check(&wv, "attn_v.weight", n_embd, kv_width)?;
+        check(&wo, "attn_output.weight", q_out, n_embd)?;
         if q_norm.hidden_size != head_dim {
             return Err(ModelError::TensorShapeMismatch {
                 name: "attn_q_norm.weight".into(),
@@ -2374,45 +2410,49 @@ impl Qwen4ExpAttention {
         let nh = self.num_heads;
         let nkv = self.num_kv_heads;
 
+        // `q`/`gate` are the two halves of the interleaved `wq` output; keep
+        // them as tensors so the norms and RoPE run in place and `attend`
+        // borrows `q` directly (no per-token Vec round trip).
         let mut q_full = Tensor::zeros(vec![2 * nh * hd], DType::F32);
         self.wq.forward_no_bias(hidden, &mut q_full, backend)?;
-        let qf = q_full.as_f32()?;
-        let mut q = vec![0.0f32; nh * hd];
+        let mut q = Tensor::zeros(vec![nh * hd], DType::F32);
         let mut gate = vec![0.0f32; nh * hd];
-        for h in 0..nh {
-            let src = h * 2 * hd;
-            q[h * hd..(h + 1) * hd].copy_from_slice(&qf[src..src + hd]);
-            gate[h * hd..(h + 1) * hd].copy_from_slice(&qf[src + hd..src + 2 * hd]);
+        {
+            let qf = q_full.as_f32()?;
+            let qd = q.as_f32_mut()?;
+            for h in 0..nh {
+                let src = h * 2 * hd;
+                qd[h * hd..(h + 1) * hd].copy_from_slice(&qf[src..src + hd]);
+                gate[h * hd..(h + 1) * hd].copy_from_slice(&qf[src + hd..src + 2 * hd]);
+            }
         }
         let q_w = self.q_norm.weight.as_f32()?;
-        rms_norm_rows(&mut q, nh, hd, q_w, self.q_norm.eps)?;
-        rope_leading_neox(&mut q, nh, hd, self.rope_dims, position, inv_freq)?;
+        rms_norm_rows(q.as_f32_mut()?, nh, hd, q_w, self.q_norm.eps)?;
+        rope_leading_neox(q.as_f32_mut()?, nh, hd, self.rope_dims, position, inv_freq)?;
         #[cfg(test)]
         {
-            qsa_attn_capture(position, "Qcur", q.clone());
+            qsa_attn_capture(position, "Qcur", q.as_f32()?.to_vec());
             qsa_attn_capture(position, "gate", gate.clone());
         }
 
         let mut k = Tensor::zeros(vec![nkv * hd], DType::F32);
         self.wk.forward_no_bias(hidden, &mut k, backend)?;
-        let mut kd = k.as_f32()?.to_vec();
         #[cfg(test)]
-        qsa_attn_capture(position, "Kcur_raw", kd.clone());
+        qsa_attn_capture(position, "Kcur_raw", k.as_f32()?.to_vec());
         let k_w = self.k_norm.weight.as_f32()?;
-        rms_norm_rows(&mut kd, nkv, hd, k_w, self.k_norm.eps)?;
-        rope_leading_neox(&mut kd, nkv, hd, self.rope_dims, position, inv_freq)?;
+        rms_norm_rows(k.as_f32_mut()?, nkv, hd, k_w, self.k_norm.eps)?;
+        rope_leading_neox(k.as_f32_mut()?, nkv, hd, self.rope_dims, position, inv_freq)?;
         #[cfg(test)]
-        qsa_attn_capture(position, "Kcur", kd.clone());
+        qsa_attn_capture(position, "Kcur", k.as_f32()?.to_vec());
 
         let mut v = Tensor::zeros(vec![nkv * hd], DType::F32);
         self.wv.forward_no_bias(hidden, &mut v, backend)?;
-        let vd = v.as_f32()?.to_vec();
         #[cfg(test)]
         {
-            qsa_attn_capture(position, "Vcur_raw", vd.clone());
-            qsa_attn_capture(position, "Vcur", vd.clone());
+            qsa_attn_capture(position, "Vcur_raw", v.as_f32()?.to_vec());
+            qsa_attn_capture(position, "Vcur", v.as_f32()?.to_vec());
         }
-        write_cache_kv(cache, position, &kd, &vd, nkv, hd, hd)?;
+        write_cache_kv(cache, position, k.as_f32()?, v.as_f32()?, nkv, hd, hd)?;
 
         let cells = match &self.indexer {
             Some(indexer) => {
@@ -2426,7 +2466,7 @@ impl Qwen4ExpAttention {
         };
 
         let scale = 1.0 / (hd as f32).sqrt();
-        let q_t = Tensor::from_f32(&q, vec![nh, hd])?;
+        let q_t = q.reshape(vec![nh, hd])?;
         let attended = attend(&q_t, &cells, position, cache, scale)?;
         let mut out = attended.as_f32()?.to_vec();
         #[cfg(test)]
@@ -2476,8 +2516,9 @@ pub struct Qwen4ExpLayer {
 
 /// Rolling history for the PLE dilated conv: the last `hist` tokens'
 /// normalized signals, laid out `[channels, hist]` channel-major, oldest
-/// first. The first `valid` columns are live; the rest are the zeros a fresh
-/// conv state carries.
+/// first, **right-aligned**. The `valid` most recent tokens occupy the last
+/// `valid` columns; the leading `hist - valid` columns are the zeros a fresh
+/// conv state carries, so the conv's oldest taps read pre-sequence padding.
 #[derive(Debug)]
 pub struct PleHistory {
     buf: Vec<f32>,
@@ -2502,33 +2543,46 @@ impl PleHistory {
     }
 
     /// Append a chunk's normalized signal (`[n_tokens, channels]`,
-    /// token-major) and keep only the last `hist` tokens.
-    pub fn push(&mut self, norm: &[f32], n_tokens: usize) {
-        if self.hist == 0 {
+    /// token-major) and keep only the last `hist` tokens, right-aligned so
+    /// the newest token lands in the last column. A short `norm` is truncated
+    /// rather than panicking (`push` is `pub(crate)` and its only caller sizes
+    /// the slice exactly, but a panic in library code is still wrong).
+    pub(crate) fn push(&mut self, norm: &[f32], n_tokens: usize) {
+        if self.hist == 0 || self.channels == 0 {
             return;
         }
-        let mut combined = Vec::with_capacity((self.valid + n_tokens) * self.channels);
+        let have = n_tokens.min(norm.len() / self.channels);
+        // Existing live tokens occupy the last `valid` columns, oldest first.
+        let live_start = self.hist - self.valid;
+        let mut combined = Vec::with_capacity((self.valid + have) * self.channels);
         for p in 0..self.valid {
             for ch in 0..self.channels {
-                combined.push(self.buf[ch * self.hist + p]);
+                combined.push(self.buf[ch * self.hist + live_start + p]);
             }
         }
-        combined.extend_from_slice(&norm[..n_tokens * self.channels]);
-        let total = self.valid + n_tokens;
+        combined.extend_from_slice(&norm[..have * self.channels]);
+        let total = self.valid + have;
         let keep = total.min(self.hist);
         let start = total - keep;
+        // Right-align: the newest kept token lands at column `hist - 1`, so
+        // `dst_start..hist` holds the kept tokens and the front stays zero.
+        let dst_start = self.hist - keep;
         for p in 0..keep {
             for ch in 0..self.channels {
-                self.buf[ch * self.hist + p] = combined[(start + p) * self.channels + ch];
+                self.buf[ch * self.hist + dst_start + p] =
+                    combined[(start + p) * self.channels + ch];
+            }
+        }
+        for p in 0..dst_start {
+            for ch in 0..self.channels {
+                self.buf[ch * self.hist + p] = 0.0;
             }
         }
         self.valid = keep;
     }
 
     /// Forget the sequence: zero every column and mark none live, so the
-    /// history is indistinguishable from a freshly built one (`push` never
-    /// writes past `valid`, so stale columns beyond it would otherwise leak
-    /// into the next sequence's conv).
+    /// history is indistinguishable from a freshly built one.
     pub fn reset(&mut self) {
         self.buf.fill(0.0);
         self.valid = 0;
@@ -2756,6 +2810,10 @@ pub struct Qwen4ExpModel {
     ple_conv_kernel: usize,
     recurrent_mask: Vec<bool>,
     recurrent_config: Option<RecurrentConfig>,
+    /// The 1-D RoPE inverse-frequency table every attention layer uses,
+    /// computed once at build so each forward borrows it instead of rebuilding
+    /// it (see [`qwen4exp_attention_inv_freq`]).
+    attention_inv_freq: Vec<f32>,
     /// Per-layer `true` where a fused device block owns the dense-attention
     /// K/V, so `init_state` skips the host cache for that layer. Empty (the
     /// default and every non-fused path) means every attention layer keeps its
@@ -2928,8 +2986,12 @@ pub fn qwen4exp_attention_inv_freq(config: &ModelConfig) -> Vec<f32> {
 
 /// Gather `token_embd.weight` rows for `tokens` into a token-major
 /// `[tokens.len(), n_embd]` buffer, so row `t` is the embedding of `tokens[t]`
-/// (the oracle gathers by token id via `build_inp_embd`). Non-F32 weights are
-/// dequantized once per call; only the rows actually needed are read.
+/// (the oracle gathers by token id via `build_inp_embd`).
+///
+/// The table is `[vocab, n_embd]` with `n_embd` contiguous (the GGUF `ne0`
+/// dimension), so each token's row is a self-contained byte span. A quantized
+/// table is dequantized **one row at a time** — the real Q4_K table is ~2.5 GB,
+/// so dequantizing it whole would be a transient that size on every forward.
 ///
 /// Shared by [`Qwen4ExpModel::embed_tokens`] and [`Qwen4ExpHead::embed`] so a
 /// coordinator reproduces the single-node gather exactly.
@@ -2948,30 +3010,53 @@ pub fn gather_token_embeddings(
             });
         }
     }
-    let dequant;
-    let values: &[f32] = if table.dtype() == DType::F32 {
-        table.as_f32()?
-    } else {
-        let mut buf = Tensor::zeros(vec![table.numel()], DType::F32);
-        backend.dequantize(table, &mut buf)?;
-        dequant = buf;
-        dequant.as_f32()?
-    };
+    let dtype = table.dtype();
+    let block = dtype.block_size();
+    if n_embd == 0 || !n_embd.is_multiple_of(block) {
+        return Err(ModelError::InvalidMetadata {
+            key: "embedding".into(),
+            message: format!(
+                "embedding width {n_embd} is not a nonzero multiple of the {dtype:?} \
+                 block size {block}"
+            ),
+        });
+    }
+    let row_bytes = n_embd / block * dtype.block_bytes();
+    let data = table.data();
     let mut gathered = Vec::with_capacity(tokens.len() * n_embd);
+    // Reused across rows: one staging tensor for the quantized row and one F32
+    // output, so the gather allocates nothing per token.
+    let mut row = (dtype != DType::F32).then(|| Tensor::zeros(vec![1, n_embd], dtype));
+    let mut dequant = (dtype != DType::F32).then(|| Tensor::zeros(vec![1, n_embd], DType::F32));
     for &t in tokens {
-        let start = t as usize * n_embd;
-        let end = start + n_embd;
-        if end > values.len() {
+        let token = t as usize;
+        let start = token * row_bytes;
+        let end = start + row_bytes;
+        if end > data.len() {
             return Err(ModelError::InvalidMetadata {
                 key: "embedding".into(),
                 message: format!(
                     "Embedding index out of bounds: token_idx={t}, end={end}, \
                      embedding_len={}",
-                    values.len()
+                    data.len()
                 ),
             });
         }
-        gathered.extend_from_slice(&values[start..end]);
+        let span = &data[start..end];
+        if dtype == DType::F32 {
+            for c in span.as_chunks::<4>().0 {
+                gathered.push(f32::from_le_bytes(*c));
+            }
+        } else {
+            let row_t = row.as_mut().expect("staged for non-F32");
+            row_t
+                .data_mut()
+                .expect("staging tensor is owned")
+                .copy_from_slice(span);
+            let out = dequant.as_mut().expect("staged for non-F32");
+            backend.dequantize(row_t, out)?;
+            gathered.extend_from_slice(out.as_f32()?);
+        }
     }
     Ok(gathered)
 }
@@ -3018,8 +3103,11 @@ pub struct Qwen4ExpHead {
 
 impl Qwen4ExpHead {
     /// Gather the token embedding rows for `tokens`, identical to the
-    /// single-node [`Qwen4ExpModel::embed_tokens`]. A coordinator uses this to
-    /// build shard 0's widened residual.
+    /// single-node [`Qwen4ExpModel::embed_tokens`]. The distributed coordinator
+    /// builds shard 0's widened residual from its own `token_embedding` via
+    /// `DistributedModel::embedding_row`, so this is only the head-side
+    /// counterpart the parity test uses to prove the two entry points agree.
+    #[cfg(test)]
     pub fn embed(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Vec<f32>> {
         gather_token_embeddings(
             &self.token_embedding,
@@ -3189,8 +3277,10 @@ pub struct Qwen4ExpForwardEnv<'a> {
     /// PLE table, `Some` iff the model has a PLE layer.
     pub ple_table: Option<&'a PleTable>,
     /// The 1-D RoPE inverse-frequency table every attention layer uses (see
-    /// [`qwen4exp_attention_inv_freq`]).
-    pub inv_freq: Vec<f32>,
+    /// [`qwen4exp_attention_inv_freq`]). Borrowed from the model/parts when one
+    /// already owns it, owned when built from a bare config, so `env()` never
+    /// clones it.
+    pub inv_freq: Cow<'a, [f32]>,
 }
 
 impl<'a> Qwen4ExpForwardEnv<'a> {
@@ -3206,7 +3296,7 @@ impl<'a> Qwen4ExpForwardEnv<'a> {
             hc_count,
             ple_geometry,
             ple_table,
-            inv_freq: qwen4exp_attention_inv_freq(config),
+            inv_freq: Cow::Owned(qwen4exp_attention_inv_freq(config)),
         }
     }
 
@@ -3216,7 +3306,7 @@ impl<'a> Qwen4ExpForwardEnv<'a> {
             hc_count: model.hc_count,
             ple_geometry: &model.ple_geometry,
             ple_table: model.ple_table.as_ref(),
-            inv_freq: model.attention_inv_freq(),
+            inv_freq: Cow::Borrowed(model.attention_inv_freq()),
         }
     }
 }
@@ -3291,7 +3381,7 @@ impl Qwen4ExpEnvParts {
             hc_count: self.hc_count,
             ple_geometry: &self.ple_geometry,
             ple_table: self.ple_table.as_ref(),
-            inv_freq: self.inv_freq.clone(),
+            inv_freq: Cow::Borrowed(&self.inv_freq),
         }
     }
 }
@@ -3341,6 +3431,9 @@ fn ple_row_indices(
 /// current chunk and `base_pos` its first absolute position; `residual` is the
 /// widened embedding for that chunk (`[hidden_size, env.hc_count, tokens.len()]`,
 /// as built by the model's embedding widening or [`Qwen4ExpHead::embed`]).
+// The env, layer slice, tokens, position, residual, the two state refs and the
+// backend are each owned by a different caller; a context struct would only
+// move the argument list.
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4exp_forward_range(
     env: &Qwen4ExpForwardEnv<'_>,
@@ -3369,6 +3462,8 @@ pub fn qwen4exp_forward_range(
 /// [`qwen4exp_forward_range`] with an optional oracle-trace sink. Kept
 /// crate-internal because [`Qwen4ExpTrace`] is; production callers use the
 /// public wrapper.
+// Same arguments as the public wrapper plus the mutually-exclusive trace and
+// hook sinks; bundling would not reduce the coupling.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qwen4exp_forward_range_impl<H>(
     env: &Qwen4ExpForwardEnv<'_>,
@@ -3397,6 +3492,32 @@ where
     }
     let n_embd = shape[0];
     let hc = env.hc_count;
+    // `state` is indexed by the layer's position in `layers`, not by absolute
+    // layer index; a state built for a different slice (or none) would read out
+    // of bounds in the loop below. Refuse instead of panicking.
+    if state.caches.len() != layers.len()
+        || state.scratches.len() != layers.len()
+        || state.ple_history.len() != layers.len()
+    {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp state has {} cache(s), {} scratch(es) and {} PLE history slot(s) \
+             for {} layer(s); state must come from Qwen4ExpState::for_layers over the \
+             same slice",
+            state.caches.len(),
+            state.scratches.len(),
+            state.ple_history.len(),
+            layers.len()
+        )));
+    }
+    if let Some(rs) = recurrent.as_ref()
+        && rs.states.len() != layers.len()
+    {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp recurrent state has {} layer slot(s) for {} layer(s)",
+            rs.states.len(),
+            layers.len()
+        )));
+    }
     let mut res = residual;
 
     for (layer_idx, layer) in layers.iter().enumerate() {
@@ -3478,8 +3599,14 @@ where
         if device_block.is_none()
             && let (Qwen4ExpMixer::Attn(attn), Some(h)) = (&layer.mixer, hook.as_deref_mut())
         {
-            device_block =
-                h.attn_forward(layer_idx, attn, &mixed, base_pos, &env.inv_freq, backend)?;
+            device_block = h.attn_forward(
+                layer_idx,
+                attn,
+                &mixed,
+                base_pos,
+                env.inv_freq.as_ref(),
+                backend,
+            )?;
         }
         let block_out = match device_block {
             Some(out) => out,
@@ -3490,7 +3617,7 @@ where
                 layer_idx,
                 state,
                 recurrent,
-                &env.inv_freq,
+                env.inv_freq.as_ref(),
                 backend,
             )?,
         };
@@ -3653,6 +3780,7 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         Qwen4ExpMixer::Gdn(d) => Some(RecurrentConfig::DeltaNet(d.config.clone())),
         Qwen4ExpMixer::Attn(_) => None,
     });
+    let attention_inv_freq = qwen4exp_attention_inv_freq(&config);
 
     Ok(Qwen4ExpModel {
         hc_count: qe.hc_count,
@@ -3666,6 +3794,7 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         layers,
         ple_table,
         ple_geometry,
+        attention_inv_freq,
         device_owned_attn: Vec::new(),
     })
 }
@@ -3724,9 +3853,9 @@ impl Qwen4ExpModel {
     }
 
     /// The 1-D RoPE inverse-frequency table `run` passes to every attention
-    /// layer, via [`qwen4exp_attention_inv_freq`].
-    fn attention_inv_freq(&self) -> Vec<f32> {
-        qwen4exp_attention_inv_freq(&self.config)
+    /// layer, computed once at build (see [`qwen4exp_attention_inv_freq`]).
+    fn attention_inv_freq(&self) -> &[f32] {
+        &self.attention_inv_freq
     }
 
     /// Gather the `token_embd.weight` rows for `tokens`; see
@@ -3813,7 +3942,9 @@ impl Qwen4ExpModel {
         if q4_state.is_none() {
             *q4_state = Some(self.init_state()?);
         }
-        let state = q4_state.as_mut().expect("initialized above");
+        let state = q4_state
+            .as_mut()
+            .ok_or_else(|| ModelError::ConfigError("qwen4exp state failed to initialize".into()))?;
 
         // The single-node forward runs the whole layer vector through the same
         // function a pipeline shard calls.
@@ -3863,9 +3994,9 @@ impl Qwen4ExpModel {
         Ok((hidden, trace))
     }
 
-    /// [`run`](Self::run) with a hyper-connection device hook. `pub(crate)`
-    /// so the fused CUDA engine can route the four per-layer HC invocations
-    /// through the Task-1 kernels while this remains the single orchestrator;
+    /// [`run`](Self::run) with a per-layer device hook. `pub(crate)` so the
+    /// fused CUDA engine can route the HC, GDN, attention and MoE blocks
+    /// through its device kernels while this remains the single orchestrator;
     /// every other caller passes no hook and runs the host path unchanged.
     #[cfg(feature = "cuda")]
     pub(crate) fn run_hooked(
@@ -3884,7 +4015,9 @@ impl Qwen4ExpModel {
     /// than a second, drifting copy of this.
     pub(crate) fn last_column(hidden: &Tensor) -> ModelResult<Tensor> {
         let shape = hidden.shape();
-        let rows = shape[0];
+        let rows = *shape.first().ok_or_else(|| {
+            ModelError::ConfigError("last_column on a tensor with no dimensions".into())
+        })?;
         let cols = *shape.get(1).unwrap_or(&1);
         if cols == 0 {
             return Err(ModelError::ConfigError(
@@ -3922,14 +4055,23 @@ fn mixer_forward(
 ) -> ModelResult<Tensor> {
     let n_embd = mixed.shape()[0];
     let n = mixed.shape()[1];
+    if layer_idx >= state.caches.len() || layer_idx >= state.scratches.len() {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp layer {layer_idx} out of range for {} state slot(s)",
+            state.caches.len()
+        )));
+    }
     let md = mixed.as_f32()?;
     let mut out = Tensor::zeros(vec![n_embd, n], DType::F32);
+    // Reused across tokens so the per-token mixer loop allocates nothing.
+    let mut x = Tensor::zeros(vec![n_embd], DType::F32);
 
     match &layer.mixer {
         Qwen4ExpMixer::Gdn(delta) => {
             let ds = recurrent
                 .as_mut()
-                .and_then(|rs| rs.states[layer_idx].as_mut())
+                .and_then(|rs| rs.states.get_mut(layer_idx))
+                .and_then(|s| s.as_mut())
                 .and_then(|s| match s {
                     RecurrentLayerState::DeltaNet(d) => Some(d),
                     _ => None,
@@ -3941,8 +4083,12 @@ fn mixer_forward(
                 })?;
             let od = out.as_f32_mut()?;
             for t in 0..n {
-                let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + t]).collect();
-                let x = Tensor::from_f32(&col, vec![n_embd])?;
+                {
+                    let xd = x.as_f32_mut()?;
+                    for e in 0..n_embd {
+                        xd[e] = md[e * n + t];
+                    }
+                }
                 let y = delta.forward(&x, ds, backend)?;
                 let yd = y.as_f32()?;
                 for e in 0..n_embd {
@@ -3959,8 +4105,12 @@ fn mixer_forward(
             let mut scratch = state.scratches[layer_idx].as_mut();
             let od = out.as_f32_mut()?;
             for t in 0..n {
-                let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + t]).collect();
-                let x = Tensor::from_f32(&col, vec![n_embd])?;
+                {
+                    let xd = x.as_f32_mut()?;
+                    for e in 0..n_embd {
+                        xd[e] = md[e * n + t];
+                    }
+                }
                 let y = attn.forward(
                     &x,
                     base_pos + t,
@@ -3997,22 +4147,29 @@ fn moe_forward(
         }
     };
     let md = mixed.as_f32()?;
-    let mut input = vec![0.0f32; n * n_embd];
-    for t in 0..n {
-        for e in 0..n_embd {
-            input[t * n_embd + e] = md[e * n + t];
+    // Two tensors, not two tensors plus two staging `Vec`s: write the
+    // transposed input in place and read the output back into the result.
+    let mut input_t = Tensor::zeros(vec![n, n_embd], DType::F32);
+    {
+        let id = input_t.as_f32_mut()?;
+        for t in 0..n {
+            for e in 0..n_embd {
+                id[t * n_embd + e] = md[e * n + t];
+            }
         }
     }
-    let input_t = Tensor::from_f32(&input, vec![n, n_embd])?;
     let out_t = moe.forward(&input_t, backend)?;
     let od = out_t.as_f32()?;
-    let mut out = vec![0.0f32; n * n_embd];
-    for t in 0..n {
-        for e in 0..n_embd {
-            out[e * n + t] = od[t * n_embd + e];
+    let mut out = Tensor::zeros(vec![n_embd, n], DType::F32);
+    {
+        let odata = out.as_f32_mut()?;
+        for t in 0..n {
+            for e in 0..n_embd {
+                odata[e * n + t] = od[t * n_embd + e];
+            }
         }
     }
-    Tensor::from_f32(&out, vec![n_embd, n]).map_err(Into::into)
+    Ok(out)
 }
 
 impl Model for Qwen4ExpModel {
@@ -4469,6 +4626,24 @@ pub(crate) mod tests {
         assert_eq!(g.row_indices(&[1]).unwrap(), vec![0, 12]);
     }
 
+    /// The current token (slot 0) is kept even when it is EOS; only the
+    /// predecessors are cut. This matches the oracle, whose committed `[1, 2]`
+    /// probe has an EOS second token and still reproduces.
+    #[test]
+    fn ple_hash_keeps_an_eos_current_token() {
+        let g = PleHashGeometry {
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            layer_multipliers: vec![1, 1],
+            head_offsets: vec![0],
+            head_vocab_sizes: vec![7],
+            eos_token_id: 99,
+        };
+        // window [current=99, predecessor=5]: 99 ^ 5 = 102 -> 102 % 7 = 4.
+        // Cutting slot 0 too would give 99 ^ 99 = 0 -> row 0.
+        assert_eq!(g.row_indices(&[99, 5]).unwrap(), vec![4]);
+    }
+
     #[test]
     fn ple_hash_prefix_uses_one_multiplier_per_ngram_step() {
         let g = PleHashGeometry {
@@ -4644,6 +4819,60 @@ pub(crate) mod tests {
         let taps = [1.0, 1.0, 1.0, 1.0];
         let mut out = [0.0f32; 2];
         assert!(depthwise_conv_dilated(&normalized, &short, 2, 2, 2, &taps, &mut out).is_err());
+    }
+
+    /// `PleHistory` must right-align the live tokens: after a 1-token push the
+    /// token lands in the *last* column and the front stays zero. The old
+    /// left-aligned layout put it at column 0, which the next chunk's oldest
+    /// tap then read instead of the pre-sequence zero.
+    #[test]
+    fn ple_history_right_aligns_the_live_tokens() {
+        // channels = 2, hist = 3.
+        let mut h = PleHistory::new(2, 3);
+        // One token: (ch0=1, ch1=2).
+        h.push(&[1.0, 2.0], 1);
+        // Right-aligned: column 2 holds the token, columns 0-1 are zero.
+        assert_eq!(h.as_slice(), &[0.0, 0.0, 1.0, 0.0, 0.0, 2.0]);
+
+        // A second token (ch0=3, ch1=4): both live, still right-aligned.
+        h.push(&[3.0, 4.0], 1);
+        assert_eq!(h.as_slice(), &[0.0, 1.0, 3.0, 0.0, 2.0, 4.0]);
+
+        // A third and fourth token: the oldest falls off the front.
+        h.push(&[5.0, 6.0], 1);
+        h.push(&[7.0, 8.0], 1);
+        assert_eq!(h.as_slice(), &[3.0, 5.0, 7.0, 4.0, 6.0, 8.0]);
+    }
+
+    /// The chunked-decode seam the left-aligned bug broke: after a 1-token
+    /// decode, the conv's oldest tap must read a pre-sequence zero, not the
+    /// decoded token. Compare the history handed to the conv against an
+    /// independently right-aligned reference (all-but-the-newest slots zero
+    /// when the history is shorter than `hist`).
+    #[test]
+    fn ple_history_pads_the_front_so_oldest_taps_read_zero() {
+        let channels = 2;
+        let hist = 3; // (kernel-1)*dilation with kernel 2, dilation 3
+
+        // Two tokens decoded one at a time; only 2 < hist positions are live.
+        let mut h = PleHistory::new(channels, hist);
+        h.push(&[10.0, 11.0], 1);
+        h.push(&[20.0, 21.0], 1);
+
+        // Two live tokens occupy columns 1 and 2 (oldest first), right-aligned;
+        // column 0 stays zero.
+        let mut want = vec![0.0f32; channels * hist];
+        want[1] = 10.0;
+        want[hist + 1] = 11.0;
+        want[2] = 20.0;
+        want[hist + 2] = 21.0;
+        assert_eq!(h.as_slice(), want.as_slice());
+
+        // The conv reads the front of this history at its oldest taps, so the
+        // column-0 slot of each channel (`c * hist`) must be zero, not a
+        // decoded token.
+        assert_eq!(h.as_slice()[0], 0.0, "oldest tap must read padding");
+        assert_eq!(h.as_slice()[hist], 0.0, "oldest tap must read padding");
     }
 
     // ------------------------------------------------------------------
@@ -4912,6 +5141,21 @@ pub(crate) mod tests {
         ));
     }
 
+    /// `select` is `pub` and must refuse a cache with nothing written rather
+    /// than build an empty selection or panic.
+    #[test]
+    fn qsa_select_rejects_an_empty_cache() {
+        let backend = default_backend();
+        let idx = unit_indexer(4, 2, 2, 2);
+        let cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap(); // n_kv == 0
+        let mut scratch = QsaScratch::new(2, 4, 0);
+        let q = t(&[1.0; 8], &[8]);
+        let err = idx
+            .select(&q, 0, &cache, &mut scratch, backend.as_ref())
+            .unwrap_err();
+        assert!(matches!(err, ModelError::ConfigError(_)), "got {err:?}");
+    }
+
     /// Chunked prefill: the cache already holds the whole chunk (`n_kv = 8`)
     /// but the query is at position 4. Its own block (cells 4-7) is a real
     /// pooled block that scores 0, yet the oracle biases every block at or
@@ -4994,6 +5238,24 @@ pub(crate) mod tests {
             "a future cell is returned when width exceeds the visible cells; \
              the caller must re-apply the causal mask"
         );
+    }
+
+    /// `qsa_select_topk` must order deterministically even when a score is
+    /// NaN: the comparator normalizes NaN to `-inf`, so a NaN never sorts
+    /// ahead of a finite score and the result is stable. (An un-normalized
+    /// `partial_cmp` would be a non-total order and `sort_unstable_by` is
+    /// allowed to misbehave on one.)
+    #[test]
+    fn qsa_select_topk_normalizes_nan() {
+        let scores = [1.0f32, f32::NAN, 3.0, 2.0, f32::NAN];
+        // Highest finite scores first: 3.0, 2.0, 1.0; both NaNs last. The
+        // return is re-sorted into ascending cell order.
+        let picked = qsa_select_topk(&scores, 3);
+        assert_eq!(picked, vec![0, 2, 3]);
+        // With one slot left after the three finite scores, the earlier NaN
+        // (cell 1) is chosen over the later one (cell 4).
+        let four = qsa_select_topk(&scores, 4);
+        assert_eq!(four, vec![0, 1, 2, 3]);
     }
 
     /// The indexer's RoPE uses the standard 1-D schedule
@@ -5435,6 +5697,14 @@ pub(crate) mod tests {
         assert!(
             matches!(err, ModelError::TensorShapeMismatch { .. }),
             "got {err:?}"
+        );
+
+        // A selected cell past the written cells must be refused, not read out
+        // of bounds.
+        let err = attend(&q, &[0, 99], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(err, ModelError::ConfigError(_)),
+            "an out-of-range cell must be refused, got {err:?}"
         );
     }
 
@@ -6196,7 +6466,9 @@ pub(crate) mod tests {
         let env = Qwen4ExpForwardEnv::from_model(&model);
         let head = build_qwen4exp_head(&loader, &config).unwrap();
         // The coordinator reconstructs the widened embedding through the head,
-        // not the model.
+        // not the model. Both now route through `gather_token_embeddings`, so
+        // this pins that the head carries the model's vocab/hidden widths and
+        // not that the two gathers are independent implementations.
         let emb = head.embed(&tokens, &backend).unwrap();
         assert_eq!(emb, model.embed_tokens(&tokens, &backend).unwrap());
 
@@ -6472,6 +6744,64 @@ pub(crate) mod tests {
         );
     }
 
+    /// `gather_token_embeddings` must dequantize a non-F32 table row-wise and
+    /// return exactly the rows the whole-table dequant would. The row-wise
+    /// path is what keeps the real Q4_K table (~2.5 GB) from being
+    /// materialized in F32 on every forward.
+    #[test]
+    fn gather_token_embeddings_dequantizes_a_quantized_table_row_wise() {
+        use crate::tensor::quant::quantize_q8_0;
+        // 3 rows of width 32 (one Q8_0 block per row), each row a distinct
+        // constant so a row-order bug is visible.
+        let vocab = 3usize;
+        let n_embd = 32usize;
+        let mut bytes = Vec::new();
+        for row in 0..vocab {
+            let vals = [row as f32 + 1.0; 32];
+            bytes.extend_from_slice(bytemuck::bytes_of(&quantize_q8_0(&vals)));
+        }
+        let table = Tensor::new(bytes, vec![n_embd, vocab], DType::Q8_0).unwrap();
+        let backend = CpuBackend::new();
+
+        // Whole-table dequant as the reference.
+        let mut full = Tensor::zeros(vec![n_embd, vocab], DType::F32);
+        backend.dequantize(&table, &mut full).unwrap();
+        let full = full.as_f32().unwrap();
+
+        // Gather rows 2 and 0, in that order.
+        let got = gather_token_embeddings(&table, vocab, n_embd, &[2, 0], &backend).unwrap();
+        let mut want = Vec::new();
+        for &row in &[2usize, 0] {
+            want.extend_from_slice(&full[row * n_embd..(row + 1) * n_embd]);
+        }
+        assert_eq!(
+            got, want,
+            "row-wise gather must match the whole-table dequant"
+        );
+        // Row 2 is all 3.0 and row 0 all 1.0: the order is not sorted.
+        assert!((got[0] - 3.0).abs() < 1e-2 && (got[n_embd] - 1.0).abs() < 1e-2);
+    }
+
+    /// Public `forward` entry points must reject empty input and an over-long
+    /// sequence with a `ModelError` rather than panic.
+    #[test]
+    fn qwen4exp_forward_rejects_empty_and_over_long_inputs() {
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let err = model.forward(&[], &mut ctx).unwrap_err();
+        assert!(matches!(err, ModelError::ConfigError(_)), "empty: {err:?}");
+
+        // Shrink the context so a 3-token forward overflows it.
+        let (_dir2, mut model) = load_qwen4exp_model(8, 1, 2);
+        model.config.max_seq_len = 2;
+        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let err = model.forward(&[1, 2, 3], &mut ctx).unwrap_err();
+        assert!(
+            matches!(err, ModelError::ContextLengthExceeded { .. }),
+            "over-long: {err:?}"
+        );
+    }
+
     /// The PLE table actually feeds the forward: changing only the table
     /// changes the logits, so a forward that silently skipped the PLE layer
     /// fails.
@@ -6488,17 +6818,20 @@ pub(crate) mod tests {
         let a = l0.as_f32().unwrap();
         let b = l1.as_f32().unwrap();
         // A skipped PLE layer would leave the two models bit-identical (the
-        // table is the only difference), so any nonzero diff proves the table
-        // feeds the forward. On this tiny fixture the PLE path is heavily
-        // attenuated at the logits (~1e-6), so the floor is 1e-7, not 1e-6.
+        // table is the only difference), so a nonzero diff proves the table
+        // feeds the forward. The floor is a relative one: on this tiny fixture
+        // the PLE path attenuates to ~1e-6 of the logit scale, so an absolute
+        // 1e-7 could pass on rounding alone. Compare against the logits' own
+        // magnitude instead.
         let max_diff = a
             .iter()
             .zip(b.iter())
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
+        let scale = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(
-            max_diff > 1e-7,
-            "a different PLE table must change the logits (max diff {max_diff})"
+            max_diff > 1e-7 && max_diff / scale.max(f32::MIN_POSITIVE) > 1e-8,
+            "a different PLE table must change the logits (max diff {max_diff}, scale {scale})"
         );
     }
 
@@ -6680,11 +7013,20 @@ pub(crate) mod tests {
     #[test]
     fn qwen4exp_attention_rope_is_standard_neox() {
         let inv = build_standard_inv_freq(4, 10_000.0, 1.0);
+        // inv[0] is `1/base^0/freq_scale == 1` for every base and scale, so on
+        // its own it is a construction sanity check, not a schedule check. The
+        // non-unit `freq_scale` below gives it real content.
         assert!((inv[0] - 1.0).abs() < 1e-6, "inv[0] = {}", inv[0]);
         assert!(
             (inv[1] - 1.0 / 100.0).abs() < 1e-6,
             "inv[1] = {} (standard base^-2/4)",
             inv[1]
+        );
+        // A linear `freq_scale` divides every frequency, including the first.
+        let scaled = build_standard_inv_freq(4, 10_000.0, 2.0);
+        assert!(
+            (scaled[0] - 0.5).abs() < 1e-6 && (scaled[1] - 1.0 / 200.0).abs() < 1e-6,
+            "freq_scale must divide every frequency: {scaled:?}"
         );
 
         let mut data = vec![1.0f32, 0.0, 0.0, 1.0];
@@ -6705,8 +7047,9 @@ pub(crate) mod tests {
 
     /// The assembled forward's RoPE table is the standard schedule, pinned at
     /// the call site: a regression that reintroduced a per-section table
-    /// (`[1, 1, ...]` for this 4-dim geometry) fails here, not only at Task 7
-    /// oracle parity. The table is what `run` hands every attention layer.
+    /// (`[1, 1, ...]` for this 4-dim geometry) fails here, not only at the
+    /// committed-oracle parity test. The table is what `run` hands every
+    /// attention layer.
     #[test]
     fn qwen4exp_model_attention_uses_the_standard_rope_schedule() {
         let (_dir, model) = load_qwen4exp_model(8, 1, 2);
@@ -6795,6 +7138,7 @@ pub(crate) mod tests {
     /// `seq` is the per-probe capture order (0-based), matching the oracle's
     /// `cb` call order layer by layer.
     #[test]
+    #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
     fn dump_qwen4exp_trace_for_oracle() {
         use std::fmt::Write as _;
         let ref_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen4exp");
@@ -6879,6 +7223,7 @@ pub(crate) mod tests {
     /// tensors. Writes to `$QWEN4EXP_QSA_OUT` (default
     /// `/tmp/opencode/qsa-diag/rust`).
     #[test]
+    #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
     fn dump_qwen4exp_qsa_selection_for_oracle() {
         use std::fmt::Write as _;
         let out_dir = std::env::var("QWEN4EXP_QSA_OUT")
@@ -6890,14 +7235,17 @@ pub(crate) mod tests {
         let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
         let (_hidden, mut records) =
             with_qsa_selection_trace(|| model.run(&prompt, &mut ctx).expect("forward"));
-        records.sort_by_key(|r| r.position);
         // Positions whose cache is at or below the budget take the dense
-        // fast path and are not captured; the rest do a real selection.
+        // fast path and are not captured; the rest do a real selection. The
+        // capture order is position order for the single QSA layer, so the
+        // one-selection-per-position check runs *before* the sort (sorting
+        // first would make a sorted-order assert tautological).
         assert!(!records.is_empty(), "the QSA selection must be captured");
         assert!(
             records.windows(2).all(|w| w[0].position < w[1].position),
-            "one selection per position, in order"
+            "exactly one selection per position, in capture order"
         );
+        records.sort_by_key(|r| r.position);
 
         let mut body = String::from("position,n_kv,width,kind,index,value\n");
         for r in &records {
@@ -6945,6 +7293,7 @@ pub(crate) mod tests {
     /// collapses to f32 noise, the selection tie is the entire cause. Writes
     /// to `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
     #[test]
+    #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
     fn dump_qwen4exp_trace_with_oracle_qsa_selection() {
         use std::collections::HashMap;
         use std::fmt::Write as _;
@@ -7007,6 +7356,7 @@ pub(crate) mod tests {
     /// `Qcur`/`Kcur`/`Vcur`/`attn_pregate`/`attn_gated`/`attn_output`. Writes
     /// to `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
     #[test]
+    #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
     fn dump_qwen4exp_attn_intermediates_for_oracle() {
         use std::fmt::Write as _;
         let out_dir = std::env::var("QWEN4EXP_QSA_OUT")
@@ -7615,12 +7965,14 @@ pub(crate) mod tests {
             "L", "ffn_max_abs", "rel", "or_max"
         );
         let mut worst_rel = 0.0f32;
+        let mut compared = 0usize;
         for l in [0i32, 1, 2, 3, 5, 8, 12, 20, 32, 47] {
             let mixed = trace_group(&groups, "hc_mixed", l, "mix_ffn");
             let expect = trace_group(&groups, "ffn_out", l, "ffn");
             if mixed.is_empty() || expect.is_empty() {
                 continue;
             }
+            compared += 1;
             assert_eq!(mixed.len(), n_embd);
             let ffn = crate::model::loader::load_moe_layer(&loader, l as usize).expect("moe layer");
             let mt = Tensor::from_f32(&mixed, vec![n_embd, 1]).unwrap();
@@ -7632,6 +7984,11 @@ pub(crate) mod tests {
             println!("{l:>3} {md:>10.3e} {rel:>10.3e} {or_max:>9.3e}");
         }
         eprintln!("worst MoE teacher-forced relative error = {worst_rel:.3e}");
+        assert!(
+            compared > 0,
+            "no layer produced both hc_mixed and ffn_out; the trace groups were empty and \
+             the assertion below would have passed vacuously"
+        );
         assert!(
             worst_rel < 5e-2,
             "teach-forced MoE diverged beyond act-quant scale ({worst_rel:.3e}) -- structural bug"
@@ -7675,6 +8032,7 @@ pub(crate) mod tests {
             "L", "tensor", "max_abs", "rel"
         );
         let mut worst = 0.0f32;
+        let mut compared = 0usize;
         for il in 0..config.num_layers {
             let mixed = trace_group(&groups, "hc_mixed", il as i32, "mix_attn");
             if mixed.is_empty() {
@@ -7714,11 +8072,17 @@ pub(crate) mod tests {
             if expect.is_empty() {
                 continue;
             }
+            compared += 1;
             let (md, rel) = max_abs_rel(out.as_f32().unwrap(), &expect);
             worst = worst.max(rel);
             println!("{il:>3} {name:<15} {md:>10.3e} {rel:>10.3e}");
         }
         eprintln!("worst mixer teacher-forced relative error = {worst:.3e}");
+        assert!(
+            compared > 0,
+            "no layer produced both hc_mixed and a mixer trace; the groups were empty and \
+             the assertion below would have passed vacuously"
+        );
         assert!(
             worst < 5e-2,
             "teach-forced mixer diverged beyond act-quant scale ({worst:.3e}) -- structural bug"
@@ -7868,14 +8232,14 @@ pub(crate) mod tests {
     #[test]
     #[cfg(feature = "cuda")]
     fn qwen4exp_cuda_weight_upload_covers_forward_and_forwards() {
-        use crate::backend::cuda::CudaBackend;
+        use crate::backend::cuda::{CudaBackend, cuda_present_or_skip};
 
+        if !cuda_present_or_skip("qwen4exp per-op weight upload") {
+            return;
+        }
         let (_dir, model) = load_qwen4exp_model(8, 1, 2);
 
-        let mut backend = match CudaBackend::new() {
-            Ok(b) => b,
-            Err(_) => return, // no CUDA device: skip cleanly
-        };
+        let mut backend = CudaBackend::new().expect("device present");
         backend
             .load_qwen4exp_weights(&model)
             .expect("qwen4exp weight upload must succeed on the synthetic fixture");
@@ -7897,11 +8261,31 @@ pub(crate) mod tests {
             missing.len()
         );
 
+        // Numeric parity of the *production* per-op path — the pre-uploaded
+        // weight store is what the CPU-orchestrated forward dispatches its
+        // matmuls through, and this is the only test that compares it to the
+        // CPU reference (the base fused tests upload nothing).
+        let cpu_logits = model
+            .forward(
+                &[1, 2, 3],
+                &mut model.create_context(Arc::new(CpuBackend::new()) as Arc<dyn Backend>),
+            )
+            .unwrap();
         let mut ctx = model.create_context(Arc::new(backend));
         let logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
         assert_eq!(logits.shape(), vec![QE_VOCAB]);
         let l = logits.as_f32().unwrap();
         assert!(l.iter().all(|v| v.is_finite()), "logits must be finite");
         assert!(l.iter().any(|v| *v != 0.0), "logits must not be all zero");
+        let cpu = cpu_logits.as_f32().unwrap();
+        let max_abs = l
+            .iter()
+            .zip(cpu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-4,
+            "the pre-uploaded per-op path must match the CPU reference, max abs {max_abs}"
+        );
     }
 }
