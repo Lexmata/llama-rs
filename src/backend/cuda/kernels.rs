@@ -1679,6 +1679,42 @@ __global__ void partial_rope(float* q, float* k,
     }
 }
 
+// Leading-section NeoX RoPE: rotate the first `rope_dims` dimensions of each
+// of the `num_q_heads + num_kv_heads` heads in place. Unlike `partial_rope`
+// (which rotates the trailing `rope_dims`), this rotates the leading section,
+// matching the host `rope_leading_neox` for Qwen3.8-Flash-Next. Head stride is
+// `head_dim`; `inv_freq` holds `rope_dims/2` frequencies with `freq_scale`
+// already folded by the caller. Pair layout is fixed NeoX:
+// (i, i + rope_dims/2).
+// Dispatch: (num_q_heads + num_kv_heads) blocks, block(rope_dims/2)
+__global__ void rope_leading(const float* inv_freq,
+                              float* q, float* k,
+                              int num_q_heads, int num_kv_heads,
+                              int head_dim, int rope_dims, int pos) {
+    int block = blockIdx.x;
+    int i = threadIdx.x;
+    int half = rope_dims / 2;
+    if (i >= half) return;
+
+    float* head_ptr;
+    if (block < num_q_heads) {
+        head_ptr = q + block * head_dim;
+    } else {
+        int kv_head = block - num_q_heads;
+        if (kv_head >= num_kv_heads) return;
+        head_ptr = k + kv_head * head_dim;
+    }
+
+    float theta = (float)pos * inv_freq[i];
+    float cos_val = cosf(theta);
+    float sin_val = sinf(theta);
+
+    float x0 = head_ptr[i];
+    float x1 = head_ptr[i + half];
+    head_ptr[i]           = x0 * cos_val - x1 * sin_val;
+    head_ptr[i + half]    = x0 * sin_val + x1 * cos_val;
+}
+
 // Attention gate: out[i] = sigmoid(gate[i]) * attn[i]
 __global__ void attention_gate_sigmoid(const float* gate, const float* attn,
                                         float* out, int n) {
@@ -3297,6 +3333,7 @@ pub struct CudaKernels {
     // GPU attention support
     pub qk_norm_per_head: CudaFunction,
     pub partial_rope: CudaFunction,
+    pub rope_leading: CudaFunction,
     pub attention_gate_sigmoid: CudaFunction,
     pub split_q_gate: CudaFunction,
 
@@ -3435,6 +3472,7 @@ impl CudaKernels {
             attention_full: load("attention_full")?,
             qk_norm_per_head: load("qk_norm_per_head")?,
             partial_rope: load("partial_rope")?,
+            rope_leading: load("rope_leading")?,
             attention_gate_sigmoid: load("attention_gate_sigmoid")?,
             split_q_gate: load("split_q_gate")?,
             f32_to_f16: load("f32_to_f16")?,
@@ -4794,6 +4832,114 @@ mod tests {
         assert!(
             diff < 1e-5,
             "hc_combine must match host within 1e-5, max diff {diff}"
+        );
+    }
+
+    /// Host reference transcribing `rope_leading_neox`: rotate the **leading**
+    /// `rope_dims` of each `row_len`-wide row, NeoX pairing `(i, i+half)`.
+    fn host_rope_leading(
+        data: &mut [f32],
+        rows: usize,
+        row_len: usize,
+        rope_dims: usize,
+        pos: usize,
+        inv_freq: &[f32],
+    ) {
+        let half = rope_dims / 2;
+        for r in 0..rows {
+            let base = r * row_len;
+            for (i, &freq) in inv_freq.iter().enumerate().take(half) {
+                let theta = pos as f32 * freq;
+                let (cos_t, sin_t) = (theta.cos(), theta.sin());
+                let x0 = data[base + i];
+                let x1 = data[base + i + half];
+                data[base + i] = x0 * cos_t - x1 * sin_t;
+                data[base + i + half] = x0 * sin_t + x1 * cos_t;
+            }
+        }
+    }
+
+    /// The new leading-section RoPE must match the host `rope_leading_neox`
+    /// exactly, including when `rope_dims < head_dim` (the real checkpoint's
+    /// 64-of-256 geometry). A trailing-section rotation (the existing
+    /// `partial_rope`) must NOT reproduce it, so the test is sensitive to the
+    /// leading-vs-trailing distinction.
+    #[test]
+    fn device_rope_leading_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("rope_leading parity") else {
+            return;
+        };
+        // n_q != n_kv and rope_dims < head_dim, so neither a swapped pair
+        // layout nor a trailing offset can hide.
+        let (nh, nkv, head_dim, rope_dims) = (3usize, 2usize, 10usize, 4usize);
+        let rows = nh + nkv;
+        let pos = 7usize;
+        let half = rope_dims / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| 1.0f32 / 10_000.0f32.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+
+        let q0 = rnd(nh * head_dim, 31);
+        let k0 = rnd(nkv * head_dim, 32);
+        let mut expect_q = q0.clone();
+        let mut expect_k = k0.clone();
+        host_rope_leading(&mut expect_q, nh, head_dim, rope_dims, pos, &inv_freq);
+        host_rope_leading(&mut expect_k, nkv, head_dim, rope_dims, pos, &inv_freq);
+
+        let d_inv = htod(&stream, &inv_freq);
+        let mut d_q = htod(&stream, &q0);
+        let mut d_k = htod(&stream, &k0);
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (half as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            stream,
+            kernels.rope_leading,
+            cfg,
+            &d_inv,
+            &mut d_q,
+            &mut d_k,
+            &(nh as i32),
+            &(nkv as i32),
+            &(head_dim as i32),
+            &(rope_dims as i32),
+            &(pos as i32)
+        )
+        .expect("device rope_leading");
+
+        let got_q = dtoh(&stream, &d_q.slice(..nh * head_dim));
+        let got_k = dtoh(&stream, &d_k.slice(..nkv * head_dim));
+        let dq = max_diff(&got_q, &expect_q);
+        let dk = max_diff(&got_k, &expect_k);
+        assert!(dq < 1e-5, "rope_leading Q must match host, max diff {dq}");
+        assert!(dk < 1e-5, "rope_leading K must match host, max diff {dk}");
+
+        // Sensitivity: rotating the trailing rope_dims instead must differ.
+        let mut trailing_q = q0.clone();
+        let mut trailing_k = k0.clone();
+        // Emulate the trailing offset by a manual transcription.
+        let trailing = |data: &mut [f32], nrows: usize| {
+            let off = head_dim - rope_dims;
+            for r in 0..nrows {
+                let base = r * head_dim + off;
+                for (i, &freq) in inv_freq.iter().enumerate().take(half) {
+                    let theta = pos as f32 * freq;
+                    let (c, s) = (theta.cos(), theta.sin());
+                    let x0 = data[base + i];
+                    let x1 = data[base + i + half];
+                    data[base + i] = x0 * c - x1 * s;
+                    data[base + i + half] = x0 * s + x1 * c;
+                }
+            }
+        };
+        trailing(&mut trailing_q, nh);
+        trailing(&mut trailing_k, nkv);
+        let sens = max_diff(&got_q, &trailing_q).max(max_diff(&got_k, &trailing_k));
+        assert!(
+            sens > 1e-3,
+            "leading-vs-trailing check is not sensitive: diff only {sens}"
         );
     }
 }

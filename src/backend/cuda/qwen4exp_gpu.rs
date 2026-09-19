@@ -21,12 +21,15 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream, CudaView};
+use cudarc::driver::{CudaSlice, CudaStream, CudaView, LaunchConfig};
 
 use crate::backend::{Backend, BackendError, BackendResult, GpuInference};
 use crate::model::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
-use crate::model::layers::Linear;
-use crate::model::qwen4exp::{HcBlock, Qwen4ExpHcHook, Qwen4ExpMixer, Qwen4ExpModel};
+use crate::model::layers::{FfnLayer, Linear};
+use crate::model::qwen4exp::{
+    HcBlock, Qwen4ExpAttention, Qwen4ExpHcHook, Qwen4ExpMixer, Qwen4ExpModel,
+    qwen4exp_attention_inv_freq,
+};
 use crate::model::{Model, ModelError, ModelResult};
 use crate::tensor::{DType, Tensor};
 
@@ -114,16 +117,27 @@ impl Scratch {
     }
 }
 
-/// Resolve a `Linear`'s resident device weight by tensor name: F32 when the
-/// upload kept it dense, otherwise the transposed quantized block layout the
-/// `vec_mat_q*_rows` kernels read. A missing weight is an error, not a silent
-/// CPU fall-back: the hook's whole point is the device path.
+/// Resolve a `Linear`'s resident device weight by tensor name. See
+/// [`hc_weight_tensor`].
 fn hc_weight<'a>(
     store: &'a GpuWeightStore,
     linear: &Linear,
     what: &str,
 ) -> ModelResult<HcWeight<'a>> {
-    let name = linear.weight.name().ok_or_else(|| {
+    hc_weight_tensor(store, &linear.weight, what)
+}
+
+/// Resolve an arbitrary named tensor's resident device weight: F32 when the
+/// upload kept it dense, otherwise the transposed quantized block layout the
+/// `vec_mat_q*_rows` kernels read. A missing weight is an error, not a silent
+/// CPU fall-back: the hook's whole point is the device path. Used for the
+/// MoE expert projections, which are bare `Tensor`s rather than `Linear`s.
+fn hc_weight_tensor<'a>(
+    store: &'a GpuWeightStore,
+    weight: &Tensor,
+    what: &str,
+) -> ModelResult<HcWeight<'a>> {
+    let name = weight.name().ok_or_else(|| {
         ModelError::ConfigError(format!("qwen4exp fused: {what} weight has no tensor name"))
     })?;
     if let Some(w) = store.get(name) {
@@ -210,6 +224,79 @@ fn require_dn_residency(
     require_f32(&dn.ssm_a, "ssm_a")?;
     require_f32(&dn.ssm_dt_bias, "ssm_dt.bias")?;
     require_f32(&dn.ssm_norm.weight, "ssm_norm.weight")?;
+    Ok(())
+}
+
+/// Probe that a dense-attention layer's device block has every weight it looks
+/// up by name: the four projections (any quant `hc_matmul` supports) and the
+/// F32 Q/K per-head norms. A QSA/indexer layer is handled entirely on the host
+/// (the device block declines it), so its indexer weights are not probed. A
+/// missing required weight fails init — engaging Task 3's degrade — instead of
+/// erroring on the first attention layer at forward time.
+fn require_attn_residency(
+    store: &GpuWeightStore,
+    attn: &Qwen4ExpAttention,
+    what: &str,
+) -> BackendResult<()> {
+    let probe = |linear: &Linear, label: &str| -> BackendResult<()> {
+        hc_weight(store, linear, &format!("{what} {label}")).map_err(|e| {
+            BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
+        })?;
+        Ok(())
+    };
+    if attn.indexer.is_some() {
+        return Ok(());
+    }
+    probe(&attn.wq, "attn_q")?;
+    probe(&attn.wk, "attn_k")?;
+    probe(&attn.wv, "attn_v")?;
+    probe(&attn.wo, "attn_output")?;
+    for (t, label) in [
+        (&attn.q_norm.weight, "attn_q_norm.weight"),
+        (&attn.k_norm.weight, "attn_k_norm.weight"),
+    ] {
+        let name = t.name().ok_or_else(|| {
+            BackendError::OperationFailed(format!(
+                "qwen4exp fused: {what} {label} has no tensor name"
+            ))
+        })?;
+        if store.get(name).is_none() {
+            return Err(BackendError::OperationFailed(format!(
+                "qwen4exp fused: {what} {label} {name:?} is not device-resident (f32)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Probe that a MoE layer's device block has the expert weights it looks up:
+/// every resident routed expert's three projections and every shared expert's,
+/// all required (the block runs the routed experts itself). A missing one fails
+/// init — engaging Task 3's degrade — instead of erroring mid-forward. A
+/// streamed bank has no resident experts, so the device block declines it and
+/// nothing is probed.
+fn require_moe_residency(store: &GpuWeightStore, ffn: &FfnLayer, what: &str) -> BackendResult<()> {
+    let FfnLayer::Moe(moe) = ffn else {
+        return Ok(());
+    };
+    let probe = |t: &Tensor, label: &str| -> BackendResult<()> {
+        hc_weight_tensor(store, t, &format!("{what} {label}")).map_err(|e| {
+            BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
+        })?;
+        Ok(())
+    };
+    if let Some(routed) = moe.experts.as_resident() {
+        for (e, expert) in routed.iter().enumerate() {
+            probe(&expert.gate_proj, &format!("expert {e} gate"))?;
+            probe(&expert.up_proj, &format!("expert {e} up"))?;
+            probe(&expert.down_proj, &format!("expert {e} down"))?;
+        }
+    }
+    for (e, expert) in moe.shared_experts.iter().enumerate() {
+        probe(&expert.gate_proj, &format!("shared expert {e} gate"))?;
+        probe(&expert.up_proj, &format!("shared expert {e} up"))?;
+        probe(&expert.down_proj, &format!("shared expert {e} down"))?;
+    }
     Ok(())
 }
 
@@ -418,6 +505,223 @@ impl DnDevice {
     }
 }
 
+/// Per-dense-attention-layer device state: a device-resident KV cache plus the
+/// per-token staging the attention block reuses. The cache cells past the
+/// current position are never read (`flash_attention_cached` loops `0..=pos`),
+/// so — like the host cache — a reset only needs to rewind the write cursor,
+/// which is the caller's `position`; no zeroing is required.
+struct AttnDeviceState {
+    /// `[num_kv_heads, max_seq_len, head_dim]` key cache.
+    k_cache: CudaSlice<f32>,
+    /// `[num_kv_heads, max_seq_len, head_dim]` value cache.
+    v_cache: CudaSlice<f32>,
+    /// `[n_embd]` current input column.
+    x: CudaSlice<f32>,
+    /// `[2 * num_heads * head_dim]` raw `[q | gate]` projection.
+    q_raw: CudaSlice<f32>,
+    /// `[num_heads * head_dim]` query.
+    q: CudaSlice<f32>,
+    /// `[num_heads * head_dim]` per-head output gate.
+    gate: CudaSlice<f32>,
+    /// `[num_kv_heads * head_dim]` key.
+    k: CudaSlice<f32>,
+    /// `[num_kv_heads * head_dim]` value.
+    v: CudaSlice<f32>,
+    /// `[num_heads * head_dim]` attention output.
+    attn: CudaSlice<f32>,
+    /// `[num_heads * head_dim]` `sigmoid(gate) * attn`.
+    gated: CudaSlice<f32>,
+    /// `[n_embd]` output projection.
+    out: CudaSlice<f32>,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rope_dims: usize,
+    max_seq: usize,
+    /// Absolute tensor-name identity of the layer's `attn_q` weight, checked
+    /// against the layer the hook was handed so a shunted layer slice cannot
+    /// silently read another layer's KV cache.
+    id: String,
+}
+
+impl AttnDeviceState {
+    fn new(
+        stream: &Arc<CudaStream>,
+        attn: &Qwen4ExpAttention,
+        n_embd: usize,
+        max_seq: usize,
+        id: String,
+    ) -> BackendResult<Self> {
+        let hd = attn.head_dim;
+        let nh = attn.num_heads;
+        let nkv = attn.num_kv_heads;
+        if n_embd == 0 || hd == 0 || nh == 0 || nkv == 0 || max_seq == 0 {
+            return Err(BackendError::OperationFailed(format!(
+                "qwen4exp fused attn: invalid geometry (n_embd={n_embd}, heads={nh}, \
+                 kv_heads={nkv}, head_dim={hd}, max_seq={max_seq})"
+            )));
+        }
+        if !nh.is_multiple_of(nkv) {
+            return Err(BackendError::OperationFailed(format!(
+                "qwen4exp fused attn: {nh} query heads over {nkv} KV heads"
+            )));
+        }
+        let kv_len = nkv
+            .checked_mul(max_seq)
+            .and_then(|v| v.checked_mul(hd))
+            .ok_or_else(|| {
+                BackendError::AllocationFailed("qwen4exp attn cache size overflow".into())
+            })?;
+        Ok(Self {
+            k_cache: alloc_f32(stream, kv_len, "qwen4exp attn k_cache")?,
+            v_cache: alloc_f32(stream, kv_len, "qwen4exp attn v_cache")?,
+            x: alloc_f32(stream, n_embd, "qwen4exp attn x")?,
+            q_raw: alloc_f32(stream, 2 * nh * hd, "qwen4exp attn q_raw")?,
+            q: alloc_f32(stream, nh * hd, "qwen4exp attn q")?,
+            gate: alloc_f32(stream, nh * hd, "qwen4exp attn gate")?,
+            k: alloc_f32(stream, nkv * hd, "qwen4exp attn k")?,
+            v: alloc_f32(stream, nkv * hd, "qwen4exp attn v")?,
+            attn: alloc_f32(stream, nh * hd, "qwen4exp attn attn")?,
+            gated: alloc_f32(stream, nh * hd, "qwen4exp attn gated")?,
+            out: alloc_f32(stream, n_embd, "qwen4exp attn out")?,
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            rope_dims: attn.rope_dims,
+            max_seq,
+            id,
+        })
+    }
+}
+
+/// The fused engine's device dense-attention state: one [`AttnDeviceState`] per
+/// dense-attention layer, `None` on GDN and QSA/indexer layers (both stay
+/// host-orchestrated). The RoPE inverse-frequency table is shared across
+/// layers.
+struct AttnDevice {
+    layers: Vec<Option<AttnDeviceState>>,
+    /// `[rope_dims/2]` inverse frequencies with `freq_scale` folded in.
+    inv_freq: CudaSlice<f32>,
+    inv_len: usize,
+    /// Set when the device block cannot be used; the hook then declines
+    /// attention, so the forward falls back to the host path.
+    disabled: bool,
+    /// Device dense-attention blocks actually executed; a test asserts this
+    /// reaches the model's dense-attention-layer count so a silent host
+    /// fallback cannot let the device path look green.
+    #[cfg(test)]
+    calls: usize,
+}
+
+impl AttnDevice {
+    fn new(stream: &Arc<CudaStream>, model: &Qwen4ExpModel, n_embd: usize) -> BackendResult<Self> {
+        let config = model.config();
+        let inv = qwen4exp_attention_inv_freq(config);
+        if inv.is_empty() {
+            return Err(BackendError::OperationFailed(
+                "qwen4exp fused attn: empty RoPE inverse-frequency table".into(),
+            ));
+        }
+        let mut layers = Vec::with_capacity(model.layers().len());
+        for layer in model.layers() {
+            match &layer.mixer {
+                // Dense attention only; a QSA/indexer layer stays host-only.
+                Qwen4ExpMixer::Attn(a) if a.indexer.is_none() => {
+                    let id =
+                        a.wq.weight
+                            .name()
+                            .ok_or_else(|| {
+                                BackendError::OperationFailed(
+                                    "qwen4exp fused attn: attn_q weight has no name to key device \
+                                 state"
+                                        .into(),
+                                )
+                            })?
+                            .to_string();
+                    layers.push(Some(AttnDeviceState::new(
+                        stream,
+                        a,
+                        n_embd,
+                        config.max_seq_len,
+                        id,
+                    )?));
+                }
+                _ => layers.push(None),
+            }
+        }
+        let inv_len = inv.len();
+        let inv_freq = stream.clone_htod(&inv).map_err(|e| {
+            BackendError::AllocationFailed(format!("qwen4exp fused attn inv_freq: {e}"))
+        })?;
+        Ok(Self {
+            layers,
+            inv_freq,
+            inv_len,
+            disabled: false,
+            #[cfg(test)]
+            calls: 0,
+        })
+    }
+}
+
+/// The fused engine's device MoE state. Scratch is shared across every layer
+/// (the forward is sequential), sized to the model's largest expert geometry.
+struct MoeDevice {
+    /// Largest expert intermediate width (routed or shared).
+    ff: usize,
+    /// `[n_embd]` current input column.
+    x: CudaSlice<f32>,
+    /// `[ff]` gate projection.
+    gate: CudaSlice<f32>,
+    /// `[ff]` `silu(gate)`.
+    act: CudaSlice<f32>,
+    /// `[ff]` up projection.
+    up: CudaSlice<f32>,
+    /// `[ff]` `act * up`.
+    inter: CudaSlice<f32>,
+    /// `[n_embd]` one expert's down projection.
+    expert_out: CudaSlice<f32>,
+    /// `[n_embd]` weighted accumulation across routed + shared experts.
+    acc: CudaSlice<f32>,
+    /// Set when the device block cannot be used; the hook then declines MoE.
+    disabled: bool,
+    /// Device MoE blocks actually executed (test-only counter).
+    #[cfg(test)]
+    calls: usize,
+}
+
+impl MoeDevice {
+    fn new(stream: &Arc<CudaStream>, model: &Qwen4ExpModel, n_embd: usize) -> BackendResult<Self> {
+        let mut max_ff = 1usize;
+        for layer in model.layers() {
+            let FfnLayer::Moe(moe) = &layer.ffn else {
+                continue;
+            };
+            if let Some(routed) = moe.experts.as_resident() {
+                for e in routed {
+                    max_ff = max_ff.max(e.gate_proj.shape().get(1).copied().unwrap_or(0));
+                }
+            }
+            for e in &moe.shared_experts {
+                max_ff = max_ff.max(e.gate_proj.shape().get(1).copied().unwrap_or(0));
+            }
+        }
+        Ok(Self {
+            ff: max_ff,
+            x: alloc_f32(stream, n_embd, "qwen4exp moe x")?,
+            gate: alloc_f32(stream, max_ff, "qwen4exp moe gate")?,
+            act: alloc_f32(stream, max_ff, "qwen4exp moe act")?,
+            up: alloc_f32(stream, max_ff, "qwen4exp moe up")?,
+            inter: alloc_f32(stream, max_ff, "qwen4exp moe inter")?,
+            expert_out: alloc_f32(stream, n_embd, "qwen4exp moe expert_out")?,
+            acc: alloc_f32(stream, n_embd, "qwen4exp moe acc")?,
+            disabled: false,
+            #[cfg(test)]
+            calls: 0,
+        })
+    }
+}
+
 /// [`Qwen4ExpHcHook`] implementor backing the fused engine: copies the host
 /// residual through the persistent scratch and runs the Task-1 device kernels
 /// for the hyper-connection read/write. The rest of the layer's ops stay on
@@ -426,6 +730,8 @@ struct HcDeviceHook<'a> {
     backend: &'a CudaBackend,
     scratch: &'a mut Scratch,
     dn: &'a mut DnDevice,
+    attn: &'a mut AttnDevice,
+    moe: &'a mut MoeDevice,
     n_embd: usize,
     max_t: usize,
 }
@@ -859,6 +1165,621 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
             .map(Some)
             .map_err(Into::into)
     }
+
+    /// Run the whole dense-attention block on the device: Q/K/V projections
+    /// from the resident weights, `split_q_gate` + `qk_norm_per_head` + the
+    /// leading NeoX RoPE, a device-resident KV cache, `flash_attention_cached`,
+    /// the per-head sigmoid gate and the output projection. Only the input
+    /// column and the output column cross the bus. Returns `Ok(None)` for a
+    /// QSA/indexer layer (host-only) or when the block is disabled, so the
+    /// caller falls back to the host `mixer_forward`.
+    fn attn_forward(
+        &mut self,
+        layer_idx: usize,
+        attn: &Qwen4ExpAttention,
+        mixed: &Tensor,
+        base_pos: usize,
+        inv_freq: &[f32],
+        _backend: &dyn Backend,
+    ) -> ModelResult<Option<Tensor>> {
+        if self.attn.disabled || attn.indexer.is_some() {
+            return Ok(None);
+        }
+        let n_embd = self.n_embd;
+        let shape = mixed.shape();
+        if shape.len() != 2 || shape[0] != n_embd {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "attn mixed".into(),
+                expected: vec![n_embd, 0],
+                got: shape.to_vec(),
+            });
+        }
+        let t = shape[1];
+        if t == 0 || t > self.max_t {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp fused attn: token count {t} outside 1..={}",
+                self.max_t
+            )));
+        }
+        if inv_freq.len() != self.attn.inv_len {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp fused attn: RoPE table length {} disagrees with the device table {}",
+                inv_freq.len(),
+                self.attn.inv_len
+            )));
+        }
+        #[cfg(test)]
+        {
+            self.attn.calls += 1;
+        }
+
+        let store = self.backend.gpu_weights.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp fused engine has no resident weights".into())
+        })?;
+        let stream = Arc::clone(&self.backend.stream);
+        let kernels = &self.backend.kernels;
+        let hd = attn.head_dim;
+        let nh = attn.num_heads;
+        let nkv = attn.num_kv_heads;
+        let rope_dims = attn.rope_dims;
+
+        let wq = hc_weight(store, &attn.wq, "attn_q")?;
+        let wk = hc_weight(store, &attn.wk, "attn_k")?;
+        let wv = hc_weight(store, &attn.wv, "attn_v")?;
+        let wo = hc_weight(store, &attn.wo, "attn_output")?;
+        let q_norm = f32_view(store, &attn.q_norm.weight, "attn_q_norm.weight")?;
+        let k_norm = f32_view(store, &attn.k_norm.weight, "attn_k_norm.weight")?;
+
+        let state = self
+            .attn
+            .layers
+            .get_mut(layer_idx)
+            .and_then(|s| s.as_mut())
+            .ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "qwen4exp fused attn: layer {layer_idx} has no device attention state"
+                ))
+            })?;
+        let expected_id = attn.wq.weight.name().ok_or_else(|| {
+            ModelError::ConfigError(
+                "qwen4exp fused attn: attn_q weight has no name to key device state".into(),
+            )
+        })?;
+        if state.id != expected_id {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp fused attn: layer_idx {layer_idx} addresses device state for {:?} but \
+                 was handed {:?}; the hook was given a different layer slice",
+                state.id, expected_id
+            )));
+        }
+        if state.num_heads != nh
+            || state.num_kv_heads != nkv
+            || state.head_dim != hd
+            || state.rope_dims != rope_dims
+        {
+            return Err(ModelError::ConfigError(
+                "qwen4exp fused attn: device geometry disagrees with the layer".into(),
+            ));
+        }
+
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let md = mixed.as_f32()?;
+        let mut out = vec![0.0f32; n_embd * t];
+        let half_rope = rope_dims / 2;
+        for ti in 0..t {
+            let pos = base_pos + ti;
+            let col: Vec<f32> = (0..n_embd).map(|e| md[e * t + ti]).collect();
+            stream
+                .memcpy_htod(&col, &mut state.x.slice_mut(..n_embd))
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused attn htod x: {e}"
+                    )))
+                })?;
+
+            CudaKernels::hc_matmul(
+                kernels,
+                &stream,
+                &wq,
+                &state.x.slice(..n_embd),
+                &mut state.q_raw.slice_mut(..2 * nh * hd),
+                n_embd,
+                2 * nh * hd,
+                1,
+            )
+            .map_err(ModelError::Backend)?;
+
+            // Split the interleaved `[q_h | gate_h]` wq output per head.
+            {
+                let cfg = LaunchConfig {
+                    grid_dim: (nh as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                crate::launch_kernel!(
+                    stream,
+                    kernels.split_q_gate,
+                    cfg,
+                    &state.q_raw,
+                    &mut state.q,
+                    &mut state.gate,
+                    &(nh as i32),
+                    &(hd as i32),
+                    &(hd as i32)
+                )
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused attn split_q_gate: {e}"
+                    )))
+                })?;
+            }
+
+            // Per-head RMS norm on Q and K.
+            {
+                let block = 256.min(hd.next_power_of_two()) as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: (nh as u32, 1, 1),
+                    block_dim: (block, 1, 1),
+                    shared_mem_bytes: block * 4,
+                };
+                crate::launch_kernel!(
+                    stream,
+                    kernels.qk_norm_per_head,
+                    cfg,
+                    &mut state.q,
+                    &q_norm,
+                    &attn.q_norm.eps,
+                    &(nh as i32),
+                    &(hd as i32),
+                    &(hd as i32)
+                )
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused attn q_norm: {e}"
+                    )))
+                })?;
+            }
+
+            CudaKernels::hc_matmul(
+                kernels,
+                &stream,
+                &wk,
+                &state.x.slice(..n_embd),
+                &mut state.k.slice_mut(..nkv * hd),
+                n_embd,
+                nkv * hd,
+                1,
+            )
+            .map_err(ModelError::Backend)?;
+            {
+                let block = 256.min(hd.next_power_of_two()) as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: (nkv as u32, 1, 1),
+                    block_dim: (block, 1, 1),
+                    shared_mem_bytes: block * 4,
+                };
+                crate::launch_kernel!(
+                    stream,
+                    kernels.qk_norm_per_head,
+                    cfg,
+                    &mut state.k,
+                    &k_norm,
+                    &attn.k_norm.eps,
+                    &(nkv as i32),
+                    &(hd as i32),
+                    &(hd as i32)
+                )
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused attn k_norm: {e}"
+                    )))
+                })?;
+            }
+
+            CudaKernels::hc_matmul(
+                kernels,
+                &stream,
+                &wv,
+                &state.x.slice(..n_embd),
+                &mut state.v.slice_mut(..nkv * hd),
+                n_embd,
+                nkv * hd,
+                1,
+            )
+            .map_err(ModelError::Backend)?;
+
+            // Leading-section NeoX RoPE (the real geometry is 64 of 256 dims).
+            {
+                let block = 256.min(half_rope).max(1) as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: ((nh + nkv) as u32, 1, 1),
+                    block_dim: (block, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                crate::launch_kernel!(
+                    stream,
+                    kernels.rope_leading,
+                    cfg,
+                    &self.attn.inv_freq,
+                    &mut state.q,
+                    &mut state.k,
+                    &(nh as i32),
+                    &(nkv as i32),
+                    &(hd as i32),
+                    &(rope_dims as i32),
+                    &(pos as i32)
+                )
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused attn rope_leading: {e}"
+                    )))
+                })?;
+            }
+
+            // Write the new K/V into the device cache at `pos`.
+            {
+                let total = nkv * hd;
+                let block = 256.min(total.next_power_of_two()) as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: (total.div_ceil(block as usize) as u32, 1, 1),
+                    block_dim: (block, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                crate::launch_kernel!(
+                    stream,
+                    kernels.update_kv_cache,
+                    cfg,
+                    &state.k,
+                    &state.v,
+                    &mut state.k_cache,
+                    &mut state.v_cache,
+                    &(nkv as i32),
+                    &(hd as i32),
+                    &(state.max_seq as i32),
+                    &(pos as i32)
+                )
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused attn update_kv_cache: {e}"
+                    )))
+                })?;
+            }
+
+            // Dense causal attention over cells `0..=pos`.
+            {
+                let block_attn = 256u32;
+                let shared = (hd + 256 + 4) * 4;
+                let cfg = LaunchConfig {
+                    grid_dim: (nh as u32, 1, 1),
+                    block_dim: (block_attn, 1, 1),
+                    shared_mem_bytes: shared as u32,
+                };
+                crate::launch_kernel!(
+                    stream,
+                    kernels.flash_attention_cached,
+                    cfg,
+                    &state.q,
+                    &state.k_cache,
+                    &state.v_cache,
+                    &mut state.attn,
+                    &(nh as i32),
+                    &(nkv as i32),
+                    &(hd as i32),
+                    &(state.max_seq as i32),
+                    &((pos + 1) as i32),
+                    &scale
+                )
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused attn flash_attention_cached: {e}"
+                    )))
+                })?;
+            }
+
+            // `gated = sigmoid(gate) * attn`.
+            {
+                let total = nh * hd;
+                let cfg = LaunchConfig {
+                    grid_dim: (total.div_ceil(256) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                crate::launch_kernel!(
+                    stream,
+                    kernels.attention_gate_sigmoid,
+                    cfg,
+                    &state.gate,
+                    &state.attn,
+                    &mut state.gated,
+                    &(total as i32)
+                )
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused attn gate: {e}"
+                    )))
+                })?;
+            }
+
+            CudaKernels::hc_matmul(
+                kernels,
+                &stream,
+                &wo,
+                &state.gated.slice(..nh * hd),
+                &mut state.out.slice_mut(..n_embd),
+                nh * hd,
+                n_embd,
+                1,
+            )
+            .map_err(ModelError::Backend)?;
+
+            let out_col = stream.clone_dtoh(&state.out.slice(..n_embd)).map_err(|e| {
+                ModelError::Backend(BackendError::OperationFailed(format!(
+                    "qwen4exp fused attn dtoh: {e}"
+                )))
+            })?;
+            for e in 0..n_embd {
+                out[e * t + ti] = out_col[e];
+            }
+        }
+        Tensor::from_f32(&out, vec![n_embd, t])
+            .map(Some)
+            .map_err(Into::into)
+    }
+
+    /// Run the MoE FFN on the device: host router selection (as `gpu_only.rs`
+    /// does), then each selected routed expert and each shared expert via the
+    /// resident weights with device `hc_matmul` + `silu_f32` + `mul_f32`, and a
+    /// device `scaled_add_f32` accumulation in selection order. Returns
+    /// `Ok(None)` for a non-MoE or streamed bank, an unsupported activation, or
+    /// when disabled, so the caller falls back to the host [`moe_forward`].
+    fn moe_forward(
+        &mut self,
+        _layer_idx: usize,
+        ffn: &FfnLayer,
+        mixed: &Tensor,
+        n: usize,
+        _backend: &dyn Backend,
+    ) -> ModelResult<Option<Tensor>> {
+        if self.moe.disabled {
+            return Ok(None);
+        }
+        let FfnLayer::Moe(moe) = ffn else {
+            return Ok(None);
+        };
+        let Some(residents) = moe.experts.as_resident() else {
+            return Ok(None);
+        };
+        if residents
+            .iter()
+            .chain(moe.shared_experts.iter())
+            .any(|e| e.use_gelu || e.swiglu_limit > 0.0)
+        {
+            return Ok(None);
+        }
+        let n_embd = self.n_embd;
+        let shape = mixed.shape();
+        if shape.len() != 2 || shape[0] != n_embd || shape[1] != n {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "moe mixed".into(),
+                expected: vec![n_embd, n],
+                got: shape.to_vec(),
+            });
+        }
+        if n == 0 || n > self.max_t {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp fused moe: token count {n} outside 1..={}",
+                self.max_t
+            )));
+        }
+        #[cfg(test)]
+        {
+            self.moe.calls += 1;
+        }
+
+        let store = self.backend.gpu_weights.as_ref().ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp fused engine has no resident weights".into())
+        })?;
+        let stream = Arc::clone(&self.backend.stream);
+        let kernels = &self.backend.kernels;
+        let md = mixed.as_f32()?;
+        let mut out = vec![0.0f32; n_embd * n];
+        for ti in 0..n {
+            let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + ti]).collect();
+            // Router selection exactly as the host `MoeLayer::forward` does, so
+            // the expert set and weights are bit-identical to the CPU path; the
+            // device block only replaces the expert matmuls.
+            let input_t = Tensor::from_f32(&col, vec![n_embd])?;
+            let selection = moe.router.route(&input_t).map_err(ModelError::Backend)?;
+            let indices = &selection.indices[0];
+            let weights = &selection.weights[0];
+
+            stream
+                .memcpy_htod(&col, &mut self.moe.x.slice_mut(..n_embd))
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused moe htod x: {e}"
+                    )))
+                })?;
+            stream.memset_zeros(&mut self.moe.acc).map_err(|e| {
+                ModelError::Backend(BackendError::OperationFailed(format!(
+                    "qwen4exp fused moe acc reset: {e}"
+                )))
+            })?;
+
+            for (position, &eid) in indices.iter().enumerate() {
+                let expert = &residents[eid];
+                let ff = expert.gate_proj.shape().get(1).copied().unwrap_or(0);
+                if ff == 0 || ff > self.moe.ff {
+                    return Err(ModelError::ConfigError(format!(
+                        "qwen4exp fused moe: expert {eid} intermediate {ff} outside 1..={}",
+                        self.moe.ff
+                    )));
+                }
+                let gate_w = hc_weight_tensor(store, &expert.gate_proj, "moe expert gate")?;
+                let up_w = hc_weight_tensor(store, &expert.up_proj, "moe expert up")?;
+                let down_w = hc_weight_tensor(store, &expert.down_proj, "moe expert down")?;
+                run_expert_device(
+                    self.moe,
+                    &stream,
+                    kernels,
+                    &gate_w,
+                    &up_w,
+                    &down_w,
+                    ff,
+                    n_embd,
+                    weights[position],
+                )?;
+            }
+
+            if !moe.shared_experts.is_empty() {
+                let gate_scale = match &moe.shared_expert_gate {
+                    Some(gate_w) => {
+                        let gw = gate_w.as_f32()?;
+                        let len = n_embd.min(gw.len());
+                        let dot = crate::backend::cpu::simd::dot_f32(&col[..len], &gw[..len]);
+                        1.0 / (1.0 + (-dot).exp())
+                    }
+                    None => 1.0,
+                };
+                for expert in &moe.shared_experts {
+                    let ff = expert.gate_proj.shape().get(1).copied().unwrap_or(0);
+                    if ff == 0 || ff > self.moe.ff {
+                        return Err(ModelError::ConfigError(format!(
+                            "qwen4exp fused moe: shared expert intermediate {ff} outside 1..={}",
+                            self.moe.ff
+                        )));
+                    }
+                    let gate_w = hc_weight_tensor(store, &expert.gate_proj, "moe shared gate")?;
+                    let up_w = hc_weight_tensor(store, &expert.up_proj, "moe shared up")?;
+                    let down_w = hc_weight_tensor(store, &expert.down_proj, "moe shared down")?;
+                    run_expert_device(
+                        self.moe, &stream, kernels, &gate_w, &up_w, &down_w, ff, n_embd, gate_scale,
+                    )?;
+                }
+            }
+
+            let out_col = stream
+                .clone_dtoh(&self.moe.acc.slice(..n_embd))
+                .map_err(|e| {
+                    ModelError::Backend(BackendError::OperationFailed(format!(
+                        "qwen4exp fused moe dtoh: {e}"
+                    )))
+                })?;
+            for e in 0..n_embd {
+                out[e * n + ti] = out_col[e];
+            }
+        }
+        Tensor::from_f32(&out, vec![n_embd, n])
+            .map(Some)
+            .map_err(Into::into)
+    }
+}
+
+/// One expert's `down(silu(gate(x)) * up(x))`, scaled by `scale` and added into
+/// the MoE accumulator. `x` is `[n_embd]` in `moe.x`. The per-expert matmuls
+/// use the same resident weights the per-op path dispatched by name.
+#[allow(clippy::too_many_arguments)]
+fn run_expert_device(
+    moe: &mut MoeDevice,
+    stream: &Arc<CudaStream>,
+    kernels: &CudaKernels,
+    gate_w: &HcWeight<'_>,
+    up_w: &HcWeight<'_>,
+    down_w: &HcWeight<'_>,
+    ff: usize,
+    n_embd: usize,
+    scale: f32,
+) -> ModelResult<()> {
+    CudaKernels::hc_matmul(
+        kernels,
+        stream,
+        gate_w,
+        &moe.x.slice(..n_embd),
+        &mut moe.gate.slice_mut(..ff),
+        n_embd,
+        ff,
+        1,
+    )
+    .map_err(ModelError::Backend)?;
+
+    let silu_cfg = LaunchConfig {
+        grid_dim: (ff.div_ceil(256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    crate::launch_kernel!(
+        stream,
+        kernels.silu_f32,
+        silu_cfg,
+        &moe.gate,
+        &mut moe.act,
+        &(ff as i32)
+    )
+    .map_err(|e| {
+        ModelError::Backend(BackendError::OperationFailed(format!(
+            "qwen4exp fused moe silu: {e}"
+        )))
+    })?;
+
+    CudaKernels::hc_matmul(
+        kernels,
+        stream,
+        up_w,
+        &moe.x.slice(..n_embd),
+        &mut moe.up.slice_mut(..ff),
+        n_embd,
+        ff,
+        1,
+    )
+    .map_err(ModelError::Backend)?;
+
+    crate::launch_kernel!(
+        stream,
+        kernels.mul_f32,
+        silu_cfg,
+        &moe.act,
+        &moe.up,
+        &mut moe.inter,
+        &(ff as i32)
+    )
+    .map_err(|e| {
+        ModelError::Backend(BackendError::OperationFailed(format!(
+            "qwen4exp fused moe mul: {e}"
+        )))
+    })?;
+
+    CudaKernels::hc_matmul(
+        kernels,
+        stream,
+        down_w,
+        &moe.inter.slice(..ff),
+        &mut moe.expert_out.slice_mut(..n_embd),
+        ff,
+        n_embd,
+        1,
+    )
+    .map_err(ModelError::Backend)?;
+
+    let add_cfg = LaunchConfig {
+        grid_dim: (n_embd.div_ceil(256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    crate::launch_kernel!(
+        stream,
+        kernels.scaled_add_f32,
+        add_cfg,
+        &mut moe.acc,
+        &moe.expert_out,
+        &scale,
+        &(n_embd as i32)
+    )
+    .map_err(|e| {
+        ModelError::Backend(BackendError::OperationFailed(format!(
+            "qwen4exp fused moe scaled_add: {e}"
+        )))
+    })?;
+    Ok(())
 }
 
 /// Fused Qwen3.8-Flash-Next inference engine (single sequence).
@@ -870,6 +1791,8 @@ pub(crate) struct Qwen4ExpGpuInference {
     ctx: crate::model::InferenceContext,
     scratch: Scratch,
     dn: DnDevice,
+    attn: AttnDevice,
+    moe: MoeDevice,
     n_embd: usize,
     vocab: usize,
     max_t: usize,
@@ -943,6 +1866,10 @@ impl Qwen4ExpGpuInference {
                 if let Qwen4ExpMixer::Gdn(dn) = &layer.mixer {
                     require_dn_residency(store, dn, &format!("layer {i} gdn"))?;
                 }
+                if let Qwen4ExpMixer::Attn(a) = &layer.mixer {
+                    require_attn_residency(store, a, &format!("layer {i} attn"))?;
+                }
+                require_moe_residency(store, &layer.ffn, &format!("layer {i} moe"))?;
             }
         }
 
@@ -950,6 +1877,8 @@ impl Qwen4ExpGpuInference {
         let hc = model.hc_count();
         let scratch = Scratch::new(&backend.stream, n_embd, hc, max_batch)?;
         let dn = DnDevice::new(&backend.stream, &model, n_embd)?;
+        let attn = AttnDevice::new(&backend.stream, &model, n_embd)?;
+        let moe = MoeDevice::new(&backend.stream, &model, n_embd)?;
         let ctx = model.create_context(Arc::clone(&backend) as Arc<dyn Backend>);
         Ok(Self {
             backend,
@@ -957,6 +1886,8 @@ impl Qwen4ExpGpuInference {
             ctx,
             scratch,
             dn,
+            attn,
+            moe,
             n_embd,
             vocab,
             max_t: max_batch,
@@ -970,6 +1901,8 @@ impl Qwen4ExpGpuInference {
             backend: &self.backend,
             scratch: &mut self.scratch,
             dn: &mut self.dn,
+            attn: &mut self.attn,
+            moe: &mut self.moe,
             n_embd: self.n_embd,
             max_t: self.max_t,
         };
@@ -1389,6 +2322,208 @@ mod tests {
         assert!(
             err.to_string().contains("outside 1..=1"),
             "chunk-cap error should name the bound, got: {err}"
+        );
+    }
+
+    /// Count the fixture's dense-attention, QSA and MoE layers; a test uses
+    /// these to assert exactly which blocks ran on device.
+    fn layer_counts(model: &Qwen4ExpModel) -> (usize, usize, usize) {
+        let mut dense = 0usize;
+        let mut qsa = 0usize;
+        let mut moe = 0usize;
+        for layer in model.layers() {
+            match &layer.mixer {
+                Qwen4ExpMixer::Attn(a) if a.indexer.is_none() => dense += 1,
+                Qwen4ExpMixer::Attn(_) => qsa += 1,
+                Qwen4ExpMixer::Gdn(_) => {}
+            }
+            if matches!(&layer.ffn, FfnLayer::Moe(_)) {
+                moe += 1;
+            }
+        }
+        (dense, qsa, moe)
+    }
+
+    /// A parity test alone cannot distinguish the device block from a silent
+    /// host fallback, so pin it: on a dense (`ratio == 0`) fixture every
+    /// attention and MoE layer runs on device, the device KV cache advances off
+    /// zero, and disabling the blocks stops the counters while the host
+    /// fallback still matches CPU.
+    #[test]
+    fn fused_engine_runs_attn_and_moe_on_device() {
+        if !cuda_present_or_skip("qwen4exp device attn+moe") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp_dense.gguf");
+        // ratio 0 => dense attention (the real checkpoint's only kind).
+        write_qwen4exp_model_gguf(&path, 8, 1, 0);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let (dense, qsa, moe_layers) = layer_counts(&model);
+        assert!(
+            dense > 0,
+            "the dense fixture must carry a dense-attention layer"
+        );
+        assert_eq!(qsa, 0, "ratio 0 must not build a QSA layer");
+        assert!(moe_layers > 0, "the fixture must carry MoE layers");
+
+        let mut engine = Qwen4ExpGpuInference::from_model(model, 1).expect("fused engine builds");
+        assert!(!engine.attn.disabled && !engine.moe.disabled);
+        assert_eq!(engine.attn.calls, 0);
+        assert_eq!(engine.moe.calls, 0);
+
+        engine.prefill_token(7).unwrap();
+        assert_eq!(
+            engine.attn.calls, dense,
+            "one token must run each of the {dense} dense attention layers on device"
+        );
+        assert_eq!(
+            engine.moe.calls, moe_layers,
+            "one token must run each of the {moe_layers} MoE layers on device"
+        );
+
+        // The device KV cache must have advanced off zero, proving the
+        // stateful device block produced the output, not the host cache.
+        let stream = Arc::clone(&engine.backend.stream);
+        let attn_state = engine
+            .attn
+            .layers
+            .iter()
+            .flatten()
+            .next()
+            .expect("a dense attention layer state");
+        let kv_head = attn_state.num_kv_heads * attn_state.head_dim;
+        let k = stream
+            .clone_dtoh(&attn_state.k_cache.slice(..kv_head))
+            .unwrap();
+        assert!(
+            k.iter().any(|v| *v != 0.0),
+            "device KV cache must have advanced off zero"
+        );
+
+        // Disable both blocks: the counters must stop and the host fallback
+        // (reset rewinds the host cache to position 0) must still match CPU.
+        engine.reset();
+        engine.attn.disabled = true;
+        engine.moe.disabled = true;
+        let attn_calls = engine.attn.calls;
+        let moe_calls = engine.moe.calls;
+        let fallback = engine.forward(7).unwrap();
+        assert_eq!(
+            engine.attn.calls, attn_calls,
+            "no device attention block may run after disabling"
+        );
+        assert_eq!(
+            engine.moe.calls, moe_calls,
+            "no device MoE block may run after disabling"
+        );
+        assert!(fallback.iter().all(|v| v.is_finite()));
+
+        let cpu_loader = ModelLoader::load(&path).unwrap();
+        let cpu_model = build_qwen4exp_model(&cpu_loader).unwrap();
+        let mut cpu_ctx = cpu_model.create_context(Arc::new(CpuBackend::new()) as Arc<dyn Backend>);
+        let cpu = cpu_model.forward(&[7], &mut cpu_ctx).unwrap();
+        let cpu = cpu.as_f32().unwrap();
+        let max_abs = fallback
+            .iter()
+            .zip(cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-3,
+            "host-fallback forward must match the CPU reference, max abs {max_abs}"
+        );
+    }
+
+    /// The fused engine must still match CPU end to end when the attention
+    /// layers run on device (a dense fixture), since the existing parity test's
+    /// QSA fixture leaves attention on the host.
+    #[test]
+    fn fused_engine_dense_attention_matches_cpu_forward() {
+        if !cuda_present_or_skip("qwen4exp dense fused parity") {
+            return;
+        }
+        let tokens = [1u32, 2, 3, 0, 2];
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp_dense.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 0);
+
+        let cpu_loader = ModelLoader::load(&path).unwrap();
+        let cpu_model = build_qwen4exp_model(&cpu_loader).unwrap();
+        let mut cpu_ctx = cpu_model.create_context(Arc::new(CpuBackend::new()) as Arc<dyn Backend>);
+        let cpu_logits = cpu_model.forward(&tokens, &mut cpu_ctx).unwrap();
+        let cpu_logits = cpu_logits.as_f32().unwrap().to_vec();
+
+        let gpu_loader = ModelLoader::load(&path).unwrap();
+        let gpu_model = build_qwen4exp_model(&gpu_loader).unwrap();
+        let mut engine =
+            Qwen4ExpGpuInference::from_model(gpu_model, 1).expect("fused engine builds");
+        let last = tokens.len() - 1;
+        for &t in &tokens[..last] {
+            engine.prefill_token(t).unwrap();
+        }
+        let fused = engine.forward(tokens[last]).unwrap();
+
+        assert_eq!(fused.len(), cpu_logits.len(), "logit shape parity");
+        assert!(fused.iter().all(|v| v.is_finite()));
+        let max_abs = fused
+            .iter()
+            .zip(cpu_logits.iter())
+            .map(|(f, c)| (f - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-3,
+            "dense fused vs CPU logits must agree within 1e-3, max abs {max_abs}"
+        );
+        let argmax = |v: &[f32]| {
+            let mut best = 0usize;
+            for (i, &x) in v.iter().enumerate().skip(1) {
+                if x > v[best] {
+                    best = i;
+                }
+            }
+            best
+        };
+        assert_eq!(
+            argmax(&fused),
+            argmax(&cpu_logits),
+            "dense fused and CPU forwards must pick the same next token"
+        );
+    }
+
+    /// A QSA/indexer layer has no device attention path (the real checkpoint
+    /// has none): it must stay on the host, not silently run dense attention
+    /// where the indexer would select a sparse cell set. MoE still runs on
+    /// device.
+    #[test]
+    fn fused_engine_declines_qsa_layer_on_host() {
+        if !cuda_present_or_skip("qwen4exp QSA decline") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp_qsa.gguf");
+        // ratio 2 => layer 3 carries the QSA indexer.
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let (dense, qsa, moe_layers) = layer_counts(&model);
+        assert_eq!(dense, 0, "ratio 2 must not build a dense attention layer");
+        assert!(qsa > 0, "ratio 2 must build a QSA layer");
+
+        let mut engine = Qwen4ExpGpuInference::from_model(model, 1).expect("fused engine builds");
+        assert!(
+            engine.attn.layers.iter().all(|s| s.is_none()),
+            "a QSA layer must have no device attention state"
+        );
+        engine.prefill_token(7).unwrap();
+        assert_eq!(
+            engine.attn.calls, 0,
+            "no device attention block for a QSA layer"
+        );
+        assert_eq!(
+            engine.moe.calls, moe_layers,
+            "MoE layers still run on device behind a QSA attention layer"
         );
     }
 }
