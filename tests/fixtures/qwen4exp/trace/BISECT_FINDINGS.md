@@ -1,6 +1,15 @@
 # qwen4exp trace bisection — findings (2026-09-17)
 
-Diagnosis only; no production code changed, no commit.
+> **Status: CLOSED historical diagnosis.** Kept as the record of the bisection
+> method and the pre-fix numbers; do not read it as open work. Both findings it
+> raised are resolved. §2's position-indexed embedding lookup was fixed — the
+> token embedding is now gathered by token id. §3–4's layer-3 QSA residual was
+> traced to the oracle's default `flash_attn_type = AUTO`, which casts the
+> pinned F32 K/V to F16, not to a port bug (see `README.md` Provenance and the
+> QSA tie-break note). The current behaviour lives in `AGENTS.md`,
+> `docs/MODEL_COMPATIBILITY.md` and `CHANGELOG.md`.
+>
+> Originally: diagnosis only; no production code changed, no commit.
 
 ## 1. Four of the five Rust traces do not correspond to their probe prompt
 

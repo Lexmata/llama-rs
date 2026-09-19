@@ -81,6 +81,20 @@ The `n_ctx` / `n_batch` are 512 and the KV cache is pinned to **F32**
 `Qwen4ExpCache`; flash attention is disabled (see Provenance). Values in the
 traces are `float` printed with `%.9g`.
 
+### Regenerating the committed traces
+
+The whole sequence above — apply `llama-graph-cb-trace.patch`, configure and
+build with cmake, compile `qwen4exp_trace.cpp`, then emit one trace per row of
+`../manifest.txt` — is scripted in `apply_and_build.sh`:
+
+```sh
+# ./apply_and_build.sh <llama.cpp-dir> <fixture.gguf> <out-dir>
+./apply_and_build.sh ~/llama.cpp /tmp/qwen4exp-fixture.gguf /tmp/qwen4exp-traces
+```
+
+It expects `<llama.cpp-dir>` at `972d2313…` (it only warns, it does not stop, if
+the checkout is elsewhere) and writes `<out-dir>/probe_*.trace.csv`.
+
 ## Dump format
 
 ```
