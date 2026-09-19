@@ -3047,7 +3047,7 @@ async fn a_two_shard_local_pipeline_matches_single_node_on_qwen4exp() {
         d.as_f32().unwrap(),
         s.as_f32().unwrap(),
         vocab,
-        "qwen4exp batched prefill (5 rows)",
+        "qwen4exp chunked prefill (5 rows)",
     );
 
     // `hidden_states` must obey the trait contract (LAST token only,

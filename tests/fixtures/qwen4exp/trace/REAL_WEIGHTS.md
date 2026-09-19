@@ -1,5 +1,13 @@
 # qwen4exp on the real Q4_K_M checkpoint
 
+> **Chronological log.** This file is append-only evidence recorded as the port
+> progressed. Sections keep the state of the world when they were written, so
+> earlier sections can describe an implementation that later sections
+> supersede — e.g. the Phase 3 section says the fused `qwen4exp_gpu.rs` engine
+> is "not implemented", which the Phase 5 section below replaces. Read a
+> section as a dated record, not as current-state documentation; `AGENTS.md`
+> and `docs/MODEL_COMPATIBILITY.md` are the current-state sources.
+
 Validation of the `feature-qwen4exp-support` port against the real 28.4 GB
 `qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf` on the aarch64 box **spark1**,
 CPU-only. This records the chat-template coherence check and the real-weight

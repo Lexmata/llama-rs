@@ -3,12 +3,14 @@
 #
 # Same layer tiling as `cluster-qwen4exp-pipeline.toml` (0..24 on spark2,
 # 24..48 on spark3), but each shard uploads its own range's matmul weights to
-# the CUDA backend and runs the CPU-orchestrated forward through it. There is
-# no fused qwen4exp GPU engine, so this is a correctness/parity path and is
-# SLOWER than the CPU shards: every projection is a host<->device hop with no
-# kernel fusion. The coordinator's own head stays on CPU (do not pass `--gpu`
-# to `run`); `use_gpu = true` here is the flag the coordinator forwards to
-# each shard in `Configure`, and the shard must ALSO be started with `--gpu`.
+# the CUDA backend and runs the CPU-orchestrated forward through it. A
+# `local_load` shard has no fused engine — the single-node fused
+# `qwen4exp_gpu.rs` is not used for a ranged forward — so this is a
+# correctness/parity path and is SLOWER than the CPU shards: every projection
+# is a host<->device hop with no kernel fusion. The coordinator's own head
+# stays on CPU (do not pass `--gpu` to `run`); `use_gpu = true` here is the flag
+# the coordinator forwards to each shard in `Configure`, and the shard must ALSO
+# be started with `--gpu`.
 #
 # Each shard uploads only its own layer range (24 layers, ~half the checkpoint)
 # plus nothing else — the coordinator holds the embedding, `hc_head` and LM

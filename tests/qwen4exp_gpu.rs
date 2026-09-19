@@ -1,12 +1,14 @@
-//! CUDA (per-op) parity for Qwen3.8-Flash-Next (`qwen4exp`).
+//! CUDA parity for Qwen3.8-Flash-Next (`qwen4exp`).
 //!
-//! `select_qwen4exp_model` runs the CPU-orchestrated forward with every matmul
-//! uploaded to `CudaBackend` when `--gpu` is passed, and degrades to CPU (never
-//! failing the load) when no device or upload is available. These tests pin the
-//! device path to the CPU reference: the committed tiny synthetic fixture
-//! (same parameters the `tests/fixtures/qwen4exp/` reference logits were
-//! generated from), and — when `QWEN4EXP_REAL_MODEL` is set — the real Q4_K_M
-//! checkpoint.
+//! `select_qwen4exp_model` builds the CPU model and, when `--gpu` is passed,
+//! tries the fused `qwen4exp_gpu.rs` engine first, then the per-op CUDA backend
+//! (the CPU forward with every matmul dispatched to `CudaBackend`), then CPU;
+//! no tier fails the load. These tests pin the device tier to the CPU reference:
+//! the committed tiny synthetic fixture (same parameters the
+//! `tests/fixtures/qwen4exp/` reference logits were generated from), and — when
+//! `QWEN4EXP_REAL_MODEL` is set — the real Q4_K_M checkpoint. `--gpu` selects
+//! the fused engine, so the per-op forward is built explicitly against a
+//! `CudaBackend` and kept under its own tighter gate.
 //!
 //! Every test is `#[cfg(feature = "cuda")]` and needs a real device; run with:
 //!
@@ -17,9 +19,11 @@
 //! then a missing or broken device fails these tests instead of skipping, so a
 //! lost GPU (or a bad NVRTC include path) can never report the device path as
 //! green. The real-checkpoint case is additionally opt-in via
-//! `QWEN4EXP_REAL_MODEL` because the 28.4 GB file is not present everywhere,
-//! and the two arms load it resident one at a time (`LLAMA_RS_V41_E2E`
-//! precedent in `deepseek_e2e.rs`).
+//! `QWEN4EXP_REAL_MODEL` because the 28.4 GB file is not present everywhere
+//! (set `QWEN4EXP_REQUIRE_REAL_MODEL=1` on hosts that are supposed to run it:
+//! then an unset or missing file fails instead of skipping), and the two arms
+//! load it resident one at a time (`LLAMA_RS_V41_E2E` precedent in
+//! `deepseek_e2e.rs`).
 
 #![cfg(feature = "cuda")]
 
@@ -275,11 +279,24 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
         return; // cuda_available() already explained and (if required) panicked
     }
-    let Ok(path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
-        eprintln!("Skipping: set QWEN4EXP_REAL_MODEL to the qwen4exp GGUF to run this");
-        return;
+    let required = std::env::var("QWEN4EXP_REQUIRE_REAL_MODEL").ok().as_deref() == Some("1");
+    let path = match std::env::var("QWEN4EXP_REAL_MODEL") {
+        Ok(path) => path,
+        Err(_) => {
+            assert!(
+                !required,
+                "QWEN4EXP_REQUIRE_REAL_MODEL=1 but QWEN4EXP_REAL_MODEL is unset, so the \
+                 real-checkpoint parity test would skip instead of running"
+            );
+            eprintln!("Skipping: set QWEN4EXP_REAL_MODEL to the qwen4exp GGUF to run this");
+            return;
+        }
     };
     if !std::path::Path::new(&path).exists() {
+        assert!(
+            !required,
+            "QWEN4EXP_REQUIRE_REAL_MODEL=1 but QWEN4EXP_REAL_MODEL={path} does not exist"
+        );
         eprintln!("Skipping: QWEN4EXP_REAL_MODEL={path} does not exist");
         return;
     }
@@ -313,7 +330,7 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     eprintln!("qwen4exp real gpu={gpu_tokens:?}");
     assert_eq!(
         cpu_tokens, gpu_tokens,
-        "qwen4exp real-checkpoint CPU and per-op CUDA greedy streams must match"
+        "qwen4exp real-checkpoint CPU and fused-engine greedy streams must match"
     );
     // Sanity: the two paths compute the same function, so they cannot differ
     // grossly even if they are not bit-identical.
