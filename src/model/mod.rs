@@ -533,6 +533,29 @@ impl InferenceContext {
         }
     }
 
+    /// Create an inference context with **no** generic KV cache and no
+    /// recurrent state, for a model that owns all of its attention state
+    /// (Qwen4Exp's `Qwen4ExpState`) even when it has no recurrent layers. An
+    /// all-attention Qwen4Exp schedule still never reads `ctx.kv_cache`, so
+    /// the generic allocation would reserve the full
+    /// `num_layers x num_kv_heads x max_seq_len x (k+v)` block as dead weight.
+    /// A model that also has recurrent layers uses
+    /// [`new_with_recurrent_no_kv`](Self::new_with_recurrent_no_kv) instead.
+    pub fn new_no_kv(config: &ModelConfig, backend: Arc<dyn Backend>) -> Self {
+        Self {
+            kv_cache: build_kv_cache_with_layers(config, false),
+            backend,
+            position: 0,
+            recurrent_state: None,
+            tq_cache: None,
+            mla_cache: None,
+            mla_v4_cache: None,
+            v41_cache: None,
+            sequence_id: next_sequence_id(),
+            qwen4exp_state: None,
+        }
+    }
+
     /// Create inference context with recurrent state for SSM layers.
     /// `is_recurrent[i]` marks which layers are recurrent (DeltaNet or Mamba).
     pub fn new_with_recurrent(
@@ -831,6 +854,30 @@ mod tests {
         );
         assert_eq!(ctx.kv_cache.max_seq_len, 0);
         assert!(ctx.recurrent_state.is_some());
+    }
+
+    /// The no-recurrent no-KV variant (an all-attention Qwen4Exp schedule)
+    /// allocates no KV and leaves `recurrent_state` `None`.
+    #[test]
+    fn test_new_no_kv_allocates_nothing() {
+        let config = ModelConfig {
+            num_layers: 48,
+            num_kv_heads: 8,
+            max_seq_len: 262_144,
+            key_length: 128,
+            ..Default::default()
+        };
+        let ctx = InferenceContext::new_no_kv(
+            &config,
+            std::sync::Arc::from(crate::backend::default_backend()),
+        );
+        assert_eq!(ctx.kv_cache.num_layers, 0);
+        assert!(
+            ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty(),
+            "no per-layer tensor may be allocated"
+        );
+        assert_eq!(ctx.kv_cache.max_seq_len, 0);
+        assert!(ctx.recurrent_state.is_none());
     }
 
     #[test]

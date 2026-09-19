@@ -3590,7 +3590,12 @@ pub(crate) fn validate_hc_quant_weight(
     Ok(())
 }
 
-/// A hyper-connection projection weight on the device.
+/// A projection weight on the device, resolved through the `hc_matmul` path.
+///
+/// Despite the name (historical: the hyper-connection mixer was the first
+/// consumer) this is the weight type for **every** GDN, dense-attention and MoE
+/// projection the fused Qwen4Exp engine runs — the shared `vec_mat_*_rows`
+/// kernels are dtype-agnostic, so one type serves them all.
 ///
 /// `F32` carries the GGUF column-major `[in, out]` layout `vec_mat_f32` reads.
 /// `Quant` carries a quantized weight already in the transposed block layout
@@ -3662,9 +3667,11 @@ impl HcMixScratch {
 }
 
 impl CudaKernels {
-    /// Run one hyper-connection projection `out = x @ W` on device, using the
-    /// row-batched `vec_mat_*_rows` kernels so all `rows` tokens share one
-    /// launch. `k`/`n` are the GGUF `[in, out]` dimensions.
+    /// Run one projection `out = x @ W` on device, using the row-batched
+    /// `vec_mat_*_rows` kernels so all `rows` tokens share one launch. `k`/`n`
+    /// are the GGUF `[in, out]` dimensions. Used for every GDN,
+    /// dense-attention and MoE projection the fused Qwen4Exp engine runs, not
+    /// only the hyper-connection mixer.
     //
     // 8 args: kernels/stream/weight/x/out plus the three geometry scalars.
     #[allow(clippy::too_many_arguments)]
@@ -4787,8 +4794,21 @@ mod tests {
             return;
         };
         let (k, n, rows) = (512usize, 4usize, 2usize);
-        // Every dtype `hc_matmul` dispatches.
-        for dtype in [DType::Q4K, DType::Q6K, DType::Q5K, DType::Q4_0, DType::Q8_0] {
+        // Derive the cases from the single supported-set predicate rather than
+        // repeating the list a fourth time; a dtype the dispatch drops from
+        // `hc_matmul_supports_quant` is dropped here in lockstep.
+        let supported = [
+            DType::Q4K,
+            DType::Q6K,
+            DType::Q5K,
+            DType::Q4_0,
+            DType::Q8_0,
+            DType::Q2K, // unsupported: must be filtered out below
+        ];
+        for dtype in supported
+            .into_iter()
+            .filter(|d| hc_matmul_supports_quant(*d))
+        {
             let (q, deq) = quantize_weight(dtype, k, n, 1);
             let (transposed, _, _, _) =
                 crate::backend::cuda::dequant_weights::transpose_quantized_bytes("hc_quant", &q)
@@ -4858,6 +4878,114 @@ mod tests {
             err.to_string().contains("no GPU kernel"),
             "unexpected error: {err}"
         );
+        // The predicate the parity loop above derives its cases from must
+        // agree with the dispatch: Q2K has no kernel, so it is not "supported".
+        assert!(!hc_matmul_supports_quant(DType::Q2K));
+    }
+
+    /// Host reference transcribing `deltanet_conv1d_silu` element-for-element,
+    /// so a kernel change cannot pass on a self-consistent mistake.
+    fn host_deltanet_conv1d_silu(
+        conv_state: &mut [f32],
+        qkv_in: &[f32],
+        conv_w: &[f32],
+        channels: usize,
+        kernel_size: usize,
+    ) -> Vec<f32> {
+        let buf_len = kernel_size - 1;
+        let mut out = vec![0.0f32; channels];
+        for ch in 0..channels {
+            let mut sum = 0.0f32;
+            for ki in 0..buf_len {
+                sum += conv_state[ki * channels + ch] * conv_w[ch * kernel_size + ki];
+            }
+            sum += qkv_in[ch] * conv_w[ch * kernel_size + (kernel_size - 1)];
+            out[ch] = sum / (1.0 + (-sum).exp());
+            // Shift left, append current input.
+            for ki in 0..buf_len.saturating_sub(1) {
+                conv_state[ki * channels + ch] = conv_state[(ki + 1) * channels + ch];
+            }
+            conv_state[(buf_len - 1) * channels + ch] = qkv_in[ch];
+        }
+        out
+    }
+
+    /// Device `deltanet_conv1d_silu` against the host reference, plus its
+    /// validation arms: the fused GDN conv had no device-vs-host parity test,
+    /// so a ring-buffer or SiLU slip could hide behind the recurrent parity
+    /// test (which consumes the conv output but never checks it). A
+    /// non-symmetric geometry (`kernel_size != channels`) makes a
+    /// transpose/stride slip visible.
+    #[test]
+    fn device_deltanet_conv1d_silu_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("deltanet_conv1d_silu parity") else {
+            return;
+        };
+        let (channels, kernel_size) = (5usize, 3usize);
+        let state_len = (kernel_size - 1) * channels;
+
+        let state0 = rnd(state_len, 41);
+        let qkv = rnd(channels, 42);
+        let conv_w = rnd(channels * kernel_size, 43);
+
+        let mut host_state = state0.clone();
+        let expected =
+            host_deltanet_conv1d_silu(&mut host_state, &qkv, &conv_w, channels, kernel_size);
+
+        let mut d_state = htod(&stream, &state0);
+        let d_qkv = htod(&stream, &qkv);
+        let d_w = htod(&stream, &conv_w);
+        let mut d_out = alloc(&stream, channels);
+        kernels
+            .deltanet_conv1d_silu(
+                &stream,
+                &mut d_state.slice_mut(..),
+                &d_qkv.slice(..),
+                &d_w.slice(..),
+                &mut d_out.slice_mut(..),
+                channels,
+                kernel_size,
+            )
+            .expect("device deltanet_conv1d_silu");
+
+        let got = dtoh(&stream, &d_out.slice(..));
+        let got_state = dtoh(&stream, &d_state.slice(..));
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "device conv output must be finite"
+        );
+        let out_diff = max_diff(&got, &expected);
+        let state_diff = max_diff(&got_state, &host_state);
+        assert!(
+            out_diff < 1e-5,
+            "deltanet_conv1d_silu output mismatch: max diff {out_diff}"
+        );
+        assert!(
+            state_diff < 1e-5,
+            "deltanet_conv1d_silu state mismatch: max diff {state_diff}"
+        );
+
+        // Validation arms, mirroring the host twin's guard: `kernel_size < 2`
+        // would underflow the ring index, and zero channels has nothing to do.
+        for (channels, kernel_size) in [(0usize, 3usize), (5usize, 1usize), (5usize, 0usize)] {
+            let mut d_state = htod(&stream, &state0);
+            let mut d_out = alloc(&stream, 5);
+            let err = kernels
+                .deltanet_conv1d_silu(
+                    &stream,
+                    &mut d_state.slice_mut(..),
+                    &d_qkv.slice(..),
+                    &d_w.slice(..),
+                    &mut d_out.slice_mut(..),
+                    channels,
+                    kernel_size,
+                )
+                .expect_err("channels=0 / kernel_size<2 must be refused");
+            assert!(
+                err.to_string().contains("kernel_size >= 2"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[test]

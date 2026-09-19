@@ -978,6 +978,12 @@ fn depthwise_conv_dilated(
     Ok(())
 }
 
+/// Floor under the signed-square-root magnitude of the PLE per-stream gate dot
+/// product. The oracle clamps `|dot|` to this before the signed sqrt so an
+/// exactly-zero dot yields a defined gate instead of a zero gradient
+/// (`qwen4exp.cpp:1229-1234`).
+const PLE_GATE_MAG_FLOOR: f32 = 1e-6;
+
 /// One PLE module: the `ple_key`/`ple_value` projections, the three grouped
 /// `[n_embd, hc]` norms and the depthwise `ple_conv1d` kernel that fuse the
 /// gathered n-gram rows into the widened residual (`qwen4exp.cpp:1209-1296`).
@@ -1180,7 +1186,7 @@ impl PleLayer {
                     s += key_n[c * n_embd + e] * query_n[c * n_embd + e];
                 }
                 s *= inv_sqrt_n;
-                let mag = s.abs().max(1e-6).sqrt();
+                let mag = s.abs().max(PLE_GATE_MAG_FLOOR).sqrt();
                 let signed = if s.is_sign_negative() { -mag } else { mag };
                 *g = 1.0 / (1.0 + (-signed).exp());
             }
@@ -1405,6 +1411,8 @@ impl Qwen4ExpCache {
 
 /// The QSA indexer for one attention layer: the query/key projections and
 /// norms, the block budget and the RoPE geometry used to score pooled blocks.
+/// (The type name is historical; the dense-attention layer it scores for is
+/// [`Qwen4ExpAttention`], and this is not it.)
 ///
 /// Transcribed from upstream `llama-model-qwen4exp` `build_qsa_top_k`
 /// (`qwen4exp.cpp:542-690`). The selection is block-granular: one mean-pooled
@@ -1713,8 +1721,10 @@ impl Qwen4ExpAttn {
     /// drop them (`qwen4exp.cpp:684-690`).
     ///
     /// The width is `min(n_kv, index_top_k + compress_ratio - 1)`: whole
-    /// blocks, plus the query's own block and the incomplete tail, both always
-    /// visible (`qwen4exp.cpp:682`, `llama-memory-hybrid-idx.cpp:543-566`).
+    /// blocks, plus the query's own (incomplete) block and every later block,
+    /// plus the spare block that holds the unpooled tail cells. Those all carry
+    /// [`QSA_TAIL_BIAS`], so they stay visible regardless of their pooled score
+    /// (`qwen4exp.cpp:682`, `llama-memory-hybrid-idx.cpp:543-566`).
     pub fn select(
         &self,
         query_hidden: &Tensor,
@@ -1880,7 +1890,7 @@ pub fn attend(
     let max_seq_len = k_shape[1];
     let kl = k_shape[2];
     let vl = v_shape[2];
-    if v_shape[1] != max_seq_len {
+    if v_shape[0] != num_kv_heads || v_shape[1] != max_seq_len {
         return Err(ModelError::TensorShapeMismatch {
             name: "qwen4exp QSA value cache".into(),
             expected: vec![num_kv_heads, max_seq_len, vl],
@@ -2091,6 +2101,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Run `f` with the QSA selection forced to `cells_by_position` for the
+/// positions it names, so a test can prove a selection difference is the whole
+/// cause of an output divergence. Test-only; the override is cleared after `f`
+/// returns.
 #[cfg(test)]
 pub(crate) fn with_qsa_cell_override<R>(
     cells_by_position: std::collections::HashMap<usize, Vec<u32>>,
@@ -2530,6 +2544,10 @@ pub struct PleHistory {
 }
 
 impl PleHistory {
+    /// Allocate an empty history for `channels` PLE signal channels and
+    /// `hist` positions (the conv's receptive field, `(kernel - 1) * ngram`).
+    /// The buffer starts all-zero and `valid == 0`, so the conv's oldest taps
+    /// read pre-sequence padding until tokens are pushed.
     pub fn new(channels: usize, hist: usize) -> Self {
         Self {
             buf: vec![0.0; channels * hist],
@@ -2842,6 +2860,34 @@ fn ple_required_rows(geom: &PleHashGeometry) -> ModelResult<usize> {
         required = required.max(end);
     }
     Ok(required)
+}
+
+/// Load the model-wide PLE table, or `None` when the geometry derives no heads.
+/// Validates that the table has at least [`ple_required_rows`] rows. Shared by
+/// [`build_qwen4exp_model`] and [`Qwen4ExpEnvParts::from_source`] so a single-node
+/// model and a pipeline shard see byte-identical PLE state and the same errors.
+fn load_ple_table(
+    source: &dyn ModelSource,
+    ple_geometry: &PleHashGeometry,
+) -> ModelResult<Option<PleTable>> {
+    if ple_geometry.n_heads() == 0 {
+        return Ok(None);
+    }
+    let gguf = source.gguf().ok_or_else(|| {
+        ModelError::ConfigError(
+            "qwen4exp PLE needs a GGUF-backed source for per_layer_token_embd.weight".into(),
+        )
+    })?;
+    let table = PleTable::from_gguf(gguf, "per_layer_token_embd.weight")?;
+    let required = ple_required_rows(ple_geometry)?;
+    if table.rows() < required {
+        return Err(ModelError::ConfigError(format!(
+            "per_layer_token_embd.weight has {} rows, too few for the PLE head ranges \
+             ({required})",
+            table.rows()
+        )));
+    }
+    Ok(Some(table))
 }
 
 /// Load one hyper-connection block from its four (or three) stored weights.
@@ -3348,27 +3394,7 @@ impl Qwen4ExpEnvParts {
             .as_ref()
             .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
         let ple_geometry = PleHashGeometry::from_config(qe);
-        let ple_table = if ple_geometry.n_heads() > 0 {
-            let gguf = source.gguf().ok_or_else(|| {
-                ModelError::ConfigError(
-                    "qwen4exp PLE needs a GGUF-backed source for \
-                     per_layer_token_embd.weight"
-                        .into(),
-                )
-            })?;
-            let table = PleTable::from_gguf(gguf, "per_layer_token_embd.weight")?;
-            let required = ple_required_rows(&ple_geometry)?;
-            if table.rows() < required {
-                return Err(ModelError::ConfigError(format!(
-                    "per_layer_token_embd.weight has {} rows, too few for the PLE head \
-                     ranges ({required})",
-                    table.rows()
-                )));
-            }
-            Some(table)
-        } else {
-            None
-        };
+        let ple_table = load_ple_table(source, &ple_geometry)?;
         Ok(Self {
             hc_count: qe.hc_count,
             ple_geometry,
@@ -3754,35 +3780,17 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
     let head = build_qwen4exp_head(source, &config)?;
 
     let ple_geometry = PleHashGeometry::from_config(&qe);
-    let ple_table = if ple_geometry.n_heads() > 0 {
-        let gguf = source.gguf().ok_or_else(|| {
-            ModelError::ConfigError(
-                "qwen4exp PLE needs a GGUF-backed source for per_layer_token_embd.weight".into(),
-            )
-        })?;
-        let table = PleTable::from_gguf(gguf, "per_layer_token_embd.weight")?;
-        let required = ple_required_rows(&ple_geometry)?;
-        if table.rows() < required {
-            return Err(ModelError::ConfigError(format!(
-                "per_layer_token_embd.weight has {} rows, too few for the PLE head ranges \
-                 ({required})",
-                table.rows()
-            )));
-        }
-        Some(table)
-    } else {
-        None
-    };
+    let ple_table = load_ple_table(source, &ple_geometry)?;
 
     // Same per-layer loader a pipeline shard calls for a sub-range; it also
     // re-checks the QSA config and the key/value head dims.
     let layers = load_qwen4exp_layers_in(source, 0..num_layers, &config)?;
 
-    // `hyper_connection.low_rank` and `embedding_length_per_layer_input` are
-    // recorded (and range-checked in the loader) but never size an
-    // allocation, so nothing would otherwise notice a checkpoint whose
-    // metadata disagrees with its weights. Cross-check them against the
-    // loaded tensors here, at build, rather than leaving the fields
+    // `hyper_connection.low_rank`, `embedding_length_per_layer_input` and
+    // `ple.conv_kernel` are recorded (and range-checked in the loader) but
+    // never cross-checked against the weights they describe, so nothing would
+    // otherwise notice a checkpoint whose metadata disagrees with its tensors.
+    // Cross-check them here, at build, rather than leaving the fields
     // unconsumed and the relationship unvalidated.
     if head.hc_head.down.out_features != qe.hc_low_rank {
         return Err(ModelError::ConfigError(format!(
@@ -3800,6 +3808,21 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
                     qe.hc_low_rank, block.down.out_features
                 )));
             }
+        }
+    }
+    // `ple.conv_kernel` sizes the PLE conv history in `Qwen4ExpState`
+    // (`(ple_conv_kernel - 1) * ngram_size`), while `PleLayer::forward` runs
+    // the loaded `ple_conv1d` kernel's own tap count. A mismatch would size the
+    // history wrong (reading past or ignoring taps), so pin the two together.
+    for (i, layer) in layers.iter().enumerate() {
+        if let Some(ple) = &layer.ple
+            && ple.kernel != qe.ple_conv_kernel
+        {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp.ple.conv_kernel {} disagrees with layer {i}'s loaded \
+                 ple_conv1d kernel {}",
+                qe.ple_conv_kernel, ple.kernel
+            )));
         }
     }
     if let Some(ref table) = ple_table {
@@ -3878,8 +3901,11 @@ impl Qwen4ExpModel {
         &self.layers
     }
 
-    /// The PLE table, when the model has a PLE layer.
-    pub fn ple_table(&self) -> Option<&PleTable> {
+    /// The PLE table, when the model has a PLE layer. Test-only accessor: the
+    /// forward reaches the table through `ple_geometry`, so nothing in the
+    /// library reads this back.
+    #[cfg(test)]
+    pub(crate) fn ple_table(&self) -> Option<&PleTable> {
         self.ple_table.as_ref()
     }
 
@@ -4254,7 +4280,11 @@ impl Model for Qwen4ExpModel {
                 &self.recurrent_mask,
                 rc,
             ),
-            None => InferenceContext::new(&self.config, backend),
+            // An all-attention Qwen4Exp schedule has no `RecurrentConfig`, but
+            // it still owns its attention state and never reads
+            // `ctx.kv_cache`, so the no-recurrent no-KV constructor avoids the
+            // full generic allocation the plain `new` would reserve.
+            None => InferenceContext::new_no_kv(&self.config, backend),
         }
     }
 }
@@ -6034,6 +6064,11 @@ pub(crate) mod tests {
     /// accumulation wider than one, neither of which the default fixture
     /// (full-width RoPE, top-k 1) reaches. `ratio` selects dense (`0`) or
     /// QSA (`> 0`) attention.
+    ///
+    /// CUDA-gated because its only caller is the fused-engine parity test in
+    /// `backend::cuda::qwen4exp_gpu`; under default features it would be dead
+    /// code in the test build.
+    #[cfg(feature = "cuda")]
     pub(crate) fn write_qwen4exp_model_gguf_rope_topk(
         path: &std::path::Path,
         ple_rows: u64,
@@ -6076,6 +6111,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// As [`write_qwen4exp_model_gguf`], but with one metadata value deliberately
+    /// disagreeing with the tensor it describes, for the build-time geometry
+    /// cross-check tests.
+    pub(crate) fn write_qwen4exp_model_gguf_with_geometry_override(
+        path: &std::path::Path,
+        geometry: GeometryOverride,
+    ) {
+        write_qwen4exp_model_gguf_override(
+            path,
+            8,
+            1,
+            2,
+            None,
+            false,
+            QE_HEAD_DIM,
+            1,
+            Some(geometry),
+        );
+    }
+
+    /// Which build-time geometry cross-check a fixture should violate, so the
+    /// writer emits metadata that disagrees with its own tensors. `None` is the
+    /// well-formed fixture every other test uses.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum GeometryOverride {
+        /// `ple.conv_kernel` != the loaded `ple_conv1d` kernel.
+        PleConvKernel(usize),
+        /// `hyper_connection.low_rank` != the mixer `down` out_features.
+        HcLowRank(usize),
+        /// `embedding_length_per_layer_input` != the PLE table row width.
+        PleRowWidth(usize),
+    }
+
     // Test-only writer: its eight knobs (fixture size, seed, compress ratio,
     // expert scale, gamma form, RoPE width, top-k) are independent and only
     // the test call sites vary them, so a config struct would add more ceremony
@@ -6091,6 +6159,37 @@ pub(crate) mod tests {
         rope_dims: usize,
         expert_used: usize,
     ) {
+        write_qwen4exp_model_gguf_override(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            expert_weights_scale,
+            gamma_1d,
+            rope_dims,
+            expert_used,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_qwen4exp_model_gguf_override(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+        expert_weights_scale: Option<f32>,
+        gamma_1d: bool,
+        rope_dims: usize,
+        expert_used: usize,
+        geometry: Option<GeometryOverride>,
+    ) {
+        // Only the *metadata* value is perturbed; every tensor keeps its
+        // well-formed shape, so the loaded tensors disagree with the declared
+        // geometry exactly as a malformed real checkpoint would.
+        let hc_low_rank = QE_HC_LR;
+        let ple_conv_kernel = QE_CONV;
+        let ple_row_width = QE_PLE_ROWDIM;
         let u32_arr = |v: &[u32]| {
             MetadataValue::Array(MetadataArray {
                 values: v.iter().map(|&x| MetadataValue::Uint32(x)).collect(),
@@ -6154,7 +6253,10 @@ pub(crate) mod tests {
             )
             .metadata(
                 "qwen4exp.hyper_connection.low_rank",
-                MetadataValue::Uint32(QE_HC_LR as u32),
+                MetadataValue::Uint32(match geometry {
+                    Some(GeometryOverride::HcLowRank(r)) => r as u32,
+                    _ => hc_low_rank as u32,
+                }),
             )
             .metadata(
                 "qwen4exp.attention.indexer.head_count",
@@ -6214,7 +6316,10 @@ pub(crate) mod tests {
             .metadata("qwen4exp.ple.heads_per_ngram", MetadataValue::Uint32(1))
             .metadata(
                 "qwen4exp.ple.conv_kernel",
-                MetadataValue::Uint32(QE_CONV as u32),
+                MetadataValue::Uint32(match geometry {
+                    Some(GeometryOverride::PleConvKernel(k)) => k as u32,
+                    _ => ple_conv_kernel as u32,
+                }),
             )
             .metadata("qwen4exp.ple.eos_token_id", MetadataValue::Uint32(2))
             .metadata("qwen4exp.ple.layer_multipliers", u64_arr(&[1, 2, 3]))
@@ -6222,7 +6327,10 @@ pub(crate) mod tests {
             .metadata("qwen4exp.ple.head_vocab_sizes", u64_arr(&[4, 4]))
             .metadata(
                 "qwen4exp.embedding_length_per_layer_input",
-                MetadataValue::Uint32(QE_PLE_ROWDIM as u32),
+                MetadataValue::Uint32(match geometry {
+                    Some(GeometryOverride::PleRowWidth(w)) => w as u32,
+                    _ => ple_row_width as u32,
+                }),
             )
             .metadata(
                 "tokenizer.ggml.model",
@@ -6258,8 +6366,8 @@ pub(crate) mod tests {
             2,
             gamma_1d,
         );
-        b = qe_add(b, "output_hc_down.weight", &[hc_dim, QE_HC_LR as u64], 3);
-        b = qe_add(b, "output_hc_up.weight", &[QE_HC_LR as u64, hc_dim], 4);
+        b = qe_add(b, "output_hc_down.weight", &[hc_dim, hc_low_rank as u64], 3);
+        b = qe_add(b, "output_hc_up.weight", &[hc_low_rank as u64, hc_dim], 4);
 
         for il in 0..4u32 {
             let s = 10 + il * 100;
@@ -6275,13 +6383,13 @@ pub(crate) mod tests {
             b = qe_add(
                 b,
                 &format!("{p}.hc_attn_down.weight"),
-                &[hc_dim, QE_HC_LR as u64],
+                &[hc_dim, hc_low_rank as u64],
                 s + 2,
             );
             b = qe_add(
                 b,
                 &format!("{p}.hc_attn_up.weight"),
-                &[QE_HC_LR as u64, hc_dim],
+                &[hc_low_rank as u64, hc_dim],
                 s + 3,
             );
             b = qe_add(
@@ -6301,13 +6409,13 @@ pub(crate) mod tests {
             b = qe_add(
                 b,
                 &format!("{p}.hc_ffn_down.weight"),
-                &[hc_dim, QE_HC_LR as u64],
+                &[hc_dim, hc_low_rank as u64],
                 s + 6,
             );
             b = qe_add(
                 b,
                 &format!("{p}.hc_ffn_up.weight"),
-                &[QE_HC_LR as u64, hc_dim],
+                &[hc_low_rank as u64, hc_dim],
                 s + 7,
             );
             b = qe_add(
@@ -6507,12 +6615,17 @@ pub(crate) mod tests {
             504,
             gamma_1d,
         );
-        b = qe_add(b, "blk.2.ple_conv1d.weight", &[QE_CONV as u64, hc_dim], 505);
+        b = qe_add(
+            b,
+            "blk.2.ple_conv1d.weight",
+            &[ple_conv_kernel as u64, hc_dim],
+            505,
+        );
 
         b = qe_add(
             b,
             "per_layer_token_embd.weight",
-            &[QE_PLE_ROWDIM as u64, ple_rows],
+            &[ple_row_width as u64, ple_rows],
             table_seed,
         );
 
@@ -7085,6 +7198,44 @@ pub(crate) mod tests {
         assert!(msg.contains("8"), "must name the required rows: {msg}");
     }
 
+    /// Each build-time geometry cross-check must reject a fixture whose
+    /// metadata disagrees with its own tensors. `ple.conv_kernel`,
+    /// `hyper_connection.low_rank` and `embedding_length_per_layer_input` are
+    /// recorded but never size an allocation, so without these checks a
+    /// malformed checkpoint would build and misbehave at forward time.
+    #[test]
+    fn qwen4exp_build_rejects_metadata_tensor_geometry_mismatch() {
+        let cases = [
+            (
+                GeometryOverride::PleConvKernel(3),
+                "ple.conv_kernel",
+                "kernel 3",
+            ),
+            (
+                GeometryOverride::HcLowRank(QE_HC_LR + 1),
+                "hyper_connection.low_rank",
+                "disagrees",
+            ),
+            (
+                GeometryOverride::PleRowWidth(QE_PLE_ROWDIM + 1),
+                "embedding_length_per_layer_input",
+                "row width",
+            ),
+        ];
+        for (geometry, needle, needle2) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("qwen4exp-geometry.gguf");
+            write_qwen4exp_model_gguf_with_geometry_override(&path, geometry);
+            let loader = ModelLoader::load(&path).unwrap();
+            let err = build_qwen4exp_model(&loader)
+                .err()
+                .unwrap_or_else(|| panic!("{geometry:?} must fail the build cross-check"));
+            let msg = err.to_string();
+            assert!(msg.contains(needle), "{geometry:?}: {msg}");
+            assert!(msg.contains(needle2), "{geometry:?}: {msg}");
+        }
+    }
+
     /// A compress ratio of 0 makes the attention layer dense: no indexer, no
     /// indexer scratch. The forward must still work, so a mixer that
     /// unconditionally required a scratch would fail here.
@@ -7099,6 +7250,25 @@ pub(crate) mod tests {
         let logits = model.forward(&[1, 2, 3], &mut ctx).unwrap();
         assert_eq!(logits.shape(), vec![QE_VOCAB]);
         assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    /// An all-attention qwen4exp schedule has no `RecurrentConfig`, but it
+    /// still owns its attention state and never reads `ctx.kv_cache`.
+    /// `create_context` must therefore skip the generic KV allocation on that
+    /// arm too, not just when a recurrent config is present. The tiny fixture
+    /// is a hybrid schedule, so the all-attention arm is forced by clearing the
+    /// field directly.
+    #[test]
+    fn qwen4exp_all_attention_context_allocates_no_kv() {
+        let (_dir, mut model) = load_qwen4exp_model(8, 1, 0);
+        model.recurrent_config = None;
+        let ctx = model.create_context(Arc::new(CpuBackend::new()));
+        assert_eq!(ctx.kv_cache.num_layers, 0);
+        assert!(
+            ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty(),
+            "an all-attention schedule must not allocate the generic KV cache"
+        );
+        assert!(ctx.recurrent_state.is_none());
     }
 
     /// `Qwen4ExpAttention::forward` is the oracle's

@@ -34,7 +34,7 @@ use crate::tensor::{DType, Tensor};
 
 use super::CudaBackend;
 use super::dequant_weights::GpuWeightStore;
-use super::kernels::{CudaKernels, HcMixScratch, HcWeight, hc_matmul_supports_quant};
+use super::kernels::{CudaKernels, HcMixScratch, HcWeight, validate_hc_quant_weight};
 
 // Test-only injection scoped to the calling thread: the dispatch tests force
 // the fused constructor to fail so the fused -> per-op -> CPU degrade chain
@@ -155,9 +155,72 @@ fn hc_weight_tensor<'a>(
     )))
 }
 
+/// Validate an uploaded [`HcWeight`] against the geometry `hc_matmul` will
+/// actually launch with. Presence is not enough: the upload routes a quant
+/// dtype down `HcWeight::Quant`, and `hc_matmul` has no kernel for every dtype
+/// (e.g. MXFP4) nor for a `k` that is not a multiple of the block size or a
+/// byte length that does not match the geometry. Accepting such a weight here
+/// would build an engine that errors on every forward token, bypassing the
+/// dispatch's degrade — so reject it at init and let the dispatch fall back.
+/// Shared by every residency probe so they cannot re-drift from `hc_matmul`'s
+/// own check.
+fn require_hc_weight_geometry(
+    weight: &HcWeight<'_>,
+    k: usize,
+    n: usize,
+    what: &str,
+    name: &str,
+) -> BackendResult<()> {
+    if let HcWeight::Quant(bytes, dtype) = weight {
+        validate_hc_quant_weight(*dtype, k, n, bytes.len()).map_err(|e| {
+            BackendError::OperationFailed(format!(
+                "qwen4exp fused: {what} weight {name:?} is resident as {dtype:?}, which \
+                 `hc_matmul` cannot run ({e}); refusing init so the dispatch can degrade"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Resolve a `Linear`'s resident HC weight and validate the geometry
+/// `hc_matmul` will run it with (`in_features` x `out_features`). See
+/// [`require_hc_weight_geometry`].
+fn require_hc_linear<'a>(
+    store: &'a GpuWeightStore,
+    linear: &Linear,
+    what: &str,
+) -> BackendResult<HcWeight<'a>> {
+    let weight = hc_weight(store, linear, what).map_err(|e| {
+        BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
+    })?;
+    let name = linear.weight.name().unwrap_or("<unnamed>");
+    require_hc_weight_geometry(&weight, linear.in_features, linear.out_features, what, name)?;
+    Ok(weight)
+}
+
+/// Resolve a bare tensor's resident HC weight and validate the geometry
+/// `hc_matmul` will run it with. `t.shape()` is the GGUF `[in, out]` the expert
+/// projections use. See [`require_hc_weight_geometry`].
+fn require_hc_tensor<'a>(
+    store: &'a GpuWeightStore,
+    t: &Tensor,
+    what: &str,
+) -> BackendResult<HcWeight<'a>> {
+    let weight = hc_weight_tensor(store, t, what).map_err(|e| {
+        BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
+    })?;
+    let shape = t.shape();
+    let k = shape.first().copied().unwrap_or(0);
+    let n = shape.get(1).copied().unwrap_or(0);
+    let name = t.name().unwrap_or("<unnamed>");
+    require_hc_weight_geometry(&weight, k, n, what, name)?;
+    Ok(weight)
+}
+
 /// Probe that every HC weight and gamma the fused hook looks up by name is
-/// device-resident. [`Qwen4ExpGpuInference::from_model`] runs this so a missing
-/// gamma or projection fails init — engaging the dispatch's degrade — instead of
+/// device-resident and runnable. [`Qwen4ExpGpuInference::from_model`] runs this
+/// so a missing gamma, a missing projection, or a quant dtype `hc_matmul` has no
+/// kernel for fails init — engaging the dispatch's degrade — instead of
 /// building an engine that errors on every token. The head mixer is checked
 /// too: its projections are resolved through the same per-op backend, and a
 /// partially-resident fused engine is a load-time bug, not a forward-time
@@ -178,24 +241,7 @@ fn require_hc_residency(store: &GpuWeightStore, block: &HcBlock, what: &str) -> 
     ];
     for (label, linear) in projections {
         let Some(linear) = linear else { continue };
-        let weight = hc_weight(store, linear, &format!("{what} {label}")).map_err(|e| {
-            BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
-        })?;
-        // Presence is not enough: the upload routes a quant dtype down
-        // `HcWeight::Quant`, and `hc_matmul` has no kernel for every dtype
-        // (e.g. MXFP4). Accepting such a weight here would build an engine
-        // that errors on every forward token, bypassing the degrade — so
-        // reject it at init and let the dispatch fall back.
-        if let HcWeight::Quant(_, dtype) = weight
-            && !hc_matmul_supports_quant(dtype)
-        {
-            let name = linear.weight.name().unwrap_or("<unnamed>");
-            return Err(BackendError::OperationFailed(format!(
-                "qwen4exp fused: {what} {label} weight {name:?} is resident as \
-                 {dtype:?}, which `hc_matmul` has no GPU kernel for; refusing init \
-                 so the dispatch can degrade"
-            )));
-        }
+        require_hc_linear(store, linear, &format!("{what} {label}"))?;
     }
     Ok(())
 }
@@ -211,10 +257,7 @@ fn require_dn_residency(
     what: &str,
 ) -> BackendResult<()> {
     let probe = |linear: &Linear, label: &str| -> BackendResult<()> {
-        hc_weight(store, linear, &format!("{what} {label}")).map_err(|e| {
-            BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
-        })?;
-        Ok(())
+        require_hc_linear(store, linear, &format!("{what} {label}")).map(|_| ())
     };
     probe(&dn.attn_qkv, "attn_qkv")?;
     probe(&dn.attn_gate, "attn_gate")?;
@@ -258,10 +301,7 @@ fn require_attn_residency(
     what: &str,
 ) -> BackendResult<()> {
     let probe = |linear: &Linear, label: &str| -> BackendResult<()> {
-        hc_weight(store, linear, &format!("{what} {label}")).map_err(|e| {
-            BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
-        })?;
-        Ok(())
+        require_hc_linear(store, linear, &format!("{what} {label}")).map(|_| ())
     };
     if attn.indexer.is_some() {
         return Ok(());
@@ -314,10 +354,7 @@ fn require_moe_residency(store: &GpuWeightStore, ffn: &FfnLayer, what: &str) -> 
         return Ok(());
     }
     let probe = |t: &Tensor, label: &str| -> BackendResult<()> {
-        hc_weight_tensor(store, t, &format!("{what} {label}")).map_err(|e| {
-            BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
-        })?;
-        Ok(())
+        require_hc_tensor(store, t, &format!("{what} {label}")).map(|_| ())
     };
     for (e, expert) in routed.iter().enumerate() {
         probe(&expert.gate_proj, &format!("expert {e} gate"))?;
@@ -768,10 +805,13 @@ impl MoeDevice {
     }
 }
 
-/// [`Qwen4ExpHcHook`] implementor backing the fused engine: copies the host
-/// residual through the persistent scratch and runs the device HC kernels
-/// for the hyper-connection read/write. The rest of the layer's ops stay on
-/// the `Backend` the orchestrator was handed.
+/// [`Qwen4ExpHcHook`] implementor backing the fused engine. It owns the device
+/// path for every part of a layer that runs on the GPU: the hyper-connection
+/// read/write (`hc_mix`), the GDN convolution/recurrence, the dense-attention
+/// K/V write and scored attention (minus the QSA indexer, which [`Self::qsa_select`]
+/// leaves to the orchestrator), and the MoE routed/shared expert dispatch.
+/// QSA block selection and the PLE path stay on the `Backend` the orchestrator
+/// was handed, reached through the trait's default methods.
 struct HcDeviceHook<'a> {
     backend: &'a CudaBackend,
     scratch: &'a mut Scratch,
@@ -2212,6 +2252,56 @@ mod tests {
 
         engine.reset();
         assert_eq!(engine.position(), 0, "reset must rewind the cache");
+    }
+
+    /// Every residency probe must reject a resident quant dtype `hc_matmul`
+    /// cannot run at *init* — not just the HC probe. An MXFP4 GDN/attn/MoE
+    /// projection would otherwise pass presence-only probing, build the engine
+    /// and then error on every token, bypassing the dispatch's degrade.
+    ///
+    /// The shared check resolves the tensor exactly as the forward does
+    /// (`hc_weight`/`hc_weight_tensor`) and then validates the geometry
+    /// `hc_matmul` will launch with. This test drives the resolution with a
+    /// store that holds each projection resident as MXFP4, asserting every
+    /// probe helper refuses it — so a future probe that forgets the check
+    /// fails here.
+    #[test]
+    fn residency_probe_rejects_unsupported_quant_dtypes() {
+        if !cuda_present_or_skip("residency dtype probe") {
+            return;
+        }
+        let ctx = cudarc::driver::CudaContext::new(0).expect("cuda context");
+        let stream = ctx.new_stream().expect("cuda stream");
+        // MXFP4: resident-able, but `hc_matmul` has no kernel for it.
+        assert!(!super::super::kernels::hc_matmul_supports_quant(
+            DType::MXFP4
+        ));
+
+        let (k, n) = (256usize, 4usize);
+        let mut store = GpuWeightStore::new(stream.clone());
+        let bytes = vec![0u8; (k / DType::MXFP4.block_size()) * n * DType::MXFP4.block_bytes()];
+        let dev = stream.clone_htod(&bytes).expect("mxfp4 bytes htod");
+        store.insert_quantized_slice("w", dev, vec![k, n], DType::MXFP4, k * n);
+
+        let mut weight = Tensor::zeros(vec![k, n], DType::F32);
+        weight.set_name("w");
+        let linear = Linear::new(weight.clone(), None).expect("linear");
+        // `HcWeight` is not `Debug`, so match rather than `expect_err`.
+        let err = match require_hc_linear(&store, &linear, "probe") {
+            Ok(_) => panic!("an MXFP4 resident weight must be refused at init"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MXFP4") && msg.contains("cannot run"),
+            "the refusal must name the dtype and that hc_matmul cannot run it: {msg}"
+        );
+
+        let err = match require_hc_tensor(&store, &weight, "probe") {
+            Ok(_) => panic!("an MXFP4 resident expert weight must be refused at init"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("MXFP4"), "{err}");
     }
 
     /// `hidden_states` on the fused engine must match the CPU's

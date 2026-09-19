@@ -4767,6 +4767,44 @@ mod tests {
         );
     }
 
+    /// qwen4exp must ignore `kv_cache_type` entirely: it owns its attention
+    /// state and reads no generic cache, so `create_inference_context` routes
+    /// straight through the model's no-KV context even when a TurboQuant type
+    /// is requested. A TurboQuant context would allocate a full compressed KV
+    /// cache that the forward never touches — and the pre-fix branch would have
+    /// taken exactly that path. Pin that the routing allocates no cache.
+    #[test]
+    fn qwen4exp_ignores_turboquant_kv_cache_type() {
+        use crate::model::KVCacheType;
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            kv_cache_type: KVCacheType::TurboQuantMSE { bits: 2 },
+            ..Default::default()
+        })
+        .expect("qwen4exp must load with a TurboQuant kv-cache type");
+
+        let ctx = engine.create_inference_context();
+        assert!(
+            ctx.tq_cache.is_none(),
+            "qwen4exp must not build a TurboQuant cache it never reads"
+        );
+        assert_eq!(ctx.kv_cache.num_layers, 0);
+        assert!(
+            ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty(),
+            "qwen4exp must allocate no generic KV cache"
+        );
+        // And the forward still runs through that context.
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .expect("qwen4exp forward must run with a TurboQuant type requested");
+        assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
+    }
+
     /// With a CUDA device present, the qwen4exp dispatch arm must actually
     /// select the *fused* engine for `--gpu` (not the per-op CUDA tier) and run
     /// the forward through it. The fused engine hands back a trampoline whose
@@ -5157,9 +5195,14 @@ mod tests {
             diff_worst_pair.0,
             diff_worst_pair.1
         );
+        // Gate the verdict on the same relative measure the assertion above
+        // uses: an absolute `diff_worst` could read "structural" on a fixture
+        // whose logit scale is large even when the relative residual is at
+        // noise level.
         eprintln!(
-            "qwen4exp parity differencing verdict: {}",
-            if diff_worst < 1e-5 {
+            "qwen4exp parity differencing verdict: {} (diff_rel {diff_rel}, \
+             diff_worst {diff_worst})",
+            if diff_rel < 1e-5 {
                 "residual is a constant offset (context-dependent path sound)"
             } else {
                 "residual is structural (context-dependent)"

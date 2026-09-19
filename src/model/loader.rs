@@ -116,8 +116,9 @@ const MAX_INDEX_TOP_K: usize = 65536;
 /// Ceiling for a Qwen4Exp QSA `attention.compress_ratios` entry (block size
 /// in tokens). The oracle asserts `ratio <= 64` because the pooled-block
 /// membership is a 64-bit slot mask (`llama-memory-hybrid-idx.cpp:302`);
-/// a value above it is not a usable block size. `pub(crate)` so the
-/// `QsaIndexer` constructor validates against the same bound.
+/// a value above it is not a usable block size. `pub(crate)` so
+/// `Qwen4ExpAttn::new` (the QSA indexer constructor) validates against the
+/// same bound.
 pub(crate) const MAX_QSA_COMPRESS_RATIO: u32 = 64;
 /// Anti-absurdity ceiling for `hyper_connection.count` (real checkpoints: 4
 /// for DeepSeek-V4 and 4 for Qwen4Exp). The count multiplies the residual
@@ -1804,7 +1805,7 @@ impl ModelLoader {
                 .checked_mul(heads_per_ngram)
                 .ok_or_else(|| ModelError::InvalidMetadata {
                     key: format!("{arch}.ple.heads_per_ngram"),
-                    message: "ngram_size * heads_per_ngram overflows usize".into(),
+                    message: "(ngram_size - 1) * heads_per_ngram overflows usize".into(),
                 })?;
             if n_heads == 0 || n_heads > MAX_PLE_HEADS {
                 return Err(ModelError::InvalidMetadata {
@@ -4064,8 +4065,21 @@ fn validate_deltanet_geometry(
     if cfg.ssm_n_group == 0 {
         return Err(missing("group_count"));
     }
-    if cfg.ssm_conv_kernel == 0 {
-        return Err(missing("conv_kernel"));
+    // `DeltaNetLayer::apply_conv1d` sizes its ring buffer as `conv_kernel - 1`
+    // and indexes `(buf_len - 1) * channels`, so `conv_kernel < 2` underflows on
+    // the first GDN token. The CUDA `deltanet_conv1d_silu` twin rejects the same
+    // range; `deltanet_config_from_source` only clamps to 1, so this is the
+    // guard that keeps the host/per-op path safe. A `conv_kernel == 1` GGUF
+    // would otherwise load and panic on the first recurrent token.
+    if cfg.ssm_conv_kernel < 2 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{namespace}.ssm.conv_kernel"),
+            message: format!(
+                "DeltaNet layer {layer} needs {namespace}.ssm.conv_kernel >= 2, \
+                 got {}",
+                cfg.ssm_conv_kernel
+            ),
+        });
     }
     if !cfg.ssm_d_inner.is_multiple_of(cfg.ssm_dt_rank) {
         return Err(ModelError::InvalidMetadata {
@@ -4778,6 +4792,8 @@ pub fn deltanet_config_from_source(source: &dyn ModelSource) -> Option<DeltaNetC
         head_k_dim,
         conv_kernel,
         qkv_dim,
+        // Qwen4Exp gates with sigmoid; every other DeltaNet architecture
+        // (Qwen3Next/Qwen3.5) uses silu.
         gate_activation: if matches!(arch, Architecture::Qwen4Exp) {
             DeltaNetGateActivation::Sigmoid
         } else {
@@ -4904,6 +4920,41 @@ mod tests {
                 assert!(key.ends_with("time_step_rank"), "got key {key}");
             }
             other => panic!("expected InvalidMetadata, got {other:?}"),
+        }
+    }
+
+    /// `conv_kernel == 1` makes `DeltaNetLayer::apply_conv1d`'s ring buffer
+    /// empty, so `(buf_len - 1) * channels` underflows and panics on the first
+    /// GDN token. The geometry guard must reject it at load, mirroring the
+    /// device twin's `kernel_size >= 2`. Both `1` (the underflowing value) and
+    /// the old accepted `0` must error; the previous guard only rejected `0`.
+    #[test]
+    fn deltanet_conv_kernel_below_two_is_an_error_not_a_panic() {
+        for conv_kernel in [0usize, 1] {
+            let mock = MockSource {
+                tensors: HashMap::new(),
+                config: ModelConfig {
+                    ssm_d_inner: 4,
+                    ssm_d_state: 2,
+                    ssm_n_group: 1,
+                    ssm_dt_rank: 1,
+                    ssm_conv_kernel: conv_kernel,
+                    ..Default::default()
+                },
+                arch: Architecture::Qwen4Exp,
+            };
+            match load_deltanet_layer(&mock, 0).unwrap_err() {
+                ModelError::InvalidMetadata { key, message } => {
+                    assert!(key.ends_with("conv_kernel"), "got key {key}");
+                    assert!(
+                        message.contains(">= 2"),
+                        "the error must name the minimum: {message}"
+                    );
+                }
+                other => {
+                    panic!("conv_kernel {conv_kernel}: expected InvalidMetadata, got {other:?}")
+                }
+            }
         }
     }
 

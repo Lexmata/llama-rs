@@ -390,8 +390,10 @@ pub struct QsaConfig {
 }
 
 /// `qwen4exp`'s per-layer schedule and residual geometry. The hyper-connection
-/// fields are the *low-rank* formulation (silu gate, mean collapse), which is
-/// not DeepSeek-V4's Sinkhorn [`MhcConfig`] — see the design doc §6.2.
+/// fields are the *low-rank* formulation: a silu-gated `down`/`up` bottleneck
+/// around a grouped RMS norm, collapsing the streams by their mean. That is
+/// **not** DeepSeek-V4's Sinkhorn-normalized [`MhcConfig`], which projects the
+/// mixer onto the doubly stochastic manifold.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Qwen4ExpConfig {
     /// Per-layer QSA block size (`{arch}.attention.compress_ratios`), length
