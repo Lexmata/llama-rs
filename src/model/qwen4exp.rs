@@ -4821,6 +4821,66 @@ pub(crate) mod tests {
         assert!(depthwise_conv_dilated(&normalized, &short, 2, 2, 2, &taps, &mut out).is_err());
     }
 
+    /// The PLE n-gram window must be identical whether a sequence is hashed in
+    /// one chunk or split at any token boundary: [`ple_row_indices`] derives
+    /// each token's window from `history` (every token before the chunk) plus
+    /// the chunk itself, so a per-chunk reset, an off-by-one base position, or
+    /// a left-aligned accumulation would change the rows. Brute-forces every
+    /// sequence of length 1..=5 over a small alphabet (EOS included, so the
+    /// predecessor cut is covered) against every composition of its length,
+    /// and asserts the concatenated rows match the single-chunk reference
+    /// exactly.
+    #[test]
+    fn ple_row_indices_is_chunk_invariant() {
+        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
+        let g = &model.ple_geometry;
+        // Fixture geometry: vocab 32, ngram 3, eos 2.
+        let alpha = [0u32, 1, 2, 3, 4, 5, 30, 31];
+
+        fn compositions(rem: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if rem == 0 {
+                out.push(cur.clone());
+                return;
+            }
+            for take in 1..=rem {
+                cur.push(take);
+                compositions(rem - take, cur, out);
+                cur.pop();
+            }
+        }
+
+        let mut checked = 0usize;
+        for len in 1..=5usize {
+            for code in 0..alpha.len().pow(len as u32) {
+                let mut x = code;
+                let mut seq = Vec::with_capacity(len);
+                for _ in 0..len {
+                    seq.push(alpha[x % alpha.len()]);
+                    x /= alpha.len();
+                }
+                let full = ple_row_indices(g, &[], &seq, 0).unwrap();
+                let mut comps = Vec::new();
+                compositions(len, &mut Vec::new(), &mut comps);
+                for comp in comps {
+                    let mut rows = Vec::new();
+                    let mut base = 0usize;
+                    for c in &comp {
+                        rows.extend_from_slice(
+                            &ple_row_indices(g, &seq[..base], &seq[base..base + c], base).unwrap(),
+                        );
+                        base += c;
+                    }
+                    assert_eq!(
+                        rows, full,
+                        "PLE rows changed for seq {seq:?} split as {comp:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1000, "the sweep must exercise many schedules");
+    }
+
     /// `PleHistory` must right-align the live tokens: after a 1-token push the
     /// token lands in the *last* column and the front stays zero. The old
     /// left-aligned layout put it at column 0, which the next chunk's oldest

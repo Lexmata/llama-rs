@@ -178,6 +178,91 @@ fn qwen4exp_trace_logits_match_at_every_position() {
     eprintln!("qwen4exp trace parity: {checked} positions across the committed traces");
 }
 
+/// The committed trace is a **prefix-prefill** oracle (one left-to-right
+/// graph over the prompt), while production generation decodes one token at a
+/// time over a persistent context. The two must agree exactly: every position
+/// depends only on the tokens at or before it, and the PLE n-gram window, GDN
+/// state and QSA cache are all carried by `Qwen4ExpState`. This pins that
+/// equivalence so a chunk-boundary regression (a per-chunk reset, a reused
+/// base position, or a left-aligned PLE conv history) fails here instead of
+/// silently drifting from the prefill oracle, and independently re-checks the
+/// incremental path against the same per-position logits.
+#[test]
+fn qwen4exp_incremental_decode_matches_prefix_prefill() {
+    const REF_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen4exp");
+    let (_dir, path) = common::write_tiny_qwen4exp_gguf();
+    let path = path.to_string_lossy().into_owned();
+    let engine = load(&path);
+    let manifest = std::fs::read_to_string(format!("{REF_DIR}/manifest.txt"))
+        .expect("read the committed probe manifest");
+
+    let mut checked = 0usize;
+    for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
+        let (prompt, logits_file) = manifest_prompt(line);
+        let stem = logits_file
+            .strip_suffix(".logits")
+            .expect("manifest file column ends in .logits");
+        let trace_path = format!("{REF_DIR}/trace/{stem}.trace.csv");
+        let (vocab, n_tokens, theirs) = trace_logits(&trace_path);
+        assert_eq!(n_tokens, prompt.len(), "{trace_path}: trace positions");
+
+        // One causal prefill per prefix, a fresh context each time: exactly how
+        // the oracle's positions were produced.
+        let mut pre: Vec<Vec<f32>> = Vec::new();
+        for p in 0..prompt.len() {
+            let mut ctx = engine.create_inference_context();
+            let logits = engine
+                .model()
+                .forward(&prompt[..=p], &mut ctx)
+                .expect("qwen4exp prefix forward must not fail");
+            pre.push(logits.as_f32().unwrap().to_vec());
+        }
+        // Incremental decode: one token per call on one persistent context.
+        let mut inc: Vec<Vec<f32>> = Vec::new();
+        let mut ctx = engine.create_inference_context();
+        for &tok in &prompt {
+            let logits = engine
+                .model()
+                .forward(&[tok], &mut ctx)
+                .expect("qwen4exp incremental forward must not fail");
+            inc.push(logits.as_f32().unwrap().to_vec());
+        }
+
+        for p in 0..prompt.len() {
+            assert_eq!(pre[p].len(), vocab, "{trace_path}: vocab width");
+            for (i, (a, b)) in pre[p].iter().zip(inc[p].iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{trace_path}: position {p} logit {i} differs between prefix-prefill \
+                     ({a}) and incremental decode ({b})"
+                );
+            }
+            let block = &theirs[p * vocab..(p + 1) * vocab];
+            assert_eq!(
+                argmax(&inc[p]),
+                argmax(block),
+                "{trace_path}: incremental argmax at position {p}"
+            );
+            let (max_abs, rel) = deviation(&inc[p], block);
+            assert!(
+                rel < 1e-5,
+                "{trace_path}: incremental decode at position {p} vs oracle \
+                 (max_abs {max_abs}, rel {rel})"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "the trace set must carry at least one position"
+    );
+    eprintln!(
+        "qwen4exp incremental decode: {checked} positions bit-identical to prefix-prefill \
+         and within 1e-5 of the oracle"
+    );
+}
+
 #[test]
 fn qwen4exp_discriminating_probes_are_input_dependent() {
     const DISC_DIR: &str = concat!(
