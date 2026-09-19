@@ -327,8 +327,11 @@ fn qwen4exp_discriminating_probes_are_input_dependent() {
 
     // Differencing cancels any constant offset: if `ours(p) - ours(q)`
     // tracks `ref(p) - ref(q)` to f32 noise, the context-dependent path is
-    // sound. Width relative to the oracle's own input dependence is the
-    // signal: this set separates 5.2495e-3, 2.2x `manifest.txt`.
+    // sound. `diff_rel` below normalizes the worst pair-difference error by
+    // the largest single-probe `|ref|` logit -- the oracle's absolute scale,
+    // not its input dependence. `ref_dependence` is recorded separately and
+    // asserted above 4e-3 so the probe set really discriminates inputs: it
+    // separates 5.2495e-3, 2.2x `manifest.txt`.
     let mut diff_worst = 0.0f32;
     let mut ref_dependence = 0.0f32;
     let mut worst_pair = (Vec::new(), Vec::new());

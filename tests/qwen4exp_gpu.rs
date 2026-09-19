@@ -164,7 +164,7 @@ fn greedy_timed(
 
 /// The qwen4exp model driven through an explicit [`CudaBackend`] context: the
 /// per-op CUDA forward. `Engine::load(use_gpu=true)` now prefers the fused
-/// engine (Task 3), so this is what keeps the per-op path's tighter numeric
+/// engine, so this is what keeps the per-op path's tighter numeric
 /// gate under test.
 ///
 /// `upload` selects whether the model's matmul weights are pre-uploaded
@@ -220,10 +220,10 @@ fn assert_logits_close(cpu: &[f32], gpu: &[f32], tol: f32, label: &str) {
 /// the only path that exercises the QSA/PLE tensors at all.
 ///
 /// The per-op arm is built explicitly against a [`CudaBackend`] context, so it
-/// keeps the tight 1e-4 gate it had before Task 3's fused-tier dispatch; the
+/// keeps the tight 1e-4 gate it had before the fused tier existed; the
 /// `Engine` arm pins that `--gpu` selects the fused engine (`--gpu` returns a
 /// `GpuModelWrapper` whose trampoline is the CPU backend, hence the "cpu"
-/// name) and matches CPU at the plan's 1e-3 fused gate.
+/// name) and matches CPU at the fused tier's 1e-3 gate.
 #[test]
 fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
@@ -265,7 +265,7 @@ fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
         "qwen4exp fixture per-op final",
     );
 
-    // `--gpu` selects the fused engine first (Task 3) and its trampoline is
+    // `--gpu` selects the fused engine first and its trampoline is
     // the CPU backend (the engine owns its CUDA context internally), so a
     // "cpu" name here is the fused tier.
     let fused = load(&path, true);
@@ -415,10 +415,14 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
         "the quantized per-op arm must have uploaded its matmul weights"
     );
     // The arm only proves the quantized store if the checkpoint actually
-    // carries quantized weights. Read the header (no tensor data) and require
-    // the uploaded tensor's block size to be a quantization block, so pointing
-    // `QWEN4EXP_REAL_MODEL` at an F32 file fails instead of silently passing
-    // while exercising only the dense path.
+    // carries quantized weights. Read the GGUF header (no tensor data) and
+    // require `blk.0.attn_qkv.weight`'s file dtype to be a quantization block,
+    // so pointing `QWEN4EXP_REAL_MODEL` at an F32 file fails instead of
+    // silently passing while exercising only the dense path. This is the file
+    // dtype, not the uploaded store entry: `CudaBackend` exposes no public
+    // accessor for a `GpuWeightStore` entry's dtype (`has_gpu_weight` cannot
+    // tell f32 from quantized), so pinning the store entry needs a device-side
+    // accessor and is flagged for the src-side convergence work.
     {
         let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
         let info = gguf
@@ -436,9 +440,12 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     }
     let (per_op_tokens, per_op_prefill, per_op_final) =
         greedy_model(per_op.as_ref(), &mut per_op_ctx, &prompt, 16);
-    // `vec_mat_q` records a hit per device kernel and a fallback on any CPU
-    // delegation, so this is the direct proof that the quantized matmuls ran on
-    // the device rather than through `CpuBackend`.
+    // `CudaBackend::stats` counts every dispatched op -- a hit for each op that
+    // ran on the device and a fallback for each op delegated to `CpuBackend`,
+    // not just `vec_mat_q`. A nonzero hit count with zero fallbacks proves the
+    // op stream ran on the device rather than through `CpuBackend`; the
+    // quantized kernels are covered because the pre-uploaded store is their
+    // only weight source, not because the counter isolates them.
     let (per_op_hits, per_op_fallbacks) = per_op_backend.stats();
     eprintln!(
         "qwen4exp real per-op={per_op_tokens:?} gpu_hits={per_op_hits} cpu_fallbacks={per_op_fallbacks}"
