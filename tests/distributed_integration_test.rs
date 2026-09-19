@@ -1574,7 +1574,6 @@ async fn an_over_cap_prefill_is_chunked_and_reassembled_like_a_single_pass() {
         3,
         "a 5-row prefill under a 2-row cap must dispatch 2+2+1 sub-chunks"
     );
-    //
     // The shards hold KV for all five positions; decode must continue correctly.
     let d = distributed.forward(&[9], &mut cd).unwrap();
     let s = single.forward(&[9], &mut cs).unwrap();
@@ -3184,7 +3183,6 @@ async fn an_over_cap_qwen4exp_prefill_chunks_through_the_widened_residual() {
         3,
         "a 5-row widened prefill under a 2-row cap must dispatch 2+2+1 sub-chunks"
     );
-    //
     // The shards must hold all five positions' state; decode one more.
     let d = distributed.forward(&[9], &mut cd).unwrap();
     let s = single.forward(&[9], &mut cs).unwrap();

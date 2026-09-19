@@ -5963,6 +5963,83 @@ pub(crate) mod tests {
                 if name == "qwen4exp QSA value cache"),
             "a cell-count mismatch must be refused by name, got {err:?}"
         );
+
+        // The value-cache arms above deliberately corrupt `cache.v`, so the
+        // guards below start from a clean cache (and each case names the
+        // message, so deleting the guard cannot pass via a later one).
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        cache.n_kv = 4;
+        seed_kv(
+            &mut cache,
+            |_, c, d| (c + d) as f32 + 1.0,
+            |_, c, d| (c * 2 + d) as f32 + 0.5,
+        );
+
+        // A rank-1 query is refused before the cache shapes are read.
+        let err = attend(&t(&[1.0; 8], &[8]), &[0, 1], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::ConfigError(m)
+                if m.contains("must be [num_heads, key_length]")),
+            "a non-2-D query must be refused, got {err:?}"
+        );
+
+        // GQA query heads must divide the KV heads.
+        let err = attend(&t(&[1.0; 12], &[3, 4]), &[0, 1], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::ConfigError(m) if m.contains("query heads over")),
+            "a non-divisible GQA head count must be refused, got {err:?}"
+        );
+
+        // Zero query heads.
+        let err = attend(
+            &Tensor::zeros(vec![0, 4], DType::F32),
+            &[0, 1],
+            1,
+            &cache,
+            0.5,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ModelError::ConfigError(m) if m.contains("nonzero head counts")),
+            "zero query heads must be refused, got {err:?}"
+        );
+
+        // An empty cell list must not reach the softmax.
+        let err = attend(&q, &[], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::ConfigError(m)
+                if m.contains("at least one selected cell")),
+            "an empty cell list must be refused, got {err:?}"
+        );
+
+        // A cache with zero KV heads, checked last: it corrupts the shapes the
+        // earlier cases rely on.
+        cache.k = Tensor::zeros(vec![0, 8, 4], DType::F32);
+        cache.v = Tensor::zeros(vec![0, 8, 4], DType::F32);
+        let err = attend(&q, &[0, 1], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::ConfigError(m) if m.contains("nonzero head counts")),
+            "zero KV heads must be refused, got {err:?}"
+        );
+
+        // A rank-2 key cache.
+        cache.k = Tensor::zeros(vec![2, 4], DType::F32);
+        let err = attend(&q, &[0, 1], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::ConfigError(m)
+                if m.contains("cache must be [num_kv_heads, max_seq_len, dim]")),
+            "a non-3-D key cache must be refused, got {err:?}"
+        );
+
+        // A rank-2 value cache.
+        cache.k = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        cache.v = Tensor::zeros(vec![2, 4], DType::F32);
+        let err = attend(&q, &[0, 1], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::ConfigError(m)
+                if m.contains("cache must be [num_kv_heads, max_seq_len, dim]")),
+            "a non-3-D value cache must be refused, got {err:?}"
+        );
     }
 
     #[test]

@@ -157,3 +157,8 @@ attention on recurrent layers; the Rust mixer for those layers is
   the final logits at ~2e-7 either way. The tie-break is unspecified upstream
   and the difference is negligible in the logits, so Rust's order is kept on
   purpose — do not change it to match the oracle.
+
+## History
+
+[`BISECT_FINDINGS.md`](BISECT_FINDINGS.md) is the closed historical diagnosis
+these traces were collected for.

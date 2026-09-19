@@ -18,9 +18,10 @@ harness (`ref_probe.c`, `ref_oracle.c`, `trace/qwen4exp_trace.cpp`); see
 |------|------|----------|
 | `manifest.txt` + `probe_*.logits` | five prompts and the oracle's full-vocab logits at the last position | in-crate `engine::tests::qwen4exp_matches_llama_cpp_reference` (per-probe and differencing assertions) |
 | `greedy.tokens` | 32-token greedy continuation from `[1, 2, 3]` | in-crate `qwen4exp_matches_llama_cpp_reference` (token-for-token) |
-| `discriminating/` | five hill-climbed prompts whose reference logits separate 2.2x wider than `manifest.txt` (5.2495e-3 vs 2.369e-3), the stronger differencing oracle | `tests/qwen4exp_oracles.rs` |
+| `discriminating/` | five hill-climbed prompts whose reference logits separate 2.2x wider than `manifest.txt` (5.2495e-3 vs 2.368e-3), the stronger differencing oracle | `tests/qwen4exp_oracles.rs` |
 | `trace/*.trace.csv` | per-node activation dumps; the `result_output` block carries the oracle's logits at every prompt position | `tests/qwen4exp_oracles.rs` (prefix-prefill parity at every position) |
-| `ref_probe.c`, `ref_oracle.c` | the harnesses that produced `probe_*.logits` | regeneration only |
+| `ref_probe.c` | the harness that produced `probe_*.logits` | regeneration only |
+| `ref_oracle.c` | the harness that produced `greedy.tokens` | regeneration only |
 
 ## `greedy.tokens` is degenerate, deliberately
 

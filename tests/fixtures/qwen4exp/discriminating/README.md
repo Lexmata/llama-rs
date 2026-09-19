@@ -3,7 +3,7 @@
 Reference logits for five token sequences chosen so their logits separate as
 widely as this fixture allows, for use as the differencing oracle in the
 qwen4exp numerical bisection. The committed five probes in `../manifest.txt`
-vary by only **2.369e-3** (max pairwise `max_k |logit_p[k] - logit_q[k]|`),
+vary by only **2.368e-3** (max pairwise `max_k |logit_p[k] - logit_q[k]|`),
 which is the same size as the ~1e-3 residual — too little to tell a
 context-dependent wiring error from the known residual. This set separates by
 **5.2495e-3** (2.2x), the fixture's searched ceiling.
