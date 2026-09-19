@@ -4768,9 +4768,11 @@ mod tests {
     }
 
     /// With a CUDA device present, the qwen4exp dispatch arm must actually
-    /// select the per-op CUDA backend for `--gpu` (Task 2's point) and run the
-    /// forward through it. Skips cleanly when no device is available; the
-    /// GPU-only build on spark1 actually runs it.
+    /// select the *fused* engine for `--gpu` (not the per-op CUDA tier) and run
+    /// the forward through it. The fused engine hands back a trampoline whose
+    /// backend name is `"cpu"` (it owns its CUDA context internally), so a
+    /// `"cpu"` name on a CUDA host is what proves fused won. Skips cleanly when
+    /// no device is available; the GPU-only build on spark1 actually runs it.
     #[test]
     #[cfg(feature = "cuda")]
     fn qwen4exp_dispatch_selects_fused_engine_when_device_present() {
@@ -5164,35 +5166,37 @@ mod tests {
             }
         );
 
-        // Greedy sequence check when the harness also dumped `greedy.tokens`
-        // (one token id per line, starting from the [1, 2, 3] prompt): the
+        // Greedy sequence check against the committed `greedy.tokens` (one
+        // token id per line, starting from the [1, 2, 3] prompt): the
         // acceptance wording is "CPU greedy output byte-identical", so compare
-        // the emitted sequence token-for-token, not just the first argmax.
-        if let Ok(text) = std::fs::read_to_string(format!("{REF_DIR}/greedy.tokens")) {
-            let expected: Vec<u32> = text
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| l.trim().parse::<u32>().expect("greedy token id"))
-                .collect();
-            let mut ctx = engine.create_inference_context();
-            let mut logits = engine
+        // the emitted sequence token-for-token, not just the first argmax. The
+        // fixture is committed, so a missing file is a failure, not a silent
+        // skip that would drop this coverage while staying green.
+        let text = std::fs::read_to_string(format!("{REF_DIR}/greedy.tokens"))
+            .expect("committed greedy.tokens must exist");
+        let expected: Vec<u32> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim().parse::<u32>().expect("greedy token id"))
+            .collect();
+        let mut ctx = engine.create_inference_context();
+        let mut logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut ctx)
+            .expect("greedy prefill must forward");
+        let mut ours = Vec::with_capacity(expected.len());
+        for _ in 0..expected.len() {
+            let next = argmax(logits.as_f32().unwrap()) as u32;
+            ours.push(next);
+            logits = engine
                 .model()
-                .forward(&[1, 2, 3], &mut ctx)
-                .expect("greedy prefill must forward");
-            let mut ours = Vec::with_capacity(expected.len());
-            for _ in 0..expected.len() {
-                let next = argmax(logits.as_f32().unwrap()) as u32;
-                ours.push(next);
-                logits = engine
-                    .model()
-                    .forward(&[next], &mut ctx)
-                    .expect("greedy step must forward");
-            }
-            assert_eq!(
-                ours, expected,
-                "greedy token sequence must be byte-identical to llama.cpp"
-            );
+                .forward(&[next], &mut ctx)
+                .expect("greedy step must forward");
         }
+        assert_eq!(
+            ours, expected,
+            "greedy token sequence must be byte-identical to llama.cpp"
+        );
     }
 
     /// `select_v41_model` validates the parsed CSA2 config at both dispatch

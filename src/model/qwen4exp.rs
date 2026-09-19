@@ -4653,6 +4653,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ple_table_gather_rejects_a_wrong_output_length() {
+        // Two rows of width 2 need a 4-element `out`; a 2-element slice is a
+        // caller bug, documented as a shape mismatch rather than a slice panic.
+        let table = PleTable::from_bytes(f32_bytes(&[1., 2., 3., 4.]), 2, DType::F32).unwrap();
+        let mut out = [0.0f32; 2];
+        let err = table.gather(&[0, 1], &mut out).unwrap_err();
+        assert!(
+            matches!(err, ModelError::TensorShapeMismatch { ref name, .. } if name == "PLE gather output"),
+            "expected TensorShapeMismatch for the output length, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn ple_table_gather_rejects_a_row_truncated_by_the_mapping() {
+        // A table that claims two rows but supplies only one row's bytes
+        // simulates a short/misaligned mapping: row 0 decodes, row 1 is
+        // truncated. `from_bytes` cannot build this (it derives `rows` from the
+        // byte length), so construct the invariant-violating table directly —
+        // the documented "an error, not a panic" behaviour must still hold.
+        let table = PleTable {
+            rows: 2,
+            row_width: 2,
+            dtype: DType::F32,
+            storage: PleStorage::Owned(f32_bytes(&[1., 2.])),
+        };
+        let mut out = [0.0f32; 2];
+        let err = table.gather(&[1], &mut out).unwrap_err();
+        assert!(
+            matches!(err, ModelError::ConfigError(ref m) if m.contains("truncated")),
+            "expected a truncated-row config error, got {err:?}"
+        );
+    }
+
+    #[test]
     fn ple_hash_uses_each_heads_own_row_count() {
         let g = geom_two_heads();
         assert_eq!(g.n_heads(), 2);
@@ -4871,12 +4905,15 @@ pub(crate) mod tests {
     /// The PLE n-gram window must be identical whether a sequence is hashed in
     /// one chunk or split at any token boundary: [`ple_row_indices`] derives
     /// each token's window from `history` (every token before the chunk) plus
-    /// the chunk itself, so a per-chunk reset, an off-by-one base position, or
-    /// a left-aligned accumulation would change the rows. Brute-forces every
-    /// sequence of length 1..=5 over a small alphabet (EOS included, so the
-    /// predecessor cut is covered) against every composition of its length,
-    /// and asserts the concatenated rows match the single-chunk reference
-    /// exactly.
+    /// the chunk itself, so a per-chunk reset (an empty `history` once the
+    /// sequence spans more than one chunk) or a wrong `base_pos` would change
+    /// the rows. This is a pure-function invariant over an already-ordered
+    /// `history` slice; producing that slice in the right order (right-aligned,
+    /// not left-aligned) is `PleHistory::push`'s job and is pinned by the
+    /// `ple_history_*` tests. Brute-forces every sequence of length 1..=5 over
+    /// a small alphabet (EOS included, so the predecessor cut is covered)
+    /// against every composition of its length, and asserts the concatenated
+    /// rows match the single-chunk reference exactly.
     #[test]
     fn ple_row_indices_is_chunk_invariant() {
         let (_dir, model) = load_qwen4exp_model(8, 1, 2);
@@ -4980,6 +5017,39 @@ pub(crate) mod tests {
         // decoded token.
         assert_eq!(h.as_slice()[0], 0.0, "oldest tap must read padding");
         assert_eq!(h.as_slice()[hist], 0.0, "oldest tap must read padding");
+    }
+
+    /// `push` documents that a short `norm` is truncated rather than panicking:
+    /// it accepts `n_tokens.min(norm.len() / channels)` tokens and ignores the
+    /// rest, never reading past the slice or writing a partial token.
+    #[test]
+    fn ple_history_truncates_a_short_norm_instead_of_panicking() {
+        let mut h = PleHistory::new(2, 3);
+        // Claims 2 tokens but supplies one token (2 values) plus a stray third
+        // value: floor(3 / 2) = 1 usable token, so only (10, 11) is kept.
+        h.push(&[10.0, 11.0, 12.0], 2);
+        assert_eq!(h.as_slice(), &[0.0, 0.0, 10.0, 0.0, 0.0, 11.0]);
+
+        // A `norm` shorter than one token contributes nothing at all (no
+        // partial-channel write) and must not panic either.
+        let mut h = PleHistory::new(2, 3);
+        h.push(&[99.0], 1);
+        assert_eq!(h.as_slice(), &[0.0; 6]);
+    }
+
+    /// `push` returns early when the history has no room (`hist == 0`) or no
+    /// channels (`channels == 0`), rather than dividing by zero or indexing an
+    /// empty buffer. Both geometries produce an empty history that a push
+    /// leaves untouched.
+    #[test]
+    fn ple_history_empty_geometry_is_a_noop() {
+        let mut zero_hist = PleHistory::new(2, 0);
+        zero_hist.push(&[1.0, 2.0], 1);
+        assert!(zero_hist.as_slice().is_empty());
+
+        let mut zero_channels = PleHistory::new(0, 3);
+        zero_channels.push(&[1.0, 2.0], 1);
+        assert!(zero_channels.as_slice().is_empty());
     }
 
     // ------------------------------------------------------------------
@@ -6493,12 +6563,17 @@ pub(crate) mod tests {
 
     /// Drift guard for the `tests/common/mod.rs` byte-exact port of
     /// [`write_qwen4exp_model_gguf`]. That copy lives in an integration-test
-    /// module (it cannot call a `cfg(test)` item), so the two are pinned to the
-    /// *same* FNV-1a constant: if either copy changes its bytes, the other
-    /// copy's matching assertion in `tests/qwen4exp_fixture_drift.rs` goes red
-    /// too. The writer is deterministic — GGUF metadata keys are sorted before
-    /// writing and no timestamp is emitted — so the whole-file hash is stable
-    /// across runs and hosts.
+    /// module (it cannot call a `cfg(test)` item), so the two writers are kept
+    /// equal by *convention*, not by a shared symbol: an integration test
+    /// cannot name a `pub(crate)` item, and making this constant `pub` would
+    /// leak a test-fixture detail into the crate's public API. Each side hashes
+    /// its own bytes against its own copy of the literal, so editing one writer
+    /// and its literal alone leaves the other side green. Whoever changes
+    /// either writer must update both literals (`TINY_QWEN4EXP_FNV1A` here and
+    /// in `tests/qwen4exp_fixture_drift.rs`); each side's assertion catches
+    /// whichever side was left stale. The writer is deterministic — GGUF
+    /// metadata keys are sorted before writing and no timestamp is emitted — so
+    /// the whole-file hash is stable across runs and hosts.
     #[test]
     fn tiny_fixture_bytes_are_pinned_for_the_tests_common_port() {
         // Must equal `TINY_QWEN4EXP_FNV1A` in `tests/qwen4exp_fixture_drift.rs`.
