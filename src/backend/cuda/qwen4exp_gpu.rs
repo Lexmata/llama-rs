@@ -50,6 +50,19 @@ pub(crate) fn force_fused_init_failure_for_test(force: bool) {
     FORCE_FUSED_INIT_FAILURE.with(|f| f.set(force));
 }
 
+// Thread-scoped injection that makes the next `DnDevice::reset` fail, so the
+// reset-failure -> host-fallback path can be exercised on a healthy device.
+#[cfg(test)]
+thread_local! {
+    static FORCE_DN_RESET_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Force this thread's device-GDN reset to fail; see [`FORCE_DN_RESET_FAILURE`].
+#[cfg(test)]
+pub(crate) fn force_dn_reset_failure_for_test(force: bool) {
+    FORCE_DN_RESET_FAILURE.with(|f| f.set(force));
+}
+
 fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<CudaSlice<f32>> {
     stream
         .alloc_zeros::<f32>(n.max(1))
@@ -218,6 +231,18 @@ fn f32_view<'a>(
     })
 }
 
+/// Stable identity for a GDN layer's device state: the absolute tensor name
+/// of its QKV projection (e.g. `blk.12.attn_qkv.weight`). Keyed by name rather
+/// than the slice-relative `layer_idx` because a sharded caller forwards a
+/// sub-slice, and reading another layer's recurrent state would be silent.
+fn dn_layer_id(delta: &DeltaNetLayer) -> ModelResult<&str> {
+    delta.attn_qkv.weight.name().ok_or_else(|| {
+        ModelError::ConfigError(
+            "qwen4exp fused gdn: attn_qkv weight has no name to key device state".into(),
+        )
+    })
+}
+
 /// The beta/alpha projection weights, resolved once per layer.
 enum BaWeights<'a> {
     Combined(HcWeight<'a>),
@@ -242,9 +267,11 @@ struct DnDeviceState {
     beta: CudaSlice<f32>,
     /// `[num_v_heads]` alpha projection (separate `ssm_ba` only).
     alpha: CudaSlice<f32>,
-    /// Group-interleaved beta/alpha the recurrent kernel reads; also the
-    /// combined projection's staging when `ssm_ba` is combined.
+    /// Group-interleaved beta/alpha the recurrent kernel reads.
     ba: CudaSlice<f32>,
+    /// `[2*num_v_heads]` staging for a combined beta/alpha projection, packed
+    /// into `ba` on device.
+    ba_scratch: CudaSlice<f32>,
     /// `[qkv_dim]` conv+SiLU output.
     conv_out: CudaSlice<f32>,
     /// `[d_inner]` post-recurrence, pre-out-projection.
@@ -254,14 +281,52 @@ struct DnDeviceState {
     /// `[num_v_heads, num_k_heads, head_v_dim, head_k_dim, kv_ratio, d_inner,
     /// qkv_dim]`.
     config: CudaSlice<i32>,
+    /// Absolute tensor-name identity of this layer (`blk.N.attn_qkv.weight`),
+    /// checked against the layer the hook was handed so a shunted layer slice
+    /// cannot silently read another layer's recurrent state.
+    id: String,
 }
 
 impl DnDeviceState {
-    fn new(stream: &Arc<CudaStream>, cfg: &DeltaNetConfig, n_embd: usize) -> BackendResult<Self> {
+    fn new(
+        stream: &Arc<CudaStream>,
+        cfg: &DeltaNetConfig,
+        n_embd: usize,
+        id: String,
+    ) -> BackendResult<Self> {
+        // Reject a malformed geometry before sizing buffers: a zero or
+        // non-divisible head count would make `ba_len` disagree with
+        // `2*num_v_heads`, so the per-token `..2*num_v_heads` slices would
+        // overrun `ba`.
+        if n_embd == 0
+            || cfg.num_v_heads == 0
+            || cfg.num_k_heads == 0
+            || !cfg.num_v_heads.is_multiple_of(cfg.num_k_heads)
+            || cfg.head_v_dim == 0
+            || cfg.head_k_dim == 0
+            || cfg.d_inner == 0
+            || cfg.qkv_dim == 0
+            || cfg.conv_kernel < 2
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "qwen4exp fused dn: invalid DeltaNet geometry (n_embd={n_embd}, num_v={}, \
+                 num_k={}, head_v={}, head_k={}, d_inner={}, qkv={}, conv={})",
+                cfg.num_v_heads,
+                cfg.num_k_heads,
+                cfg.head_v_dim,
+                cfg.head_k_dim,
+                cfg.d_inner,
+                cfg.qkv_dim,
+                cfg.conv_kernel
+            )));
+        }
         let conv_len = (cfg.conv_kernel - 1) * cfg.qkv_dim;
         let state_len = cfg.num_v_heads * cfg.head_v_dim * cfg.head_k_dim;
-        let kv_ratio = cfg.num_v_heads / cfg.num_k_heads.max(1);
-        let ba_len = cfg.num_k_heads * 2 * kv_ratio;
+        let kv_ratio = cfg.num_v_heads / cfg.num_k_heads;
+        // `ba` holds the group-interleaved layout (`num_k_heads * 2 * kv_ratio`
+        // = `2*num_v_heads` entries); the pack kernel and the recurrent kernel
+        // must agree on it.
+        let ba_len = 2 * cfg.num_v_heads;
         let config = [
             cfg.num_v_heads as i32,
             cfg.num_k_heads as i32,
@@ -280,16 +345,24 @@ impl DnDeviceState {
             beta: alloc_f32(stream, cfg.num_v_heads, "qwen4exp dn beta")?,
             alpha: alloc_f32(stream, cfg.num_v_heads, "qwen4exp dn alpha")?,
             ba: alloc_f32(stream, ba_len, "qwen4exp dn ba")?,
+            ba_scratch: alloc_f32(stream, ba_len, "qwen4exp dn ba_scratch")?,
             conv_out: alloc_f32(stream, cfg.qkv_dim, "qwen4exp dn conv_out")?,
             rec_out: alloc_f32(stream, cfg.d_inner, "qwen4exp dn rec_out")?,
             out: alloc_f32(stream, n_embd, "qwen4exp dn out")?,
             config: stream
                 .clone_htod(&config)
                 .map_err(|e| BackendError::AllocationFailed(format!("qwen4exp dn config: {e}")))?,
+            id,
         })
     }
 
     fn reset(&mut self, stream: &Arc<CudaStream>) -> BackendResult<()> {
+        #[cfg(test)]
+        if FORCE_DN_RESET_FAILURE.with(std::cell::Cell::get) {
+            return Err(BackendError::OperationFailed(
+                "qwen4exp dn reset: forced failure (test)".into(),
+            ));
+        }
         stream
             .memset_zeros(&mut self.conv_state)
             .map_err(|e| BackendError::OperationFailed(format!("qwen4exp dn conv reset: {e}")))?;
@@ -321,7 +394,10 @@ impl DnDevice {
         for layer in model.layers() {
             match &layer.mixer {
                 Qwen4ExpMixer::Gdn(dn) => {
-                    layers.push(Some(DnDeviceState::new(stream, &dn.config, n_embd)?));
+                    let id = dn_layer_id(dn)
+                        .map_err(|e| BackendError::OperationFailed(e.to_string()))?
+                        .to_string();
+                    layers.push(Some(DnDeviceState::new(stream, &dn.config, n_embd, id)?));
                 }
                 Qwen4ExpMixer::Attn(_) => layers.push(None),
             }
@@ -527,12 +603,18 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
     }
 
     /// Run the whole GDN block on the device: QKV/gate/beta/alpha projections
-    /// via the resident weights, `deltanet_conv1d_silu`, `deltanet_recurrent`
-    /// and the output projection. The convolution ring buffer and delta-rule
-    /// state live in `self.dn` across tokens; only the input column and the
-    /// result cross the bus. Returns `Ok(None)` when the device block is
-    /// unavailable (disabled after a failed reset), so the caller uses the
+    /// via the resident weights, `deltanet_conv1d_silu`, the on-device
+    /// beta/alpha pack, `deltanet_recurrent` and the output projection. The
+    /// convolution ring buffer and delta-rule state live in `self.dn` across
+    /// tokens; only the input column and the output column cross the bus. The
+    /// host beta/alpha re-interleave (and its two synchronous transfers per
+    /// GDN layer per token) is gone. Returns `Ok(None)` when the device block
+    /// is unavailable (disabled after a failed reset), so the caller uses the
     /// host `DeltaNetLayer::forward` loop unchanged.
+    ///
+    /// `self.backend` — not the passed trampoline — owns the resident weights
+    /// and kernels this block drives; the passed `backend` is the handler the
+    /// host-orchestrated ops use, which this method does not call.
     fn gdn_forward(
         &mut self,
         layer_idx: usize,
@@ -601,6 +683,18 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
                 ))
             })?;
 
+        // `layer_idx` is slice-relative while `self.dn` is keyed to
+        // `self.model.layers()`; the tensor-name identity catches a shunted
+        // slice instead of silently reading another layer's state.
+        let expected_id = dn_layer_id(delta)?;
+        if state.id != expected_id {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp fused gdn: layer_idx {layer_idx} addresses device state for {:?} but \
+                 was handed {:?}; the hook was given a different layer slice",
+                state.id, expected_id
+            )));
+        }
+
         let dtoh = |view: &CudaView<'_, f32>| -> ModelResult<Vec<f32>> {
             stream.clone_dtoh(view).map_err(|e| {
                 ModelError::Backend(BackendError::OperationFailed(format!(
@@ -645,27 +739,36 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
             )
             .map_err(ModelError::Backend)?;
 
-            // beta/alpha, then the group-interleaved layout the recurrent
-            // kernel reads (`[kh][beta_r..][alpha_r..]`), the same permutation
-            // `gpu_only.rs` builds for the separate-projection case.
-            let (beta, alpha) = match &ba_w {
+            // beta/alpha on device, then the group-interleaved layout the
+            // recurrent kernel reads (`[kh][beta_r..][alpha_r..]`) is produced
+            // by the device pack kernel — no host round-trip per layer per
+            // token. A combined projection emits `[beta.. | alpha..]`, so its
+            // two halves are passed as separate views.
+            match &ba_w {
                 BaWeights::Combined(w) => {
                     CudaKernels::hc_matmul(
                         kernels,
                         &stream,
                         w,
                         &state.x.slice(..n_embd),
-                        &mut state.ba.slice_mut(..2 * cfg.num_v_heads),
+                        &mut state.ba_scratch.slice_mut(..2 * cfg.num_v_heads),
                         n_embd,
                         2 * cfg.num_v_heads,
                         1,
                     )
                     .map_err(ModelError::Backend)?;
-                    let combined = dtoh(&state.ba.slice(..2 * cfg.num_v_heads))?;
-                    (
-                        combined[..cfg.num_v_heads].to_vec(),
-                        combined[cfg.num_v_heads..].to_vec(),
-                    )
+                    let v = cfg.num_v_heads;
+                    kernels
+                        .deltanet_ba_pack(
+                            &stream,
+                            &state.ba_scratch.slice(..v),
+                            &state.ba_scratch.slice(v..2 * v),
+                            &mut state.ba.slice_mut(..ba_len),
+                            cfg.num_k_heads,
+                            cfg.num_v_heads,
+                            kv_ratio,
+                        )
+                        .map_err(ModelError::Backend)?;
                 }
                 BaWeights::Separate(bw, aw) => {
                     CudaKernels::hc_matmul(
@@ -690,28 +793,19 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
                         1,
                     )
                     .map_err(ModelError::Backend)?;
-                    (
-                        dtoh(&state.beta.slice(..cfg.num_v_heads))?,
-                        dtoh(&state.alpha.slice(..cfg.num_v_heads))?,
-                    )
-                }
-            };
-            let mut ba = vec![0.0f32; ba_len];
-            for kh in 0..cfg.num_k_heads {
-                for r in 0..kv_ratio {
-                    let vh = kh * kv_ratio + r;
-                    let group = kh * 2 * kv_ratio;
-                    ba[group + r] = beta[vh];
-                    ba[group + kv_ratio + r] = alpha[vh];
+                    kernels
+                        .deltanet_ba_pack(
+                            &stream,
+                            &state.beta.slice(..cfg.num_v_heads),
+                            &state.alpha.slice(..cfg.num_v_heads),
+                            &mut state.ba.slice_mut(..ba_len),
+                            cfg.num_k_heads,
+                            cfg.num_v_heads,
+                            kv_ratio,
+                        )
+                        .map_err(ModelError::Backend)?;
                 }
             }
-            stream
-                .memcpy_htod(&ba, &mut state.ba.slice_mut(..ba_len))
-                .map_err(|e| {
-                    ModelError::Backend(BackendError::OperationFailed(format!(
-                        "qwen4exp fused gdn ba upload: {e}"
-                    )))
-                })?;
 
             kernels
                 .deltanet_conv1d_silu(
@@ -1101,6 +1195,86 @@ mod tests {
         assert!(
             conv.iter().any(|v| *v != 0.0) && ssm.iter().any(|v| *v != 0.0),
             "device conv/ssm state must have advanced off zero"
+        );
+    }
+
+    /// `reset` must zero the device GDN state, or sequence N+1 would inherit
+    /// sequence N's recurrent state. Forward the same token before and after a
+    /// reset: the logits must be bit-identical.
+    #[test]
+    fn reset_zeroes_device_gdn_state() {
+        if !cuda_present_or_skip("qwen4exp device GDN reset") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let mut engine = Qwen4ExpGpuInference::from_model(model, 1).expect("fused engine builds");
+        let gdn_layers = engine.dn.layers.iter().filter(|l| l.is_some()).count();
+        assert!(gdn_layers > 0, "the fixture must carry GDN layers");
+
+        let first = engine.forward(7).unwrap();
+        assert_eq!(engine.dn.calls, gdn_layers);
+        engine.reset();
+        assert_eq!(engine.position(), 0, "reset must rewind the position");
+        let second = engine.forward(7).unwrap();
+        assert_eq!(
+            first, second,
+            "a token forwarded after reset must match the first run: device GDN state was not \
+             zeroed"
+        );
+    }
+
+    /// If the device-state reset fails, the engine must not decode on stale
+    /// device state: it disables the device GDN block and the forward falls
+    /// back to the host path (whose state `ctx.reset` zeroed), which still
+    /// matches the CPU reference. The failure is thread-scoped, like the
+    /// fused-init injection.
+    #[test]
+    fn failed_device_reset_disables_and_falls_back() {
+        if !cuda_present_or_skip("qwen4exp device GDN reset failure") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let mut engine = Qwen4ExpGpuInference::from_model(model, 1).expect("fused engine builds");
+
+        engine.prefill_token(7).unwrap();
+        let device_calls = engine.dn.calls;
+        assert!(device_calls > 0, "the device GDN block must have run");
+
+        force_dn_reset_failure_for_test(true);
+        engine.reset();
+        force_dn_reset_failure_for_test(false);
+        assert!(engine.dn.disabled, "a failed reset must disable device GDN");
+
+        // The fallback forward must not touch the device GDN block and must
+        // still agree with the CPU reference.
+        let fallback = engine.forward(7).unwrap();
+        assert_eq!(
+            engine.dn.calls, device_calls,
+            "no device GDN block may run after a failed reset"
+        );
+        assert!(fallback.iter().all(|v| v.is_finite()));
+
+        let cpu_loader = ModelLoader::load(&path).unwrap();
+        let cpu_model = build_qwen4exp_model(&cpu_loader).unwrap();
+        let mut cpu_ctx = cpu_model.create_context(Arc::new(CpuBackend::new()) as Arc<dyn Backend>);
+        let cpu = cpu_model.forward(&[7], &mut cpu_ctx).unwrap();
+        let cpu = cpu.as_f32().unwrap();
+        let max_abs = fallback
+            .iter()
+            .zip(cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-3,
+            "host-fallback forward must match the CPU reference, max abs {max_abs}"
         );
     }
 

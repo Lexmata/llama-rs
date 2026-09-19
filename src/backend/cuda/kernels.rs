@@ -1288,6 +1288,32 @@ __global__ void deltanet_recurrent(
 }
 
 // ============================================================================
+// DeltaNet: pack beta/alpha into the group-interleaved recurrent layout
+// ============================================================================
+//
+// beta/alpha: [num_v_heads] each, in value-head order.
+// ba: [num_k_heads * 2 * kv_ratio], grouped as [kh][beta_r..][alpha_r..].
+// One block per k-head group; `kv_ratio` lanes (looped if wider than a block).
+__global__ void deltanet_ba_pack(
+    const float* beta,
+    const float* alpha,
+    float* ba,
+    int num_k_heads,
+    int num_v_heads,
+    int kv_ratio
+) {
+    int kh = blockIdx.x;
+    if (kh >= num_k_heads) return;
+    int group = kh * 2 * kv_ratio;
+    for (int r = threadIdx.x; r < kv_ratio; r += blockDim.x) {
+        int vh = kh * kv_ratio + r;
+        if (vh >= num_v_heads) continue;
+        ba[group + r] = beta[vh];
+        ba[group + kv_ratio + r] = alpha[vh];
+    }
+}
+
+// ============================================================================
 // Mamba2: Depthwise 1D Convolution + bias + SiLU
 // ============================================================================
 //
@@ -3297,6 +3323,7 @@ pub struct CudaKernels {
     // DeltaNet
     pub deltanet_conv1d_silu: CudaFunction,
     pub deltanet_recurrent: CudaFunction,
+    pub deltanet_ba_pack: CudaFunction,
     // DeepSeek MLA
     pub mla_rope_write: CudaFunction,
     pub mla_attn: CudaFunction,
@@ -3427,6 +3454,7 @@ impl CudaKernels {
             scaled_add_f32: load("scaled_add_f32")?,
             deltanet_conv1d_silu: load("deltanet_conv1d_silu")?,
             deltanet_recurrent: load("deltanet_recurrent")?,
+            deltanet_ba_pack: load("deltanet_ba_pack")?,
             mla_rope_write: load("mla_rope_write")?,
             mla_attn: load("mla_attn")?,
             dsa_rope: load("dsa_rope")?,
@@ -3919,9 +3947,11 @@ impl CudaKernels {
         channels: usize,
         kernel_size: usize,
     ) -> BackendResult<()> {
-        if channels == 0 || kernel_size == 0 {
+        // `kernel_size < 2` makes the ring buffer empty and the kernel's
+        // `(buf_len - 1) * channels` state index negative; reject it here.
+        if channels == 0 || kernel_size < 2 {
             return Err(BackendError::OperationFailed(
-                "deltanet_conv1d_silu: channels and kernel_size must be nonzero".into(),
+                "deltanet_conv1d_silu: channels must be nonzero and kernel_size >= 2".into(),
             ));
         }
         let state_len = (kernel_size - 1) * channels;
@@ -4028,6 +4058,62 @@ impl CudaKernels {
             &gate
         )
         .map_err(|e| BackendError::OperationFailed(format!("deltanet_recurrent: {e}")))?;
+        Ok(())
+    }
+
+    /// Pack beta/alpha into the group-interleaved layout
+    /// [`Self::deltanet_recurrent`] reads (`[kh][beta_r..][alpha_r..]`) on
+    /// device. `beta`/`alpha` are `[num_v_heads]`; `ba` is
+    /// `[num_k_heads * 2 * kv_ratio]`. This replaces the host re-interleave
+    /// (and its two synchronous transfers per GDN layer per token) for the
+    /// separate- and combined-projection cases alike.
+    // 8 args: kernels/stream plus the two in-views, the out-view and the three
+    // geometry scalars; a struct would only move the argument list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_ba_pack(
+        &self,
+        stream: &Arc<CudaStream>,
+        beta: &CudaView<'_, f32>,
+        alpha: &CudaView<'_, f32>,
+        ba: &mut CudaViewMut<'_, f32>,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        kv_ratio: usize,
+    ) -> BackendResult<()> {
+        if num_k_heads == 0 || num_v_heads == 0 || kv_ratio == 0 {
+            return Err(BackendError::OperationFailed(
+                "deltanet_ba_pack: num_k_heads, num_v_heads and kv_ratio must be nonzero".into(),
+            ));
+        }
+        let ba_len = num_k_heads * 2 * kv_ratio;
+        if beta.len() < num_v_heads || alpha.len() < num_v_heads || ba.len() < ba_len {
+            return Err(BackendError::OperationFailed(format!(
+                "deltanet_ba_pack: short buffer (beta {}, alpha {}, ba {}; need {} / {} / {})",
+                beta.len(),
+                alpha.len(),
+                ba.len(),
+                num_v_heads,
+                num_v_heads,
+                ba_len
+            )));
+        }
+        let block = kv_ratio.clamp(1, 256) as u32;
+        crate::launch_kernel!(
+            stream,
+            self.deltanet_ba_pack,
+            LaunchConfig {
+                grid_dim: (num_k_heads as u32, 1, 1),
+                block_dim: (block, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            beta,
+            alpha,
+            ba,
+            &(num_k_heads as i32),
+            &(num_v_heads as i32),
+            &(kv_ratio as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("deltanet_ba_pack: {e}")))?;
         Ok(())
     }
 }
@@ -4331,6 +4417,67 @@ mod tests {
         assert!(
             max_diff(&by("silu/1e-6"), &by("silu/1e-4")) > 1e-4,
             "l2_eps has no effect: 1e-6 and 1e-4 agree"
+        );
+    }
+
+    /// Device `deltanet_ba_pack` against a host permute at the real
+    /// checkpoint's `kv_ratio = 3`, plus its malformed-config guard.
+    #[test]
+    fn device_deltanet_ba_pack_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("deltanet_ba_pack parity") else {
+            return;
+        };
+        let (num_k_heads, num_v_heads) = (5usize, 15usize);
+        let kv_ratio = num_v_heads / num_k_heads;
+        let beta = rnd(num_v_heads, 31);
+        let alpha = rnd(num_v_heads, 32);
+        let ba_len = num_k_heads * 2 * kv_ratio;
+
+        let mut expected = vec![0.0f32; ba_len];
+        for kh in 0..num_k_heads {
+            for r in 0..kv_ratio {
+                let vh = kh * kv_ratio + r;
+                let group = kh * 2 * kv_ratio;
+                expected[group + r] = beta[vh];
+                expected[group + kv_ratio + r] = alpha[vh];
+            }
+        }
+
+        let d_beta = htod(&stream, &beta);
+        let d_alpha = htod(&stream, &alpha);
+        let mut d_ba = alloc(&stream, ba_len);
+        kernels
+            .deltanet_ba_pack(
+                &stream,
+                &d_beta.slice(..),
+                &d_alpha.slice(..),
+                &mut d_ba.slice_mut(..),
+                num_k_heads,
+                num_v_heads,
+                kv_ratio,
+            )
+            .expect("device deltanet_ba_pack");
+        let got = dtoh(&stream, &d_ba.slice(..));
+        assert_eq!(
+            max_diff(&got, &expected),
+            0.0,
+            "ba pack must be an exact permute"
+        );
+
+        // kv_ratio == 0 would divide by zero / size a zero grid.
+        assert!(
+            kernels
+                .deltanet_ba_pack(
+                    &stream,
+                    &d_beta.slice(..),
+                    &d_alpha.slice(..),
+                    &mut d_ba.slice_mut(..),
+                    num_k_heads,
+                    num_v_heads,
+                    0,
+                )
+                .is_err(),
+            "kv_ratio == 0 must be rejected"
         );
     }
 
