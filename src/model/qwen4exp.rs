@@ -8603,14 +8603,35 @@ pub(crate) mod tests {
 
         // Every matmul name the forward will present must resolve; a missing
         // name would fall through to the CPU fallback forever.
-        let missing: Vec<String> = qwen4exp_forward_weight_names(&model)
-            .into_iter()
+        let names = qwen4exp_forward_weight_names(&model);
+        let missing: Vec<String> = names
+            .iter()
             .filter(|n| !backend.has_gpu_weight(n))
+            .cloned()
             .collect();
         assert!(
             missing.is_empty(),
             "upload omitted {} forward weight name(s): {missing:?}",
             missing.len()
+        );
+
+        // The dtype accessor must agree with the store's own layout, on a real
+        // device: the synthetic fixture is all-F32, so every resident matmul
+        // weight reports `F32` and an absent name reports `None`. This is what
+        // lets the real-checkpoint arm (`tests/qwen4exp_gpu.rs`) assert the
+        // uploaded Q4_K_M entry stayed quantized rather than silently
+        // dequantizing to f32.
+        for name in &names {
+            assert_eq!(
+                backend.gpu_weight_dtype(name),
+                Some(DType::F32),
+                "the F32 fixture must upload {name} as an F32 store entry"
+            );
+        }
+        assert_eq!(
+            backend.gpu_weight_dtype("blk.9999.absent.weight"),
+            None,
+            "an absent name must report no store entry rather than a default dtype"
         );
 
         // Numeric parity of the *production* per-op path — the pre-uploaded

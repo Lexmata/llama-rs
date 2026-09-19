@@ -1564,14 +1564,16 @@ async fn an_over_cap_prefill_is_chunked_and_reassembled_like_a_single_pass() {
         "the context advances by the prompt"
     );
 
-    // Coverage limit of the equality above: it cannot prove the 2+2+1 split
-    // happened. If `with_max_rows_per_message(2)` were ignored, the single
-    // uncapped pass would produce the same logits within tolerance and this
-    // test would still pass -- so it pins that a *correctly chunked* run
-    // matches the single pass, not that chunking occurred. Proving the split
-    // needs a sub-chunk counter on the coordinator/pipeline; that is a
-    // `src/distributed` hook, flagged for the src-side convergence work rather
-    // than silently assumed covered.
+    // The equality above cannot prove the 2+2+1 split happened: if
+    // `with_max_rows_per_message(2)` were ignored, the single uncapped pass
+    // would produce the same logits within tolerance and the test would still
+    // pass. The pipeline's sub-chunk counter is what pins that the override
+    // forced the split -- 5 rows at a cap of 2 is three dispatches.
+    assert_eq!(
+        distributed.sub_chunk_count(),
+        3,
+        "a 5-row prefill under a 2-row cap must dispatch 2+2+1 sub-chunks"
+    );
     //
     // The shards hold KV for all five positions; decode must continue correctly.
     let d = distributed.forward(&[9], &mut cd).unwrap();
@@ -3171,14 +3173,17 @@ async fn an_over_cap_qwen4exp_prefill_chunks_through_the_widened_residual() {
         "over-cap chunked qwen4exp prefill (5 rows, 2-row cap)",
     );
 
-    // Coverage limit of the equality above: it cannot prove the 2+2+1 split
-    // happened. If `with_max_rows_per_message(2)` were ignored, the single
-    // uncapped pass would produce the same logits within tolerance and this
-    // test would still pass -- so it pins that a *correctly chunked* run
-    // matches the single pass, not that chunking occurred. Proving the split
-    // needs a sub-chunk counter on the coordinator/pipeline; that is a
-    // `src/distributed` hook, flagged for the src-side convergence work rather
-    // than silently assumed covered.
+    // The equality above cannot prove the 2+2+1 split happened: if
+    // `with_max_rows_per_message(2)` were ignored, the single uncapped pass
+    // would produce the same logits within tolerance and the test would still
+    // pass. The pipeline's sub-chunk counter is what pins that the override
+    // forced the split -- 5 rows at a cap of 2 is three dispatches through the
+    // widened residual.
+    assert_eq!(
+        distributed.sub_chunk_count(),
+        3,
+        "a 5-row widened prefill under a 2-row cap must dispatch 2+2+1 sub-chunks"
+    );
     //
     // The shards must hold all five positions' state; decode one more.
     let d = distributed.forward(&[9], &mut cd).unwrap();

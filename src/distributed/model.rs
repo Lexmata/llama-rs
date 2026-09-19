@@ -120,6 +120,18 @@ impl DistributedModel {
         self
     }
 
+    /// How many sub-chunks the pipeline has split payloads into over this
+    /// model's lifetime.
+    ///
+    /// Delegates to [`PipelineExecutor::sub_chunk_count`]. An over-cap prefill
+    /// of `T` rows at a cap of `r` contributes `ceil(T / r)`; a payload that
+    /// fits the cap contributes one. The over-cap integration tests read this
+    /// to prove the `with_max_rows_per_message` override actually forced the
+    /// split, which the logit equality alone cannot establish.
+    pub fn sub_chunk_count(&self) -> usize {
+        self.pipeline.sub_chunk_count()
+    }
+
     /// The stage-boundary element width for this model: `hidden_size` for
     /// every architecture but `qwen4exp`, whose inter-layer state is the
     /// widened hyper-connection residual.

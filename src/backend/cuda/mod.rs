@@ -331,6 +331,21 @@ impl CudaBackend {
         self.gpu_weights.as_ref().is_some_and(|w| w.contains(name))
     }
 
+    /// The dtype the loaded GPU store holds `name` at, or `None` if the name
+    /// is not resident.
+    ///
+    /// This is the *uploaded store entry's* dtype, not the source tensor's:
+    /// a weight the store holds as f32 reports [`DType::F32`] even when the
+    /// GGUF tensor was quantized and dequantized on the host before upload,
+    /// while one held in its compressed block format reports that block dtype.
+    /// It lets a test prove the arm exercised the quantized store and its
+    /// `vec_mat_q*` kernels rather than a silent dequantize-to-f32 fallback --
+    /// which [`Self::has_gpu_weight`] cannot, since it is true either way.
+    #[cfg(feature = "cuda")]
+    pub fn gpu_weight_dtype(&self, name: &str) -> Option<crate::tensor::DType> {
+        self.gpu_weights.as_ref().and_then(|w| w.weight_dtype(name))
+    }
+
     /// Get VRAM usage of loaded weights
     #[cfg(feature = "cuda")]
     pub fn gpu_weight_vram(&self) -> usize {

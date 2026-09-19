@@ -3,6 +3,8 @@
 //! Chains forward passes across ordered shard nodes, sending hidden states
 //! through the pipeline from first shard to last.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::tensor::Tensor;
 
 use super::proto::shard_service_client::ShardServiceClient;
@@ -52,6 +54,15 @@ pub struct PipelineExecutor {
     /// the same message. 0 for architectures (every non-MLA/DSA model,
     /// including `qwen4exp`) that carry none.
     selection_bytes_per_row: usize,
+    /// Number of sub-chunks [`PipelineExecutor::forward_tokens`] has actually
+    /// split a payload into, over the executor's lifetime. A payload that fits
+    /// the row cap is one sub-chunk; an over-cap payload of `T` rows at a cap
+    /// of `r` contributes `ceil(T / r)`. Test/ops observability: the over-cap
+    /// integration tests are otherwise unable to prove the split happened,
+    /// because a dropped `with_max_rows_per_message` override still produces
+    /// matching logits through the single-pass path. Relaxed: it orders
+    /// nothing, and its consumer reads it after the future has completed.
+    sub_chunks: AtomicUsize,
 }
 
 /// The client-side bound for a forward request of `rows` rows: `row_timeout`
@@ -109,6 +120,7 @@ impl PipelineExecutor {
             wire_dtype,
             max_rows_per_message_override: None,
             selection_bytes_per_row: 0,
+            sub_chunks: AtomicUsize::new(0),
         })
     }
 
@@ -148,6 +160,19 @@ impl PipelineExecutor {
         self.shards.len()
     }
 
+    /// How many sub-chunks [`Self::forward_tokens`] has split payloads into
+    /// over this executor's lifetime.
+    ///
+    /// A payload that fits the row cap counts as one; an over-cap payload of
+    /// `T` rows at a cap of `r` counts as `ceil(T / r)`. Production does not
+    /// read this -- it is the observability hook that lets the over-cap
+    /// integration tests prove the `with_max_rows_per_message` override
+    /// actually forced a split, rather than a dropped override silently
+    /// taking the single-pass path to the same logits.
+    pub fn sub_chunk_count(&self) -> usize {
+        self.sub_chunks.load(Ordering::Relaxed)
+    }
+
     /// Run the forward pass through all shards in sequence.
     ///
     /// Takes the hidden state from the embedding layer, sends it through
@@ -185,6 +210,7 @@ impl PipelineExecutor {
         sequence_id: u64,
     ) -> DistributedResult<Tensor> {
         if tokens.is_empty() || hidden.shape().last().copied().unwrap_or(0) == 0 {
+            self.sub_chunks.fetch_add(1, Ordering::Relaxed);
             return self
                 .forward_chunk(hidden, tokens, position, sequence_id)
                 .await;
@@ -209,6 +235,7 @@ impl PipelineExecutor {
             })
             .max(1);
         if rows <= max_rows {
+            self.sub_chunks.fetch_add(1, Ordering::Relaxed);
             return self
                 .forward_chunk(hidden, tokens, position, sequence_id)
                 .await;
@@ -234,6 +261,7 @@ impl PipelineExecutor {
             let chunk =
                 Tensor::from_f32(&data[start * width..end * width], vec![end - start, width])
                     .map_err(|e| DistributedError::TensorTransfer(format!("sub-chunk: {e}")))?;
+            self.sub_chunks.fetch_add(1, Ordering::Relaxed);
             let out = self
                 .forward_chunk(&chunk, &tokens[start..end], position + start, sequence_id)
                 .await?;

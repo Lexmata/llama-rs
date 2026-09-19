@@ -415,14 +415,12 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
         "the quantized per-op arm must have uploaded its matmul weights"
     );
     // The arm only proves the quantized store if the checkpoint actually
-    // carries quantized weights. Read the GGUF header (no tensor data) and
-    // require `blk.0.attn_qkv.weight`'s file dtype to be a quantization block,
-    // so pointing `QWEN4EXP_REAL_MODEL` at an F32 file fails instead of
-    // silently passing while exercising only the dense path. This is the file
-    // dtype, not the uploaded store entry: `CudaBackend` exposes no public
-    // accessor for a `GpuWeightStore` entry's dtype (`has_gpu_weight` cannot
-    // tell f32 from quantized), so pinning the store entry needs a device-side
-    // accessor and is flagged for the src-side convergence work.
+    // carries quantized weights AND the upload kept them quantized. Read the
+    // GGUF header (no tensor data) for the file dtype, then read the uploaded
+    // store entry's dtype through `gpu_weight_dtype`, so pointing
+    // `QWEN4EXP_REAL_MODEL` at an F32 file -- or uploading a quantized file
+    // through the host-dequantize-to-f32 fallback -- fails instead of silently
+    // passing while exercising only the dense path.
     {
         let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
         let info = gguf
@@ -436,6 +434,17 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
             "the quantized per-op arm needs a quantized checkpoint; \
              blk.0.attn_qkv.weight is {:?} (block size 1)",
             info.dtype
+        );
+        // The store entry is the thing the kernels actually read: it must
+        // report a quantized dtype too, not `F32` from a host dequantize.
+        let stored = per_op_backend
+            .gpu_weight_dtype("blk.0.attn_qkv.weight")
+            .expect("the uploaded matmul weight must be resident in the store");
+        assert!(
+            stored.block_size() > 1,
+            "the uploaded blk.0.attn_qkv.weight must stay quantized in the store, \
+             got {stored:?} (the host-dequantize-to-f32 fallback would exercise only \
+             the dense kernels)"
         );
     }
     let (per_op_tokens, per_op_prefill, per_op_final) =

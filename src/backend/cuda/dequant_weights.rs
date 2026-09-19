@@ -152,6 +152,24 @@ impl GpuWeightStore {
         self.weights.contains_key(name) || self.quantized_weights.contains_key(name)
     }
 
+    /// The dtype the store actually holds `name` at, or `None` if the name is
+    /// not resident.
+    ///
+    /// This is the *stored* dtype, not the source tensor's: an f32 entry is
+    /// [`DType::F32`] even when it was uploaded from a quantized tensor after
+    /// a host-side dequantize (the IQ/TQ families and any dtype without a
+    /// device matmul kernel take that fallback), while a quantized entry
+    /// reports its real block dtype. It is what lets a test distinguish a
+    /// genuinely quantized device store from one that silently dequantized to
+    /// f32 and exercised only the dense kernels -- a distinction
+    /// [`Self::contains`] cannot make.
+    pub fn weight_dtype(&self, name: &str) -> Option<DType> {
+        if self.weights.contains_key(name) {
+            return Some(DType::F32);
+        }
+        self.quantized_weights.get(name).map(|w| w.dtype)
+    }
+
     /// Remove a previously-uploaded weight (f32 or quantized) and decrement
     /// the VRAM accounting. Used by `GpuExpertUploader::free` to reclaim a
     /// streamed expert's scratch slots on VRAM cache eviction. No-op if the
