@@ -5195,12 +5195,8 @@ mod tests {
             diff_worst_pair.0,
             diff_worst_pair.1
         );
-        // Gate the verdict on the same relative measure the assertion above
-        // uses: an absolute `diff_worst` could read "structural" on a fixture
-        // whose logit scale is large even when the relative residual is at
-        // noise level.
         // The assertion above is the gate; this reports the measured values
-        // for a failing run. There is no second verdict to derive here.
+        // for a failing run.
         eprintln!(
             "qwen4exp parity differencing verdict: residual within the \
              constant-offset bound asserted above (diff_rel {diff_rel}, \

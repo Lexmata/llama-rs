@@ -35,7 +35,7 @@ in `disc_1..disc_5` order):
 
 | probe | len | description |
 |-------|-----|-------------|
-| `disc_1` | 63 | hill-climbed sequence that holds the maximum at logit index 0 |
+| `disc_1` | 63 | hill-climbed sequence that holds the widest pairwise separation in row 0 |
 | `disc_2` | 1 | `14`, the opposing extreme (single token, no history) |
 | `disc_3` | 24 | random long sequence |
 | `disc_4` | 64 | random sequence at the context limit |

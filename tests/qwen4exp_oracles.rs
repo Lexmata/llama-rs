@@ -16,7 +16,7 @@
 //!   one. (That is strictly stronger than `probe_*.logits`, which is the last
 //!   position alone. It is a prefill oracle, so it deliberately does not
 //!   assert anything about single-token decode steps.)
-//! * `discriminating/` — five hill-climbed probes whose reference logits
+//! * `discriminating/` — five searched probes whose reference logits
 //!   separate 2.2x wider than `manifest.txt` (5.2495e-3 vs 2.368e-3). The
 //!   differencing assertion here is the stronger oracle.
 //!

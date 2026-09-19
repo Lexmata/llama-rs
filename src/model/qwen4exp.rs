@@ -2704,7 +2704,19 @@ impl Qwen4ExpState {
                 }
             }
             if layer.ple.is_some() {
-                let channels = hc_count * config.hidden_size;
+                if ple_conv_kernel < 2 {
+                    return Err(ModelError::ConfigError(format!(
+                        "qwen4exp layer {i}: PLE conv kernel {ple_conv_kernel} must be at \
+                         least 2; the history depth is `ple_conv_kernel - 1`"
+                    )));
+                }
+                let channels = hc_count.checked_mul(config.hidden_size).ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "qwen4exp layer {i}: hyper-connection channel count {hc_count} * \
+                         hidden_size {} overflows usize",
+                        config.hidden_size
+                    ))
+                })?;
                 let hist = (ple_conv_kernel - 1) * ngram_size;
                 ple_history.push(Some(PleHistory::new(channels, hist)));
             } else {
@@ -4360,6 +4372,26 @@ pub(crate) mod tests {
             (actual - expected).abs() < 1e-5,
             "{what}: expected {expected}, got {actual}"
         );
+    }
+
+    /// Fetch a real-checkpoint path for the `#[ignore]`d tests below. Unset is
+    /// a skip, matching the opt-in design — but `QWEN4EXP_REQUIRE_REAL_MODEL=1`
+    /// says this host is supposed to run them, so then an unset variable fails
+    /// loudly instead of letting an `--ignored` run report these as passed
+    /// while never loading a model. Mirrors `tests/qwen4exp_gpu.rs`.
+    fn real_checkpoint_env(var: &str) -> Option<String> {
+        match std::env::var(var) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                assert!(
+                    std::env::var("QWEN4EXP_REQUIRE_REAL_MODEL").ok().as_deref() != Some("1"),
+                    "QWEN4EXP_REQUIRE_REAL_MODEL=1 but {var} is unset, so this \
+                     real-checkpoint test would skip instead of running"
+                );
+                eprintln!("{var} unset; skipping");
+                None
+            }
+        }
     }
 
     /// Parse an oracle trace CSV (`name,layer,phase,occ,ne0..ne3,index,value`)
@@ -7293,6 +7325,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// `Qwen4ExpState::for_layers` and `Qwen4ExpSequenceState::for_layers`
+    /// are public entry points that take `ple_conv_kernel` from the caller and
+    /// size the PLE conv history as `(ple_conv_kernel - 1) * ngram_size`. The
+    /// loader guards the real checkpoint, but the exported API did not: a PLE
+    /// layer with `ple_conv_kernel == 0` underflowed (debug panic / release
+    /// wrap into a huge allocation). Reject it as a config error instead.
+    #[test]
+    fn qwen4exp_state_rejects_sub_two_ple_conv_kernel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-kernel.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let config = loader.config().clone();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let layers = load_qwen4exp_layers_in(&loader, 0..4, &config).unwrap();
+        assert!(
+            layers.iter().any(|l| l.ple.is_some()),
+            "the fixture must have a PLE layer to exercise the guard"
+        );
+        let hc = model.hc_count();
+        let ngram = model.ple_geometry.ngram_size;
+        let kernel = config.qwen4exp.as_ref().unwrap().ple_conv_kernel;
+
+        for bad in [0usize, 1] {
+            let err = Qwen4ExpState::for_layers(&layers, &config, hc, bad, ngram).unwrap_err();
+            assert!(
+                matches!(err, ModelError::ConfigError(_)),
+                "ple_conv_kernel {bad}: expected ConfigError, got {err:?}"
+            );
+            let err =
+                Qwen4ExpSequenceState::for_layers(&layers, &config, hc, bad, ngram).unwrap_err();
+            assert!(
+                matches!(err, ModelError::ConfigError(_)),
+                "sequence ple_conv_kernel {bad}: expected ConfigError, got {err:?}"
+            );
+        }
+        // The boundary still builds: the configured kernel is a valid history.
+        Qwen4ExpState::for_layers(&layers, &config, hc, kernel, ngram)
+            .expect("the configured kernel must still build");
+    }
+
     /// The oracle threads `hparams.expert_weights_scale` into `build_moe_ffn`
     /// (qwen4exp.cpp:1003); this CPU forward does not model it. A file that
     /// sets it to something other than 1.0 must be refused at every load entry
@@ -7964,8 +8037,7 @@ pub(crate) mod tests {
             assembly. A well designed compiler keeps each of these stages independent so that \
             adding a new target requires only a new back end.";
 
-        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
-            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping real-weight dump");
+        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
             return;
         };
         let out_dir = std::env::var("QWEN4EXP_REAL_OUT")
@@ -8255,8 +8327,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs the real checkpoint for its quantized tensors"]
     fn qwen4exp_real_quantized_matvec_matches_dequant_reference() {
-        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
-            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
             return;
         };
         let gguf = GgufFile::open(std::path::Path::new(&model_path)).expect("open gguf");
@@ -8324,12 +8395,10 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs the real checkpoint and the oracle trace CSV"]
     fn qwen4exp_real_hc_gate_q8_activation_hypothesis() {
-        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
-            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
             return;
         };
-        let Ok(trace_path) = std::env::var("QWEN4EXP_REAL_ORACLE_TRACE") else {
-            eprintln!("QWEN4EXP_REAL_ORACLE_TRACE unset; skipping");
+        let Some(trace_path) = real_checkpoint_env("QWEN4EXP_REAL_ORACLE_TRACE") else {
             return;
         };
         let groups = trace_groups(&trace_path, &["hc_norm", "hc_gate", "hc_mixed"]);
@@ -8461,12 +8530,10 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs the real checkpoint and the oracle trace CSV"]
     fn qwen4exp_real_moe_teacher_forcing() {
-        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
-            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
             return;
         };
-        let Ok(trace_path) = std::env::var("QWEN4EXP_REAL_ORACLE_TRACE") else {
-            eprintln!("QWEN4EXP_REAL_ORACLE_TRACE unset; skipping");
+        let Some(trace_path) = real_checkpoint_env("QWEN4EXP_REAL_ORACLE_TRACE") else {
             return;
         };
         let groups = trace_groups(&trace_path, &["hc_mixed", "ffn_out"]);
@@ -8520,12 +8587,10 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs the real checkpoint and the oracle trace CSV"]
     fn qwen4exp_real_mixer_teacher_forcing() {
-        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
-            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
             return;
         };
-        let Ok(trace_path) = std::env::var("QWEN4EXP_REAL_ORACLE_TRACE") else {
-            eprintln!("QWEN4EXP_REAL_ORACLE_TRACE unset; skipping");
+        let Some(trace_path) = real_checkpoint_env("QWEN4EXP_REAL_ORACLE_TRACE") else {
             return;
         };
         let groups = trace_groups(&trace_path, &["hc_mixed", "linear_attn_out", "attn_output"]);
@@ -8612,8 +8677,7 @@ pub(crate) mod tests {
     fn qwen4exp_real_greedy_chat_bos_probe() {
         use crate::engine::{Engine, EngineConfig};
 
-        let Ok(model_path) = std::env::var("QWEN4EXP_REAL_MODEL") else {
-            eprintln!("QWEN4EXP_REAL_MODEL unset; skipping");
+        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
             return;
         };
         let n_gen: usize = std::env::var("QWEN4EXP_REAL_GEN")
