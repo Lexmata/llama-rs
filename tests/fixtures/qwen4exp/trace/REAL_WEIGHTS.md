@@ -3,8 +3,12 @@
 > **Chronological log.** This file is append-only evidence recorded as the port
 > progressed. Sections keep the state of the world when they were written, so
 > earlier sections can describe an implementation that later sections
-> supersede — e.g. the Phase 3 section says the fused `qwen4exp_gpu.rs` engine
-> is "not implemented", which the Phase 5 section below replaces. Read a
+> supersede — e.g. the Phase 3 caveat and the Task 6 GPU-shard section both
+> describe a per-op-only CUDA path ("the fused `qwen4exp_gpu.rs` engine is not
+> implemented" / "there is no fused engine"), and the Phase 5 section below
+> replaces both: `--gpu` now selects the fused engine and per-op is only a
+> fallback. The per-op timings and "GPU path" claims in those earlier sections
+> therefore describe the fallback tier, not the current `--gpu` path. Read a
 > section as a dated record, not as current-state documentation; `AGENTS.md`
 > and `docs/MODEL_COMPATIBILITY.md` are the current-state sources.
 

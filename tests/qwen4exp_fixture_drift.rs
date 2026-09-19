@@ -6,10 +6,14 @@
 //!
 //! The in-crate test
 //! `tiny_fixture_bytes_are_pinned_for_the_tests_common_port` asserts the same
-//! FNV-1a constant over the *in-crate* writer's bytes. Because both copies must
-//! match the same literal, a change to either writer breaks the other copy's
-//! assertion — that is the guard. The constant here must stay equal to
-//! `TINY_QWEN4EXP_FNV1A` there.
+//! FNV-1a value over the *in-crate* writer's bytes. The two constants are
+//! independent literals — an integration test cannot name a `#[cfg(test)]`
+//! item, so there is no shared symbol — which makes this a
+//! **convention-maintained** match, not an enforced one. Whoever changes either
+//! writer must update *both* literals: editing one writer and its own literal
+//! alone leaves the other side green. The constant here is kept equal to
+//! `TINY_QWEN4EXP_FNV1A` in `src/model/qwen4exp.rs` by review, and the
+//! assertion below catches only this side being left stale.
 
 mod common;
 

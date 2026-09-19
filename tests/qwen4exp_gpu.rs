@@ -8,7 +8,11 @@
 //! `tests/fixtures/qwen4exp/` reference logits were generated from), and — when
 //! `QWEN4EXP_REAL_MODEL` is set — the real Q4_K_M checkpoint. `--gpu` selects
 //! the fused engine, so the per-op forward is built explicitly against a
-//! `CudaBackend` and kept under its own tighter gate.
+//! `CudaBackend` and kept under its own tighter gate. The real checkpoint also
+//! drives a per-op arm with its weights pre-uploaded, the only arm that
+//! exercises the quantized device store and `vec_mat_q*` kernels (the tiny
+//! fixture is all-F32 with `n_embd = 16`, below the 32-element quantization
+//! block, so it cannot carry a quantized tensor).
 //!
 //! Every test is `#[cfg(feature = "cuda")]` and needs a real device; run with:
 //!
@@ -70,6 +74,12 @@ fn cuda_available() -> bool {
             false
         }
     }
+}
+
+/// Free device bytes, or `None` if the device cannot report its memory. Used as
+/// a device-only invariant: a load that entered a GPU tier consumed VRAM.
+fn device_free_bytes() -> Option<usize> {
+    CudaBackend::new().ok().map(|b| b.free_memory())
 }
 
 fn load(path: &str, use_gpu: bool) -> Engine {
@@ -156,12 +166,29 @@ fn greedy_timed(
 /// per-op CUDA forward. `Engine::load(use_gpu=true)` now prefers the fused
 /// engine (Task 3), so this is what keeps the per-op path's tighter numeric
 /// gate under test.
-fn per_op_cuda_model(path: &str) -> (Box<dyn Model>, InferenceContext) {
+///
+/// `upload` selects whether the model's matmul weights are pre-uploaded
+/// (`CudaBackend::load_qwen4exp_weights`). The all-F32 tiny fixture does not
+/// need it — `vec_mat` falls back to a per-call weight upload — but a quantized
+/// checkpoint does: quantized weights reach the device only through the store
+/// and the `vec_mat_q*` kernels. The concrete backend is returned so callers can
+/// assert against `has_gpu_weight`/`stats`, which is what makes the device leg
+/// of a parity test self-sufficient rather than implied by `backend().name()`.
+fn per_op_cuda_model(
+    path: &str,
+    upload: bool,
+) -> (Box<dyn Model>, InferenceContext, Arc<CudaBackend>) {
     let loader = ModelLoader::load(path).expect("qwen4exp fixture must load");
     let model = build_qwen4exp_model(&loader).expect("qwen4exp model must build");
-    let backend = Arc::new(CudaBackend::new().expect("a CUDA device")) as Arc<dyn Backend>;
-    let ctx = model.create_context(backend);
-    (Box::new(model), ctx)
+    let mut backend = CudaBackend::new().expect("a CUDA device");
+    if upload {
+        backend
+            .load_qwen4exp_weights(&model)
+            .expect("qwen4exp per-op weight upload must succeed");
+    }
+    let backend = Arc::new(backend);
+    let ctx = model.create_context(Arc::clone(&backend) as Arc<dyn Backend>);
+    (Box::new(model), ctx, backend)
 }
 
 /// Reports the worst absolute/relative logit deviation and asserts it stays
@@ -210,10 +237,16 @@ fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
 
     // Per-op CUDA, directly. `Engine::load(use_gpu=true)` now prefers the
     // fused engine, so the per-op forward must be selected explicitly to keep
-    // this tighter gate meaningful.
-    let (per_op, mut per_op_ctx) = per_op_cuda_model(&path);
+    // this tighter gate meaningful. The weights are pre-uploaded so the device
+    // store is populated; `has_gpu_weight` below is the device-only invariant
+    // that keeps this leg from being a CUDA backend that never touched VRAM.
+    let (per_op, mut per_op_ctx, per_op_backend) = per_op_cuda_model(&path, true);
     let (per_op_tokens, per_op_prefill, per_op_final) =
         greedy_model(per_op.as_ref(), &mut per_op_ctx, &[1, 2, 3], 8);
+    assert!(
+        per_op_backend.has_gpu_weight("blk.3.attn_q.weight"),
+        "the per-op arm must have uploaded its matmul weights to the device store"
+    );
     eprintln!("qwen4exp fixture cpu={cpu_tokens:?} per_op_cuda={per_op_tokens:?}");
     assert_eq!(
         cpu_tokens, per_op_tokens,
@@ -234,15 +267,20 @@ fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
 
     // `--gpu` selects the fused engine first (Task 3) and its trampoline is
     // the CPU backend (the engine owns its CUDA context internally), so a
-    // "cpu" name here is the fused tier; selection is pinned by
-    // `engine::tests::qwen4exp_dispatch_selects_fused_engine_when_device_present`
-    // and the per-op fallback by its forced-failure sibling.
+    // "cpu" name here is the fused tier.
     let fused = load(&path, true);
     assert_eq!(
         fused.backend().name(),
         "cpu",
         "with a device, --gpu must select the fused engine (CPU trampoline)"
     );
+    // The "cpu" name alone cannot tell the fused tier from a full CPU degrade
+    // (`Qwen4ExpModel` + `CpuBackend` also reads "cpu"), which would make the
+    // parity below CPU-vs-CPU. The per-op arm above closes that gap without a
+    // test-only hook: it proved this fixture's weight upload succeeds
+    // (`has_gpu_weight`). `select_qwen4exp_model` would then select per-op —
+    // which reports "cuda" — before CPU, so a "cpu" backend here can only be
+    // the fused `GpuModelWrapper`.
     let (fused_tokens, fused_prefill, fused_final) = greedy(&fused, &[1, 2, 3], 8);
     eprintln!("qwen4exp fixture fused={fused_tokens:?}");
     assert_eq!(
@@ -270,10 +308,11 @@ fn qwen4exp_tiny_fixture_cpu_and_gpu_greedy_streams_match() {
 const REAL_LOGIT_REL_TOL: f32 = 1e-3;
 
 /// The real Q4_K_M checkpoint, opt-in via `QWEN4EXP_REAL_MODEL`. Loads the
-/// same file resident on CPU, then on the GPU-forwarded engine (one at a
-/// time), and asserts the greedy token streams match. Only the token stream is
-/// required to match: the GPU path may differ from CPU in the last f32 bits,
-/// and a near-tie would legitimately flip an argmax.
+/// same file resident on CPU, then on the GPU-forwarded fused engine, then on
+/// the per-op path with its quantized weights pre-uploaded (one at a time), and
+/// asserts every greedy token stream matches. Only the token stream is required
+/// to match: the GPU paths may differ from CPU in the last f32 bits, and a
+/// near-tie would legitimately flip an argmax.
 #[test]
 fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
@@ -313,14 +352,29 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // single 121 GB node never holds two resident copies.
     drop(cpu);
 
+    // Device-only cross-check that the fused tier was entered: "cpu" is also
+    // what a full CPU degrade reports, so require the load to have consumed
+    // device memory. The fused engine keeps its weights and scratch resident,
+    // while a CPU degrade (or a failed per-op upload) releases its buffers
+    // before `load` returns; a failed fused init that fell through to a working
+    // per-op tier would report "cuda" and is caught by the name assertion.
+    let free_before = device_free_bytes().expect("a present device must report free memory");
     let gpu_load_start = Instant::now();
     let gpu = load(&path, true);
     let gpu_load = gpu_load_start.elapsed().as_secs_f64();
+    let free_after = device_free_bytes().expect("a present device must report free memory");
     assert_eq!(
         gpu.backend().name(),
         "cpu",
         "with a device, --gpu selects the fused engine (CPU trampoline); a \"cuda\" \
          here would mean the fused engine regressed to the per-op tier"
+    );
+    let consumed = free_before.saturating_sub(free_after);
+    assert!(
+        consumed > (1 << 30),
+        "with a device, --gpu must enter the fused engine (which holds its \
+         weights device-resident); free VRAM fell by only {consumed} bytes, which \
+         is what a CPU degrade that released its device buffers would show"
     );
     let (gpu_tokens, gpu_prefill, gpu_final) =
         greedy_timed(&gpu, &prompt, 16, "qwen4exp real fused");
@@ -345,6 +399,71 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
         &gpu_final,
         REAL_LOGIT_REL_TOL,
         "qwen4exp real final",
+    );
+
+    // Per-op quantized arm. The committed tiny fixture is all-F32 with
+    // `n_embd = 16`, below the 32-element block every quantization format uses,
+    // so it cannot carry a quantized tensor; this Q4_K_M checkpoint is the only
+    // quantized source. Build the model again against an explicit `CudaBackend`
+    // and pre-upload the checkpoint's weights so the quantized store and the
+    // `vec_mat_q*` kernels are actually exercised. Loaded after the fused engine
+    // is dropped so only one 28 GB copy is resident at a time.
+    drop(gpu);
+    let (per_op, mut per_op_ctx, per_op_backend) = per_op_cuda_model(&path, true);
+    assert!(
+        per_op_backend.has_gpu_weight("blk.0.attn_qkv.weight"),
+        "the quantized per-op arm must have uploaded its matmul weights"
+    );
+    // The arm only proves the quantized store if the checkpoint actually
+    // carries quantized weights. Read the header (no tensor data) and require
+    // the uploaded tensor's block size to be a quantization block, so pointing
+    // `QWEN4EXP_REAL_MODEL` at an F32 file fails instead of silently passing
+    // while exercising only the dense path.
+    {
+        let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
+        let info = gguf
+            .data
+            .tensors
+            .iter()
+            .find(|t| t.name == "blk.0.attn_qkv.weight")
+            .expect("the real checkpoint must carry blk.0.attn_qkv.weight");
+        assert!(
+            info.dtype.block_size() > 1,
+            "the quantized per-op arm needs a quantized checkpoint; \
+             blk.0.attn_qkv.weight is {:?} (block size 1)",
+            info.dtype
+        );
+    }
+    let (per_op_tokens, per_op_prefill, per_op_final) =
+        greedy_model(per_op.as_ref(), &mut per_op_ctx, &prompt, 16);
+    // `vec_mat_q` records a hit per device kernel and a fallback on any CPU
+    // delegation, so this is the direct proof that the quantized matmuls ran on
+    // the device rather than through `CpuBackend`.
+    let (per_op_hits, per_op_fallbacks) = per_op_backend.stats();
+    eprintln!("qwen4exp real per-op={per_op_tokens:?} gpu_hits={per_op_hits} cpu_fallbacks={per_op_fallbacks}");
+    assert!(
+        per_op_hits > 0,
+        "the quantized per-op arm must dispatch device kernels"
+    );
+    assert_eq!(
+        per_op_fallbacks, 0,
+        "the quantized per-op arm must not fall back to CPU matmuls"
+    );
+    assert_eq!(
+        cpu_tokens, per_op_tokens,
+        "qwen4exp real-checkpoint CPU and per-op (quantized) greedy streams must match"
+    );
+    assert_logits_close(
+        &cpu_prefill,
+        &per_op_prefill,
+        REAL_LOGIT_REL_TOL,
+        "qwen4exp real per-op prefill",
+    );
+    assert_logits_close(
+        &cpu_final,
+        &per_op_final,
+        REAL_LOGIT_REL_TOL,
+        "qwen4exp real per-op final",
     );
 }
 

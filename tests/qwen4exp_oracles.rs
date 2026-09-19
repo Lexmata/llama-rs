@@ -96,21 +96,42 @@ fn trace_logits(path: &str) -> (usize, usize, Vec<f32>) {
     let mut vocab = 0usize;
     let mut n_tokens = 0usize;
     let mut flat: Vec<Option<f32>> = Vec::new();
-    for line in text.lines().skip(1) {
+    for (row, line) in text.lines().enumerate().skip(1) {
         let cols: Vec<&str> = line.split(',').collect();
         if cols.first() != Some(&"result_output") {
             continue;
         }
-        let ne0: usize = cols[4].parse().expect("ne0");
-        let ne1: usize = cols[5].parse().expect("ne1");
-        let index: usize = cols[8].parse().expect("index");
-        let value: f32 = cols[9].parse().expect("value");
+        if cols.len() < 10 {
+            panic!(
+                "{path}: malformed result_output row {row} ({} columns, need >= 10): {line:?}",
+                cols.len()
+            );
+        }
+        let parse = |col: usize, what: &str| -> usize {
+            cols[col]
+                .parse::<usize>()
+                .unwrap_or_else(|e| panic!("{path}: row {row} {what} column {:?}: {e}", cols[col]))
+        };
+        let ne0 = parse(4, "ne0");
+        let ne1 = parse(5, "ne1");
+        let index = parse(8, "index");
+        let value: f32 = cols[9]
+            .parse()
+            .unwrap_or_else(|e| panic!("{path}: row {row} value column {:?}: {e}", cols[9]));
         if vocab == 0 {
             vocab = ne0;
             n_tokens = ne1;
             flat = vec![None; vocab * n_tokens];
         }
-        assert_eq!((ne0, ne1), (vocab, n_tokens), "trace shape must be stable");
+        assert_eq!(
+            (ne0, ne1),
+            (vocab, n_tokens),
+            "{path}: trace shape must be stable"
+        );
+        assert!(
+            index < flat.len(),
+            "{path}: row {row} index {index} out of range for a {vocab}x{n_tokens} block"
+        );
         flat[index] = Some(value);
     }
     assert!(vocab > 0, "{path}: no result_output rows");
