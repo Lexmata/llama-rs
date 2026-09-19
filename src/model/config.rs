@@ -411,7 +411,10 @@ pub struct Qwen4ExpConfig {
     /// (`{arch}.hyper_connection.count`).
     pub hc_count: usize,
     /// Hyper-connection bottleneck rank
-    /// (`{arch}.hyper_connection.low_rank`).
+    /// (`{arch}.hyper_connection.low_rank`). Recorded and range-checked by
+    /// the loader; the rank actually used comes from each block's `down`
+    /// projection shape, which [`crate::model::qwen4exp::build_qwen4exp_model`]
+    /// cross-checks against this value.
     pub hc_low_rank: usize,
 
     /// PLE n-gram length (`{arch}.ple.ngram_size`). Zero when the file has
@@ -438,7 +441,9 @@ pub struct Qwen4ExpConfig {
     /// (`{arch}.ple.eos_token_id`).
     pub ple_eos_token_id: u32,
     /// PLE table row width (`{arch}.embedding_length_per_layer_input`); the
-    /// product with the head count is `n_embd`.
+    /// product with the derived head count is `n_embd`, and
+    /// [`crate::model::qwen4exp::build_qwen4exp_model`] cross-checks that
+    /// against the PLE table's own row width and `hidden_size`.
     pub ple_head_dim: usize,
     /// Routed-expert scale (`{arch}.expert_weights_scale`), threaded into the
     /// oracle's `build_moe_ffn` (`qwen4exp.cpp:1003`). Upstream default is

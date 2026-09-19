@@ -34,7 +34,7 @@ use crate::tensor::{DType, Tensor};
 
 use super::CudaBackend;
 use super::dequant_weights::GpuWeightStore;
-use super::kernels::{CudaKernels, HcMixScratch, HcWeight};
+use super::kernels::{CudaKernels, HcMixScratch, HcWeight, hc_matmul_supports_quant};
 
 // Test-only injection scoped to the calling thread: the dispatch tests force
 // the fused constructor to fail so the fused -> per-op -> CPU degrade chain
@@ -178,9 +178,24 @@ fn require_hc_residency(store: &GpuWeightStore, block: &HcBlock, what: &str) -> 
     ];
     for (label, linear) in projections {
         let Some(linear) = linear else { continue };
-        hc_weight(store, linear, &format!("{what} {label}")).map_err(|e| {
+        let weight = hc_weight(store, linear, &format!("{what} {label}")).map_err(|e| {
             BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
         })?;
+        // Presence is not enough: the upload routes a quant dtype down
+        // `HcWeight::Quant`, and `hc_matmul` has no kernel for every dtype
+        // (e.g. MXFP4). Accepting such a weight here would build an engine
+        // that errors on every forward token, bypassing the degrade — so
+        // reject it at init and let the dispatch fall back.
+        if let HcWeight::Quant(_, dtype) = weight
+            && !hc_matmul_supports_quant(dtype)
+        {
+            let name = linear.weight.name().unwrap_or("<unnamed>");
+            return Err(BackendError::OperationFailed(format!(
+                "qwen4exp fused: {what} {label} weight {name:?} is resident as \
+                 {dtype:?}, which `hc_matmul` has no GPU kernel for; refusing init \
+                 so the dispatch can degrade"
+            )));
+        }
     }
     Ok(())
 }
@@ -1240,11 +1255,27 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
             )));
         }
         if inv_freq != self.attn.inv_freq_host.as_slice() {
+            // The tables are compared value-wise, so report the values: a
+            // length-only message is misleading when the lengths match and
+            // only an entry differs.
+            let detail = match inv_freq
+                .iter()
+                .zip(self.attn.inv_freq_host.iter())
+                .position(|(a, b)| a != b)
+            {
+                Some(i) => format!(
+                    "first mismatch at index {i}: orchestrator {} vs device {}",
+                    inv_freq[i], self.attn.inv_freq_host[i]
+                ),
+                None => format!(
+                    "lengths differ: orchestrator {} vs device {}",
+                    inv_freq.len(),
+                    self.attn.inv_freq_host.len()
+                ),
+            };
             return Err(ModelError::ConfigError(format!(
-                "qwen4exp fused attn: the orchestrator's RoPE table (len {}) disagrees with the \
-                 device table (len {})",
-                inv_freq.len(),
-                self.attn.inv_freq_host.len()
+                "qwen4exp fused attn: the orchestrator's RoPE table disagrees with the \
+                 device table ({detail})"
             )));
         }
         #[cfg(test)]
@@ -1739,9 +1770,10 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
 /// the MoE accumulator. `x` is `[n_embd]` in `moe.x`. The per-expert matmuls
 /// use the same resident weights the per-op path dispatched by name.
 //
-// 9 args (three disjoint weight views, the shared scratch, stream/kernels and
-// the expert geometry+scale) plus `&mut MoeDevice`; a wrapper would only move
-// the same list into its constructor.
+// 9 parameters: the three resident weight views, the shared `MoeDevice`
+// scratch, stream/kernels, and the expert geometry plus scale. The scratch is
+// already the `&mut MoeDevice` receiver, so a wrapper would only move the same
+// list into its constructor.
 #[allow(clippy::too_many_arguments)]
 fn run_expert_device(
     moe: &mut MoeDevice,
@@ -2055,6 +2087,18 @@ impl GpuInference for Qwen4ExpGpuInference {
 
     fn position(&self) -> usize {
         self.ctx.position
+    }
+
+    /// The model owns its per-sequence attention state (`qwen4exp_state`), so
+    /// hand back its no-KV context: the wrapper reads only `ctx.position` /
+    /// `ctx.kv_cache.seq_len`, and the generic cache (tens of GiB at the real
+    /// config) would be dead weight. See `Qwen4ExpModel::create_context`.
+    fn create_context(
+        &self,
+        _config: &crate::model::ModelConfig,
+        backend: Arc<dyn Backend>,
+    ) -> Option<crate::model::InferenceContext> {
+        Some(self.model.create_context(backend))
     }
 
     fn supports_hidden_states(&self) -> bool {
@@ -2380,6 +2424,84 @@ mod tests {
         assert!(
             msg.contains("gamma") && msg.contains(&gamma),
             "init error should name the missing gamma, got: {msg}"
+        );
+    }
+
+    /// Important 2: the residency probe must reject an HC projection uploaded
+    /// in a quant dtype `hc_matmul` has no kernel for. Presence alone would let
+    /// the engine build and then error on every forward token, bypassing the
+    /// degrade. Stage an MXFP4 entry under a required projection's name (the
+    /// real upload would reject a non-block-aligned geometry, so insert
+    /// directly into the store) and drive the same construction path.
+    #[test]
+    fn from_model_rejects_an_hc_weight_in_an_unsupported_quant_dtype() {
+        if !cuda_present_or_skip("qwen4exp HC dtype probe") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let name = model
+            .hc_head()
+            .down
+            .weight
+            .name()
+            .expect("fixture HC down is named")
+            .to_string();
+
+        let mut backend = CudaBackend::new().unwrap();
+        backend.load_qwen4exp_weights(&model).unwrap();
+        let store = backend.gpu_weights.as_mut().unwrap();
+        assert!(
+            store.get(&name).is_some(),
+            "fixture HC down must be resident (f32) before the negative case"
+        );
+        store.remove(&name);
+        let data = store
+            .stream()
+            .alloc_zeros::<u8>(16)
+            .expect("allocate a placeholder quantized slice");
+        store.insert_quantized_slice(&name, data, vec![16, 1], DType::MXFP4, 16);
+
+        let err = match Qwen4ExpGpuInference::from_loaded_backend(backend, model, 1) {
+            Ok(_) => panic!("an unsupported-dtype HC weight must fail init, not build"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MXFP4") && msg.contains("hc_matmul") && msg.contains(&name),
+            "init error should name the dtype and the offending weight, got: {msg}"
+        );
+    }
+
+    /// Important 1: the fused tier's wrapper must hand back the model's no-KV
+    /// context. The default `Model::create_context` allocates the full generic
+    /// `[num_layers, num_kv_heads, max_seq_len, key_length]` K+V cache (tens of
+    /// GiB at the real config, once per request) that no fused engine reads.
+    #[test]
+    fn fused_wrapper_context_allocates_no_generic_kv_cache() {
+        if !cuda_present_or_skip("qwen4exp fused no-KV context") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let config = model.config().clone();
+        let engine = Qwen4ExpGpuInference::from_model(model, 1).expect("engine builds");
+        let wrapper = crate::backend::GpuModelWrapper::new(
+            engine,
+            config,
+            crate::model::Architecture::Qwen4Exp,
+        );
+        let ctx = wrapper.create_context(Arc::new(CpuBackend::new()));
+        assert_eq!(
+            ctx.kv_cache.memory_usage(),
+            0,
+            "the fused wrapper must not allocate the generic KV cache"
         );
     }
 

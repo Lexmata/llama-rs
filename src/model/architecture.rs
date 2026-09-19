@@ -44,10 +44,10 @@ pub enum Architecture {
     /// shared expert.
     ///
     /// `uses_mla()` is deliberately false: QSA is sparse full attention, not
-    /// MLA, and returning true would route this into the MLA config builders
-    /// at `loader.rs:1928`. `is_hybrid_linear_attention()` is true (the layer
+    /// MLA, and returning true would route this into the `uses_mla()` config
+    /// branch in `loader.rs`. `is_hybrid_linear_attention()` is true (the layer
     /// schedule interleaves GDN and QSA), but it is *not* what gates the load:
-    /// the CPU forward path landed in Phase 2, so
+    /// the CPU forward path exists, so
     /// `unimplemented_forward_path_reason()` returns `None` and the engine
     /// dispatches to `select_qwen4exp_model`.
     Qwen4Exp,
@@ -591,9 +591,10 @@ impl Architecture {
     ///
     /// Deliberately keyed on [`Self::Glm5Next`] alone, not on
     /// `is_hybrid_linear_attention()`: `Qwen4Exp` shares the hybrid schedule
-    /// but its CPU forward landed in Phase 2, so it must load. Its QSA
+    /// but has a CPU forward, so it must load. Its QSA
     /// layers are sparse *full* attention, not MLA, so `uses_mla()` is false
-    /// for it. Lifting the refusal for `Qwen4Exp` was the Phase 2 change;
+    /// for it. Lifting the refusal for `Qwen4Exp` follows from its forward
+    /// existing;
     /// `Glm5Next` still interleaves KDA linear-attention with MLA full
     /// attention and has no forward path.
     pub fn unimplemented_forward_path_reason(&self) -> Option<String> {
@@ -963,7 +964,7 @@ mod tests {
         assert!(Architecture::Qwen4Exp.uses_qk_norm());
     }
 
-    /// The refusal is per-arch: `Qwen4Exp`'s CPU forward landed in Phase 2, so
+    /// The refusal is per-arch: `Qwen4Exp` has a CPU forward, so
     /// its reason is `None`, while `Glm5Next` still interleaves KDA
     /// linear-attention with MLA full attention and keeps refusing.
     #[test]
@@ -972,7 +973,7 @@ mod tests {
             Architecture::Qwen4Exp
                 .unimplemented_forward_path_reason()
                 .is_none(),
-            "qwen4exp's CPU forward landed in Phase 2 and must load"
+            "qwen4exp has a CPU forward and must load"
         );
         let reason = Architecture::Glm5Next
             .unimplemented_forward_path_reason()

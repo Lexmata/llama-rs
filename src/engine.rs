@@ -2342,6 +2342,15 @@ impl Engine {
     ///
     /// Create an InferenceContext respecting the configured KV cache type.
     pub fn create_inference_context(&self) -> InferenceContext {
+        // Qwen4Exp owns its per-sequence attention state (`qwen4exp_state`)
+        // and never reads `ctx.kv_cache`, so route it straight through the
+        // model's own context. Both the generic cache and a TurboQuant cache
+        // are dead weight for it, so the `kv_cache_type` branch below is
+        // deliberately skipped; the fused tier's wrapper delegates to the
+        // engine's no-KV context.
+        if matches!(self.model.architecture(), Architecture::Qwen4Exp) {
+            return self.model.create_context(self.backend.clone());
+        }
         if self.engine_config.kv_cache_type.is_turboquant() {
             InferenceContext::new_with_cache_type(
                 &self.config,
@@ -2681,7 +2690,6 @@ impl Engine {
             // `prefill_tokens` chunks the prompt through it, so prompt tokens
             // do not pay the per-token LM head. `min` keeps tiny-context
             // fixtures on the fused tier instead of degrading on the cap.
-            const PREFILL_CHUNK: usize = 512;
             let prefill_chunk = PREFILL_CHUNK.min(model_config.max_seq_len).max(1);
             match crate::backend::cuda::qwen4exp_gpu::Qwen4ExpGpuInference::from_model(
                 model,
@@ -5834,7 +5842,7 @@ mod unimplemented_forward_path_tests {
         );
     }
 
-    /// qwen4exp's CPU forward lands in Phase 2: the pre-dispatch refusal must
+    /// qwen4exp has a CPU forward: the pre-dispatch refusal must
     /// lift for it *only*. Glm5Next keeps refusing for the same reason it
     /// always did (no forward path for its linear-attention mix). A lift that
     /// was not per-arch would wave Glm5Next into the MLA builder.
@@ -5842,7 +5850,7 @@ mod unimplemented_forward_path_tests {
     fn qwen4exp_is_not_refused_and_glm5next_still_is() {
         assert!(
             reject_unimplemented_forward_path(Architecture::Qwen4Exp).is_ok(),
-            "qwen4exp has a CPU forward path (Phase 2) and must load"
+            "qwen4exp has a CPU forward and must load"
         );
         let err = reject_unimplemented_forward_path(Architecture::Glm5Next)
             .expect_err("Glm5Next still has no forward path and must be refused");

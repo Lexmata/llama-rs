@@ -116,15 +116,16 @@ const MAX_INDEX_TOP_K: usize = 65536;
 /// Ceiling for a Qwen4Exp QSA `attention.compress_ratios` entry (block size
 /// in tokens). The oracle asserts `ratio <= 64` because the pooled-block
 /// membership is a 64-bit slot mask (`llama-memory-hybrid-idx.cpp:302`);
-/// a value above it is not a usable block size.
-const MAX_QSA_COMPRESS_RATIO: u32 = 64;
+/// a value above it is not a usable block size. `pub(crate)` so the
+/// `QsaIndexer` constructor validates against the same bound.
+pub(crate) const MAX_QSA_COMPRESS_RATIO: u32 = 64;
 /// Anti-absurdity ceiling for `hyper_connection.count` (real checkpoints: 4
 /// for DeepSeek-V4 and 4 for Qwen4Exp). The count multiplies the residual
 /// width of every layer (`count * n_embd`), so an unbounded value lets a
 /// crafted file request an arbitrarily large allocation (CWE-789).
 const MAX_MHC_MULT: usize = 64;
 /// Anti-absurdity ceiling for Qwen4Exp's `hyper_connection.low_rank`
-/// bottleneck (the released checkpoint uses 320). It sizes a Phase 2
+/// bottleneck (the released checkpoint uses 320). It sizes a
 /// `[count * n_embd, low_rank]` projection; the bound is deliberately far
 /// above any real checkpoint so it only rejects absurd metadata (CWE-789).
 const MAX_HC_LOW_RANK: usize = 8192;
@@ -1926,7 +1927,7 @@ impl ModelLoader {
 
         // ---- indexer ----
         // These are the same `attention.indexer.*` keys the DeepSeek DSA
-        // paths bound, and they size the Phase 2 selection buffer, so reuse
+        // paths bound, and they size the QSA selection buffer, so reuse
         // the shared ceilings: an unbounded value (CWE-789) would let a
         // crafted file request an arbitrarily large selection.
         let index_n_heads = req_u32("attention.indexer.head_count")? as usize;
@@ -8936,7 +8937,7 @@ mod plan_tests {
     }
 
     /// Each `attention.indexer.*` key reuses the DeepSeek DSA ceiling, so an
-    /// over-bound value is `InvalidMetadata` rather than a Phase 2-sized
+    /// over-bound value is `InvalidMetadata` rather than an over-sized
     /// selection.
     #[test]
     fn qwen4exp_rejects_over_bound_indexer_geometry() {
@@ -9006,9 +9007,9 @@ mod plan_tests {
     }
 
     /// `hc_count` multiplies every layer's residual width and `hc_low_rank`
-    /// sizes a Phase 2 bottleneck projection, so both reuse an anti-absurdity
-    /// ceiling: an over-bound value is `InvalidMetadata` naming the key
-    /// rather than a Phase 2-sized allocation (CWE-789).
+    /// sizes a `[hc * n_embd, low_rank]` bottleneck projection, so both reuse
+    /// an anti-absurdity ceiling: an over-bound value is `InvalidMetadata`
+    /// naming the key rather than an oversized allocation (CWE-789).
     #[test]
     fn qwen4exp_rejects_over_bound_hyper_connection_geometry() {
         for (suffix, value) in [

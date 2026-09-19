@@ -610,28 +610,6 @@ fn upload_required(store: &mut GpuWeightStore, t: &Tensor) -> BackendResult<()> 
     }
 }
 
-/// Upload a Qwen3.8-Flash-Next (`qwen4exp`) model's matmul weights to the GPU
-/// store for the per-op CUDA path. The model stays CPU-orchestrated; the
-/// forward reads every projection through the `Backend` trait, so
-/// `vec_mat`/`vec_mat_q` resolve these by tensor name at call time and the
-/// matmul FLOPs run on the GPU with activation-sized transfers.
-///
-/// Every tensor is keyed by its own `name()` — the name `Linear::forward`
-/// presents to the backend. Unlike the V4.1 upload, routed experts here are
-/// **not** skipped: qwen4exp's CPU forward splits the fused expert tensors at
-/// load time into per-expert `MoeExpert`s named
-/// `blk.{l}.ffn_{gate,up,down}.{e}.weight` (see `loader::load_moe_layer`), and
-/// `MoeExpert::forward` presents exactly those names to `vec_mat_q`. There is
-/// no fused/streamed expert path on this architecture, so an expert left
-/// unuploaded would silently fall back to the CPU on every token — the point
-/// of this path is to avoid that. (A streamed `ExpertBank`, from the opt-in
-/// `--streaming` path, holds no resident tensors and is skipped, exactly as
-/// V4.1 skips its streamed layers; those expert matmuls stay on the CPU until
-/// a streamed VRAM upload lands.) A matmul weight that carries no name is a
-/// bug (its `vec_mat` dispatch would fall through to the CPU forever), so
-/// `upload_required` fails the upload rather than skipping it quietly; norms
-/// and other host-computed tensors are uploaded best-effort and never gate the
-/// load.
 /// Best-effort upload: an unnamed tensor (or a host-only one, e.g. an F32
 /// norm) simply stays CPU-side. Shared by the single-node and range uploads.
 fn qwen4exp_up_best_effort(store: &mut GpuWeightStore, t: &Tensor) -> BackendResult<()> {
@@ -668,6 +646,28 @@ fn qwen4exp_up_hc(
     qwen4exp_up_best_effort(store, &hc.norm.weight)
 }
 
+/// Upload a Qwen3.8-Flash-Next (`qwen4exp`) model's matmul weights to the GPU
+/// store for the per-op CUDA path. The model stays CPU-orchestrated; the
+/// forward reads every projection through the `Backend` trait, so
+/// `vec_mat`/`vec_mat_q` resolve these by tensor name at call time and the
+/// matmul FLOPs run on the GPU with activation-sized transfers.
+///
+/// Every tensor is keyed by its own `name()` — the name `Linear::forward`
+/// presents to the backend. Unlike the V4.1 upload, routed experts here are
+/// **not** skipped: qwen4exp's CPU forward splits the fused expert tensors at
+/// load time into per-expert `MoeExpert`s named
+/// `blk.{l}.ffn_{gate,up,down}.{e}.weight` (see `loader::load_moe_layer`), and
+/// `MoeExpert::forward` presents exactly those names to `vec_mat_q`. There is
+/// no fused/streamed expert path on this architecture, so an expert left
+/// unuploaded would silently fall back to the CPU on every token — the point
+/// of this path is to avoid that. (A streamed `ExpertBank`, from the opt-in
+/// `--streaming` path, holds no resident tensors and is skipped, exactly as
+/// V4.1 skips its streamed layers; those expert matmuls stay on the CPU until
+/// a streamed VRAM upload lands.) A matmul weight that carries no name is a
+/// bug (its `vec_mat` dispatch would fall through to the CPU forever), so
+/// `upload_required` fails the upload rather than skipping it quietly; norms
+/// and other host-computed tensors are uploaded best-effort and never gate the
+/// load.
 pub fn upload_qwen4exp_weights(
     stream: Arc<CudaStream>,
     model: &crate::model::qwen4exp::Qwen4ExpModel,

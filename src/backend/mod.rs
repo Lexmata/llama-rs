@@ -396,6 +396,25 @@ pub trait GpuInference: Send {
     fn as_speculative(&mut self) -> Option<&mut dyn crate::model::speculative::SpeculativeBackend> {
         None
     }
+
+    /// Build the per-sequence [`crate::model::InferenceContext`] the wrapper
+    /// hands back to callers, or `None` to take the generic
+    /// `InferenceContext::new(config, backend)`.
+    ///
+    /// Default `None`. A backend that owns its attention state — Qwen4Exp
+    /// keeps its QSA caches in `qwen4exp_state` and never reads
+    /// `ctx.kv_cache` — overrides this with the model's no-KV context.
+    /// [`GpuModelWrapper`] touches only `ctx.position`/`ctx.kv_cache.seq_len`,
+    /// so the generic allocation would otherwise reserve the full
+    /// `num_layers x num_kv_heads x max_seq_len x (k+v)` block as dead
+    /// weight (tens of GiB on the real Qwen4Exp config, once per request).
+    fn create_context(
+        &self,
+        _config: &crate::model::ModelConfig,
+        _backend: std::sync::Arc<dyn Backend>,
+    ) -> Option<crate::model::InferenceContext> {
+        None
+    }
 }
 
 /// Generic wrapper that adapts any [`GpuInference`] engine into a `Model`.
@@ -579,6 +598,24 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
 
     fn architecture(&self) -> crate::model::Architecture {
         self.architecture
+    }
+
+    /// Ask the wrapped engine for its per-sequence context, falling back to
+    /// the generic one. See [`GpuInference::create_context`]: an engine that
+    /// owns its attention state (Qwen4Exp) returns a no-KV context, so the
+    /// wrapper does not reserve a KV cache no fused engine reads. A lock
+    /// failure is not fatal here — the generic context still satisfies the
+    /// `position`/`kv_cache.seq_len` the wrapper touches.
+    fn create_context(
+        &self,
+        backend: std::sync::Arc<dyn Backend>,
+    ) -> crate::model::InferenceContext {
+        let engine_ctx = self
+            .gpu
+            .lock()
+            .ok()
+            .and_then(|gpu| gpu.create_context(&self.config, backend.clone()));
+        engine_ctx.unwrap_or_else(|| crate::model::InferenceContext::new(&self.config, backend))
     }
 
     /// Delegates to the wrapped `GpuInference`'s VRAM cache counters (see

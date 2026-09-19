@@ -3529,6 +3529,19 @@ impl CudaKernels {
     }
 }
 
+/// Whether `hc_matmul` has a row-batched GPU kernel for `dtype`.
+///
+/// Single source for the supported set the dispatch match below enumerates
+/// (Q4K/Q6K/Q5K/Q4_0/Q8_0). The fused Qwen4Exp residency probe consults this
+/// too, so a weight uploaded in a dtype `hc_matmul` cannot run is rejected at
+/// init (engaging the degrade) rather than erroring on every forward token.
+pub(crate) fn hc_matmul_supports_quant(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::Q4K | DType::Q6K | DType::Q5K | DType::Q4_0 | DType::Q8_0
+    )
+}
+
 /// Validate a quantized hyper-connection projection weight before its
 /// `vec_mat_q*_rows` launch.
 ///
@@ -3549,6 +3562,11 @@ pub(crate) fn validate_hc_quant_weight(
     n: usize,
     byte_len: usize,
 ) -> BackendResult<()> {
+    if !hc_matmul_supports_quant(dtype) {
+        return Err(BackendError::OperationFailed(format!(
+            "hc matmul: no GPU kernel for {dtype:?}"
+        )));
+    }
     let block_size = dtype.block_size();
     if block_size == 0 || !k.is_multiple_of(block_size) {
         return Err(BackendError::OperationFailed(format!(
@@ -3786,10 +3804,11 @@ impl CudaKernels {
     /// * `inject_out` — out `[hc, T]` (`c*T+token`); all zeros when `inject`
     ///   is `None`, which makes [`Self::hc_combine`] a plain residual add.
     //
-    // 14 args: every device buffer is an independent slice of the fused
-    // engine's arena, so grouping them into a struct would only add a
-    // lifetime parameter without removing any coupling. The five intermediate
-    // tensors are grouped in `HcMixScratch` so the hot path allocates nothing.
+    // 15 parameters including `&self`: every device buffer is an independent
+    // slice of the fused engine's arena, so grouping them into a struct would
+    // only add a lifetime parameter without removing any coupling. The five
+    // intermediate tensors are grouped in `HcMixScratch` so the hot path
+    // allocates nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_mix(
         &self,
@@ -3963,7 +3982,8 @@ impl CudaKernels {
     /// `out[(e*hc+c)*T+token] = residual[..] + block_out[e*T+token] *
     /// 2*sigmoid(inject[c*T+token] / hc)`.
     //
-    // 9 args: residual/block/inject/out are disjoint slices plus geometry.
+    // 9 parameters including `&self`: residual/block/inject/out are disjoint
+    // slices, plus stream and the geometry scalars.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_combine(
         &self,

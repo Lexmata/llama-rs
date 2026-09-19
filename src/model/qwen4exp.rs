@@ -61,7 +61,9 @@ use crate::model::config::{ModelConfig, QsaConfig, Qwen4ExpConfig, RopeType};
 use crate::model::deltanet::DeltaNetLayer;
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{FfnLayer, Linear, RMSNorm};
-use crate::model::loader::{ModelSource, load_deltanet_layer, load_moe_layer};
+use crate::model::loader::{
+    MAX_QSA_COMPRESS_RATIO, ModelSource, load_deltanet_layer, load_moe_layer,
+};
 use crate::model::rope_yarn::{RopePairing, apply_yarn_rope};
 use crate::model::{
     Architecture, InferenceContext, Model, RecurrentConfig, RecurrentLayerState, RecurrentState,
@@ -1488,9 +1490,9 @@ impl Qwen4ExpAttn {
                 "qwen4exp indexer top_k must be nonzero".into(),
             ));
         }
-        if !(1..=64).contains(&compress_ratio) {
+        if !(1..=MAX_QSA_COMPRESS_RATIO as usize).contains(&compress_ratio) {
             return Err(ModelError::ConfigError(format!(
-                "qwen4exp compress_ratio {compress_ratio} outside 1..=64"
+                "qwen4exp compress_ratio {compress_ratio} outside 1..={MAX_QSA_COMPRESS_RATIO}"
             )));
         }
         if index_q_proj.out_features != index_n_heads * index_head_dim {
@@ -3776,6 +3778,50 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
     // re-checks the QSA config and the key/value head dims.
     let layers = load_qwen4exp_layers_in(source, 0..num_layers, &config)?;
 
+    // `hyper_connection.low_rank` and `embedding_length_per_layer_input` are
+    // recorded (and range-checked in the loader) but never size an
+    // allocation, so nothing would otherwise notice a checkpoint whose
+    // metadata disagrees with its weights. Cross-check them against the
+    // loaded tensors here, at build, rather than leaving the fields
+    // unconsumed and the relationship unvalidated.
+    if head.hc_head.down.out_features != qe.hc_low_rank {
+        return Err(ModelError::ConfigError(format!(
+            "qwen4exp.hyper_connection.low_rank {} disagrees with the head mixer's \
+             down projection out_features {}",
+            qe.hc_low_rank, head.hc_head.down.out_features
+        )));
+    }
+    for (i, layer) in layers.iter().enumerate() {
+        for (what, block) in [("hc_attn", &layer.hc_attn), ("hc_ffn", &layer.hc_ffn)] {
+            if block.down.out_features != qe.hc_low_rank {
+                return Err(ModelError::ConfigError(format!(
+                    "qwen4exp.hyper_connection.low_rank {} disagrees with layer {i} \
+                     {what} down projection out_features {}",
+                    qe.hc_low_rank, block.down.out_features
+                )));
+            }
+        }
+    }
+    if let Some(ref table) = ple_table {
+        let derived_heads = ple_geometry.n_heads();
+        if table.row_width() != qe.ple_head_dim {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp.embedding_length_per_layer_input {} disagrees with the PLE \
+                 table row width {}",
+                qe.ple_head_dim,
+                table.row_width()
+            )));
+        }
+        if table.row_width().checked_mul(derived_heads) != Some(config.hidden_size) {
+            return Err(ModelError::ConfigError(format!(
+                "PLE geometry: row width {} x derived head count {derived_heads} != \
+                 hidden_size {}",
+                table.row_width(),
+                config.hidden_size
+            )));
+        }
+    }
+
     let recurrent_config = layers.iter().find_map(|l| match &l.mixer {
         Qwen4ExpMixer::Gdn(d) => Some(RecurrentConfig::DeltaNet(d.config.clone())),
         Qwen4ExpMixer::Attn(_) => None,
@@ -3826,7 +3872,8 @@ impl Qwen4ExpModel {
         Ok(())
     }
 
-    /// The per-layer modules, for tests and diagnostics.
+    /// The per-layer modules: the source for weight upload, the fused CUDA
+    /// device blocks and residency probe, and diagnostics/tests.
     pub fn layers(&self) -> &[Qwen4ExpLayer] {
         &self.layers
     }

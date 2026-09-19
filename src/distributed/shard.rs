@@ -681,9 +681,10 @@ fn select_shard_gpu_backend() -> Arc<dyn Backend> {
 /// Returns `None` — never an error — when CUDA was not selected, is not
 /// compiled in, or init/upload fails. The caller installs the CPU backend in
 /// that case, so a GPU problem degrades the shard to CPU rather than failing
-/// the load. There is no fused `qwen4exp` GPU engine (out of scope): the CPU
-/// forward is driven through this backend, whose `vec_mat`/`vec_mat_q` resolve
-/// the range's weights by tensor name.
+/// the load. The fused `qwen4exp` engine consumes a whole assembled model, so
+/// there is no fused tier for a layer range: the CPU forward is driven through
+/// this backend, whose `vec_mat`/`vec_mat_q` resolve the range's weights by
+/// tensor name.
 #[cfg(feature = "cuda")]
 fn qwen4exp_shard_gpu_backend(
     layers: &[Qwen4ExpLayer],
@@ -2230,7 +2231,7 @@ mod unimplemented_forward_path_tests {
             Architecture::DeepSeekV4,
             Architecture::KimiK2,
             Architecture::Llama,
-            // Phase 2 gives qwen4exp a single-node CPU forward: its
+            // qwen4exp has a single-node CPU forward: its
             // unimplemented-forward refusal is lifted (the shard's own
             // distributed refusal is a separate gate, below).
             Architecture::Qwen4Exp,
