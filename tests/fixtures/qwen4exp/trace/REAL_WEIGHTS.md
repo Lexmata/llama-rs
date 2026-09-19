@@ -686,7 +686,7 @@ Host-orchestrated: the embedding gather, PLE (absent on this checkpoint),
 QSA/indexer (absent: all `compress_ratios` are 0), the final `hc_head` mixer,
 and the LM head (dispatched through the per-op `CudaBackend`).
 
-Prompt prefill is batched: `GpuInference::prefill_tokens` runs one `run_hidden`
+Prompt prefill is chunked: `GpuInference::prefill_tokens` runs one `run_hidden`
 per `max_t`-token chunk (the arena is sized to a 512-token chunk, clamped to
 the model context), so a prefill token no longer pays the per-token LM head.
 Device-owned dense layers skip their host K/V cache
@@ -726,11 +726,13 @@ sha256sum cpu.out gpu.out   # both dde73857…
 
 | arm | prefill | decode 16 | decode s/tok | prefill+decode |
 |---|---|---|---|---|
-| CPU | 4.677 s | 14.341 s | 0.896 | 19.02 s |
-| fused `--gpu` | 2.863 s | 11.937 s | 0.746 | 14.80 s |
-| fused vs CPU | 1.63× | 1.20× | 1.20× | **1.29×** |
+| CPU | 4.64 s | 14.51 s | 0.907 | 19.15 s |
+| fused `--gpu` | 3.02 s | 11.71 s | 0.732 | 14.72 s |
+| fused vs CPU | 1.54× | 1.24× | 1.24× | **1.30×** |
 
-These are exactly what the committed real-checkpoint test prints. The model
+Each row is the mean of three runs (a single run varies ~1–3% run to
+run); the token stream was byte-identical in all three. These are exactly
+what the committed real-checkpoint test prints. The model
 load is timed separately because it varies run to run (20–31 s for both arms:
 mmap + tensor setup for CPU, plus a ~28 GB device upload for fused) and that
 variance swamps the generation difference. Generation-only, the total is now
@@ -743,7 +745,7 @@ faster than CPU; the end-to-end CLI wall is load-dominated.
 - Quantized attention/MoE matmuls and the real 64-of-256 leading RoPE are
   exercised only by this real run (the fixture is F32 and previously pinned
   `rope_dims == head_dim` / top-k 1; it now also has a partial-leading-RoPE and
-  top-k>1 variant plus a batched-prefill test).
+  top-k>1 variant plus a chunked-prefill test).
 - QSA/indexer and PLE are host-only and absent from this checkpoint, so the
   fused engine never sees them; only the tiny fixture covers them.
 - At the full 262144 context the device KV cache alone is ~12 GiB, so the

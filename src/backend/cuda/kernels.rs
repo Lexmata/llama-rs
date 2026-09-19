@@ -3592,6 +3592,56 @@ fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<Cu
         .map_err(|e| BackendError::AllocationFailed(format!("{what}: {e}")))
 }
 
+/// Persistent device scratch for the five intermediates [`CudaKernels::hc_mix`]
+/// needs. The caller owns one and reuses it across calls — the fused engine
+/// keeps a single arena for the whole forward — so the hyper-connection read
+/// path performs no `cudaMalloc`/memset per call. Sized once for the largest
+/// geometry that will be fed to it; a call whose buffers exceed the arena is
+/// rejected instead of being allowed to overrun.
+pub struct HcMixScratch {
+    /// `[n_embd, hc, max_t]` grouped-norm output, token-major `[t, n_embd*hc]`.
+    xn: CudaSlice<f32>,
+    /// `[max_rank, max_t]` down projection.
+    lo: CudaSlice<f32>,
+    /// `[max_rank, max_t]` `silu(lo/hc)`.
+    act: CudaSlice<f32>,
+    /// `[n_embd, hc, max_t]` up projection.
+    gate: CudaSlice<f32>,
+    /// `[hc, max_t]` inject projection (token-major). Distinct from the
+    /// column-major `inject_out` the collapse kernel writes.
+    inj: CudaSlice<f32>,
+}
+
+impl HcMixScratch {
+    /// Allocate the arena for `max_rank`-wide projections over `max_t` tokens,
+    /// with `n_embd`/`hc` matching the model's residual geometry.
+    pub fn new(
+        stream: &Arc<CudaStream>,
+        n_embd: usize,
+        hc: usize,
+        max_rank: usize,
+        max_t: usize,
+    ) -> BackendResult<Self> {
+        let res_cap = n_embd
+            .checked_mul(hc)
+            .and_then(|v| v.checked_mul(max_t))
+            .ok_or_else(|| BackendError::AllocationFailed("hc_mix scratch res overflow".into()))?;
+        let rank_cap = max_rank
+            .checked_mul(max_t)
+            .ok_or_else(|| BackendError::AllocationFailed("hc_mix scratch rank overflow".into()))?;
+        let inj_cap = hc
+            .checked_mul(max_t)
+            .ok_or_else(|| BackendError::AllocationFailed("hc_mix scratch inj overflow".into()))?;
+        Ok(Self {
+            xn: alloc_f32(stream, res_cap, "hc_mix scratch xn")?,
+            lo: alloc_f32(stream, rank_cap, "hc_mix scratch lo")?,
+            act: alloc_f32(stream, rank_cap, "hc_mix scratch act")?,
+            gate: alloc_f32(stream, res_cap, "hc_mix scratch gate")?,
+            inj: alloc_f32(stream, inj_cap, "hc_mix scratch inj")?,
+        })
+    }
+}
+
 impl CudaKernels {
     /// Run one hyper-connection projection `out = x @ W` on device, using the
     /// row-batched `vec_mat_*_rows` kernels so all `rows` tokens share one
@@ -3735,9 +3785,10 @@ impl CudaKernels {
     /// * `inject_out` — out `[hc, T]` (`c*T+token`); all zeros when `inject`
     ///   is `None`, which makes [`Self::hc_combine`] a plain residual add.
     //
-    // 13 args: every device buffer is an independent slice of the fused
+    // 14 args: every device buffer is an independent slice of the fused
     // engine's arena, so grouping them into a struct would only add a
-    // lifetime parameter without removing any coupling.
+    // lifetime parameter without removing any coupling. The five intermediate
+    // tensors are grouped in `HcMixScratch` so the hot path allocates nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_mix(
         &self,
@@ -3749,6 +3800,7 @@ impl CudaKernels {
         inject: Option<&HcWeight<'_>>,
         mixed: &mut CudaViewMut<'_, f32>,
         inject_out: &mut CudaViewMut<'_, f32>,
+        scratch: &mut HcMixScratch,
         n_embd: usize,
         hc: usize,
         rank: usize,
@@ -3798,11 +3850,16 @@ impl CudaKernels {
             )));
         }
 
-        let mut d_xn = alloc_f32(stream, res_len, "hc_mix xn")?;
-        let mut d_lo = alloc_f32(stream, rank_len, "hc_mix lo")?;
-        let mut d_act = alloc_f32(stream, rank_len, "hc_mix act")?;
-        let mut d_gate = alloc_f32(stream, res_len, "hc_mix gate")?;
-        let mut d_inj = alloc_f32(stream, inj_len, "hc_mix inj")?;
+        if scratch.xn.len() < res_len
+            || scratch.gate.len() < res_len
+            || scratch.lo.len() < rank_len
+            || scratch.act.len() < rank_len
+            || scratch.inj.len() < inj_len
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: arena too small for n_embd*hc*t={res_len}, t*rank={rank_len}, t*hc={inj_len}"
+            )));
+        }
 
         // 1. grouped RMSNorm + gamma -> xn [t, hc_dim].
         let block = 1024usize.min(n_embd.next_power_of_two().max(1));
@@ -3817,7 +3874,7 @@ impl CudaKernels {
             norm_cfg,
             residual,
             gamma,
-            &mut d_xn.slice_mut(..res_len),
+            &mut scratch.xn.slice_mut(..res_len),
             &(n_embd as i32),
             &(hc as i32),
             &(t as i32),
@@ -3830,8 +3887,8 @@ impl CudaKernels {
             self,
             stream,
             down,
-            &d_xn.slice(..),
-            &mut d_lo.slice_mut(..rank_len),
+            &scratch.xn.slice(..),
+            &mut scratch.lo.slice_mut(..rank_len),
             hc_dim,
             rank,
             t,
@@ -3843,8 +3900,8 @@ impl CudaKernels {
             stream,
             self.hc_mix_gate,
             launch_config_1d(rank_len, 256),
-            &d_lo.slice(..rank_len),
-            &mut d_act.slice_mut(..rank_len),
+            &scratch.lo.slice(..rank_len),
+            &mut scratch.act.slice_mut(..rank_len),
             &inv_hc,
             &(rank_len as i32)
         )
@@ -3855,8 +3912,8 @@ impl CudaKernels {
             self,
             stream,
             up,
-            &d_act.slice(..),
-            &mut d_gate.slice_mut(..res_len),
+            &scratch.act.slice(..),
+            &mut scratch.gate.slice_mut(..res_len),
             rank,
             hc_dim,
             t,
@@ -3868,8 +3925,8 @@ impl CudaKernels {
                 self,
                 stream,
                 w,
-                &d_xn.slice(..),
-                &mut d_inj.slice_mut(..inj_len),
+                &scratch.xn.slice(..),
+                &mut scratch.inj.slice_mut(..inj_len),
                 hc_dim,
                 hc,
                 t,
@@ -3886,9 +3943,9 @@ impl CudaKernels {
             stream,
             self.hc_mix_collapse,
             collapse_cfg,
-            &d_xn.slice(..),
-            &d_gate.slice(..),
-            &d_inj.slice(..),
+            &scratch.xn.slice(..),
+            &scratch.gate.slice(..),
+            &scratch.inj.slice(..),
             mixed,
             inject_out,
             &(n_embd as i32),
@@ -4680,6 +4737,7 @@ mod tests {
         let d_inject = htod(&stream, &inject_w);
         let mut d_mixed = alloc(&stream, n_embd * t);
         let mut d_inject_out = alloc(&stream, hc * t);
+        let mut scratch = HcMixScratch::new(&stream, n_embd, hc, rank, t).unwrap();
 
         kernels
             .hc_mix(
@@ -4691,6 +4749,7 @@ mod tests {
                 Some(&HcWeight::F32(d_inject.slice(..))),
                 &mut d_mixed.slice_mut(..),
                 &mut d_inject_out.slice_mut(..),
+                &mut scratch,
                 n_embd,
                 hc,
                 rank,
@@ -4768,6 +4827,7 @@ mod tests {
         let d_up = htod(&stream, &up);
         let mut d_mixed = alloc(&stream, n_embd * t);
         let mut d_inject_out = alloc(&stream, hc * t);
+        let mut scratch = HcMixScratch::new(&stream, n_embd, hc, rank, t).unwrap();
         kernels
             .hc_mix(
                 &stream,
@@ -4778,6 +4838,7 @@ mod tests {
                 None,
                 &mut d_mixed.slice_mut(..),
                 &mut d_inject_out.slice_mut(..),
+                &mut scratch,
                 n_embd,
                 hc,
                 rank,

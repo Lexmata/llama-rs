@@ -3681,7 +3681,11 @@ impl Qwen4ExpModel {
     /// fused CUDA engine calls this, and it installs its hook on every forward,
     /// so those layers never reach the host `mixer_forward`. The mask is
     /// indexed by [`Self::layers`] position and must cover every layer.
-    pub fn set_device_owned_attention(&mut self, mask: Vec<bool>) -> ModelResult<()> {
+    ///
+    /// `pub(crate)` on purpose: a mask set without the matching hook would make
+    /// [`Self::forward`]/[`Self::run_hooked`] fail on a missing host cache.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_device_owned_attention(&mut self, mask: Vec<bool>) -> ModelResult<()> {
         if mask.len() != self.layers.len() {
             return Err(ModelError::ConfigError(format!(
                 "qwen4exp device-owned attention mask has {} entries for {} layers",

@@ -35,7 +35,7 @@ use crate::tensor::{DType, Tensor};
 
 use super::CudaBackend;
 use super::dequant_weights::GpuWeightStore;
-use super::kernels::{CudaKernels, HcWeight};
+use super::kernels::{CudaKernels, HcMixScratch, HcWeight};
 
 // Test-only injection scoped to the calling thread: the dispatch tests force
 // the fused constructor to fail so the fused -> per-op -> CPU degrade chain
@@ -86,6 +86,9 @@ struct Scratch {
     block_out: CudaSlice<f32>,
     /// `[n_embd, hc, max_t]` combine output.
     combined: CudaSlice<f32>,
+    /// Reusable intermediates for every `hc_mix` call, so the two
+    /// hyper-connection reads of each layer allocate nothing per call.
+    mix: HcMixScratch,
 }
 
 impl Scratch {
@@ -93,6 +96,7 @@ impl Scratch {
         stream: &Arc<CudaStream>,
         n_embd: usize,
         hc: usize,
+        max_rank: usize,
         max_t: usize,
     ) -> BackendResult<Self> {
         let res_len = n_embd
@@ -113,6 +117,7 @@ impl Scratch {
             inject: alloc_f32(stream, hc_t, "inject")?,
             block_out: alloc_f32(stream, n_t, "block_out")?,
             combined: alloc_f32(stream, res_len, "combined")?,
+            mix: HcMixScratch::new(stream, n_embd, hc, max_rank, max_t)?,
         })
     }
 }
@@ -615,7 +620,10 @@ struct AttnDevice {
     layers: Vec<Option<AttnDeviceState>>,
     /// `[rope_dims/2]` inverse frequencies with `freq_scale` folded in.
     inv_freq: CudaSlice<f32>,
-    inv_len: usize,
+    /// Host copy of the same table. [`HcDeviceHook::attn_forward`] value-checks
+    /// the orchestrator's per-call `inv_freq` against it, so the device block
+    /// only ever runs on the exact table it uploaded.
+    inv_freq_host: Vec<f32>,
     /// Device dense-attention blocks actually executed; a test asserts this
     /// reaches the model's dense-attention-layer count so a silent host
     /// fallback cannot let the device path look green.
@@ -670,14 +678,13 @@ impl AttnDevice {
                 _ => layers.push(None),
             }
         }
-        let inv_len = inv.len();
         let inv_freq = stream.clone_htod(&inv).map_err(|e| {
             BackendError::AllocationFailed(format!("qwen4exp fused attn inv_freq: {e}"))
         })?;
         Ok(Self {
             layers,
             inv_freq,
-            inv_len,
+            inv_freq_host: inv,
             #[cfg(test)]
             calls: 0,
         })
@@ -822,6 +829,7 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
                 inject.as_ref(),
                 &mut self.scratch.mixed.slice_mut(..mixed_len),
                 &mut self.scratch.inject.slice_mut(..inj_len),
+                &mut self.scratch.mix,
                 n_embd,
                 hc,
                 rank,
@@ -1032,8 +1040,11 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
         let md = mixed.as_f32()?;
         let mut out = vec![0.0f32; n_embd * t];
         let kernels = &self.backend.kernels;
+        let mut col = vec![0.0f32; n_embd];
         for ti in 0..t {
-            let col: Vec<f32> = (0..n_embd).map(|e| md[e * t + ti]).collect();
+            for (e, slot) in col.iter_mut().enumerate() {
+                *slot = md[e * t + ti];
+            }
             stream
                 .memcpy_htod(&col, &mut state.x.slice_mut(..n_embd))
                 .map_err(|e| {
@@ -1221,11 +1232,12 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
                 self.max_t
             )));
         }
-        if inv_freq.len() != self.attn.inv_len {
+        if inv_freq != self.attn.inv_freq_host.as_slice() {
             return Err(ModelError::ConfigError(format!(
-                "qwen4exp fused attn: RoPE table length {} disagrees with the device table {}",
+                "qwen4exp fused attn: the orchestrator's RoPE table (len {}) disagrees with the \
+                 device table (len {})",
                 inv_freq.len(),
-                self.attn.inv_len
+                self.attn.inv_freq_host.len()
             )));
         }
         #[cfg(test)]
@@ -1299,9 +1311,12 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
         let md = mixed.as_f32()?;
         let mut out = vec![0.0f32; n_embd * t];
         let half_rope = rope_dims / 2;
+        let mut col = vec![0.0f32; n_embd];
         for ti in 0..t {
             let pos = base_pos + ti;
-            let col: Vec<f32> = (0..n_embd).map(|e| md[e * t + ti]).collect();
+            for (e, slot) in col.iter_mut().enumerate() {
+                *slot = md[e * t + ti];
+            }
             stream
                 .memcpy_htod(&col, &mut state.x.slice_mut(..n_embd))
                 .map_err(|e| {
@@ -1616,8 +1631,11 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
         let kernels = &self.backend.kernels;
         let md = mixed.as_f32()?;
         let mut out = vec![0.0f32; n_embd * n];
+        let mut col = vec![0.0f32; n_embd];
         for ti in 0..n {
-            let col: Vec<f32> = (0..n_embd).map(|e| md[e * n + ti]).collect();
+            for (e, slot) in col.iter_mut().enumerate() {
+                *slot = md[e * n + ti];
+            }
             // Router selection exactly as the host `MoeLayer::forward` does, so
             // the expert set and weights are bit-identical to the CPU path; the
             // device block only replaces the expert matmuls.
@@ -1910,7 +1928,17 @@ impl Qwen4ExpGpuInference {
 
         let backend = Arc::new(backend);
         let hc = model.hc_count();
-        let scratch = Scratch::new(&backend.stream, n_embd, hc, max_batch)?;
+        // The `hc_mix` arena's rank buffers are sized to the widest low-rank
+        // gate across the model's HC blocks, so one arena serves every layer.
+        let max_rank = model
+            .layers()
+            .iter()
+            .flat_map(|l| [&l.hc_attn, &l.hc_ffn])
+            .chain(std::iter::once(model.hc_head()))
+            .map(|b| b.down.out_features)
+            .max()
+            .unwrap_or(0);
+        let scratch = Scratch::new(&backend.stream, n_embd, hc, max_rank, max_batch)?;
         let dn = DnDevice::new(&backend.stream, &model, n_embd)?;
         let attn = AttnDevice::new(&backend.stream, &model, n_embd)?;
         let moe = MoeDevice::new(&backend.stream, &model, n_embd)?;
@@ -1984,13 +2012,15 @@ impl GpuInference for Qwen4ExpGpuInference {
         self.run_hidden(&[token_id]).map(|_| ())
     }
 
-    /// Batch prefill through the device blocks: one `run_hidden` per
+    /// Chunked prefill through the device blocks: one `run_hidden` per
     /// `max_t`-token chunk, so the per-layer HC kernels launch once per chunk
     /// instead of once per token and the LM head never runs for a prompt token.
-    /// Positions and the persistent KV/GDN state advance exactly as the
-    /// per-token loop would — the device blocks iterate a chunk's tokens in
-    /// order and `base_pos` is the chunk's first position — so this is
-    /// token-for-token identical to calling `prefill_token` per token.
+    /// The device GDN/attention/MoE blocks still loop a chunk's tokens one at a
+    /// time (only the HC kernels carry the `T` axis); the chunking is purely to
+    /// keep the prompt off the LM head. Positions and the persistent KV/GDN
+    /// state advance exactly as the per-token loop would — the blocks iterate a
+    /// chunk's tokens in order and `base_pos` is the chunk's first position —
+    /// so this is token-for-token identical to calling `prefill_token` per token.
     fn prefill_tokens(&mut self, tokens: &[u32]) -> BackendResult<()> {
         for chunk in tokens.chunks(self.max_t) {
             self.run_hidden(chunk)?;
@@ -2595,10 +2625,11 @@ mod tests {
     /// partial leading RoPE and multi-expert accumulation are otherwise only
     /// exercised by the real run. This fixture sets `rope_dims = 2` of
     /// `head_dim = 4` and `expert_used = 2`, and drives the prompt through one
-    /// batched `prefill_tokens` call so the `t > 1` hook is covered end to end
-    /// against the CPU reference.
+    /// `prefill_tokens` call so the `t > 1` hook is covered end to end against
+    /// the CPU reference. (The device blocks still process a chunk's tokens one
+    /// at a time; only the HC kernels carry the `T` axis.)
     #[test]
-    fn fused_engine_partial_rope_topk_batched_prefill_matches_cpu() {
+    fn fused_engine_partial_rope_topk_chunked_prefill_matches_cpu() {
         if !cuda_present_or_skip("qwen4exp partial-rope top-k parity") {
             return;
         }
@@ -2629,12 +2660,12 @@ mod tests {
         let last = tokens.len() - 1;
 
         engine.prefill_tokens(&tokens[..last]).unwrap();
-        assert_eq!(engine.position(), last, "batched prefill advances position");
+        assert_eq!(engine.position(), last, "chunked prefill advances position");
         let fused = engine.forward(tokens[last]).unwrap();
 
         // Two invocations per block (one 4-token chunk + the final token), so
-        // the counters pin the batched path: a `prefill_token` loop would give
-        // `dense * 5` / `moe_layers * 5` instead.
+        // the counters pin the one-call-per-chunk path: a `prefill_token` loop
+        // would give `dense * 5` / `moe_layers * 5` instead.
         assert_eq!(
             engine.attn.calls,
             dense * 2,
@@ -2669,7 +2700,91 @@ mod tests {
         assert_eq!(
             argmax(&fused),
             argmax(&cpu_logits),
-            "batched partial-rope top-k must pick the CPU's next token"
+            "chunked partial-rope top-k must pick the CPU's next token"
+        );
+    }
+
+    /// Important 2 from the whole-branch review: `prefill_tokens` splits a
+    /// prompt at `max_t`, and the only state carrying across a chunk boundary is
+    /// `ctx.position` advancing inside each `run_hidden`. Every other test uses
+    /// a prompt shorter than the batch cap, so a seam regression (a per-chunk
+    /// state reset, or a reused `base_pos`) would not show. This drives a
+    /// 7-token prompt through a 3-token arena (two full chunks plus the final
+    /// token via `forward`) and compares the final logits to a single-pass CPU
+    /// forward.
+    #[test]
+    fn fused_engine_multi_chunk_prefill_state_continues_across_chunks() {
+        if !cuda_present_or_skip("qwen4exp multi-chunk prefill") {
+            return;
+        }
+        // 7 tokens with a 3-token cap: chunks [1,2,3], [0,2,1], final 3. Two
+        // chunk boundaries, each of which must continue the position and state.
+        let tokens = [1u32, 2, 3, 0, 2, 1, 3];
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp_multichunk.gguf");
+        write_qwen4exp_model_gguf_rope_topk(&path, 8, 1, 0, 2, 2);
+
+        let cpu_loader = ModelLoader::load(&path).unwrap();
+        let cpu_model = build_qwen4exp_model(&cpu_loader).unwrap();
+        let mut cpu_ctx = cpu_model.create_context(Arc::new(CpuBackend::new()) as Arc<dyn Backend>);
+        // Single pass over the whole prompt: the reference the chunked device
+        // path must reproduce.
+        let cpu_logits = cpu_model.forward(&tokens, &mut cpu_ctx).unwrap();
+        let cpu_logits = cpu_logits.as_f32().unwrap().to_vec();
+
+        let gpu_loader = ModelLoader::load(&path).unwrap();
+        let gpu_model = build_qwen4exp_model(&gpu_loader).unwrap();
+        let (dense, _, moe_layers) = layer_counts(&gpu_model);
+        // `max_batch = 3` < prompt length 7 forces `prefill_tokens` to chunk.
+        let mut engine =
+            Qwen4ExpGpuInference::from_model(gpu_model, 3).expect("fused engine builds");
+        let last = tokens.len() - 1;
+        engine.prefill_tokens(&tokens[..last]).unwrap();
+        assert_eq!(
+            engine.position(),
+            last,
+            "prefill must advance the position across every chunk"
+        );
+        let fused = engine.forward(tokens[last]).unwrap();
+
+        // Two 3-token chunks plus the final single-token forward => 3 calls per
+        // device block. A seam that restarted or dropped a chunk would not match
+        // this, and the logits below would drift from the single-pass CPU run.
+        assert_eq!(
+            engine.attn.calls,
+            dense * 3,
+            "a 7-token prompt through a 3-token arena must reach each dense block 3 times"
+        );
+        assert_eq!(
+            engine.moe.calls,
+            moe_layers * 3,
+            "a 7-token prompt through a 3-token arena must reach each MoE block 3 times"
+        );
+
+        assert_eq!(fused.len(), cpu_logits.len(), "logit shape parity");
+        assert!(fused.iter().all(|v| v.is_finite()));
+        let max_abs = fused
+            .iter()
+            .zip(cpu_logits.iter())
+            .map(|(f, c)| (f - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-3,
+            "chunked prefill must match the single-pass CPU forward within 1e-3, max abs {max_abs}"
+        );
+        let argmax = |v: &[f32]| {
+            let mut best = 0usize;
+            for (i, &x) in v.iter().enumerate().skip(1) {
+                if x > v[best] {
+                    best = i;
+                }
+            }
+            best
+        };
+        assert_eq!(
+            argmax(&fused),
+            argmax(&cpu_logits),
+            "chunked prefill must pick the CPU's next token"
         );
     }
 
