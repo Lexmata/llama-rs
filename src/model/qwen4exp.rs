@@ -573,7 +573,12 @@ fn norm_weight_to_f32(t: &Tensor, name: &str) -> ModelResult<Tensor> {
             } else {
                 bf16_to_f32(raw)
             };
-            Ok(Tensor::from_f32(&vals, t.shape().to_vec())?)
+            // Preserve the source name. `require_hc_residency` resolves the
+            // gamma in the device store by name, so dropping it here made an
+            // F16/BF16 gamma fail as "no tensor name" and silently degrade the
+            // fused engine instead of finding the resident weight.
+            Ok(Tensor::from_f32(&vals, t.shape().to_vec())?
+                .with_name(t.name().unwrap_or(name).to_string()))
         }
         other => Err(unsupported_host_dtype(name, other)),
     }
@@ -3129,6 +3134,69 @@ fn validate_qwen4exp_moe_scale(qe: &Qwen4ExpConfig) -> ModelResult<()> {
     Ok(())
 }
 
+/// Cross-check the loaded hyper-connection blocks, PLE conv kernels and PLE
+/// table against the `qwen4exp.*` metadata that describes them.
+///
+/// `hyper_connection.low_rank`, `ple.conv_kernel` and
+/// `embedding_length_per_layer_input` are recorded (and range-checked in the
+/// loader) but never cross-checked against the weights they describe, so
+/// nothing would otherwise notice a checkpoint whose metadata disagrees with
+/// its tensors.
+///
+/// Every entry point loads a different subset — the single-node build has all
+/// three, the coordinator only the head mixer, a pipeline shard only the
+/// table — so each passes only what it loaded, and the rest stay empty.
+fn validate_qwen4exp_build_geometry(
+    qe: &Qwen4ExpConfig,
+    config: &ModelConfig,
+    hc_blocks: &[(String, usize)],
+    ple_kernels: &[(usize, usize)],
+    ple_table: Option<&PleTable>,
+) -> ModelResult<()> {
+    for (what, out_features) in hc_blocks {
+        if *out_features != qe.hc_low_rank {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp.hyper_connection.low_rank {} disagrees with {what} \
+                 down projection out_features {}",
+                qe.hc_low_rank, out_features
+            )));
+        }
+    }
+    // `ple.conv_kernel` sizes the PLE conv history in `Qwen4ExpState`
+    // (`(ple_conv_kernel - 1) * ngram_size`), while `PleLayer::forward` runs
+    // the loaded `ple_conv1d` kernel's own tap count. A mismatch would size the
+    // history wrong (reading past or ignoring taps), so pin the two together.
+    for (layer, kernel) in ple_kernels {
+        if *kernel != qe.ple_conv_kernel {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp.ple.conv_kernel {} disagrees with layer {layer}'s loaded \
+                 ple_conv1d kernel {}",
+                qe.ple_conv_kernel, kernel
+            )));
+        }
+    }
+    if let Some(table) = ple_table {
+        let derived_heads = PleHashGeometry::from_config(qe).n_heads();
+        if table.row_width() != qe.ple_head_dim {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp.embedding_length_per_layer_input {} disagrees with the PLE \
+                 table row width {}",
+                qe.ple_head_dim,
+                table.row_width()
+            )));
+        }
+        if table.row_width().checked_mul(derived_heads) != Some(config.hidden_size) {
+            return Err(ModelError::ConfigError(format!(
+                "PLE geometry: row width {} x derived head count {derived_heads} != \
+                 hidden_size {}",
+                table.row_width(),
+                config.hidden_size
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The head of a `qwen4exp` model: the token embedding, the final norm and the
 /// output projection.
 ///
@@ -3202,6 +3270,13 @@ pub fn build_qwen4exp_head(
         qe.hc_count,
         config.norm_eps,
     )?;
+    validate_qwen4exp_build_geometry(
+        qe,
+        config,
+        &[("the head mixer".to_string(), hc_head.down.out_features)],
+        &[],
+        None,
+    )?;
     Ok(Qwen4ExpHead {
         token_embedding,
         hc_head,
@@ -3265,6 +3340,8 @@ pub fn load_qwen4exp_layers_in(
     let hc = qe.hc_count;
 
     let mut layers = Vec::with_capacity(range.len());
+    let mut hc_blocks: Vec<(String, usize)> = Vec::with_capacity(range.len() * 2);
+    let mut ple_kernels: Vec<(usize, usize)> = Vec::new();
     for il in range {
         let hc_attn = load_hc_block(
             source,
@@ -3286,6 +3363,8 @@ pub fn load_qwen4exp_layers_in(
             hc,
             eps,
         )?;
+        hc_blocks.push((format!("layer {il} hc_attn"), hc_attn.down.out_features));
+        hc_blocks.push((format!("layer {il} hc_ffn"), hc_ffn.down.out_features));
         let mixer = if qe.recurrent_layers[il] {
             Qwen4ExpMixer::Gdn(Box::new(load_deltanet_layer(source, il)?))
         } else {
@@ -3295,7 +3374,9 @@ pub fn load_qwen4exp_layers_in(
         };
         let ffn = load_moe_layer(source, il)?;
         let ple = if qe.ple_layers[il] {
-            Some(load_ple_layer(source, il, n_embd, hc, eps)?)
+            let ple = load_ple_layer(source, il, n_embd, hc, eps)?;
+            ple_kernels.push((il, ple.kernel));
+            Some(ple)
         } else {
             None
         };
@@ -3307,6 +3388,9 @@ pub fn load_qwen4exp_layers_in(
             ple,
         });
     }
+    // The same cross-checks the single-node build runs, so a shard cannot
+    // load a range whose geometry the metadata describes wrongly.
+    validate_qwen4exp_build_geometry(qe, config, &hc_blocks, &ple_kernels, None)?;
     Ok(layers)
 }
 
@@ -3395,6 +3479,7 @@ impl Qwen4ExpEnvParts {
             .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
         let ple_geometry = PleHashGeometry::from_config(qe);
         let ple_table = load_ple_table(source, &ple_geometry)?;
+        validate_qwen4exp_build_geometry(qe, config, &[], &[], ple_table.as_ref())?;
         Ok(Self {
             hc_count: qe.hc_count,
             ple_geometry,
@@ -3786,64 +3871,10 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
     // re-checks the QSA config and the key/value head dims.
     let layers = load_qwen4exp_layers_in(source, 0..num_layers, &config)?;
 
-    // `hyper_connection.low_rank`, `embedding_length_per_layer_input` and
-    // `ple.conv_kernel` are recorded (and range-checked in the loader) but
-    // never cross-checked against the weights they describe, so nothing would
-    // otherwise notice a checkpoint whose metadata disagrees with its tensors.
-    // Cross-check them here, at build, rather than leaving the fields
-    // unconsumed and the relationship unvalidated.
-    if head.hc_head.down.out_features != qe.hc_low_rank {
-        return Err(ModelError::ConfigError(format!(
-            "qwen4exp.hyper_connection.low_rank {} disagrees with the head mixer's \
-             down projection out_features {}",
-            qe.hc_low_rank, head.hc_head.down.out_features
-        )));
-    }
-    for (i, layer) in layers.iter().enumerate() {
-        for (what, block) in [("hc_attn", &layer.hc_attn), ("hc_ffn", &layer.hc_ffn)] {
-            if block.down.out_features != qe.hc_low_rank {
-                return Err(ModelError::ConfigError(format!(
-                    "qwen4exp.hyper_connection.low_rank {} disagrees with layer {i} \
-                     {what} down projection out_features {}",
-                    qe.hc_low_rank, block.down.out_features
-                )));
-            }
-        }
-    }
-    // `ple.conv_kernel` sizes the PLE conv history in `Qwen4ExpState`
-    // (`(ple_conv_kernel - 1) * ngram_size`), while `PleLayer::forward` runs
-    // the loaded `ple_conv1d` kernel's own tap count. A mismatch would size the
-    // history wrong (reading past or ignoring taps), so pin the two together.
-    for (i, layer) in layers.iter().enumerate() {
-        if let Some(ple) = &layer.ple
-            && ple.kernel != qe.ple_conv_kernel
-        {
-            return Err(ModelError::ConfigError(format!(
-                "qwen4exp.ple.conv_kernel {} disagrees with layer {i}'s loaded \
-                 ple_conv1d kernel {}",
-                qe.ple_conv_kernel, ple.kernel
-            )));
-        }
-    }
-    if let Some(ref table) = ple_table {
-        let derived_heads = ple_geometry.n_heads();
-        if table.row_width() != qe.ple_head_dim {
-            return Err(ModelError::ConfigError(format!(
-                "qwen4exp.embedding_length_per_layer_input {} disagrees with the PLE \
-                 table row width {}",
-                qe.ple_head_dim,
-                table.row_width()
-            )));
-        }
-        if table.row_width().checked_mul(derived_heads) != Some(config.hidden_size) {
-            return Err(ModelError::ConfigError(format!(
-                "PLE geometry: row width {} x derived head count {derived_heads} != \
-                 hidden_size {}",
-                table.row_width(),
-                config.hidden_size
-            )));
-        }
-    }
+    // The head and per-layer cross-checks run inside `build_qwen4exp_head`
+    // and `load_qwen4exp_layers_in`; this build also materializes the PLE
+    // table, so re-run just the table half through the same shared validator.
+    validate_qwen4exp_build_geometry(&qe, &config, &[], &[], ple_table.as_ref())?;
 
     let recurrent_config = layers.iter().find_map(|l| match &l.mixer {
         Qwen4ExpMixer::Gdn(d) => Some(RecurrentConfig::DeltaNet(d.config.clone())),
@@ -5913,6 +5944,25 @@ pub(crate) mod tests {
             matches!(err, ModelError::ConfigError(_)),
             "an out-of-range cell must be refused, got {err:?}"
         );
+
+        // A value cache whose head count disagrees with the key cache is the
+        // shape guard's first arm.
+        cache.v = Tensor::zeros(vec![1, 4, 4], DType::F32);
+        let err = attend(&q, &[0, 1], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::TensorShapeMismatch { name, .. }
+                if name == "qwen4exp QSA value cache"),
+            "a head-count mismatch must be refused by name, got {err:?}"
+        );
+
+        // A `max_seq_len` disagreement is the second arm.
+        cache.v = Tensor::zeros(vec![2, 3, 4], DType::F32);
+        let err = attend(&q, &[0, 1], 1, &cache, 0.5).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::TensorShapeMismatch { name, .. }
+                if name == "qwen4exp QSA value cache"),
+            "a cell-count mismatch must be refused by name, got {err:?}"
+        );
     }
 
     #[test]
@@ -7127,6 +7177,42 @@ pub(crate) mod tests {
         assert!(
             max_diff > 1e-7 && max_diff / scale.max(f32::MIN_POSITIVE) > 1e-8,
             "a different PLE table must change the logits (max diff {max_diff}, scale {scale})"
+        );
+    }
+
+    /// The shared build-geometry check must run on the distributed entry
+    /// points too, not only the single-node build: `build_qwen4exp_head`
+    /// (the coordinator) and `Qwen4ExpEnvParts::from_source` (a shard) used to
+    /// load without cross-checking `hyper_connection.low_rank` /
+    /// `embedding_length_per_layer_input` against the weights they describe.
+    #[test]
+    fn qwen4exp_distributed_entry_points_validate_build_geometry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-geometry.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+
+        // Shard env: a `ple_head_dim` that disagrees with the table's width.
+        let mut cfg = loader.config().clone();
+        cfg.qwen4exp.as_mut().unwrap().ple_head_dim += 1;
+        // `Qwen4ExpEnvParts` is not `Debug`, so match rather than `unwrap_err`.
+        let err = match Qwen4ExpEnvParts::from_source(&loader, &cfg) {
+            Ok(_) => panic!("the shard env must cross-check ple_head_dim"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("embedding_length_per_layer_input"),
+            "the shard env must cross-check ple_head_dim, got: {err}"
+        );
+
+        // Coordinator head: an `hc_low_rank` that disagrees with the loaded
+        // head mixer's down projection.
+        let mut cfg = loader.config().clone();
+        cfg.qwen4exp.as_mut().unwrap().hc_low_rank += 1;
+        let err = build_qwen4exp_head(&loader, &cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("hyper_connection.low_rank"),
+            "the head builder must cross-check hc_low_rank, got: {err}"
         );
     }
 

@@ -4161,11 +4161,37 @@ pub(crate) fn load_deltanet_layer(
             }
         };
 
+    // The recurrent forward and its fused device twin index these tensors by
+    // element (`deltanet.rs` reads `num_v_heads` gates, `conv_kernel * qkv_dim`
+    // conv taps and `head_v_dim` norm scales), so a short tensor would panic on
+    // the host or out-of-bounds-read on the device. Mamba2 already validates
+    // its SSM lengths via `check_numel`; DeltaNet was missed.
+    let check_numel = |name: &str, t: &Tensor, expected: usize| -> ModelResult<()> {
+        if t.numel() != expected {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("{}.{}", prefix, name),
+                expected: vec![expected],
+                got: t.shape().to_vec(),
+            });
+        }
+        Ok(())
+    };
+
     let ssm_conv1d_weight = source.load_tensor(&format!("{}.ssm_conv1d.weight", prefix))?;
+    check_numel(
+        "ssm_conv1d.weight",
+        &ssm_conv1d_weight,
+        conv_kernel * qkv_dim,
+    )?;
     let ssm_a = source.load_tensor(&format!("{}.ssm_a", prefix))?;
+    check_numel("ssm_a", &ssm_a, num_v_heads)?;
     let ssm_dt_bias = source.load_tensor(&format!("{}.ssm_dt.bias", prefix))?;
+    check_numel("ssm_dt.bias", &ssm_dt_bias, num_v_heads)?;
 
     let ssm_norm_weight = source.load_tensor(&format!("{}.ssm_norm.weight", prefix))?;
+    // The DeltaNet norm is per-value-head (`deltanet.rs`: `norm_w[d]` for
+    // `d in 0..head_v_dim`, shared across heads), unlike Mamba2's `d_inner`.
+    check_numel("ssm_norm.weight", &ssm_norm_weight, head_v_dim)?;
     let ssm_norm = RMSNorm::new(ssm_norm_weight, cfg.norm_eps)?;
 
     let ssm_out = Linear::new(
@@ -4954,6 +4980,80 @@ mod tests {
                 other => {
                     panic!("conv_kernel {conv_kernel}: expected InvalidMetadata, got {other:?}")
                 }
+            }
+        }
+    }
+
+    /// `load_deltanet_layer` must element-check each SSM tensor, as
+    /// `load_mamba2_layer` does. Its forward indexes `ssm_a`/`ssm_dt.bias` per
+    /// value head, `ssm_conv1d.weight` over `conv_kernel * qkv_dim` taps and
+    /// `ssm_norm.weight` over `head_v_dim`; a short tensor would panic on the
+    /// host and out-of-bounds-read in the fused device recurrence.
+    #[test]
+    fn deltanet_short_ssm_tensors_are_errors_not_panics() {
+        // d_inner = 4, num_v_heads = ssm_dt_rank = 2, so head_v_dim = 2;
+        // qkv_dim = 2 * (1 * 2) + 4 = 8 and conv taps = 4 * 8 = 32. The norm
+        // check must key on head_v_dim (2), not d_inner (4): a [4] tensor is
+        // the old wrong expectation and must be refused.
+        let config = || ModelConfig {
+            ssm_d_inner: 4,
+            ssm_d_state: 2,
+            ssm_n_group: 1,
+            ssm_dt_rank: 2,
+            ssm_conv_kernel: 4,
+            ..Default::default()
+        };
+        // (tensor name, valid shape, a short/oversized shape)
+        let checked: [(&str, Vec<usize>, Vec<usize>); 4] = [
+            ("blk.0.ssm_conv1d.weight", vec![4, 8], vec![3, 8]),
+            ("blk.0.ssm_a", vec![2], vec![1]),
+            ("blk.0.ssm_dt.bias", vec![2], vec![1]),
+            ("blk.0.ssm_norm.weight", vec![2], vec![4]),
+        ];
+        for (bad_name, good_shape, bad_shape) in checked {
+            let mut tensors = HashMap::new();
+            for name in [
+                "blk.0.attn_qkv.weight",
+                "blk.0.attn_gate.weight",
+                "blk.0.ssm_ba.weight",
+                "blk.0.ssm_out.weight",
+            ] {
+                tensors.insert(name.to_string(), Tensor::zeros(vec![2, 2], DType::F32));
+            }
+            tensors.insert(
+                "blk.0.ssm_conv1d.weight".into(),
+                Tensor::zeros(vec![4, 8], DType::F32),
+            );
+            tensors.insert("blk.0.ssm_a".into(), Tensor::zeros(vec![2], DType::F32));
+            tensors.insert(
+                "blk.0.ssm_dt.bias".into(),
+                Tensor::zeros(vec![2], DType::F32),
+            );
+            tensors.insert(
+                "blk.0.ssm_norm.weight".into(),
+                Tensor::zeros(vec![2], DType::F32),
+            );
+            // Corrupt only the tensor under test; every earlier check passes.
+            tensors.insert(
+                bad_name.to_string(),
+                Tensor::zeros(bad_shape.clone(), DType::F32),
+            );
+            let mock = MockSource {
+                tensors,
+                config: config(),
+                arch: Architecture::Qwen4Exp,
+            };
+            match load_deltanet_layer(&mock, 0).unwrap_err() {
+                ModelError::TensorShapeMismatch {
+                    name,
+                    expected,
+                    got,
+                } => {
+                    assert_eq!(name, bad_name, "the error must name the short tensor");
+                    assert_eq!(expected, vec![good_shape.iter().product::<usize>()]);
+                    assert_eq!(got, bad_shape, "{bad_name}: got shape");
+                }
+                other => panic!("{bad_name}: expected TensorShapeMismatch, got {other:?}"),
             }
         }
     }

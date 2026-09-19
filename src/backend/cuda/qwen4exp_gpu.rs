@@ -2304,6 +2304,36 @@ mod tests {
         assert!(err.to_string().contains("MXFP4"), "{err}");
     }
 
+    /// `CudaBackend::gpu_weight_dtype` must report the *stored* dtype of a
+    /// quantized entry, not just `F32`. The synthetic upload fixture is
+    /// all-F32, so the upload test cannot reach this branch; insert a Q4_K
+    /// store entry directly (no real checkpoint needed) and pin both the
+    /// quantized and the absent result.
+    #[test]
+    fn gpu_weight_dtype_reports_the_quantized_store_branch() {
+        if !cuda_present_or_skip("gpu_weight_dtype quantized branch") {
+            return;
+        }
+        let mut backend = CudaBackend::new().expect("device present");
+        let mut store = GpuWeightStore::new(backend.stream.clone());
+        let (k, n) = (256usize, 4usize);
+        let bytes = vec![0u8; (k / DType::Q4K.block_size()) * n * DType::Q4K.block_bytes()];
+        let dev = store.stream().clone_htod(&bytes).expect("q4k bytes htod");
+        store.insert_quantized_slice("w", dev, vec![k, n], DType::Q4K, k * n);
+        backend.gpu_weights = Some(store);
+
+        assert_eq!(
+            backend.gpu_weight_dtype("w"),
+            Some(DType::Q4K),
+            "a resident quantized entry must report its block dtype"
+        );
+        assert_eq!(
+            backend.gpu_weight_dtype("absent"),
+            None,
+            "an absent name must report no store entry rather than a default dtype"
+        );
+    }
+
     /// `hidden_states` on the fused engine must match the CPU's
     /// post-final-norm last-token vector. The fused `run_hidden` is otherwise
     /// only reached through `forward`, which also applies the LM head, so a

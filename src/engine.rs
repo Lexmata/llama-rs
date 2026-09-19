@@ -5199,14 +5199,12 @@ mod tests {
         // uses: an absolute `diff_worst` could read "structural" on a fixture
         // whose logit scale is large even when the relative residual is at
         // noise level.
+        // The assertion above is the gate; this reports the measured values
+        // for a failing run. There is no second verdict to derive here.
         eprintln!(
-            "qwen4exp parity differencing verdict: {} (diff_rel {diff_rel}, \
-             diff_worst {diff_worst})",
-            if diff_rel < 1e-5 {
-                "residual is a constant offset (context-dependent path sound)"
-            } else {
-                "residual is structural (context-dependent)"
-            }
+            "qwen4exp parity differencing verdict: residual within the \
+             constant-offset bound asserted above (diff_rel {diff_rel}, \
+             diff_worst {diff_worst})"
         );
 
         // Greedy sequence check against the committed `greedy.tokens` (one

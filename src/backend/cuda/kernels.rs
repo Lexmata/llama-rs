@@ -4794,10 +4794,11 @@ mod tests {
             return;
         };
         let (k, n, rows) = (512usize, 4usize, 2usize);
-        // Derive the cases from the single supported-set predicate rather than
-        // repeating the list a fourth time; a dtype the dispatch drops from
-        // `hc_matmul_supports_quant` is dropped here in lockstep.
-        let supported = [
+        // Neither the predicate nor this array alone is the source of truth:
+        // the filtered set must equal the predicate's supported set, so a
+        // predicate change the array does not mirror fails here instead of
+        // silently shrinking the parity loop to nothing.
+        let candidates = [
             DType::Q4K,
             DType::Q6K,
             DType::Q5K,
@@ -4805,10 +4806,17 @@ mod tests {
             DType::Q8_0,
             DType::Q2K, // unsupported: must be filtered out below
         ];
-        for dtype in supported
+        let supported: Vec<DType> = candidates
             .into_iter()
             .filter(|d| hc_matmul_supports_quant(*d))
-        {
+            .collect();
+        assert_eq!(
+            supported,
+            [DType::Q4K, DType::Q6K, DType::Q5K, DType::Q4_0, DType::Q8_0],
+            "hc_matmul_supports_quant must support exactly these dtypes; a drift \
+             here would silently empty the parity loop"
+        );
+        for dtype in supported {
             let (q, deq) = quantize_weight(dtype, k, n, 1);
             let (transposed, _, _, _) =
                 crate::backend::cuda::dequant_weights::transpose_quantized_bytes("hc_quant", &q)
