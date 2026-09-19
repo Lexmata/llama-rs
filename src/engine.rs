@@ -2638,11 +2638,18 @@ impl Engine {
         #[cfg(feature = "cuda")]
         if engine_config.use_gpu {
             // Tier 1: the fused engine, which keeps the HC residuals
-            // device-resident and fuses the hyper-connection blocks. Sized to
-            // a single token: `forward`/`prefill_token`/`hidden_states` all
-            // run one token at a time, and the arena is deliberately not sized
-            // to the model context (see `Qwen4ExpGpuInference::from_model`).
-            match crate::backend::cuda::qwen4exp_gpu::Qwen4ExpGpuInference::from_model(model, 1) {
+            // device-resident and fuses the hyper-connection blocks. The arena
+            // is sized to a prefill chunk (never the 262144-token context,
+            // which would turn a recoverable init into an OOM) and
+            // `prefill_tokens` chunks the prompt through it, so prompt tokens
+            // do not pay the per-token LM head. `min` keeps tiny-context
+            // fixtures on the fused tier instead of degrading on the cap.
+            const PREFILL_CHUNK: usize = 512;
+            let prefill_chunk = PREFILL_CHUNK.min(model_config.max_seq_len).max(1);
+            match crate::backend::cuda::qwen4exp_gpu::Qwen4ExpGpuInference::from_model(
+                model,
+                prefill_chunk,
+            ) {
                 Ok(fused) => {
                     tracing::info!("Qwen3.8-Flash-Next on fused CUDA");
                     let wrapper = crate::backend::GpuModelWrapper::new(

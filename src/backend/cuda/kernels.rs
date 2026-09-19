@@ -1686,15 +1686,15 @@ __global__ void partial_rope(float* q, float* k,
 // `head_dim`; `inv_freq` holds `rope_dims/2` frequencies with `freq_scale`
 // already folded by the caller. Pair layout is fixed NeoX:
 // (i, i + rope_dims/2).
-// Dispatch: (num_q_heads + num_kv_heads) blocks, block(rope_dims/2)
+// Dispatch: (num_q_heads + num_kv_heads) blocks, blockDim.x threads; the
+// kernel grid-strides the `rope_dims/2` pairs so a 256-thread block still
+// rotates a leading section wider than 512 dims.
 __global__ void rope_leading(const float* inv_freq,
                               float* q, float* k,
                               int num_q_heads, int num_kv_heads,
                               int head_dim, int rope_dims, int pos) {
     int block = blockIdx.x;
-    int i = threadIdx.x;
     int half = rope_dims / 2;
-    if (i >= half) return;
 
     float* head_ptr;
     if (block < num_q_heads) {
@@ -1705,14 +1705,16 @@ __global__ void rope_leading(const float* inv_freq,
         head_ptr = k + kv_head * head_dim;
     }
 
-    float theta = (float)pos * inv_freq[i];
-    float cos_val = cosf(theta);
-    float sin_val = sinf(theta);
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        float theta = (float)pos * inv_freq[i];
+        float cos_val = cosf(theta);
+        float sin_val = sinf(theta);
 
-    float x0 = head_ptr[i];
-    float x1 = head_ptr[i + half];
-    head_ptr[i]           = x0 * cos_val - x1 * sin_val;
-    head_ptr[i + half]    = x0 * sin_val + x1 * cos_val;
+        float x0 = head_ptr[i];
+        float x1 = head_ptr[i + half];
+        head_ptr[i]           = x0 * cos_val - x1 * sin_val;
+        head_ptr[i + half]    = x0 * sin_val + x1 * cos_val;
+    }
 }
 
 // Attention gate: out[i] = sigmoid(gate[i]) * attn[i]
@@ -4941,5 +4943,60 @@ mod tests {
             sens > 1e-3,
             "leading-vs-trailing check is not sensitive: diff only {sens}"
         );
+    }
+
+    /// The block only has 256 threads, so `rope_dims/2 > 256` must grid-stride.
+    /// Without the stride the pairs past thread 255 would stay un-rotated, so
+    /// this pins the loop directly rather than only its small-`rope_dims` path.
+    #[test]
+    fn device_rope_leading_grid_strides_beyond_block_dim() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("rope_leading grid-stride") else {
+            return;
+        };
+        let (nh, nkv, head_dim, rope_dims) = (2usize, 1usize, 1032usize, 1024usize);
+        let rows = nh + nkv;
+        let pos = 11usize;
+        let half = rope_dims / 2; // 512 pairs > the 256-thread block.
+        assert!(half > 256, "the test must exceed one block of threads");
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| 1.0f32 / 10_000.0f32.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+
+        let q0 = rnd(nh * head_dim, 41);
+        let k0 = rnd(nkv * head_dim, 42);
+        let mut expect_q = q0.clone();
+        let mut expect_k = k0.clone();
+        host_rope_leading(&mut expect_q, nh, head_dim, rope_dims, pos, &inv_freq);
+        host_rope_leading(&mut expect_k, nkv, head_dim, rope_dims, pos, &inv_freq);
+
+        let d_inv = htod(&stream, &inv_freq);
+        let mut d_q = htod(&stream, &q0);
+        let mut d_k = htod(&stream, &k0);
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            stream,
+            kernels.rope_leading,
+            cfg,
+            &d_inv,
+            &mut d_q,
+            &mut d_k,
+            &(nh as i32),
+            &(nkv as i32),
+            &(head_dim as i32),
+            &(rope_dims as i32),
+            &(pos as i32)
+        )
+        .expect("device rope_leading grid-stride");
+
+        let got_q = dtoh(&stream, &d_q.slice(..nh * head_dim));
+        let got_k = dtoh(&stream, &d_k.slice(..nkv * head_dim));
+        let dq = max_diff(&got_q, &expect_q);
+        let dk = max_diff(&got_k, &expect_k);
+        assert!(dq < 1e-5, "grid-stride Q must match host, max diff {dq}");
+        assert!(dk < 1e-5, "grid-stride K must match host, max diff {dk}");
     }
 }

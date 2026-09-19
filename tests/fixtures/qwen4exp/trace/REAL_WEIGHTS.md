@@ -655,3 +655,96 @@ architecture; every projection is a host<->device transfer. The GPU-shard arm
 is a correctness/parity path, not an accelerator. The two GPU numbers are two
 runs (43.4 s without logging, 48.9 s with `RUST_LOG=info`); spark3's layer load
 also ran alongside an unrelated V4.1 expert-shard occupying ~77 GB on that host.
+
+---
+
+# Fused CUDA engine on the real checkpoint (Phase 5, 2026-09-18)
+
+Phase 5 replaces the per-op CUDA tier with a true-fused engine
+(`src/backend/cuda/qwen4exp_gpu.rs`). `--gpu` now selects it first and only
+degrades to per-op CUDA → CPU if init fails; no tier fails the load. This
+section records the real-checkpoint parity and the honest speed numbers on
+spark1 (aarch64 GB10, sm_121, CUDA 13).
+
+## What runs where
+
+On device, per token across all layers:
+
+- the four per-layer hyper-connection invocations (`hc_mix`/`hc_combine`
+  kernels over a persistent scratch arena);
+- all 36 sigmoid-gated DeltaNet blocks — QKV/gate/beta/alpha projections,
+  `deltanet_conv1d_silu`, the on-device beta/alpha pack, `deltanet_recurrent`
+  and the output projection, with the conv ring buffer and delta-rule state
+  resident across tokens;
+- the 12 dense-attention blocks — Q/K/V projections, `split_q_gate`, per-head
+  QK norm, leading-section NeoX RoPE, a device KV cache,
+  `flash_attention_cached`, the sigmoid gate and output projection;
+- every MoE expert — host router selection (bit-identical to CPU's), device
+  gate/up/down matmuls, `silu`, elementwise mul and scaled accumulation.
+
+Host-orchestrated: the embedding gather, PLE (absent on this checkpoint),
+QSA/indexer (absent: all `compress_ratios` are 0), the final `hc_head` mixer,
+and the LM head (dispatched through the per-op `CudaBackend`).
+
+Prompt prefill is batched: `GpuInference::prefill_tokens` runs one `run_hidden`
+per `max_t`-token chunk (the arena is sized to a 512-token chunk, clamped to
+the model context), so a prefill token no longer pays the per-token LM head.
+Device-owned dense layers skip their host K/V cache
+(`Qwen4ExpModel::set_device_owned_attention`); a QSA/indexer layer, which the
+device block declines, keeps its host cache.
+
+## Parity: what "identical" means
+
+CPU and the fused engine produce the **identical 16-token greedy stream**,
+hence byte-identical decoded stdout (111 bytes, sha256
+`dde73857dd8e170691150bdc07961d28df7d90dff62b4d2f8d19f0798e4ec9c1`). This is
+token-id identity, not bit-identical logits: the two forwards differ in the
+last f32 bits, and on the real checkpoint the logits agree to `max_abs`
+9.3e-5 / rel 5.9e-6 (prefill) and 9.4e-5 / rel 6.2e-6 (final). The committed
+test's 1e-3 gate is a regression bound ~160× above that noise.
+
+Reproduce — the same opt-in test asserts parity and prints the timings:
+
+```sh
+cd ~/llama-rs-qwen4exp
+M=$HOME/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf
+QWEN4EXP_REAL_MODEL=$M LLAMA_RS_REQUIRE_CUDA=1 \
+  ~/.cargo/bin/cargo test --release --features cuda --test qwen4exp_gpu \
+  qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match -- --nocapture
+```
+
+Byte-identical decoded stdout through the CLI (both arms):
+
+```sh
+P="The quick brown fox jumps over the lazy dog."
+./target/release/llama-rs run "$M"       -p "$P" -n 16 -t 0.0 --ctx-len 512 > cpu.out 2>/dev/null
+./target/release/llama-rs run "$M" --gpu -p "$P" -n 16 -t 0.0 --ctx-len 512 > gpu.out 2>/dev/null
+sha256sum cpu.out gpu.out   # both dde73857…
+```
+
+## Speed (spark1, 16 greedy tokens, in-process; load excluded)
+
+| arm | prefill | decode 16 | decode s/tok | prefill+decode |
+|---|---|---|---|---|
+| CPU | 4.677 s | 14.341 s | 0.896 | 19.02 s |
+| fused `--gpu` | 2.863 s | 11.937 s | 0.746 | 14.80 s |
+| fused vs CPU | 1.63× | 1.20× | 1.20× | **1.29×** |
+
+These are exactly what the committed real-checkpoint test prints. The model
+load is timed separately because it varies run to run (20–31 s for both arms:
+mmap + tensor setup for CPU, plus a ~28 GB device upload for fused) and that
+variance swamps the generation difference. Generation-only, the total is now
+faster than CPU; the end-to-end CLI wall is load-dominated.
+
+## Limits
+
+- Greedy-token identity only: logits differ at f32 accumulation noise, and a
+  near-tie could legitimately flip an argmax. No bit-exactness is claimed.
+- Quantized attention/MoE matmuls and the real 64-of-256 leading RoPE are
+  exercised only by this real run (the fixture is F32 and previously pinned
+  `rope_dims == head_dim` / top-k 1; it now also has a partial-leading-RoPE and
+  top-k>1 variant plus a batched-prefill test).
+- QSA/indexer and PLE are host-only and absent from this checkpoint, so the
+  fused engine never sees them; only the tiny fixture covers them.
+- At the full 262144 context the device KV cache alone is ~12 GiB, so the
+  fused engine moves the host KV to the device rather than eliminating KV.

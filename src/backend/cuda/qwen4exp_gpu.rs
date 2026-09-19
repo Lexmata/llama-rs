@@ -279,18 +279,31 @@ fn require_moe_residency(store: &GpuWeightStore, ffn: &FfnLayer, what: &str) -> 
     let FfnLayer::Moe(moe) = ffn else {
         return Ok(());
     };
+    // Mirror `moe_forward`'s decline vocabulary exactly. A streamed bank, or
+    // any expert using gelu or a SwiGLU limit, means the device block returns
+    // `Ok(None)` and the host `moe_forward` runs: probing weights it will never
+    // read would degrade the whole engine for a layer the block already
+    // declines. Only a layer the block will actually run must be resident.
+    let Some(routed) = moe.experts.as_resident() else {
+        return Ok(());
+    };
+    if routed
+        .iter()
+        .chain(moe.shared_experts.iter())
+        .any(|e| e.use_gelu || e.swiglu_limit > 0.0)
+    {
+        return Ok(());
+    }
     let probe = |t: &Tensor, label: &str| -> BackendResult<()> {
         hc_weight_tensor(store, t, &format!("{what} {label}")).map_err(|e| {
             BackendError::OperationFailed(format!("qwen4exp fused residency probe: {e}"))
         })?;
         Ok(())
     };
-    if let Some(routed) = moe.experts.as_resident() {
-        for (e, expert) in routed.iter().enumerate() {
-            probe(&expert.gate_proj, &format!("expert {e} gate"))?;
-            probe(&expert.up_proj, &format!("expert {e} up"))?;
-            probe(&expert.down_proj, &format!("expert {e} down"))?;
-        }
+    for (e, expert) in routed.iter().enumerate() {
+        probe(&expert.gate_proj, &format!("expert {e} gate"))?;
+        probe(&expert.up_proj, &format!("expert {e} up"))?;
+        probe(&expert.down_proj, &format!("expert {e} down"))?;
     }
     for (e, expert) in moe.shared_experts.iter().enumerate() {
         probe(&expert.gate_proj, &format!("shared expert {e} gate"))?;
@@ -603,9 +616,6 @@ struct AttnDevice {
     /// `[rope_dims/2]` inverse frequencies with `freq_scale` folded in.
     inv_freq: CudaSlice<f32>,
     inv_len: usize,
-    /// Set when the device block cannot be used; the hook then declines
-    /// attention, so the forward falls back to the host path.
-    disabled: bool,
     /// Device dense-attention blocks actually executed; a test asserts this
     /// reaches the model's dense-attention-layer count so a silent host
     /// fallback cannot let the device path look green.
@@ -627,6 +637,17 @@ impl AttnDevice {
             match &layer.mixer {
                 // Dense attention only; a QSA/indexer layer stays host-only.
                 Qwen4ExpMixer::Attn(a) if a.indexer.is_none() => {
+                    // The table is shared across layers and is exactly
+                    // `rope_dims/2` long; a layer disagreeing would read the
+                    // wrong frequencies. The host `apply_yarn_rope` rejects the
+                    // same mismatch.
+                    if a.rope_dims != 2 * inv.len() {
+                        return Err(BackendError::OperationFailed(format!(
+                            "qwen4exp fused attn: layer rope_dims {} != 2 * inv_freq len {}",
+                            a.rope_dims,
+                            inv.len()
+                        )));
+                    }
                     let id =
                         a.wq.weight
                             .name()
@@ -657,7 +678,6 @@ impl AttnDevice {
             layers,
             inv_freq,
             inv_len,
-            disabled: false,
             #[cfg(test)]
             calls: 0,
         })
@@ -1170,9 +1190,9 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
     /// from the resident weights, `split_q_gate` + `qk_norm_per_head` + the
     /// leading NeoX RoPE, a device-resident KV cache, `flash_attention_cached`,
     /// the per-head sigmoid gate and the output projection. Only the input
-    /// column and the output column cross the bus. Returns `Ok(None)` for a
-    /// QSA/indexer layer (host-only) or when the block is disabled, so the
-    /// caller falls back to the host `mixer_forward`.
+    /// column and the output column cross the bus. Returns `Ok(None)` only for
+    /// a QSA/indexer layer (host-only), so the caller falls back to the host
+    /// `mixer_forward`; a dense layer the device owns never declines.
     fn attn_forward(
         &mut self,
         layer_idx: usize,
@@ -1182,7 +1202,7 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
         inv_freq: &[f32],
         _backend: &dyn Backend,
     ) -> ModelResult<Option<Tensor>> {
-        if self.attn.disabled || attn.indexer.is_some() {
+        if attn.indexer.is_some() {
             return Ok(None);
         }
         let n_embd = self.n_embd;
@@ -1260,6 +1280,19 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
             return Err(ModelError::ConfigError(
                 "qwen4exp fused attn: device geometry disagrees with the layer".into(),
             ));
+        }
+        // Mirror the host path's context bound before writing the KV cache:
+        // `update_kv_cache` indexes `pos` into `[nkv, max_seq, hd]`, so an
+        // out-of-range position would corrupt neighboring memory rather than
+        // error. `run_impl` already rejects it, but the block owns its bounds.
+        let end = base_pos.checked_add(t).ok_or_else(|| {
+            ModelError::ConfigError("qwen4exp fused attn: position overflow".into())
+        })?;
+        if end > state.max_seq {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp fused attn: positions {}..{end} exceed the device KV capacity {}",
+                base_pos, state.max_seq
+            )));
         }
 
         let scale = 1.0f32 / (hd as f32).sqrt();
@@ -1678,6 +1711,10 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
 /// One expert's `down(silu(gate(x)) * up(x))`, scaled by `scale` and added into
 /// the MoE accumulator. `x` is `[n_embd]` in `moe.x`. The per-expert matmuls
 /// use the same resident weights the per-op path dispatched by name.
+//
+// 9 args (three disjoint weight views, the shared scratch, stream/kernels and
+// the expert geometry+scale) plus `&mut MoeDevice`; a wrapper would only move
+// the same list into its constructor.
 #[allow(clippy::too_many_arguments)]
 fn run_expert_device(
     moe: &mut MoeDevice,
@@ -1800,17 +1837,15 @@ pub(crate) struct Qwen4ExpGpuInference {
 
 impl Qwen4ExpGpuInference {
     /// Build the fused engine for `model`, sizing the scratch to `max_batch`
-    /// tokens — the most one `run_hooked` call may carry.
+    /// tokens — the most one `run_hooked` call may carry, and the chunk width
+    /// [`GpuInference::prefill_tokens`] splits a prompt into.
     ///
-    /// The skeleton is single-token: `forward`, `prefill_token` and
-    /// `hidden_states` all call `run_hooked(&[token])`. The arena is capped at
-    /// `max_batch` (Task 3 passes 1), deliberately NOT sized to
-    /// `config.max_seq_len`: at the real checkpoint's context (262144) that
-    /// would reserve tens of GiB of always-zero-touch scratch and turn a
-    /// recoverable init into an OOM, defeating the degrade goal. A future
-    /// batched caller must raise the cap here; [`HcDeviceHook`] rejects any
-    /// chunk larger than the allocation, so the cap cannot be silently
-    /// exceeded.
+    /// The arena is deliberately capped at a prefill chunk, NOT sized to
+    /// `config.max_seq_len`: at the real checkpoint's context (262144) the
+    /// `[n_embd, hc, T]` residual would reserve tens of GiB of
+    /// always-zero-touch scratch and turn a recoverable init into an OOM,
+    /// defeating the degrade goal. [`HcDeviceHook`] rejects any chunk larger
+    /// than the allocation, so the cap cannot be silently exceeded.
     ///
     /// Borrows `model` for weight upload and context creation only. Fallible
     /// by design: a CUDA init/OOM/upload failure or a missing required HC
@@ -1833,7 +1868,7 @@ impl Qwen4ExpGpuInference {
     /// prove the residency probe rejects it.
     fn from_loaded_backend(
         backend: CudaBackend,
-        model: Qwen4ExpModel,
+        mut model: Qwen4ExpModel,
         max_batch: usize,
     ) -> BackendResult<Self> {
         let config = model.config();
@@ -1879,6 +1914,14 @@ impl Qwen4ExpGpuInference {
         let dn = DnDevice::new(&backend.stream, &model, n_embd)?;
         let attn = AttnDevice::new(&backend.stream, &model, n_embd)?;
         let moe = MoeDevice::new(&backend.stream, &model, n_embd)?;
+        // The device block owns exactly the layers `AttnDevice` allocated state
+        // for. Tell the model to skip their host K/V cache: those layers never
+        // decline to the host path, so the allocation would be dead weight (on
+        // the real config, roughly half the ~24 GiB of Qwen4Exp KV).
+        let device_owned: Vec<bool> = attn.layers.iter().map(|s| s.is_some()).collect();
+        model
+            .set_device_owned_attention(device_owned)
+            .map_err(|e| BackendError::OperationFailed(e.to_string()))?;
         let ctx = model.create_context(Arc::clone(&backend) as Arc<dyn Backend>);
         Ok(Self {
             backend,
@@ -1935,10 +1978,24 @@ impl GpuInference for Qwen4ExpGpuInference {
     }
 
     fn prefill_token(&mut self, token_id: u32) -> BackendResult<()> {
-        // There is no logits-free entry, so run the full per-token forward and
-        // drop the logits (the same trade-off as `V41FusedEngine`): the
-        // cache/QSA/PLE/DeltaNet state it files is exactly what prefill needs.
-        self.run_logits(&[token_id]).map(|_| ())
+        // No head: `run_hidden` advances exactly the same QSA/PLE/DeltaNet and
+        // device state a full forward would, so prefill must not pay the
+        // LM-head projection.
+        self.run_hidden(&[token_id]).map(|_| ())
+    }
+
+    /// Batch prefill through the device blocks: one `run_hidden` per
+    /// `max_t`-token chunk, so the per-layer HC kernels launch once per chunk
+    /// instead of once per token and the LM head never runs for a prompt token.
+    /// Positions and the persistent KV/GDN state advance exactly as the
+    /// per-token loop would — the device blocks iterate a chunk's tokens in
+    /// order and `base_pos` is the chunk's first position — so this is
+    /// token-for-token identical to calling `prefill_token` per token.
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> BackendResult<()> {
+        for chunk in tokens.chunks(self.max_t) {
+            self.run_hidden(chunk)?;
+        }
+        Ok(())
     }
 
     fn reset(&mut self) {
@@ -1990,7 +2047,10 @@ mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
     use crate::model::ModelLoader;
-    use crate::model::qwen4exp::{build_qwen4exp_model, tests::write_qwen4exp_model_gguf};
+    use crate::model::qwen4exp::{
+        build_qwen4exp_model, tests::write_qwen4exp_model_gguf,
+        tests::write_qwen4exp_model_gguf_rope_topk,
+    };
 
     /// Return whether a CUDA device is present; `LLAMA_RS_REQUIRE_CUDA=1`
     /// turns the absent-device skip into a hard failure so a CUDA build on a
@@ -2347,8 +2407,9 @@ mod tests {
     /// A parity test alone cannot distinguish the device block from a silent
     /// host fallback, so pin it: on a dense (`ratio == 0`) fixture every
     /// attention and MoE layer runs on device, the device KV cache advances off
-    /// zero, and disabling the blocks stops the counters while the host
-    /// fallback still matches CPU.
+    /// zero, and disabling the MoE block stops its counter while the host
+    /// fallback still matches CPU. (Dense attention has no disable path: the
+    /// fused engine skips its host cache, so the device block owns it.)
     #[test]
     fn fused_engine_runs_attn_and_moe_on_device() {
         if !cuda_present_or_skip("qwen4exp device attn+moe") {
@@ -2369,7 +2430,7 @@ mod tests {
         assert!(moe_layers > 0, "the fixture must carry MoE layers");
 
         let mut engine = Qwen4ExpGpuInference::from_model(model, 1).expect("fused engine builds");
-        assert!(!engine.attn.disabled && !engine.moe.disabled);
+        assert!(!engine.moe.disabled);
         assert_eq!(engine.attn.calls, 0);
         assert_eq!(engine.moe.calls, 0);
 
@@ -2402,17 +2463,19 @@ mod tests {
             "device KV cache must have advanced off zero"
         );
 
-        // Disable both blocks: the counters must stop and the host fallback
-        // (reset rewinds the host cache to position 0) must still match CPU.
+        // Disable the MoE block: its counter must stop and the host
+        // `moe_forward` fallback must still match CPU. Dense attention has no
+        // disable path (the fused engine skips its host cache), so it stays on
+        // device and runs once more after the reset.
         engine.reset();
-        engine.attn.disabled = true;
         engine.moe.disabled = true;
         let attn_calls = engine.attn.calls;
         let moe_calls = engine.moe.calls;
         let fallback = engine.forward(7).unwrap();
         assert_eq!(
-            engine.attn.calls, attn_calls,
-            "no device attention block may run after disabling"
+            engine.attn.calls,
+            attn_calls + dense,
+            "a reset forward must still run every dense attention layer on device"
         );
         assert_eq!(
             engine.moe.calls, moe_calls,
@@ -2525,5 +2588,159 @@ mod tests {
             engine.moe.calls, moe_layers,
             "MoE layers still run on device behind a QSA attention layer"
         );
+    }
+
+    /// The default fixture pins `rope_dims == head_dim` (so the leading and
+    /// trailing RoPE sections coincide) and top-k 1, so the real checkpoint's
+    /// partial leading RoPE and multi-expert accumulation are otherwise only
+    /// exercised by the real run. This fixture sets `rope_dims = 2` of
+    /// `head_dim = 4` and `expert_used = 2`, and drives the prompt through one
+    /// batched `prefill_tokens` call so the `t > 1` hook is covered end to end
+    /// against the CPU reference.
+    #[test]
+    fn fused_engine_partial_rope_topk_batched_prefill_matches_cpu() {
+        if !cuda_present_or_skip("qwen4exp partial-rope top-k parity") {
+            return;
+        }
+        let tokens = [1u32, 2, 3, 0, 2];
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp_rope_topk.gguf");
+        // ratio 0 => dense attention; rope_dims 2 of head_dim 4; top-2 experts.
+        write_qwen4exp_model_gguf_rope_topk(&path, 8, 1, 0, 2, 2);
+
+        let cpu_loader = ModelLoader::load(&path).unwrap();
+        let cpu_model = build_qwen4exp_model(&cpu_loader).unwrap();
+        assert_eq!(
+            cpu_model.config().rope_config.n_dims,
+            2,
+            "fixture must use partial leading RoPE"
+        );
+        let mut cpu_ctx = cpu_model.create_context(Arc::new(CpuBackend::new()) as Arc<dyn Backend>);
+        let cpu_logits = cpu_model.forward(&tokens, &mut cpu_ctx).unwrap();
+        let cpu_logits = cpu_logits.as_f32().unwrap().to_vec();
+
+        let gpu_loader = ModelLoader::load(&path).unwrap();
+        let gpu_model = build_qwen4exp_model(&gpu_loader).unwrap();
+        let (dense, _, moe_layers) = layer_counts(&gpu_model);
+        assert!(dense > 0, "the fixture must carry a dense-attention layer");
+        assert!(moe_layers > 0, "the fixture must carry MoE layers");
+        let mut engine =
+            Qwen4ExpGpuInference::from_model(gpu_model, 8).expect("fused engine builds");
+        let last = tokens.len() - 1;
+
+        engine.prefill_tokens(&tokens[..last]).unwrap();
+        assert_eq!(engine.position(), last, "batched prefill advances position");
+        let fused = engine.forward(tokens[last]).unwrap();
+
+        // Two invocations per block (one 4-token chunk + the final token), so
+        // the counters pin the batched path: a `prefill_token` loop would give
+        // `dense * 5` / `moe_layers * 5` instead.
+        assert_eq!(
+            engine.attn.calls,
+            dense * 2,
+            "the 4-token chunk must reach each dense attention block once"
+        );
+        assert_eq!(
+            engine.moe.calls,
+            moe_layers * 2,
+            "the 4-token chunk must reach each MoE block once (top-2 experts)"
+        );
+
+        assert_eq!(fused.len(), cpu_logits.len(), "logit shape parity");
+        assert!(fused.iter().all(|v| v.is_finite()));
+        let max_abs = fused
+            .iter()
+            .zip(cpu_logits.iter())
+            .map(|(f, c)| (f - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-3,
+            "partial-rope top-k fused vs CPU must agree within 1e-3, max abs {max_abs}"
+        );
+        let argmax = |v: &[f32]| {
+            let mut best = 0usize;
+            for (i, &x) in v.iter().enumerate().skip(1) {
+                if x > v[best] {
+                    best = i;
+                }
+            }
+            best
+        };
+        assert_eq!(
+            argmax(&fused),
+            argmax(&cpu_logits),
+            "batched partial-rope top-k must pick the CPU's next token"
+        );
+    }
+
+    /// Important 1: a device-owned dense attention layer must not allocate a
+    /// host K/V cache (the device block never falls back to it); a QSA/indexer
+    /// layer is host-only and must keep its cache. On the real config the
+    /// skipped half is ~12 GiB.
+    #[test]
+    fn fused_engine_skips_host_kv_for_device_owned_attention() {
+        if !cuda_present_or_skip("qwen4exp host KV skip") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // Dense fixture: every attention layer is device-owned.
+        let dense_path = dir.path().join("tiny_dense.gguf");
+        write_qwen4exp_model_gguf(&dense_path, 8, 1, 0);
+        let loader = ModelLoader::load(&dense_path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let mut engine = Qwen4ExpGpuInference::from_model(model, 1).expect("fused engine builds");
+        engine.forward(1).unwrap();
+        let state = engine
+            .ctx
+            .qwen4exp_state
+            .as_ref()
+            .expect("state is built on the first forward");
+        let mut dense_checked = 0;
+        for (i, layer) in engine.model.layers().iter().enumerate() {
+            if matches!(&layer.mixer, Qwen4ExpMixer::Attn(_)) {
+                assert!(
+                    engine.attn.layers[i].is_some(),
+                    "dense layer {i} must be device-owned"
+                );
+                assert!(
+                    state.caches[i].is_none(),
+                    "device-owned layer {i} must skip the host KV cache"
+                );
+                dense_checked += 1;
+            }
+        }
+        assert!(
+            dense_checked > 0,
+            "the dense fixture needs an attention layer"
+        );
+
+        // QSA fixture: the indexer layer stays host-only and keeps its cache.
+        let qsa_path = dir.path().join("tiny_qsa.gguf");
+        write_qwen4exp_model_gguf(&qsa_path, 8, 1, 2);
+        let loader = ModelLoader::load(&qsa_path).unwrap();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let mut engine = Qwen4ExpGpuInference::from_model(model, 1).expect("fused engine builds");
+        engine.forward(1).unwrap();
+        let state = engine
+            .ctx
+            .qwen4exp_state
+            .as_ref()
+            .expect("state is built on the first forward");
+        let mut qsa_checked = 0;
+        for (i, layer) in engine.model.layers().iter().enumerate() {
+            if matches!(&layer.mixer, Qwen4ExpMixer::Attn(_)) {
+                assert!(
+                    engine.attn.layers[i].is_none(),
+                    "QSA layer {i} must not be device-owned"
+                );
+                assert!(
+                    state.caches[i].is_some(),
+                    "QSA layer {i} must keep its host KV cache"
+                );
+                qsa_checked += 1;
+            }
+        }
+        assert!(qsa_checked > 0, "the QSA fixture needs an attention layer");
     }
 }

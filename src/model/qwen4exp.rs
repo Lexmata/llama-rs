@@ -2567,25 +2567,59 @@ impl Qwen4ExpState {
         ple_conv_kernel: usize,
         ngram_size: usize,
     ) -> ModelResult<Self> {
+        Self::build(layers, config, hc_count, ple_conv_kernel, ngram_size, &[])
+    }
+
+    /// As [`Self::for_layers`], but `device_owned[i] == true` means layer `i`'s
+    /// dense attention runs on a fused device block that owns its K/V and never
+    /// declines to the host path, so the host equivalent is not allocated. The
+    /// mask is indexed by layer position and may be shorter than `layers`
+    /// (anything past its end stays host-owned). A `true` on a non-attention or
+    /// QSA/indexer layer is rejected: the device block does not own those, so
+    /// the host path would then fail on a missing cache at forward time.
+    fn build(
+        layers: &[Qwen4ExpLayer],
+        config: &ModelConfig,
+        hc_count: usize,
+        ple_conv_kernel: usize,
+        ngram_size: usize,
+        device_owned: &[bool],
+    ) -> ModelResult<Self> {
         let mut caches = Vec::with_capacity(layers.len());
         let mut scratches = Vec::with_capacity(layers.len());
         let mut ple_history = Vec::with_capacity(layers.len());
-        for layer in layers {
+        for (i, layer) in layers.iter().enumerate() {
+            let defer = device_owned.get(i).copied().unwrap_or(false);
             match &layer.mixer {
                 Qwen4ExpMixer::Attn(a) => {
                     let idx_dim = a.indexer.as_ref().map(|i| i.index_head_dim).unwrap_or(1);
-                    caches.push(Some(Qwen4ExpCache::new(
-                        config.num_kv_heads,
-                        config.key_length,
-                        config.value_length,
-                        idx_dim,
-                        config.max_seq_len,
-                    )?));
+                    if defer {
+                        if a.indexer.is_some() {
+                            return Err(ModelError::ConfigError(format!(
+                                "qwen4exp layer {i}: device-owned attention mask set on a \
+                                 QSA/indexer layer"
+                            )));
+                        }
+                        caches.push(None);
+                    } else {
+                        caches.push(Some(Qwen4ExpCache::new(
+                            config.num_kv_heads,
+                            config.key_length,
+                            config.value_length,
+                            idx_dim,
+                            config.max_seq_len,
+                        )?));
+                    }
                     scratches.push(a.indexer.as_ref().map(|i| {
                         QsaScratch::new(i.index_n_heads, idx_dim, config.rope_config.n_dims)
                     }));
                 }
                 Qwen4ExpMixer::Gdn(_) => {
+                    if defer {
+                        return Err(ModelError::ConfigError(format!(
+                            "qwen4exp layer {i}: device-owned attention mask set on a GDN layer"
+                        )));
+                    }
                     caches.push(None);
                     scratches.push(None);
                 }
@@ -2722,6 +2756,11 @@ pub struct Qwen4ExpModel {
     ple_conv_kernel: usize,
     recurrent_mask: Vec<bool>,
     recurrent_config: Option<RecurrentConfig>,
+    /// Per-layer `true` where a fused device block owns the dense-attention
+    /// K/V, so `init_state` skips the host cache for that layer. Empty (the
+    /// default and every non-fused path) means every attention layer keeps its
+    /// host cache.
+    device_owned_attn: Vec<bool>,
 }
 
 /// Largest row any PLE head addresses: `max_h(offset[h] + vocab[h])`. The
@@ -3627,6 +3666,7 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         layers,
         ple_table,
         ple_geometry,
+        device_owned_attn: Vec::new(),
     })
 }
 
@@ -3634,6 +3674,23 @@ impl Qwen4ExpModel {
     /// Number of hyper-connection residual streams.
     pub fn hc_count(&self) -> usize {
         self.hc_count
+    }
+
+    /// Declare the dense-attention layers a fused device block owns, so
+    /// [`Self::init_state`] does not allocate their host K/V cache. Only the
+    /// fused CUDA engine calls this, and it installs its hook on every forward,
+    /// so those layers never reach the host `mixer_forward`. The mask is
+    /// indexed by [`Self::layers`] position and must cover every layer.
+    pub fn set_device_owned_attention(&mut self, mask: Vec<bool>) -> ModelResult<()> {
+        if mask.len() != self.layers.len() {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp device-owned attention mask has {} entries for {} layers",
+                mask.len(),
+                self.layers.len()
+            )));
+        }
+        self.device_owned_attn = mask;
+        Ok(())
     }
 
     /// The per-layer modules, for tests and diagnostics.
@@ -3683,12 +3740,13 @@ impl Qwen4ExpModel {
     /// Fresh per-sequence caches for every attention and PLE layer, indexed by
     /// the layer's position in `self.layers`.
     fn init_state(&self) -> ModelResult<Qwen4ExpState> {
-        Qwen4ExpState::for_layers(
+        Qwen4ExpState::build(
             &self.layers,
             &self.config,
             self.hc_count,
             self.ple_conv_kernel,
             self.ple_geometry.ngram_size,
+            &self.device_owned_attn,
         )
     }
 
@@ -5514,6 +5572,34 @@ pub(crate) mod tests {
             ratio,
             expert_weights_scale,
             false,
+            QE_HEAD_DIM,
+            1,
+        );
+    }
+
+    /// As [`write_qwen4exp_model_gguf`], but with a partial leading RoPE
+    /// (`rope_dims < head_dim`) and a multi-expert top-k. Exercises the real
+    /// checkpoint's 64-of-256 leading rotation and a routed-expert
+    /// accumulation wider than one, neither of which the default fixture
+    /// (full-width RoPE, top-k 1) reaches. `ratio` selects dense (`0`) or
+    /// QSA (`> 0`) attention.
+    pub(crate) fn write_qwen4exp_model_gguf_rope_topk(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+        rope_dims: usize,
+        expert_used: usize,
+    ) {
+        write_qwen4exp_model_gguf_inner(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            None,
+            false,
+            rope_dims,
+            expert_used,
         );
     }
 
@@ -5527,9 +5613,23 @@ pub(crate) mod tests {
         table_seed: u32,
         ratio: u32,
     ) {
-        write_qwen4exp_model_gguf_inner(path, ple_rows, table_seed, ratio, None, true);
+        write_qwen4exp_model_gguf_inner(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            None,
+            true,
+            QE_HEAD_DIM,
+            1,
+        );
     }
 
+    // Test-only writer: its eight knobs (fixture size, seed, compress ratio,
+    // expert scale, gamma form, RoPE width, top-k) are independent and only
+    // the test call sites vary them, so a config struct would add more ceremony
+    // than it removes.
+    #[allow(clippy::too_many_arguments)]
     fn write_qwen4exp_model_gguf_inner(
         path: &std::path::Path,
         ple_rows: u64,
@@ -5537,6 +5637,8 @@ pub(crate) mod tests {
         ratio: u32,
         expert_weights_scale: Option<f32>,
         gamma_1d: bool,
+        rope_dims: usize,
+        expert_used: usize,
     ) {
         let u32_arr = |v: &[u32]| {
             MetadataValue::Array(MetadataArray {
@@ -5592,7 +5694,7 @@ pub(crate) mod tests {
             .metadata("qwen4exp.rope.freq_base", MetadataValue::Float32(10_000.0))
             .metadata(
                 "qwen4exp.rope.dimension_count",
-                MetadataValue::Uint32(QE_HEAD_DIM as u32),
+                MetadataValue::Uint32(rope_dims as u32),
             )
             .metadata("qwen4exp.rope.dimension_sections", i32_arr(&[1, 1, 1, 1]))
             .metadata(
@@ -5624,7 +5726,10 @@ pub(crate) mod tests {
                 "qwen4exp.expert_count",
                 MetadataValue::Uint32(QE_N_EXPERTS as u32),
             )
-            .metadata("qwen4exp.expert_used_count", MetadataValue::Uint32(1))
+            .metadata(
+                "qwen4exp.expert_used_count",
+                MetadataValue::Uint32(expert_used as u32),
+            )
             .metadata(
                 "qwen4exp.expert_feed_forward_length",
                 MetadataValue::Uint32(QE_FF_EXP as u32),

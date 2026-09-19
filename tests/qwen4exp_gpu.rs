@@ -26,6 +26,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use llama_rs::backend::Backend;
 use llama_rs::backend::cuda::CudaBackend;
@@ -108,6 +109,43 @@ fn greedy_model(
 fn greedy(engine: &Engine, prompt: &[u32], n: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
     let mut ctx = engine.create_inference_context();
     greedy_model(engine.model(), &mut ctx, prompt, n)
+}
+
+/// [`greedy`] plus in-process prefill/decode timing. Used by the opt-in
+/// real-checkpoint test so its headline numbers are reproducible from the same
+/// run that asserts parity, with model load excluded (timed outside) and no
+/// cross-process load variance polluting the decode figure.
+fn greedy_timed(
+    engine: &Engine,
+    prompt: &[u32],
+    n: usize,
+    label: &str,
+) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+    let mut ctx = engine.create_inference_context();
+    let prefill_start = Instant::now();
+    let mut logits = engine
+        .model()
+        .forward(prompt, &mut ctx)
+        .expect("qwen4exp prefill must forward");
+    let prefill_s = prefill_start.elapsed().as_secs_f64();
+    let prefill = logits.as_f32().unwrap().to_vec();
+
+    let decode_start = Instant::now();
+    let mut tokens = Vec::with_capacity(n);
+    for _ in 0..n {
+        let next = argmax(logits.as_f32().unwrap());
+        tokens.push(next);
+        logits = engine
+            .model()
+            .forward(&[next], &mut ctx)
+            .expect("qwen4exp greedy step must forward");
+    }
+    let decode_s = decode_start.elapsed().as_secs_f64();
+    eprintln!(
+        "{label}: prefill={prefill_s:.3}s decode{n}={decode_s:.3}s per_tok={:.4}s tokens={tokens:?}",
+        decode_s / n as f64
+    );
+    (tokens, prefill, logits.as_f32().unwrap().to_vec())
 }
 
 /// The qwen4exp model driven through an explicit [`CudaBackend`] context: the
@@ -249,20 +287,27 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // oracle used: "The quick brown fox jumps over the lazy dog."
     let prompt = [760u32, 3841, 13477, 37550, 33075, 888, 279, 15217, 5388];
 
+    let cpu_load_start = Instant::now();
     let cpu = load(&path, false);
-    let (cpu_tokens, cpu_prefill, cpu_final) = greedy(&cpu, &prompt, 16);
+    let cpu_load = cpu_load_start.elapsed().as_secs_f64();
+    let (cpu_tokens, cpu_prefill, cpu_final) = greedy_timed(&cpu, &prompt, 16, "qwen4exp real cpu");
+    eprintln!("qwen4exp real cpu load={cpu_load:.2}s");
     // Drop the ~28 GB CPU engine before the CUDA arm loads a second copy, so a
     // single 121 GB node never holds two resident copies.
     drop(cpu);
 
+    let gpu_load_start = Instant::now();
     let gpu = load(&path, true);
+    let gpu_load = gpu_load_start.elapsed().as_secs_f64();
     assert_eq!(
         gpu.backend().name(),
         "cpu",
         "with a device, --gpu selects the fused engine (CPU trampoline); a \"cuda\" \
          here would mean the fused engine regressed to the per-op tier"
     );
-    let (gpu_tokens, gpu_prefill, gpu_final) = greedy(&gpu, &prompt, 16);
+    let (gpu_tokens, gpu_prefill, gpu_final) =
+        greedy_timed(&gpu, &prompt, 16, "qwen4exp real fused");
+    eprintln!("qwen4exp real fused load={gpu_load:.2}s");
 
     eprintln!("qwen4exp real cpu={cpu_tokens:?}");
     eprintln!("qwen4exp real gpu={gpu_tokens:?}");
