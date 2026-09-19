@@ -440,7 +440,9 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // delegation, so this is the direct proof that the quantized matmuls ran on
     // the device rather than through `CpuBackend`.
     let (per_op_hits, per_op_fallbacks) = per_op_backend.stats();
-    eprintln!("qwen4exp real per-op={per_op_tokens:?} gpu_hits={per_op_hits} cpu_fallbacks={per_op_fallbacks}");
+    eprintln!(
+        "qwen4exp real per-op={per_op_tokens:?} gpu_hits={per_op_hits} cpu_fallbacks={per_op_fallbacks}"
+    );
     assert!(
         per_op_hits > 0,
         "the quantized per-op arm must dispatch device kernels"
