@@ -44,7 +44,7 @@ with open(os.path.join(here, "input_dependence.txt"), "w") as fh:
     fh.write(f"max_pairwise_maxabs {max(d):.9g}\n")
     fh.write(f"min_pairwise_maxabs {min(d):.9g}\n")
     fh.write(f"mean_pairwise_maxabs {sum(d)/len(d):.9g}\n")
-    fh.write(f"\n# pairwise matrix (rows/cols = disc_1..disc_{len(names)}, upper triangle):\n")
+    fh.write(f"\n# pairwise matrix (rows/cols = disc_1..disc_{len(names)}, full symmetric matrix):\n")
     for row in M:
         fh.write(",".join(f"{v:.9g}" for v in row) + "\n")
     fh.write("\n# searched fixture ceiling: no pair among tens of thousands of probed sequences (len<=64) exceeded\n")
