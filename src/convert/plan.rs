@@ -91,9 +91,14 @@ impl ConversionPlan {
 /// forced to Q8_0". Three further cases are forced by the format rather than
 /// by preference:
 ///
-/// * **Anything not 2-D stays F32.** Norms, biases and scalars are 1-D; they
-///   are a rounding error of the file's size and quantizing them costs
-///   accuracy for nothing.
+/// * **1-D norms/biases, scalars, and rank > 3 stay F32.** 1-D tensors are a
+///   rounding error of the file's size and are consumed as raw f32 slices; the
+///   block quantizers have no rank-4 layout.
+/// * **The contiguous axis (`ne0`) must be a whole number of blocks.** GGML
+///   writes quantized blocks along `ne0`, so a tensor whose weight rows are not
+///   block-aligned (a `[640, 2560]` down projection under Q4_K's 256) steps down
+///   to Q8_0 or F32 rather than producing a file no reader loads. Rank-3 routed
+///   expert stacks are quantized like any other weight when `ne0` aligns.
 /// * **A tensor whose element count is not a multiple of the target's block
 ///   size falls back** to Q8_0, then F32. K-quants need 256-element blocks
 ///   and the encoder refuses a partial one; aborting a multi-hour conversion
@@ -106,6 +111,10 @@ pub(crate) fn resolve_target_type(name: &str, shape: &[usize], default: GgmlType
     // 1-D tensors are norms and biases: a rounding error of the file's size,
     // consumed as raw f32 slices, so they always stay F32.
     if shape.len() == 1 {
+        return GgmlType::F32;
+    }
+    // A scalar (rank 0) has no contiguous axis to align a block to.
+    if shape.is_empty() {
         return GgmlType::F32;
     }
     // Block quantizers write blocks along the contiguous axis (ne0), whose
@@ -250,7 +259,13 @@ pub(crate) fn plan_by_input_shard(
     let mut planned = Vec::with_capacity(tensors.len());
     for source in tensors {
         let out_shard = index_of(&source.shard)?;
-        let target = resolve_target_type(&source.name, &source.shape, default);
+        // This path's `SourceTensor.shape` is source order (PyTorch `[out, in]`
+        // for a 2-D weight, from the SafeTensors header), while
+        // `resolve_target_type` keys on the GGUF contiguous axis. Reverse into
+        // GGUF order so both planners pick the same quantizer for a tensor.
+        let mut gguf_shape = source.shape.clone();
+        gguf_shape.reverse();
+        let target = resolve_target_type(&source.name, &gguf_shape, default);
         let bytes = quantized_bytes(source.numel(), target)?;
         planned.push(PlannedTensor {
             source,
@@ -481,6 +496,14 @@ mod tests {
             resolve_target_type("w", &[256, 256, 4, 2], GgmlType::Q8_0),
             GgmlType::F32
         );
+    }
+
+    /// A rank-0 tensor has no contiguous axis to align a block to, so it must
+    /// fall back to F32 rather than index `shape[0]` out of bounds.
+    #[test]
+    fn a_scalar_shape_stays_f32() {
+        assert_eq!(resolve_target_type("w", &[], GgmlType::Q4K), GgmlType::F32);
+        assert_eq!(resolve_target_type("w", &[], GgmlType::Q8_0), GgmlType::F32);
     }
 
     #[test]

@@ -388,6 +388,11 @@ pub struct Tokenizer {
     normalizer: Option<Normalizer>,
     /// HF pre-tokenizer pipeline component
     pre_tokenizer: Option<PreTokenizer>,
+    /// The GGUF `tokenizer.ggml.pre` family name when present. It selects the
+    /// byte-level pre-tokenization pattern, because the families differ: Qwen
+    /// splits digit runs one at a time (`\p{N}`), DeepSeek groups up to three
+    /// (`\p{N}{1,3}`), and GPT-2/StarCoder group a run (`\p{N}+`).
+    byte_level_pre: Option<String>,
     /// HF post-processor pipeline component
     post_processor: Option<PostProcessor>,
     /// WordPiece continuation prefix (default "##")
@@ -426,6 +431,7 @@ impl Tokenizer {
             control_token_strings: Vec::new(),
             has_explicit_bos: false,
             add_space_prefix: false,
+            byte_level_pre: None,
         }
     }
 }
@@ -445,7 +451,16 @@ impl Tokenizer {
             || gguf.data.get_string("tokenizer.ggml.pre").is_some_and(|p| {
                 matches!(
                     p,
-                    "qwen2" | "gpt-2" | "gpt2" | "starcoder" | "deepseek-llm" | "deepseek-coder"
+                    "qwen2"
+                        | "qwen3"
+                        | "qwen35"
+                        | "qwen4exp"
+                        | "qwen4_exp"
+                        | "gpt-2"
+                        | "gpt2"
+                        | "starcoder"
+                        | "deepseek-llm"
+                        | "deepseek-coder"
                 )
             });
 
@@ -521,6 +536,10 @@ impl Tokenizer {
             control_token_strings,
             has_explicit_bos,
             add_space_prefix,
+            byte_level_pre: gguf
+                .data
+                .get_string("tokenizer.ggml.pre")
+                .map(str::to_string),
         })
     }
 
@@ -911,7 +930,7 @@ impl Tokenizer {
         let b2u = self.gpt2_byte_to_unicode.as_ref().unwrap();
         let mut result = Vec::new();
 
-        for segment in Self::gpt2_pretokenize(text) {
+        for segment in self.gpt2_pretokenize(text) {
             if segment.is_empty() {
                 continue;
             }
@@ -954,19 +973,39 @@ impl Tokenizer {
     /// `def fibonacci(n):` tokenized to six ids where the reference gives
     /// four, and generating from a raw prompt then diverged from a forward
     /// over the reference ids.
-    fn gpt2_pretokenize(text: &str) -> Vec<String> {
+    fn gpt2_pretokenize(&self, text: &str) -> Vec<String> {
         use fancy_regex::Regex;
         use std::sync::OnceLock;
 
-        // The `Split` pattern in the checkpoint's `tokenizer.json`
-        // (`\p{N}` is a single digit; the older `{1,3}` form is GPT-2's).
-        static RE: OnceLock<Regex> = OnceLock::new();
-        let re = RE.get_or_init(|| {
-            Regex::new(
-                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            )
-            .expect("the GPT-4 pre-tokenizer pattern is valid")
-        });
+        // Qwen's `Split` pattern (from its `tokenizer.json`): contractions,
+        // an optional leading non-letter before a letter run, single-digit
+        // `\p{N}`, a punctuation run, and whitespace.
+        const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+        // DeepSeek's `Split` groups up to three digits.
+        const DEEPSEEK: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+        // GPT-2/StarCoder group a whole digit run and attach spaces to words.
+        const GPT2: &str =
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+
+        let pattern = match self.byte_level_pre.as_deref() {
+            Some(p) if p.starts_with("deepseek") => DEEPSEEK,
+            Some("gpt-2" | "gpt2" | "starcoder") => GPT2,
+            // Qwen (and any unnamed family): Qwen dominates this crate's
+            // byte-level checkpoints, and this is the pattern the model
+            // declares, so it is the safe default.
+            _ => QWEN,
+        };
+
+        static QWEN_RE: OnceLock<Regex> = OnceLock::new();
+        static DEEPSEEK_RE: OnceLock<Regex> = OnceLock::new();
+        static GPT2_RE: OnceLock<Regex> = OnceLock::new();
+        let re = match pattern {
+            DEEPSEEK => {
+                DEEPSEEK_RE.get_or_init(|| Regex::new(pattern).expect("deepseek pre-tokenizer"))
+            }
+            GPT2 => GPT2_RE.get_or_init(|| Regex::new(pattern).expect("gpt2 pre-tokenizer")),
+            _ => QWEN_RE.get_or_init(|| Regex::new(pattern).expect("qwen pre-tokenizer")),
+        };
 
         let mut chunks = Vec::new();
         let mut last = 0usize;
@@ -1597,6 +1636,7 @@ impl Tokenizer {
             normalizer: None,
             pre_tokenizer: None,
             post_processor: None,
+            byte_level_pre: None,
             tiktoken: Some(vocab),
             wordpiece_prefix: "##".to_string(),
             control_token_strings: Vec::new(),
@@ -1976,6 +2016,7 @@ impl Tokenizer {
             control_token_strings,
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
+            byte_level_pre: None,
         })
     }
 
@@ -2383,6 +2424,44 @@ mod tests {
         // "a" leads the prompt, so it takes the prefix ("\u{2581}a" = id 6);
         // "b" follows an added token and must not (plain "b" = id 4).
         assert_eq!(tok.encode("a<tool_call>b", false).unwrap(), vec![6, 5, 4]);
+    }
+
+    /// The byte-level split must match the checkpoint's `tokenizer.json`
+    /// pattern: the GPT-4 alternation groups `"(n"` and `"):"`, so
+    /// `def fibonacci(n):` is four chunks. The word/digit heuristic this
+    /// replaced split both, producing six ids and diverging from a forward
+    /// over the reference ids.
+    #[test]
+    fn qwen_byte_level_pretokenize_matches_the_reference_split() {
+        let tok = Tokenizer::empty_for_test();
+        assert!(!tok.is_byte_level_bpe());
+        assert_eq!(
+            tok.gpt2_pretokenize("def fibonacci(n):"),
+            vec!["def", " fibonacci", "(n", "):"]
+        );
+        // Lossless: the chunks always rejoin to the input, whatever the regex.
+        let s = "a\r\nb 1 2 3 \u{00e9}\u{0301} x";
+        assert_eq!(tok.gpt2_pretokenize(s).concat(), s);
+    }
+
+    /// The three pre-tokenizer families disagree on digit runs, and the GGUF
+    /// `tokenizer.ggml.pre` selects between them.
+    #[test]
+    fn byte_level_pretokenize_selects_the_family_pattern() {
+        let mut deepseek = Tokenizer::empty_for_test();
+        deepseek.byte_level_pre = Some("deepseek-llm".to_string());
+        assert_eq!(deepseek.gpt2_pretokenize("12345"), vec!["123", "45"]);
+
+        let mut gpt2 = Tokenizer::empty_for_test();
+        gpt2.byte_level_pre = Some("gpt2".to_string());
+        assert_eq!(gpt2.gpt2_pretokenize("12345"), vec!["12345"]);
+
+        // No `pre` (and any Qwen family) uses the one-digit Qwen pattern.
+        let qwen = Tokenizer::empty_for_test();
+        assert_eq!(
+            qwen.gpt2_pretokenize("12345"),
+            vec!["1", "2", "3", "4", "5"]
+        );
     }
 
     #[test]

@@ -61,6 +61,17 @@ fn read_u64_buffer(loader: &SafeTensorsLoader, hf_name: &str) -> Result<Vec<u64>
         .files()
         .tensor_data(hf_name)
         .ok_or_else(|| GgufError::InvalidData(format!("qwen4exp: cannot read {hf_name}")))?;
+    let elements = info
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| GgufError::InvalidData(format!("qwen4exp: {hf_name} shape overflows")))?;
+    if data.len() != elements * 8 {
+        return Err(GgufError::InvalidData(format!(
+            "qwen4exp: {hf_name} has {} bytes for {elements} int64 elements",
+            data.len()
+        )));
+    }
     Ok(data
         .as_chunks::<8>()
         .0
@@ -200,6 +211,16 @@ pub(crate) fn metadata(
                 .collect()
         }
     };
+    // A type this build does not know is refused rather than silently treated
+    // as dense: an unrecognized sparse-layer spelling would otherwise emit a
+    // zero block schedule and disable QSA without a word.
+    for (i, t) in layer_types.iter().enumerate() {
+        if t != "linear_attention" && t != "qwen_sparse_attention" {
+            return Err(GgufError::InvalidData(format!(
+                "qwen4exp: layer_types[{i}] = {t:?} is neither linear_attention nor qwen_sparse_attention"
+            )));
+        }
+    }
     let recurrent: Vec<u32> = layer_types
         .iter()
         .map(|t| u32::from(t == "linear_attention"))
@@ -288,7 +309,14 @@ pub(crate) fn metadata(
     u32_kv(&mut kv, arch, "ssm.group_count", k_heads);
 
     // ---- PLE ----
-    let ple_ids = hf.ple_layer_ids.clone().unwrap_or_default();
+    // Required, not defaulted: absent and empty are indistinguishable under
+    // `unwrap_or_default()`, and treating a missing key as "no PLE" silently
+    // drops the per-layer embedding path from a checkpoint that has the
+    // tensors. The HuggingFace oracle reads this key directly and fails loudly.
+    let ple_ids = hf
+        .ple_layer_ids
+        .clone()
+        .ok_or_else(|| missing("ple_layer_ids"))?;
     let ple_layers: Vec<u32> = (0..n_layers)
         .filter(|i| ple_ids.contains(&(i + 1)))
         .map(|i| i as u32)
@@ -302,7 +330,14 @@ pub(crate) fn metadata(
         let ple_conv = hf
             .ple_conv_kernel_size
             .ok_or_else(|| missing("ple_conv_kernel_size"))?;
-        let n_heads = (ngram - 1) * per_ngram;
+        let n_heads = ngram
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(per_ngram))
+            .ok_or_else(|| {
+                GgufError::InvalidData(format!(
+                    "qwen4exp: ngram_size {ngram} * heads_per_ngram {per_ngram} is invalid"
+                ))
+            })?;
         if n_heads == 0 {
             return Err(GgufError::InvalidData(
                 "qwen4exp: (ngram_size - 1) * heads_per_ngram is zero".into(),

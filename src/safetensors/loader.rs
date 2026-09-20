@@ -1025,6 +1025,26 @@ impl SafeTensorsLoader {
             .files
             .tensor_data(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
+        // The header's shape is untrusted: the SafeTensors reader only checks
+        // that the data span lies inside the file, never that it matches the
+        // declared shape. Every caller below slices `data` with indices derived
+        // from `shape` (and one sizes a `Vec` from it), so reconcile the two
+        // here, once, before any index or capacity arithmetic.
+        let declared = info
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .and_then(|n| n.checked_mul(info.dtype.element_size()))
+            .ok_or_else(|| {
+                ModelError::ConfigError(format!("qwen4exp: {hf_name} shape overflows"))
+            })?;
+        if declared != data.len() {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp: {hf_name} declares {declared} bytes for shape {:?} but carries {}",
+                info.shape,
+                data.len()
+            )));
+        }
         Ok((info.dtype, info.shape.clone(), data))
     }
 
