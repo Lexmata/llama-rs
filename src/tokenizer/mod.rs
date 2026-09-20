@@ -944,63 +944,45 @@ impl Tokenizer {
         Ok(result)
     }
 
-    /// Simple GPT-2 pretokenization: split text into chunks at word boundaries.
+    /// GPT-2/Qwen byte-level pre-tokenization: the split HuggingFace's
+    /// `ByteLevel` pre-tokenizer performs before the byte<->unicode mapping.
     ///
-    /// Spaces attach to the following word. Newlines and other control
-    /// characters are their own chunks. Runs of letters, runs of digits
-    /// (up to 3), and individual punctuation are separate chunks.
+    /// The pattern is the GPT-4-style one Qwen (and DeepSeek, StarCoder)
+    /// declare in `tokenizer.json`, not the word/digit heuristic this used to
+    /// approximate. The difference is observable: that heuristic split `"(n"`
+    /// into `"("` and `"n"` and `"):"` into `")"` and `":"`, so
+    /// `def fibonacci(n):` tokenized to six ids where the reference gives
+    /// four, and generating from a raw prompt then diverged from a forward
+    /// over the reference ids.
     fn gpt2_pretokenize(text: &str) -> Vec<String> {
+        use fancy_regex::Regex;
+        use std::sync::OnceLock;
+
+        // The `Split` pattern in the checkpoint's `tokenizer.json`
+        // (`\p{N}` is a single digit; the older `{1,3}` form is GPT-2's).
+        static RE: OnceLock<Regex> = OnceLock::new();
+        let re = RE.get_or_init(|| {
+            Regex::new(
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            )
+            .expect("the GPT-4 pre-tokenizer pattern is valid")
+        });
+
         let mut chunks = Vec::new();
-        let chars: Vec<char> = text.chars().collect();
-        let mut i = 0;
-
-        while i < chars.len() {
-            let ch = chars[i];
-
-            if ch == ' ' {
-                let mut chunk = String::new();
-                chunk.push(ch);
-                i += 1;
-                if i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                    while i < chars.len()
-                        && !chars[i].is_whitespace()
-                        && (chars[i].is_alphanumeric() || chars[i] == '_')
-                    {
-                        chunk.push(chars[i]);
-                        i += 1;
-                    }
-                }
-                chunks.push(chunk);
-            } else if ch == '\n' || ch == '\r' || ch == '\t' {
-                let mut chunk = String::new();
-                while i < chars.len() && (chars[i] == '\n' || chars[i] == '\r' || chars[i] == '\t')
-                {
-                    chunk.push(chars[i]);
-                    i += 1;
-                }
-                chunks.push(chunk);
-            } else if ch.is_alphabetic() || ch == '_' {
-                let mut chunk = String::new();
-                while i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '_') {
-                    chunk.push(chars[i]);
-                    i += 1;
-                }
-                chunks.push(chunk);
-            } else if ch.is_ascii_digit() {
-                let mut chunk = String::new();
-                let mut count = 0;
-                while i < chars.len() && chars[i].is_ascii_digit() && count < 3 {
-                    chunk.push(chars[i]);
-                    i += 1;
-                    count += 1;
-                }
-                chunks.push(chunk);
-            } else {
-                chunks.push(ch.to_string());
-                i += 1;
+        let mut last = 0usize;
+        for m in re.find_iter(text).flatten() {
+            if m.start() > last {
+                // The alternation covers every character class, so a gap
+                // should not occur; keep an unmatched span rather than drop
+                // it, so a surprising input cannot silently lose text.
+                chunks.push(text[last..m.start()].to_string());
             }
+            chunks.push(m.as_str().to_string());
+            last = m.end();
         }
-
+        if last < text.len() {
+            chunks.push(text[last..].to_string());
+        }
         chunks
     }
 
@@ -2236,7 +2218,21 @@ impl Tokenizer {
 
         kv.push((
             "tokenizer.ggml.model".to_string(),
-            MetadataValue::String(self.tokenizer_type.to_gguf_str().to_string()),
+            MetadataValue::String(
+                if self.is_byte_level_bpe() {
+                    // A byte-level BPE vocab (Qwen, DeepSeek, StarCoder) is the
+                    // "gpt2" tokenizer model to every consumer that keys on it,
+                    // including this crate's own loader -- which otherwise skips
+                    // the byte<->unicode mapping and mis-tokenizes every prompt
+                    // (six ids for `def fibonacci(n):` where the reference
+                    // gives four, and generation that diverges from a forward
+                    // over the reference ids).
+                    "gpt2"
+                } else {
+                    self.tokenizer_type.to_gguf_str()
+                }
+                .to_string(),
+            ),
         ));
 
         kv.push((
@@ -2410,6 +2406,25 @@ mod tests {
     /// that defines a BOS adds it only when it is not byte-level BPE. The real
     /// Qwen3.8-Flash-Next GGUF has a BOS id but no `add_bos_token` key and must
     /// not get a synthetic BOS.
+    /// A byte-level BPE vocab must serialize as the `"gpt2"` tokenizer model
+    /// so the loader re-enables the byte<->unicode mapping on reload.
+    #[test]
+    fn byte_level_bpe_serializes_as_the_gpt2_model() {
+        let mut tok = Tokenizer::empty_for_test();
+        tok.gpt2_unicode_to_byte = Some(HashMap::new());
+        tok.gpt2_byte_to_unicode = Some(['\0'; 256]);
+        assert!(tok.is_byte_level_bpe());
+        let kv = tok.to_gguf_metadata();
+        let (_, model) = kv
+            .iter()
+            .find(|(k, _)| k == "tokenizer.ggml.model")
+            .expect("model key");
+        assert!(
+            matches!(model, crate::gguf::MetadataValue::String(s) if s == "gpt2"),
+            "got {model:?}"
+        );
+    }
+
     #[test]
     fn default_add_bos_skips_byte_level_bpe() {
         let mut tok = Tokenizer::empty_for_test();
