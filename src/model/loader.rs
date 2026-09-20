@@ -113,12 +113,6 @@ const MAX_INDEX_N_HEADS: usize = 4096;
 /// Qwen4Exp paths (the GLM path checks only `top_k != 0`, so this stays out
 /// of the pair above).
 const MAX_INDEX_TOP_K: usize = 65536;
-/// Ceiling for a Qwen4Exp QSA `attention.compress_ratios` entry (block size
-/// in tokens). A ratio above 64 is not a usable block size: the pooled-block
-/// membership is a 64-bit slot mask, so only 64 members fit. `pub(crate)` so
-/// `Qwen4ExpAttn::new` (the QSA indexer constructor) validates against the
-/// same bound.
-pub(crate) const MAX_QSA_COMPRESS_RATIO: u32 = 64;
 /// Anti-absurdity ceiling for `hyper_connection.count` (real checkpoints: 4
 /// for DeepSeek-V4 and 4 for Qwen4Exp). The count multiplies the residual
 /// width of every layer (`count * n_embd`), so an unbounded value lets a
@@ -1876,8 +1870,9 @@ impl ModelLoader {
         // ---- QSA compress schedule ----
         // Optional: an absent key leaves every layer dense (all-zero ratios).
         // A present key must cover every layer; each entry is a block size in
-        // `0..=64` (`0` = dense, and the pooled-block slot mask is 64 bits
-        // wide).
+        // tokens (`0` = dense). A nonzero ratio must divide the indexer token
+        // budget — HF's only constraint on it (see the check after the budget
+        // is parsed below).
         let compress_ratios: Vec<u32> = {
             let key = format!("{arch}.attention.compress_ratios");
             match data.metadata.get(&key) {
@@ -1892,17 +1887,6 @@ impl ModelLoader {
                                 ratios.len()
                             ),
                         });
-                    }
-                    for (i, &r) in ratios.iter().enumerate().take(n_layers) {
-                        if r > MAX_QSA_COMPRESS_RATIO {
-                            return Err(ModelError::InvalidMetadata {
-                                key: key.clone(),
-                                message: format!(
-                                    "compress_ratios[{i}] = {r} (expected \
-                                     0..={MAX_QSA_COMPRESS_RATIO})"
-                                ),
-                            });
-                        }
                     }
                     if ratios.len() > n_layers {
                         tracing::warn!(
@@ -1944,10 +1928,35 @@ impl ModelLoader {
                 message: format!("index_top_k {index_top_k} outside (0, {MAX_INDEX_TOP_K}]"),
             });
         }
+        // HF's `Qwen4ExpTextConfig.validate_architecture` is the only bound on
+        // a QSA block size: it requires `indexer_budget % indexer_compress_ratio
+        // == 0` (both positive), which also caps the ratio at the budget. A
+        // dense layer's `0` is exempt. This replaces a former fixed 64 ceiling
+        // (which claimed a 64-bit block-membership mask that does not exist:
+        // selection pools whole blocks and top-k's `index_top_k / ratio` of
+        // them). `index_top_k` is already ceilinged above, so this bound is
+        // itself bounded (CWE-789).
+        for (i, &r) in compress_ratios.iter().enumerate().take(n_layers) {
+            let r = r as usize;
+            if r != 0 && (r > index_top_k || !index_top_k.is_multiple_of(r)) {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.attention.compress_ratios"),
+                    message: format!(
+                        "compress_ratios[{i}] = {r} must divide the indexer token \
+                         budget {index_top_k} (HF indexer_budget % \
+                         indexer_compress_ratio == 0)"
+                    ),
+                });
+            }
+        }
 
         // ---- routed-expert scale ----
-        // The default is 1.0 (an absent key leaves the MoE unscaled);
-        // a present-but-unparseable value is an error, not a silent 1.0.
+        // Qwen4Exp defines no routed-expert scale (HF's `Qwen4ExpTextTopKRouter`
+        // softmaxes, top-k's and renormalizes; its config has no
+        // `routed_scaling_factor`), and the released GGUF has no such key. The
+        // key is still read defensively: an absent key leaves the MoE unscaled,
+        // and a present-but-unparseable value is an error, not a silent 1.0. A
+        // parseable non-unit value is refused at build.
         let expert_weights_scale = {
             let key = format!("{arch}.expert_weights_scale");
             match data.get_f32_lossy(&key) {
@@ -9041,8 +9050,10 @@ mod plan_tests {
 
     /// `compress_ratios` is the per-layer QSA block schedule
     /// (`{arch}.attention.compress_ratios`): `0` = dense attention for that
-    /// layer, `1..=64` = QSA with that block size. The key is optional, so an
-    /// absent key leaves every layer dense.
+    /// layer, a positive divisor of `attention.indexer.top_k` = QSA with that
+    /// block size (HF `validate_architecture`:
+    /// `indexer_budget % indexer_compress_ratio == 0`). The key is optional,
+    /// so an absent key leaves every layer dense.
     #[test]
     fn qwen4exp_reads_compress_ratios() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
@@ -9080,18 +9091,24 @@ mod plan_tests {
         }
     }
 
-    /// Block members are pooled into a 64-bit slot mask (`r <= 64`), so a
-    /// ratio above 64 is not a usable block size.
+    /// HF's only bound on a block size is divisibility of the token budget
+    /// (`indexer_budget % indexer_compress_ratio == 0`); the fixture's budget
+    /// is 512, so 65 is rejected for not dividing it (not for exceeding a
+    /// fixed ceiling).
     #[test]
-    fn qwen4exp_rejects_out_of_range_compress_ratio() {
+    fn qwen4exp_rejects_compress_ratio_not_dividing_budget() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
         gguf.data.metadata.insert(
             "qwen4exp.attention.compress_ratios".to_string(),
             u32_array(&[0, 0, 0, 65]),
         );
         match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
-            ModelError::InvalidMetadata { key, .. } => {
+            ModelError::InvalidMetadata { key, message } => {
                 assert!(key.ends_with("compress_ratios"), "got key: {key}");
+                assert!(
+                    message.contains("divide the indexer token budget 512"),
+                    "got message: {message}"
+                );
             }
             other => panic!("expected InvalidMetadata, got: {other:?}"),
         }

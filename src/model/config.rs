@@ -446,10 +446,11 @@ pub struct Qwen4ExpConfig {
     /// [`crate::model::qwen4exp::build_qwen4exp_model`] cross-checks that
     /// against the PLE table's own row width and `hidden_size`.
     pub ple_head_dim: usize,
-    /// Routed-expert scale (`{arch}.expert_weights_scale`), applied to the
-    /// routed-expert weighting. The default is `1.0`; the CPU MoE path models
-    /// only `1.0` and refuses anything else at build, rather than silently
-    /// running unscaled experts.
+    /// Routed-expert scale (`{arch}.expert_weights_scale`). Qwen4Exp has no
+    /// such scale — HF's `Qwen4ExpTextTopKRouter` only softmaxes, top-k's and
+    /// renormalizes, and the released GGUF carries no key — so this is always
+    /// `1.0` in practice. A parseable non-unit value is refused at build
+    /// rather than silently ignored.
     pub expert_weights_scale: f32,
 }
 

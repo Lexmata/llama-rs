@@ -62,9 +62,7 @@ use crate::model::config::{ModelConfig, QsaConfig, Qwen4ExpConfig, RopeType};
 use crate::model::deltanet::DeltaNetLayer;
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::layers::{FfnLayer, Linear, RMSNorm};
-use crate::model::loader::{
-    MAX_QSA_COMPRESS_RATIO, ModelSource, load_deltanet_layer, load_moe_layer,
-};
+use crate::model::loader::{ModelSource, load_deltanet_layer, load_moe_layer};
 use crate::model::rope_yarn::{RopePairing, apply_yarn_rope};
 use crate::model::{
     Architecture, InferenceContext, Model, RecurrentConfig, RecurrentLayerState, RecurrentState,
@@ -1451,7 +1449,9 @@ pub struct Qwen4ExpAttn {
     /// Token budget (`attention.indexer.top_k`, HF `indexer_budget`). The
     /// indexer selects `index_top_k / compress_ratio` whole blocks.
     pub index_top_k: usize,
-    /// Block size in tokens (`attention.compress_ratios[layer]`), `1..=64`.
+    /// Block size in tokens (`attention.compress_ratios[layer]`): a positive
+    /// divisor of `index_top_k` (HF `indexer_budget % indexer_compress_ratio
+    /// == 0`), never `0` for a constructed indexer.
     pub compress_ratio: usize,
     /// Rotated dimensions at the **start** of each `index_head_dim` vector
     /// (`0` disables indexer RoPE; only the leading `n_rot` dims are rotated).
@@ -1506,9 +1506,15 @@ impl Qwen4ExpAttn {
                 "qwen4exp indexer top_k must be nonzero".into(),
             ));
         }
-        if !(1..=MAX_QSA_COMPRESS_RATIO as usize).contains(&compress_ratio) {
+        // HF `validate_architecture` requires `indexer_budget %
+        // indexer_compress_ratio == 0` (both positive), so a block size must
+        // be nonzero and divide the token budget — which also caps it at the
+        // budget. `0` is a dense layer and never constructs an indexer.
+        if compress_ratio == 0 || !index_top_k.is_multiple_of(compress_ratio) {
             return Err(ModelError::ConfigError(format!(
-                "qwen4exp compress_ratio {compress_ratio} outside 1..={MAX_QSA_COMPRESS_RATIO}"
+                "qwen4exp compress_ratio {compress_ratio} must be nonzero and divide \
+                 the indexer token budget {index_top_k} (HF indexer_budget % \
+                 indexer_compress_ratio == 0)"
             )));
         }
         if index_q_proj.out_features != index_n_heads * index_head_dim {
@@ -3038,16 +3044,24 @@ pub fn gather_token_embeddings(
 /// Refuse `qwen4exp.expert_weights_scale != 1.0` on every path that builds the
 /// MoE layers.
 ///
-/// The forward threads the scale into its routed-expert weighting; the
-/// generic `MoeLayer` has no such scale, so a non-unit value would silently
-/// scale every routed expert wrong. `build_qwen4exp_model`,
-/// `load_qwen4exp_layers_in` and `build_qwen4exp_head` all route through here,
-/// so a shard cannot bypass the single-node refusal.
+/// The Qwen4Exp reference MoE has no routed-expert output scale:
+/// `Qwen4ExpTextTopKRouter` softmaxes over the experts, takes the top-k and
+/// (with `norm_topk_prob = true`, the class default) renormalizes those
+/// weights to sum to 1. Its config declares no `routed_scaling_factor`, and
+/// `router_aux_loss_coef` only weights the training auxiliary loss, never the
+/// forward. The released Qwen3.8-Flash-Next GGUF carries no
+/// `qwen4exp.expert_weights_scale` key either. A non-unit value therefore asks
+/// for a behaviour the model does not define; the shared `MoeLayer` would
+/// ignore it and run the experts unscaled, so refuse rather than silently
+/// produce routed outputs that match neither reading.
+///
+/// `build_qwen4exp_model`, `load_qwen4exp_layers_in` and `build_qwen4exp_head`
+/// all route through here, so a shard cannot bypass the single-node refusal.
 fn validate_qwen4exp_moe_scale(qe: &Qwen4ExpConfig) -> ModelResult<()> {
     if qe.expert_weights_scale != 1.0 {
         return Err(ModelError::ConfigError(format!(
-            "qwen4exp.expert_weights_scale = {} is not modeled by the CPU MoE forward; \
-             refusing rather than computing unscaled routed experts",
+            "qwen4exp.expert_weights_scale = {} is not a Qwen4Exp parameter (the HF MoE \
+             has no routed scaling factor); refusing rather than silently ignoring it",
             qe.expert_weights_scale
         )));
     }
@@ -3804,10 +3818,10 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         .qwen4exp
         .clone()
         .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
-    // The forward threads `expert_weights_scale` into its MoE; the generic
-    // `MoeLayer` has no such scale, so a non-unit value is refused rather than
-    // silently ignored (which would
-    // scale every routed expert wrong). The shard entry points check it too.
+    // Qwen4Exp defines no routed-expert scale (HF's router only softmaxes,
+    // top-k's and renormalizes), so a non-unit `expert_weights_scale` is
+    // refused rather than silently ignored. The shard entry points check it
+    // too.
     validate_qwen4exp_moe_scale(&qe)?;
     let num_layers = config.num_layers;
     if qe.recurrent_layers.len() != num_layers || qe.ple_layers.len() != num_layers {
@@ -5211,7 +5225,7 @@ pub(crate) mod tests {
     #[test]
     fn qsa_indexer_cache_is_per_sequence() {
         let backend = default_backend();
-        let idx = unit_indexer(4, 1, 4, 2);
+        let idx = unit_indexer(4, 1, 2, 4);
         let mut a = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
         let mut b = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
         let mut sa = QsaScratch::new(1, 4, 0);
@@ -5310,7 +5324,7 @@ pub(crate) mod tests {
     #[test]
     fn qsa_write_indexer_key_rejects_out_of_range_cell() {
         let backend = default_backend();
-        let idx = unit_indexer(4, 1, 4, 2);
+        let idx = unit_indexer(4, 1, 4, 4);
         let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 3).unwrap();
         let mut scratch = QsaScratch::new(1, 4, 0);
         let hidden = t(&[1.0, 0.0, 0.0, 0.0], &[4]);
@@ -5746,7 +5760,7 @@ pub(crate) mod tests {
     /// and fails, without relying on the leaked value being huge.
     #[test]
     fn qsa_attend_reapplies_the_causal_mask() {
-        let idx = unit_indexer(4, 1, 4, 3);
+        let idx = unit_indexer(4, 1, 4, 4);
         let rows: Vec<[f32; 4]> = (0..8)
             .map(|cell| {
                 if cell < 4 {
@@ -6019,6 +6033,39 @@ pub(crate) mod tests {
             matches!(err, ModelError::TensorShapeMismatch { .. }),
             "got {err:?}"
         );
+    }
+
+    /// HF `Qwen4ExpTextConfig.validate_architecture` requires
+    /// `indexer_budget % indexer_compress_ratio == 0` (both positive); there is
+    /// no fixed block-size ceiling. The constructor must reject a ratio that
+    /// does not divide the budget (3 into 8) and accept one that does (4 into
+    /// 8).
+    #[test]
+    fn qsa_construct_requires_ratio_to_divide_budget() {
+        let indexer = |ratio: usize| {
+            Qwen4ExpAttn::new(
+                linear(&identity(8), 8, 8, None),
+                linear(&identity(4), 4, 4, None),
+                rms(&[1.0; 4], 0.0),
+                rms(&[1.0; 4], 0.0),
+                2,
+                4,
+                8,
+                ratio,
+                0,
+                10_000.0,
+                1.0,
+                false,
+            )
+        };
+        let err = indexer(3).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::ConfigError(m)
+                if m.contains("divide") && m.contains("budget 8")),
+            "ratio 3 into budget 8 must be refused, got {err:?}"
+        );
+        // 8 % 4 == 0, so this one is valid HF geometry.
+        assert!(indexer(4).is_ok(), "ratio 4 into budget 8 must be accepted");
     }
 
     // ------------------------------------------------------------------
@@ -6759,10 +6806,12 @@ pub(crate) mod tests {
     /// `is_sign_negative` mapped that to `+sqrt(1e-6)` (gate `0.50024998` vs
     /// HF's `0.5`). The head mixer's RMSNorm amplified the resulting residual
     /// difference because that token's residual sits at the `rms_norm_eps`
-    /// floor. With HF's signed-zero semantics reproduced, the worst
-    /// `|port-HF|` over all five probes — every per-layer and mixer capture,
-    /// every position's logits, and the incremental decode — is `3.58e-7`, one
-    /// ULP of the `[0..11]` residual peak and far under this ceiling.
+    /// floor. With HF's signed-zero semantics reproduced and the fixture's
+    /// GatedDeltaNet at `num_v_heads = 6 > num_k_heads = 2` (exercising the
+    /// reference's `repeat_interleave` Q/K expansion), the worst `|port-HF|`
+    /// over all five probes — every per-layer and mixer capture, every
+    /// position's logits, and the incremental decode — is `1.8e-7`, far under
+    /// this ceiling.
     #[test]
     fn hf_reference_oracle_matches_logits_and_intermediates() {
         let ref_dir = concat!(
@@ -7735,11 +7784,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// The forward threads `expert_weights_scale` into its MoE; this CPU forward
-    /// does not model it. A file that
-    /// sets it to something other than 1.0 must be refused at every load entry
-    /// point — the single-node build, the coordinator's head builder and the
-    /// shard's range loader — never silently run with unscaled routed experts.
+    /// Qwen4Exp defines no routed-expert output scale (HF's
+    /// `Qwen4ExpTextTopKRouter` applies only softmax + top-k +
+    /// `norm_topk_prob`; the released GGUF has no `expert_weights_scale` key).
+    /// A file that sets it to something other than 1.0 must be refused at every
+    /// load entry point — the single-node build, the coordinator's head builder
+    /// and the shard's range loader — never silently run with the key ignored.
     #[test]
     fn qwen4exp_rejects_non_unit_expert_weights_scale() {
         let dir = tempfile::TempDir::new().unwrap();

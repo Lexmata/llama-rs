@@ -53,7 +53,7 @@ CONFIG_KWARGS = dict(
     linear_key_head_dim=2,
     linear_value_head_dim=4,
     linear_num_key_heads=2,
-    linear_num_value_heads=2,
+    linear_num_value_heads=6,
     # MoE (3 experts, top-1)
     moe_intermediate_size=6,
     shared_expert_intermediate_size=5,

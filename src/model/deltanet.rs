@@ -210,8 +210,9 @@ impl DeltaNetLayer {
             BetaAlphaProjection::Combined(ba_proj) => {
                 // Combined ssm_ba projection (Qwen3Next): output is
                 // [beta_0..beta_{V-1}, alpha_0..alpha_{V-1}] in flat v-head
-                // order — matching the tiled Q/K expansion where v-head v
-                // pairs with k-head (v % num_k_heads).
+                // order, consumed per value head below. It is unrelated to the
+                // Q/K head expansion (HF repeats K heads per value head with
+                // `v / kv_ratio`).
                 let mut ba_raw = Tensor::zeros(vec![cfg.num_v_heads * 2], DType::F32);
                 ba_proj.forward(x, &mut ba_raw, backend)?;
                 let ba_data = ba_raw.as_f32()?;
@@ -274,16 +275,19 @@ impl DeltaNetLayer {
             *q *= q_scale;
         }
 
-        // 7. Repeat Q and K if num_k_heads != num_v_heads. The v-head index is
-        // the OUTER dimension: v_head v maps to (k_head = v % num_k_heads, replica =
-        // v / num_k_heads). That matches a tiled layout [h0..h15, h0..h15, ...]
-        // rather than an interleaved [h0,h0,h1,h1,...] layout.
+        // 7. Repeat Q and K if num_k_heads != num_v_heads. The reference
+        // repeats each key head `kv_ratio` times in place:
+        // `query.repeat_interleave(num_v_heads // num_k_heads, dim=2)`
+        // (HF `Qwen4ExpTextGatedDeltaNet.forward`; the identical line is in
+        // `Qwen3NextGatedDeltaNet`). Expanded v-head `v` therefore maps to
+        // k-head `v / kv_ratio`, giving the interleaved layout
+        // [h0,h0,h0,h1,h1,h1,...], not a tiled [h0..hN,h0..hN,...].
         let q_expanded: Vec<f32>;
         let k_expanded: Vec<f32>;
         let kv_ratio = cfg.num_v_heads / cfg.num_k_heads.max(1);
         if cfg.num_k_heads != cfg.num_v_heads {
-            q_expanded = repeat_tile(q_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
-            k_expanded = repeat_tile(k_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
+            q_expanded = repeat_interleave(q_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
+            k_expanded = repeat_interleave(k_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
         } else {
             q_expanded = q_raw.to_vec();
             k_expanded = k_raw.to_vec();
@@ -420,14 +424,21 @@ impl DeltaNetLayer {
     }
 }
 
-/// Tile Q/K heads for GQA: [num_k_heads, head_dim] → [num_v_heads, head_dim]
-/// by repeating the entire tensor `repeat` times: [h0..h15, h0..h15, ...].
-/// v-head v maps to k-head (v % num_k_heads).
-fn repeat_tile(data: &[f32], num_heads: usize, head_dim: usize, repeat: usize) -> Vec<f32> {
+/// Expand Q/K heads for GQA as `torch.repeat_interleave(repeat, dim=head)`:
+/// each of `num_heads` rows is repeated `repeat` times consecutively, so
+/// `[h0, h1]` with `repeat = 3` flattens to `[h0,h0,h0,h1,h1,h1]`.
+///
+/// The reference applies `repeat_interleave` to the `[.., num_k_heads,
+/// head_dim]` query/key in `Qwen4ExpTextGatedDeltaNet.forward` (and in
+/// `Qwen3NextGatedDeltaNet`), so expanded v-head `v` reads k-head
+/// `v / repeat`.
+fn repeat_interleave(data: &[f32], num_heads: usize, head_dim: usize, repeat: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; num_heads * repeat * head_dim];
-    let block = num_heads * head_dim;
-    for r in 0..repeat {
-        out[r * block..(r + 1) * block].copy_from_slice(data);
+    for h in 0..num_heads {
+        for r in 0..repeat {
+            let dst = (h * repeat + r) * head_dim;
+            out[dst..dst + head_dim].copy_from_slice(&data[h * head_dim..(h + 1) * head_dim]);
+        }
     }
     out
 }
@@ -542,14 +553,18 @@ mod tests {
         assert!((v[1] - 0.8).abs() < 1e-4);
     }
 
+    /// The expansion must match the reference's `repeat_interleave`, not a
+    /// tiled repeat: for `[h0, h1]` (2 k-heads) and `kv_ratio = 3` the
+    /// expected flat stream is HF
+    /// `torch.tensor([[[[1,2],[3,4]]]]).repeat_interleave(3, dim=2)`
+    /// = `[1,2, 1,2, 1,2, 3,4, 3,4, 3,4]` (v-head `v` reads k-head `v / 3`).
     #[test]
-    fn test_repeat_tile() {
+    fn test_repeat_interleave_matches_hf() {
         let data = vec![1.0, 2.0, 3.0, 4.0]; // 2 heads, dim=2
-        let out = repeat_tile(&data, 2, 2, 3); // tile 3x → 6 heads
-        // Tiled: [h0, h1, h0, h1, h0, h1]
+        let out = repeat_interleave(&data, 2, 2, 3); // 3x → 6 heads
         assert_eq!(
             out,
-            vec![1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
+            vec![1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0]
         );
     }
 }

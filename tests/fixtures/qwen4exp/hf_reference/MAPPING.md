@@ -17,6 +17,11 @@ loudly on any key it does not map.
   `weight` directly and is stored as-is.
 * `A_log` -> `ssm_a = -exp(A_log)` (the port folds `-exp` into the decay).
 * The fused expert tensor and the fused indexer tensor are split.
+* The GatedDeltaNet uses 6 value heads over 2 key heads (`linear_num_value_heads`
+  = 6, `linear_num_key_heads` = 2, `kv_ratio` = 3), so the fixture exercises the
+  reference's `repeat_interleave(kv_ratio, dim=head)` Q/K expansion — the real
+  Qwen3.8-Flash-Next checkpoint has `ssm.time_step_rank` 48 over `ssm.group_count`
+  16, also a ratio of 3.
 
 ## Metadata (`qwen4exp.*`)
 
@@ -37,9 +42,9 @@ loudly on any key it does not map.
 | `expert_feed_forward_length` / `expert_shared_feed_forward_length` | 6 / 5 | `moe_intermediate_size` / `shared_expert_intermediate_size` |
 | `expert_weights_norm` | true | `norm_topk_prob` |
 | `ssm.conv_kernel` | 2 | `linear_conv_kernel_dim` |
-| `ssm.inner_size` | 8 | `linear_num_value_heads * linear_value_head_dim` |
+| `ssm.inner_size` | 24 | `linear_num_value_heads * linear_value_head_dim` |
 | `ssm.state_size` | 2 | `linear_key_head_dim` |
-| `ssm.time_step_rank` | 2 | `linear_num_value_heads` |
+| `ssm.time_step_rank` | 6 | `linear_num_value_heads` |
 | `ssm.group_count` | 2 | `linear_num_key_heads` |
 | `ple.layers` | [2] | `ple_layer_ids` (one-indexed 3) |
 | `ple.ngram_size` / `heads_per_ngram` / `conv_kernel` / `eos_token_id` | 3 / 1 / 2 / 2 | config |

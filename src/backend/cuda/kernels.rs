@@ -1200,9 +1200,11 @@ __global__ void deltanet_recurrent(
 
     // Q, K, V offsets into conv_out
     // Layout: [Q: num_k_heads*head_k_dim | K: num_k_heads*head_k_dim | V: d_inner]
-    // Q and K are tiled (repeat pattern): v-head maps to k-head via modulo
+    // Q and K repeat each key head `kv_ratio` times in place (the reference's
+    // `repeat_interleave(kv_ratio, dim=head)`), so v-head `vh` reads k-head
+    // `vh / kv_ratio` — the same grouping as the packed beta/alpha layout.
     int q_dim = num_k_heads * head_k_dim;
-    int qk_head = vh % num_k_heads;
+    int qk_head = vh / kv_ratio;
     int q_offset = qk_head * head_k_dim;
     int k_offset = q_dim + qk_head * head_k_dim;
     int v_offset = q_dim + q_dim + vh * head_v_dim;
@@ -4340,7 +4342,9 @@ mod tests {
             };
             gate *= ssm_a[vh];
 
-            let qk_head = vh % num_k_heads;
+            // Reference `repeat_interleave`: v-head `vh` reads k-head
+            // `vh / kv_ratio` (not a modulo tiling).
+            let qk_head = vh / kv_ratio;
             let q_offset = qk_head * head_k_dim;
             let k_offset = q_dim + qk_head * head_k_dim;
             let v_offset = q_dim + q_dim + vh * head_v_dim;
@@ -4401,7 +4405,8 @@ mod tests {
     /// Device `deltanet_recurrent` against the host reference for both gate
     /// activations (silu and sigmoid) and a non-default eps pair, with a
     /// non-trivial head geometry (4 v-heads : 2 k-heads, so `kv_ratio != 1`
-    /// exercises the modulo tiling and the grouped ba layout).
+    /// exercises the `repeat_interleave` head grouping and the grouped ba
+    /// layout).
     ///
     /// The same test doubles as the regression proof for the pre-existing
     /// callers: their `(Silu, l2_eps = 1e-6)` arm is compared to a host
