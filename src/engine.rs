@@ -5045,8 +5045,13 @@ mod tests {
     /// Multiple prompt lengths and token ids exercise different PLE history and
     /// cache positions, so a wrong gate/norm/PLE composition shows up as an
     /// O(1) difference rather than passing on a coincidental argmax. A green
-    /// run is fixture parity on a random-weight tiny model; the real-quant
-    /// figure (top-1 >= 98% over 512 prose tokens) is not measured here.
+    /// run is fixture parity on a random-weight tiny model. The real-quant
+    /// top-1 vs llama.cpp is **not** a port parity target: the port multiplies
+    /// exact f32 dequantized weights by f32 activations while llama.cpp first
+    /// rounds the activation to Q8_K/Q8_0 and accumulates integers, so the port
+    /// is deliberately more precise and the two runs legitimately disagree
+    /// whenever the top-2 logits fall inside that activation-quantization
+    /// noise; see `tests/fixtures/qwen4exp/trace/REAL_WEIGHTS.md`.
     #[test]
     fn qwen4exp_matches_llama_cpp_reference() {
         const REF_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen4exp");

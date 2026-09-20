@@ -7894,43 +7894,63 @@ pub(crate) mod tests {
 
     /// `Qwen4ExpAttn::new` cross-checks the indexer projections' *outputs*, but
     /// only the mixer knows `n_embd`. A wrong-input-width indexer must be
-    /// refused at load, not on the first token.
+    /// refused at load, not on the first token, and each projection's check is
+    /// independently load-bearing: the q_proj arm trips first whenever both
+    /// widths are wrong, so the k_proj arm needs its own case.
     #[test]
     fn qwen4exp_attention_rejects_indexer_with_wrong_input_width() {
-        let indexer = Qwen4ExpAttn::new(
-            // Both indexer projections read width 8; the mixer is `n_embd = 4`.
-            linear(&[0.0; 16], 8, 2, None),
-            linear(&[0.0; 16], 8, 2, None),
-            rms(&[1.0; 2], 0.0),
-            rms(&[1.0; 2], 0.0),
-            1,
-            2,
-            1,
-            1,
-            0,
-            10_000.0,
-            1.0,
-            false,
-        )
-        .unwrap();
-        let err = Qwen4ExpAttention::new(
-            linear(&[0.0; 32], 4, 8, None),
-            linear(&[0.0; 8], 4, 2, None),
-            linear(&[0.0; 8], 4, 2, None),
-            linear(&[0.0; 16], 4, 4, None),
-            rms(&[1.0; 2], 0.0),
-            rms(&[1.0; 2], 0.0),
-            Some(indexer),
-            2,
-            1,
-            2,
-            4,
-            2,
-        )
-        .unwrap_err();
+        // The indexer only validates its outputs, so both input widths are free
+        // to be wrong here. Its `index_n_heads * index_head_dim = 2` output
+        // keeps `Qwen4ExpAttn::new` happy.
+        fn indexer_with_inputs(q_in: usize, k_in: usize) -> Qwen4ExpAttn {
+            Qwen4ExpAttn::new(
+                linear(&vec![0.0; q_in * 2], q_in, 2, None),
+                linear(&vec![0.0; k_in * 2], k_in, 2, None),
+                rms(&[1.0; 2], 0.0),
+                rms(&[1.0; 2], 0.0),
+                1,
+                2,
+                1,
+                1,
+                0,
+                10_000.0,
+                1.0,
+                false,
+            )
+            .unwrap()
+        }
+        // Mixer geometry: `n_embd = 4`, 2 query heads of dim 2 (q_out 8), one
+        // KV head of dim 2.
+        fn mixer(indexer: Qwen4ExpAttn) -> ModelResult<Qwen4ExpAttention> {
+            Qwen4ExpAttention::new(
+                linear(&[0.0; 32], 4, 8, None),
+                linear(&[0.0; 8], 4, 2, None),
+                linear(&[0.0; 8], 4, 2, None),
+                linear(&[0.0; 16], 4, 4, None),
+                rms(&[1.0; 2], 0.0),
+                rms(&[1.0; 2], 0.0),
+                Some(indexer),
+                2,
+                1,
+                2,
+                4,
+                2,
+            )
+        }
+
+        // Both projections read width 8: the q_proj check trips first.
+        let err = mixer(indexer_with_inputs(8, 8)).unwrap_err();
         assert!(
             matches!(&err, ModelError::TensorShapeMismatch { name, .. } if name == "indexer.q_proj"),
-            "a wrong-input-width indexer must be refused, got {err:?}"
+            "a wrong-input-width indexer q_proj must be refused, got {err:?}"
+        );
+
+        // q_proj reads `n_embd` but k_proj does not: without the k_proj check
+        // this constructs and only fails on the first token.
+        let err = mixer(indexer_with_inputs(4, 8)).unwrap_err();
+        assert!(
+            matches!(&err, ModelError::TensorShapeMismatch { name, .. } if name == "indexer.k_proj"),
+            "a wrong-input-width indexer k_proj must be refused, got {err:?}"
         );
     }
 
