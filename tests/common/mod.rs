@@ -2501,14 +2501,11 @@ pub fn write_tiny_glm_dsa_gguf_full_scheduled(
 // ---------------------------------------------------------------------
 // qwen4exp tiny GGUF fixture.
 //
-// Port of `src/model/qwen4exp.rs`'s `write_qwen4exp_model_gguf` fixture with
-// the exact parameters the committed `tests/fixtures/qwen4exp/` reference
-// logits were generated from (`ple_rows = 8`, `table_seed = 1`,
-// `ratio = 2`, 2D `[n_embd, hc]` grouped gammas, no expert scale). It lives
+// Port of `src/model/qwen4exp.rs`'s `write_qwen4exp_model_gguf` fixture
+// (`ple_rows = 8`, `table_seed = 1`, `ratio = 2`, 2D `[n_embd, hc]` grouped
+// gammas, no expert scale). It lives
 // here because integration tests cannot reach the crate's `#[cfg(test)]`
-// fixture module; the tensor set, shapes, order and seeds mirror that writer
-// so the GPU parity test exercises the same checkpoint the CPU oracle test
-// does.
+// fixture module; the tensor set, shapes, order and seeds mirror that writer.
 // ---------------------------------------------------------------------
 
 const QE_N_EMBD: usize = 16;

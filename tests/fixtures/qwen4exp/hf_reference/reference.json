@@ -59,6 +59,47 @@
     "indexer_*": "all five required together once any is set; kv_heads must be 1; budget % compress_ratio == 0; rotary_dim <= indexer_head_dim",
     "layer_types": "derived: linear_attention, except every 4th layer which is qwen_sparse_attention (full_attention_interval=4)"
   },
+  "greedy": {
+    "prompt": [
+      1,
+      2,
+      3
+    ],
+    "tokens": [
+      26,
+      2,
+      4,
+      25,
+      3,
+      26,
+      2,
+      4,
+      25,
+      3,
+      26,
+      2,
+      4,
+      25,
+      3,
+      26,
+      2,
+      4,
+      25,
+      3,
+      26,
+      2,
+      4,
+      25,
+      3,
+      26,
+      2,
+      4,
+      25,
+      3,
+      26,
+      2
+    ]
+  },
   "probes": [
     {
       "input_ids": [

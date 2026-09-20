@@ -6,7 +6,8 @@ sequences, and writes:
 
     config.json       - the exact Qwen4ExpTextConfig used
     model.safetensors - the random-initialised state dict
-    reference.json    - logits + per-layer intermediates for each probe
+    reference.json    - logits + per-layer intermediates for each probe,
+                        plus the greedy decode of the [1, 2, 3] prompt
 
 Run on spark1 with the reference venv:
 
@@ -94,7 +95,7 @@ CONFIG_KWARGS = dict(
     indexer_compress_ratio=2,
 )
 
-# Probe prompts, matching tests/fixtures/qwen4exp/manifest.txt.
+# Probe prompts (the same five sequences the port's fixture tests use).
 PROBE_SEQUENCES = [
     [1, 2, 3],
     [1, 2, 3, 4],
@@ -200,6 +201,24 @@ def run_incremental(model, ids):
     return {"input_ids": ids[0].tolist(), "step_logits": steps}
 
 
+@torch.no_grad()
+def run_greedy(model, prompt, n_tokens):
+    """Greedy decode from `prompt` for `n_tokens` steps.
+
+    Uses an explicit first-maximum argmax, matching the Rust port's tie-break
+    (`>` scan). A full forward per step keeps it independent of the cache
+    implementation, which the incremental path already exercises.
+    """
+    ids = torch.tensor([prompt], dtype=torch.long)
+    tokens = []
+    for _ in range(n_tokens):
+        logits = model(input_ids=ids, use_cache=False).logits[0, -1]
+        nxt = max(range(logits.shape[-1]), key=lambda i: logits[i].item())
+        tokens.append(nxt)
+        ids = torch.cat([ids, torch.tensor([[nxt]], dtype=torch.long)], dim=1)
+    return {"prompt": list(prompt), "tokens": tokens}
+
+
 def main():
     t0 = time.time()
     config, model = build_model()
@@ -226,6 +245,7 @@ def main():
         "config_kwargs": CONFIG_KWARGS,
         "experts_implementation": config._experts_implementation,
         "notes": NOTES,
+        "greedy": run_greedy(model, [1, 2, 3], 32),
         "probes": probes,
     }
     with open(os.path.join(HERE, "reference.json"), "w") as f:

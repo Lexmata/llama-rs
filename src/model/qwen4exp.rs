@@ -1780,22 +1780,6 @@ impl Qwen4ExpAttn {
             cells.push(c as u32);
         }
         cells.sort_unstable();
-        #[cfg(test)]
-        let cells = QSA_CELL_OVERRIDE
-            .with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .and_then(|map| map.get(&position).cloned())
-            })
-            .unwrap_or(cells);
-        #[cfg(test)]
-        qsa_selection_capture(QsaSelectionRecord {
-            position,
-            n_kv,
-            block_topk,
-            block_scores: scores[..n_complete].to_vec(),
-            cells: cells.clone(),
-        });
         Ok(cells)
     }
 }
@@ -2042,113 +2026,6 @@ fn qsa_select_topk(scores: &[f32], count: usize) -> Vec<u32> {
     order.truncate(count);
     order.sort_unstable();
     order
-}
-
-/// One `Qwen4ExpAttn::select` call, captured for the oracle selection
-/// bisection (test-only). `block_scores` is the per-block indexer score,
-/// `block_topk` the number of whole blocks selected, and `cells` the selection
-/// [`qsa_select_topk`] returned.
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub(crate) struct QsaSelectionRecord {
-    pub position: usize,
-    pub n_kv: usize,
-    pub block_topk: usize,
-    pub block_scores: Vec<f32>,
-    pub cells: Vec<u32>,
-}
-
-#[cfg(test)]
-thread_local! {
-    static QSA_SELECTION_TRACE: std::cell::RefCell<Option<Vec<QsaSelectionRecord>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn qsa_selection_capture(record: QsaSelectionRecord) {
-    QSA_SELECTION_TRACE.with(|cell| {
-        if let Some(out) = cell.borrow_mut().as_mut() {
-            out.push(record);
-        }
-    });
-}
-
-/// Arm the QSA selection capture for the duration of `f` and hand back the
-/// records it produced. Test-only; a normal build does not compile this, the
-/// thread-local, or the capture call in [`Qwen4ExpAttn::select`].
-#[cfg(test)]
-pub(crate) fn with_qsa_selection_trace<R>(f: impl FnOnce() -> R) -> (R, Vec<QsaSelectionRecord>) {
-    QSA_SELECTION_TRACE.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
-    let result = f();
-    let records = QSA_SELECTION_TRACE
-        .with(|cell| cell.borrow_mut().take())
-        .unwrap_or_default();
-    (result, records)
-}
-
-// Test-only override of the QSA selection, keyed by position: when armed,
-// `Qwen4ExpAttn::select` returns `map[position]` instead of its own top-k.
-// Used to prove a selection difference is the whole cause of a divergence.
-#[cfg(test)]
-thread_local! {
-    static QSA_CELL_OVERRIDE: std::cell::RefCell<Option<std::collections::HashMap<usize, Vec<u32>>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run `f` with the QSA selection forced to `cells_by_position` for the
-/// positions it names, so a test can prove a selection difference is the whole
-/// cause of an output divergence. Test-only; the override is cleared after `f`
-/// returns.
-#[cfg(test)]
-pub(crate) fn with_qsa_cell_override<R>(
-    cells_by_position: std::collections::HashMap<usize, Vec<u32>>,
-    f: impl FnOnce() -> R,
-) -> R {
-    QSA_CELL_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(cells_by_position));
-    let result = f();
-    QSA_CELL_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
-    result
-}
-
-/// One layer-3 attention intermediate, captured in [`Qwen4ExpAttention::forward`]
-/// for the reference bisection (test-only). `data` is in the order the Rust
-/// forward computes it; the column-major order is recovered by the caller.
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub(crate) struct QsaAttnRecord {
-    pub position: usize,
-    pub name: &'static str,
-    pub data: Vec<f32>,
-}
-
-#[cfg(test)]
-thread_local! {
-    static QSA_ATTN_TRACE: std::cell::RefCell<Option<Vec<QsaAttnRecord>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn qsa_attn_capture(position: usize, name: &'static str, data: Vec<f32>) {
-    QSA_ATTN_TRACE.with(|cell| {
-        if let Some(out) = cell.borrow_mut().as_mut() {
-            out.push(QsaAttnRecord {
-                position,
-                name,
-                data,
-            });
-        }
-    });
-}
-
-/// Arm the layer-3 attention-intermediate capture for the duration of `f`.
-#[cfg(test)]
-pub(crate) fn with_qsa_attn_trace<R>(f: impl FnOnce() -> R) -> (R, Vec<QsaAttnRecord>) {
-    QSA_ATTN_TRACE.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
-    let result = f();
-    let records = QSA_ATTN_TRACE
-        .with(|cell| cell.borrow_mut().take())
-        .unwrap_or_default();
-    (result, records)
 }
 
 /// RMS-normalize each of `rows` `dim`-wide rows in place, scaling by `weight`
@@ -2456,29 +2333,15 @@ impl Qwen4ExpAttention {
         let q_w = self.q_norm.weight.as_f32()?;
         rms_norm_rows(q.as_f32_mut()?, nh, hd, q_w, self.q_norm.eps)?;
         rope_leading_neox(q.as_f32_mut()?, nh, hd, self.rope_dims, position, inv_freq)?;
-        #[cfg(test)]
-        {
-            qsa_attn_capture(position, "Qcur", q.as_f32()?.to_vec());
-            qsa_attn_capture(position, "gate", gate.clone());
-        }
 
         let mut k = Tensor::zeros(vec![nkv * hd], DType::F32);
         self.wk.forward_no_bias(hidden, &mut k, backend)?;
-        #[cfg(test)]
-        qsa_attn_capture(position, "Kcur_raw", k.as_f32()?.to_vec());
         let k_w = self.k_norm.weight.as_f32()?;
         rms_norm_rows(k.as_f32_mut()?, nkv, hd, k_w, self.k_norm.eps)?;
         rope_leading_neox(k.as_f32_mut()?, nkv, hd, self.rope_dims, position, inv_freq)?;
-        #[cfg(test)]
-        qsa_attn_capture(position, "Kcur", k.as_f32()?.to_vec());
 
         let mut v = Tensor::zeros(vec![nkv * hd], DType::F32);
         self.wv.forward_no_bias(hidden, &mut v, backend)?;
-        #[cfg(test)]
-        {
-            qsa_attn_capture(position, "Vcur_raw", v.as_f32()?.to_vec());
-            qsa_attn_capture(position, "Vcur", v.as_f32()?.to_vec());
-        }
         write_cache_kv(cache, position, k.as_f32()?, v.as_f32()?, nkv, hd, hd)?;
 
         let cells = match &self.indexer {
@@ -2496,19 +2359,13 @@ impl Qwen4ExpAttention {
         let q_t = q.reshape(vec![nh, hd])?;
         let attended = attend(&q_t, &cells, position, cache, scale)?;
         let mut out = attended.as_f32()?.to_vec();
-        #[cfg(test)]
-        qsa_attn_capture(position, "attn_pregate", out.clone());
         for (o, &g) in out.iter_mut().zip(gate.iter()) {
             *o /= 1.0 + (-g).exp();
         }
-        #[cfg(test)]
-        qsa_attn_capture(position, "attn_gated", out.clone());
 
         let out_t = Tensor::from_f32(&out, vec![nh * hd])?;
         let mut res = Tensor::zeros(vec![n_embd], DType::F32);
         self.wo.forward_no_bias(&out_t, &mut res, backend)?;
-        #[cfg(test)]
-        qsa_attn_capture(position, "attn_output", res.as_f32()?.to_vec());
         Ok(res)
     }
 }
@@ -4480,55 +4337,6 @@ pub(crate) mod tests {
                 None
             }
         }
-    }
-
-    /// Parse an oracle trace CSV (`name,layer,phase,occ,ne0..ne3,index,value`)
-    /// into `(name, layer, phase) -> values by ascending index`, keeping only
-    /// the requested tensor names. Real-weight probe helper only.
-    fn trace_groups(
-        path: &str,
-        wanted: &[&str],
-    ) -> std::collections::HashMap<(String, i32, String), Vec<f32>> {
-        let data = std::fs::read_to_string(path).expect("read trace");
-        let mut acc: std::collections::HashMap<(String, i32, String), Vec<(usize, f32)>> =
-            std::collections::HashMap::new();
-        for line in data.lines().skip(1) {
-            let f: Vec<&str> = line.split(',').collect();
-            if f.len() < 10 || !wanted.contains(&f[0]) {
-                continue;
-            }
-            acc.entry((f[0].to_string(), f[1].parse().unwrap(), f[2].to_string()))
-                .or_default()
-                .push((f[8].parse().unwrap(), f[9].parse().unwrap()));
-        }
-        acc.into_iter()
-            .map(|(k, mut rows)| {
-                rows.sort_by_key(|(i, _)| *i);
-                (k, rows.into_iter().map(|(_, v)| v).collect())
-            })
-            .collect()
-    }
-
-    fn trace_group(
-        groups: &std::collections::HashMap<(String, i32, String), Vec<f32>>,
-        name: &str,
-        layer: i32,
-        phase: &str,
-    ) -> Vec<f32> {
-        groups
-            .get(&(name.to_string(), layer, phase.to_string()))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// `(max abs, relative max abs / max |expected|)`.
-    fn max_abs_rel(a: &[f32], b: &[f32]) -> (f32, f32) {
-        let (mut md, mut mx) = (0.0f32, 0.0f32);
-        for (x, y) in a.iter().zip(b.iter()) {
-            md = md.max((x - y).abs());
-            mx = mx.max(y.abs());
-        }
-        (md, md / mx.max(1e-30))
     }
 
     #[test]
@@ -7029,6 +6837,9 @@ pub(crate) mod tests {
         assert!(!probes.is_empty(), "the HF reference must carry probes");
         let backend = hf_test_backend();
         let mut worst_all = 0.0f32;
+        // Last-position logits per probe, for the differencing assertion below.
+        let mut last_port: Vec<Vec<f32>> = Vec::new();
+        let mut last_hf: Vec<Vec<f32>> = Vec::new();
         for probe in probes {
             let ids: Vec<u32> = probe["input_ids"]
                 .as_array()
@@ -7104,6 +6915,8 @@ pub(crate) mod tests {
                 );
             }
             worst_all = worst_all.max(check("logits", &ours_logits, &ref_logits, TOL));
+            last_port.push(ours_logits[(n - 1) * vocab..n * vocab].to_vec());
+            last_hf.push(ref_logits[(n - 1) * vocab..n * vocab].to_vec());
 
             // Incremental (cache) decode must match HF's cached step logits.
             let ref_inc: Vec<Vec<f32>> = probe["incremental"]["step_logits"]
@@ -7136,8 +6949,76 @@ pub(crate) mod tests {
                 ));
             }
         }
+        // Differencing assertion: a constant per-element residual (e.g. a
+        // head-mixer offset) cancels in `port(p) - port(q)`, a
+        // context-dependent path error does not. The HF probes must also
+        // separate by far more than that residual for the check to mean
+        // anything.
+        let mut worst_diff = 0.0f32;
+        let mut ref_dependence = 0.0f32;
+        for i in 0..last_port.len() {
+            for j in (i + 1)..last_port.len() {
+                for k in 0..vocab {
+                    let d_port = last_port[i][k] - last_port[j][k];
+                    let d_hf = last_hf[i][k] - last_hf[j][k];
+                    worst_diff = worst_diff.max((d_port - d_hf).abs());
+                    ref_dependence = ref_dependence.max(d_hf.abs());
+                }
+            }
+        }
+        assert!(
+            ref_dependence > 1e-2,
+            "HF probes must separate by far more than f32 noise for the \
+             differencing assertion; got {ref_dependence}"
+        );
+        assert!(
+            worst_diff <= TOL,
+            "HF parity: differencing residual {worst_diff} exceeds {TOL} \
+             (reference input dependence {ref_dependence})"
+        );
+
+        // Greedy decode parity. The `greedy` block of `reference.json` is the
+        // HF model's own first-max argmax stream from `[1, 2, 3]`; the port
+        // must emit the same ids token-for-token.
+        let greedy = &reference["greedy"];
+        let gprompt: Vec<u32> = greedy["prompt"]
+            .as_array()
+            .expect("greedy prompt")
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let gexpected: Vec<u32> = greedy["tokens"]
+            .as_array()
+            .expect("greedy tokens")
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert!(
+            gexpected
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1,
+            "the HF greedy stream must not be constant, or it pins no argmax \
+             selection"
+        );
+        let mut gctx = model.create_context(Arc::clone(&backend));
+        let mut glogits = model.forward(&gprompt, &mut gctx).unwrap();
+        let mut gours = Vec::with_capacity(gexpected.len());
+        for _ in 0..gexpected.len() {
+            let next = argmax(glogits.as_f32().unwrap()) as u32;
+            gours.push(next);
+            glogits = model.forward(&[next], &mut gctx).unwrap();
+        }
+        assert_eq!(
+            gours, gexpected,
+            "HF parity: greedy token stream from {gprompt:?}"
+        );
+
         eprintln!(
-            "qwen4exp HF reference parity: {} probes, worst |port-HF| = {worst_all} (tol {TOL})",
+            "qwen4exp HF reference parity: {} probes, worst |port-HF| = {worst_all} (tol {TOL}), \
+             differencing residual {worst_diff} (ref dependence {ref_dependence}), \
+             greedy {gours:?}",
             probes.len()
         );
     }
@@ -8203,313 +8084,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Format an `f32` like C's `printf("%.9g", v)`: at most 9 significant
-    /// digits, fixed notation when the decimal exponent is in `[-4, 9)` and
-    /// scientific otherwise, trailing zeros trimmed. Rust's `std` has no `%g`,
-    /// and the oracle harness dumps with `%.9g`, so this keeps the two trace
-    /// dumps text-diffable as well as numerically comparable.
-    fn fmt_g9(v: f32) -> String {
-        fn trim(s: String) -> String {
-            if !s.contains('.') {
-                return s;
-            }
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        }
-        if v == 0.0 {
-            return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-        }
-        if !v.is_finite() {
-            return format!("{v}");
-        }
-        let sci = format!("{v:e}");
-        let (_, exp) = sci.split_once('e').expect("scientific form");
-        let exp: i32 = exp.parse().expect("exponent");
-        const PREC: i32 = 9;
-        if (-4..PREC).contains(&exp) {
-            let decimals = (PREC - 1 - exp).max(0) as usize;
-            trim(format!("{v:.decimals$}"))
-        } else {
-            let s = format!("{v:.8e}");
-            let (m, e) = s.split_once('e').expect("scientific form");
-            let m = trim(m.to_string());
-            let e: i32 = e.parse().expect("exponent");
-            format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
-        }
-    }
-
-    #[test]
-    fn fmt_g9_matches_c_percent_g() {
-        // Spot values whose `%.9g` rendering is unambiguous.
-        assert_eq!(fmt_g9(0.0), "0");
-        assert_eq!(fmt_g9(1.0), "1");
-        assert_eq!(fmt_g9(0.5), "0.5");
-        // 1e-4 is below the `%g` fixed threshold, and 1/1024 is exact.
-        assert_eq!(fmt_g9(9.765625e-4), "0.0009765625");
-        // 1e-5f32 is 9.99999975e-6; `%.9g` prints all nine significant digits
-        // and falls back to scientific, so this is not "1e-05".
-        assert_eq!(fmt_g9(1.0e-5), "9.99999975e-06");
-        assert_eq!(fmt_g9(1.5e8), "150000000");
-        assert_eq!(fmt_g9(1.5e9), "1.5e+09");
-        assert_eq!(fmt_g9(-9.765625e-4), "-0.0009765625");
-    }
-
-    /// Oracle-trace harness (not an assertion): dumps the per-layer hidden
-    /// states of the `qwen4exp` CPU forward for every committed probe so they
-    /// can be diffed against the reference oracle's `cb(...)` dump.
-    ///
-    /// One CSV per probe at `$QWEN4EXP_TRACE_OUT`
-    /// (default `/tmp/opencode/rust-trace`), named `probe_<tokens>.csv` with
-    /// the prompt's token ids joined by `_`. Header and rows:
-    ///
-    /// ```text
-    /// name,layer,index,value,phase,seq
-    /// ```
-    ///
-    /// Columns: `name` is the oracle capture name (`hc_norm`, `hc_gate`,
-    /// `hc_mixed`, `hc_inject`, `hc_combine`, `linear_attn_out`/`attn_output`,
-    /// `ffn_out`, `result_norm`); `layer` is the layer index (`-1` for
-    /// `result_norm`); `index` is the element's flat index in the oracle
-    /// tensor's column-major order (dim 0 fastest), directly comparable
-    /// to the oracle's own element index; `value` is `%.9g` via [`fmt_g9`];
-    /// `phase` is `mix_attn`/`mix_ffn`/`mixer`/`combine_attn`/`combine_ffn`/
-    /// `head` and disambiguates the oracle's two `hc_mix` captures per layer;
-    /// `seq` is the per-probe capture order (0-based), matching the oracle's
-    /// `cb` call order layer by layer.
-    #[test]
-    #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
-    fn dump_qwen4exp_trace_for_oracle() {
-        use std::fmt::Write as _;
-        let ref_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen4exp");
-        let manifest = std::fs::read_to_string(format!("{ref_dir}/manifest.txt"))
-            .expect("read the committed probe manifest");
-        let out_dir = std::env::var("QWEN4EXP_TRACE_OUT")
-            .unwrap_or_else(|_| "/tmp/opencode/rust-trace".to_string());
-        std::fs::create_dir_all(&out_dir).expect("create the trace output dir");
-
-        let (_fixture, model) = load_qwen4exp_model(8, 1, 2);
-        for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
-            // Per-probe capture order, matching a per-probe oracle dump.
-            let mut seq = 0usize;
-            let prompt: Vec<u32> = line
-                .split_whitespace()
-                .next()
-                .expect("prompt column")
-                .split(',')
-                .map(|t| t.parse::<u32>().expect("prompt token id"))
-                .collect();
-            let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
-            let (_hidden, trace) = model
-                .run_with_trace(&prompt, &mut ctx)
-                .expect("trace forward must run");
-            // The trace must be in the oracle's per-layer order: 12 captures
-            // per layer (4 per hc_mix, the mixer, an `hc_combine` after each, and `ffn_out`)
-            // plus the head norm.
-            let names: Vec<&str> = trace.iter().map(|e| e.name).collect();
-            assert_eq!(
-                names.len(),
-                4 * 12 + 1,
-                "prompt {prompt:?}: unexpected capture count {names:?}"
-            );
-            assert_eq!(
-                &names[0..4],
-                ["hc_norm", "hc_gate", "hc_mixed", "hc_inject"]
-            );
-            assert_eq!(names[4], "linear_attn_out", "layer 0 is a GDN layer");
-            assert_eq!(names[5], "hc_combine");
-            assert_eq!(
-                &names[6..10],
-                ["hc_norm", "hc_gate", "hc_mixed", "hc_inject"]
-            );
-            assert_eq!(names[10], "ffn_out");
-            assert_eq!(names[11], "hc_combine");
-            assert_eq!(*names.last().unwrap(), "result_norm");
-
-            let mut body = String::from("name,layer,index,value,phase,seq\n");
-            for entry in &trace {
-                for (i, v) in entry.data.iter().enumerate() {
-                    writeln!(
-                        body,
-                        "{},{},{},{},{},{}",
-                        entry.name,
-                        entry.layer,
-                        i,
-                        fmt_g9(*v),
-                        entry.phase,
-                        seq
-                    )
-                    .expect("write to a String");
-                    seq += 1;
-                }
-            }
-            let name = format!(
-                "{out_dir}/probe_{}.csv",
-                prompt
-                    .iter()
-                    .map(|t| t.to_string())
-                    .collect::<Vec<_>>()
-                    .join("_")
-            );
-            std::fs::write(&name, body).expect("write the probe trace");
-            eprintln!("wrote {name}");
-        }
-    }
-
-    /// QSA selection capture (not an assertion): dumps the layer-3 indexer
-    /// block scores and the selected cells for the `[0..11]` probe, so they can
-    /// be diffed against HF `Qwen4ExpTextQSAIndexer`. Writes to
-    /// `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
-    #[test]
-    #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
-    fn dump_qwen4exp_qsa_selection_for_oracle() {
-        use std::fmt::Write as _;
-        let out_dir = std::env::var("QWEN4EXP_QSA_OUT")
-            .unwrap_or_else(|_| "/tmp/opencode/qsa-diag/rust".to_string());
-        std::fs::create_dir_all(&out_dir).expect("create the qsa output dir");
-
-        let prompt: Vec<u32> = (0..12).collect();
-        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
-        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
-        let (_hidden, mut records) =
-            with_qsa_selection_trace(|| model.run(&prompt, &mut ctx).expect("forward"));
-        // Positions whose cache is at or below the budget take the dense
-        // fast path and are not captured; the rest do a real selection. The
-        // capture order is position order for the single QSA layer, so the
-        // one-selection-per-position check runs *before* the sort (sorting
-        // first would make a sorted-order assert tautological).
-        assert!(!records.is_empty(), "the QSA selection must be captured");
-        assert!(
-            records.windows(2).all(|w| w[0].position < w[1].position),
-            "exactly one selection per position, in capture order"
-        );
-        records.sort_by_key(|r| r.position);
-
-        let mut body = String::from("position,n_kv,block_topk,kind,index,value\n");
-        for r in &records {
-            for (b, v) in r.block_scores.iter().enumerate() {
-                writeln!(
-                    body,
-                    "{},{},{},block,{},{}",
-                    r.position,
-                    r.n_kv,
-                    r.block_topk,
-                    b,
-                    fmt_g9(*v)
-                )
-                .expect("write to a String");
-            }
-            for (i, c) in r.cells.iter().enumerate() {
-                writeln!(
-                    body,
-                    "{},{},{},cell,{},{}",
-                    r.position, r.n_kv, r.block_topk, i, c
-                )
-                .expect("write to a String");
-            }
-        }
-        let name = format!("{out_dir}/qsa_selection.csv");
-        std::fs::write(&name, body).expect("write the qsa selection trace");
-        eprintln!("wrote {name}");
-    }
-
-    /// Runs the `[0..11]` probe with HF's layer-3 QSA selection forced in and
-    /// dumps the full trace in the oracle CSV shape, so the port's own
-    /// selection can be shown to reproduce it. Writes to `$QWEN4EXP_QSA_OUT`
-    /// (default `/tmp/opencode/qsa-diag/rust`).
-    #[test]
-    #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
-    fn dump_qwen4exp_trace_with_oracle_qsa_selection() {
-        use std::collections::HashMap;
-        use std::fmt::Write as _;
-        let out_dir = std::env::var("QWEN4EXP_QSA_OUT")
-            .unwrap_or_else(|_| "/tmp/opencode/qsa-diag/rust".to_string());
-        std::fs::create_dir_all(&out_dir).expect("create the qsa output dir");
-
-        // The tiny Rust fixture's whole-block selections for the `[0..11]`
-        // probe (`block_topk = 2` blocks plus the unpooled tail), which the
-        // port's own `select` now produces. Forcing them must therefore be a
-        // no-op: the override trace has to match the un-overridden one.
-        // Positions at or below the budget take the dense path, so only these
-        // need an override.
-        let oracle_cells: [(usize, &[u32]); 7] = [
-            (5, &[0, 1, 4, 5]),
-            (6, &[0, 1, 4, 5, 6]),
-            (7, &[0, 1, 6, 7]),
-            (8, &[0, 1, 2, 3, 8]),
-            (9, &[2, 3, 8, 9]),
-            (10, &[2, 3, 4, 5, 10]),
-            (11, &[4, 5, 10, 11]),
-        ];
-        let by_pos: HashMap<usize, Vec<u32>> =
-            oracle_cells.iter().map(|(p, c)| (*p, c.to_vec())).collect();
-
-        let prompt: Vec<u32> = (0..12).collect();
-        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
-        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
-        let (_hidden, trace) = with_qsa_cell_override(by_pos, || {
-            model
-                .run_with_trace(&prompt, &mut ctx)
-                .expect("trace forward must run")
-        });
-
-        let mut seq = 0usize;
-        let mut body = String::from("name,layer,index,value,phase,seq\n");
-        for entry in &trace {
-            for (i, v) in entry.data.iter().enumerate() {
-                writeln!(
-                    body,
-                    "{},{},{},{},{},{}",
-                    entry.name,
-                    entry.layer,
-                    i,
-                    fmt_g9(*v),
-                    entry.phase,
-                    seq
-                )
-                .expect("write to a String");
-                seq += 1;
-            }
-        }
-        let name = format!("{out_dir}/probe_0_11_oracle_cells.csv");
-        std::fs::write(&name, body).expect("write the override trace");
-        eprintln!("wrote {name}");
-    }
-
-    /// Layer-3 attention-intermediate oracle capture (not an assertion):
-    /// dumps the `[0..11]` probe's per-token `Qcur`/`Kcur`/`Vcur`/`gate` and
-    /// the pre-gate / gated / projected attention output in the order the
-    /// Rust forward computes them, for diffing against the reference
-    /// `Qcur`/`Kcur`/`Vcur`/`attn_pregate`/`attn_gated`/`attn_output`. Writes
-    /// to `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
-    #[test]
-    #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
-    fn dump_qwen4exp_attn_intermediates_for_oracle() {
-        use std::fmt::Write as _;
-        let out_dir = std::env::var("QWEN4EXP_QSA_OUT")
-            .unwrap_or_else(|_| "/tmp/opencode/qsa-diag/rust".to_string());
-        std::fs::create_dir_all(&out_dir).expect("create the qsa output dir");
-
-        let prompt: Vec<u32> = (0..12).collect();
-        let (_dir, model) = load_qwen4exp_model(8, 1, 2);
-        let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
-        let (_hidden, records) =
-            with_qsa_attn_trace(|| model.run(&prompt, &mut ctx).expect("forward"));
-        assert!(
-            !records.is_empty(),
-            "attention intermediates must be captured"
-        );
-
-        let mut body = String::from("position,name,index,value\n");
-        for r in &records {
-            for (i, v) in r.data.iter().enumerate() {
-                writeln!(body, "{},{},{},{}", r.position, r.name, i, fmt_g9(*v))
-                    .expect("write to a String");
-            }
-        }
-        let name = format!("{out_dir}/attn_intermediates.csv");
-        std::fs::write(&name, body).expect("write the attention intermediates");
-        eprintln!("wrote {name}");
-    }
-
     /// The capture path must not perturb the production forward: a traced run
     /// and a plain run on two identical fresh contexts must produce
     /// bit-identical hidden states.
@@ -8534,324 +8108,6 @@ pub(crate) mod tests {
                 y.to_bits(),
                 "hidden[{i}] differs: traced must be bit-identical ({x} vs {y})"
             );
-        }
-    }
-
-    /// Real-checkpoint full-vocab logit dump and reference comparison -- the
-    /// "real-quant top-1" acceptance harness. `#[ignore]`d: it needs the real
-    /// 28.4 GB Q4_K_M checkpoint on disk, so it must never run in CI.
-    ///
-    /// Env:
-    ///   `QWEN4EXP_REAL_MODEL`   path to the real `qwen4exp` Q4_K_M GGUF (required)
-    ///   `QWEN4EXP_REAL_ORACLE`  path to `real_weights_oracle`; when set the test
-    ///                           tokenizes and dumps logits through the oracle
-    ///                           and reports tokenizer agreement + deltas
-    ///   `QWEN4EXP_REAL_PROMPT`  prompt text (a fixed prose paragraph, repeated
-    ///                           to `QWEN4EXP_REAL_TOKENS`, by default)
-    ///   `QWEN4EXP_REAL_TOKENS`  target prompt length (default 512)
-    ///   `QWEN4EXP_REAL_OUT`     output dir (default `/tmp/opencode/qwen4exp-real`)
-    ///   `QWEN4EXP_REAL_CTX`     context cap (default 2048)
-    ///
-    /// Writes `tokens.csv`, `rust.logits.f32`, `rust.argmax.csv` and, with the
-    /// oracle, `oracle.logits.f32`, `oracle.argmax.csv`, `tokens.oracle.csv`,
-    /// `summary.txt` (top-1 agreement, max absolute/relative logit delta,
-    /// tokenizer agreement, per-engine teacher-forcing accuracy).
-    #[test]
-    #[ignore = "needs the real 28.4 GB Q4_K_M checkpoint"]
-    fn dump_and_compare_qwen4exp_real_weights() {
-        use std::fmt::Write as _;
-        use std::io::Write as _;
-        use std::process::Command;
-
-        const DEFAULT_PROMPT: &str = "The quick brown fox jumps over the lazy dog. \
-            A compiler translates source code written in a high level language into machine \
-            instructions that a processor can execute directly. During this translation the \
-            front end parses the program, builds a syntax tree, and checks that every name \
-            refers to a declaration in scope. The middle end then lowers the tree to a \
-            simpler intermediate representation and applies optimisations such as constant \
-            folding, dead code elimination, and loop invariant hoisting. Finally the back end \
-            selects instructions for the target architecture, allocates registers, and emits \
-            assembly. A well designed compiler keeps each of these stages independent so that \
-            adding a new target requires only a new back end.";
-
-        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
-            return;
-        };
-        let out_dir = std::env::var("QWEN4EXP_REAL_OUT")
-            .unwrap_or_else(|_| "/tmp/opencode/qwen4exp-real".to_string());
-        let target: usize = std::env::var("QWEN4EXP_REAL_TOKENS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512);
-        let ctx_cap: usize = std::env::var("QWEN4EXP_REAL_CTX")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2048);
-        let oracle = std::env::var("QWEN4EXP_REAL_ORACLE").ok();
-        std::fs::create_dir_all(&out_dir).expect("create out dir");
-
-        // --- tokenize with the port's own tokenizer -----------------------
-        let gguf = GgufFile::open(std::path::Path::new(&model_path)).expect("open gguf");
-        let tokenizer = crate::tokenizer::Tokenizer::from_gguf(&gguf).expect("tokenizer");
-        let prompt_text = match std::env::var("QWEN4EXP_REAL_PROMPT") {
-            Ok(text) => text,
-            Err(_) => {
-                let mut text = String::new();
-                loop {
-                    text.push_str(DEFAULT_PROMPT);
-                    text.push('\n');
-                    if tokenizer.encode(&text, true).expect("encode").len() >= target
-                        || text.len() > 1_000_000
-                    {
-                        break;
-                    }
-                }
-                text
-            }
-        };
-        let full_rust_tokens = tokenizer.encode(&prompt_text, true).expect("encode prompt");
-        std::fs::write(
-            format!("{out_dir}/tokens.rust.csv"),
-            full_rust_tokens
-                .iter()
-                .map(|t| t.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        )
-        .unwrap();
-        let mut rust_tokens = full_rust_tokens.clone();
-        rust_tokens.truncate(target);
-
-        // --- oracle tokenizer agreement (optional) ------------------------
-        let mut tokens = rust_tokens.clone();
-        let mut tokenizer_note = "oracle not provided".to_string();
-        if let Some(ref bin) = oracle {
-            let out = Command::new(bin)
-                .args(["tokenize", model_path.as_str(), prompt_text.as_str()])
-                .output()
-                .expect("run oracle tokenize");
-            assert!(
-                out.status.success(),
-                "oracle tokenize failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let oracle_tokens: Vec<u32> = if line.is_empty() {
-                Vec::new()
-            } else {
-                line.split(',').map(|s| s.trim().parse().unwrap()).collect()
-            };
-            std::fs::write(format!("{out_dir}/tokens.oracle.csv"), &line).unwrap();
-            tokenizer_note = format!(
-                "rust_n={} oracle_n={} agree={}",
-                full_rust_tokens.len(),
-                oracle_tokens.len(),
-                full_rust_tokens == oracle_tokens
-            );
-            eprintln!("tokenizer: {tokenizer_note}");
-            // Compare the forward on the oracle's own token stream so a
-            // tokenizer disagreement cannot masquerade as a logit disagreement.
-            if !oracle_tokens.is_empty() {
-                tokens = oracle_tokens;
-            }
-        }
-        let tokens_csv = tokens
-            .iter()
-            .map(|t| t.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        std::fs::write(format!("{out_dir}/tokens.csv"), &tokens_csv).unwrap();
-
-        // --- oracle logits (optional) -------------------------------------
-        let oracle_logits_path = format!("{out_dir}/oracle.logits.f32");
-        if let Some(ref bin) = oracle {
-            let oracle_argmax_path = format!("{out_dir}/oracle.argmax.csv");
-            let out = Command::new(bin)
-                .args([
-                    "logits",
-                    model_path.as_str(),
-                    tokens_csv.as_str(),
-                    oracle_logits_path.as_str(),
-                    oracle_argmax_path.as_str(),
-                ])
-                .output()
-                .expect("run oracle logits");
-            assert!(
-                out.status.success(),
-                "oracle logits failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            eprint!("{}", String::from_utf8_lossy(&out.stdout));
-        }
-
-        // --- the port's forward over the whole stream ---------------------
-        let mut loader = crate::model::loader::ModelLoader::load(&model_path).expect("load model");
-        let model_max = loader.config().max_seq_len;
-        loader.config_mut().max_seq_len = ctx_cap.min(model_max);
-        let model = build_qwen4exp_model(&loader).expect("build qwen4exp");
-        let n_tok = tokens.len();
-        let n_embd = model.config.hidden_size;
-        let vocab = model.config.vocab_size;
-        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
-        let mut ctx = model.create_context(backend.clone());
-        let hidden = model.run(&tokens, &mut ctx).expect("forward");
-        let hd = hidden.as_f32().expect("hidden f32");
-        assert_eq!(hd.len(), n_embd * n_tok, "hidden shape");
-
-        let mut rust_logits = vec![0.0f32; n_tok * vocab];
-        let mut rust_argmax = vec![0i32; n_tok];
-        let mut rust_max = vec![0.0f32; n_tok];
-        for t in 0..n_tok {
-            let col = Tensor::from_f32(&hd[t * n_embd..(t + 1) * n_embd], vec![n_embd]).unwrap();
-            let mut logits = Tensor::zeros(vec![vocab], DType::F32);
-            model
-                .output
-                .forward_no_bias(&col, &mut logits, backend.as_ref())
-                .unwrap();
-            let ld = logits.as_f32().unwrap();
-            rust_logits[t * vocab..(t + 1) * vocab].copy_from_slice(ld);
-            let (mut am, mut mv) = (0usize, f32::NEG_INFINITY);
-            for (i, &v) in ld.iter().enumerate() {
-                if v > mv {
-                    mv = v;
-                    am = i;
-                }
-            }
-            rust_argmax[t] = am as i32;
-            rust_max[t] = mv;
-        }
-
-        // Optional per-layer trace for bisecting against qwen4exp_trace.cpp's
-        // real-model CSV (`name,layer,phase,index,value` here).
-        if std::env::var("QWEN4EXP_REAL_TRACE").is_ok() {
-            let mut tctx = model.create_context(backend.clone());
-            let (_hidden, trace) = model
-                .run_with_trace(&tokens, &mut tctx)
-                .expect("trace forward");
-            let mut tc = String::from("name,layer,phase,index,value\n");
-            for e in &trace {
-                for (i, v) in e.data.iter().enumerate() {
-                    writeln!(
-                        tc,
-                        "{},{},{},{},{}",
-                        e.name,
-                        e.layer,
-                        e.phase,
-                        i,
-                        fmt_g9(*v)
-                    )
-                    .unwrap();
-                }
-            }
-            std::fs::write(format!("{out_dir}/rust.trace.csv"), tc).unwrap();
-            eprintln!("wrote {out_dir}/rust.trace.csv ({} captures)", trace.len());
-        }
-
-        let mut rb = std::fs::File::create(format!("{out_dir}/rust.logits.f32")).unwrap();
-        for v in &rust_logits {
-            rb.write_all(&v.to_le_bytes()).unwrap();
-        }
-        drop(rb);
-        let mut ac = String::from("position,argmax,argmax_logit\n");
-        for t in 0..n_tok {
-            writeln!(ac, "{t},{},{:.9}", rust_argmax[t], rust_max[t]).unwrap();
-        }
-        std::fs::write(format!("{out_dir}/rust.argmax.csv"), &ac).unwrap();
-
-        // --- compare ------------------------------------------------------
-        let mut summary = String::new();
-        writeln!(summary, "n_tok={n_tok} vocab={vocab} ctx_cap={ctx_cap}").unwrap();
-        writeln!(summary, "tokenizer: {tokenizer_note}").unwrap();
-        let mut oracle_argmax: Option<Vec<i32>> = None;
-        match std::fs::read(&oracle_logits_path) {
-            Ok(bytes) => {
-                assert_eq!(bytes.len(), n_tok * vocab * 4, "oracle logits size");
-                let oracle: Vec<f32> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect();
-                let (mut max_abs, mut max_abs_pos, mut max_rel) = (0.0f32, 0usize, 0.0f32);
-                let mut agree = 0usize;
-                let mut oam_all = vec![0i32; n_tok];
-                for t in 0..n_tok {
-                    let (r, o) = (
-                        &rust_logits[t * vocab..(t + 1) * vocab],
-                        &oracle[t * vocab..(t + 1) * vocab],
-                    );
-                    let (mut oam, mut omv) = (0usize, f32::NEG_INFINITY);
-                    for (i, (rv, ov)) in r.iter().zip(o).enumerate() {
-                        let d = (rv - ov).abs();
-                        if d > max_abs {
-                            max_abs = d;
-                            max_abs_pos = t;
-                        }
-                        let rel = d / ov.abs().max(1.0);
-                        if rel > max_rel {
-                            max_rel = rel;
-                        }
-                        if *ov > omv {
-                            omv = *ov;
-                            oam = i;
-                        }
-                    }
-                    oam_all[t] = oam as i32;
-                    if oam as i32 == rust_argmax[t] {
-                        agree += 1;
-                    }
-                }
-                let tf = |am: &[i32]| -> usize {
-                    (0..n_tok.saturating_sub(1))
-                        .filter(|&t| am[t] as u32 == tokens[t + 1])
-                        .count()
-                };
-                writeln!(
-                    summary,
-                    "top1_agreement={agree}/{n_tok} = {:.4}",
-                    agree as f64 / n_tok as f64
-                )
-                .unwrap();
-                writeln!(
-                    summary,
-                    "max_abs_logit_delta={max_abs:.6e} at position {max_abs_pos}"
-                )
-                .unwrap();
-                writeln!(summary, "max_rel_logit_delta={max_rel:.6e}").unwrap();
-                writeln!(
-                    summary,
-                    "teacher_forcing_top1: rust={}/{} oracle={}/{}",
-                    tf(&rust_argmax),
-                    n_tok.saturating_sub(1),
-                    tf(&oam_all),
-                    n_tok.saturating_sub(1)
-                )
-                .unwrap();
-                eprintln!("{summary}");
-                oracle_argmax = Some(oam_all);
-            }
-            Err(_) => {
-                writeln!(
-                    summary,
-                    "no oracle logits at {oracle_logits_path}; rust dump only"
-                )
-                .unwrap();
-                let tf = (0..n_tok.saturating_sub(1))
-                    .filter(|&t| rust_argmax[t] as u32 == tokens[t + 1])
-                    .count();
-                writeln!(
-                    summary,
-                    "teacher_forcing_top1: rust={tf}/{}",
-                    n_tok.saturating_sub(1)
-                )
-                .unwrap();
-            }
-        }
-        std::fs::write(format!("{out_dir}/summary.txt"), &summary).unwrap();
-        eprintln!("wrote {out_dir}/summary.txt");
-        if let Some(am) = oracle_argmax {
-            eprintln!("rust_argmax[0..8]={:?}", &rust_argmax[..8.min(n_tok)]);
-            eprintln!("oracle_argmax[0..8]={:?}", &am[..8.min(n_tok)]);
         }
     }
 
@@ -8914,303 +8170,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Hypothesis test for the real-weight divergence: does emulating
-    /// the reference's Q8_K/Q8_0 activation quantization on the HC gate
-    /// reproduce the oracle at **every** layer/phase, where the port's exact
-    /// f32 matmul does not? Teacher-forces each gate from the oracle's own
-    /// `hc_norm`, so the only error left is that single op's -- a structural
-    /// bug in the HC weights would survive the emulation, activation
-    /// quantization would not.
-    ///
-    /// Also a quantization-free structural check of the HC read path: the
-    /// oracle's own `hc_norm` and `hc_gate` pushed through the port's
-    /// elementwise `mixed = mean_c(xn * sigmoid(gate))` (no quantized op at
-    /// all) must reproduce the oracle's `hc_mixed`. Any mismatch there is a
-    /// structural bug, not activation quantization.
-    ///
-    /// Needs the real checkpoint plus the oracle trace CSV in
-    /// `QWEN4EXP_REAL_ORACLE_TRACE`.
-    #[test]
-    #[ignore = "needs the real checkpoint and the oracle trace CSV"]
-    fn qwen4exp_real_hc_gate_q8_activation_hypothesis() {
-        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
-            return;
-        };
-        let Some(trace_path) = real_checkpoint_env("QWEN4EXP_REAL_ORACLE_TRACE") else {
-            return;
-        };
-        let groups = trace_groups(&trace_path, &["hc_norm", "hc_gate", "hc_mixed"]);
-
-        let gguf = GgufFile::open(std::path::Path::new(&model_path)).expect("open gguf");
-        let backend = CpuBackend::new();
-        let load_dequant = |name: &str| -> (Vec<f32>, usize, usize) {
-            let info = gguf.data.get_tensor(name).expect("tensor");
-            let shape: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
-            let dtype = DType::from(info.dtype);
-            let bytes = gguf.tensor_data(name).expect("bytes");
-            let w = Tensor::new(bytes.to_vec(), shape.clone(), dtype).unwrap();
-            let (k, n) = (shape[0], shape[1]);
-            let mut wf = Tensor::zeros(vec![k * n], DType::F32);
-            backend.dequantize(&w, &mut wf).unwrap();
-            (wf.as_f32().unwrap().to_vec(), k, n)
-        };
-
-        // Activation quantization as the reference's quantized matmuls do it:
-        // Q8_K (256-block) for k-quant weights, Q8_0 (32-block) for Q5_0.
-        let q8 = |x: &[f32], bs: usize| -> Vec<f32> {
-            let mut out = vec![0.0f32; x.len()];
-            for (b, chunk) in x.chunks(bs).enumerate() {
-                let amax = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                let d = if amax == 0.0 { 1.0 } else { amax / 127.0 };
-                for (i, v) in chunk.iter().enumerate() {
-                    out[b * bs + i] = (v / d).round().clamp(-128.0, 127.0) * d;
-                }
-            }
-            out
-        };
-        let matvec = |w: &[f32], k: usize, n: usize, x: &[f32]| -> Vec<f32> {
-            (0..n)
-                .map(|j| (0..k).map(|i| w[i + j * k] * x[i]).sum::<f32>())
-                .collect()
-        };
-        let hc = 4usize;
-        let inv_hc = 1.0 / hc as f32;
-        let silu = |v: &[f32]| -> Vec<f32> {
-            v.iter()
-                .map(|x| {
-                    let s = x * inv_hc;
-                    s / (1.0 + (-s).exp())
-                })
-                .collect()
-        };
-
-        println!(
-            "{:>3} {:<9} {:>10} {:>10} {:>7} {:>10} {:>10}",
-            "L", "phase", "gate_exact", "gate_q8", "q8/x", "mixed_chk", "exact_rel"
-        );
-        let mut worst_mixed = 0.0f32;
-        let mut worst_ratio = 0.0f32;
-        for l in 0..48i32 {
-            for (phase, dn, up) in [
-                ("mix_attn", "hc_attn_down", "hc_attn_up"),
-                ("mix_ffn", "hc_ffn_down", "hc_ffn_up"),
-            ] {
-                let norm = trace_group(&groups, "hc_norm", l, phase);
-                let oracle_gate = trace_group(&groups, "hc_gate", l, phase);
-                if norm.is_empty() || oracle_gate.is_empty() {
-                    continue;
-                }
-                let (w_down, k, n_down) = load_dequant(&format!("blk.{l}.{dn}.weight"));
-                let (w_up, k_up, n_up) = load_dequant(&format!("blk.{l}.{up}.weight"));
-                assert_eq!((k, k_up), (norm.len(), n_down));
-
-                let gate_exact =
-                    matvec(&w_up, k_up, n_up, &silu(&matvec(&w_down, k, n_down, &norm)));
-                let lo_q = silu(&matvec(&w_down, k, n_down, &q8(&norm, 256)));
-                let gate_q8 = matvec(&w_up, k_up, n_up, &q8(&lo_q, 32));
-
-                let (de, exact_rel) = max_abs_rel(&gate_exact, &oracle_gate);
-                let (dq, _) = max_abs_rel(&gate_q8, &oracle_gate);
-                let ratio = if dq > 0.0 { de / dq } else { f32::INFINITY };
-
-                // Quantization-free structural check of the HC read formula
-                // from the oracle's own inputs.
-                let mixed_chk = if phase == "mix_attn" {
-                    let oracle_mixed = trace_group(&groups, "hc_mixed", l, phase);
-                    let n_embd = oracle_mixed.len();
-                    let mut m = vec![0.0f32; n_embd];
-                    for c in 0..hc {
-                        let base = c * n_embd;
-                        for (e, slot) in m.iter_mut().enumerate() {
-                            let idx = base + e;
-                            // mixed = mean_c(xn * sigmoid(gate))
-                            *slot += norm[idx] * (1.0 + (-oracle_gate[idx]).exp()).recip();
-                        }
-                    }
-                    for v in m.iter_mut() {
-                        *v *= inv_hc;
-                    }
-                    max_abs_rel(&m, &oracle_mixed).0
-                } else {
-                    f32::NAN
-                };
-                if mixed_chk.is_finite() {
-                    worst_mixed = worst_mixed.max(mixed_chk);
-                }
-                worst_ratio = worst_ratio.max(ratio);
-
-                println!(
-                    "{l:>3} {phase:<9} {de:>10.3e} {dq:>10.3e} {ratio:>7.2} {mixed_chk:>10.3e} {exact_rel:>10.3e}"
-                );
-            }
-        }
-        eprintln!("worst gate exact/q8 ratio = {worst_ratio:.2}x");
-        eprintln!("worst mixed structural residual = {worst_mixed:.3e}");
-        // Every probed gate must be explained by activation quantization, and
-        // the quant-free mixed recompute must land at float noise.
-        assert!(
-            worst_ratio > 2.0,
-            "emulating activation quantization did not dominate exact f32 (worst {worst_ratio:.2}x)"
-        );
-        assert!(
-            worst_mixed < 1e-4,
-            "quant-free HC mixed recompute diverged ({worst_mixed:.3e}) -- structural bug"
-        );
-    }
-
-    /// Teacher-forces the real MoE (160 experts, top-10) from the *oracle's*
-    /// own `hc_mixed` MoE input and compares the port's `ffn_out` with the
-    /// oracle's. With the oracle input the router sees the same f32 logits on
-    /// both sides, so the only remaining difference is the port's f32 expert
-    /// matmuls vs the reference's Q8_K/Q8_0 activation quantization: a
-    /// structural mis-index of the expert axis would show up as an O(1)
-    /// relative error,
-    /// not the ~1e-2 act-quant scale.
-    #[test]
-    #[ignore = "needs the real checkpoint and the oracle trace CSV"]
-    fn qwen4exp_real_moe_teacher_forcing() {
-        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
-            return;
-        };
-        let Some(trace_path) = real_checkpoint_env("QWEN4EXP_REAL_ORACLE_TRACE") else {
-            return;
-        };
-        let groups = trace_groups(&trace_path, &["hc_mixed", "ffn_out"]);
-        let loader =
-            crate::model::loader::ModelLoader::load(&model_path).expect("load model source");
-        let backend = CpuBackend::new();
-        let n_embd = 2560usize;
-
-        println!(
-            "{:>3} {:>10} {:>10} {:>9}",
-            "L", "ffn_max_abs", "rel", "or_max"
-        );
-        let mut worst_rel = 0.0f32;
-        let mut compared = 0usize;
-        for l in [0i32, 1, 2, 3, 5, 8, 12, 20, 32, 47] {
-            let mixed = trace_group(&groups, "hc_mixed", l, "mix_ffn");
-            let expect = trace_group(&groups, "ffn_out", l, "ffn");
-            if mixed.is_empty() || expect.is_empty() {
-                continue;
-            }
-            compared += 1;
-            assert_eq!(mixed.len(), n_embd);
-            let ffn = crate::model::loader::load_moe_layer(&loader, l as usize).expect("moe layer");
-            let mt = Tensor::from_f32(&mixed, vec![n_embd, 1]).unwrap();
-            let out = moe_forward(&ffn, &mt, 1, &backend).expect("moe forward");
-            let od = out.as_f32().unwrap();
-            let (md, rel) = max_abs_rel(od, &expect);
-            let or_max = expect.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            worst_rel = worst_rel.max(rel);
-            println!("{l:>3} {md:>10.3e} {rel:>10.3e} {or_max:>9.3e}");
-        }
-        eprintln!("worst MoE teacher-forced relative error = {worst_rel:.3e}");
-        assert!(
-            compared > 0,
-            "no layer produced both hc_mixed and ffn_out; the trace groups were empty and \
-             the assertion below would have passed vacuously"
-        );
-        assert!(
-            worst_rel < 5e-2,
-            "teach-forced MoE diverged beyond act-quant scale ({worst_rel:.3e}) -- structural bug"
-        );
-    }
-
-    /// Teacher-forces the real token mixer (gated DeltaNet on the 36 recurrent
-    /// layers, QSA full attention on the 12 interval layers) from the oracle's
-    /// own `hc_mixed` mixer input and compares the port's `linear_attn_out` /
-    /// `attn_output` with the oracle's. Single-token decode from a zero state,
-    /// matching the oracle's fresh-context first step; a real-geometry mixer
-    /// bug (RoPE sections, head mapping, QSA ratios) would show as an O(1)
-    /// relative error rather than the act-quant ~1e-2 scale.
-    #[test]
-    #[ignore = "needs the real checkpoint and the oracle trace CSV"]
-    fn qwen4exp_real_mixer_teacher_forcing() {
-        let Some(model_path) = real_checkpoint_env("QWEN4EXP_REAL_MODEL") else {
-            return;
-        };
-        let Some(trace_path) = real_checkpoint_env("QWEN4EXP_REAL_ORACLE_TRACE") else {
-            return;
-        };
-        let groups = trace_groups(&trace_path, &["hc_mixed", "linear_attn_out", "attn_output"]);
-        let loader =
-            crate::model::loader::ModelLoader::load(&model_path).expect("load model source");
-        let config = loader.config().clone();
-        let qe = config.qwen4exp.clone().expect("qwen4exp config");
-        let qsa = config.qsa.clone().expect("qsa config");
-        let backend = CpuBackend::new();
-        let n_embd = config.hidden_size;
-        let inv_freq = build_standard_inv_freq(
-            config.rope_config.n_dims,
-            config.rope_config.freq_base,
-            config.rope_config.freq_scale,
-        );
-
-        println!(
-            "{:>3} {:<15} {:>10} {:>10}",
-            "L", "tensor", "max_abs", "rel"
-        );
-        let mut worst = 0.0f32;
-        let mut compared = 0usize;
-        for il in 0..config.num_layers {
-            let mixed = trace_group(&groups, "hc_mixed", il as i32, "mix_attn");
-            if mixed.is_empty() {
-                continue;
-            }
-            let x = Tensor::from_f32(&mixed, vec![n_embd]).unwrap();
-            let (out, name) = if qe.recurrent_layers[il] {
-                let delta = load_deltanet_layer(&loader, il).expect("gdn layer");
-                let cfg = &delta.config;
-                let mut st = crate::model::deltanet::DeltaNetState {
-                    conv_state: vec![0.0; (cfg.conv_kernel - 1) * cfg.qkv_dim],
-                    ssm_state: vec![0.0; cfg.num_v_heads * cfg.head_v_dim * cfg.head_k_dim],
-                };
-                (
-                    delta.forward(&x, &mut st, &backend).expect("gdn forward"),
-                    "linear_attn_out",
-                )
-            } else {
-                let attn =
-                    load_qwen4exp_attention(&loader, il, &config, &qsa, &qe).expect("attn layer");
-                let idx_dim = attn.indexer.as_ref().map(|i| i.index_head_dim).unwrap_or(1);
-                let mut cache = Qwen4ExpCache::new(
-                    config.num_kv_heads,
-                    config.key_length,
-                    config.value_length,
-                    idx_dim,
-                    config.max_seq_len.min(64),
-                )
-                .expect("cache");
-                (
-                    attn.forward(&x, 0, &mut cache, None, &inv_freq, &backend)
-                        .expect("attn forward"),
-                    "attn_output",
-                )
-            };
-            let expect = trace_group(&groups, name, il as i32, "mixer");
-            if expect.is_empty() {
-                continue;
-            }
-            compared += 1;
-            let (md, rel) = max_abs_rel(out.as_f32().unwrap(), &expect);
-            worst = worst.max(rel);
-            println!("{il:>3} {name:<15} {md:>10.3e} {rel:>10.3e}");
-        }
-        eprintln!("worst mixer teacher-forced relative error = {worst:.3e}");
-        assert!(
-            compared > 0,
-            "no layer produced both hc_mixed and a mixer trace; the groups were empty and \
-             the assertion below would have passed vacuously"
-        );
-        assert!(
-            worst < 5e-2,
-            "teach-forced mixer diverged beyond act-quant scale ({worst:.3e}) -- structural bug"
-        );
-    }
-
     /// Greedy generation through the real chat prompt, with and without an
-    /// explicit BOS (`add_bos` false/true). Compared against the reference
-    /// CLI's output for the same prompt (which does not add BOS).
+    /// explicit BOS (`add_bos` false/true), printed for manual inspection of
+    /// the tokenizer's BOS default on the real checkpoint.
     #[test]
     #[ignore = "needs the real 28.4 GB checkpoint"]
     fn qwen4exp_real_greedy_chat_bos_probe() {

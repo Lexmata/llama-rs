@@ -4,9 +4,8 @@
 //! tries the fused `qwen4exp_gpu.rs` engine first, then the per-op CUDA backend
 //! (the CPU forward with every matmul dispatched to `CudaBackend`), then CPU;
 //! no tier fails the load. These tests pin the device tier to the CPU reference:
-//! the committed tiny synthetic fixture (same parameters the
-//! `tests/fixtures/qwen4exp/` reference logits were generated from), and — when
-//! `QWEN4EXP_REAL_MODEL` is set — the real Q4_K_M checkpoint. `--gpu` selects
+//! the in-process tiny synthetic fixture, and — when `QWEN4EXP_REAL_MODEL` is
+//! set — the real Q4_K_M checkpoint. `--gpu` selects
 //! the fused engine, so the per-op forward is built explicitly against a
 //! `CudaBackend` and kept under its own tighter gate. The real checkpoint also
 //! drives a per-op arm with its weights pre-uploaded, the only arm that
@@ -42,9 +41,8 @@ use llama_rs::backend::cuda::CudaBackend;
 use llama_rs::model::{InferenceContext, Model, ModelLoader, qwen4exp::build_qwen4exp_model};
 use llama_rs::{Engine, EngineConfig};
 
-/// First-maximum argmax, matching `Engine`'s greedy harness and the reference
-/// vectors' `>` scan (Rust's `max_by` returns the *last* maximum on a tie,
-/// which could pick a different token than the reference).
+/// First-maximum argmax (Rust's `max_by` returns the *last* maximum on a tie,
+/// which would pick a different token).
 fn argmax(v: &[f32]) -> u32 {
     let mut best = 0usize;
     for (i, &x) in v.iter().enumerate().skip(1) {
@@ -341,8 +339,8 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
         eprintln!("Skipping: QWEN4EXP_REAL_MODEL={path} does not exist");
         return;
     }
-    // Raw token ids (no tokenizer path), the same prompt prefix the real-weight
-    // oracle used: "The quick brown fox jumps over the lazy dog."
+    // Raw token ids (no tokenizer path) for the fixed real-checkpoint prompt
+    // "The quick brown fox jumps over the lazy dog."
     let prompt = [760u32, 3841, 13477, 37550, 33075, 888, 279, 15217, 5388];
 
     let cpu_load_start = Instant::now();
