@@ -91,6 +91,26 @@ impl TensorNameMapper {
                 continue;
             }
 
+            // Qwen4Exp (`qwen4_exp`) has its own flat naming; map it here
+            // rather than letting the generic patterns below near-miss. The
+            // two fused sources register their split companion against the
+            // same HF name, so `to_hf` resolves either half back to the
+            // fused source the loader slices.
+            if architecture == Architecture::Qwen4Exp {
+                if let Some(internal) = crate::safetensors::qwen4exp::map_hf_to_internal(hf_name) {
+                    if let Some(extra) = crate::safetensors::qwen4exp::companion(&internal) {
+                        internal_to_hf.insert(extra, hf_name.clone());
+                    }
+                    hf_to_internal.insert(hf_name.clone(), internal.clone());
+                    internal_to_hf.insert(internal, hf_name.clone());
+                }
+                // Unmapped names (the PLE hash buffers, any vision tower) are
+                // deliberately skipped rather than falling through to the
+                // generic matcher, which could map them onto an unrelated
+                // internal slot.
+                continue;
+            }
+
             // Try DeepSeek-shaped expert/router patterns first (also covers
             // non-MLA MoE families with the same per-expert tensor layout).
             if uses_deepseek_naming && let Some(internal) = Self::map_deepseek_expert(hf_name) {

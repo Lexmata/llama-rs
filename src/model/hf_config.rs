@@ -394,6 +394,65 @@ pub struct HfConfig {
     // field that is parsed but never read is indistinguishable from one
     // that is parsed and silently ignored. They arrive with the code that
     // consumes them, together with their validation and tests.
+
+    // ---------------------------------------------------------------------
+    // Qwen4Exp (`qwen4_exp` / `qwen4_exp_text`). These feed the SafeTensors
+    // -> GGUF converter; the GGUF loader reads its own `qwen4exp.*` keys.
+    // ---------------------------------------------------------------------
+    /// Hyper-connection residual streams.
+    #[serde(default)]
+    pub hc_count: Option<usize>,
+    /// Hyper-connection bottleneck rank.
+    #[serde(default)]
+    pub hc_lowrank: Option<usize>,
+    /// PLE heads hashed per n-gram.
+    #[serde(default)]
+    pub heads_per_ngram: Option<usize>,
+    /// PLE n-gram length.
+    #[serde(default)]
+    pub ngram_size: Option<usize>,
+    /// QSA indexer token budget (`indexer.top_k`).
+    #[serde(default)]
+    pub indexer_budget: Option<usize>,
+    /// QSA block size in tokens for sparse layers (`compress_ratios`).
+    #[serde(default)]
+    pub indexer_compress_ratio: Option<usize>,
+    /// QSA indexer per-head dimension.
+    #[serde(default)]
+    pub indexer_head_dim: Option<usize>,
+    /// QSA indexer query heads.
+    #[serde(default)]
+    pub indexer_n_heads: Option<usize>,
+    /// Gated DeltaNet depthwise conv kernel.
+    #[serde(default)]
+    pub linear_conv_kernel_dim: Option<usize>,
+    /// Gated DeltaNet per-key-head state dimension.
+    #[serde(default)]
+    pub linear_key_head_dim: Option<usize>,
+    /// Gated DeltaNet key heads.
+    #[serde(default)]
+    pub linear_num_key_heads: Option<usize>,
+    /// Gated DeltaNet value heads.
+    #[serde(default)]
+    pub linear_num_value_heads: Option<usize>,
+    /// Gated DeltaNet per-value-head dimension.
+    #[serde(default)]
+    pub linear_value_head_dim: Option<usize>,
+    /// PLE depthwise conv kernel over the fused signal.
+    #[serde(default)]
+    pub ple_conv_kernel_size: Option<usize>,
+    /// PLE projection width; falls back to `hidden_size`.
+    #[serde(default)]
+    pub ple_embed_dim: Option<usize>,
+    /// One-indexed PLE layer ids.
+    #[serde(default)]
+    pub ple_layer_ids: Option<Vec<usize>>,
+    /// Always-on shared-expert FFN width.
+    #[serde(default)]
+    pub shared_expert_intermediate_size: Option<usize>,
+    /// Full-attention stride when `layer_types` is absent.
+    #[serde(default)]
+    pub full_attention_interval: Option<usize>,
 }
 
 /// The `linear_attn_config` block of a Glm5Next `config.json`.
@@ -831,6 +890,20 @@ impl HfConfig {
             {
                 config.rope_theta = Some(theta as f32);
             }
+
+            // Qwen4Exp: `rope_parameters` is likewise flat, but carries
+            // `partial_rotary_factor` (the Gemma 4 nested arm above never
+            // sees it, so read it here). `rope.dimension_count` is
+            // `head_dim * partial_rotary_factor`.
+            if config.partial_rotary_factor.is_none()
+                && let Some(prf) = obj
+                    .get("rope_parameters")
+                    .and_then(|v| v.as_object())
+                    .and_then(|rp| rp.get("partial_rotary_factor"))
+                    .and_then(|v| v.as_f64())
+            {
+                config.partial_rotary_factor = Some(prf as f32);
+            }
         }
 
         Ok(config)
@@ -882,6 +955,10 @@ impl HfConfig {
             // Qwen2/Qwen3 MoE family (non-MLA, per-layer softmax router).
             Some("qwen3_moe") => Architecture::Qwen3Moe,
             Some("qwen2_moe") => Architecture::Qwen2Moe,
+            // Qwen4Exp (Qwen3.8-Flash-Next). The text config reports
+            // `qwen4_exp_text`; a multimodal wrapper reports `qwen4_exp`, so
+            // accept both.
+            Some("qwen4_exp") | Some("qwen4_exp_text") => Architecture::Qwen4Exp,
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
             Some("gemma") => Architecture::Gemma,
