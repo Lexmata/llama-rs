@@ -4983,14 +4983,14 @@ mod tests {
         );
     }
 
-    /// Oracle-parity harness (not an assertion): writes the tiny qwen4exp
+    /// Reference-fixture regenerator (not an assertion): writes the tiny qwen4exp
     /// fixture to `QWEN4EXP_FIXTURE_OUT` so the external reference harnesses
     /// can be run on the exact same bytes and the committed reference logits
     /// regenerated.
     /// `#[ignore]`d — it exists to maintain the tracked fixtures, not to test.
     #[test]
-    #[ignore = "manual oracle harness; writes the reference fixture"]
-    fn write_qwen4exp_fixture_for_oracle() {
+    #[ignore = "manual reference-fixture regenerator; writes the reference fixture"]
+    fn write_qwen4exp_reference_fixture() {
         let out = std::env::var("QWEN4EXP_FIXTURE_OUT")
             .expect("set QWEN4EXP_FIXTURE_OUT to the destination .gguf path");
         crate::model::qwen4exp::tests::write_qwen4exp_model_gguf(
@@ -5001,7 +5001,7 @@ mod tests {
         );
     }
 
-    /// Oracle parity against the committed reference logits, run by default so
+    /// Reference parity against the committed reference logits, run by default so
     /// a forward regression fails CI.
     ///
     /// The reference files in `tests/fixtures/qwen4exp/` were produced by the
@@ -5009,7 +5009,7 @@ mod tests {
     /// disabled** (the K/V type is pinned to F32 and flash attention is
     /// disabled; the reference defaults to F16 and flash `AUTO`). Flash must be
     /// off: it casts the F32 K/V to F16, which made an
-    /// earlier default-params oracle *less* precise than this crate's F32
+    /// earlier default-params reference run *less* precise than this crate's F32
     /// softmax and produced a spurious ~3.3e-4 layer-3 QSA residual. Do not
     /// regenerate the reference with flash on.
     ///
@@ -5052,7 +5052,7 @@ mod tests {
     /// whenever the top-2 logits fall inside that activation-quantization
     /// noise; see `tests/fixtures/qwen4exp/trace/REAL_WEIGHTS.md`.
     #[test]
-    fn qwen4exp_matches_llama_cpp_reference() {
+    fn qwen4exp_matches_the_reference_logits() {
         const REF_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen4exp");
         use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
         let fixture_dir = tempfile::TempDir::new().unwrap();

@@ -1268,14 +1268,14 @@ mod tests {
         assert!(rmse < 6.0, "Q2_K roundtrip RMSE too large: {}", rmse);
     }
 
-    /// Oracle test against independent reference vectors (the `gguf-py`
-    /// `dequantize`, rng seed 42): the old sequential-group Q2_K decoder
+    /// Reference-vector test against independently generated, committed
+    /// vectors (rng seed 42): the old sequential-group Q2_K decoder
     /// passed its roundtrip test while producing garbage on real files,
     /// because `quantize_q2_k` and `dequantize_q2_k` shared the same wrong
     /// layout. Fixed vectors pin the K-quant 128-half / 2-bit-plane layout
     /// instead.
     #[test]
-    fn test_q2_k_llamacpp_oracle() {
+    fn test_q2_k_reference_vectors() {
         let bytes: [u8; 84] = [
             0x88, 0x26, 0xd9, 0x16, 0xcd, 0xfb, 0x21, 0xc6, 0xc1, 0xff, 0x91, 0xa7, 0x61, 0x56,
             0x5a, 0x70, 0x24, 0x16, 0xda, 0x6e, 0xc2, 0x12, 0xcd, 0xdb, 0x8d, 0x88, 0x00, 0x16,
@@ -1344,7 +1344,7 @@ mod tests {
     /// bytes. Group 0 vs 8 exercises the half split; groups 1 vs 2 differ in
     /// `i%2`/plane while overlapping in bytes 0..32.
     #[test]
-    fn q2_k_encoder_layout_matches_llamacpp() {
+    fn q2_k_encoder_layout_matches_the_reference_layout() {
         const S: f32 = 1.0;
         const M: f32 = 0.25;
         // Every group gets a cyclic 0,1,2,3 code vector, shifted per group
@@ -1376,11 +1376,11 @@ mod tests {
         );
     }
 
-    /// Oracle test for the Q3_K halves/planes layout and 6-bit scale
-    /// unpacking (same roundtrip-test blind spot as Q2_K above; vectors
-    /// from gguf-py `dequantize`, rng seed 42).
+    /// Reference-vector test for the Q3_K halves/planes layout and 6-bit
+    /// scale unpacking (same roundtrip-test blind spot as Q2_K above;
+    /// vectors generated independently, rng seed 42).
     #[test]
-    fn test_q3_k_llamacpp_oracle() {
+    fn test_q3_k_reference_vectors() {
         let bytes: [u8; 110] = [
             0x8b, 0x9e, 0xec, 0x5e, 0xaf, 0x92, 0xbb, 0x2e, 0x66, 0x78, 0x40, 0xed, 0x06, 0xce,
             0x14, 0xc8, 0x31, 0x58, 0xd4, 0xa4, 0xb6, 0xa0, 0x04, 0x67, 0x4d, 0x81, 0xa0, 0xd2,
@@ -1447,7 +1447,7 @@ mod tests {
     /// with `v6 = t + 32` (offset binary). Groups 4..7 are the half of the
     /// high-2-bit split that the shipped bug inverted.
     #[test]
-    fn q3_k_encoder_scale_packing_matches_llamacpp() {
+    fn q3_k_encoder_scale_packing_matches_the_reference_packing() {
         // Max 31 -> amax == 3*31 == 93 -> d == 1.0. Every t >= 1, so the
         // empty-group scale floor never perturbs a value.
         let t: [u8; 16] = [1, 2, 3, 8, 16, 3, 31, 4, 5, 21, 6, 22, 7, 23, 15, 30];

@@ -128,7 +128,7 @@ mod tests {
     /// does not handle it and yields 2^127. Mirror the reference, pinned
     /// so any "fix" is a deliberate, reviewed change rather than drift.
     #[test]
-    fn ff_scale_matches_ggml_quirk() {
+    fn ff_scale_matches_the_quantized_scaling_convention() {
         assert_eq!(e8m0_to_fp32_half(0xFF).to_bits(), 0x7F00_0000);
     }
 

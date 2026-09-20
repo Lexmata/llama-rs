@@ -2229,7 +2229,7 @@ mod tests {
             "fused vs CPU logits must agree within 1e-3, max abs {max_abs}"
         );
 
-        // First-maximum argmax, matching the oracle harness's `>` scan.
+        // First-maximum argmax.
         let argmax = |v: &[f32]| {
             let mut best = 0usize;
             for (i, &x) in v.iter().enumerate().skip(1) {
