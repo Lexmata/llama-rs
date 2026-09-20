@@ -3,7 +3,8 @@
 Reference outputs from the pinned llama.cpp build
 `972d2313bc0bf0a45f634f77d95c9fb03aeab12c` for the tiny synthetic `qwen4exp`
 fixture (4 layers, deliberate asymmetries: `n_embd != hc`, `n_head != n_kv`;
-layers 0-2 gated DeltaNet with PLE on layer 2, layer 3 QSA dense attention). The
+layers 0-2 gated DeltaNet with PLE on layer 2, and layer 3 QSA compressed
+attention (compress ratio 2)). The
 fixture bytes are written by `write_qwen4exp_model_gguf` (in-crate) and its
 pinned port `common::write_tiny_qwen4exp_gguf`; `tests/qwen4exp_fixture_drift.rs`
 keeps the two byte-identical.

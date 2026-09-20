@@ -2966,8 +2966,9 @@ async fn resetting_one_sequence_leaves_the_others_intact() {
 /// so the chunk's token ids travel on the wire with the residual; and its
 /// final norm is the `hc_head` mixer on the coordinator, not `output_norm`.
 /// This test drives all three: a two-shard `local_load` cluster over the
-/// committed synthetic fixture (GDN + QSA + PLE + MoE, layer 3 the dense
-/// attention layer) must match the same model loaded whole at every position,
+/// committed synthetic fixture (GDN + QSA + PLE + MoE, layer 3 the QSA
+/// compressed-attention layer at compress ratio 2) must match the same model
+/// loaded whole at every position,
 /// token by token and then as one batched prefill.
 ///
 /// Logit equality: distributed and single-node run the *same* f32 ops in the

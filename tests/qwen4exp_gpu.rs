@@ -216,8 +216,9 @@ fn assert_logits_close(cpu: &[f32], gpu: &[f32], tol: f32, label: &str) {
 
 /// The committed tiny fixture on CPU, per-op CUDA and the fused engine:
 /// identical greedy token streams and logits within f32 noise. The fixture
-/// covers QSA dense attention, sigmoid-gated DeltaNet, hyper-connections, MoE
-/// and PLE; the real checkpoint does not (dense attention, no PLE), so this is
+/// covers QSA compressed attention (compress ratio 2), sigmoid-gated DeltaNet,
+/// hyper-connections, MoE and PLE; the real checkpoint does not (full-attention
+/// layers, no PLE), so this is
 /// the only path that exercises the QSA/PLE tensors at all.
 ///
 /// The per-op arm is built explicitly against a [`CudaBackend`] context, so it
@@ -487,13 +488,13 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
 }
 
 /// A pipeline shard owns a contiguous layer range and must upload only that
-/// range's matmul weights — on the real checkpoint, not all 48, and not the
-/// head (the coordinator holds `hc_head`/`output`). The function under test is
-/// handed the range's already-built layers, so it can never see a name outside
-/// it; a bare `!has_gpu_weight("blk.2...")` probe is therefore structurally
-/// guaranteed and pins nothing. Instead pin the store's exact byte size: the
-/// two-layer upload must equal its two layers uploaded separately, so an upload
-/// that ignored `layers` (or added the head) would fail the equality.
+/// range's matmul weights, not the whole checkpoint. This runs on the 4-layer
+/// tiny fixture; the function under test is handed the range's already-built
+/// layers, so it can never see a name outside it, and a bare
+/// `!has_gpu_weight("blk.2...")` probe is therefore structurally guaranteed and
+/// pins nothing. Instead pin the store's exact byte size: the two-layer upload
+/// must equal its two layers uploaded separately, so an upload that ignored
+/// `layers` would fail the equality.
 #[test]
 fn qwen4exp_range_upload_uploads_only_the_range() {
     if !cuda_available() {

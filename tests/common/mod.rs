@@ -2569,7 +2569,7 @@ fn qe_tensor(b: GgufBuilder, name: &str, dims: &[u64], seed: u32) -> GgufBuilder
 
 /// Writes the tiny synthetic `qwen4exp` fixture (4 layers, asymmetries
 /// deliberate: `n_embd != hc`, `n_head != n_kv`; layers 0-2 gated DeltaNet +
-/// PLE on layer 2, layer 3 QSA dense attention with compress ratio 2).
+/// PLE on layer 2, layer 3 QSA compressed attention (compress ratio 2)).
 ///
 /// Returns the owning `TempDir` (keep it alive) and the GGUF path.
 pub fn write_tiny_qwen4exp_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
