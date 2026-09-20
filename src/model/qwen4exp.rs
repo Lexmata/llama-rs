@@ -1770,10 +1770,11 @@ impl Qwen4ExpAttn {
             )));
         }
         // The oracle's per-block bias (`llama-memory-hybrid-idx.cpp:543-566`):
-        // a full block at or past the query's own block start is always
-        // visible (finite `1e9`), while the spare block that holds the
-        // unpooled cells — the incomplete tail — carries the same value. The
-        // causal mask then drops future cells.
+        // a block that contains a future cell (the query's own incomplete
+        // block) and every later block are always visible (finite `1e9`),
+        // while the spare block that holds the unpooled cells — the incomplete
+        // tail — carries the same value. The causal mask then drops future
+        // cells.
         let tail_start = (position + 1) / r * r;
         scratch.expanded.clear();
         scratch.expanded.resize(n_kv, 0.0);
@@ -1833,6 +1834,17 @@ impl Qwen4ExpAttn {
         let rd = self.index_rope_dims;
         if rd == 0 {
             return Ok(());
+        }
+        // `rd` is this indexer's rotated width, but the staging tensor is
+        // sized by whatever `rope_dims` the caller handed `QsaScratch::new`.
+        // Nothing ties the two, so refuse a short staging tensor here rather
+        // than panicking on the slice below.
+        if rope.numel() < rd {
+            return Err(ModelError::TensorShapeMismatch {
+                name: "indexer.rope".into(),
+                expected: vec![rd],
+                got: rope.shape().to_vec(),
+            });
         }
         let pairing = if self.index_rope_neox {
             RopePairing::Neox
@@ -2384,6 +2396,24 @@ impl Qwen4ExpAttention {
         check(&wk, "attn_k.weight", n_embd, kv_width)?;
         check(&wv, "attn_v.weight", n_embd, kv_width)?;
         check(&wo, "attn_output.weight", q_out, n_embd)?;
+        // The indexer's own constructor validates its output widths but knows
+        // nothing of `n_embd`, so the input widths are checked here. Without
+        // this a wrong-input-width indexer loads and only fails on the first
+        // token, contradicting this constructor's fail-at-load contract.
+        if let Some(indexer) = &indexer {
+            check(
+                &indexer.index_q_proj,
+                "indexer.q_proj",
+                n_embd,
+                indexer.index_q_proj.out_features,
+            )?;
+            check(
+                &indexer.index_k_proj,
+                "indexer.k_proj",
+                n_embd,
+                indexer.index_k_proj.out_features,
+            )?;
+        }
         if q_norm.hidden_size != head_dim {
             return Err(ModelError::TensorShapeMismatch {
                 name: "attn_q_norm.weight".into(),
@@ -5760,6 +5790,40 @@ pub(crate) mod tests {
         assert_ne!(s_roped, vec![4.0, 0.0]);
     }
 
+    /// `QsaScratch::new`'s `rope_dims` is independent of the indexer's own
+    /// `index_rope_dims`, and both the constructor and `indexer_rope_rows` are
+    /// reachable: a scratch staging tensor narrower than the indexer's rotated
+    /// width must be refused with a shape error rather than panic slicing
+    /// `staging[..rd]`.
+    #[test]
+    fn qsa_indexer_rope_rejects_a_short_staging_tensor() {
+        let idx = Qwen4ExpAttn::new(
+            linear(&identity(8), 8, 8, None),
+            linear(&identity(8), 8, 8, None),
+            rms(&[1.0; 8], 0.0),
+            rms(&[1.0; 8], 0.0),
+            1,
+            8,
+            8,
+            4,
+            4,
+            10_000.0,
+            1.0,
+            true,
+        )
+        .unwrap();
+        // The indexer rotates four dims, but this scratch stages only two.
+        let mut scratch = QsaScratch::new(1, 8, 2);
+        let mut data = vec![0.0f32; 8];
+        let err = idx
+            .indexer_rope_rows(&mut data, 8, 1, 0, &mut scratch.rope)
+            .unwrap_err();
+        assert!(
+            matches!(err, ModelError::TensorShapeMismatch { .. }),
+            "a short RoPE staging tensor must be refused, got {err:?}"
+        );
+    }
+
     // ------------------------------------------------------------------
     // QSA dense attention
     // ------------------------------------------------------------------
@@ -7825,6 +7889,48 @@ pub(crate) mod tests {
         assert!(
             (got[0] - expected[0]).abs() < 1e-5 && (got[1] - expected[1]).abs() < 1e-5,
             "sigmoid(gate)+wo mismatch: got {got:?}, expected {expected:?}"
+        );
+    }
+
+    /// `Qwen4ExpAttn::new` cross-checks the indexer projections' *outputs*, but
+    /// only the mixer knows `n_embd`. A wrong-input-width indexer must be
+    /// refused at load, not on the first token.
+    #[test]
+    fn qwen4exp_attention_rejects_indexer_with_wrong_input_width() {
+        let indexer = Qwen4ExpAttn::new(
+            // Both indexer projections read width 8; the mixer is `n_embd = 4`.
+            linear(&[0.0; 16], 8, 2, None),
+            linear(&[0.0; 16], 8, 2, None),
+            rms(&[1.0; 2], 0.0),
+            rms(&[1.0; 2], 0.0),
+            1,
+            2,
+            1,
+            1,
+            0,
+            10_000.0,
+            1.0,
+            false,
+        )
+        .unwrap();
+        let err = Qwen4ExpAttention::new(
+            linear(&[0.0; 32], 4, 8, None),
+            linear(&[0.0; 8], 4, 2, None),
+            linear(&[0.0; 8], 4, 2, None),
+            linear(&[0.0; 16], 4, 4, None),
+            rms(&[1.0; 2], 0.0),
+            rms(&[1.0; 2], 0.0),
+            Some(indexer),
+            2,
+            1,
+            2,
+            4,
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ModelError::TensorShapeMismatch { name, .. } if name == "indexer.q_proj"),
+            "a wrong-input-width indexer must be refused, got {err:?}"
         );
     }
 
