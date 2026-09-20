@@ -3,9 +3,9 @@
 //! automated consumer.
 //!
 //! `manifest.txt` + `probe_*.logits` are already consumed by the in-crate
-//! `qwen4exp_matches_llama_cpp_reference` test. This file consumes:
+//! qwen4exp reference test. This file consumes:
 //!
-//! * `trace/*.trace.csv` — the pinned llama.cpp build's per-node activation
+//! * `trace/*.trace.csv` — the committed reference build's per-node activation
 //!   dumps. The per-layer rows need the crate-internal `run_with_trace`, but
 //!   the `result_output` logits block is reachable through the public `Model`
 //!   API: the harness requests every prompt token as an output, so the trace
@@ -20,17 +20,17 @@
 //!   separate 2.2x wider than `manifest.txt` (5.2495e-3 vs 2.368e-3). The
 //!   differencing assertion here is the stronger oracle.
 //!
-//! Both sets come from llama.cpp `972d2313bc0bf0a45f634f77d95c9fb03aeab12c`
-//! with the KV cache pinned to F32 and flash attention disabled; provenance is
-//! in `trace/README.md` and `discriminating/README.md`. The per-probe
-//! `1e-5` relative gate is a regression ceiling, not a bit-exactness claim:
+//! Both sets are committed reference data captured from a fixed reference
+//! build; provenance is in `trace/README.md` and `discriminating/README.md`.
+//! The per-probe `1e-5` relative gate is a regression ceiling, not a
+//! bit-exactness claim:
 //! the committed probes measure `<= 2.6e-7` relative against the same oracle.
 
 mod common;
 
 use llama_rs::{Engine, EngineConfig};
 
-/// First-maximum argmax, matching the oracle harness's `>` scan (Rust's
+/// First-maximum argmax, matching the reference vectors' `>` scan (Rust's
 /// `max_by` returns the *last* maximum on a tie).
 fn argmax(v: &[f32]) -> u32 {
     let mut best = 0usize;

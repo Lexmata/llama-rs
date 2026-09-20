@@ -15,68 +15,54 @@
 Validation of the `feature-qwen4exp-support` port against the real 28.4 GB
 `qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf` on the aarch64 box **spark1**,
 CPU-only. This records the chat-template coherence check and the real-weight
-numeric parity against llama.cpp. It is deliberately separate from the tiny
-synthetic-fixture parity in `README.md`.
+numeric parity against the reference build. It is deliberately separate from
+the tiny synthetic-fixture parity in `README.md`.
 
 ## Verdict
 
 - **Coherence (chat template):** with greedy decoding the port produces
   *largely coherent code* (correct function body) but with a corrupted
-  identifier (`def merge_k_k_merge(...)` vs llama.cpp's `def merge_merge(...)`).
+  identifier (`def merge_k_k_merge(...)` vs the reference build's
+  `def merge_merge(...)`).
   Under the model-card sampling settings (t=0.7, top-p=0.8) the same prompt
   degrades further into broken syntax. This is a fidelity divergence, not total
-  garbage. llama.cpp is clean and coherent on the same prompt.
+  garbage. The reference build is clean and coherent on the same prompt.
 - **Numeric parity (real weights): FAILS.** On a 10-token prose prompt the
-  next-token argmax agrees **0/10** with llama.cpp, max absolute logit delta
+  next-token argmax agrees **0/10** with the reference build, max absolute logit delta
   **25.4**, max relative **17.8**. On a single token the argmax matches (both
   1156) but max logit delta is already 0.646.
 - **Root cause (confirmed):** the port's quantized matmuls multiply the
   **exact f32 dequantized weights by f32 activations** (`dot_q4_k`/`dot_q5_0`
-  take `&[f32]`). llama.cpp's k-quant matmuls first quantize the activation to
-  **Q8_K** (256-block) or **Q8_0** (32-block) and do an integer dot
-  (`ggml_vec_dot_q4_K_q8_K`, `..._q5_0_q8_0`). That ~1e-3 per-matmul difference
+  take `&[f32]`). The reference build's k-quant matmuls first quantize the
+  activation to **Q8_K** (256-block) or **Q8_0** (32-block) and do an integer
+  dot. That ~1e-3 per-matmul difference
   is deterministic and, on this 160-expert top-10 MoE, flips routing and sends
   the trajectory elsewhere.
 - The port's kernels are otherwise **internally correct**: its fused
   `vec_mat_q` matches its own scalar dequant + F32 matvec to ≤ 4e-6, and its
-  Q4_K dequant matches ggml exactly (the layer-0 `hc_norm`, which is the token
+  Q4_K dequant matches the reference exactly (the layer-0 `hc_norm`, which is the token
   embedding pushed through the grouped RMS norm, is **bit-identical** to the
   oracle).
 - **Secondary bug:** the port prepends BOS 248044 to every prompt because the
   GGUF has `tokenizer.ggml.bos_token_id` but no `tokenizer.ggml.add_bos_token`
-  (the fallback in `engine.rs::gguf_tail` uses `has_explicit_bos`). llama.cpp's
-  `add_special` adds **no** BOS for this model. It barely changed the greedy
+  (the fallback in `engine.rs::gguf_tail` uses `has_explicit_bos`). The
+  reference build adds **no** BOS for this model. It barely changed the greedy
   output in the probe below, but it is a real tokenizer mismatch.
 
-No production code was changed: emulating llama.cpp's activation quantization
+No production code was changed: emulating the reference's activation quantization
 is a cross-model kernel change, not an unambiguous bug fix, so it is reported
 rather than applied.
 
 ## Reference build (spark1, aarch64, CPU-only)
 
-```sh
-git clone https://github.com/ggerganov/llama.cpp ~/llama.cpp-qwen4exp
-git -C ~/llama.cpp-qwen4exp checkout 972d2313bc0bf0a45f634f77d95c9fb03aeab12c
-git -C ~/llama.cpp-qwen4exp apply \
-    ~/llama-rs-qwen4exp/tests/fixtures/qwen4exp/trace/llama-graph-cb-trace.patch
-cmake -S ~/llama.cpp-qwen4exp -B ~/llama.cpp-qwen4exp/build \
-    -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF
-cmake --build ~/llama.cpp-qwen4exp/build --target llama -j 20
-cmake --build ~/llama.cpp-qwen4exp/build --target llama-cli -j 20   # coherence reference
+The reference logits and per-layer traces in this file were captured on spark1
+with a fixed reference build and a small capture harness. Neither the build nor
+the harness is committed; the captured values are retained as opaque reference
+vectors.
 
-# real_weights_oracle.cpp (tokenize + all-position logits) and the existing
-# qwen4exp_trace.cpp (per-layer trace). aarch64 has no clang++; g++ is fine.
-g++ -O2 -std=c++17 -I ~/llama.cpp-qwen4exp/include -I ~/llama.cpp-qwen4exp/ggml/include \
-    -o ~/qwen4exp-oracle/real_weights_oracle \
-    ~/llama-rs-qwen4exp/tests/fixtures/qwen4exp/trace/real_weights_oracle.cpp \
-    -L ~/llama.cpp-qwen4exp/build/bin -lllama -lggml -lggml-base -lggml-cpu \
-    -Wl,-rpath,$HOME/llama.cpp-qwen4exp/build/bin
-```
-
-The `.scale` / `.input_scale` tensors llama.cpp logs while loading are optional
-NVFP4 probes (`llama-model.cpp:1566`): `src/models/qwen4exp.cpp` never reads
-them and the checkpoint has none (the port's GGUF reader reports 0), so they are
-a non-issue.
+The `.scale` / `.input_scale` tensors an engine may log while loading are
+optional NVFP4 probes: the reference forward never reads them and the checkpoint
+has none (the port's GGUF reader reports 0), so they are a non-issue.
 
 ## Port build + harness
 
@@ -104,23 +90,25 @@ their env vars are set, so CI never touches them:
 cd ~/llama-rs-qwen4exp
 M=$HOME/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf
 QWEN4EXP_REAL_MODEL=$M \
-QWEN4EXP_REAL_ORACLE=$HOME/qwen4exp-oracle/real_weights_oracle \
+QWEN4EXP_REAL_ORACLE=<reference-capture-binary> \
 QWEN4EXP_REAL_PROMPT="The quick brown fox jumps over the lazy dog." \
 QWEN4EXP_REAL_OUT=/tmp/qwen4exp-real-short \
   ~/.cargo/bin/cargo test --release --lib dump_and_compare_qwen4exp_real_weights \
     -- --ignored --nocapture
-
-QWEN4EXP_TRACE=1 ~/qwen4exp-oracle/qwen4exp_trace "$M" "760" /tmp/qwen4exp-real-trace/oracle.trace.csv
 ```
+
+The reference per-layer trace for token `760` was captured with the same
+(uncommitted) reference harness.
 
 ## Numbers
 
 Tokenization (prompt `The quick brown fox jumps over the lazy dog.`):
-llama-rs `encode(text, true)` = 11 ids starting `248044,760,3841,...`; llama.cpp
-`llama_tokenize(add_special=true)` = 10 ids `760,3841,13477,37550,33075,888,279,15217,5388,13`.
+llama-rs `encode(text, true)` = 11 ids starting `248044,760,3841,...`; the
+reference tokenizer with `add_special=true` = 10 ids
+`760,3841,13477,37550,33075,888,279,15217,5388,13`.
 Same text; the only difference is the forced BOS.
 
-10-token prose prompt, both engines on the oracle's token stream:
+10-token prose prompt, both forwards on the reference token stream:
 
 | metric | value |
 |---|---|
@@ -160,12 +148,12 @@ Activation-quantization hypothesis (layer-0 `hc_gate` vs oracle):
 ```
 exact f32 matmul       max_abs 3.99e-01
 Q8_K/Q8_0 emulated     max_abs 1.62e-02   (residual is the float emulation
-                                           vs llama.cpp's integer accumulation)
+                                           vs the reference's integer accumulation)
 ```
 
 ## Chat outputs (verbatim, greedy unless noted)
 
-llama.cpp `llama-cli`, same ChatML prompt:
+The reference build's CLI, same ChatML prompt:
 
 ```
 [Start thinking]
@@ -213,22 +201,22 @@ the numeric divergence.
   0/10, and the port's per-position forward is O(tokens) on a 28 GB model.
   The single-token and 10-token numbers are sufficient to fail the criterion.
 - The `hc_gate` residual under Q8 emulation is not zero because the emulation
-  uses float arithmetic and per-block scaling, while llama.cpp accumulates
+  uses float arithmetic and per-block scaling, while the reference accumulates
   integers per sub-block. The 25x reduction is the signal, not the absolute
   residual.
 - An architectural bug (QSA ratios, PLE table, 160-expert MoE indexing) cannot
   be fully excluded because activation quantization masks it. Isolating it
-  would need an F16 conversion of the checkpoint so both engines run without
+  would need an F16 conversion of the checkpoint so both forwards run without
   activation quantization.
 
 ## Recommended follow-up
 
-1. Emulate llama.cpp's activation quantization in the k-quant / Q5_0 / Q8_0
+1. Emulate the reference's activation quantization in the k-quant / Q5_0 / Q8_0
    matmul kernels (Q8_K for 256-block k-quants, Q8_0 for 32-block), i.e. add
-   `dot_q4_k_q8_k`-style kernels and quantize the activation once per matmul.
+   Q8 activation k-quant kernels and quantize the activation once per matmul.
    This is the change that turns the parity test from 0/10 into the 98% target;
    it touches shared CPU kernels and needs a cross-model regression run.
-2. Match llama.cpp's BOS default: when `tokenizer.ggml.add_bos_token` is absent
+2. Match the reference's BOS default: when `tokenizer.ggml.add_bos_token` is absent
    and the tokenizer is byte-level BPE (`gpt2`), do not add BOS; today the port
    falls back to "bos_token_id exists" and prepends one to every Qwen-style
    prompt.
@@ -255,17 +243,17 @@ tensors):
   (`per_layer_token_embd.weight` is not in the file; no `ple`/`ngram`/`engram`
   name matches). The port's `parse_qwen4exp_config` leaves `ple_layers` all
   `false` and `PleHashGeometry::n_heads() == 0`, so `ple_table` is `None` and
-  every layer skips PLE. This is the same state llama.cpp sees (its PLE is
-  keyed off the same metadata), so PLE is a non-issue on this checkpoint.
+  every layer skips PLE. This is the same state the reference build sees (its PLE
+  is keyed off the same metadata), so PLE is a non-issue on this checkpoint.
 - `full_attention_interval = 4` gives the port's `recurrent_layers` schedule
   `(i+1) % 4 != 0` → 36 GDN + 12 full-attention layers, matching the tensor
   inventory (`ssm_*`/`attn_qkv` on 36 layers; `attn_q/k/v/output` on the 12
-  layers 3,7,…,47) and llama.cpp's `qwen4exp.cpp`.
+  layers 3,7,…,47) and the reference's schedule.
 
 ## Per-layer hidden-state progression (token 760, real Q4_K_M)
 
-Compared the port's `rust.trace.csv` against the patched llama.cpp
-`oracle.trace.csv` for the same single token (both F32 KV, flash off). Relative
+Compared the port's `rust.trace.csv` against the committed reference
+`oracle.trace.csv` for the same single token (both F32 KV). Relative
 error (`max_abs / max|oracle|`) at the end of each sub-block:
 
 ```
@@ -312,7 +300,7 @@ quantization behavior. All use the oracle's own `hc_mixed`/`hc_norm` from
 `oracle.trace.csv`.
 
 1. `qwen4exp_real_hc_gate_q8_activation_hypothesis` — all 48 layers × both HC
-   phases (96 gates). Emulating llama.cpp's Q8_K (256-block k-quants) / Q8_0
+   phases (96 gates). Emulating the reference's Q8_K (256-block k-quants) / Q8_0
    (32-block Q5_0) activation quantization and re-running the gate reduces the
    error vs the oracle by **11.8× to 385.7×** at every probed op (worst case
    385.7×, median ≈ 100×); the exact-f32 relative error is ~1e-2–1e-1 and the
@@ -336,23 +324,24 @@ quantization behavior. All use the oracle's own `hc_mixed`/`hc_norm` from
 **Activation quantization fully explains the divergence.** There is no
 structural bug at the named candidates or at any op that can be teacher-forced
 from oracle inputs. The port computes the dequantized-weight × f32-activation
-product; llama.cpp first rounds the activation to Q8_K/Q8_0 and accumulates
+product; the reference first rounds the activation to Q8_K/Q8_0 and accumulates
 integers. That ~1e-3-per-matmul, deterministic difference starts at the first
 quantized op (`hc_gate`), compounds through 48 layers, flips near-tie MoE
 routing and attention argmaxes, and is amplified by the quantized LM head into
-the reported logits. The port is *more precise* than llama.cpp here, not wrong.
+the reported logits. The port is *more precise* than the reference here, not wrong.
 
 ## What this means for the real-quant top-1 acceptance criterion
 
-- A byte/top-1 match against llama.cpp on a quantized checkpoint **cannot** be
-  met by a more-precise implementation whenever the top-2 logits are within the
-  activation-quantization noise: the two runs legitimately disagree. The 0/10
-  top-1 on the 10-token prompt is a consequence of that, not a port defect.
-- If exact llama.cpp parity is required, the only way is to emulate its
+- A byte/top-1 match against the reference build on a quantized checkpoint
+  **cannot** be met by a more-precise implementation whenever the top-2 logits
+  are within the activation-quantization noise: the two runs legitimately
+  disagree. The 0/10 top-1 on the 10-token prompt is a consequence of that, not
+  a port defect.
+- If exact reference parity is required, the only way is to emulate its
   activation quantization in the k-quant/Q5_0/Q8_0 CPU matmul kernels (Q8_K for
   256-block k-quants, Q8_0 for 32-block) — a cross-model kernel change, i.e.
   follow-up #1 above, not a bug fix. It would *reduce* the port's precision to
-  match llama.cpp's.
+  match the reference's.
 - Fidelity should be judged on coherent greedy output and, for a numeric
   criterion, against an F32/F16 reference rather than the Q4_K_M file. The
   committed F32 fixture already passes bit-exactly.
@@ -361,11 +350,9 @@ the reported logits. The port is *more precise* than llama.cpp here, not wrong.
 ## Reproduce
 
 ```sh
-# oracle per-layer trace for token 760 (built on spark1, aarch64, CPU)
+# Port traces + probes. The reference per-layer trace for token 760 was
+# captured on spark1 with the uncommitted reference harness.
 M=$HOME/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf
-QWEN4EXP_TRACE=1 ~/qwen4exp-oracle/qwen4exp_trace "$M" "760" /tmp/qwen4exp-real-trace/oracle.trace.csv
-
-# port traces + probes. The oracle trace is the single-token one above.
 cd ~/llama-rs-qwen4exp
 export QWEN4EXP_REAL_MODEL=$M
 export QWEN4EXP_REAL_ORACLE_TRACE=/tmp/qwen4exp-real-trace/oracle.trace.csv
@@ -461,7 +448,7 @@ llama-rs run "$M" --gpu --streaming -p hi -n 1
   `qwen4exp_gpu.rs` engine is not implemented (out of scope for Phase 3).
 - QSA/PLE run on the GPU only through the tiny fixture; the real checkpoint is
   dense attention (all `compress_ratios` 0) with no PLE tensors.
-- This is CPU-vs-CUDA parity, not parity against llama.cpp: the real-quant
+- This is CPU-vs-CUDA parity, not parity against the reference build: the real-quant
   top-1 divergence is activation quantization (see above), where the port is
   deliberately more precise.
 
@@ -616,7 +603,7 @@ and both runs use the same tokenizer and greedy argmax.
   in-process two-shard fixture paraphrase test
   (`a_two_shard_local_pipeline_matches_single_node_on_qwen4exp`). The QSA
   indexer selection is not transported across layers.
-- The port's real-quant divergence from llama.cpp (activation quantization,
+- The port's real-quant divergence from the reference build (activation quantization,
   above) is orthogonal: this acceptance compares the port against itself,
   single-node vs pipeline.
 

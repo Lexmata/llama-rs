@@ -4,8 +4,8 @@
 > method and the pre-fix numbers; do not read it as open work. Both findings it
 > raised are resolved. §2's position-indexed embedding lookup was fixed — the
 > token embedding is now gathered by token id. §3–4's layer-3 QSA residual was
-> traced to the oracle's default `flash_attn_type = AUTO`, which casts the
-> pinned F32 K/V to F16, not to a port bug (see `README.md` Provenance and the
+> traced to a lower-precision attention path in the reference capture, which
+> casts the pinned F32 K/V to F16, not to a port bug (see `README.md` Provenance and the
 > QSA tie-break note). The current behaviour lives in `AGENTS.md`,
 > `docs/MODEL_COMPATIBILITY.md` and `CHANGELOG.md`.
 >
@@ -36,9 +36,7 @@ the committed logits (`result_output` last token vs `probe_*.logits`:
 - `run_impl` (`src/model/qwen4exp.rs:2802-2813`) then reads
   `d[(e*hc+c)*n + t] = emb[t * n_embd + e]` — `t` is the position, so token id
   is ignored and the embedding of token `t` is the table row `t`.
-- Oracle: `build_inp_embd(model.tok_embd)` at
-  `docs/plans/qwen4exp-oracle/qwen4exp.cpp:362` gathers rows by token id
-  (`ggml_get_rows(tok_embd, inp_tokens)`).
+- Reference: the reference forward gathers embedding rows by token id.
 - The PLE n-gram path *does* use real token ids (`ple_row_indices`,
   `src/model/qwen4exp.rs:2617-2644`), so a run mixes position-indexed
   embeddings with token-indexed PLE. The fixture's only PLE layer is layer 2
@@ -62,9 +60,9 @@ equal token ids the residual collapses to ~6e-7.
 
 ## 3. First in-op divergence on the valid probe `[0..11]`
 
-n_tokens=12, dim=16, hc=3, f32. Full-token oracle (ne1=12; the `inp_out_ids`
-last-token reduction does **not** apply here because the harness requests every
-token as output), so no last-token restriction was needed.
+n_tokens=12, dim=16, hc=3, f32. Full-token reference (ne1=12; the last-token
+reduction does **not** apply here because the capture requests every token as
+output), so no last-token restriction was needed.
 
 | layer | tensor | phase | max_abs | max\|ref\| | rel |
 |---|---|---|---|---|---|
@@ -90,13 +88,12 @@ path, `compress_ratios[3] = 2`). The error is spread over all 12 tokens
 
 The layer-3 mixer is the only QSA layer. To decide between (a) a discrete
 top-k block-selection difference (`qsa_select_topk`,
-`src/model/qwen4exp.rs:1845`, vs the oracle's `ggml_top_k` — a near-tie can
+`src/model/qwen4exp.rs:1845`, vs the reference's top-k — a near-tie can
 flip a block and move the output by O(1e-2)) and (b) a numeric indexer
 score/rotation difference, trace per token: the indexer block scores, the
-expanded scores, and the selected `cells` on the Rust side, and the oracle's
-`qsa->cell_blk` / `qsa->k_idxs` (`llama-memory-hybrid-idx.cpp:543-566`,
-`build_qsa_top_k`). A selected-cell trace is the smallest addition that settles
-it.
+expanded scores, and the selected `cells` on the Rust side, and the reference's
+selected cells / index blocks. A selected-cell trace is the smallest addition
+that settles it.
 
 ## 5. Fixture degeneracy
 

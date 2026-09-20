@@ -42,9 +42,9 @@ use llama_rs::backend::cuda::CudaBackend;
 use llama_rs::model::{InferenceContext, Model, ModelLoader, qwen4exp::build_qwen4exp_model};
 use llama_rs::{Engine, EngineConfig};
 
-/// First-maximum argmax, matching `Engine`'s greedy harness and llama.cpp's
-/// `>` scan (Rust's `max_by` returns the *last* maximum on a tie, which could
-/// pick a different token than the reference).
+/// First-maximum argmax, matching `Engine`'s greedy harness and the reference
+/// vectors' `>` scan (Rust's `max_by` returns the *last* maximum on a tie,
+/// which could pick a different token than the reference).
 fn argmax(v: &[f32]) -> u32 {
     let mut best = 0usize;
     for (i, &x) in v.iter().enumerate().skip(1) {

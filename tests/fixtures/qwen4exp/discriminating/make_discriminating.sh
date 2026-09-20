@@ -1,29 +1,14 @@
 #!/usr/bin/env bash
-# Regenerate the discriminating-probe logits from selected_probes.txt.
+# Recompute the measured input-dependence summary for the discriminating set.
 #
-# Usage: make_discriminating.sh <llama.cpp-dir> <fixture.gguf>
-# The logits are produced with the committed `../ref_probe.c` oracle harness
-# (single-output / reduced graph), so they are byte-comparable with the
-# `../probe_*.logits` references.
+# Usage: make_discriminating.sh <fixture.gguf>
+# The committed `disc_*.logits` are opaque reference vectors captured from a
+# fixed reference build; this script does not rebuild any harness. It reads the
+# committed logits and `selected_probes.txt` and rewrites `input_dependence.txt`.
 set -euo pipefail
 
-LLAMA_DIR=${1:?llama.cpp dir}
-FIXTURE=${2:?fixture.gguf}
+FIXTURE=${1:?fixture.gguf (informational only; not read)}
 HERE=$(cd "$(dirname "$0")" && pwd)
-
-gcc -O2 -I "$LLAMA_DIR/include" -I "$LLAMA_DIR/ggml/include" \
-    -o "$HERE/ref_probe" "$HERE/../ref_probe.c" \
-    -L "$LLAMA_DIR/build/bin" -lllama -lggml -lggml-base -lggml-cpu \
-    -Wl,-rpath,"$LLAMA_DIR/build/bin"
-
-: > "$HERE/manifest.txt"
-i=0
-while IFS= read -r toks; do
-    [ -z "$toks" ] && continue
-    i=$((i + 1))
-    "$HERE/ref_probe" "$FIXTURE" "$toks" "$HERE/disc_$i.logits"
-    printf '%s disc_%d.logits\n' "$toks" "$i" >> "$HERE/manifest.txt"
-done < "$HERE/selected_probes.txt"
 
 python3 - "$HERE" <<'PY'
 import itertools, os, sys
@@ -57,4 +42,4 @@ with open(os.path.join(here, "input_dependence.txt"), "w") as fh:
 print(open(os.path.join(here, "input_dependence.txt")).read())
 PY
 
-echo "discriminating probes written to $HERE"
+echo "input dependence recomputed in $HERE"

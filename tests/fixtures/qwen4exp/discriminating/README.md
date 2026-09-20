@@ -11,11 +11,10 @@ ceiling.
 
 ## Provenance
 
-Same as the sibling fixture: **llama.cpp
-`972d2313bc0bf0a45f634f77d95c9fb03aeab12c`**, CPU-only Release, with the KV
-cache pinned to **F32** (`../ref_probe.c`). The logits here are produced by
-`../ref_probe.c` (single-output / reduced graph), so they are byte-comparable
-with the existing `probe_*.logits`.
+Same as the sibling fixture: committed reference logits captured from a fixed
+reference build (CPU-only Release, KV cache pinned to **F32**), in the
+single-output / reduced graph form, so they are byte-comparable with the
+existing `probe_*.logits`.
 
 ## Finding: the fixture's input-dependence ceiling
 
@@ -61,20 +60,12 @@ The full 5x5 matrix is in that file. `max = 5.2495e-3` is comfortably above
 the current Rust-vs-oracle residual is ≤2.6e-7 (see `../trace/README.md`), far
 below it. The `disc_1`/`disc_2` pair is the extreme.
 
-## Regenerating
+## Reference data
 
-```sh
-# the committed set (deterministic)
-./make_discriminating.sh <llama.cpp-dir> <fixture.gguf>
-
-# re-derive a set from scratch (stochastic; needs qe_batch.c compiled)
-cc -O2 -I <llama.cpp>/include -I <llama.cpp>/ggml/include -o qe_batch qe_batch.c \
-   -L <llama.cpp>/build/bin -lllama -lggml -lggml-base -lggml-cpu \
-   -Wl,-rpath,<llama.cpp>/build/bin
-python3 search_probes.py ./qe_batch <fixture.gguf>
-```
-
-`qe_batch.c` is a small in-process batch oracle (loads the model once, clears
-the KV/recurrent state between prompts); it was verified to reproduce
-`ref_probe` byte-for-byte. `search_probes.py` is the method that produced the
-committed set; the set itself is frozen in `selected_probes.txt`.
+The committed `disc_*.logits` are opaque reference vectors retained from the
+fixed reference build; the set itself is frozen in `selected_probes.txt`.
+`search_probes.py` is the search method that produced it (it drives a batch
+reference harness externally and may not bit-reproduce the committed set on a
+rerun). `make_discriminating.sh` recomputes `input_dependence.txt` from the
+committed `disc_*.logits` and `selected_probes.txt`; it does not rebuild any
+engine harness.
